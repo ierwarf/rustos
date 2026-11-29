@@ -15,9 +15,9 @@ own app-visible policy. Linux drivers run only in the isolated DVM.
 | `services/` | Policy services such as rootd, syscalld, vfsd, inputd, netd, loaderd. |
 | `apps/` | User/demo applications. |
 | `driver-domains/linux/` | Pinned Linux DVM image, relays, and build scripts. |
-| `drivers/libs/` | Shared driver-domain ABI and protocol crates. |
-| `libs/` | Shared non-kernel libraries. |
-| `compat/` | Windows/Linux application compatibility support. |
+| `drivers/libs/` | Shared keyboard and evdev input helpers. |
+| `libs/` | Shared libraries, including `driver-domain-protocol` for DVM wire contracts. |
+| `compat/` | Windows userspace system DLL sources; kernel Linux/Windows ABI mechanisms are in `kernel/compat/`. |
 | `assets/image/` | Static image overlay. |
 | `tools/xtask/` | Build, staging, DVM, and KVM commands. |
 
@@ -47,9 +47,9 @@ scheduler, memory, user-copy, 제한된 DVM transport만 담당합니다. 앱에
 | `services/` | rootd, syscalld, vfsd, inputd, netd, loaderd 같은 정책 service |
 | `apps/` | user/demo app |
 | `driver-domains/linux/` | 고정 Linux DVM image, relay, build script |
-| `drivers/libs/` | driver-domain ABI/protocol crate |
-| `libs/` | 공용 non-kernel library |
-| `compat/` | Windows/Linux application compatibility support |
+| `drivers/libs/` | 공용 keyboard/evdev input helper |
+| `libs/` | DVM wire contract의 `driver-domain-protocol`을 포함한 공용 library |
+| `compat/` | Windows userspace system DLL source; kernel Linux/Windows ABI mechanism은 `kernel/compat/`에 위치 |
 | `assets/image/` | static image overlay |
 | `tools/xtask/` | build, stage, DVM, KVM command |
 

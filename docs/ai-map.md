@@ -38,9 +38,10 @@ still do not identify the owner.
 
 ## Ownership
 
-`kernel/` owns ring0 mechanisms; `services/` user policy; `apps/` user apps;
-`driver-domains/linux/` isolated Linux DVMs; `drivers/libs/` driver ABI/runtime;
-`libs/` shared crates; `compat/` Windows/Linux compatibility; `boot/` boot
-protocol; `assets/image/` static image overlay.
+`kernel/` owns ring0 mechanisms, including Linux/Windows ABI mechanisms in
+`kernel/compat/`; `services/` user policy; `apps/` user apps;
+`driver-domains/linux/` isolated Linux DVMs; `drivers/libs/` keyboard/evdev helpers;
+`libs/` shared crates (including `driver-domain-protocol`); `compat/` Windows
+userspace system DLLs; `boot/` boot protocol; `assets/image/` static image overlay.
 
 Search before opening any deeper map or source file.

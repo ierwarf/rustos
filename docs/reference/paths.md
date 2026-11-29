@@ -15,11 +15,11 @@
 | `services/` | Userspace system services. |
 | `apps/` | User/demo apps. |
 | `driver-domains/linux/` | Isolated Linux DVM image and relays. |
-| `drivers/libs/` | Driver ABI/runtime/helper crates. |
-| `libs/` | General shared crates. |
-| `compat/` | Compatibility layer sources. |
+| `drivers/libs/` | Keyboard and evdev input helpers. |
+| `libs/` | General shared crates, including `driver-domain-protocol`. |
+| `compat/` | Windows userspace system DLL sources; kernel ABI mechanisms live in `kernel/compat/`. |
 | `assets/image/` | Static staged image overlay. |
-| `vendor/` | External firmware/prebuilt/module inputs. |
+| `vendor/` | Vendored upstream inputs and source dependencies, including locally patched Rust crates. |
 | `build/artifacts/` | Build artifacts copied by stage. |
 | `build/image/` | Staged boot volume root. |
 | `build/rustos-boot.img` | Immutable source disk for a KVM RustOS guest. |
@@ -50,11 +50,11 @@
 | `services/` | userspace system service |
 | `apps/` | user/demo app |
 | `driver-domains/linux/` | isolated Linux DVM image와 relay |
-| `drivers/libs/` | driver ABI/runtime/helper crate |
-| `libs/` | general shared crate |
-| `compat/` | compatibility layer source |
+| `drivers/libs/` | keyboard/evdev input helper |
+| `libs/` | `driver-domain-protocol`을 포함한 공용 crate |
+| `compat/` | Windows userspace system DLL source; kernel ABI mechanism은 `kernel/compat/`에 위치 |
 | `assets/image/` | static staged image overlay |
-| `vendor/` | external firmware/prebuilt/module input |
+| `vendor/` | 로컬 패치된 Rust crate를 포함한 upstream input 및 vendored source dependency |
 | `build/artifacts/` | stage가 복사하는 build artifact |
 | `build/image/` | staged boot volume root |
 | `build/rustos-boot.img` | KVM RustOS guest 실행의 immutable source disk |

@@ -31,11 +31,11 @@ Do not preload token policy or the task router before this map; open them only f
 - `services/` — userspace services (`initd`, `runtimed`, `uiserver`, etc.).
 - `apps/` — user/demo applications.
 - `driver-domains/linux/` — isolated Linux DVM image, relays, and contracts.
-- `drivers/libs/` — driver ABI/runtime/helper crates.
-- `libs/` — general shared crates.
-- `compat/` — compatibility layer and Windows userspace support.
+- `drivers/libs/` — shared keyboard and evdev input helpers.
+- `libs/` — general shared crates, including `driver-domain-protocol` (DVM wire contracts).
+- `compat/` — Windows userspace system DLL sources; kernel Linux/Windows ABI mechanisms live under `kernel/compat/`.
 - `assets/image/` — static files copied into boot image.
-- `vendor/` — external binary inputs.
+- `vendor/` — vendored upstream inputs and source dependencies, including locally patched `rust-fatfs` and `wayland-backend`.
 - `build/` — generated output; do not edit as source.
 - `logs/` — run/debug output; do not edit as source.
 
@@ -64,7 +64,7 @@ Do not preload token policy or the task router before this map; open them only f
 ## Avoid by default
 
 - `target/`, `build/`, `logs/` — generated or run output.
-- `vendor/` — external binary inputs.
+- `vendor/` — upstream inputs; inspect the relevant source and patch provenance when auditing a vendored dependency.
 - `Cargo.lock` — only inspect if dependency resolution changed.
 - `perf.data` — binary profiling output; never inspect as text.
 - Full `docs/logging.md` or `docs/api/kernel.md` — use AI contracts first.

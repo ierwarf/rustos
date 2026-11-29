@@ -79,11 +79,14 @@ impl CompletionWait {
             ENDPOINT[slot].store(endpoint, Ordering::Relaxed);
         }
         let bit = 1u64 << notifier_service;
-        if ALLOWED[slot].load(Ordering::Relaxed) & bit == 0 {
+        let allowed = ALLOWED[slot].load(Ordering::Relaxed);
+        if allowed & bit == 0 {
             if ipc::allow_notify_service(endpoint, notifier_service) < 0 {
                 return None;
             }
-            ALLOWED[slot].fetch_or(bit, Ordering::Relaxed);
+            // BUSY grants exclusive access to this slot until Drop; the
+            // release/acquire handoff publishes the updated grant mask.
+            ALLOWED[slot].store(allowed | bit, Ordering::Relaxed);
         }
         Some(waiter)
     }
