@@ -214,7 +214,7 @@ SET/GET_NAME, NO_NEW_PRIVS, DUMPABLE (`prctl_ops.rs:122`), rseq -> ENOSYS
 | `CLOCK_PROCESS/THREAD_CPUTIME_ID` in `clock_nanosleep`, `clock_getres` | rare | see M6 | with M6 |
 | SIGBUS on truncated file mapping, `MAP_GROWSDOWN` | rare | n/a | skip |
 | `sched_setaffinity` effect on `sched_getaffinity` count | `base::SysInfo::NumberOfProcessors` uses `sysconf` = affinity mask | present | verify mask reflects online vCPUs |
-| `execveat(AT_EMPTY_PATH)`, `execve` with `CLONE_VM` after vfork | `fexecve` by glibc `posix_spawn`, zygote re-exec via `/proc/self/exe` | `unsupported_execveat_flags(flags != 0)` (`procd/src/main.rs:577`) | accept `AT_EMPTY_PATH` with an fd; vfork below |
+| `execveat(AT_EMPTY_PATH)`, `execve` with `CLONE_VM` after vfork | `fexecve` by glibc `posix_spawn`, zygote re-exec via `/proc/self/exe` | recognized `AT_EMPTY_PATH` currently returns `ENOSYS` for glibc fallback (`compat::procd_exec`, `procd::execveat_flags_refusal`) | accept `AT_EMPTY_PATH` with an fd; vfork below |
 | `vfork` and `clone(CLONE_VM\|CLONE_VFORK\|SIGCHLD)` | glibc `posix_spawn`/`system`/`popen` (xdg-open, helper processes), `base::LaunchProcess` when `options.clone_flags` set | `SYS_VFORK` not dispatched; clone path EINVAL (`procd/src/main.rs:652`) | implement vfork as fork-with-wait (COW fork already exists) completing when child execs/exits - semantically a superset and documented as such; true shared-VM vfork can follow |
 
 ## 4. OUT-OF-SCOPE or intentionally deferred

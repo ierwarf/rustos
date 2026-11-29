@@ -751,8 +751,11 @@ fn prepared_reply_bind_rejects_foreign_and_duplicate_owner_without_mutation() {
 fn cancelling_before_reply_returns_prepared_descriptor_once() {
     with_isolated_ipc_test(|| {
         let endpoint = super::create_endpoint_for_process(10).expect("create process endpoint");
-        let (reply, _) =
-            super::enqueue_endpoint_call(endpoint, 41, b"request").expect("enqueue call");
+        // An attached request handle leaves reserved capacity for prepared
+        // response handles; cancellation must reclaim both, not just one batch.
+        let input = transferable_file_handle(62);
+        let (reply, _) = super::enqueue_endpoint_call_with_handles(endpoint, 41, b"request", &[input])
+            .expect("enqueue call");
         let handle = transferable_file_handle(63);
         assert_eq!(
             super::bind_prepared_reply_handles_for_process(reply, 10, alloc::vec![handle]),
@@ -761,7 +764,7 @@ fn cancelling_before_reply_returns_prepared_descriptor_once() {
 
         let cancelled =
             super::cancel_endpoint_call_with_transfers(reply, 41).expect("cancel prepared reply");
-        assert_eq!(cancelled.transfers, alloc::vec![handle]);
+        assert_eq!(cancelled.transfers, alloc::vec![input, handle]);
         assert_eq!(
             super::complete_endpoint_reply_for_process(reply, 10, b"late"),
             Err(IpcError::InvalidHandle)
@@ -1076,6 +1079,12 @@ fn endpoint_cancel_rejects_wrong_caller_without_consuming_reply() {
             super::enqueue_endpoint_call_with_handles(endpoint, 22, b"request", &[handle])
                 .expect("enqueue call");
         assert_eq!(receiver, None);
+        let message_id = super::REPLIES.with(reply.raw(), |slot| slot.message_id).unwrap();
+        super::ENDPOINT_MESSAGES.with(message_id, |message| {
+            assert!(super::endpoint_cancel_binding_matches(message, reply.raw(), 22));
+            assert!(!super::endpoint_cancel_binding_matches(message, reply.raw(), 23));
+            assert!(!super::endpoint_cancel_binding_matches(message, reply.raw().wrapping_add(1), 22));
+        }).unwrap();
 
         assert_eq!(
             super::cancel_endpoint_call(reply, 23),

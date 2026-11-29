@@ -22,7 +22,11 @@ use rustos_user_abi::syscall::{
 use super::{call_rootd_supervisor_with_payload, boot_line};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const UPDATE_CALL_TIMEOUT_MS: u64 = 150;
+/// `UPDATE_INSPECT` is a read-only, idempotent policy query repeated every
+/// `POLL_INTERVAL`; a missed reply is retried on the next turn. It therefore
+/// spends the interactive-control class, never more (an owner may be shorter
+/// than a class limit, not longer).
+const UPDATE_CALL_TIMEOUT_MS: u64 = rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
 const EPROTO: i32 = libc::EPROTO;
 /// True while no component can change an executable on the image volume.
 const IMAGE_VOLUME_IS_IMMUTABLE: bool = true;

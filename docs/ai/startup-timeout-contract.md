@@ -14,7 +14,9 @@ whose workers never started. A published required failure remains terminal.
 
 The interactive harness bounds startup and typed display recovery, but leaves a
 healthy ready session idle indefinitely. The display owner publishes
-`rustos-dvm-display: recovery v=1 generation=<n> attempt=<n> state=<starting|recovering|ready|failed> cause=<stage> errno=<n>`.
+`rustos-dvm-display: recovery v=1 generation=<n> attempt=<n> state=<starting|recovering|ready|failed> cause=<stage> errno=<n>`, optionally
+followed by `elapsed_ms=<n> frames=<n> sequence=<n>` (a bound `ready` record
+carries `frames` and `sequence`; see [DVM recovery](dvm-timeout-recovery.md)).
 Generation zero is pre-invitation and cannot be ready or override any bound
 session. A nonzero generation is the GUI pool invitation generation. The latest
 bound generation and attempt govern readiness; a pre-invitation terminal failure
@@ -30,7 +32,7 @@ publication. Nonblocking socket transfers recheck that deadline on every
 fragment and poll, so progress cannot remint the budget. A live established
 input stream remains idle without a deadline. Loader client cancellation is
 owned by the shared service runtime and is clipped to the original request
-remainder; an expired work lease is retired independently by loaderd/vfsd rather
+remainder and to the 100 ms interactive-control limit; an expired work lease is retired independently by loaderd/vfsd rather
 than creating another cleanup RPC budget. A successfully delivered terminal
 spawn response transfers PID custody even if its caller is next scheduled
 after expiry; silently discarding that identity would orphan the child.

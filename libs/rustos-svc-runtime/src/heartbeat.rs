@@ -19,6 +19,8 @@ const EINVAL:i32=22;
 const EAGAIN:i32=11;
 const EPROTO:i32=71;
 pub const INTERVAL_NS:u64=2_000_000_000;
+/// Supervisor health pulse: a control transaction, shorter than (never above)
+/// `IPC_BOOT_CONTROL_HARD_LIMIT_MS`. Runtimed reuses this constant.
 pub const CALL_LIMIT_MS:u64=250;
 
 pub struct Heartbeat {
@@ -213,5 +215,6 @@ mod tests{
         assert_eq!(h.sequence,0);
         assert_eq!(h.failures(),0);
         assert!(CALL_LIMIT_MS*1_000_000<INTERVAL_NS);
+        assert!(CALL_LIMIT_MS<=rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS);
     }
 }

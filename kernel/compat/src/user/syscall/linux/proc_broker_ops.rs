@@ -905,7 +905,15 @@ pub(in crate::user::syscall::linux) fn register_deferred_activation(
 }
 
 pub(super) fn syscall_linux_rustos_proc_activate_broker(args_ptr: u64) -> u64 {
-    if !current_process_can_load() {
+    // Rootd may exercise its own exact deferred grant without waiting on
+    // loaderd, which may itself be waiting for rootd's policy receiver.
+    let loader = current_process_can_load();
+    let supervisor = if loader {
+        None
+    } else {
+        ipc_ops::current_process_with_service_capability(ServiceCapability::RootSupervisor)
+    };
+    if !loader && supervisor.is_none() {
         return linux_errno(LINUX_EPERM);
     }
     let args: RustosProcActivateBrokerArgs = match read_user_struct_as(args_ptr) {
@@ -920,12 +928,19 @@ pub(super) fn syscall_linux_rustos_proc_activate_broker(args_ptr: u64) -> u64 {
     {
         return linux_errno(LINUX_EINVAL);
     }
+    if !activation_requester_allowed(loader, supervisor, args.requester_pid) {
+        return linux_errno(LINUX_EPERM);
+    }
     match activate_deferred(args.requester_pid, args.target_pid) {
         Ok(()) => 0,
         Err(errno) => linux_errno(errno),
     }
 }
 
+
+fn activation_requester_allowed(loader: bool, supervisor: Option<u64>, requester: u64) -> bool {
+    loader || supervisor == Some(requester)
+}
 
 /// Starts a process that was created suspended and registered with
 /// `register_deferred_activation`. `requester_pid` must be the creator and

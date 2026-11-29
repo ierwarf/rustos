@@ -152,6 +152,16 @@ The bootstrap mapping path is the bounded exception before the pager endpoint
 exists: it proves overlap from page tables and is not a second live allocation
 ledger.
 
+**Application execution memory.** The Job class binds the MM's execution policy
+before the process is published. An unbound MM defaults to strict W^X. Fork
+carries the same policy into the child MM. Application-owned pages may be both
+writable and executable; pager VMA admission for W+X additionally requires
+private anonymous backing. Shared/external mappings and service MMs retain W^X. Loaderd places the
+runtime-launched UI service into a strict child Job before constructing its MM,
+without moving it out of the loader's custody or quota subtree.
+The retired root carries no execution policy: its finalizer only walks ownership
+and must not publish or change mappings.
+
 Reservation and commitment are separate states of the same authority:
 
 - `Reserved` owns the interval and denies every access before fault dispatch;
@@ -528,9 +538,63 @@ afterward.
 Residual, deliberately not hidden: effects applied before a caller times out are
 not rolled back (a timed-out IPC has an unknown outcome, as everywhere else), and
 the policy reply is still validated by the caller after its effects. The
-file-private copy path still performs VFS reads while holding the guard; it is
-the eager contract that pager-backed file mappings replace, and a timed-out
-caller's close waits for that bounded read.
+file-private eager copy path still performs VFS reads while holding the guard;
+since the SLOW lane below, every such wait is bounded by the caller's remaining
+budget, so a timed-out caller's close waits at most until that budget's end.
+
+### File-backed `mmap`: SLOW lane, prepare -> validate -> commit
+
+**Implemented, not yet verified under KVM.** `syscalld` serves SHORT policy
+requests on its receive thread and never blocks that thread on vfsd/storaged.
+A file-backed `mmap` may wait on them (library demand fill, eager private copy,
+shared backing), so the kernel sends it as `LinuxSyscallOffloadFileMapRequest`
+(`abi/core.md`) over the queued transport (`ReplyAuthority::Detachable`) with
+the caller's absolute deadline, and syscalld runs it on the bounded SLOW lane
+(`services/syscalld/src/{slow_lane,file_map}.rs`). The Linux-visible `mmap`
+stays synchronous: the caller thread is blocked inside its own syscall either
+way.
+
+| Phase | Where | Waits | Effects | Outcome |
+| --- | --- | --- | --- | --- |
+| admit | receive thread, `file_map::dispatch` | never | none | `NotAccepted` if the lane (`FILE_MAP_EXECUTORS` = 4, 128 KiB stacks) is full |
+| PREPARE | executor, `MM_BROKER_OP_PREPARE_RESIDENT` | vfsd/storaged, each wait <= remaining deadline | shared library cache fill only | `Prepared`, `NotAccepted` (not a bound library range, fill declined), `ETIMEDOUT` |
+| COMMIT | executor, `mmap` + `MM_BROKER_FLAG_NO_STORAGE_WAIT` | none | VMA + PTEs, all-or-nothing | `Committed`, `NotAccepted` (`MM_BROKER_STATUS_NOT_RESIDENT`, no effect), or errno |
+
+- **Table:** the prepared state is the shared library residency of the object
+  (kernel `library_cache`, bounded by its own slots and budget) plus the
+  executor's own stack; there is no per-request record to leak. The lane is the
+  bounded table: `FILE_MAP_EXECUTORS` permits, refusal is typed and cheap, and
+  `LaneStats` (`dispatched`, `refused_saturated`, `refused_no_slot`,
+  `refused_spawn`, `high_water`) separates "lane too small" from "peer slow".
+- **Validation at COMMIT:** the ticket's process/MM generations (request lease,
+  above), the descriptor's library binding (`bound_library_object`: same open
+  description, same object, same length) and residency (`pin_range`) are checked
+  again with no storage wait. A mismatch or an eviction refuses *before any
+  effect* (`MM_BROKER_STATUS_NOT_RESIDENT`), so there is nothing to undo; the
+  executor re-prepares at most `FILE_MAP_REPREPARE_LIMIT` (2) times and then
+  commits with the waiting path. Every effect after the first PTE keeps the
+  existing exact undo (VMA withdrawal, `unmap_present_user_pages_at`).
+- **Undo is idempotent and exact.** Caller timeout, exit, exec and close all end
+  in the lease closing: it retires the ticket (no new effect) and waits for an
+  effect already begun. A reply that finds its capability retired is dropped
+  (`ReplyOutcome::CallerGone`); an executor killed with its process loses only
+  its stack. A mapping that was committed before the caller stopped waiting is
+  `Unknown` to that caller, as for every other timed-out service call.
+- **No new wait cycles:** vfsd never waits on syscalld (a process holding the
+  vfsd policy capability keeps the compact frame); the executors call vfsd, not
+  the reverse; permits are try-acquire only.
+- **Policy state:** the per-process `MmPolicyState` is *borrowed* by one
+  operation at a time (`services/syscalld/src/mm_table.rs`). A concurrent request
+  for the same pid is `NotAccepted` (retried by the kernel with 1..16 ms backoff,
+  mapped to `EAGAIN` when the budget ends). `exec`/`exit` while borrowed *retires*
+  the slot: the returning state is discarded, so a stale layout can never be
+  restored over a new image. Both transitions are idempotent.
+- **Not converted:** the eager private copy and the shared-file backing still
+  wait, but on the executor and under the process lease, bounded by the caller's
+  deadline; they have no prepare half because their bytes would have to be staged
+  outside the address space (a kernel-heap table that leaks if the caller dies).
+  `mprotect`, `munmap`, `brk`, anonymous and device mappings never wait on
+  storage and stay on the compact frame.
 
 `PagerAnonymousPolicyWire` carries what has moved: the fault-around run
 length, the per-process demand-paging ceiling, the demand-paging toggle, and

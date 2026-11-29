@@ -6,6 +6,154 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Ring 3 IPC integration: P/R/M/W/E and endpoint notification (2026-11-29)
+
+- Current contracts: [service concurrency](service-concurrency-contract.md),
+  [errno decisions and regressions](abi/ipc-errno-audit.md), and
+  [remaining IPC work](performance/ring3-ipc-audit.md). Procd detaches bounded
+  slow fork/exec; runtimed shares one bounded wait across IPC, accept and local
+  progress, including off-loop terminate. The endpoint notification is
+  owner-only and coalesced, carries no payload or reply, and cannot hide queued
+  requests. The pinned Wayland backend is under `vendor/wayland-backend/`.
+- File-backed mmap detaches from the policy receiver; ELF `PT_INTERP` storage
+  waits moved into prepare. Existing absolute deadlines now use `at(...)`.
+  Repeated mmap eviction can still use a waiting commit on the worker; PE
+  dependencies and legacy loader snapshot paths remain blocking. Ticket POLL
+  backoff is bounded by the original deadline but is not completion-driven.
+- Native `kill(pid <= 0)` still returns `ENOSYS` (including Chrome's group
+  signal). Implement group identity, selection and authorization as a feature;
+  keep selection and authorization with Ring 3 policy owners; do not translate
+  group signals into single-process requests or fake success.
+- Logs: `build/ring3-final/`. `cargo xtask check` and the 18-package host
+  suite passed (2,409 passed, three ignored); the final ingress errno edit
+  also passed all seven `runtimed` ingress tests. Single-model PR TLC for
+  `EndpointReceiverWakeup` passed (359,680 generated / 59,472 distinct /
+  depth 21); this is not a PR seal by itself. The first full TLC attempt hit
+  the 120 s profile wall cap while refreshing expired model caches; the retry
+  passed all 33 PR models. That gate still failed source conformance (old
+  pager witness name) and implementation mutation (four IPC witnesses plus a
+  stale runtimed test path). After repairing the witnesses, final PR gate
+  `formal-pr-postrepair.log` sealed the exact tree (45 artifacts, 1,587
+  source-conformance witnesses, 251/251 selected mutants, 0 warnings in
+  that lane). `check-postrepair.log` and all 29 procd tests passed. The
+  focused post-errno suite passed 575 compat, 109 IPC runtime and 179
+  runtimed tests.
+- Two 8-vCPU Chrome smoke boots of the same signed image ended with one
+  Wayland window, not two (exit 1); DVM and input readiness passed. Chrome
+  PID 233 hit a 5 s IPC deadline; the second run also logged crashpad
+  `sigaction` timeouts. The original records did not identify the exact op;
+  compat now logs failed procd calls with op/PID/TID. Do not treat this as a
+  fixed regression until guest acceptance passes. Logs and complete failure
+  snapshots are in `build/ring3-final/`. A third instrumented boot also failed
+  (one Wayland window, partial snapshot: IPC diagnostic row budget exceeded),
+  without a failed-procd line. Separately fixed a proved unstaffed SLOW queue
+  case: if first executor spawn fails, procd reclaims and refuses only jobs
+  that have not been taken, rather than waiting for another request. A
+  1-vCPU control using the prior instrumented image passed; the signed
+  post-repair 8-vCPU image passed (`kvm-chrome-postrepair.log`, input exercise,
+  both lifecycle-map markers, 1648×1164 Chrome pixel proof, 20 s hold, exit 0).
+  The test started before the concurrent PR seal completed; the seal now
+  matches the same source digest. Neither pass establishes the timeout's
+  root cause or a reliability rate. The instrumented SMP failure also
+  showed a syscalld thread-publication `EAGAIN` and transient MM policy
+  refusals; no causal chain to the missing Chrome window was proven.
+- No matched loaded Chrome input latency comparison or formal claim about
+  physical scanout. Previous smoke/pressure evidence below predates this batch.
+
+## Ring 3 IPC static audit (2026-11-29)
+
+- [Audit and remaining work](performance/ring3-ipc-audit.md) covers direct
+  service calls and indirect syscall/ioctl hops. This batch removed or isolated
+  work on activation, lifecycle drains, signal selection, input, VFS replay
+  ACKs, delegated device policy, and Wayland dispatch. No policy moved to
+  Ring 0. Logs are under `build/ring3-ipc-audit/`.
+- `cargo xtask check`, 1,686 targeted tests (two ignored), zero-trust boundary
+  checks, and performance source checks passed. Updated the independent
+  range-rewrite witness to inspect the policy-aware implementation and its
+  strict caller, not the old body location.
+- First 8-vCPU Chrome candidate timed out before producing the second
+  Wayland window. Multiple Chrome helper and other caller reply deadlines
+  expired around 8.69 s of guest uptime; `sigaction` and `pthread_sigmask`
+  are two confirmed affected operations. The log does not establish why
+  procd was late. Three subsequent builds passed Chrome pixel acceptance,
+  both lifecycle-map markers and a 25 s hold with input exercise enabled.
+  The latest was `kvm-chrome-final.log` (exit 0, 8 vCPU, 1648×1164).
+  Do not infer a timeout fix from successful retries.
+- Separate 8-vCPU UI run at 50% host CPU pressure failed `input=false`
+  despite no input drops/errors/slow reads in its profile windows. It
+  reported event gaps up to 79 ms and nonzero outstanding cursor/present
+  observations; that check cannot distinguish cadence wait from the time
+  the updated cursor became visible. Other readiness components passed.
+  No matched loaded Chrome latency data or PR formal seal.
+
+## Chrome Ring3 IPC latency (2026-11-29)
+
+- Archived the 16-vCPU interactive `asdf` run and follow-up KVM samples under
+  `build/chrome-ipc-diagnosis/`. Bound endpoints to their exact registrations:
+  after Chrome launch, `syscalld` (65665) logged 47, 44 and 14 ms total,
+  and `procd` (65857) logged nine calls at 10–37 ms. `netd`'s 205 ms sample
+  preceded Chrome launch; do not attribute it to the search. The slow logger
+  is rate-limited and has no caller/op fields. Timeout samples are sparse;
+  14 visible misses (1 ms deadlines) are not an exact count or proof of the
+  provider. PID 217 did record an exact receiver-wake refusal naming syscalld
+  (endpoint 65665, TID 22); the snapshot does not establish a lost wake or its
+  latency on any particular key.
+- Diagnostic gap: `call_linux_syscall_endpoint` assigns `send_ticks =
+  reply_ticks`; the `linux-syscall` slow log's `send_ms` is **the whole call**,
+  not a measured transmit phase. `service` can also report a rendezvous total
+  under `wait_ms`. Do not use either field to prove queueing or handler time.
+  Splitting request/receive/reply/return with Chrome PID/TID and the operation
+  is the next diagnostic batch; a timestamp without request identity is not
+  sufficient to join this to an input event.
+- Signed stock image KVM smoke, 8 vCPU / 6 GiB, standalone IPC benchmark,
+  20,000 `getuid -> syscalld` RTTs per run: idle `idle-retry` p50/p99/max
+  5.81/14.40/511.51 µs, pressure50 4.04/13.49/265.45 µs. Both emitted the
+  final KVM acceptance line and exited 0. The first idle boot hit a DVM
+  display hard watchdog before the benchmark (exit 1). No pressure effect is
+  claimed from these single observations. In the 16-vCPU interactive log the
+  startup IPC benchmark ran **before** Chrome launch (p50/p99/max
+  4.15/15.26/723.33 µs); it was not measured concurrently with search.
+
+## Chrome default V8 JIT (2026-11-29)
+
+- Local and remote `master` agreed at `239931e3` (PR #11). `1abc94f2`
+  already dropped `--js-flags=--jitless` from the Chrome launcher. The first
+  signed boot build stopped before KVM: the deferred MM retirement view did
+  not initialize the new `exec_memory_policy` field. It now leaves the field
+  unbound because the view only walks ownership, and `cargo xtask check` passed.
+- The first boot then reached the DVM but repeatedly failed `uiserver`'s
+  display-policy endpoint registration with `EPERM`. The authenticated runtime
+  launch was placed in a JIT-capable Job, which cannot own a named service.
+  Loaderd now creates a strict W^X child for the exact UI service image before
+  spawn, retaining the same Job ancestry, quotas and cleanup path.
+- The next 1-vCPU boot reached UI readiness and launched Chrome, but the
+  zygote re-exec received `EAGAIN` at loader stage begin and Chrome exited
+  with `Cannot communicate with zygote`. The loader client now retries only
+  an exact empty begin refusal, with bounded backoff and no deadline renewal;
+  ambiguous transport failures and terminal polls are not retried.
+- Local-only fixtures and logs are in `build/chrome-jit-kvm/`. The test changes
+  the Chrome startup URL to a local page and changes the window title only
+  after checking JavaScript and WebAssembly execution. QEMU slirp ran with
+  `restrict=on`. The 6 GiB, 8-vCPU (`default-8v-1795927345`) and 1-vCPU
+  (`default-1v-1795927422`) runs passed with no V8 flags: exact title
+  `Chrome JIT WASM PASS 1250825000`, a nonblank 1712×1248 Wayland buffer,
+  30 s hold and KVM exit 0. The renderer result hashes were stable after the
+  initial transition; this is not proof of sustained animation.
+- The earlier 1-vCPU candidate (`default-1v-1795927157`) hit a separate storage
+  IPC timeout while eagerly mapping `libhogweed.so.6` and exited; the same
+  signed image passed the retry. One failure and one successful retry do not
+  establish a 1-vCPU reliability rate or the storage timeout's root cause.
+- Neither `--jitless` control reached the local page. `jitless-8v-1795927497`
+  hit 30 s service IPC deadlines and then `#BP`; `jitless-8v-1795927714` saw
+  `mmap` return `EFAULT` for a `libglib-2.0.so.0` segment in a re-exec and the
+  browser exited before rendering. These two failure signatures do not isolate
+  a cause or establish a matched JIT/jitless comparison.
+- The unchanged `about:blank` launcher also passed (`stock-8v-1795927615`):
+  Chrome pixels, 30 s hold, KVM exit 0. The local manifest and signed image
+  were restored to that launcher after the control. Workspace check and 2,318
+  tests across MM, PS, compat, user ABI, loaderd and service runtime passed.
+  No PR seal, browser sandbox, Chrome GPU acceleration, WAN or soak result.
+
 ## Uiserver 1 ms CPU tail (2026-11-29)
 
 - Keep this criterion distinct from DVM completion: it is the admitted

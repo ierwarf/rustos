@@ -129,7 +129,9 @@ pub(super) fn deliver_pending_signals_if_needed_with_saved_mask(
     let Some(thread_state) = multitask::current_linux_thread_state() else {
         return false;
     };
-    if thread_state.pending_signals == 0 {
+    // A masked pending signal cannot pass the commit revalidation below.
+    // Keep it pending and do not round-trip to procd on every syscall return.
+    if thread_state.pending_signals & !thread_state.signal_mask == 0 {
         return false;
     }
     let mut request = new_procd_request(PROCD_OP_SELECT_SIGNAL);
@@ -712,5 +714,81 @@ mod sigreturn_rflags_tests {
         assert_eq!(out & (0x100 | 0x400 | 0x4000 | 0x3000 | 0x2_0000), 0);
         assert_eq!(out & 0x202, 0x202);
         assert_eq!(sigreturn_user_rflags(0x202, 0x1 | 0x40), 0x243);
+    }
+}
+
+/// A caller's absolute `CLOCK_MONOTONIC` end, carried from a SLOW syscalld
+/// request into every nested vfsd/storaged wait of the mapping broker. `0` is
+/// "no caller budget" (the class limit alone bounds the wait, as before).
+///
+/// A nested call may spend only what remains of the budget: it never restarts
+/// a fresh class timeout, so a request that waited behind a slow peer cannot
+/// outlive the caller that already gave up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CallerDeadline(u64);
+
+impl CallerDeadline {
+    pub(super) const NONE: Self = Self(0);
+
+    pub(super) const fn from_wire(deadline_ns: u64) -> Self {
+        Self(deadline_ns)
+    }
+
+    pub(super) const fn is_bounded(self) -> bool {
+        self.0 != 0
+    }
+
+    /// Whole milliseconds left at `now_ns`, rounded up so a sub-millisecond
+    /// remainder is still a bounded wait. `Ok(None)` is unbounded;
+    /// `Err(ETIMEDOUT)` means the budget is already spent.
+    pub(super) const fn remaining_ms_at(self, now_ns: u64) -> Result<Option<u64>, i64> {
+        if self.0 == 0 {
+            return Ok(None);
+        }
+        if now_ns >= self.0 {
+            return Err(LINUX_ETIMEDOUT);
+        }
+        Ok(Some((self.0 - now_ns).div_ceil(1_000_000)))
+    }
+
+    pub(super) fn remaining_ms(self) -> Result<Option<u64>, i64> {
+        self.remaining_ms_at(crate::arch::rtc::monotonic_nanos())
+    }
+
+    /// The wait one nested call may spend: its own class limit, or what is
+    /// left of the caller's budget when that is smaller.
+    pub(super) const fn cap_timeout_ms_at(self, class_ms: u64, now_ns: u64) -> Result<u64, i64> {
+        match self.remaining_ms_at(now_ns) {
+            Ok(Some(remaining)) => Ok(if remaining < class_ms { remaining } else { class_ms }),
+            Ok(None) => Ok(class_ms),
+            Err(errno) => Err(errno),
+        }
+    }
+
+    pub(super) fn cap_timeout_ms(self, class_ms: u64) -> Result<u64, i64> {
+        self.cap_timeout_ms_at(class_ms, crate::arch::rtc::monotonic_nanos())
+    }
+}
+
+#[cfg(test)]
+mod caller_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn a_nested_wait_spends_only_the_remaining_caller_budget() {
+        let deadline = CallerDeadline::from_wire(10_000_000_000);
+        // 4.5 s left: rounded up to whole milliseconds, below the class limit.
+        assert_eq!(deadline.remaining_ms_at(5_500_000_000), Ok(Some(4_500)));
+        assert_eq!(deadline.remaining_ms_at(9_999_999_001), Ok(Some(1)));
+        assert_eq!(deadline.cap_timeout_ms_at(30_000, 5_500_000_000), Ok(4_500));
+        // A class limit tighter than the remainder still wins.
+        assert_eq!(deadline.cap_timeout_ms_at(1_000, 5_500_000_000), Ok(1_000));
+        // A spent budget refuses before any peer is called.
+        assert_eq!(deadline.remaining_ms_at(10_000_000_000), Err(LINUX_ETIMEDOUT));
+        assert_eq!(deadline.cap_timeout_ms_at(30_000, 11_000_000_000), Err(LINUX_ETIMEDOUT));
+        // No wire deadline keeps the previous class-limit behavior.
+        assert_eq!(CallerDeadline::NONE.remaining_ms_at(u64::MAX), Ok(None));
+        assert_eq!(CallerDeadline::NONE.cap_timeout_ms_at(30_000, 1), Ok(30_000));
+        assert!(!CallerDeadline::NONE.is_bounded());
     }
 }

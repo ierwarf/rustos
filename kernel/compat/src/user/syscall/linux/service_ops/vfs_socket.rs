@@ -2473,7 +2473,7 @@ fn call_netd_socket_payload(snapshot: &super::vfs_meta::SocketSnapshot, fd: u64,
         return Err(LINUX_EINVAL);
     }
     let timeout = (status_flags & linux_abi::O_NONBLOCK != 0)
-        .then_some(rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS);
+        .then_some(super::vfs_meta::netd_nonblocking_stream_reply_limit_ms());
     let class = timeout.map_or(ipc_ops::ServiceIpcClass::BulkData, |_| super::ipc_helpers::deadline::netd_timeout_class(op));
     let mut request = new_netd_socket_request(
         op, token, super::vfs_meta::netd_deadline_after_class(class, timeout),
@@ -2482,17 +2482,14 @@ fn call_netd_socket_payload(snapshot: &super::vfs_meta::SocketSnapshot, fd: u64,
     request.status_flags = status_flags;
     populate_writev_socket_payload(&mut request, snapshot, payload)?;
     let response = if status_flags & linux_abi::O_NONBLOCK != 0 {
-        call_netd_ipc_request_with_timeout(&request, rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS)
-            .map_err(|errno| socket_writev_errno(errno, true))?
+        // Transport `ETIMEDOUT` is an Unknown outcome, never `EAGAIN`: netd
+        // still runs the queued write, so a retry would duplicate bytes.
+        call_netd_ipc_request_with_timeout(&request, super::vfs_meta::netd_nonblocking_stream_reply_limit_ms())?
     } else {
         call_netd_ipc_request(&request)?
     };
     if response.value > payload.len() as u64 { return Err(LINUX_EIO); }
     Ok(response.value)
-}
-
-fn socket_writev_errno(errno: i64, nonblocking: bool) -> i64 {
-    if nonblocking && errno == LINUX_ETIMEDOUT { LINUX_EAGAIN } else { errno }
 }
 
 fn socket_read_with_length(len: u64, read: impl FnOnce() -> u64) -> u64 {
@@ -2717,10 +2714,20 @@ mod datagram_regression_tests {
     use rustos_user_abi::syscall::netd_message;
 
     #[test]
-    fn nonblocking_writev_timeout_is_retryable_but_blocking_timeout_is_preserved() {
-        assert_eq!(socket_writev_errno(LINUX_ETIMEDOUT, true), LINUX_EAGAIN);
-        assert_eq!(socket_writev_errno(LINUX_ETIMEDOUT, false), LINUX_ETIMEDOUT);
-        assert_eq!(socket_writev_errno(LINUX_EIO, true), LINUX_EIO);
+    fn nonblocking_stream_write_waits_the_state_mutation_lease_not_the_100ms_rail() {
+        // A lost reply of a byte-moving call is Unknown (ETIMEDOUT). The
+        // nonblocking rail must therefore not be shorter than the blocking
+        // lease, and the call class must be the state-mutation class.
+        assert_eq!(
+            super::super::vfs_meta::netd_nonblocking_stream_reply_limit_ms(),
+            rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS
+        );
+        assert!(matches!(
+            super::super::ipc_helpers::deadline::netd_timeout_class(
+                SYSCALL_OFFLOAD_OP_LINUX_SENDTO
+            ),
+            ipc_ops::ServiceIpcClass::StateMutation
+        ));
     }
 
     #[test]

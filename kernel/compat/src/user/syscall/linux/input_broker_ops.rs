@@ -36,6 +36,57 @@ fn input_broker_abi_is_current(abi_version: u16) -> bool {
     abi_version == INPUTD_IPC_ABI_VERSION
 }
 
+/// Inputd calls this after comparing IPC sender stamps, before consuming data.
+/// A user who can address the endpoint cannot mint an input fd by forging
+/// wire bytes; a descriptor revoked before admission cannot authorize a read.
+pub(super) fn syscall_linux_rustos_input_read_check_broker(args_ptr: u64) -> u64 {
+    linux_unit_result((|| {
+        let request: InputdIpcRequest =
+            require_capability_and_read_args(ServiceCapability::InputPolicy, args_ptr)?;
+        if !valid_input_read_check(&request) {
+            return Err(LINUX_EINVAL);
+        }
+        if kernel_ps::api::snapshot::ipc_sender_ids_for_task(request.tid)
+            != Some((request.pid, request.tid))
+        {
+            return Err(LINUX_ESRCH);
+        }
+        let allowed = multitask::with_process_state_by_pid(request.pid, |state| {
+            let Some(entry) = state.handles().get_entry(request.fd) else { return false };
+            if !entry.rights().allows_read() {
+                return false;
+            }
+            match entry.handle() {
+                multitask::KernelHandle::Device(device)
+                    if device.device_id() == kernel_object::api::device::DeviceId::Input =>
+                {
+                    let access = match device.access_kind() {
+                        kernel_object::api::device::DeviceAccessKind::Native => INPUTD_ACCESS_NATIVE,
+                        kernel_object::api::device::DeviceAccessKind::Evdev => INPUTD_ACCESS_EVDEV,
+                    };
+                    access == request.access
+                }
+                multitask::KernelHandle::RemoteVfs(remote)
+                    if remote.kind() == multitask::RemoteVfsHandleKind::Device =>
+                    remote.device_access() == request.access,
+                _ => false,
+            }
+        });
+        if allowed == Some(true) { Ok(()) } else { Err(LINUX_EBADF) }
+    })())
+}
+
+fn valid_input_read_check(request: &InputdIpcRequest) -> bool {
+    input_broker_abi_is_current(request.version)
+        && request.op == INPUTD_IPC_OP_READ
+        && request.flags & !INPUTD_READ_FLAG_NONBLOCK == 0
+        && request.reserved0 == 0 && request.reserved1 == 0
+        && request.pid != 0 && request.tid != 0
+        && request.fd <= i32::MAX as u64
+        && matches!(request.access, INPUTD_ACCESS_NATIVE | INPUTD_ACCESS_EVDEV)
+        && (1..=INPUTD_READ_PAYLOAD_CAPACITY as u64).contains(&request.requested_len)
+}
+
 pub(super) fn syscall_linux_rustos_input_stats_broker(args_ptr: u64) -> u64 {
     linux_unit_result((|| {
         let args: InputStatsBrokerArgs =
@@ -192,6 +243,31 @@ pub(super) fn syscall_linux_rustos_input_wait_broker() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_check_admits_only_current_bounded_read_requests() {
+        let request = InputdIpcRequest {
+            version: INPUTD_IPC_ABI_VERSION,
+            op: INPUTD_IPC_OP_READ,
+            pid: 5,
+            tid: 7,
+            fd: 0,
+            access: INPUTD_ACCESS_NATIVE,
+            requested_len: 256,
+            ..InputdIpcRequest::default()
+        };
+        assert!(valid_input_read_check(&request));
+        for bad in [
+            InputdIpcRequest { access: 0, ..request },
+            InputdIpcRequest { op: INPUTD_IPC_OP_STATS, ..request },
+            InputdIpcRequest { flags: 2, ..request },
+            InputdIpcRequest { requested_len: INPUTD_READ_PAYLOAD_CAPACITY as u64 + 1, ..request },
+            InputdIpcRequest { tid: 0, ..request },
+            InputdIpcRequest { fd: u64::MAX, ..request },
+        ] {
+            assert!(!valid_input_read_check(&bad));
+        }
+    }
 
     #[test]
     fn input_brokers_reject_stale_wire_versions() {

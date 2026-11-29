@@ -126,7 +126,11 @@ The required sequence is:
 7. on resume, remove the waiter and deadline before interpreting the outcome;
 8. re-query and return ready, timeout, signal, revoke, or peer-exit.
 
-No provider may substitute polling for this sequence. A wake is a token
+No provider may substitute polling for this sequence. A Ring3 service's own
+waits on peers follow the [service concurrency
+contract](service-concurrency-contract.md): completion wakes the waiter, a
+wake means re-check state, and a timer exists only for retry backoff or
+deadline expiry. A wake is a token
 transition, not proof that the condition remains true. Infinite application
 waits still use finite provider calls and remain interruptible/revocable.
 

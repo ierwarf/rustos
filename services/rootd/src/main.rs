@@ -101,7 +101,7 @@ use rustos_user_abi::syscall::{
     IPC_SERVICE_NETD, IPC_SERVICE_PAGERD, IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD,
     IPC_SERVICE_SESSIOND, IPC_SERVICE_VFSD,
     LIFECYCLE_DRAIN_BROKER_ABI_VERSION, LIFECYCLE_DRAIN_MAX_EVENTS, LIFECYCLE_EVENT_EXIT,
-    LOADER_OP_ACTIVATE, LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_ARG_BYTES,
+    LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_ARG_BYTES,
     LOADER_SPAWN_ENV_BYTES, LOADER_SPAWN_EXEC_PATH_CAPACITY, LOADER_SPAWN_FLAG_DEFER_START,
     PRODUCT_MILESTONE_ROOT_CORE_READY, ROOTD_LEASE_STATE_EXITED, ROOTD_LEASE_STATE_FAILED,
     ROOTD_LEASE_STATE_RESTART_PENDING, ROOTD_LEASE_STATE_RUNNING,
@@ -669,7 +669,7 @@ fn spawn_initd_via_loaderd(
                 kernel_policy::bind(pid, leases[INITD_LEASE_INDEX].service_id);
                 leases[INITD_LEASE_INDEX].state = ROOTD_LEASE_STATE_RUNNING;
                 leases[INITD_LEASE_INDEX].exit_status = 0;
-                if activate_exec_via_loaderd(pid).is_ok() {
+                if activate_own_deferred_exec(pid).is_ok() {
                     debug_line(b"rootd: initd activated\n");
                     return;
                 }
@@ -3238,7 +3238,7 @@ fn restart_failed_leases(
                 lease.state = ROOTD_LEASE_STATE_RUNNING;
                 lease.exit_status = 0;
                 lease.readiness_polls_remaining = CORE_READINESS_POLL_MAX;
-                if deferred_start && activate_exec_via_loaderd(pid).is_err() {
+                if deferred_start && activate_own_deferred_exec(pid).is_err() {
                     cleanup_failed_restart_activation(lease, terminate_service_process)
                         .unwrap_or_else(|_| {
                             fail_closed(b"rootd: fatal failed-activation child cleanup rejected\n")
@@ -3713,8 +3713,7 @@ fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros: u64, job_
         return Err(22);
     }
     // SAFETY: INITD_LOADER_REQUEST is used only by the rootd supervisor thread, one
-    // call at a time (spawn and activate are never nested or run by the worker),
-    // so this exclusive reference cannot alias another live one.
+    // spawn at a time. The worker never touches this storage.
     let request = unsafe { &mut *INITD_LOADER_REQUEST.0.get() };
     *request = empty_loader_spawn_request();
     request.version = LOADER_REQUEST_ABI_VERSION;
@@ -3776,50 +3775,22 @@ fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros: u64, job_
     Ok(response.pid as u64)
 }
 
-fn activate_exec_via_loaderd(pid: u64) -> Result<(), i64> {
-    let endpoint = syscall1(SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, IPC_SERVICE_LOADERD);
-    if endpoint <= 0 {
-        return Err(if endpoint < 0 { -endpoint } else { 11 });
-    }
-    // SAFETY: INITD_LOADER_REQUEST is used only by the rootd supervisor thread, one
-    // call at a time (activate never overlaps a spawn), so no aliasing reference.
-    let request = unsafe { &mut *INITD_LOADER_REQUEST.0.get() };
-    *request = empty_loader_spawn_request();
-    request.version = LOADER_REQUEST_ABI_VERSION;
-    request.op = LOADER_OP_ACTIVATE;
+fn activate_own_deferred_exec(pid: u64) -> Result<(), i64> {
+    use rustos_user_abi::syscall::{
+        PROC_BROKER_ABI_VERSION, RustosProcActivateBrokerArgs, SYS_RUSTOS_PROC_ACTIVATE_BROKER,
+    };
     let requester_pid = syscall0(SYS_GETPID);
     if requester_pid <= 0 {
         return Err(22);
     }
-    request.requester_pid = requester_pid as u64;
-    request.target_pid = pid;
-
-    // SAFETY: INITD_LOADER_RESPONSE is used only by the supervisor thread, one call
-    // at a time; the IPC call below returns before it is read.
-    let response = unsafe { &mut *INITD_LOADER_RESPONSE.0.get() };
-    *response = empty_loader_spawn_response();
-    let result = syscall5(
-        SYS_RUSTOS_IPC_CALL,
-        endpoint as u64,
-        (request as *const LoaderSpawnRequest) as u64,
-        size_of::<LoaderSpawnRequest>() as u64,
-        (response as *mut LoaderSpawnResponse) as u64,
-        size_of::<LoaderSpawnResponse>() as u64,
-    );
-    if result < 0 {
-        return Err(-result);
-    }
-    if result as usize != size_of::<LoaderSpawnResponse>()
-        || response.version != LOADER_REQUEST_ABI_VERSION
-        || response.op != LOADER_OP_ACTIVATE
-        || response.pid != pid as i64
-    {
-        return Err(22);
-    }
-    if response.status != 0 {
-        return Err(response.status as i64);
-    }
-    Ok(())
+    let args = RustosProcActivateBrokerArgs {
+        abi_version: PROC_BROKER_ABI_VERSION,
+        requester_pid: requester_pid as u64,
+        target_pid: pid,
+        ..RustosProcActivateBrokerArgs::default()
+    };
+    let result = syscall1(SYS_RUSTOS_PROC_ACTIVATE_BROKER, &args as *const _ as u64);
+    if result == 0 { Ok(()) } else if result < 0 { Err(-result) } else { Err(5) }
 }
 
 fn debug_line(bytes: &[u8]) {

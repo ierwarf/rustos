@@ -22,16 +22,30 @@ use rustos_user_abi::syscall::{
 /// opened it and answers ESTALE for any other pid. The thread identity stays
 /// the sender's; only the pid names the client. vfsd accepts this split only for
 /// this read-only operation and only from the live syscalld owner.
-pub(crate) fn call_remote_vfs_file_identity(
+pub(super) fn call_remote_vfs_file_identity(
     remote_id: u64,
     client_pid: u64,
+    deadline: CallerDeadline,
 ) -> Result<VfsFileIdentityWire, i64> {
     let mut request = new_vfs_request(VFS_IPC_OP_FILE_IDENTITY);
     request.remote_id = remote_id;
     request.pid = client_pid;
-    let response = call_vfs_ipc_request(&request)?;
+    let response = call_vfs_ipc_request_within(&request, deadline)?;
     ensure_vfs_status(&response)?;
     decode_file_identity(&response.payload[..], response.payload_len as usize)
+}
+
+/// One vfsd round trip that spends no more than the caller's remaining budget.
+/// Without a caller deadline it is the established class-limited call.
+fn call_vfs_ipc_request_within(
+    request: &VfsIpcRequest,
+    deadline: CallerDeadline,
+) -> Result<alloc::boxed::Box<VfsIpcResponse>, i64> {
+    if !deadline.is_bounded() {
+        return call_vfs_ipc_request(request);
+    }
+    let class_ms = ipc_ops::ServiceIpcClass::BulkData.timeout_ms();
+    call_vfs_ipc_request_with_timeout(request, deadline.cap_timeout_ms(class_ms)?)
 }
 
 fn decode_file_identity(payload: &[u8], len: usize) -> Result<VfsFileIdentityWire, i64> {
@@ -73,11 +87,12 @@ mod file_identity_tests {
 /// syscalld's context, so without naming the client vfsd answers ESTALE (the
 /// description is funded to the client, not to syscalld); see
 /// `call_remote_vfs_file_identity` for the identity split.
-pub(crate) fn call_remote_vfs_read_bytes(
+pub(super) fn call_remote_vfs_read_bytes(
     remote_id: u64,
     client_pid: u64,
     offset: u64,
     len: usize,
+    deadline: CallerDeadline,
 ) -> Result<Vec<u8>, i64> {
     let mut bytes = Vec::new();
     while bytes.len() < len {
@@ -87,7 +102,7 @@ pub(crate) fn call_remote_vfs_read_bytes(
         request.pid = client_pid;
         request.arg0 = offset.saturating_add(bytes.len() as u64);
         request.arg1 = chunk_len as u64;
-        let response = call_vfs_ipc_request(&request).inspect_err(|errno| {
+        let response = call_vfs_ipc_request_within(&request, deadline).inspect_err(|errno| {
             nucleus_core::debug::write_debugcon_only_line(
                 alloc::format!(
                     "proc-commit: remote read rejected stage=vfs-transport remote_id={remote_id} offset={} len={chunk_len} errno={errno}",
@@ -153,15 +168,15 @@ static PROCD_LIFECYCLE_DRAIN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SYSCALLD_LIFECYCLE_DRAIN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static VFSD_LIFECYCLE_DRAIN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-#[cfg(all(target_os = "none", not(test)))]
+#[cfg(all(rustos_boot_image, not(test)))]
 const LIFECYCLE_NOTIFY_BACKING_ID: u64 = 0x4c49_4645_4e4f_5459;
-#[cfg(all(target_os = "none", not(test)))]
+#[cfg(all(rustos_boot_image, not(test)))]
 const LIFECYCLE_NOTIFY_SLOT_STRIDE: usize = 64;
 
-#[cfg(all(target_os = "none", not(test)))]
+#[cfg(all(rustos_boot_image, not(test)))]
 static LIFECYCLE_NOTIFY_FRAME_PHYS: spin::Once<Option<u64>> = spin::Once::new();
 
-#[cfg(all(target_os = "none", not(test)))]
+#[cfg(all(rustos_boot_image, not(test)))]
 fn lifecycle_notify_frame_phys() -> Option<u64> {
     *LIFECYCLE_NOTIFY_FRAME_PHYS.call_once(|| {
         let frame = kernel_mm::api::frame_capability::allocate_zeroed_frame()?;
@@ -178,9 +193,12 @@ fn lifecycle_notify_frame_phys() -> Option<u64> {
 }
 
 fn notify_lifecycle_consumer(consumer: LifecycleConsumer) {
-    #[cfg(all(target_os = "none", not(test)))]
+    #[cfg(all(rustos_boot_image, not(test)))]
     {
-        let Some(frame_phys) = lifecycle_notify_frame_phys() else {
+        // A producer may hold its queue lock or run on an exit path. Only
+        // the MAP_NOTIFY broker may allocate; a newly mapped reader always
+        // drains once and therefore covers earlier unnotified publications.
+        let Some(frame_phys) = LIFECYCLE_NOTIFY_FRAME_PHYS.get().copied().flatten() else {
             return;
         };
         let slot_virt = kernel_mm::api::virt::higher_half_addr(frame_phys)
@@ -191,17 +209,18 @@ fn notify_lifecycle_consumer(consumer: LifecycleConsumer) {
         let seq = unsafe { &*(slot_virt as *const core::sync::atomic::AtomicU64) };
         seq.fetch_add(1, Ordering::Release);
     }
-    #[cfg(not(all(target_os = "none", not(test))))]
+    #[cfg(not(all(rustos_boot_image, not(test))))]
     let _ = consumer;
 }
 
-#[cfg(all(target_os = "none", not(test)))]
+#[cfg(all(rustos_boot_image, not(test)))]
 pub(super) fn map_lifecycle_notify_for_consumer(
     consumer: LifecycleConsumer,
 ) -> Result<u64, i64> {
     use kernel_mm::api::PageTableFlags;
-    use x86_64::VirtAddr;
+    use x86_64::{VirtAddr, structures::paging::{PageSize, Size4KiB}};
 
+    let page_size = Size4KiB::SIZE;
     let frame_phys = lifecycle_notify_frame_phys().ok_or(LINUX_ENOMEM)?;
     let page_flags = PageTableFlags::PRESENT
         | PageTableFlags::USER_ACCESSIBLE
@@ -209,6 +228,9 @@ pub(super) fn map_lifecycle_notify_for_consumer(
     let Some(result) = multitask::with_current_user_process_state_mut(|_, abi, process_state| {
         if abi != crate::user::abi::UserAbi::Linux {
             return Err(LINUX_ENOSYS);
+        }
+        if !process_state.admit_mapping_records(1) {
+            return Err(LINUX_ENOMEM);
         }
         let start = {
             let (address_space, linux_process_state) =
@@ -220,11 +242,8 @@ pub(super) fn map_lifecycle_notify_for_consumer(
                 address_space,
                 state,
                 0,
-                kernel_mm::api::paging::PAGE_4KIB_U64,
+                page_size,
             )?;
-            if !process_state.admit_mapping_records(1) {
-                return Err(LINUX_ENOMEM);
-            }
             address_space
                 .map_private_file_cow_alias_at(
                     VirtAddr::new(start),
@@ -235,11 +254,11 @@ pub(super) fn map_lifecycle_notify_for_consumer(
                     LIFECYCLE_NOTIFY_BACKING_ID,
                 )
                 .map_err(address_space_error_to_linux_errno)?;
-            let end = start + kernel_mm::api::paging::PAGE_4KIB_U64;
+            let end = start + page_size;
             state.mmap_next = state.mmap_next.max(end);
             start
         };
-        process_state.set_mapping_cursor(start + kernel_mm::api::paging::PAGE_4KIB_U64);
+        process_state.set_mapping_cursor(start + page_size);
         Ok(start + ((consumer as usize) * LIFECYCLE_NOTIFY_SLOT_STRIDE) as u64)
     }) else {
         return Err(LINUX_ENOSYS);
@@ -247,7 +266,7 @@ pub(super) fn map_lifecycle_notify_for_consumer(
     result
 }
 
-#[cfg(not(all(target_os = "none", not(test))))]
+#[cfg(not(all(rustos_boot_image, not(test))))]
 pub(super) fn map_lifecycle_notify_for_consumer(
     _consumer: LifecycleConsumer,
 ) -> Result<u64, i64> {
@@ -399,6 +418,7 @@ pub(crate) fn record_thread_exit(pid: u64, tid: u64) {
         // The flag is only ever cleared by the drain, which takes this lock.
         PROCD_THREAD_EXIT_LOST.store(true, Ordering::Release);
     }
+    notify_lifecycle_consumer(LifecycleConsumer::ProcessPolicy);
 }
 
 /// Appends as many queued thread exits as fit in `room`, then the loss marker

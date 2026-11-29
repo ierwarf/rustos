@@ -30,6 +30,8 @@ pub(super) mod deadline;
 mod diagnostics;
 #[path = "ipc_helpers/netd_socket_reply.rs"]
 mod netd_socket_reply;
+#[path = "ipc_helpers/procd_call.rs"]
+mod procd_call;
 pub use bootstrap_spawn::syscall_linux_loader_spawn_exec;
 use netd_socket_reply::{
     call_netd_socket_ipc_request_impl, netd_reply_uses_prepared_socket,
@@ -39,11 +41,8 @@ use netd_socket_reply::{
     install_prepared_netd_socket_response, prepared_netd_socket_response_matches,
 };
 
-// A readiness probe cannot consume an event: it only transfers authenticated
-// ingress into inputd's policy queue. Bound that safe, idempotent operation so
-// a wedged inputd cannot freeze uiserver's input loop for the generic service
-// IPC deadline. Stateful authorize/read calls retain their completion wait
-// until the ABI carries a cancellable authorization lease.
+// One extra storage slot preserves replay ownership while the foreground
+// fills ordinary admission capacity with confirmed visibility ACKs.
 const PENDING_VFS_MUTATION_CAPACITY: usize = 32 * 1024;
 const PENDING_VFS_MUTATION_STORAGE_CAPACITY: usize = PENDING_VFS_MUTATION_CAPACITY + 1;
 const PENDING_VFS_PAYLOAD_CAPACITY: usize = 64;
@@ -94,7 +93,9 @@ struct PendingVfsMutation {
 }
 
 const VFS_CURSOR_GATE_SLOTS: usize = 64;
-const VFS_CURSOR_GATE_WAIT_MS: u64 = 5_000;
+/// A cursor gate wait is a state-mutation transaction wait (`IPC_STATE_MUTATION_HARD_LIMIT_MS`);
+/// expiry reports `ETIMEDOUT`, never `EBUSY`.
+const VFS_CURSOR_GATE_WAIT_MS: u64 = rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS;
 
 enum VfsCursorClaim {
     Claimed,
@@ -272,8 +273,16 @@ pub fn procd_exec(
     envp_ptr: u64,
     flags: u64,
 ) -> u64 {
-    if op == PROCD_OP_EXECVEAT && (flags != 0 || !is_linux_at_fdcwd(dirfd)) {
-        return linux_errno(LINUX_ENOSYS);
+    let flags = flags as u32; // Linux declares the execveat argument as int.
+    if op == PROCD_OP_EXECVEAT {
+        let known = (linux_abi::AT_SYMLINK_NOFOLLOW | linux_abi::AT_EMPTY_PATH) as u32;
+        if flags & !known != 0 {
+            return linux_errno(LINUX_EINVAL);
+        }
+        if flags != 0 || !is_linux_at_fdcwd(dirfd) {
+            // Preserve glibc's fexecve fallback for recognized, unsupported flags.
+            return linux_errno(LINUX_ENOSYS);
+        }
     }
     let raw_exec_path = match copy_current_user_path(path_ptr, PROCD_PATH_CAPACITY) {
         Ok(path) => path,
@@ -293,7 +302,7 @@ pub fn procd_exec(
     };
     let mut request = new_procd_request(op);
     request.dirfd = (linux_abi::AT_FDCWD as i64) as u64;
-    request.flags = flags as u32;
+    request.flags = flags;
     if exec_path.len() > request.path.len() {
         return linux_errno(LINUX_EINVAL);
     }
@@ -458,15 +467,12 @@ pub fn new_procd_request(op: u16) -> alloc::boxed::Box<ProcdIpcRequest> {
     request
 }
 
+/// One procd call. A `NotAccepted` refusal (procd's SLOW queue full, or the
+/// caller's parent still mid-fork) is retried inside the call's one absolute
+/// deadline; see `procd_call`. SLOW operations use detachable reply authority.
 pub fn call_procd(request: &ProcdIpcRequest) -> Result<alloc::boxed::Box<ProcdIpcResponse>, i64> {
     let start_ticks = crate::arch::rtc::ticks();
-    let response: alloc::boxed::Box<ProcdIpcResponse> = call_fixed_service_rpc_boxed(
-        IPC_SERVICE_PROCD,
-        request,
-        ipc_ops::ServiceIpcClass::BootControl,
-        None,
-    )?;
-    validate_procd_response_envelope(request.op, &response)?;
+    let response = procd_call::call_procd_impl(request)?;
     diagnostics::log_slow_service_call(
         "procd",
         request.op,
@@ -972,7 +978,12 @@ fn call_vfs_ipc_request_impl(
     let service_class = vfs_request_service_class(request);
     let control_timeout_ms = matches!(service_class, ipc_ops::ServiceIpcClass::StateMutation)
         .then_some(rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS);
-    let total_timeout_ms = timeout_ms.or(control_timeout_ms).or(replay_safe_request.then_some(30_000));
+    // A replay-safe request that is neither a state mutation nor explicitly
+    // bounded spends its own class limit (`BulkData`,
+    // `IPC_BULK_DATA_HARD_LIMIT_MS`); there is no unclassified literal.
+    let total_timeout_ms = timeout_ms
+        .or(control_timeout_ms)
+        .or(replay_safe_request.then_some(service_class.timeout_ms()));
     let attempts = if replay_safe_request { 3 } else { 1 };
     let mut response = None;
     let mut last_errno = LINUX_ETIMEDOUT;
@@ -1081,8 +1092,15 @@ fn vfs_checkpoint_ack_required(request: &VfsIpcRequest) -> bool {
 
 fn acknowledge_vfs_checkpoint_mutation(original: &VfsIpcRequest) -> Result<(), i64> {
     let ack = vfs_checkpoint_ack_request(original);
-    // A visibility ACK mutates checkpoint custody. Give it one complete
-    // state-mutation lease, never an interactive or readiness-query rail.
+    let pending = PendingVfsMutation::capture_ack(original, &ack)?;
+    // The mutation is already confirmed; the ACK only releases replay
+    // custody. Hand it off to the ordered maintenance queue on the common
+    // path rather than making the successful caller wait on compaction.
+    if enqueue_captured_vfs_mutation(pending).is_ok() {
+        return Ok(());
+    }
+    // Keep the previous synchronous settlement path under queue pressure.
+    // A visibility ACK mutates custody and requires a state-mutation lease.
     let err = match ipc_ops::call_service_endpoint_with_class_deadline(
         IPC_SERVICE_VFSD,
         as_bytes(ack.as_ref()),
@@ -1095,7 +1113,7 @@ fn acknowledge_vfs_checkpoint_mutation(original: &VfsIpcRequest) -> Result<(), i
         },
         Err(errno) => errno,
     };
-    enqueue_captured_vfs_mutation(PendingVfsMutation::capture_ack(original, &ack)?)?;
+    enqueue_captured_vfs_mutation(pending)?;
     Err(err)
 }
 
@@ -1229,6 +1247,8 @@ fn enqueue_captured_vfs_mutation(pending: PendingVfsMutation) -> Result<(), i64>
     }
     let admitted = queue.push(pending);
     assert!(admitted, "vfs mutation admission capacity must be reserved");
+    drop(queue);
+    multitask::kick_service_cleanup();
     Ok(())
 }
 
@@ -1237,8 +1257,8 @@ pub(super) fn service_deferred_vfs_mutations() -> usize {
 }
 
 fn drain_pending_vfs_mutations() -> usize {
-    // This path is owned by the dedicated nucleus housekeeping task, not a
-    // foreground syscall tail. Keep one transaction per yielded turn, but
+    // This path is owned by the dedicated Ring 3 service-cleanup task, not
+    // a foreground syscall tail. Keep one transaction per yielded turn, but
     // give that transaction the normal bounded control deadline. A 1 ms
     // cancel/retry loop was shorter than an SMP service round-trip: vfsd then
     // consumed an endless stream of already-revoked replies and starved boot.
@@ -1358,7 +1378,7 @@ pub fn read_input_device_via_inputd(
         if user_len == 0 {
             return Ok(0);
         }
-        let mut request = new_inputd_request(INPUTD_IPC_OP_AUTHORIZE_READ, inputd_access);
+        let mut request = new_inputd_request(INPUTD_IPC_OP_READ, inputd_access);
         request.flags = ((status_flags & linux_abi::O_NONBLOCK != 0) as u32)
             * INPUTD_READ_FLAG_NONBLOCK;
         request.fd = fd;
@@ -1367,19 +1387,11 @@ pub fn read_input_device_via_inputd(
         // The difference is measured, not stylistic: mapping it made the reader
         // treat "inputd did not answer" as "nothing to read", so it returned
         // immediately to an epoll that reports ready from inputd's published state
-        // and issued the next pair of requests. Ten abandoned request pairs per
-        // second is exactly the load a service that already missed its deadline
-        // cannot recover from, and the run that carried the mapping never reached
-        // WayClick's first frame at all. Without it the same build held 54
-        // consecutive one-second windows at 410-428 Hz. `ETIMEDOUT` reaching the
-        // reader is what keeps the retry rate tied to the service's actual pace.
-        call_inputd_ipc_request(&request)?;
-        request.op = INPUTD_IPC_OP_READ;
+        // and issues another non-idempotent read. Preserve timeout separately
+        // from a validated empty data reply.
         let response = call_inputd_read_request(&request)?;
-        if response.payload_len as u64 > request.requested_len {
-            return Err(LINUX_EINVAL);
-        }
-        let read = response.payload_len as usize;
+        let payload = decode_inputd_read(&request, &response)?;
+        let read = payload.len();
         if read == 0 {
             return if status_flags & linux_abi::O_NONBLOCK != 0 {
                 Err(LINUX_EAGAIN)
@@ -1390,7 +1402,7 @@ pub fn read_input_device_via_inputd(
         if user_ptr.checked_add(read as u64).is_none() {
             return Err(LINUX_EINVAL);
         }
-        write_user_bytes_as(user_ptr, &response.payload[..read])?;
+        write_user_bytes_as(user_ptr, payload)?;
         Ok(read as u64)
     })())
 }
@@ -1424,15 +1436,6 @@ fn call_inputd_ipc_request_fixed(
         },
     )
     .map(|boxed| *boxed)
-}
-
-fn call_inputd_ipc_request(request: &InputdIpcRequest) -> Result<InputdIpcResponse, i64> {
-    let response =
-        call_inputd_ipc_request_fixed(request, ipc_ops::ServiceIpcClass::InteractiveControl, None)?;
-    if response.approved_len == 0 || response.approved_len > request.requested_len {
-        return Err(LINUX_EINVAL);
-    }
-    Ok(response)
 }
 
 pub fn input_device_readiness_for_access_with_timeout(
@@ -2234,9 +2237,7 @@ fn apply_devmgrd_ioctl_payload(
     }
 }
 
-pub fn call_inputd_read_request(
-    request: &InputdIpcRequest,
-) -> Result<alloc::boxed::Box<InputdReadResponse>, i64> {
+fn call_inputd_read_request(request: &InputdIpcRequest) -> Result<Vec<u8>, i64> {
     // A nonblocking read cannot legitimately need the bulk-data rail. Its
     // contract is to answer now or report that there is nothing, so a caller
     // that waits 30 seconds for one is not waiting on data - it is waiting on a
@@ -2249,36 +2250,30 @@ pub fn call_inputd_read_request(
     // read_attempts=507 completed_reads=506" - and the compositor teardown that
     // followed ended the FPS proof at ten windows.
     //
-    // A blocking read keeps the bulk rail. Its completion wait is genuinely
-    // open-ended, and cancelling one mid-authorization is what the cancellable
-    // authorization lease this file already notes has to land first.
-    let nonblocking = request.flags & INPUTD_READ_FLAG_NONBLOCK != 0;
-    let (class, detail) = if nonblocking {
-        (ipc_ops::ServiceIpcClass::InteractiveControl, Some("nonblock"))
+    // Preserve the existing blocking-read budget. Neither path retries a
+    // consumed read on transport failure.
+    let class = if request.flags & INPUTD_READ_FLAG_NONBLOCK != 0 {
+        ipc_ops::ServiceIpcClass::InteractiveControl
     } else {
-        (ipc_ops::ServiceIpcClass::BulkData, Some("blocking"))
+        ipc_ops::ServiceIpcClass::BulkData
     };
-    call_checked_service_rpc_boxed::<InputdIpcRequest, InputdReadResponse>(
-        "inputd",
-        IPC_SERVICE_INPUTD,
-        request.op,
-        request.pid,
-        request.tid,
-        request,
-        class,
-        None,
-        true,
-        detail,
-        |response: &InputdReadResponse| {
-            validate_inputd_header(response.version, response.op, response.flags, request.op)?;
-            if response.reserved0 != 0
-                || response.payload_len as usize > INPUTD_READ_PAYLOAD_CAPACITY
-            {
-                return Err(LINUX_EINVAL);
-            }
-            Ok(response.status)
-        },
-    )
+    ipc_ops::call_service_endpoint_with_class(IPC_SERVICE_INPUTD, as_bytes(request), class)
+}
+
+fn decode_inputd_read<'a>(request: &InputdIpcRequest, bytes: &'a [u8]) -> LinuxResult<&'a [u8]> {
+    use rustos_user_abi::syscall::INPUTD_READ_HEADER_BYTES;
+    let (head, payload) = bytes.split_at_checked(INPUTD_READ_HEADER_BYTES).ok_or(LINUX_EINVAL)?;
+    let header = read_unaligned::<InputdReadHeader>(head);
+    validate_inputd_header(header.version, header.op, header.flags, request.op)?;
+    if payload.len() != header.payload_len as usize
+        || payload.len() > INPUTD_READ_PAYLOAD_CAPACITY
+        || payload.len() as u64 > request.requested_len
+        || header.status != 0 && !payload.is_empty()
+    {
+        return Err(LINUX_EINVAL);
+    }
+    check_ipc_status(header.status)?;
+    Ok(payload)
 }
 
 pub fn call_netd_ipc_request(

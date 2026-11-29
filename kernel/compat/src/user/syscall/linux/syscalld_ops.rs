@@ -19,8 +19,43 @@ use super::*;
 use rustos_user_abi::syscall::{
     CPU_TOPOLOGY_MAX_LOGICAL_CPUS, CPU_TOPOLOGY_OBSERVATION_ABI_VERSION,
     LinuxSyscallOffloadFastMemRequest, LinuxSyscallOffloadFastRequest,
-    LinuxSyscallOffloadFastResponse,
+    LinuxSyscallOffloadFastResponse, LinuxSyscallOffloadFileMapRequest,
+    SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED,
 };
+
+/// Internal marker for syscalld's typed `NotAccepted` refusal. It is outside the
+/// Linux errno range on purpose: it can never reach a guest, and every caller
+/// either retries it inside its deadline or maps it to `EAGAIN`.
+const NOT_ACCEPTED: i64 = SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED as i64;
+/// First and largest pause between `NotAccepted` retries (doubling).
+const NOT_ACCEPTED_BACKOFF_FIRST_MS: u64 = 1;
+const NOT_ACCEPTED_BACKOFF_MAX_MS: u64 = 16;
+/// How much earlier than the kernel's own reply timeout syscalld is told to
+/// stop, so a slow peer is answered with a typed `ETIMEDOUT` by syscalld rather
+/// than by the kernel cancelling the reply.
+const FILE_MAP_REPLY_MARGIN_MS: u64 = 250;
+
+/// Total wait a retried request may spend before the guest sees `EAGAIN`: the
+/// same class limit a single call has.
+fn not_accepted_retry_budget_end_ns(now_ns: u64) -> u64 {
+    now_ns.saturating_add(
+        rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS.saturating_mul(1_000_000),
+    )
+}
+
+/// What to do after a `NotAccepted` refusal at `now_ns` with budget ending at
+/// `end_ns`: the next pause, or give up. Pure so the policy is unit-testable.
+fn not_accepted_backoff_ms(attempt: u32, now_ns: u64, end_ns: u64) -> Option<u64> {
+    let remaining_ms = end_ns.checked_sub(now_ns)? / 1_000_000;
+    if remaining_ms == 0 {
+        return None;
+    }
+    let pause = NOT_ACCEPTED_BACKOFF_FIRST_MS
+        .checked_shl(attempt.min(8))
+        .unwrap_or(NOT_ACCEPTED_BACKOFF_MAX_MS)
+        .min(NOT_ACCEPTED_BACKOFF_MAX_MS);
+    Some(pause.min(remaining_ms))
+}
 
 pub(crate) fn call_syscalld_raw(request: &[u8]) -> Result<Vec<u8>, i64> {
     ipc_ops::call_linux_syscall_endpoint(request)
@@ -238,11 +273,35 @@ fn call_syscalld_fast_rpc<Req>(
     op: u16,
     request: &Req,
 ) -> Result<LinuxSyscallOffloadFastResponse, i64> {
+    match call_syscalld_fast_rpc_typed(op, request) {
+        Err(NOT_ACCEPTED) => Err(LINUX_EAGAIN),
+        other => other,
+    }
+}
+
+/// As `call_syscalld_fast_rpc`, but syscalld's typed `NotAccepted` refusal is
+/// returned as the internal `NOT_ACCEPTED` marker for a caller that retries it.
+fn call_syscalld_fast_rpc_typed<Req>(
+    op: u16,
+    request: &Req,
+) -> Result<LinuxSyscallOffloadFastResponse, i64> {
     let (received, bytes) = ipc_ops::call_linux_syscall_fast_endpoint(
         as_bytes(request),
         size_of::<LinuxSyscallOffloadFastResponse>(),
     )?;
     let response = decode_fixed_response::<LinuxSyscallOffloadFastResponse>(&bytes[..received])?;
+    validate_fast_response_envelope(op, &response)?;
+    if response.status == SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED {
+        return Err(NOT_ACCEPTED);
+    }
+    check_ipc_status(response.status)?;
+    Ok(response)
+}
+
+fn validate_fast_response_envelope(
+    op: u16,
+    response: &LinuxSyscallOffloadFastResponse,
+) -> Result<(), i64> {
     if response.version != SYSCALL_OFFLOAD_ABI_VERSION
         || response.op != op
         || response.reserved0 != 0
@@ -250,8 +309,7 @@ fn call_syscalld_fast_rpc<Req>(
     {
         return Err(LINUX_EINVAL);
     }
-    check_ipc_status(response.status)?;
-    Ok(response)
+    Ok(())
 }
 
 /// Address-space operations over the compact frame (see
@@ -291,7 +349,104 @@ pub(super) fn call_syscalld_fast_mem(
         offset,
         ticket: lease.ticket(),
     };
-    call_syscalld_fast_rpc(op, &request)
+    // The same-process lease inside syscalld can be held by a sibling thread's
+    // mapping. That is a typed `NotAccepted` with no effect, retried here with
+    // bounded backoff inside the call's own budget; it never reaches the guest
+    // as a protocol error.
+    let end_ns = not_accepted_retry_budget_end_ns(crate::arch::rtc::monotonic_nanos());
+    let mut attempt = 0_u32;
+    loop {
+        match call_syscalld_fast_rpc_typed(op, &request) {
+            Err(NOT_ACCEPTED) => {
+                let Some(pause) =
+                    not_accepted_backoff_ms(attempt, crate::arch::rtc::monotonic_nanos(), end_ns)
+                else {
+                    return Err(LINUX_EAGAIN);
+                };
+                crate::arch::rtc::sleep(pause);
+                attempt = attempt.saturating_add(1);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// File-backed `mmap`: the deadline-bearing frame that syscalld hands to a SLOW
+/// executor, so a vfsd/storaged wait never occupies its policy receive thread.
+///
+/// The call stays synchronous for the application. The request lease is opened
+/// around the whole call exactly as for the compact frame: a timed-out, exited
+/// or exec'd caller closes it, after which a late executor's broker calls are
+/// refused, so no mapping lands after the caller stopped waiting. The frame goes
+/// over the queued transport (`call_syscalld_raw`), the one a detached reply
+/// requires.
+///
+/// `NotAccepted` (the lane is full or the process lease is busy) is retried with
+/// bounded backoff and a fresh lease inside the same budget: nothing was
+/// prepared, so there is nothing to undo.
+pub(super) fn call_syscalld_file_map(
+    addr: u64,
+    len: u64,
+    prot: u32,
+    flags: u64,
+    fd: u64,
+    offset: u64,
+) -> Result<LinuxSyscallOffloadFastResponse, i64> {
+    let snapshot = multitask::current_user_snapshot().ok_or(LINUX_EINVAL)?;
+    let (_, identity) = multitask::current_user_ipc_identity().ok_or(LINUX_EINVAL)?;
+    let start_ns = crate::arch::rtc::monotonic_nanos();
+    let end_ns = not_accepted_retry_budget_end_ns(start_ns);
+    let reply_by_ns = end_ns.saturating_sub(FILE_MAP_REPLY_MARGIN_MS * 1_000_000);
+    let mut attempt = 0_u32;
+    loop {
+        let lease = super::mm_request_lease::RequestLease::open(super::mm_request_lease::MmTarget {
+            pid: snapshot.process_id(),
+            process_generation: identity.process_generation(),
+            mm_generation: identity.mm_generation(),
+        })
+        .ok_or(LINUX_EAGAIN)?;
+        let request = LinuxSyscallOffloadFileMapRequest {
+            map: LinuxSyscallOffloadFastMemRequest {
+                version: SYSCALL_OFFLOAD_ABI_VERSION,
+                op: SYSCALL_OFFLOAD_OP_LINUX_MMAP,
+                prot,
+                pid: snapshot.process_id(),
+                tid: snapshot.thread_id(),
+                addr,
+                len,
+                flags,
+                fd,
+                offset,
+                ticket: lease.ticket(),
+            },
+            deadline_ns: reply_by_ns,
+            reserved: 0,
+        };
+        let outcome = call_syscalld_raw(as_bytes(&request)).and_then(|bytes| {
+            let response = decode_fixed_response::<LinuxSyscallOffloadFastResponse>(&bytes)?;
+            validate_fast_response_envelope(SYSCALL_OFFLOAD_OP_LINUX_MMAP, &response)?;
+            if response.status == SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED {
+                return Err(NOT_ACCEPTED);
+            }
+            check_ipc_status(response.status)?;
+            Ok(response)
+        });
+        // Closing the lease waits for any in-flight broker call of this
+        // attempt, so a retry or a return never overlaps a late apply.
+        drop(lease);
+        match outcome {
+            Err(NOT_ACCEPTED) => {
+                let Some(pause) =
+                    not_accepted_backoff_ms(attempt, crate::arch::rtc::monotonic_nanos(), reply_by_ns)
+                else {
+                    return Err(LINUX_EAGAIN);
+                };
+                crate::arch::rtc::sleep(pause);
+                attempt = attempt.saturating_add(1);
+            }
+            other => return other,
+        }
+    }
 }
 
 fn call_syscalld_fast_id(op: u16) -> Result<LinuxSyscallOffloadFastResponse, i64> {
@@ -887,5 +1042,48 @@ mod tests {
             syscall_linux_wait4(-2, 0, 0, 0),
             linux_errno(LINUX_EINVAL)
         );
+    }
+}
+
+#[cfg(test)]
+mod not_accepted_retry_tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_marker_can_never_be_a_guest_visible_errno() {
+        assert!(NOT_ACCEPTED > 4095, "outside the Linux errno range");
+        // A caller that forgets to retry sees a protocol error, never a success
+        // value: `check_ipc_status` rejects every status outside the errno range.
+        assert!(check_ipc_status(SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED).is_err());
+        assert_ne!(
+            check_ipc_status(SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED),
+            Err(NOT_ACCEPTED),
+            "the marker is never produced by the generic status check"
+        );
+    }
+
+    #[test]
+    fn backoff_doubles_to_a_cap_and_never_outlives_the_budget() {
+        let end = 1_000_000_000;
+        let pauses: alloc::vec::Vec<_> =
+            (0..7).map(|attempt| not_accepted_backoff_ms(attempt, 0, end).unwrap()).collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 16, 16]);
+        // The last pause is clipped to what remains; a spent budget gives up.
+        assert_eq!(not_accepted_backoff_ms(5, end - 3_000_000, end), Some(3));
+        assert_eq!(not_accepted_backoff_ms(0, end - 500_000, end), None);
+        assert_eq!(not_accepted_backoff_ms(0, end, end), None);
+        assert_eq!(not_accepted_backoff_ms(0, end + 1, end), None);
+        // A huge attempt count saturates instead of overflowing the shift.
+        assert_eq!(not_accepted_backoff_ms(u32::MAX, 0, end), Some(16));
+    }
+
+    #[test]
+    fn the_file_map_reply_deadline_leaves_the_kernel_timeout_margin() {
+        let budget = not_accepted_retry_budget_end_ns(0);
+        assert_eq!(
+            budget,
+            rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS * 1_000_000
+        );
+        assert!(FILE_MAP_REPLY_MARGIN_MS * 1_000_000 < budget);
     }
 }

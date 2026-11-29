@@ -1260,8 +1260,7 @@ pub(super) fn netd_socket_write_bytes(
         return Ok(0);
     }
     let nonblocking = snapshot.status_flags & linux_abi::O_NONBLOCK != 0;
-    let timeout = nonblocking
-        .then_some(rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS);
+    let timeout = nonblocking.then_some(netd_nonblocking_stream_reply_limit_ms());
     let class = timeout.map_or(ipc_ops::ServiceIpcClass::BulkData, |_| {
         super::ipc_helpers::deadline::netd_timeout_class(SYSCALL_OFFLOAD_OP_LINUX_SENDTO)
     });
@@ -1296,12 +1295,12 @@ pub(super) fn netd_socket_write_bytes(
         request.payload_len = chunk.len() as u32;
         chunk
     };
+    // A transport `ETIMEDOUT` here is an `Unknown` outcome: netd still runs the
+    // queued send, so reporting `EAGAIN` would invite a duplicate send. Only
+    // netd's own delivered `EAGAIN` (socket buffer full, nothing accepted) is
+    // the retryable refusal.
     let response = if nonblocking {
-        call_netd_ipc_request_with_timeout(
-            &request,
-            rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS,
-        )
-        .map_err(|errno| if errno == LINUX_ETIMEDOUT { LINUX_EAGAIN } else { errno })?
+        call_netd_ipc_request_with_timeout(&request, netd_nonblocking_stream_reply_limit_ms())?
     } else {
         call_netd_ipc_request(&request)?
     };
@@ -1364,11 +1363,10 @@ fn syscall_linux_net6_once(
     let timeout_ms = if creates_socket {
         Some(timeout_ms.unwrap_or(rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS))
     } else if nonblocking_bound {
-        Some(if socket_op_moves_stream_bytes(op) {
-            rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS
-        } else {
-            rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS
-        })
+        // `socket_op_honours_nonblock` admits only byte-moving ops, so the
+        // nonblocking rail is always the stream lease.
+        debug_assert!(socket_op_moves_stream_bytes(op));
+        Some(netd_nonblocking_stream_reply_limit_ms())
     } else {
         timeout_ms
     };
@@ -1383,24 +1381,10 @@ fn syscall_linux_net6_once(
     linux_result((|| {
         populate_netd_request_payload(&mut request, socket_snapshot.as_ref())?;
         let response = match timeout_ms {
-            Some(timeout_ms) => call_netd_ipc_request_with_timeout(&request, timeout_ms),
-            None => call_netd_ipc_request(&request),
-        }
-        .map_err(|errno| {
-            if nonblocking_bound && errno == LINUX_ETIMEDOUT {
-                LINUX_EAGAIN
-            } else {
-                errno
-            }
-        })?;
-        consume_netd_response_payload(&request, &response, socket_snapshot.as_ref())
-            .map_err(|errno| {
-                if nonblocking_bound && errno == LINUX_ETIMEDOUT {
-                    LINUX_EAGAIN
-                } else {
-                    errno
-                }
-            })?;
+            Some(timeout_ms) => call_netd_ipc_request_with_timeout(&request, timeout_ms)?,
+            None => call_netd_ipc_request(&request)?,
+        };
+        consume_netd_response_payload(&request, &response, socket_snapshot.as_ref())?;
         Ok(response.value)
     })())
 }
@@ -1420,6 +1404,17 @@ pub(super) const fn socket_op_moves_stream_bytes(op: u16) -> bool {
             | SYSCALL_OFFLOAD_OP_LINUX_RECVFROM
             | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG
     )
+}
+
+/// Reply-wait bound of a nonblocking netd stream send/receive.
+///
+/// `O_NONBLOCK` bounds how long netd may wait for the *socket* (netd answers
+/// `EAGAIN` itself, with nothing accepted); it does not bound how long the
+/// reply may take. An expired reply wait is an `Unknown` outcome and is
+/// reported as `ETIMEDOUT`, never `EAGAIN` (`service-concurrency-contract.md`
+/// section 3), so the wait uses the state-mutation lease like the blocking path.
+pub(super) const fn netd_nonblocking_stream_reply_limit_ms() -> u64 {
+    rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS
 }
 
 pub(super) const STREAM_BREAK_ABANDONED_IN_FLIGHT: u64 = 5;

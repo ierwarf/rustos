@@ -35,7 +35,6 @@ use device_abi::{
 };
 
 const SYS_READ: usize = 0;
-const SYS_POLL: usize = 7;
 const SYS_MMAP: usize = 9;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
@@ -55,11 +54,6 @@ const AT_FDCWD: isize = -100;
 const O_RDONLY: usize = 0;
 const O_RDWR: usize = 2;
 const O_NONBLOCK: usize = 0o4000;
-
-const POLLIN: i16 = 0x001;
-const POLLERR: i16 = 0x008;
-const POLLHUP: i16 = 0x010;
-const POLLNVAL: i16 = 0x020;
 
 const PROT_READ: usize = 0x1;
 const PROT_WRITE: usize = 0x2;
@@ -120,14 +114,6 @@ struct LinuxInputEvent {
     kind: u16,
     code: u16,
     value: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct LinuxPollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
 }
 
 #[derive(Default)]

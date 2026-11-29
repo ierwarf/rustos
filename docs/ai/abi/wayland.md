@@ -45,3 +45,49 @@ protocol and real-client testing remains necessary.
 `xdg_toplevel.move` is supported for an authenticated pointer grab, but
 client-requested interactive resize is not implemented. This limitation prevents
 claiming complete client-side window-management support.
+
+## Protocol work budget
+
+Owner: `services/uiserver/src/wayland/dispatch_budget.rs`; mechanism:
+`vendor/wayland-backend` (see its `RUSTOS-PATCH.md`).
+
+Upstream `dispatch_single_client` drains a client until `WouldBlock`, so no
+client-count cap bounds UI time. The compositor therefore dispatches through
+the patched backend's `dispatch_single_client_limited` and `ready_clients`:
+
+- **Unit.** One decoded wire message (a request on any object). Bytes are not
+  bounded separately: the backend decodes a message only when it dispatches it.
+- **Limits** (named constants, `dispatch_budget.rs`): `MAX_WAYLAND_REQUESTS_PER_TURN
+  = 64` across all clients per `WaylandCompositor::tick`;
+  `MAX_WAYLAND_REQUESTS_PER_SLICE = 16` per client visit, so a quiet client
+  behind a chatty one is served inside the same turn.
+- **Ready-only selection.** A turn visits only clients the backend poll set
+  reports readable (queried non-consumingly, level-triggered) plus requeued
+  clients. Idle clients are not probed. If the readiness query fails, every
+  client is a candidate for that turn (counted in `wl_ready_fail`).
+- **Requeue.** A slice that ended on the limit leaves the client in the requeue
+  set: its remaining requests are in the backend's in-memory buffer, which the
+  poll fd never reports. `has_pending_protocol_input` stays true while the set
+  is non-empty and the turn signals the UI wake generation, so the next idle
+  wait returns immediately. A client that is ready but not visited because the
+  turn budget ran out needs no requeue: the backend re-reports it after
+  `rearm_readiness`.
+- **Fairness.** The client ring is the persistent round-robin cursor; a client
+  cut off by the budget is first in line next turn, otherwise the last served
+  goes to the back.
+- **Order.** Requests are never lost or reordered within a client; a limited
+  stop resumes at the next undelivered message.
+- **Turn boundary.** Each turn returns to the UI loop, which processes input
+  first and renders/presents after Wayland, so input and presentation run
+  between slices. Flushing, commit completion and frame callbacks stay on the
+  existing readiness/permit edges; no timer discovers readiness.
+- **Failure.** A client whose slice fails with anything but `WouldBlock` is
+  removed from the ring and requeue set and cleaned up by the caller.
+
+Profile fields (appended to the `uiserver profile:` line, one-second window):
+`wl_turns` (turns that visited a client), `wl_req` (requests), `wl_req_max_turn`
+(never above 64), `wl_slices`, `wl_exh` (slices ended by the limit), `wl_empty`
+(visits that found nothing), `wl_deferred_max`, `wl_requeued_max`,
+`wl_ready_max`, `wl_ready_fail`, `wl_turn_max_us` (longest time in dispatch),
+and `its_n`/`its_avg_us`/`its_max_us` (input consumption to the display submit
+it caused, every armed input, not only slow ones).

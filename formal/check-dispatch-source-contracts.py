@@ -80,7 +80,9 @@ ordered(body(rewrite_epoch, 'read_rewrite_epoch'), ['load(Ordering::Acquire)',
     'before & 1 != 0', 'PagerVmaError::Unstable', 'let result = scan()',
     'fence(Ordering::Acquire)', 'sequence.load(Ordering::Relaxed) != before',
     'PagerVmaError::Unstable', 'result'], 'VMA fault scan retries, never trusts a temporary hole')
-ordered(body(pager_vma, 'rewrite_range'), ['let _rewrite = RangeRewrite::begin(handle)?',
+ordered(body(pager_vma, 'rewrite_range'), ['rewrite_range_for_policy(', 'ExecMemoryPolicy::StrictWx'],
+    'strict range rewrite delegates to the guarded policy-aware implementation')
+ordered(body(pager_vma, 'rewrite_range_for_policy'), ['let _rewrite = RangeRewrite::begin(handle)?',
     'slots[slot_index].publish(None)', 'if let Err(error) = mutate()',
     'slots[targets[index]].publish(Some(rewritten[index]))'],
     'whole-rewrite interval survives withdrawal, PTE callback and all replacement/rollback effects')

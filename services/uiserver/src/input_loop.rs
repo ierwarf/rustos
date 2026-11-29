@@ -11,7 +11,7 @@ use crate::app::{
 };
 use crate::profile;
 use crate::sys::{
-    boot_line, diag_line, read_input, spawn_ui_thread, InputEvent, UiThreadRole, INPUT_ACTION_NONE,
+    boot_line, diag_line, read_ready_input, spawn_ui_thread, InputEvent, UiThreadRole, INPUT_ACTION_NONE,
     INPUT_KIND_POINTER_MOTION, INPUT_KIND_POINTER_POSITION,
 };
 use crate::wayland::WaylandCompositor;
@@ -43,6 +43,19 @@ pub(crate) struct UiWakeSender {
 }
 
 impl UiWakeSender {
+    /// A sender bound to the calling thread and its generation counter.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, Arc<AtomicU64>) {
+        let generation = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                generation: Arc::clone(&generation),
+                thread: thread::current(),
+            },
+            generation,
+        )
+    }
+
     pub(crate) fn signal(&self) {
         self.generation.fetch_add(1, Ordering::Release);
         self.thread.unpark();
@@ -318,6 +331,9 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
                 diag_line("uiserver input watchdog panic: input provider revoked");
                 std::process::exit(134);
             }
+            if !readiness[..ready].iter().any(|event| event.events & libc::EPOLLIN as u32 != 0) {
+                continue;
+            }
             if first_read {
                 boot_line("uiserver: input reader first nonblocking read begin");
             }
@@ -327,7 +343,7 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
             reader_stats.read_active.store(true, Ordering::Release);
             reader_stats.read_attempts.fetch_add(1, Ordering::Relaxed);
             let read_started = Instant::now();
-            let result = read_input(&input_fds, &mut events);
+            let result = read_ready_input(&input_fds, &mut events);
             if first_read {
                 boot_line("uiserver: input reader first nonblocking read returned");
                 first_read = false;
@@ -375,17 +391,15 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
             let mut sent = 0_u64;
             let mut coalesced = [InputEvent::default(); INPUT_EVENT_BATCH];
             for event in batch.drain_into(&mut coalesced).iter().copied() {
-                if sender.try_send(event).is_err() {
-                    let drop_count = reader_stats
-                        .queue_drops
-                        .fetch_add(1, Ordering::Relaxed)
-                        .saturating_add(1);
-                    if drop_count <= MAX_INITIAL_INPUT_DROP_LOGS || drop_count.is_power_of_two() {
-                        diag_line(format!(
-                            "uiserver: input reader queue full; dropping event drops={drop_count}"
-                        ));
+                match sender.try_send(event) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(event)) => {
+                        // Wake before applying backpressure: this batch may
+                        // itself have filled the queue since the last signal.
+                        reader_wake_sender.signal();
+                        if sender.send(event).is_err() { return; }
                     }
-                    break;
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
                 }
                 sent = sent.saturating_add(1);
             }

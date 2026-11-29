@@ -28,6 +28,7 @@ use rustos_user_abi::syscall::{
 use crate::{checkpoint_path_key, VFSD_CHECKPOINT_HANDLE_TAG};
 
 const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
 const EOVERFLOW: i32 = 75;
 
@@ -110,7 +111,7 @@ pub fn open_description_items(
     }
     let chunk_count = path.len().div_ceil(SERVICE_CHECKPOINT_VALUE_CAPACITY);
     let mut items = Vec::new();
-    items.try_reserve_exact(chunk_count + 2).map_err(|_| EIO)?;
+    items.try_reserve_exact(chunk_count + 2).map_err(|_| ENOMEM)?;
     let step = |ordinal: u64, record| {
         let (operation_hi, operation_lo) = suboperation(ordinal);
         BatchItem {
@@ -145,7 +146,7 @@ pub fn commit_ordered<M: CheckpointMirror, T: CheckpointTransport>(
 ) -> Result<(), i32> {
     let mut overlay: BTreeMap<CheckpointKey, ServiceCheckpointRecordWire> = BTreeMap::new();
     let mut pending: Vec<ServiceCheckpointRecordWire> = Vec::new();
-    pending.try_reserve(items.len()).map_err(|_| EIO)?;
+    pending.try_reserve(items.len()).map_err(|_| ENOMEM)?;
     for item in items {
         let mut record = item.record;
         let key = checkpoint_key(&record);

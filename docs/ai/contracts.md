@@ -6,6 +6,8 @@ Split into two focused files. Load only what the task needs.
   kernel API, kernel build, fault injection, logging, docs.
 - `contracts-abi.md` — kernel/userspace ABI, IPC service IDs, broker syscalls,
   handle transfer, service routing, display/scheduler contracts.
+- `service-concurrency-contract.md` — rules for Ring3 services that wait on
+  other services: work classes, reply authority, overload, deadlines, outcomes.
 - `system-flows.md` — cross-owner lifecycle composition and the executable
   requirement/hazard/model/source/witness graph.
 - `performance-hardening.md` — short runbook for evidence-driven boot/runtime

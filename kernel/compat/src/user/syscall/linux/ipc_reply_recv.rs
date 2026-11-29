@@ -56,7 +56,7 @@ fn reply_receive<const WITH_HANDLES: bool>(args_ptr: u64) -> LinuxResult<u64> {
                     .read_struct::<rustos_user_abi::syscall::IpcReplyRecvWithHandlesAndSenderArgs>(
                         args_ptr,
                     )
-                    .map_err(address_space_error_to_linux_errno)?;
+                    .map_err(user_pointer_error_to_linux_errno)?;
                 if !rustos_user_abi::syscall::ipc_handle_reply_recv_shape_valid(&outer) {
                     return Err(LINUX_EINVAL);
                 }
@@ -71,7 +71,7 @@ fn reply_receive<const WITH_HANDLES: bool>(args_ptr: u64) -> LinuxResult<u64> {
             } else {
                 let args = user
                     .read_struct::<rustos_user_abi::syscall::IpcReplyRecvWithSenderArgs>(args_ptr)
-                    .map_err(address_space_error_to_linux_errno)?;
+                    .map_err(user_pointer_error_to_linux_errno)?;
                 if !rustos_user_abi::syscall::ipc_reply_recv_shape_valid(&args) {
                     return Err(LINUX_EINVAL);
                 }
@@ -88,7 +88,7 @@ fn reply_receive<const WITH_HANDLES: bool>(args_ptr: u64) -> LinuxResult<u64> {
             ];
             for (ptr, len) in output_buffers {
                 user.validate_write(ptr, len)
-                    .map_err(address_space_error_to_linux_errno)?;
+                    .map_err(user_pointer_error_to_linux_errno)?;
             }
             if let Some(handles) = handles {
                 if handles.capacity != 0 {
@@ -96,13 +96,13 @@ fn reply_receive<const WITH_HANDLES: bool>(args_ptr: u64) -> LinuxResult<u64> {
                         .capacity
                         .checked_mul(size_of::<i32>())
                         .ok_or(LINUX_EINVAL)?;
-                    user.validate_write(handles.fds_ptr, bytes).map_err(address_space_error_to_linux_errno)?;
+                    user.validate_write(handles.fds_ptr, bytes).map_err(user_pointer_error_to_linux_errno)?;
                 }
-                user.validate_write(handles.count_ptr, size_of::<u16>()).map_err(address_space_error_to_linux_errno)?;
+                user.validate_write(handles.count_ptr, size_of::<u16>()).map_err(user_pointer_error_to_linux_errno)?;
             }
             if inline && response_len != 0 {
                 user.read_exact(args.response_ptr, &mut inline_response[..response_len])
-                    .map_err(address_space_error_to_linux_errno)?;
+                    .map_err(user_pointer_error_to_linux_errno)?;
             }
             Ok((args, response_len, request_capacity, inline, handles))
         })

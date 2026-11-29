@@ -41,7 +41,7 @@ use super::kvm_smp_qualification::{
     qualification_contract_for_launch, KvmSmpQualificationContract,
 };
 use super::{
-    boot_line, DEFAULT_USER_TASK_WEIGHT_MICROS, IDLE_POLL_INTERVAL, LOADER_ENDPOINT_CACHE,
+    boot_line, DEFAULT_USER_TASK_WEIGHT_MICROS, IDLE_BACKSTOP, LOADER_ENDPOINT_CACHE,
     MAX_UNTRUSTED_TASK_WEIGHT_MICROS, MIN_EFFECTIVE_TASK_WEIGHT_MICROS, UI_SERVER_EXEC_PATH,
     UI_SERVER_TASK_WEIGHT_MICROS,
 };
@@ -95,7 +95,9 @@ pub(crate) struct InFlightLaunch {
 /// The calls the launch worker makes, bound to the real services.
 pub(super) fn launch_calls() -> crate::launch_worker::LaunchCalls {
     crate::launch_worker::LaunchCalls {
-        charge_session: session_accounting::charge,
+        charge_session: |token, pid, deadline_ns| {
+            session_accounting::charge(token, pid, deadline_ns)
+        },
         spawn: |entry, session_handle, deadline_ns| {
             // Applied here rather than on the loop. It reads a policy file from
             // the DVM volume, and it deliberately does not cache a failure - the
@@ -252,13 +254,18 @@ fn begin_tracked_launch_inner(
 /// this function has answered. Running the launch off the loop changed where
 /// the blocking calls happen, not that ordering.
 const LAUNCH_WORKER_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// Worker progress records applied per loop turn. A launch emits three, so
+/// this serves several launches' records while still returning to the session
+/// endpoint and the socket every turn.
+const LAUNCH_PROGRESS_BUDGET: usize = 8;
 
 /// Workers are an optimization of the blocking boundary, not an ephemeral
 /// startup resource. A transient EAGAIN at boot must not permanently disable
 /// every desktop launch; a disconnected result channel must not strand the
 /// recorded suspended child and the sole launch-in-flight slot.
-pub(super) fn service_launch_worker(state: &mut BrokerState) -> bool {
+pub(super) fn service_launch_worker(state: &mut BrokerState) -> crate::turn::Served {
     let mut applied = false;
+    let mut handled = 0_usize;
     if state.launch_worker.is_none() {
         if state
             .launch_worker_retry_at
@@ -272,12 +279,17 @@ pub(super) fn service_launch_worker(state: &mut BrokerState) -> bool {
             }
         }
         if state.launch_worker.is_none() {
-            return applied;
+            return applied.into();
         }
     }
     loop {
+        if handled == LAUNCH_PROGRESS_BUDGET {
+            // Budget spent with progress possibly still queued: the loop takes
+            // another turn without parking, so other sources get their share.
+            return crate::turn::Served { did_work: true, more: true };
+        }
         let Some(worker) = state.launch_worker.as_ref() else {
-            return applied;
+            return applied.into();
         };
         let Some(progress) = worker.poll() else {
             if worker.disconnected() {
@@ -299,11 +311,12 @@ pub(super) fn service_launch_worker(state: &mut BrokerState) -> bool {
                 if state.launch_in_flight.is_some() {
                     finish_tracked_launch(state, recorded, Err(libc::EOWNERDEAD));
                 }
-                return true;
+                return true.into();
             }
-            return applied;
+            return applied.into();
         };
         applied = true;
+        handled += 1;
         match progress {
             crate::launch_worker::LaunchProgress::Started => {
                 if let Some(key) = state
@@ -558,7 +571,7 @@ pub(super) fn spawn_tracked_process(
         return Err(libc::EEXIST);
     }
     if let Some(token) = session_handle {
-        if let Err(errno) = session_accounting::charge(token, pid) {
+        if let Err(errno) = session_accounting::charge(token, pid, None) {
             retire_failed_spawn_or_abort(pid, "job-session-charge");
             release_failed_session(state, session_handle);
             return Err(errno);
@@ -1132,49 +1145,110 @@ pub(super) fn reap_children(state: &mut BrokerState) -> bool {
     reaped_any
 }
 
-/// How long the broker may stay idle before it must run again.
+/// How long the broker may park before its own deadlines require a turn.
 ///
-/// # Why every deadline has to be represented here
-/// This is the broker's only timer. Anything with a due time that is not folded
-/// into this value gets serviced late by however long the idle wait happens to
-/// be - which is exactly how a parked console read could outlive its budget
-/// while the broker slept with nothing else to do.
+/// # What this is, and what it is not
+/// Every *event* (an IPC request, a socket request, a worker completion) ends
+/// the park itself - see `wake` - so this is not a polling interval and nothing
+/// may be discovered through it. It is the soonest **deadline the broker has
+/// promised to act on**: a retry backoff, a parked reply it owes by a time, the
+/// next child-exit probe. Anything with a due time that is not folded in here
+/// gets serviced late by however long the park happens to be - which is how a
+/// parked console read could outlive its budget while the broker slept.
+///
+/// With no deadline at all the answer is [`IDLE_BACKSTOP`]: a liveness
+/// ceiling, audited by the loop (a turn that finds work after a backstop expiry
+/// is a lost wake and is reported), never a cadence.
 pub(super) fn next_idle_delay(
     state: &BrokerState,
     earliest_watch_deadline: Option<Instant>,
 ) -> Duration {
     let now = Instant::now();
-    // Only a retry that is still in the future can shorten the wait. Entries
-    // are never pruned once they lapse (a permanently failed or dependency-
-    // blocked launch keeps its old deadline), and counting a lapsed one as a
-    // zero delay turned every idle wait into the 1 ms kernel floor.
+    // Only a deadline that is still in the future can shorten the wait.
+    // Entries are never pruned once they lapse (a permanently failed or
+    // dependency-blocked launch keeps its old deadline), and counting a lapsed
+    // one as a zero delay turned every idle wait into the 1 ms kernel floor.
+    let until = |deadline: Instant| deadline.checked_duration_since(now).filter(|d| !d.is_zero());
     let retry_delay = state
         .retry_after
         .values()
-        .filter(|deadline| **deadline > now)
-        .map(|deadline| deadline.saturating_duration_since(now))
+        .filter_map(|deadline| until(*deadline))
         .min()
-        .unwrap_or(IDLE_POLL_INTERVAL);
+        .unwrap_or(IDLE_BACKSTOP);
     let parked_read_delay = state
         .session_runtime
         .earliest_console_read_deadline()
         .map(|deadline| deadline.saturating_duration_since(now))
-        .unwrap_or(IDLE_POLL_INTERVAL);
+        .unwrap_or(IDLE_BACKSTOP);
     // Every reply this broker is holding owes its deadline to the wait, or the
     // broker can idle straight past a promise it made.
     let parked_graph_delay = state
         .session_runtime
         .earliest_console_graph_deadline()
         .map(|deadline| deadline.saturating_duration_since(now))
-        .unwrap_or(IDLE_POLL_INTERVAL);
+        .unwrap_or(IDLE_BACKSTOP);
     let parked_watch_delay = earliest_watch_deadline
         .map(|deadline| deadline.saturating_duration_since(now))
-        .unwrap_or(IDLE_POLL_INTERVAL);
+        .unwrap_or(IDLE_BACKSTOP);
+    // Retry backoffs of the other owners. Each is a deadline the loop set for
+    // itself, applied only while the owner is actually waiting on it.
+    let owner_retry_delay = [
+        (!state.launch_catalog_loaded)
+            .then_some(state.launch_catalog_retry_after)
+            .flatten(),
+        (!state.qualification_catalog_resolved)
+            .then_some(state.qualification_catalog_retry_after)
+            .flatten(),
+        state
+            .launch_worker
+            .is_none()
+            .then_some(state.launch_worker_retry_at)
+            .flatten(),
+        state
+            .terminate_worker
+            .is_none()
+            .then_some(state.terminate_worker_retry_at)
+            .flatten(),
+        super::kvm_launch_desktop::retry_deadline(state),
+        reap_probe_deadline(state),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(until)
+    .min()
+    .unwrap_or(IDLE_BACKSTOP);
     retry_delay
         .min(parked_read_delay)
         .min(parked_graph_delay)
         .min(parked_watch_delay)
-        .min(IDLE_POLL_INTERVAL)
+        .min(owner_retry_delay)
+        .min(IDLE_BACKSTOP)
+}
+
+/// Whether the broker must keep looking for exits: it has a child to watch, or
+/// a failed spawn or session refund still owes its retry.
+fn reap_probe_active(state: &BrokerState) -> bool {
+    // ORDERING: Acquire pairs with Release stores in `record_unretired_pid`/`retry_deferred_cleanup`.
+    !state.running.is_empty()
+        || HAS_UNRETIRED_PIDS.load(Ordering::Acquire)
+        || session_accounting::has_deferred()
+}
+
+/// The next time a child-exit probe is owed.
+///
+/// # Why this one is a cadence
+/// Loader-spawned programs are independent roots, not `wait4` children, and the
+/// kernel publishes no exit notification runtimed can wait on, so an exit is
+/// only discoverable by probing. This is the single remaining timer-driven
+/// *discovery* in the broker. The probe's completion does wake the loop (the
+/// reaper is an `Offload`); only the decision to ask again is paced by
+/// `REAP_INTERVAL`. A process-exit notification (follow-up) removes it.
+fn reap_probe_deadline(state: &BrokerState) -> Option<Instant> {
+    if state.child_reaper.as_ref().is_some_and(|reaper| reaper.busy()) {
+        // The answer will wake the loop; nothing to time.
+        return None;
+    }
+    reap_probe_active(state).then_some(state.reap_due).flatten()
 }
 
 pub(super) fn spawn_exec(
@@ -1344,10 +1418,10 @@ fn activate_spawned_process(pid: i32) -> Result<(), i32> {
     activate_spawned_process_with_deadline(pid, None)
 }
 
-fn bounded_timeout_ms(deadline_ns: Option<u64>) -> Result<u64, i32> {
+pub(super) fn bounded_timeout_ms(deadline_ns: Option<u64>) -> Result<u64, i32> {
     match deadline_ns {
         None => Ok(IPC_BOOT_CONTROL_HARD_LIMIT_MS),
-        Some(end) => rustos_user_abi::deadline::AbsoluteDeadline::after(end, 0)
+        Some(end) => rustos_user_abi::deadline::AbsoluteDeadline::at(end)
             .child_timeout_ms(
                 runtime_control::monotonic_nanos()?,
                 IPC_BOOT_CONTROL_HARD_LIMIT_MS,

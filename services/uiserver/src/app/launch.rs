@@ -127,7 +127,8 @@ fn report_mutation_result(action: &str, result: MutationCompletion) {
 const BUDGET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const BUDGET_RETRY_ATTEMPTS: u32 = 90;
 
-/// `EAGAIN` from runtimed is a definite refusal at admission: nothing was
+/// `EAGAIN` (application budget held) and `EBUSY` (a runtimed class limit or
+/// an executing launch) are definite refusals, `NotAccepted`: nothing was
 /// created, so a fresh transaction is safe. Every other outcome, `Unknown`
 /// included, is final here and is never resubmitted.
 fn launch_until_budget_admits(
@@ -137,7 +138,9 @@ fn launch_until_budget_admits(
     let mut refused = 0;
     loop {
         match attempt()? {
-            MutationCompletion::Rejected(libc::EAGAIN) if refused < BUDGET_RETRY_ATTEMPTS => {
+            MutationCompletion::Rejected(libc::EAGAIN | libc::EBUSY)
+                if refused < BUDGET_RETRY_ATTEMPTS =>
+            {
                 refused += 1;
                 sleep(BUDGET_RETRY_INTERVAL);
             }
@@ -400,7 +403,7 @@ mod tests {
     fn a_budget_refusal_is_retried_but_unknown_and_other_rejections_are_not() {
         let mut results = vec![
             Ok(MutationCompletion::Rejected(libc::EAGAIN)),
-            Ok(MutationCompletion::Rejected(libc::EAGAIN)),
+            Ok(MutationCompletion::Rejected(libc::EBUSY)),
             Ok(MutationCompletion::Committed),
         ]
         .into_iter();

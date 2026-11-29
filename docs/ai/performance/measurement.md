@@ -173,7 +173,7 @@ acceptance contracts, not tuning defaults:
 | Boot/control transaction | 100 ms | 5 s | 1 |
 | Bulk external-device data | 5 s | 30 s | 1 |
 
-The first GPU completion is governed by the five-second activation deadline,
+The first GPU completion is governed by the 750 ms activation budget (`UI_BOOT_GPU_ACTIVATION_BUDGET_MS`),
 not the 50 ms steady-state recovery bound. Once the epoch is active, every
 later completion again uses the 50 ms hard limit; the 16.667 ms target remains
 an independent performance failure rather than provider-revocation timing.

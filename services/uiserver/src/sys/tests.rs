@@ -1,7 +1,7 @@
 use super::{
     EV_KEY, INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED, INPUT_KIND_KEYBOARD,
-    InputTranslationState, LinuxInputEvent, LinuxInputTimeval, POLLERR, POLLHUP, POLLIN,
-    POLLNVAL, UiThreadRole, input_poll_revents, translate_linux_input_event, trusted_ui_status,
+    InputTranslationState, LinuxInputEvent, LinuxInputTimeval,
+    UiThreadRole, translate_linux_input_event, trusted_ui_status,
 };
 use rustos_user_abi::{device, syscall};
 
@@ -46,16 +46,6 @@ fn trusted_ui_status_fails_closed_for_every_current_scanout() {
         ),
         baseline | syscall::UISERVER_TRUSTED_UI_STATUS_DVM_SCANOUT
     );
-}
-
-#[test]
-fn input_poll_requires_readable_without_hiding_terminal_status() {
-    assert_eq!(input_poll_revents(0), Ok(false));
-    assert_eq!(input_poll_revents(POLLIN), Ok(true));
-    for terminal in [POLLERR, POLLHUP, POLLNVAL] {
-        assert_eq!(input_poll_revents(terminal), Err(5));
-        assert_eq!(input_poll_revents(POLLIN | terminal), Err(5));
-    }
 }
 
 #[test]

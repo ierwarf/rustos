@@ -244,10 +244,23 @@ pub(super) fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
 #[inline]
 pub(super) fn check_ipc_status(status: i32) -> LinuxResult<()> {
     if status != 0 {
-        return Err(i64::from(status.unsigned_abs()));
+        let errno = i64::from(status.unsigned_abs());
+        // A service-supplied status outside the Linux errno range would reach
+        // userspace as `-errno` outside `-4095..=-1`, i.e. as a huge *success*
+        // value (or, for `i32::MIN`, a plausible-looking length). It is a
+        // protocol violation by the service, reported as `EPROTO`.
+        if errno > MAX_LINUX_ERRNO {
+            return Err(LINUX_EPROTO);
+        }
+        return Err(errno);
     }
     Ok(())
 }
+
+/// Largest value Linux userspace treats as an errno in a syscall return.
+const MAX_LINUX_ERRNO: i64 = 4095;
+/// `EPROTO`: the peer service violated the wire contract.
+const LINUX_EPROTO: i64 = 71;
 
 #[inline]
 pub(super) fn alloc_box_zeroed<T>() -> alloc::boxed::Box<T> {
@@ -351,15 +364,6 @@ pub(super) fn copy_struct_into_payload<T>(
     Ok(())
 }
 
-pub(super) fn call_fixed_service_rpc_boxed<Req, Resp>(
-    service_id: u64,
-    request: &Req,
-    class: ipc_ops::ServiceIpcClass,
-    timeout_ms: Option<u64>,
-) -> LinuxResult<alloc::boxed::Box<Resp>> {
-    call_fixed_service_rpc_boxed_with_log(service_id, request, class, timeout_ms, true)
-}
-
 pub(super) fn call_fixed_service_rpc_boxed_with_log<Req, Resp>(
     service_id: u64,
     request: &Req,
@@ -382,6 +386,27 @@ pub(super) fn call_fixed_service_rpc_boxed_with_log<Req, Resp>(
             log_slow,
         )?,
     };
+    decode_fixed_response_boxed::<Resp>(bytes.as_slice())
+}
+
+/// A fixed-size service RPC under one explicit remaining timeout whose reply
+/// authority the call site chose (`Detachable` forces the queued transport so
+/// the service may answer from an executor thread). The timeout is capped by
+/// `class`, never extended.
+pub(super) fn call_fixed_service_rpc_boxed_with_authority<Req, Resp>(
+    service_id: u64,
+    request: &Req,
+    class: ipc_ops::ServiceIpcClass,
+    timeout_ms: u64,
+    authority: ipc_ops::ReplyAuthority,
+) -> LinuxResult<alloc::boxed::Box<Resp>> {
+    let bytes = ipc_ops::call_service_endpoint_with_authority(
+        service_id,
+        wire_as_bytes(request),
+        class.cap_timeout_ms(timeout_ms),
+        authority,
+        true,
+    )?;
     decode_fixed_response_boxed::<Resp>(bytes.as_slice())
 }
 
@@ -451,6 +476,17 @@ mod tests {
         assert_eq!(check_ipc_status(0), Ok(()));
         assert_eq!(check_ipc_status(-22), Err(22));
         assert_eq!(check_ipc_status(13), Err(13));
+        assert_eq!(check_ipc_status(-4095), Err(4095));
+    }
+
+    #[test]
+    fn check_ipc_status_never_lets_an_out_of_range_status_masquerade_as_success() {
+        for status in [4096, -4096, 5_000, i32::MAX, i32::MIN] {
+            assert_eq!(check_ipc_status(status), Err(LINUX_EPROTO));
+            // The syscall return for the mapped errno stays inside -4095..=-1.
+            let ret = linux_errno(LINUX_EPROTO) as i64;
+            assert!((-4095..=-1).contains(&ret));
+        }
     }
 
     #[test]

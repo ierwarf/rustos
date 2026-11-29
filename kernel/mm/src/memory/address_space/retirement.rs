@@ -57,6 +57,8 @@ mod tests {
 /// Only the closed, zero-reference deferred owner calls this cold finalizer.
 pub(super) fn reclaim_root(root: u64) {
     let address_space = core::mem::ManuallyDrop::new(ProcessAddressSpace {
+        // The retired root is only walked for ownership; it cannot publish mappings.
+        exec_memory_policy: None,
         pml4_frame_phys: root,
         next_user_addr: super::USER_SPACE_BASE,
         execution: None,

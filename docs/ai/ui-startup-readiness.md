@@ -406,9 +406,9 @@ was touched.
   for after the scheduler fix; the evidence for it is lane2 #20 (rootd's
   restart of initd recovered the same boot).
 - uiserver watchdog: the dispatch budget (5 s netd stream lease + slack) is
-  justified for one socket call, but the watchdog measures the whole
-  `dispatch_single_client` burst, which issues many such calls. Under a kernel
-  that makes each call ~250 ms the compositor is killed while it is making
-  progress (lane3 #20). The sound fix is per-call progress accounting in the
-  Wayland server I/O layer, which needs the wayland-backend dispatch split per
-  request; deferred, single occurrence.
+  justified for one socket call, but the watchdog measures the whole Wayland
+  phase, which issues many such calls. Under a kernel that makes each call
+  ~250 ms the compositor is killed while it is making progress (lane3 #20).
+  The phase is now bounded to 64 requests per turn (`docs/ai/abi/wayland.md`,
+  "Protocol work budget"), which caps the burst but does not add per-call
+  progress accounting; that remains deferred, single occurrence.

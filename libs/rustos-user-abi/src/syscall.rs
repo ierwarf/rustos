@@ -243,6 +243,26 @@ pub const SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED: u64 = 0x5255_0045;
 /// QNX spells it `MsgReceive` under `TimerTimeout`. The endpoint is already a
 /// multi-sender object here, so the deadline was the only missing half.
 pub const SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED: u64 = 0x5255_004a;
+/// Posts one coalescing wake to an endpoint the caller's process owns: `rdi` is
+/// the endpoint handle, the result is `0` or `-errno`, and no argument block is
+/// read.
+///
+/// # Why a supervisor needs this next to the bounded receive
+/// A supervisor's idle wait is `SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED`, which
+/// can only be ended by a request or by its deadline. Every other event source
+/// it owns - a worker thread finishing, a socket becoming ready - had no way to
+/// end it, so the deadline was shortened to a polling interval. This is the
+/// missing half: the producer completes its work, queues the result, then posts
+/// the notification; the supervisor's receive returns `EAGAIN` immediately, the
+/// same answer an expired deadline gives, and it visits its sources.
+///
+/// The notification is a single latched bit, never data: repeats coalesce, a
+/// queued request is always delivered first, only a *bounded* receive consumes
+/// it (plain `RECV` ignores it), and it grants no authority. Notifying an
+/// endpoint the caller's process does not own is `EPERM`. Producer threads
+/// therefore never call the endpoint: there is no reply to wait for and no
+/// synchronous self-call.
+pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY: u64 = 0x5255_0069;
 /// Flushes the `ipc-call-phase-*`/`usermem-phase-*` diagnostics immediately
 /// instead of waiting for their ordinary once-per-second housekeeping drain.
 /// Diagnostics only: nothing reads these counters to make a decision, and
@@ -259,6 +279,8 @@ pub const SYS_RUSTOS_SCHEDULING_CONTEXT_GRANT_BROKER: u64 = 0x5255_004d;
 pub const SYS_RUSTOS_PRODUCT_MILESTONE: u64 = 0x5255_0046;
 /// VfsPolicy-only bounded pull of kernel-attested raw `/proc/<pid>` facts.
 pub const SYS_RUSTOS_PROC_FACTS_BROKER: u64 = 0x5255_0066;
+/// InputPolicy-only proof of the received READ request's live subject and fd.
+pub const SYS_RUSTOS_INPUT_READ_CHECK_BROKER: u64 = 0x5255_0068;
 pub const PROC_FACTS_BROKER_ABI_VERSION: u16 = 1;
 pub const PROC_FACTS_OP_PROCESS: u16 = 1;
 pub const PROC_FACTS_OP_THREAD: u16 = 2;
@@ -757,7 +779,7 @@ pub const SYSCALL_OFFLOAD_OP_WIN32_TERMINATE_THREAD: u16 = 117;
 pub const SYSCALL_OFFLOAD_PATH_CAPACITY: usize = 256;
 pub const SYSCALL_OFFLOAD_PAYLOAD_CAPACITY: usize = 0x200;
 pub const SYSCALL_OFFLOAD_FAST_PAYLOAD_CAPACITY: usize = 32;
-pub const MM_BROKER_ABI_VERSION: u16 = 2;
+pub const MM_BROKER_ABI_VERSION: u16 = 3;
 pub const MM_BROKER_OP_QUERY_LAYOUT: u16 = 1;
 pub const MM_BROKER_OP_DESCRIBE_FD: u16 = 2;
 pub const MM_BROKER_OP_MAP_ANON: u16 = 3;
@@ -775,7 +797,29 @@ pub const MM_BROKER_OP_BIND_LIBRARY: u16 = 11;
 /// Atomically relocate `[addr, addr + len)` to `offset` (page-table leaves,
 /// frame-ledger claims and pager VMAs move together; no byte is copied).
 pub const MM_BROKER_OP_MOVE: u16 = 12;
+/// Ensure the pages of a bound library object that a later `MAP_FILE_PRIVATE`
+/// of `[offset, offset + len)` of `fd` would alias are resident. This is the
+/// PREPARE step of a file-backed `mmap`: it reads from vfsd (bounded by
+/// `deadline_ns`) but changes no address space, so its only residue is
+/// shared cache fill that any later mapper reuses. Refused with
+/// `SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED` when the range cannot be made
+/// resident; the caller then maps through the waiting eager path.
+pub const MM_BROKER_OP_PREPARE_RESIDENT: u16 = 13;
 pub const MM_BROKER_FLAG_NONE: u32 = 0;
+/// On a map operation: the commit must not wait on vfsd/storaged. A bound
+/// library range that is not fully resident is refused with
+/// `SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED` before any side effect, and the caller
+/// prepares again. Without the flag the broker may fill or copy synchronously.
+pub const MM_BROKER_FLAG_NO_STORAGE_WAIT: u32 = 1 << 1;
+/// Typed refusal that carries no side effect (`NotAccepted`): always safe to
+/// retry the same operation. Deliberately outside the errno range so it can
+/// never be confused with a Linux error; carried in a service reply `status`
+/// and in a broker `-errno` result alike.
+pub const SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED: i32 = 0x7ff0_0001;
+/// Broker refusal of a `MM_BROKER_FLAG_NO_STORAGE_WAIT` map whose bound library
+/// range is not fully resident: nothing was mapped, the caller prepares again.
+/// Never leaves `syscalld`; a SLOW executor absorbs it.
+pub const MM_BROKER_STATUS_NOT_RESIDENT: i32 = 0x7ff0_0002;
 pub const MM_BROKER_MAP_READ: u64 = 1 << 0;
 pub const MM_BROKER_MAP_WRITE: u64 = 1 << 1;
 pub const MM_BROKER_MAP_EXEC: u64 = 1 << 2;
@@ -1446,6 +1490,9 @@ pub const LOADER_OP_POLL_WORK: u16 = 6;
 pub const LOADER_OP_CANCEL_WORK: u16 = 7;
 /// Stage and validate only: no process prepare, mapping, commit or activation.
 pub const LOADER_OP_VALIDATE_IMAGE: u16 = 8;
+/// EAGAIN on a begin reply: no loader work was admitted. A delivered empty
+/// reply may be retried with the same deadline; this does not apply to polls.
+pub const LOADER_WORK_BUSY: i32 = 11;
 pub const LOADER_WORK_PENDING: i32 = 115;
 /// Explicit Ring3 application-work lifetime, not an IPC blocking timeout.
 pub const LOADER_APPLICATION_WORK_MAX_LEASE_MS: u64 = 180_000;
@@ -1488,6 +1535,30 @@ pub const PROCD_OP_TGKILL: u16 = 8;
 pub const PROCD_OP_SELECT_SIGNAL: u16 = 9;
 // Procd operation 10 (thread-plan) is permanently retired: clone-thread flag
 // admission is a pure function validated by the kernel.
+/// `ProcdIpcResponse::status` of a request procd refused before any side
+/// effect (`OperationPhase::NotAccepted`): always safe to retry the identical
+/// request. Deliberately outside the errno range (errnos are < 4096) so it can
+/// never be mistaken for, or surfaced as, an application-visible errno such as
+/// the real `EAGAIN` of a thread/process limit. The reason is in `action`
+/// (`PROCD_NOT_ACCEPTED_*`) and the fork-completion epoch observed at refusal
+/// time in `result`.
+pub const PROCD_STATUS_NOT_ACCEPTED: i32 = 1 << 16;
+/// Whether a procd operation is in the SLOW work class: it can wait on the
+/// kernel process broker or on loaderd for milliseconds to seconds. Procd runs
+/// SLOW requests on executor threads (the receiver hands off the reply
+/// capability), so compat sends them with detachable reply authority; every
+/// other operation is SHORT and is answered on the receiving thread.
+pub const fn procd_op_is_slow(op: u16) -> bool {
+    matches!(op, PROCD_OP_EXECVE | PROCD_OP_EXECVEAT | PROCD_OP_FORK)
+}
+/// The SLOW class (fork/exec) queue is full.
+pub const PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL: u16 = 1;
+/// The request waited in procd's SLOW queue past the caller's budget; it was
+/// dropped before any side effect.
+pub const PROCD_NOT_ACCEPTED_QUEUE_EXPIRED: u16 = 3;
+/// The requester's parent is mid-fork: signal inheritance for the child it may
+/// be creating has not been applied yet.
+pub const PROCD_NOT_ACCEPTED_INHERIT_PENDING: u16 = 2;
 pub const PROCD_PATH_CAPACITY: usize = LOADER_SPAWN_EXEC_PATH_CAPACITY;
 pub const PROCD_ARG_BYTES: usize = LOADER_SPAWN_ARG_BYTES;
 pub const PROCD_ENV_BYTES: usize = LOADER_SPAWN_ENV_BYTES;
@@ -1561,6 +1632,9 @@ pub const JOB_OP_CREATE_CHILD: u16 = 2;
 /// CREATE_CHILD only: root supervisor creates the isolated application realm.
 /// Descendants inherit its execution-memory class; no existing Job is changed.
 pub const JOB_CREATE_APPLICATION_REALM: u32 = 1;
+/// CREATE_CHILD only: give this new subtree strict W^X even when the parent
+/// permits W+X. Mutually exclusive with JOB_CREATE_APPLICATION_REALM.
+pub const JOB_CREATE_STRICT_CHILD: u32 = 1 << 1;
 pub const JOB_OP_KILL: u16 = 3;
 pub const JOB_OP_PROCESS_JOB: u16 = 4;
 pub const JOB_OP_DUPLICATE_HANDLE: u16 = 5;
@@ -2491,10 +2565,10 @@ pub const INPUT_STATS_FLAG_PENDING_POINTER_POSITION: u32 = 1 << 1;
 /// and can no longer advance the DVM ring. The kernel broker transfers only
 /// fixed, generation-stamped transport records. Mixed images fail closed at
 /// the broker version gate.
-pub const INPUTD_IPC_ABI_VERSION: u16 = 5;
+pub const INPUTD_IPC_ABI_VERSION: u16 = 6;
 pub const INPUTD_IPC_OP_PING: u16 = 1;
 pub const INPUTD_IPC_OP_STATS: u16 = 2;
-pub const INPUTD_IPC_OP_AUTHORIZE_READ: u16 = 3;
+// Operation 3 (AUTHORIZE_READ) was retired in v6. READ is one transaction.
 /// Retired in ABI v5; stale requests receive `EINVAL`.
 pub const INPUTD_IPC_OP_DRAIN_INGEST: u16 = 4;
 pub const INPUTD_IPC_OP_READ: u16 = 5;
@@ -2644,27 +2718,35 @@ pub struct InputdIpcResponse {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InputdReadResponse {
+pub struct InputdReadHeader {
     pub version: u16,
     pub op: u16,
     pub status: i32,
     pub flags: u32,
     pub payload_len: u32,
-    pub reserved0: u32,
-    pub stats: InputStatsWire,
+}
+
+pub const INPUTD_READ_HEADER_BYTES: usize = core::mem::size_of::<InputdReadHeader>();
+
+/// Staging buffer, not a fixed IPC length: only the header and live payload
+/// are transmitted; a refused read has no payload.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputdReadResponse {
+    pub header: InputdReadHeader,
     pub payload: [u8; INPUTD_READ_PAYLOAD_CAPACITY],
 }
 
 impl Default for InputdReadResponse {
     fn default() -> Self {
         Self {
-            version: INPUTD_IPC_ABI_VERSION,
-            op: INPUTD_IPC_OP_READ,
-            status: 0,
-            flags: 0,
-            payload_len: 0,
-            reserved0: 0,
-            stats: InputStatsWire::default(),
+            header: InputdReadHeader {
+                version: INPUTD_IPC_ABI_VERSION,
+                op: INPUTD_IPC_OP_READ,
+                status: 0,
+                flags: 0,
+                payload_len: 0,
+            },
             payload: [0; INPUTD_READ_PAYLOAD_CAPACITY],
         }
     }
@@ -4102,6 +4184,10 @@ pub struct RustosMmBrokerArgs {
     /// anonymous-policy publication is refused unless it names a live request
     /// of `target_pid`; a ticket never outlives the caller's call.
     pub ticket: u64,
+    /// Absolute `CLOCK_MONOTONIC` nanoseconds by which the operation's waits on
+    /// vfsd/storaged must end; zero means "no caller deadline" (the pager's own
+    /// publication). Waits spend only what remains of it.
+    pub deadline_ns: u64,
 }
 
 #[repr(C)]
@@ -4288,7 +4374,10 @@ pub struct ProcdIpcRequest {
     pub payload_len: u32,
     pub argv_count: u16,
     pub env_count: u16,
-    pub reserved0: u32,
+    /// Milliseconds of the caller's own deadline that remain for this attempt;
+    /// `0` means the full `IPC_BOOT_CONTROL_HARD_LIMIT_MS`. Procd's nested
+    /// calls (loaderd) spend at most this, never a fresh constant.
+    pub budget_ms: u32,
     pub registers: RustosUserRegisters,
     pub path: [u8; PROCD_PATH_CAPACITY],
     pub argv_bytes: [u8; PROCD_ARG_BYTES],
@@ -4318,7 +4407,7 @@ impl Default for ProcdIpcRequest {
             payload_len: 0,
             argv_count: 0,
             env_count: 0,
-            reserved0: 0,
+            budget_ms: 0,
             registers: RustosUserRegisters::default(),
             path: [0; PROCD_PATH_CAPACITY],
             argv_bytes: [0; PROCD_ARG_BYTES],
@@ -4341,6 +4430,24 @@ pub struct ProcdIpcResponse {
     pub payload_len: u32,
     pub reserved1: u32,
     pub payload: [u8; PROCD_PAYLOAD_CAPACITY],
+}
+
+impl ProcdIpcResponse {
+    /// A typed refusal that happened before any side effect.
+    pub fn not_accepted(op: u16, reason: u16, fork_epoch: u32) -> Self {
+        Self {
+            op,
+            status: PROCD_STATUS_NOT_ACCEPTED,
+            result: i64::from(fork_epoch),
+            action: reason,
+            ..Self::default()
+        }
+    }
+
+    /// `Some(reason)` when procd refused this request without side effect.
+    pub fn not_accepted_reason(&self) -> Option<u16> {
+        (self.status == PROCD_STATUS_NOT_ACCEPTED).then_some(self.action)
+    }
 }
 
 impl Default for ProcdIpcResponse {
@@ -4471,6 +4578,23 @@ pub struct LinuxSyscallOffloadResponse {
     pub payload_len: u32,
     pub reserved0: u32,
     pub payload: [u8; SYSCALL_OFFLOAD_PAYLOAD_CAPACITY],
+}
+
+/// `mmap` of a descriptor whose mapping may wait on vfsd/storaged. It is the
+/// compact address-space frame plus the caller's absolute deadline, so the
+/// service can bound every nested wait by what remains of the caller's budget.
+/// The kernel sends it over the queued (detachable) transport; `syscalld`
+/// detaches it from its policy receive loop onto a bounded SLOW executor that
+/// replies once. Its distinct size is the wire discriminator.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LinuxSyscallOffloadFileMapRequest {
+    pub map: LinuxSyscallOffloadFastMemRequest,
+    /// Absolute `CLOCK_MONOTONIC` nanoseconds at which the caller stops waiting.
+    pub deadline_ns: u64,
+    /// Must be zero. It also keeps this frame's size (88 B) distinct from every
+    /// other request the service receives, which is the wire discriminator.
+    pub reserved: u64,
 }
 
 #[repr(C)]

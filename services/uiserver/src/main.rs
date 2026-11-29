@@ -121,7 +121,6 @@ pub(crate) const WAYLAND_STEP_DISPATCH: usize = 2;
 pub(crate) const WAYLAND_STEP_POINTER_FLUSH: usize = 3;
 pub(crate) const WAYLAND_STEP_FLUSH: usize = 4;
 pub(crate) const WAYLAND_STEP_SEND_CALLBACKS: usize = 5;
-pub(crate) const WAYLAND_STEP_CALLBACK_FLUSH: usize = 6;
 
 pub(crate) fn note_wayland_step(step: usize) {
     WAYLAND_STEP.store(step, Ordering::Release);
@@ -160,7 +159,6 @@ fn wayland_step_name(step: usize) -> &'static str {
         WAYLAND_STEP_POINTER_FLUSH => "pointer-flush",
         WAYLAND_STEP_FLUSH => "flush",
         WAYLAND_STEP_SEND_CALLBACKS => "send-callbacks",
-        WAYLAND_STEP_CALLBACK_FLUSH => "callback-flush",
         _ => "none",
     }
 }
@@ -845,7 +843,12 @@ fn run() -> Result<(), i32> {
                 next_wayland_callback_pulse = callback_now + WAYLAND_FRAME_CALLBACK_INTERVAL;
             }
             next_wayland_backlog_service = now + WAYLAND_BACKLOG_SERVICE_INTERVAL;
-        } else if input.backlog_remaining {
+            // Protocol dispatch, releases, focus and frame callbacks generated
+            // in this turn all share one flush, after the last producer.
+            note_wayland_step(WAYLAND_STEP_FLUSH);
+            wayland.flush_clients();
+            note_wayland_step(WAYLAND_STEP_NONE);
+        } else if input.input_events != 0 {
             note_wayland_step(WAYLAND_STEP_FLUSH);
             wayland.flush_clients();
             note_wayland_step(WAYLAND_STEP_NONE);
@@ -1034,6 +1037,7 @@ fn run() -> Result<(), i32> {
         };
         if let Some(armed) = armed_input {
             let input_to_submit = armed.elapsed();
+            profile::record_input_to_submit(input_to_submit);
             if input_to_submit >= INPUT_TO_SUBMIT_REPORT_THRESHOLD {
                 diag_line(format!(
                     "uiserver: input-to-submit us={} input_us={} wayland_us={} console_us={} submit_us={}",

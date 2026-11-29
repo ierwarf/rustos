@@ -6,7 +6,8 @@ use super::*;
 use rustos_user_abi::syscall::{
     IpcCallWithHandlesArgs, LoaderJobRealmRequest, LoaderSpawnResponse,
     JOB_BOOTSTRAP_ROOT_FD, LOADER_APPLICATION_REALM_RIGHTS, LOADER_JOB_REALM_ABI_VERSION,
-    LOADER_OP_CONFIGURE_JOB_REALM, LOADER_REQUEST_ABI_VERSION, SYS_RUSTOS_IPC_CALL_WITH_HANDLES,
+    LOADER_OP_CONFIGURE_JOB_REALM, LOADER_REQUEST_ABI_VERSION,
+    SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED,
 };
 
 pub(super) fn configure_ready(
@@ -73,7 +74,11 @@ fn configure_blocking(endpoint: u64, descriptor: i32) -> Result<(), i64> {
         recv_fd_count_ptr: &mut received_count as *mut _ as u64,
         ..IpcCallWithHandlesArgs::default()
     };
-    let result = syscall1(SYS_RUSTOS_IPC_CALL_WITH_HANDLES, &args as *const _ as u64);
+    let result = syscall2(
+        SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED,
+        &args as *const _ as u64,
+        rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS,
+    );
     if result < 0 { return Err(-result); }
     if result as usize != core::mem::size_of::<LoaderSpawnResponse>() || received_count != 0
         || response.version != LOADER_REQUEST_ABI_VERSION || response.op != LOADER_OP_CONFIGURE_JOB_REALM

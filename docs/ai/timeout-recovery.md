@@ -1,5 +1,10 @@
 # Timeout, cancellation and recovery ownership
 
+The rules that every Ring3 service obeys while it waits on another service
+(work classes, reply authority, overload, outcome vocabulary, deadline
+constants) are owned by the [service concurrency contract](service-concurrency-contract.md).
+This file composes them with recovery ownership and links each owner.
+
 ## One operation, one admitted deadline
 
 The initiating Ring3 policy owner fixes a monotonic operation end once.
@@ -21,7 +26,11 @@ contracts, not interchangeable timeout constants.
 
 ## Completion and custody
 
-A timeout is not proof that a mutation did not occur. Runtime-control v3 binds
+A timeout is not proof that a mutation did not occur: the outcome is `Unknown`
+in the contract's vocabulary (`NotAccepted`, `Prepared`, `Committed`,
+`Unknown`), and the only legal follow-ups are a query of the same identity or,
+for a service-assigned identity that cannot be queried (loader work), the
+owner's lease retirement. Never a fresh identity. Runtime-control v3 binds
 mutations to an authenticated peer, immutable transaction identity and full
 request fingerprint. Clients retain that identity and query after an ambiguous
 reply. The bounded replay horizon derives from identity creation, so expired
@@ -31,8 +40,9 @@ Worker/resource custody is independent of replay metadata.
 A consumed, timely IPC reply may already transfer a child PID or descriptor.
 The caller must preserve that custody even if it is next scheduled after its
 local deadline; it must not discard a committed child and report a fictitious
-pre-commit failure. Loader cancellation uses only the work lease remainder;
-expired work is retired independently by its server.
+pre-commit failure. Loader cancellation uses the work lease remainder, additionally capped at
+`IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS` (100 ms); expired work is retired
+independently by its server.
 
 Netd's rootd-authorized registration serializes predecessor lease retirement
 with endpoint publication. Packet brokers revalidate exact owner/publication

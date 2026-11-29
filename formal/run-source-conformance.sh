@@ -406,9 +406,11 @@ loader_placed_body="$(sed -n '/^fn handle_placed_request(/,/^fn authorize_loader
 if grep -Fq 'open_immutable_file_snapshot(' <<<"$loader_placed_body" \
     || ! grep -Fq 'snapshot.take_fd()' <<<"$loader_placed_body" \
     || ! grep -Fq 'handles.take_one()' services/loaderd/src/main.rs \
-    || ! grep -Fq 'pending.ticket.poll()' services/loaderd/src/image_staging.rs \
-    || ! grep -Fq 'authorize_loader_operation(pending.request.op, owner.0)' services/loaderd/src/image_staging.rs \
-    || ! grep -Fq 'application_launch::spawn(&pending.request' services/loaderd/src/image_staging.rs; then
+    || ! grep -Fq 'self.leases.get_mut(request.work_id, owner, request.deadline_ns)' services/loaderd/src/image_staging.rs \
+    || ! grep -Fq 'ticket.poll()' services/loaderd/src/image_staging.rs \
+    || ! grep -Fq 'authorize_loader_operation(pending_request.op, owner.0)' services/loaderd/src/image_staging.rs \
+    || ! grep -Fq 'application_launch::spawn(&pending_request' services/loaderd/src/image_staging.rs \
+    || ! grep -Fq 'applications, Some(staged)' services/loaderd/src/image_staging.rs; then
     echo 'loaderd must stage with owner-bound work, move attenuated receive custody, and construct from the same owned snapshot' >&2
     static_failures=$((static_failures + 1))
 fi
@@ -566,11 +568,12 @@ fi
 # sleep here puts the entire idle interval in front of every synchronous caller,
 # which is how a 10 ms sleep became the dominant term in keystroke latency.
 runtimed_idle_body="$(
-    sed -n '/^        let idle_delay =$/,/^    }$/p' \
+    sed -n '/^        let idle_delay = /,/^    }$/p' \
         services/runtimed/src/main.rs
 )"
-if ! grep -Fq 'service_session_endpoint(session_endpoint, &mut state, Some(idle_delay))' \
-    <<<"$runtimed_idle_body"; then
+if ! grep -Fq 'session::service_session_endpoint(' <<<"$runtimed_idle_body" \
+    || ! grep -Fq 'Some(idle_delay),' <<<"$runtimed_idle_body" \
+    || grep -Fq 'thread::sleep(idle_delay)' <<<"$runtimed_idle_body"; then
     echo 'the runtimed idle wait must block on the session endpoint with a bounded deadline, not on a timer' >&2
     static_failures=$((static_failures + 1))
 fi
@@ -634,7 +637,7 @@ done
 # A parked graph wait is answered by the broker pass, so the pass has to visit
 # it, and its deadline has to be inside the idle budget or the broker can sleep
 # through a promise it made.
-if ! rg -Fq 'session::service_console_graph_waiters(&mut state)' services/runtimed/src/main.rs; then
+if ! rg -Fq 'session::service_console_graph_waiters(&mut broker.state)' services/runtimed/src/main.rs; then
     echo 'the runtimed loop must answer parked console-graph waits every pass' >&2
     static_failures=$((static_failures + 1))
 fi
@@ -726,7 +729,7 @@ fi
 # Watchers are answered from the broker pass, so the pass has to visit them.
 # Without this call a held reply is owed forever and the callers that stopped
 # polling never hear about a launch or an exit.
-if ! rg -Fq 'socket::service_running_program_watchers(&mut runtime_connections, &state)' \
+if ! rg -Fq 'socket::service_running_program_watchers(&mut broker.connections, &broker.state)' \
     services/runtimed/src/main.rs; then
     echo 'the runtimed loop must publish the running-set edge to parked watchers every pass' >&2
     static_failures=$((static_failures + 1))
@@ -2139,7 +2142,7 @@ pager-fault-slot-lifecycle/PagerFaultSlotLifecycle|kernel-ps|multitask::pager_fa
 pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::an_interior_unmap_splits_into_two_mappings_like_linux
 pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::surviving_fragments_are_exactly_the_region_minus_the_edit
 pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::prot_none_is_a_ring0_vma_and_a_pager_removal
-pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::an_owned_anonymous_protect_may_change_rights_but_never_to_write_execute
+pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::an_owned_anonymous_protect_can_represent_write_execute
 pager-region-agreement/PagerRegionAgreement|kernel-ps|multitask::pager_vma::tests::ring0_rewrite_matches_the_shared_range_edit_rule
 pager-region-agreement/PagerRegionAgreement|kernel-ps|multitask::pager_vma::tests::a_split_with_no_free_vma_slot_refuses_and_keeps_every_region
 pager-region-agreement/PagerRegionAgreement|kernel-ps|multitask::pager_vma::tests::sparse_unmap_is_idempotent_and_protect_commit_still_require_coverage
@@ -2379,6 +2382,13 @@ endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::r
 endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::receiver_registration_is_bounded_deduplicated_and_refreshes_capacity
 endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::received_request_custody_observation_requires_actual_dequeue_and_exact_live_reply
 endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-compat|user::syscall::linux::ipc_ops::ipc_call_admission::tests::actual_received_call_survives_a_refused_sender_wake_without_certifying_queued_or_uncustodied_requests
+endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::notification_ends_one_bounded_receive_and_never_publishes_a_waiter
+endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::notification_names_parked_receivers_and_is_consumed_by_their_next_receive
+endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::a_request_is_always_offered_before_the_notification
+endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::an_unbounded_receive_never_consumes_the_notification
+endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::only_the_owning_process_may_notify_an_endpoint
+endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::notifications_between_requests_neither_hide_nor_reorder_them
+endpoint-receiver-wakeup/EndpointReceiverWakeup|kernel-ipc-runtime|ipc::tests::receive_transaction_tests::an_expired_bounded_receive_clears_the_latch_with_its_empty_result
 ipc-handle-transfer/IpcHandleTransfer|kernel-ps|multitask::scheduler::tests::retirement_revokes_task_and_process_ipc_authority
 proc-broker-session/ProcBrokerSession|kernel-compat|user::syscall::linux::proc_broker_ops::tests::exited_prepare_owner_cannot_republish_after_cleanup
 rootd-restart-backoff/RootdRestartBackoff|rootd|tests::failed_restart_activation_retires_exact_suspended_child|host-test

@@ -8,21 +8,19 @@ use core::mem::size_of;
 use core::panic::PanicInfo;
 
 use rustos_svc_runtime::ipc;
-use rustos_svc_runtime::syscall::syscall1;
 use rustos_user_abi::syscall::{
     identity_is_exact_sender, CommercialMaxCapabilityLeaseWire,
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
-    CommercialMaxProtocolResponse, LifecycleDrainBrokerArgs, LifecycleEventWire,
+    CommercialMaxProtocolResponse,
     LinuxSyscallOffloadFastMemRequest, LinuxSyscallOffloadFastRequest,
-    LinuxSyscallOffloadFastResponse, LinuxSyscallOffloadRequest,
+    LinuxSyscallOffloadFastResponse, LinuxSyscallOffloadFileMapRequest, LinuxSyscallOffloadRequest,
     LinuxSyscallOffloadResponse, Win32SyscallOffloadRequest, Win32SyscallOffloadResponse,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_MAX_DESCRIPTORS,
     COMMERCIAL_MAX_PROTOCOL_SYSCALLD, COMMERCIAL_MAX_SYSCALLD_OP_CLOCK_POLICY,
     COMMERCIAL_MAX_SYSCALLD_OP_COLD_SYSCALL_OFFLOAD, COMMERCIAL_MAX_SYSCALLD_OP_CREDS_LIMITS,
     COMMERCIAL_MAX_SYSCALLD_OP_LINUX_POLICY, COMMERCIAL_MAX_SYSCALLD_OP_MM_POLICY,
     COMMERCIAL_MAX_SYSCALLD_OP_RANDOM_POLICY, COMMERCIAL_MAX_SYSCALLD_OP_WIN32_POLICY,
-    IPC_MAX_INLINE_BYTES, IPC_SERVICE_LINUX_SYSCALLD, LIFECYCLE_BROKER_MODE_MAP_NOTIFY,
-    LIFECYCLE_DRAIN_BROKER_ABI_VERSION, LIFECYCLE_DRAIN_MAX_EVENTS, LIFECYCLE_EVENT_EXIT,
+    IPC_MAX_INLINE_BYTES, IPC_SERVICE_LINUX_SYSCALLD, LIFECYCLE_EVENT_EXIT,
     SYSCALL_OFFLOAD_ABI_VERSION,
     SYSCALL_OFFLOAD_OP_LINUX_BRK,
     SYSCALL_OFFLOAD_OP_LINUX_GETEGID, SYSCALL_OFFLOAD_OP_LINUX_GETEUID,
@@ -45,13 +43,13 @@ use rustos_user_abi::syscall::{
     SYSCALL_OFFLOAD_OP_WIN32_CLOSE, SYSCALL_OFFLOAD_OP_WIN32_DELAY_EXECUTION,
     SYSCALL_OFFLOAD_OP_WIN32_EXIT_PROCESS, SYSCALL_OFFLOAD_OP_WIN32_GET_CONSOLE_MODE,
     SYSCALL_OFFLOAD_OP_WIN32_READ_FILE, SYSCALL_OFFLOAD_OP_WIN32_WRITE_FILE,
-    SYSCALL_OFFLOAD_PATH_CAPACITY, SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER,
+    SYSCALL_OFFLOAD_PATH_CAPACITY,
     WIN32_SYSCALL_OFFLOAD_ABI_VERSION,
 };
 use rustos_user_abi::windows::ERROR_INVALID_PARAMETER;
 
 use syscalld::{
-    affinity_policy, classify_reply_recv_recovery, errno, fast_offload, linux_policy,
+    affinity_policy, classify_reply_recv_recovery, errno, fast_offload, file_map, linux_policy,
     ReplyRecvRecoveryAction,
 };
 mod win32_policy;
@@ -88,13 +86,16 @@ fn service_main() {
     if let Err(errno) = rustos_svc_runtime::heartbeat::spawn_thread(rustos_user_abi::syscall::IPC_SERVICE_LINUX_SYSCALLD) {
         ipc::debug_line(&alloc::format!("syscalld: heartbeat thread unavailable errno={errno}"));
     }
-    init_lifecycle_notify();
-    drain_lifecycle_events_uncached();
+    let mut lifecycle = rustos_svc_runtime::lifecycle::DrainCursor::new();
+    if lifecycle.init() {
+        ipc::debug_line("syscalld: lifecycle notification mapped");
+    }
+    drain_lifecycle_events(&mut lifecycle);
     ipc::debug_line("syscalld: lifecycle drain ready");
-    serve(endpoint as u64);
+    serve(endpoint as u64, lifecycle);
 }
 
-fn serve(endpoint: u64) {
+fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCursor) {
     let mut request = [0_u8; IPC_MAX_INLINE_BYTES];
     let mut reply_cap = 0_u64;
     let mut sender_pid = 0_u64;
@@ -124,8 +125,21 @@ fn serve(endpoint: u64) {
         // Apply every queued exit/exec before interpreting the next request. This
         // local broker drain is bounded and cannot wait on another service,
         // so syscalld recovery never participates in a bootstrap IPC cycle.
-        drain_lifecycle_events();
-        let response = handle_request(received as usize, &request, sender_pid, sender_tid);
+        drain_lifecycle_events(&mut lifecycle);
+        let response =
+            handle_request(received as usize, &request, sender_pid, sender_tid, reply_cap);
+        if matches!(response, SyscallOffloadReply::Detached) {
+            // A SLOW executor owns the reply capability and replies once. This
+            // thread must not reply: it goes straight back to receive.
+            received = recv_syscall_request(
+                endpoint,
+                &mut request,
+                &mut reply_cap,
+                &mut sender_pid,
+                &mut sender_tid,
+            );
+            continue;
+        }
         let next_received = reply_recv_syscall_request(
             endpoint,
             reply_cap,
@@ -219,84 +233,19 @@ fn reply_recv_syscall_request(
     result
 }
 
-static LIFECYCLE_NOTIFY_ADDR: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-static LIFECYCLE_LAST_SEEN_SEQ: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
-fn init_lifecycle_notify() {
-    let mut notify_va = 0_u64;
-    let args = LifecycleDrainBrokerArgs {
-        abi_version: LIFECYCLE_DRAIN_BROKER_ABI_VERSION,
-        mode: LIFECYCLE_BROKER_MODE_MAP_NOTIFY,
-        out_events_ptr: (&mut notify_va as *mut u64) as u64,
-        out_capacity: 1,
-        out_count_ptr: 0,
-        ..LifecycleDrainBrokerArgs::default()
-    };
-    let result = unsafe {
-        syscall1(
-            SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER,
-            (&args as *const LifecycleDrainBrokerArgs) as u64,
-        )
-    };
-    if result > 0 && notify_va != 0 {
-        LIFECYCLE_NOTIFY_ADDR.store(notify_va, core::sync::atomic::Ordering::Release);
-    }
-}
-
-fn drain_lifecycle_events() {
-    let notify_addr = LIFECYCLE_NOTIFY_ADDR.load(core::sync::atomic::Ordering::Acquire);
-    if notify_addr != 0 {
-        // SAFETY: `notify_addr` is a read-only 64-byte-aligned kernel-mapped
-        // `AtomicU64` slot in the permanent lifecycle notify page.
-        let seq = unsafe {
-            (&*(notify_addr as *const core::sync::atomic::AtomicU64))
-                .load(core::sync::atomic::Ordering::Acquire)
-        };
-        if seq == LIFECYCLE_LAST_SEEN_SEQ.load(core::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        drain_lifecycle_events_uncached();
-        LIFECYCLE_LAST_SEEN_SEQ.store(seq, core::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    drain_lifecycle_events_uncached();
-}
-
-fn drain_lifecycle_events_uncached() {
-    let mut events = [LifecycleEventWire::default(); LIFECYCLE_DRAIN_MAX_EVENTS];
-    let mut count = 0_u32;
-    let args = LifecycleDrainBrokerArgs {
-        abi_version: LIFECYCLE_DRAIN_BROKER_ABI_VERSION,
-        out_events_ptr: events.as_mut_ptr() as u64,
-        out_capacity: LIFECYCLE_DRAIN_MAX_EVENTS as u32,
-        out_count_ptr: &mut count as *mut u32 as u64,
-        ..LifecycleDrainBrokerArgs::default()
-    };
-    let ret = unsafe {
-        syscall1(
-            SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER,
-            (&args as *const LifecycleDrainBrokerArgs) as u64,
-        )
-    };
-    if ret < 0 {
-        // EOVERFLOW means at least one process identity is unknown. Any
-        // failure is handled identically so stale credential/MM authority can
-        // never survive an uncertain lifecycle baseline.
+fn drain_lifecycle_events(cursor: &mut rustos_svc_runtime::lifecycle::DrainCursor) {
+    let result = cursor.drain(|event| match event.event {
+        LIFECYCLE_EVENT_EXIT => linux_policy::handle_process_exit_pid(event.pid),
+        rustos_user_abi::syscall::LIFECYCLE_EVENT_EXEC =>
+            linux_policy::handle_process_exec_pid(event.pid),
+        rustos_user_abi::syscall::LIFECYCLE_EVENT_FORK =>
+            linux_policy::handle_process_fork_pid(event.pid, event.parent_pid),
+        _ => {}
+    });
+    if result.is_err() {
+        // No stale credential or MM state survives an uncertain baseline.
         linux_policy::clear_process_policy();
         ipc::debug_line("syscalld: lifecycle evidence reset after drain failure");
-        return;
-    }
-    // The count is kernel-written; never let it index past the local buffer.
-    for event in &events[..(count as usize).min(LIFECYCLE_DRAIN_MAX_EVENTS)] {
-        if event.event == LIFECYCLE_EVENT_EXIT {
-            linux_policy::handle_process_exit_pid(event.pid);
-        } else if event.event == rustos_user_abi::syscall::LIFECYCLE_EVENT_EXEC {
-            linux_policy::handle_process_exec_pid(event.pid);
-        } else if event.event == rustos_user_abi::syscall::LIFECYCLE_EVENT_FORK {
-            linux_policy::handle_process_fork_pid(event.pid, event.parent_pid);
-        }
     }
 }
 
@@ -308,6 +257,8 @@ enum SyscallOffloadReply {
     Linux(LinuxSyscallOffloadResponse),
     Win32(Win32SyscallOffloadResponse),
     Commercial(CommercialMaxProtocolResponse),
+    /// The request was handed to a SLOW executor, which replies itself.
+    Detached,
 }
 
 impl SyscallOffloadReply {
@@ -321,6 +272,7 @@ impl SyscallOffloadReply {
             Self::Commercial(response) => {
                 (response as *const CommercialMaxProtocolResponse).cast::<u8>()
             }
+            Self::Detached => core::ptr::null(),
         }
     }
 
@@ -330,6 +282,7 @@ impl SyscallOffloadReply {
             Self::Linux(_) => size_of::<LinuxSyscallOffloadResponse>(),
             Self::Win32(_) => size_of::<Win32SyscallOffloadResponse>(),
             Self::Commercial(_) => size_of::<CommercialMaxProtocolResponse>(),
+            Self::Detached => 0,
         }
     }
 }
@@ -339,6 +292,7 @@ fn handle_request(
     bytes: &[u8],
     sender_pid: u64,
     sender_tid: u64,
+    reply_cap: u64,
 ) -> SyscallOffloadReply {
     // Every `read_unaligned` below reads `received` bytes out of `bytes`; a
     // length the kernel reports beyond the receive buffer is never trusted.
@@ -353,6 +307,10 @@ fn handle_request(
         return SyscallOffloadReply::LinuxFast(handle_fast_linux_request(
             &request, sender_pid, sender_tid,
         ));
+    }
+    if received == size_of::<LinuxSyscallOffloadFileMapRequest>() {
+        let request = read_unaligned::<LinuxSyscallOffloadFileMapRequest>(bytes);
+        return dispatch_file_map(&request, sender_pid, sender_tid, reply_cap);
     }
     if received == size_of::<LinuxSyscallOffloadFastMemRequest>() {
         let request = read_unaligned::<LinuxSyscallOffloadFastMemRequest>(bytes);
@@ -386,6 +344,68 @@ fn handle_request(
         ..LinuxSyscallOffloadResponse::default()
     };
     SyscallOffloadReply::Linux(response)
+}
+
+/// Hands a file-backed `mmap` to the SLOW lane. Runs on the receive thread and
+/// never waits: it validates, claims an executor and returns.
+fn dispatch_file_map(
+    request: &LinuxSyscallOffloadFileMapRequest,
+    sender_pid: u64,
+    sender_tid: u64,
+    reply_cap: u64,
+) -> SyscallOffloadReply {
+    let lane = &file_map::LANE;
+    match file_map::dispatch(
+        lane,
+        request,
+        sender_pid,
+        sender_tid,
+        reply_cap,
+        rustos_svc_runtime::syscall::monotonic_nanos(),
+        |slot| {
+            // SAFETY: the stack is this slot's private region and the entry
+            // never returns; it frees the slot in its exit instruction.
+            unsafe {
+                rustos_svc_runtime::worker::spawn(lane.stack_top(slot), file_map_executor)
+            }
+        },
+    ) {
+        file_map::Dispatch::Detached => SyscallOffloadReply::Detached,
+        file_map::Dispatch::Reply(response) => SyscallOffloadReply::LinuxFast(response),
+        file_map::Dispatch::Inline(job) => SyscallOffloadReply::LinuxFast(
+            file_map::execute_with(&job, linux_policy::handle_file_map),
+        ),
+    }
+}
+
+/// One transient SLOW executor: runs one file-backed `mmap` under the caller's
+/// absolute deadline, replies once and ends, freeing its own stack slot.
+extern "C" fn file_map_executor() -> ! {
+    let lane = &file_map::LANE;
+    let slot = lane.current_slot();
+    if let Some((job, permit)) = lane.take(slot) {
+        let response = file_map::execute_with(&job, linux_policy::handle_file_map);
+        // SAFETY: the response lives until the call returns and this executor
+        // owns the one-shot reply capability its receive thread handed over.
+        let outcome = unsafe {
+            ipc::reply_detached(
+                job.reply_cap,
+                (&response as *const LinuxSyscallOffloadFastResponse).cast::<u8>(),
+                size_of::<LinuxSyscallOffloadFastResponse>(),
+            )
+        };
+        match outcome {
+            ipc::ReplyOutcome::Delivered => {}
+            // The caller timed out, exited or exec'd: its request lease already
+            // refused any late mapping, so dropping the reply is exact.
+            ipc::ReplyOutcome::CallerGone => {}
+            ipc::ReplyOutcome::Refused(_) => {
+                ipc::debug_line("syscalld: detached file-map reply refused");
+            }
+        }
+        drop(permit);
+    }
+    lane.exit_thread(slot)
 }
 
 fn handle_fast_mem_request(

@@ -78,6 +78,7 @@ mod snapshot_client;
 mod image_staging;
 
 use commit::{commit_prepared_executable, LoaderOperation};
+use loaderd::application_jobs::UI_SERVER_EXEC_PATH;
 use loaderd::{
     activate_batch_targets_valid, prepare_authority, classify_loader_wire_size,
     classify_reply_recv_recovery, completion_demotion_due, fused_loader_reply_eligible,
@@ -85,7 +86,6 @@ use loaderd::{
 };
 
 const SYS_EXIT: u64 = 60;
-const UI_SERVER_EXEC_PATH: &str = "/services/uiserver/uiserver.elf";
 static POST_UI_DEMOTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(test))]
@@ -647,7 +647,7 @@ fn handle_request(
     image_work.begin(request, (sender_pid, sender_tid), placement, applications)
 }
 
-fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, snapshot: Option<ImmutableFileSnapshot>) -> HandledLoaderRequest {
+fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, snapshot: Option<StagedImage>) -> HandledLoaderRequest {
     let mut response = LoaderSpawnResponse {
         version: LOADER_REQUEST_ABI_VERSION, op: request.op, pid: -1, ..LoaderSpawnResponse::default()
     };
@@ -690,12 +690,12 @@ fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, 
     }
     // Use the exact canonical sealed image from staging; never reopen a path
     // or restart its transfer deadline after admission.
-    let Some(mut snapshot) = snapshot else {
+    let Some(StagedImage { main: mut main_snapshot, admission: executable_admission, interpreter }) = snapshot else {
         response.status = EINVAL;
         return spawn_response(response);
     };
-    let fd = snapshot.take_fd();
-    let exec_path = snapshot.resolved_path.as_str();
+    let fd = main_snapshot.take_fd();
+    let exec_path = main_snapshot.resolved_path.as_str();
     let exec_path_c = match CString::new(exec_path) {
         Ok(path) => path,
         Err(_) => {
@@ -706,17 +706,9 @@ fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, 
     };
     if boot_trace_enabled() {
         trace_line(&format!("loaderd: open done exec={exec_path}"));
-        trace_line(&format!("loaderd: validate begin exec={exec_path}"));
     }
-    let executable_admission = match validate_executable_fd(fd) {
-        Ok(admission) => admission,
-        Err(errno) => {
-            debug_line("loaderd: validate executable failed");
-            let _ = syscall1(SYS_CLOSE, fd as u64);
-            response.status = errno;
-            return spawn_response(response);
-        }
-    };
+    // The image was admitted (and any interpreter made resident) by PREPARE;
+    // nothing here reads a path or waits on vfsd.
     let executable_format = executable_admission.format();
     response.image_format = executable_format;
     if boot_trace_enabled() {
@@ -811,7 +803,8 @@ fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, 
         &executable_admission,
         &argv,
         &env,
-        AbsoluteDeadline::after(request.deadline_ns, 0),
+        AbsoluteDeadline::at(request.deadline_ns),
+        interpreter,
     ) {
         Ok(prepared) => prepared,
         Err(errno) => {
@@ -1144,6 +1137,15 @@ fn probe_image(path: &str) -> Result<u16, i32> {
     result
 }
 
+/// Everything PREPARE made resident for one commit: the admitted primary image
+/// and, for a dynamic ELF, the dynamic linker snapshot. Dropping it closes every
+/// still-owned fd, which is the exact undo of a prepared-but-uncommitted image.
+struct StagedImage {
+    main: ImmutableFileSnapshot,
+    admission: ExecutableAdmission,
+    interpreter: Option<ImmutableFileSnapshot>,
+}
+
 struct ImmutableFileSnapshot {
     fd: i32,
     file_bytes: u64,
@@ -1164,7 +1166,7 @@ fn open_immutable_file_snapshot(path: &str, target_pid: u64, dirfd: u64) -> Resu
 }
 fn open_immutable_file_snapshot_until(path: &str, target_pid: u64, dirfd: u64, parent: AbsoluteDeadline) -> Result<ImmutableFileSnapshot, i32> {
     let cap = rustos_svc_runtime::syscall::monotonic_nanos().saturating_add(EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS * NANOS_PER_MILLI);
-    snapshot_client::open(path, target_pid, dirfd, AbsoluteDeadline::after(parent.end_ns().min(cap), 0))
+    snapshot_client::open(path, target_pid, dirfd, AbsoluteDeadline::at(parent.end_ns().min(cap)))
 }
 
 fn close_fds(fds: &[i32]) {

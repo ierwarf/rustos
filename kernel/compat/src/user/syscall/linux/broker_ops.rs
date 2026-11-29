@@ -58,6 +58,7 @@ pub(super) fn is_linux_rustos_broker_syscall(syscall_number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_APP_BUFFER_ALLOC
             | linux_abi::SYS_RUSTOS_NET_BROKER
             | linux_abi::SYS_RUSTOS_INPUT_STATS_BROKER
+            | rustos_user_abi::syscall::SYS_RUSTOS_INPUT_READ_CHECK_BROKER
             | linux_abi::SYS_RUSTOS_INPUT_INGEST_BROKER
             | linux_abi::SYS_RUSTOS_INPUT_WAIT_BROKER
             | linux_abi::SYS_RUSTOS_DEVICE_OPEN_BROKER
@@ -88,6 +89,9 @@ pub(super) fn dispatch_linux_rustos_broker_syscall(frame: &SyscallFrame) -> u64 
         linux_abi::SYS_RUSTOS_NET_BROKER => syscall_linux_rustos_net_broker(frame.rdi),
         linux_abi::SYS_RUSTOS_INPUT_STATS_BROKER => {
             syscall_linux_rustos_input_stats_broker(frame.rdi)
+        }
+        rustos_user_abi::syscall::SYS_RUSTOS_INPUT_READ_CHECK_BROKER => {
+            syscall_linux_rustos_input_read_check_broker(frame.rdi)
         }
         linux_abi::SYS_RUSTOS_INPUT_INGEST_BROKER => {
             syscall_linux_rustos_input_ingest_broker(frame.rdi)

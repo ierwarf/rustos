@@ -3,11 +3,13 @@
 
 extern crate alloc;
 
+pub mod admission;
 pub mod allocator;
 pub mod ipc;
 pub mod pager;
 pub mod provider_client;
 pub mod loader_client;
+pub mod lifecycle;
 pub mod checkpoint_idl;
 pub mod heartbeat;
 pub mod worker;

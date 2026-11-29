@@ -164,6 +164,51 @@ pub fn receive_or_wait_inline_payload<const N: usize>(
     handle_capacity: usize,
     may_wait: bool,
 ) -> Result<EndpointReceivePayload<N>, IpcError> {
+    receive_or_wait_payload_with::<N>(
+        endpoint,
+        receiver_task_id,
+        request_capacity,
+        handle_capacity,
+        may_wait,
+        false,
+    )
+}
+
+/// `receive_or_wait_inline_payload` for a *bounded* receiver that also treats
+/// the endpoint's latched owner notification as a wake source.
+///
+/// A queued or fast request is always offered first. Only when none exists is
+/// the latch taken: it is reported exactly like an expired wait
+/// (`EndpointReceivePayload::Empty`, no waiter published), so the receiver
+/// returns to its caller to look at its other event sources. The latch is read
+/// and cleared under the same endpoint guard that publishes the waiter, so a
+/// notification posted before the receiver is parked is never lost and one
+/// posted after it is parked finds the waiter to wake.
+pub fn receive_or_wait_notifiable_inline_payload<const N: usize>(
+    endpoint: KernelEndpointHandle,
+    receiver_task_id: u64,
+    request_capacity: usize,
+    handle_capacity: usize,
+    may_wait: bool,
+) -> Result<EndpointReceivePayload<N>, IpcError> {
+    receive_or_wait_payload_with::<N>(
+        endpoint,
+        receiver_task_id,
+        request_capacity,
+        handle_capacity,
+        may_wait,
+        true,
+    )
+}
+
+fn receive_or_wait_payload_with<const N: usize>(
+    endpoint: KernelEndpointHandle,
+    receiver_task_id: u64,
+    request_capacity: usize,
+    handle_capacity: usize,
+    may_wait: bool,
+    consume_notification: bool,
+) -> Result<EndpointReceivePayload<N>, IpcError> {
     // The legacy 256-byte fast image also receives larger queued byte messages.
     // Only a smaller compact image narrows the queued admission bound.
     let request_capacity = if N < IPC_FAST_INLINE_BYTES { request_capacity.min(N) } else { request_capacity };
@@ -179,11 +224,55 @@ pub fn receive_or_wait_inline_payload<const N: usize>(
             {
                 return Ok(EndpointReceivePayload::Queued(received));
             }
-            if !may_wait {
+            // Cleared even when the wait has already expired: the receiver is
+            // returning to its sources now, which is what the notification asked.
+            let notified = consume_notification && core::mem::take(&mut object.notified);
+            if !may_wait || notified {
                 return Ok(EndpointReceivePayload::Empty);
             }
             register_receiver(object, receiver_task_id, request_capacity)?;
             Ok(EndpointReceivePayload::Waiting)
+        })
+        .ok_or(IpcError::InvalidHandle)?
+}
+
+/// Receivers parked on an endpoint when it was notified, to be woken by the
+/// caller. A receiver stays published until it withdraws itself, exactly as it
+/// does after a timer wake, so a request that arrives first still finds it.
+#[derive(Clone, Copy, Debug)]
+pub struct EndpointNotifyWake {
+    receivers: [u64; super::MAX_ENDPOINT_WAITERS],
+    len: usize,
+}
+
+impl EndpointNotifyWake {
+    pub fn receivers(&self) -> &[u64] {
+        &self.receivers[..self.len]
+    }
+}
+
+/// Latch one coalescing notification on `endpoint` and name the receivers to
+/// wake. Only the endpoint's owning *process* may notify it: a kernel-owned or
+/// task-owned endpoint, or another process's, is `PermissionDenied`, decided
+/// under the same slot guard that latches it. The latch carries no data and
+/// grants no authority; it only ends one bounded receive early. Fixed storage
+/// keeps the slot guard allocation-free.
+pub fn notify_endpoint(
+    endpoint: KernelEndpointHandle,
+    owner_process_id: u64,
+) -> Result<EndpointNotifyWake, IpcError> {
+    ENDPOINTS
+        .with_mut(endpoint.raw(), |object| {
+            if object.owner != Some(EndpointOwner::Process(owner_process_id)) {
+                return Err(IpcError::PermissionDenied);
+            }
+            object.notified = true;
+            let mut wake = EndpointNotifyWake { receivers: [0; super::MAX_ENDPOINT_WAITERS], len: 0 };
+            for waiter in object.waiting_receivers.iter().take(super::MAX_ENDPOINT_WAITERS) {
+                wake.receivers[wake.len] = waiter.task_id;
+                wake.len += 1;
+            }
+            Ok(wake)
         })
         .ok_or(IpcError::InvalidHandle)?
 }

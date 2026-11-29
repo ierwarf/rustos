@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn direct_supervisor_activation_is_self_bound() {
+    assert!(activation_requester_allowed(false, Some(7), 7));
+    assert!(!activation_requester_allowed(false, Some(7), 8));
+    assert!(!activation_requester_allowed(false, None, 7));
+    assert!(activation_requester_allowed(true, None, 8));
+}
+
+#[test]
 fn broker_authority_identity_exhaustion_never_wraps() {
     let counter = AtomicU64::new(u64::MAX);
     assert_eq!(allocate_nonwrapping_broker_identity(&counter), None);
@@ -315,9 +323,14 @@ fn single_activation_resolves_claimed_requester_identity_not_loaderd_context() {
                 .next()
         })
         .expect("single activate broker");
-    let service_gate = activation
-        .find("if !current_process_can_load()")
+    let loader_gate = activation
+        .find("let loader = current_process_can_load()")
         .expect("loaderd capability gate");
+    let service_gate = activation
+        .find("if !activation_requester_allowed(loader, supervisor, args.requester_pid)")
+        .expect("direct supervisor must match its own requester");
+    assert!(loader_gate < service_gate);
+    assert!(activation[..service_gate].contains("ServiceCapability::RootSupervisor"));
     let requester_identity = activation
         .find("resolve_deferred_activation_identities(")
         .expect("claimed requester identity resolution");

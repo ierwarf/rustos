@@ -25,6 +25,7 @@ use core::mem::size_of;
 use x86_64::VirtAddr;
 
 use crate::memory::PageTableFlags;
+use crate::user::handles::{KernelHandle, RemoteVfsHandleKind};
 
 use super::*;
 
@@ -178,6 +179,32 @@ fn validate_current_exec_prot(prot: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Whether this `mmap` may wait on vfsd/storaged inside syscalld (a descriptor
+/// naming a remote file) and so travels as the deadline-bearing frame that
+/// syscalld runs on a SLOW executor instead of its policy receive thread.
+///
+/// A process holding vfsd's policy capability keeps the compact frame: vfsd must
+/// never wait on syscalld for a mapping that syscalld would resolve through
+/// vfsd. The classification is only a routing hint; syscalld describes the
+/// descriptor itself and the commit re-validates it.
+fn mmap_waits_on_storage(flags: u64, fd: u64) -> bool {
+    if flags & linux_abi::MAP_ANONYMOUS != 0 {
+        return false;
+    }
+    if ipc_ops::current_process_has_service_capability(ServiceCapability::VfsPolicy) {
+        return false;
+    }
+    multitask::with_current_user_process_state_mut(|_, _, state| {
+        state.handles().get_entry(fd).is_some_and(|entry| {
+            matches!(
+                entry.handle(),
+                KernelHandle::RemoteVfs(remote) if remote.kind() == RemoteVfsHandleKind::File
+            )
+        })
+    })
+    .unwrap_or(false)
+}
+
 pub(super) fn syscall_linux_mmap(
     requested_addr: u64,
     user_len: u64,
@@ -203,15 +230,19 @@ pub(super) fn syscall_linux_mmap(
             // directly; every other mapping vfsd makes still goes to syscalld.
             return bootstrap_mmap(requested_addr, user_len, prot, flags, fd, offset);
         }
-        let response = match call_syscalld_fast_mem(
-            SYSCALL_OFFLOAD_OP_LINUX_MMAP,
-            requested_addr,
-            user_len,
-            prot as u32,
-            flags,
-            fd,
-            offset,
-        ) {
+        let response = match if mmap_waits_on_storage(flags, fd) {
+            call_syscalld_file_map(requested_addr, user_len, prot as u32, flags, fd, offset)
+        } else {
+            call_syscalld_fast_mem(
+                SYSCALL_OFFLOAD_OP_LINUX_MMAP,
+                requested_addr,
+                user_len,
+                prot as u32,
+                flags,
+                fd,
+                offset,
+            )
+        } {
             Ok(response) => response,
             Err(_) if !ipc_ops::service_registered(linux_abi::IPC_SERVICE_LINUX_SYSCALLD) => {
                 return bootstrap_mmap(requested_addr, user_len, prot, flags, fd, offset);

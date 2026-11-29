@@ -269,6 +269,15 @@ When the IDL from the [Ring3 Process Model](ring3-process-model.md) exists, this
 struct is its first generated type; until then it is a `#[repr(C)]` struct with
 `abi_version`, like the existing broker arguments.
 
+In the implemented Job ABI v4, only `CREATE_CHILD` accepts execution-memory
+flags. With zero flags the child inherits its parent's class. The live root
+supervisor can create the separate JIT-capable realm using
+`JOB_CREATE_APPLICATION_REALM` and its bootstrap root Job authority.
+`JOB_CREATE_STRICT_CHILD` is an attenuation under an existing typed
+create-child right: the new child and its ordinary descendants are strict W^X
+without leaving the parent's accounting or retirement tree. The two flags are
+mutually exclusive. Neither flag changes an existing Job or MM.
+
 ### 12. Migration
 
 Each phase ends in the final shape of what it touches.

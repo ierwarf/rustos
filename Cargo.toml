@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["vendor/rust-fatfs"]
+exclude = ["vendor/rust-fatfs", "vendor/wayland-backend"]
 
 members = [
     "boot/boot-protocol",
@@ -97,6 +97,11 @@ default-members = [
 # Pinned upstream c4b8847 with documented malformed-cluster validation fixes.
 [patch."https://github.com/rafalh/rust-fatfs"]
 fatfs = { path = "vendor/rust-fatfs" }
+
+# wayland-backend 0.3.15 with a budgeted per-client dispatch and a non-consuming
+# readiness query (see vendor/wayland-backend/RUSTOS-PATCH.md).
+[patch.crates-io]
+wayland-backend = { path = "vendor/wayland-backend" }
 
 [profile.release]
 panic = "abort"

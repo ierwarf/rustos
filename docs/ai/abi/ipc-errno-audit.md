@@ -1,0 +1,17 @@
+# IPC errno reconciliation (package E)
+
+Scope: compat and Ring 3 service boundaries, with launch and I/O paths first.
+This is a record of decisions, not a claim of exhaustive Linux errno parity.
+The owning ABI documents and [concurrency contract](../service-concurrency-contract.md)
+remain normative. A timeout is not proof that a mutation was not accepted.
+
+| Boundary | Decision and reason | Regression evidence |
+|---|---|---|
+| netd nonblocking send/sendmsg/writev and receive | Keep the transport `ETIMEDOUT` and stream-break record on an ambiguous completion. `EAGAIN` is a delivered socket would-block refusal. Byte-moving operations use the 5 s state-mutation lease, not the 100 ms policy rail. This preserves the distinction promised in the IPC contract; it does not make the underlying socket blocking. | `nonblocking_stream_write_waits_the_state_mutation_lease_not_the_100ms_rail`, `netd_wire_deadline_maps_to_the_same_monotonic_reply_tick` |
+| Errno returned by providers | An invalid status reports `EPROTO`, not a raw value outside Linux's negative errno range. Preserve valid errno. Validate this in loader replies and loaderd's VFS snapshot consumer as well as compat. Typed non-errno outcomes are decoded by their own protocols before generic conversion. | `check_ipc_status_never_lets_an_out_of_range_status_masquerade_as_success`, `invalid_service_status_cannot_escape_as_a_linux_result`, `only_exact_complete_canonical_metadata_with_one_handle_is_terminal` |
+| Public IPC user memory | Inaccessible user pointers return `EFAULT`; malformed lengths/flags still return `EINVAL`. This distinguishes bad memory from a malformed request. | Compat IPC and fused-reply regression suite; no per-site KVM fault injection claimed |
+| VFS checkpoint allocation | Preserve `ENOMEM` from failed reservation; `EIO` remains for genuine provider/I/O failure. | `vfsd` checkpoint suite; allocation exhaustion not injected |
+| Storage generation | Keep both intentional layers: storaged rejects a stale request before submitting I/O with `EAGAIN` so vfsd can reread `INFO`; block layer reports stale identity with `ESTALE`. Do not replay an ambiguous write. | `stale_io_generation_is_rejected_before_a_dvm_submission`, `generation_mismatch_is_stale_not_a_fallback` |
+| `execveat` flags | Unknown bits are `EINVAL` at the compat entry, before copying the path or contacting procd. Recognized but unsupported `AT_SYMLINK_NOFOLLOW` / `AT_EMPTY_PATH` remain `ENOSYS`, preserving glibc `fexecve` fallback. | `execveat_rejects_unknown_flags_before_reading_userspace_or_calling_procd`, `execveat_flags_distinguish_undefined_bits_from_unimplemented_ones` |
+| Deadline ownership | Use named class limits (including initd, pagerd and the shared heartbeat). Use `at` to carry an existing absolute instant through loaderd, loader client, runtimed and inputd; `after` starts a new budget. Snapshot and loader polling backoff must fit the remaining budget. | `at_wraps_an_existing_end_instant_without_inventing_a_budget`, `loader_cancellation_never_remints_the_expired_parent_budget`, `nested_calls_spend_only_the_remaining_deadline`; sub-limit const assertions |
+| `kill(pid <= 0)` | Keep and document `ENOSYS` until process-group selection and signal authorization are implemented. Chrome's `kill(-pgid)` cannot be treated as a successful signal or a single-PID request. | Known feature gap, not Linux compatibility evidence |

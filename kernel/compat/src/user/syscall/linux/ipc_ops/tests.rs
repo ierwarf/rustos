@@ -14,6 +14,16 @@ fn bounded_endpoint_creation_is_an_ipc_primitive_and_rejects_invalid_shape_befor
 }
 
 #[test]
+fn endpoint_notification_is_a_nonblocking_ipc_primitive_that_needs_a_live_owner() {
+    let number = linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY;
+    assert!(is_linux_rustos_ipc_syscall(number));
+    assert_eq!(number, rustos_user_abi::syscall::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY);
+    // A caller with no user process (and so no owned endpoint) is refused
+    // before the endpoint is looked at.
+    assert_eq!(syscall_linux_rustos_ipc_endpoint_notify(1), linux_errno(LINUX_EINVAL));
+}
+
+#[test]
 fn public_ipc_calls_share_the_finite_service_deadline() {
     const {
         assert!(SERVICE_IPC_TIMEOUT_MS > 0);
@@ -396,4 +406,39 @@ fn only_receive_thread_replying_services_take_the_rendezvous() {
     // answer them PermissionDenied.
     assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_DEVMGRD));
     assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_NETD));
+}
+
+/// A `Detachable` call must reach the queued transport untouched: the
+/// rendezvous attempt refuses before it inspects the endpoint, the caller or
+/// the request, and publishes nothing, so a procd executor thread may reply.
+#[test]
+fn detachable_calls_never_attempt_the_rendezvous_and_receive_thread_calls_still_may() {
+    assert!(ReplyAuthority::ReceiveThread.admits_rendezvous());
+    assert!(!ReplyAuthority::Detachable.admits_rendezvous());
+    let endpoint = KernelEndpointHandle::from_raw(1);
+    assert_eq!(
+        try_service_rendezvous_call(ReplyAuthority::Detachable, endpoint, &[1_u8; 64], 0, 5_000),
+        Ok(None)
+    );
+    // The authority gate precedes every other admission check, and a
+    // ReceiveThread call still reaches the shape/identity checks that gate the
+    // rendezvous.
+    let source = include_str!("../ipc_ops.rs");
+    let body = source
+        .split(concat!("fn try_service_rendezvous_call", "("))
+        .nth(1)
+        .and_then(|rest| rest.split("pub(super) fn call_service_endpoint_with_received_entries(").next())
+        .expect("rendezvous body");
+    let gate = body.find("authority.admits_rendezvous()").expect("authority gate");
+    let shape = body.find("service_rendezvous_shape_admits(").expect("shape gate");
+    assert!(gate < shape);
+    // Without an explicit choice a service keeps its audited default.
+    assert_eq!(
+        ReplyAuthority::service_default(linux_abi::IPC_SERVICE_VFSD),
+        ReplyAuthority::ReceiveThread
+    );
+    assert_eq!(
+        ReplyAuthority::service_default(linux_abi::IPC_SERVICE_DEVMGRD),
+        ReplyAuthority::Detachable
+    );
 }

@@ -338,7 +338,7 @@ fn transfer_errno(error: &TransferFailure<i32, i32>) -> i32 {
 ///
 /// ABI v3 admission requires a nonzero, bounded absolute job lease.
 fn request_deadline(request: &VfsExecutableSnapshotRequest) -> Option<AbsoluteDeadline> {
-    (request.deadline_ns != 0).then(|| AbsoluteDeadline::after(request.deadline_ns, 0))
+    (request.deadline_ns != 0).then(|| AbsoluteDeadline::at(request.deadline_ns))
 }
 
 /// Whether the caller's budget is already gone.

@@ -1,6 +1,6 @@
 //! Application-specific placement and terminal-reply custody at loader ingress.
 use super::*;
-use loaderd::application_jobs::{memory_probe_pages, ApplicationJobs, NativeJobs};
+use loaderd::application_jobs::{ApplicationJobs, LaunchMemory, NativeJobs};
 use rustos_user_abi::syscall::{LoaderJobRealmRequest, LOADER_OP_CONFIGURE_JOB_REALM};
 
 pub(super) fn configure(
@@ -32,7 +32,7 @@ pub(super) fn configure(
 
 pub(super) fn spawn(
     request: &LoaderSpawnRequest, sender_pid: u64, placement: Option<u64>,
-    applications: &mut ApplicationJobs, snapshot: Option<ImmutableFileSnapshot>,
+    applications: &mut ApplicationJobs, snapshot: Option<StagedImage>,
 ) -> HandledLoaderRequest {
     let application = request.op == LOADER_OP_SPAWN_EXEC
         && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSIOND, sender_pid) >= 0;
@@ -60,7 +60,7 @@ pub(super) fn spawn(
     // hog's page limit, not UI/service launch budgets.
     let prepared = match applications.prepare(
         &request.application_request,
-        memory_probe_pages(
+        LaunchMemory::for_executable(
             option_env!("RUSTOS_LOADERD_LIMIT_PROBE") == Some("1"),
             &request.exec_path[..request.exec_path_len as usize],
         ),

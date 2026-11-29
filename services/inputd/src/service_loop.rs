@@ -139,29 +139,14 @@ pub(super) fn serve(endpoint: u64) {
             )
         } else if request_size == size_of::<InputdIpcRequest>() {
             let request = read_unaligned::<InputdIpcRequest>(&request_buf);
-            // Keep timekeeping outside the queue critical section and use one
-            // monotonic request-admission timestamp for grant expiry.
-            let now = Instant::now();
             if request.op == INPUTD_IPC_OP_READ {
-                let mut response = InputdReadResponse {
-                    version: INPUTD_IPC_ABI_VERSION,
-                    op: request.op,
-                    ..InputdReadResponse::default()
-                };
-                response.status = match validate(received as usize, &request) {
-                    Ok(())
-                        if !identity_is_exact_sender(
-                            request.pid,
-                            request.tid,
-                            sender_pid,
-                            sender_tid,
-                        ) =>
-                    {
-                        libc::EACCES
-                    }
+                let mut response = InputdReadResponse::default();
+                response.header.status = match admit_read(
+                    request_size, &request, (sender_pid, sender_tid), check_read_descriptor,
+                ) {
                     Ok(()) => {
                         let mut queue = lock_input_queue(&queue);
-                        dispatch_read(&request, &mut response, &mut queue, now)
+                        dispatch_read(&request, &mut response, &mut queue)
                     }
                     Err(errno) => errno,
                 };
@@ -170,7 +155,7 @@ pub(super) fn serve(endpoint: u64) {
                     endpoint,
                     reply_cap,
                     (&response as *const InputdReadResponse).cast::<u8>(),
-                    size_of::<InputdReadResponse>(),
+                    INPUTD_READ_HEADER_BYTES + response.header.payload_len as usize,
                     &mut request_buf,
                     &mut reply_cap,
                     &mut sender_pid,
@@ -195,7 +180,7 @@ pub(super) fn serve(endpoint: u64) {
                     }
                     Ok(()) => {
                         let mut queue = lock_input_queue(&queue);
-                        dispatch(&request, &mut response, &mut queue, now)
+                        dispatch(&request, &mut response, &mut queue)
                     }
                     Err(errno) => errno,
                 };
@@ -239,6 +224,19 @@ pub(super) fn serve(endpoint: u64) {
             next_received
         };
     }
+}
+
+fn admit_read(
+    size: usize,
+    request: &InputdIpcRequest,
+    (pid, tid): (u64, u64),
+    check: impl FnOnce(&InputdIpcRequest) -> Result<(), i32>,
+) -> Result<(), i32> {
+    validate(size, request)?;
+    if request.op != INPUTD_IPC_OP_READ || !identity_is_exact_sender(request.pid, request.tid, pid, tid) {
+        return Err(libc::EACCES);
+    }
+    check(request)
 }
 
 /// These failures cannot be repaired by retrying the same live endpoint.
@@ -387,6 +385,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_read_checks_the_descriptor_of_the_exact_authenticated_sender() {
+        let request = InputdIpcRequest {
+            version: INPUTD_IPC_ABI_VERSION,
+            op: INPUTD_IPC_OP_READ,
+            pid: 11,
+            tid: 16,
+            fd: 3,
+            access: INPUTD_ACCESS_NATIVE,
+            requested_len: 256,
+            ..InputdIpcRequest::default()
+        };
+        let size = size_of::<InputdIpcRequest>();
+        assert_eq!(admit_read(size, &request, (11, 17), |_| unreachable!()), Err(libc::EACCES));
+        assert_eq!(admit_read(size, &request, (12, 16), |_| unreachable!()), Err(libc::EACCES));
+        assert_eq!(admit_read(size, &request, (11, 16), |_| Err(libc::EBADF)), Err(libc::EBADF));
+        assert_eq!(admit_read(size, &request, (11, 16), |received| {
+            assert_eq!(*received, request);
+            Ok(())
+        }), Ok(()));
+    }
 
     #[test]
     fn malformed_dequeued_request_has_terminal_error_reply() {

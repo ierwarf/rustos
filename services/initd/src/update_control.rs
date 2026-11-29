@@ -141,5 +141,10 @@ pub(super) fn stage_release_via_loaderd(
     if response.value0!=epoch||response.value1==0{return Err(EPROTO)}
     Ok(response.value1)
 }
-/// Reading and hashing two images is bulk work, not a heartbeat.
+/// Reading and hashing two images is bulk work, not a heartbeat: this is a
+/// deliberately shorter-than-class bound inside `IPC_BULK_DATA_HARD_LIMIT_MS`
+/// (an owner may be shorter than its class limit, never longer).
 const STAGE_RELEASE_CALL_TIMEOUT_MS:u64=15_000;
+const _:()=assert!(
+    STAGE_RELEASE_CALL_TIMEOUT_MS<=rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS
+);

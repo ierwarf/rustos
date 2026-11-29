@@ -31,6 +31,11 @@ the loader's service job. Partial/denied retirement retains custody.
 Every spawn from the live SESSIOND owner (`runtimed`) receives a new child in
 that realm with limits granted dynamically by `services/loaderd/src/application_grant.rs`
 against the observed `SYS_RUSTOS_TASK_CAPACITY` and `sysinfo` memory before prepare.
+Application children inherit the realm's JIT policy. The deferred launch of the
+exact `/services/uiserver/uiserver.elf` image uses `JOB_CREATE_STRICT_CHILD`
+instead: lifetime and limits are unchanged, but the MM is strict W^X from
+spawn, as required to register a service endpoint. This attenuation is selected
+by loaderd after sender authentication, not by request flags or the app.
 An undeclared `ApplicationRequest` dimension takes the derived default (a quarter
 of the application process/thread budgets and half of physical memory per process),
 while an explicit catalog request (such as Chrome's declared counts) is granted
@@ -67,7 +72,14 @@ protocol/native witnesses do not prove complete C/MM/x86 execution or
 production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
 
 - Runtime launches route through `loaderd` (`IPC_SERVICE_LOADERD`), not direct `SYS_RUSTOS_SPAWN_EXEC`.
-- `SYS_RUSTOS_PROC_*_BROKER` calls fail with `EACCES` unless caller owns `PROCESS_LOADER`.
+- Loader preparation and commit brokers require `PROCESS_LOADER`. The single
+  deferred activation broker also accepts the live root supervisor acting as
+  the exact requester of its own pending spawn. Rootd records and binds the
+  child before activating it directly; it no longer blocks its receiver on
+  loaderd, which can call back into rootd for authorization. A foreign requester
+  is refused and the original one-shot grant and publication barrier still
+  apply. Realm provisioning continues to use the cooperative supervisor and
+  a bounded boot-control call.
 - `SYS_RUSTOS_PROC_PREPARE_BROKER` consumes loaderd's exact
   `PROCESS_LOADER` identity without a reverse procd IPC. Loaderd already owns
   ELF/PE image admission; the broker owns only the bounded prepare-handle
@@ -216,9 +228,33 @@ and procd keep their existing 5 s whole-work budget; ordinary catalog work has
 an explicit 180 s maximum lease and primary snapshot work at most 120 s. Each
 wire call remains capped at 4 s. Interpreter and PE DLL/registry snapshot waits
 are capped by the SAME parent end instant, not fresh full transaction leases.
-Transport failures are not blindly retried; live staging IDs are cancelled on
-caller exit, with bounded cleanup grace. Lost terminal spawn replies retain the
-existing application-job retirement/supervisor custody.
+An empty, delivered `EAGAIN` on begin means no loader work was admitted (for
+example both snapshot slots are busy). Callers back off and retry begin within
+the same deadline; concurrent Linux execs do not have to fail simply because
+the two existing leases are in use. Transport errors and terminal poll results
+are not retried. Work-ID exhaustion is terminal, not capacity pressure. Live
+staging IDs are cancelled on caller exit with bounded cleanup grace; lost
+terminal spawn replies retain application-job retirement/supervisor custody.
+
+**Prepare stages (loaderd).** The BEGIN/POLL/CANCEL ticket is the PREPARE half
+of an image launch: it stages the primary image snapshot and, for an ELF with
+`PT_INTERP`, the interpreter snapshot, each through a thread-bound vfsd job lease,
+one stage per receive turn. A staged record keeps its id, owner and absolute end
+across stages (`LaunchLeases::restore`); its progress is monotone (the
+interpreter stage reports the complete primary image bytes) so the client's
+`validate_reply` invariants hold. COMMIT is `application_launch::spawn` on the
+completed record: it consumes the staged `StagedImage` (main snapshot, admission
+and optional interpreter) and opens no path, so it performs no storage wait.
+Every stage spends only the remaining request budget (`staging::snapshot_stage_end`).
+The table has `SLOTS` = 2 records; a full table is the typed `LOADER_WORK_BUSY`
+refusal with no effect. Cancel, expiry, caller exit and loaderd restart each
+take the record exactly once and close its descriptors (`cancel_owner`,
+`expire_one` are idempotent); `StageStats` (`begun`, `refused_full`,
+`interpreter_stages`, `committed`, `undone`, `high_water`) is sampled into the
+BUSY log. Not converted: PE import/DLL snapshots, `probe_image`/`stage_release_file`
+and the rootd personality gate still wait inside the turn that needs them; the
+loader client polls every 5 ms because no wake primitive links a vfsd job to its
+poller.
 
 VALIDATE_IMAGE is a separate trusted rootd/sessiond operation: it stages and
 validates the actual sealed object (including bounded full-content readback),

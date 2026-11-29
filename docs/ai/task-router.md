@@ -36,6 +36,7 @@ read the sections you need, rather than paging from line 1 by habit.
 | Runtime launch/session | search the owning heading in `contracts-infra.md` | runtime protocol/service symbol; search `contracts-abi.md` only for crossed IPC boundaries |
 | UI/rendering | scoped search in `services/uiserver/src` | `repo-map.md` only if ownership is unclear |
 | Performance optimization/profiling | `.agents/skills/rustos-performance-optimization/SKILL.md` | search `performance-hardening.md`, then measured owner and exact hot symbol |
+| Service waits on another service / overload / timeout-retry / mutation outcome after a lost reply | `service-concurrency-contract.md` | owning per-service doc named in its work-class table; `timeout-recovery.md` for recovery ownership |
 | IPC/syscall/scheduler cost | performance skill + exact benchmark symptom | search the synchronous-IPC section of `performance-hardening.md` and matching `docs/benchmarks/README.md` range |
 | Hardening/security review | relevant section of `core-engineering-contract.md`, then highest-risk owner contract | add ABI/API/system-flow ranges only for crossed boundaries |
 | Add or change an ABI/syscall/handle/protocol identifier, or kernel scope question | `../architecture/evolution-rules.md` | owning `abi/*.md` section and `libs/rustos-user-abi` constants |

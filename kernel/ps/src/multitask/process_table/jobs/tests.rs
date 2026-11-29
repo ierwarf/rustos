@@ -30,6 +30,23 @@ fn application_realm_class_is_inherited_and_recycled_slots_are_strict() {
 }
 
 #[test]
+fn strict_child_preserves_custody_and_never_inherits_writable_execute() {
+    use kernel_mm::api::address_space::ExecMemoryPolicy::{AllowRwx, StrictWx};
+    let _isolation = isolate_process_table();
+    let realm = job_create_application_realm().unwrap();
+    let service = job_create_strict_child(realm).unwrap();
+    let descendant = job_create_child(service).unwrap();
+    let sibling = job_create_child(realm).unwrap();
+    assert_eq!(job_info(service).unwrap().parent, Some(realm));
+    assert_eq!(job_exec_memory_policy(service), Some(StrictWx));
+    assert_eq!(job_exec_memory_policy(descendant), Some(StrictWx));
+    assert_eq!(job_exec_memory_policy(sibling), Some(AllowRwx));
+    job_kill_begin(realm).unwrap();
+    assert_eq!(job_exec_memory_policy(service), None);
+    assert_eq!(job_exec_memory_policy(descendant), None);
+}
+
+#[test]
 fn every_process_starts_in_the_root_job_and_children_inherit_their_parents_job() {
     let _isolation = isolate_process_table();
     let child_job = job_create_child(ROOT_JOB).unwrap();

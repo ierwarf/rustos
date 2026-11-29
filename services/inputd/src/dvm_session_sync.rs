@@ -373,7 +373,7 @@ mod tests {
                 &queue,
                 &mut outcomes,
                 &mut pending_events,
-                AbsoluteDeadline::after(monotonic_nanos(), 0),
+                AbsoluteDeadline::at(monotonic_nanos()),
                 |_, _, _| panic!("expired notification")
             ),
             Err(libc::ETIMEDOUT)

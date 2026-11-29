@@ -33,6 +33,8 @@ use rustos_user_abi::syscall::{ServiceCapability,
     MM_BROKER_OP_MAP_MEMFD_SHARED, MM_BROKER_OP_PROTECT, MM_BROKER_OP_QUERY_LAYOUT, MM_BROKER_OP_QUERY_CONFLICT,
     MM_BROKER_OP_MOVE, MM_BROKER_OP_UNMAP, MM_BROKER_PATH_CAPACITY, VFS_DEVICE_ACCESS_DRM_COMPAT,
     VFS_IPC_PAYLOAD_CAPACITY, RustosMmLibraryBindBrokerResult,
+    MM_BROKER_FLAG_NO_STORAGE_WAIT, MM_BROKER_OP_PREPARE_RESIDENT, MM_BROKER_STATUS_NOT_RESIDENT,
+    SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED,
 };
 
 use rustos_user_abi::pager::MM_BROKER_OP_SET_ANON_POLICY;
@@ -110,6 +112,7 @@ pub(super) fn syscall_linux_rustos_mm_broker(args_ptr: u64) -> u64 {
                     MM_BROKER_OP_QUERY_CONFLICT => broker_query_conflict(&args, t),
                     MM_BROKER_OP_DESCRIBE_FD => broker_describe_fd(&args, t),
                     MM_BROKER_OP_BIND_LIBRARY => broker_bind_library(&args, t),
+                    MM_BROKER_OP_PREPARE_RESIDENT => broker_prepare_resident(&args, t),
                     MM_BROKER_OP_MAP_ANON => broker_map_anon(&args, t),
                     MM_BROKER_OP_MAP_FILE_PRIVATE => broker_map_file_private(&args, t),
                     MM_BROKER_OP_MAP_MEMFD_SHARED => broker_map_memfd_shared(&args, t),
@@ -451,6 +454,12 @@ fn broker_map_file_private(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(),
     if let Some(result) = map_library_alias(args, t, start, len, mapping_end, &source)? {
         return publish_map_result(args, t, &result);
     }
+    // A COMMIT that promised not to wait on storage must not turn into the
+    // eager copy below. Nothing has changed yet, so the refusal is exact and the
+    // service re-prepares (or commits with the waiting path).
+    if wants_no_storage_wait(args) {
+        return Err(i64::from(MM_BROKER_STATUS_NOT_RESIDENT));
+    }
 
     // The eager copy below is a private, fully resident, writable-by-contract
     // range exactly like an eagerly wired anonymous mapping, so it is published
@@ -503,7 +512,7 @@ fn broker_map_file_private(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(),
         }
     };
 
-    if let Err(errno) = copy_file_mapping(t, start, len, args.offset, &source) {
+    if let Err(errno) = copy_file_mapping(t, start, len, args.offset, &source, CallerDeadline::from_wire(args.deadline_ns)) {
         let _ = broker_unmap(args, t);
         return Err(errno);
     }
@@ -612,7 +621,11 @@ fn broker_bind_library(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64
     // vfsd attestation failing (timeout, ENOENT, a non-volume file) is "not
     // eligible", never an error for the mmap that follows.
     let attested;
-    let decision = match offload_ops::call_remote_vfs_file_identity(snapshot.remote_id, t.pid) {
+    let decision = match offload_ops::call_remote_vfs_file_identity(
+        snapshot.remote_id,
+        t.pid,
+        CallerDeadline::from_wire(args.deadline_ns),
+    ) {
         Ok(file) => {
             let decision = decide_bind(&REGISTRY.lock(), &file, snapshot.len);
             attested = file;
@@ -734,6 +747,53 @@ fn library_error_detail(error: crate::library_cache::LibraryError) -> u64 {
     }
 }
 
+/// Whether this map COMMIT promised not to wait on vfsd/storaged.
+fn wants_no_storage_wait(args: &RustosMmBrokerArgs) -> bool {
+    args.flags & MM_BROKER_FLAG_NO_STORAGE_WAIT != 0
+}
+
+/// `MM_BROKER_OP_PREPARE_RESIDENT`: the PREPARE half of a file-backed `mmap`.
+///
+/// Makes the library pages that `[offset, offset + len)` of a bound description
+/// would alias resident, spending only what remains of `args.deadline_ns`. It
+/// maps nothing and publishes nothing, so abandoning it (caller timeout, exit,
+/// exec, a refused COMMIT) needs no undo: the residue is shared cache fill that
+/// every later mapper reuses. The lease guard around it keeps the caller's
+/// process/MM generations exact, and the COMMIT re-validates them.
+///
+/// Refusals are typed and side-effect free: `SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED`
+/// when the range is not a bound library range or could not be made resident
+/// (the mapping then commits through the waiting path), `ETIMEDOUT` when the
+/// caller's budget ended first.
+fn broker_prepare_resident(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
+    let not_accepted = i64::from(SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED);
+    let deadline = CallerDeadline::from_wire(args.deadline_ns);
+    let len = checked_len(args.len)?;
+    if len == 0 || !args.offset.is_multiple_of(PAGE_SIZE) {
+        return Err(LINUX_EINVAL);
+    }
+    deadline.remaining_ms()?;
+    let source = file_mapping_source(t, args.fd)?;
+    let Some((object, file_len)) = bound_library_object(t, args.fd) else {
+        return Err(not_accepted);
+    };
+    let pages = page_count(len)? as u64;
+    let first_page = args.offset / PAGE_SIZE;
+    let Some((alias_pages, _)) = library_alias_page_split(first_page, pages, file_len) else {
+        return Err(not_accepted);
+    };
+    if !REGISTRY.lock().is_demand(object) {
+        // A sealed object is fully resident by construction.
+        return Ok(());
+    }
+    if fill_demand_pages(t, &source, object, file_len, first_page, alias_pages, deadline) {
+        return Ok(());
+    }
+    // A fill that ended because the budget ended is a timeout, not a refusal.
+    deadline.remaining_ms()?;
+    Err(not_accepted)
+}
+
 /// Maps a bound description by aliasing the sealed object's immutable frames.
 ///
 /// `Ok(None)` means "not served here" and nothing was changed: the caller then
@@ -779,8 +839,20 @@ fn map_library_alias(
     // range resident (reading each missing page from vfsd exactly once across
     // all processes) before pinning it; if that is not possible the eager copy
     // below serves the mapping.
-    if REGISTRY.lock().is_demand(object)
-        && !fill_demand_pages(t, source, object, file_len, first_page, alias_pages)
+    // A COMMIT with `MM_BROKER_FLAG_NO_STORAGE_WAIT` never fills: a page that is
+    // not resident makes `pin_range` report `Incomplete`, which the caller turns
+    // into `MM_BROKER_STATUS_NOT_RESIDENT` before any side effect.
+    if !wants_no_storage_wait(args)
+        && REGISTRY.lock().is_demand(object)
+        && !fill_demand_pages(
+            t,
+            source,
+            object,
+            file_len,
+            first_page,
+            alias_pages,
+            CallerDeadline::from_wire(args.deadline_ns),
+        )
     {
         return Ok(None);
     }
@@ -1001,6 +1073,7 @@ fn fill_demand_pages(
     file_len: u64,
     first_page: u64,
     pages: u64,
+    deadline: CallerDeadline,
 ) -> bool {
     let Some(owner) = pager_frame_owner() else {
         demand_decline(4, 0);
@@ -1023,7 +1096,9 @@ fn fill_demand_pages(
             Ok(GapClaim::Done) => return true,
             Ok(GapClaim::Wait { resume }) => {
                 from = resume;
-                if crate::arch::clock::monotonic_nanos().saturating_sub(started) > DEMAND_FILL_WAIT_NS {
+                if crate::arch::clock::monotonic_nanos().saturating_sub(started) > DEMAND_FILL_WAIT_NS
+                    || deadline.remaining_ms().is_err()
+                {
                     demand_decline(6, 0);
                     return false;
                 }
@@ -1034,7 +1109,9 @@ fn fill_demand_pages(
                 let admitted =
                     crate::memory::phys::free_bytes() >= DEMAND_FREE_RESERVE_BYTES + run * PAGE_SIZE;
                 let filled = admitted
-                    && fill_demand_run(t, source, object, owner, group, file_len, start, run, &mut buffer);
+                    && fill_demand_run(
+                        t, source, object, owner, group, file_len, start, run, &mut buffer, deadline,
+                    );
                 if !filled {
                     REGISTRY.lock().unclaim(object, start, run);
                     if !admitted {
@@ -1061,12 +1138,13 @@ fn fill_demand_run(
     start: u64,
     run: u64,
     buffer: &mut Vec<u8>,
+    deadline: CallerDeadline,
 ) -> bool {
     let offset = start * PAGE_SIZE;
     let want = (run * PAGE_SIZE).min(file_len.saturating_sub(offset)) as usize;
     buffer.clear();
     buffer.resize(want, 0);
-    match read_source_range(t, source, offset, buffer) {
+    match read_source_range(t, source, offset, buffer, deadline) {
         Ok(read) if read == want => {}
         Ok(read) => {
             demand_decline(9, read as u64);
@@ -1819,6 +1897,7 @@ fn call_remote_vfs_bulk_read(
     client_pid: u64,
     offset: u64,
     dest: &mut [u8],
+    deadline: CallerDeadline,
 ) -> Result<usize, i64> {
     let want = dest.len().min(VFS_BULK_READ_MAX_BYTES);
     if want == 0 {
@@ -1831,7 +1910,14 @@ fn call_remote_vfs_bulk_read(
     request.arg1 = want as u64;
     let request_bytes = as_bytes(request.as_ref());
     let (response_bytes, entries) =
-        ipc_ops::call_service_endpoint_with_received_entries(IPC_SERVICE_VFSD, request_bytes, 1)?;
+        ipc_ops::call_service_endpoint_with_received_entries_with_timeout(
+            IPC_SERVICE_VFSD,
+            request_bytes,
+            1,
+            // The wait is the class limit or what remains of the caller's
+            // budget, whichever ends first.
+            deadline.cap_timeout_ms(ipc_ops::ServiceIpcClass::BulkData.timeout_ms())?,
+        )?;
     let Some(response) = VfsBulkReadResponse::from_bytes(&response_bytes) else {
         ipc_ops::drop_transfer_entries(entries);
         return Err(LINUX_EINVAL);
@@ -1880,9 +1966,12 @@ fn read_source_range(
     source: &FileMappingSource,
     offset: u64,
     buf: &mut [u8],
+    deadline: CallerDeadline,
 ) -> Result<usize, i64> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        // Every vfsd round trip starts only with budget left.
+        deadline.remaining_ms()?;
         let file_offset = offset.checked_add(filled as u64).ok_or(LINUX_EOVERFLOW)?;
         let count = buf.len() - filled;
         let read = match source {
@@ -1900,6 +1989,7 @@ fn read_source_range(
                                 t.pid,
                                 file_offset,
                                 &mut buf[filled..],
+                                deadline,
                             ) {
                                 Ok(read) => Some(read),
                                 // Transient worker saturation or unsupported virtual file:
@@ -1918,6 +2008,7 @@ fn read_source_range(
                                 t.pid,
                                 file_offset,
                                 count,
+                                deadline,
                             )?;
                             let read = bytes.len().min(count);
                             buf[filled..filled + read].copy_from_slice(&bytes[..read]);
@@ -1942,6 +2033,7 @@ fn copy_file_mapping(
     len: usize,
     offset: u64,
     source: &FileMappingSource,
+    deadline: CallerDeadline,
 ) -> Result<(), i64> {
     let mut copied = 0usize;
     let chunk_cap = if len >= VFS_BULK_READ_MIN_BYTES {
@@ -1954,7 +2046,7 @@ fn copy_file_mapping(
     while copied < len {
         let count = (len - copied).min(chunk.len());
         let file_offset = offset.checked_add(copied as u64).ok_or(LINUX_EOVERFLOW)?;
-        let read = read_source_range(t, source, file_offset, &mut chunk[..count])?;
+        let read = read_source_range(t, source, file_offset, &mut chunk[..count], deadline)?;
         if read == 0 {
             break;
         }
@@ -2160,6 +2252,7 @@ mod tests {
             "MM_BROKER_OP_QUERY_LAYOUT",
             "MM_BROKER_OP_QUERY_CONFLICT",
             "MM_BROKER_OP_DESCRIBE_FD",
+            "MM_BROKER_OP_PREPARE_RESIDENT",
             "MM_BROKER_OP_MAP_ANON",
             "MM_BROKER_OP_MAP_FILE_PRIVATE",
             "MM_BROKER_OP_MAP_MEMFD_SHARED",
@@ -2175,6 +2268,80 @@ mod tests {
                 "{op} must be dispatched only after the lease is validated"
             );
         }
+    }
+
+    /// PREPARE changes nothing; a no-wait COMMIT refuses before its first side
+    /// effect instead of falling through to the waiting eager copy.
+    #[test]
+    fn prepare_is_effect_free_and_a_no_wait_commit_refuses_before_any_effect() {
+        let source = include_str!("mm_broker_ops.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        let prepare = production
+            .split_once("fn broker_prepare_resident(")
+            .unwrap()
+            .1
+            .split_once("/// Maps a bound description by aliasing")
+            .unwrap()
+            .0;
+        for effect in [
+            "address_space_mut",
+            "map_zeroed_user",
+            "publish_map_result",
+            "admit_library_region",
+            "admit_anonymous_region",
+            "unmap_pager_vma_for_process",
+            "set_mapping_cursor",
+            "copy_file_mapping",
+        ] {
+            assert!(!prepare.contains(effect), "PREPARE must not {effect}");
+        }
+        let alias = production
+            .split_once("fn map_library_alias(")
+            .unwrap()
+            .1
+            .split_once("fn pager_frame_owner")
+            .unwrap()
+            .0;
+        assert!(
+            alias.find("wants_no_storage_wait").unwrap() < alias.find("fill_demand_pages(").unwrap(),
+            "the no-wait gate must precede the fill"
+        );
+        let private = production
+            .split_once("fn broker_map_file_private(")
+            .unwrap()
+            .1
+            .split_once("fn bound_library_object")
+            .unwrap()
+            .0;
+        let refusal = private.find("MM_BROKER_STATUS_NOT_RESIDENT").unwrap();
+        assert!(refusal > private.find("map_library_alias(").unwrap());
+        assert!(refusal < private.find("admit_eager_private_file_region(").unwrap());
+        assert!(refusal < private.find("map_zeroed_user_bytes_at").unwrap());
+    }
+
+    /// Every nested vfsd wait of a mapping spends the caller's remaining budget.
+    #[test]
+    fn nested_vfs_waits_are_bounded_by_the_callers_remaining_budget() {
+        let source = include_str!("mm_broker_ops.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        let read = production
+            .split_once("fn read_source_range(")
+            .unwrap()
+            .1
+            .split_once("fn copy_file_mapping(")
+            .unwrap()
+            .0;
+        assert!(read.contains("deadline.remaining_ms()?"), "budget checked before each round trip");
+        assert!(read.contains("deadline,"), "the budget reaches the bulk and PREAD64 calls");
+        let bulk = production
+            .split_once("fn call_remote_vfs_bulk_read(")
+            .unwrap()
+            .1
+            .split_once("fn read_source_range(")
+            .unwrap()
+            .0;
+        assert!(bulk.contains("deadline.cap_timeout_ms("));
+        assert!(!bulk.contains("call_service_endpoint_with_received_entries(\n"));
     }
 
     #[test]

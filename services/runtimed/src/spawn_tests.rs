@@ -38,7 +38,7 @@
             .split_once("pub(super) fn reap_children(")
             .expect("reap entry")
             .1
-            .split_once("/// How long the broker may stay idle")
+            .split_once("/// How long the broker may park")
             .expect("reap boundary")
             .0;
         assert!(
@@ -313,6 +313,52 @@
         assert_eq!(cleanup_failed_spawn(0, |_| Ok(())), Err(libc::EINVAL));
     }
 
+    /// R5: a nested call is granted only what is left of the transaction.
+    #[test]
+    fn nested_calls_spend_only_the_remaining_deadline() {
+        let hard = rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS;
+        let now = runtime_control::monotonic_nanos().unwrap();
+        // No transaction deadline (cleanup): the fixed hard limit.
+        assert_eq!(super::bounded_timeout_ms(None), Ok(hard));
+        // Plenty left: still capped by the hard limit, never raised.
+        assert_eq!(super::bounded_timeout_ms(Some(now + 10 * hard * 1_000_000)), Ok(hard));
+        // Little left: the call gets no more than that.
+        let short = super::bounded_timeout_ms(Some(now + 40_000_000)).unwrap();
+        assert!(short > 0 && short <= 40, "granted {short} ms of a 40 ms remainder");
+        // Spent: refused rather than started with a fresh budget.
+        assert_eq!(super::bounded_timeout_ms(Some(now.saturating_sub(1))), Err(libc::ETIMEDOUT));
+        // And the remainder shrinks as the transaction ages.
+        let deadline = now + 200_000_000;
+        let first = super::bounded_timeout_ms(Some(deadline)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let second = super::bounded_timeout_ms(Some(deadline)).unwrap();
+        assert!(second + 40 <= first, "remaining must fall with elapsed time: {first} -> {second}");
+    }
+
+    #[test]
+    fn a_quiet_broker_waits_the_backstop_and_every_owned_deadline_shortens_it() {
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let state = crate::BrokerState::default();
+        // Nothing owed: the ceiling, and never a polling interval.
+        assert_eq!(super::next_idle_delay(&state, None), crate::IDLE_BACKSTOP);
+
+        // A watcher the broker parked owes its reply by its deadline.
+        let delay = super::next_idle_delay(&state, Some(now + ms(40)));
+        assert!(delay <= ms(40) && delay > std::time::Duration::ZERO);
+
+        // The terminate worker's recreation backoff is a deadline the broker set.
+        let mut state = crate::BrokerState::default();
+        state.terminate_worker = None;
+        state.terminate_worker_retry_at = Some(now + ms(25));
+        assert!(super::next_idle_delay(&state, None) <= ms(25));
+
+        // The launch worker's, likewise, but only while it is absent.
+        let mut state = crate::BrokerState::default();
+        state.launch_worker_retry_at = Some(now + ms(30));
+        assert!(state.launch_worker.is_some() || super::next_idle_delay(&state, None) <= ms(30));
+    }
+
     #[test]
     fn a_lapsed_retry_deadline_never_collapses_the_idle_wait() {
         let mut state = crate::BrokerState::default();
@@ -324,7 +370,7 @@
             .insert(String::from("stale.desktop"), now - std::time::Duration::from_secs(1));
         assert_eq!(
             super::next_idle_delay(&state, None),
-            crate::IDLE_POLL_INTERVAL
+            crate::IDLE_BACKSTOP
         );
         state.retry_after.insert(
             String::from("soon.desktop"),

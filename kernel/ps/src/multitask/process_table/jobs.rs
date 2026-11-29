@@ -16,6 +16,7 @@
 //!   publishing a process into a `Killing` job.
 //! - **Evidence:** `job-lifecycle`.
 use super::*;
+use kernel_mm::api::address_space::ExecMemoryPolicy;
 mod policy;
 pub use rustos_user_abi::syscall::RustosJobPolicy as JobPolicy;
 pub use policy::{JobPolicyInfo, job_policy_allows, job_policy_info, job_set_policy};
@@ -166,7 +167,7 @@ pub(super) struct JobSlot {
     kills: u64,
     limits: JobLimits,
     policy: JobPolicy,
-    application_realm: bool,
+    exec_memory_policy: ExecMemoryPolicy,
     /// Direct + descendants; changed only under the process-table lock.
     /// The Ring3 supervisor retains exact session tokens and owns refunds.
     subtree_sessions: u64,
@@ -187,7 +188,7 @@ impl JobSlot {
             kills: 0,
             limits: JobLimits::UNSET,
             policy: JobPolicy::ALL,
-            application_realm: false,
+            exec_memory_policy: ExecMemoryPolicy::StrictWx,
             subtree_sessions: 0,
             session_limit: LIMIT_UNSET,
             kmem_process_limit_bytes: LIMIT_UNSET,
@@ -209,13 +210,8 @@ impl ProcessTable {
         (slot.in_use && slot.generation == id.generation).then_some(slot)
     }
 
-    pub(super) fn exec_memory_policy_for_job(&self, id: JobId) -> Option<kernel_mm::api::address_space::ExecMemoryPolicy> {
-        let slot = self.job_slot(id)?;
-        Some(if slot.application_realm {
-            kernel_mm::api::address_space::ExecMemoryPolicy::AllowRwx
-        } else {
-            kernel_mm::api::address_space::ExecMemoryPolicy::StrictWx
-        })
+    pub(super) fn exec_memory_policy_for_job(&self, id: JobId) -> Option<ExecMemoryPolicy> {
+        Some(self.job_slot(id)?.exec_memory_policy)
     }
 
     fn job_id_of(&self, index: u32) -> JobId {
@@ -445,7 +441,7 @@ impl ProcessTable {
             // A recycled slot must not inherit its previous tenant's limits.
             slot.limits = JobLimits::UNSET;
             slot.policy = JobPolicy::ALL;
-            slot.application_realm = false;
+            slot.exec_memory_policy = ExecMemoryPolicy::StrictWx;
             slot.session_limit = LIMIT_UNSET;
             slot.kmem_process_limit_bytes = LIMIT_UNSET;
             slot.subtree_sessions = 0;
@@ -458,20 +454,25 @@ impl ProcessTable {
 
 /// Creates a child job under `parent`.
 pub fn job_create_child(parent: JobId) -> Result<JobId, JobError> {
-    job_create_child_inner(parent, false)
+    job_create_child_inner(parent, None)
+}
+
+/// Attenuates execution-memory authority without changing ancestry or limits.
+pub fn job_create_strict_child(parent: JobId) -> Result<JobId, JobError> {
+    job_create_child_inner(parent, Some(ExecMemoryPolicy::StrictWx))
 }
 
 /// Root-supervisor-only entry from the typed Job broker. No user-supplied
 /// path, PID, or existing child Job can promote itself into this realm.
 pub fn job_create_application_realm() -> Result<JobId, JobError> {
-    job_create_child_inner(ROOT_JOB, true)
+    job_create_child_inner(ROOT_JOB, Some(ExecMemoryPolicy::AllowRwx))
 }
 
-pub fn job_exec_memory_policy(id: JobId) -> Option<kernel_mm::api::address_space::ExecMemoryPolicy> {
+pub fn job_exec_memory_policy(id: JobId) -> Option<ExecMemoryPolicy> {
     PROCESS_TABLE.lock().exec_memory_policy_for_job(id)
 }
 
-fn job_create_child_inner(parent: JobId, application_realm: bool) -> Result<JobId, JobError> {
+fn job_create_child_inner(parent: JobId, requested: Option<ExecMemoryPolicy>) -> Result<JobId, JobError> {
     let mut table = PROCESS_TABLE.lock();
     let parent_slot = *table.job_slot(parent).ok_or(JobError::Stale)?;
     if parent_slot.state == JobState::Killing {
@@ -493,7 +494,7 @@ fn job_create_child_inner(parent: JobId, application_realm: bool) -> Result<JobI
     slot.kills = 0;
     slot.limits = JobLimits::UNSET;
     slot.policy = JobPolicy::ALL;
-    slot.application_realm = parent_slot.application_realm || application_realm;
+    slot.exec_memory_policy = requested.unwrap_or(parent_slot.exec_memory_policy);
     slot.subtree_sessions = 0;
     slot.session_limit = LIMIT_UNSET;
     slot.kmem_process_limit_bytes = LIMIT_UNSET;

@@ -201,6 +201,13 @@ impl LaunchDesktopRequest {
     }
 }
 
+/// The time `drive` is next owed a turn for a backoff it set itself. A settled
+/// request owes none, and neither does one with no retry pending.
+pub(super) fn retry_deadline(state: &BrokerState) -> Option<Instant> {
+    let request = &state.kvm_launch_desktop;
+    (request.phase != Phase::Done).then_some(request.retry_after).flatten()
+}
+
 /// Advance the request by at most one step. Called every broker pass; free
 /// (one comparison) once the request is settled.
 pub(super) fn drive(state: &mut BrokerState) -> bool {

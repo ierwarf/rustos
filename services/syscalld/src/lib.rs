@@ -4,8 +4,11 @@ extern crate alloc;
 pub mod affinity_policy;
 pub mod errno;
 pub mod fast_offload;
+pub mod file_map;
 pub mod linux_policy;
+pub mod mm_table;
 pub mod mmap_policy;
+pub mod slow_lane;
 pub mod vma_policy;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

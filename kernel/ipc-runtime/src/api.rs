@@ -20,6 +20,9 @@ pub mod endpoint {
         ReplySchedulingContextReturn, receive_or_wait, receive_or_wait_inline,
         receive_or_wait_inline_payload,
     };
+    pub use crate::ipc::{
+        EndpointNotifyWake, notify_endpoint, receive_or_wait_notifiable_inline_payload,
+    };
 
     pub fn create_for_task(owner_task_id: u64) -> Result<KernelEndpointHandle, IpcError> {
         crate::ipc::create_endpoint_for_task(Some(owner_task_id))

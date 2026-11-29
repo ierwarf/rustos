@@ -64,6 +64,11 @@ pub(super) struct EndpointObject {
     pub(super) kmem: Option<(usize, u64)>,
     /// Monotonic count of enqueue rejections due to `MAX_ENDPOINT_PENDING_MESSAGES`.
     pub(super) queue_full_hits: u64,
+    /// Latched owner notification (`notify_endpoint`). One bit, no payload:
+    /// repeated notifications coalesce. Only a bounded receive consumes it,
+    /// and only after a queued or fast request has been offered first, so a
+    /// notification can never hide or reorder a request.
+    pub(super) notified: bool,
 }
 
 impl EndpointObject {
@@ -84,6 +89,7 @@ impl EndpointObject {
             fast_reply: None,
             kmem: None,
             queue_full_hits: 0,
+            notified: false,
         }
     }
 

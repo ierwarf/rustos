@@ -33,8 +33,9 @@ mod virtual_rendezvous;
 pub use endpoint_priority::EndpointCallPriority;
 use endpoint_priority::EndpointObject;
 pub use endpoint_receive::{
-    EndpointReceive, EndpointReceivePayload, published_request_retains_custody, receive_or_wait,
-    receive_or_wait_inline, receive_or_wait_inline_payload,
+    EndpointNotifyWake, EndpointReceive, EndpointReceivePayload, notify_endpoint,
+    published_request_retains_custody, receive_or_wait, receive_or_wait_inline,
+    receive_or_wait_inline_payload, receive_or_wait_notifiable_inline_payload,
     received_request_custody_conditions, received_request_retains_custody,
 };
 pub use shared_region_hold::KernelSharedRegionMappingHold;

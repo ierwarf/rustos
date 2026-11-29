@@ -425,7 +425,11 @@ mod warm_worker {
     const SYS_GETPID: u64 = 39;
     const SYS_GETTID: u64 = 186;
     const STACK_BYTES: usize = 32 * 1024;
+    /// One library chunk read from vfsd is bulk data; this bound is shorter
+    /// than `IPC_BULK_DATA_HARD_LIMIT_MS` so a stuck read frees the warm
+    /// actor sooner (it only ever loses a performance hint).
     const CALL_LIMIT_MS: u64 = 5_000;
+    const _: () = assert!(CALL_LIMIT_MS <= rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS);
     const RETRY_MS: u64 = 250;
     const MAX_ATTEMPTS: u32 = 240;
     const RECLAIM_POLL_MS: u64 = 100;

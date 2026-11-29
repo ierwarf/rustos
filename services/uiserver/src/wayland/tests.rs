@@ -3223,3 +3223,215 @@ fn chrome_wayland_extensions_bind_and_execute() {
     assert_eq!((surface.width, surface.height), (expected_dim, expected_dim));
     assert_eq!(*surface.pixels, vec![0xffff_0000; expected_dim * expected_dim]);
 }
+
+/// Budgeted protocol dispatch against the real (patched) backend over loopback
+/// socket pairs. `wl_display.sync` is the flood request: every one is a real
+/// decoded request that the backend answers with a `wl_callback.done` on the
+/// requested id, so delivery order and count are observable on the peer.
+mod budgeted_dispatch {
+    use super::{test_display, wire};
+    use crate::wayland::dispatch_budget::{
+        DispatchScheduler, MAX_WAYLAND_REQUESTS_PER_SLICE, MAX_WAYLAND_REQUESTS_PER_TURN,
+    };
+    use crate::wayland::{dispatch_budgeted_turn, BudgetedTurn, WaylandClientState, WaylandState};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use wayland_server::backend::ClientId;
+
+    struct Harness {
+        display: wayland_server::Display<WaylandState>,
+        state: WaylandState,
+        clients: DispatchScheduler<ClientId>,
+        wake: crate::input_loop::UiWakeSender,
+        wake_generation: Arc<AtomicU64>,
+        peers: Vec<UnixStream>,
+        /// `done` callback ids observed per client, in arrival order.
+        done: Vec<Vec<u32>>,
+        next_id: Vec<u32>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let (wake, wake_generation) = crate::input_loop::UiWakeSender::for_test();
+            Self {
+                display: test_display(),
+                state: WaylandState::new(1024, 768),
+                clients: DispatchScheduler::new(),
+                wake,
+                wake_generation,
+                peers: Vec::new(),
+                done: Vec::new(),
+                next_id: Vec::new(),
+            }
+        }
+
+        fn connect(&mut self) -> usize {
+            let (server, peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let id = self
+                .display
+                .handle()
+                .insert_client(server, Arc::new(WaylandClientState::default()))
+                .unwrap()
+                .id();
+            self.clients.insert(id);
+            self.peers.push(peer);
+            self.done.push(Vec::new());
+            self.next_id.push(2);
+            self.peers.len() - 1
+        }
+
+        /// Queue `count` `wl_display.sync` requests, ids strictly increasing.
+        fn flood(&mut self, client: usize, count: u32) -> std::ops::Range<u32> {
+            let first = self.next_id[client];
+            let mut bytes = Vec::new();
+            for id in first..first + count {
+                bytes.extend(wire::message(1, 0, &wire::u32s(&[id])));
+            }
+            self.next_id[client] += count;
+            // The peer is nonblocking for reads only; the burst must fit the
+            // socket buffer in one write so the test never blocks.
+            use std::io::Write;
+            let mut stream = &self.peers[client];
+            stream.set_nonblocking(false).unwrap();
+            stream.write_all(&bytes).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            first..first + count
+        }
+
+        fn turn(&mut self) -> BudgetedTurn {
+            let turn = dispatch_budgeted_turn(
+                &mut self.display,
+                &mut self.state,
+                &mut self.clients,
+                true,
+                &self.wake,
+            );
+            self.display.flush_clients().unwrap();
+            for index in 0..self.peers.len() {
+                for (object, opcode, payload) in wire::events(&mut self.peers[index]) {
+                    // wl_callback.done is opcode 0 on a client-allocated id.
+                    if object != 1 && opcode == 0 {
+                        assert_eq!(payload.len(), 4);
+                        self.done[index].push(object);
+                    }
+                }
+            }
+            turn
+        }
+    }
+
+    #[test]
+    fn a_flood_is_bounded_per_turn_and_fully_delivered_in_order() {
+        const FLOOD: u32 = 1000;
+        let mut harness = Harness::new();
+        let chatty = harness.connect();
+        let sent = harness.flood(chatty, FLOOD);
+
+        let first = harness.turn();
+        assert_eq!(first.stats.dispatched, MAX_WAYLAND_REQUESTS_PER_TURN);
+        assert_eq!(harness.done[chatty].len(), MAX_WAYLAND_REQUESTS_PER_TURN);
+        assert!(first.stats.slices >= MAX_WAYLAND_REQUESTS_PER_TURN / MAX_WAYLAND_REQUESTS_PER_SLICE);
+        assert!(harness.clients.has_requeued(), "remainder must be requeued");
+
+        let mut turns = 1;
+        let mut memory_only_turns = 0;
+        let mut max_turn = first.stats.dispatched;
+        while harness.clients.has_requeued() {
+            let turn = harness.turn();
+            max_turn = max_turn.max(turn.stats.dispatched);
+            // A turn served from memory: the poll fd reported nothing.
+            if turn.ready == 0 && turn.stats.dispatched > 0 {
+                memory_only_turns += 1;
+            }
+            turns += 1;
+            assert!(turns < 200, "requeued client never drained");
+        }
+        assert!(max_turn <= MAX_WAYLAND_REQUESTS_PER_TURN);
+        assert!(turns >= (FLOOD as usize).div_ceil(MAX_WAYLAND_REQUESTS_PER_TURN));
+        assert!(
+            memory_only_turns > 0,
+            "requeue must serve requests the poll fd cannot report"
+        );
+        let expected: Vec<u32> = sent.collect();
+        assert_eq!(harness.done[chatty], expected, "lost or reordered request");
+    }
+
+    #[test]
+    fn a_quiet_client_is_served_in_the_same_turn_as_a_flood() {
+        let mut harness = Harness::new();
+        let chatty = harness.connect();
+        let quiet = harness.connect();
+        harness.flood(chatty, 1000);
+        let quiet_ids = harness.flood(quiet, 1);
+
+        let turn = harness.turn();
+        assert!(turn.stats.dispatched <= MAX_WAYLAND_REQUESTS_PER_TURN);
+        assert_eq!(
+            harness.done[quiet],
+            quiet_ids.collect::<Vec<_>>(),
+            "quiet client starved behind the flood"
+        );
+        assert_eq!(
+            harness.done[chatty].len() + 1,
+            turn.stats.dispatched,
+            "the flood gets the rest of the budget, not more"
+        );
+    }
+
+    #[test]
+    fn input_runs_between_slices_and_requeue_wakes_the_loop() {
+        let mut harness = Harness::new();
+        let chatty = harness.connect();
+        harness.flood(chatty, 1000);
+        // Model of the main loop: input first, then one bounded Wayland turn,
+        // then the rest of the iteration (render/present) before the next.
+        let mut input_handled_at = Vec::new();
+        let mut wakes_seen = 0;
+        for iteration in 0..4 {
+            input_handled_at.push((iteration, harness.done[chatty].len()));
+            let before = harness.wake_generation.load(Ordering::Acquire);
+            let turn = harness.turn();
+            assert!(turn.stats.dispatched <= MAX_WAYLAND_REQUESTS_PER_TURN);
+            if harness.clients.has_requeued() {
+                assert!(
+                    harness.wake_generation.load(Ordering::Acquire) > before,
+                    "requeued work must wake the UI loop"
+                );
+                wakes_seen += 1;
+            }
+        }
+        // Four input slots ran while at most four turns' worth of the flood
+        // was dispatched; the flood is still mostly pending.
+        assert_eq!(wakes_seen, 4);
+        assert_eq!(
+            input_handled_at.iter().map(|&(_, done)| done).collect::<Vec<_>>(),
+            vec![0, 64, 128, 192]
+        );
+        assert!(harness.done[chatty].len() < 1000);
+
+        while harness.clients.has_requeued() {
+            harness.turn();
+        }
+        let settled = harness.wake_generation.load(Ordering::Acquire);
+        let idle = harness.turn();
+        assert_eq!(idle.stats.slices, 0, "an idle turn visits nobody");
+        assert_eq!(harness.wake_generation.load(Ordering::Acquire), settled);
+    }
+
+    #[test]
+    fn a_disconnected_client_is_reported_and_forgotten() {
+        let mut harness = Harness::new();
+        let gone = harness.connect();
+        let stay = harness.connect();
+        harness.flood(stay, 3);
+        drop(harness.peers.swap_remove(gone));
+        harness.done.swap_remove(gone);
+        harness.next_id.swap_remove(gone);
+        let turn = harness.turn();
+        assert_eq!(turn.failed.len(), 1);
+        assert_eq!(harness.clients.len(), 1);
+        assert_eq!(harness.done[0].len(), 3, "surviving client unaffected");
+    }
+}

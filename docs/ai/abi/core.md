@@ -141,7 +141,7 @@ timeout/cancel, peer-close, or owner-exit cleanup.
 Latency-sensitive service-to-service control uses
 `SYS_RUSTOS_IPC_CALL_BOUNDED`; the caller supplies a nonzero deadline no wider
 than the 30-second ceiling. Inputd's authenticated session notification to
-netd is capped by the 16 ms readiness rail, and timeout revokes the exact reply
+netd is capped by the 100 ms interactive-control rail (`dvm_session_sync::CALL_DEADLINE_MS`), and timeout revokes the exact reply
 rather than leaving a late transition able to reactivate a retired generation.
 
 Kernel-owned cross-service calls use the typed limits in
@@ -605,12 +605,13 @@ tells the envelopes apart by **frame size**; there is no tag field to forge.
 | Frame | Used for | IPC lane |
 | --- | --- | --- |
 | `LinuxSyscallOffloadFastRequest` (40 B) | `getuid`, `getgid`, `geteuid`, `getegid` | fast lane |
-| `LinuxSyscallOffloadFastMemRequest` (72 B) | `mmap`, `munmap`, `mprotect`, `brk` | fast lane |
+| `LinuxSyscallOffloadFastMemRequest` (72 B) | `mmap` of anonymous/device/memfd, `munmap`, `mprotect`, `brk` | fast lane |
+| `LinuxSyscallOffloadFileMapRequest` (88 B) | `mmap` of a remote-file descriptor | queued transport (`ReplyAuthority::Detachable`) |
 | `LinuxSyscallOffloadRequest` (full, path-bearing) | everything else | blocking transaction |
 
 The compact address-space frame carries a kernel-issued `ticket` (expanded into
 `arg3` of the full request that `syscalld` handlers see). `syscalld` must echo it
-in `RustosMmBrokerArgs::ticket` (broker ABI **v2**, 88 B) on every MM broker call
+in `RustosMmBrokerArgs::ticket` (broker ABI **v3**, 96 B: v3 appended `deadline_ns`) on every MM broker call
 it makes while serving the request. The kernel opens a request lease, capturing
 the caller's process and MM generations, before the IPC call and closes it when
 the call returns for any reason; a broker operation is refused (`ESRCH` for an
@@ -627,6 +628,26 @@ heap-buffered blocking transaction. Measured at 8 vCPU, a trivial handler
 `getuid` over a compact one, which is why the address-space operations, the
 hottest offloads, have their own compact frame (`mmap` 114k -> 31k, `munmap`
 117k -> 41k, `mprotect` 124k -> 41k cycles at the median).
+
+`LinuxSyscallOffloadFileMapRequest` is the compact frame plus the caller's
+absolute `CLOCK_MONOTONIC` `deadline_ns` (must name a future instant) and a
+`reserved` word that must be zero; the extra word also keeps its size distinct
+from every other frame (an 80 B shape collides with `Win32SyscallOffloadRequest`).
+The kernel sends it only for `mmap` of a descriptor naming a remote file, never
+for a process holding the vfsd policy capability (vfsd must not wait on
+syscalld). `syscalld` does not serve it on its receive thread: it validates,
+claims one of `FILE_MAP_EXECUTORS` transient executor threads and goes back to
+receive; the executor replies once with `reply_detached`. Overflow is
+`SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED` (`0x7ff0_0001`): a typed refusal with no
+effect, deliberately outside the errno range so it cannot reach a guest. The
+kernel retries it with 1..16 ms doubling backoff inside the call's budget and
+maps exhaustion to `EAGAIN`. The same marker is returned for a busy same-process
+mapping lease on the compact frame, with the same retry. Broker ops added with
+it: `MM_BROKER_OP_PREPARE_RESIDENT`=13 (make the bound library range resident,
+no mapping effect), `MM_BROKER_FLAG_NO_STORAGE_WAIT` on the map ops (refuse with
+`MM_BROKER_STATUS_NOT_RESIDENT` = `0x7ff0_0002` before any effect instead of
+filling or eager-copying) and `RustosMmBrokerArgs::deadline_ns` (every nested
+vfsd wait spends only what remains; `0` = none).
 
 A compact request must carry the caller's own `pid`/`tid`
 (`identity_is_exact_sender`); `syscalld` refuses any other identity, so a

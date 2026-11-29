@@ -781,7 +781,7 @@ pub(super) fn create_session_endpoint() -> Option<u64> {
 /// Kernel compat issues `CONSOLE_ROUTE_GRAPH_READINESS` under
 /// `InteractiveControl` (100 ms hard ceiling). Because `runtimed` runs in the
 /// `User` scheduling class after UI bootstrap, parking for the full 80 ms ABI
-/// cap leaves only 20 ms for arrival, `IDLE_POLL_INTERVAL` wakeup, and reply
+/// cap leaves only 20 ms for arrival, idle-wait wakeup, and reply
 /// under 16-vCPU contention. Capping internal park duration at 40 ms preserves
 /// 60 ms of scheduling headroom while still waking immediately on every edge.
 const CONSOLE_GRAPH_PARK_BUDGET_CAP_MS: u64 = 40;

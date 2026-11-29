@@ -507,9 +507,10 @@ fn an_inline_sized_reply_longer_than_the_callers_capacity_is_terminal() {
         let endpoint = super::super::create_endpoint().expect("create endpoint");
         super::super::add_endpoint_receiver_waiter(endpoint, 81).expect("add waiter");
         let (reply, _) = super::super::reserve_fast_endpoint_call_with_response_capacity(
-            endpoint, 800, 80, b"req", 4, None,
+            endpoint, 800, 80, &[3; 17], 4, None,
         )
         .expect("reserve");
+        assert!(!super::super::virtual_rendezvous::is_virtual_reply_token(reply.raw()));
         super::super::take_fast_endpoint_request(endpoint, 81)
             .expect("take")
             .expect("published");

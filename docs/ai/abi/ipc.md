@@ -208,18 +208,26 @@ no cell/epoch state to refine.
 
 ## IPC Wait Discipline
 
-- Kernel-originated byte-only calls to the allow-listed named services (vfsd,
-  procd, loaderd) first try the same rendezvous (direct-switch) transport that
-  user `SYS_RUSTOS_IPC_CALL` uses, with the reply deadline computed once up
-  front, and fall back to the queued transport with that same deadline when the
-  rendezvous is refused (no parked receiver at the front of an idle endpoint,
-  empty or over-64 KiB request, preemption disabled or a spinlock held, no user
-  identity, scheduler refusal). A rendezvous frame is pinned to the receiving
-  task, so these services must reply from the thread that received the request;
-  a reply from another thread of the process is refused with `EPERM`, whereas
-  the queued transport accepts any thread. A service that replies from a worker
-  (devmgrd ioctl workers, netd) must stay off the allow-list. Rendezvous calls
-  skip the Job `IpcMessage` charge, as other fast calls do.
+- Kernel-originated byte-only service calls first try the same rendezvous
+  (direct-switch) transport that user `SYS_RUSTOS_IPC_CALL` uses, with the reply
+  deadline computed once up front, and fall back to the queued transport with
+  that same deadline when the rendezvous is refused (no parked receiver at the
+  front of an idle endpoint, empty or over-64 KiB request, preemption disabled
+  or a spinlock held, no user identity, scheduler refusal). Reply authority is a
+  per-call property, `ReplyAuthority` (`ipc_ops.rs`), chosen at the call site:
+  `ReceiveThread` is eligible for the rendezvous, whose frame is pinned to the
+  receiving task, so the service must answer that request on the thread that
+  received it (a reply from another thread of the process is refused with
+  `EPERM`); `Detachable` never uses the rendezvous, so the queued transport lets
+  any thread of the receiving process complete the reply and the receiver may
+  hand the reply capability to an executor. A caller timeout cancels the reply
+  capability, so a late executor reply fails typed (`-EINVAL`/`-EPIPE`, which
+  `rustos_svc_runtime::ipc::reply_detached` reports as `ReplyOutcome::CallerGone`,
+  not an error). A call site that does not choose gets the service default
+  (`ReplyAuthority::service_default`: vfsd, procd and loaderd `ReceiveThread`,
+  every other service `Detachable`). procd fork/exec (`procd_op_is_slow`) are
+  `Detachable`; its SHORT signal-policy operations stay `ReceiveThread`.
+  Rendezvous calls skip the Job `IpcMessage` charge, as other fast calls do.
 - A user-created endpoint and every reply capability queued through it are
   owned by the creating **process**, not a single creating task. Any worker in
   that process may receive/reply; a different process must receive `EPERM`
@@ -260,13 +268,30 @@ no cell/epoch state to refine.
   drain pass has other sources to visit and may not block on any one of them.
 - A supervisor that has finished a drain pass with no work must idle in
   `SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED` on its endpoint, not in a timer.
-  The deadline is the soonest of its own pending deadlines, so the sources with
-  no wake object keep exactly the visiting interval they had, while a request
-  that does arrive is serviced on arrival. A flat sleep between drain passes is
+  The deadline is the soonest of its own pending deadlines, while a request
+  that does arrive is serviced on arrival. A source that is not the endpoint
+  (a socket, a worker thread) ends the same wait with
+  `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY` below instead of shortening the deadline to
+  a polling interval. A flat sleep between drain passes is
   no longer acceptable: it places the whole idle interval in front of every
   synchronous caller, which is how a 10 ms supervisor sleep became the dominant
   term in keystroke latency. `EAGAIN` from the bounded receive means the budget
   expired with nothing queued and is the same "no work" answer `try_recv` gives.
+- `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY` (`0x5255_0069`, `rdi` = endpoint) is the
+  Ring0 mechanism that lets one wait point observe events that are not IPC
+  requests. Only a thread of the endpoint's **owning process** may call it
+  (`EPERM` otherwise, `EINVAL` for a dead endpoint, `EINVAL` with no user
+  process). It never blocks, owes no reply and does not call the endpoint, so a
+  worker can never deadlock against the loop it wakes. It latches one
+  coalescing bit on the endpoint and wakes any parked receiver. The bit is
+  consumed only by a *bounded* receive (the deadline form), which reports it as
+  `EAGAIN` (the same "no request" answer an expired budget gives) after first
+  offering any queued request, so a notification can never hide a request or
+  be delivered ahead of one. An unbounded `SYS_RUSTOS_IPC_RECV` neither
+  consumes nor observes it. The protocol is: the producer publishes its result
+  on its own channel first, then notifies; the loop reads the channel on its next
+  turn, so a lost or coalesced notification costs at most the loop's backstop
+  wait, never a result. The notification is policy-free and carries no data.
 - A service that answers a request the caller is blocked on may hold the reply
   capability instead of answering "not yet", provided the wait budget it honours
   is statically below the caller's own IPC class deadline, the number of held
@@ -436,12 +461,14 @@ no cell/epoch state to refine.
 ## IPC Performance Acceptance
 
 - Kernel entry to the first completed private-compositor frame has a 3-second
-  optimization target and a 5-second desired acceptance limit. The current KVM
-  smoke runner does not enforce a separate 5-second first-frame deadline: when
+  optimization target (`BOOT_TO_UI_TARGET_MS`). Interactive-desktop acceptance is
+  the 10-second `BOOT_TO_UI_HARD_LIMIT_MS` ceiling, with the mutable-volume
+  readiness rail at 4 seconds (`DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS`). The
+  current KVM smoke runner does not enforce a separate first-frame deadline: when
   GUI surfaces are requested it includes `uiserver: gpu-compositor active
   contract=3` in the markers checked against the configurable overall readiness
   deadline, whose clock starts after both guest processes exist. Therefore a
-  passing smoke alone does not prove the 5-second target. The required first
+  passing smoke alone does not prove the 3-second target or the 10-second ceiling. The required first
   retained-scene gradient is published by a bounded `uiserver` bootstrap
   worker before that worker self-demotes for the optional full background;
   the GPU marker may not be synthesized from a CPU-only frame. Storage-only
@@ -466,20 +493,28 @@ no cell/epoch state to refine.
   `nucleus_housekeeping_task`, which runs only pure non-blocking kernel
   materialization/reaping so Ring3 service IPC can never deadlock thread
   spawning or slot reclamation). Deferred replay consumes at most one bounded
-  100 ms control transaction per yielded turn. It cannot drain a backlog in an
-  eight-request burst or synchronously chain a second checkpoint ACK;
-  successful replay enqueues that idempotent ACK for a later turn. No recovery
-  wait is charged to foreground I/O, and the deadline must exceed a normal SMP
-  IPC round trip so cancellation cannot amplify retries into revoked-reply
-  queue pressure.
-- Deferred netd reference reconciliation follows the same one-attempt,
-  service-cleanup-owned 100 ms control bound. A foreground netd DUP/final CLOSE
-  owns one complete 100 ms interactive-control deadline; only early transport
-  failures may retry within its remaining time, never a real timeout. It
-  defers the acknowledgement; exact operation replay and acknowledgement are
-  separate housekeeping turns. The 16 ms rail is for non-consuming readiness
-  queries, not reference mutations. Eight-entry operation-plus-ack bursts or
-  retries that restart the caller's deadline are forbidden.
+  transaction per yielded turn, under the 5 s state-mutation lease
+  (`IPC_STATE_MUTATION_HARD_LIMIT_MS`, `ServiceIpcClass::StateMutation`): the
+  replayed request keeps its original operation identity, and a lost reply is
+  `Unknown`, answered by replaying the same identity, never a fresh one
+  ([service concurrency contract](../service-concurrency-contract.md)). It
+  cannot drain a backlog in an eight-request burst or synchronously chain a
+  second checkpoint ACK; successful replay enqueues that idempotent ACK for a
+  later turn. No recovery wait is charged to foreground I/O, and the deadline
+  must exceed a normal SMP IPC round trip so cancellation cannot amplify retries
+  into revoked-reply queue pressure.
+- Deferred netd reference reconciliation is one-attempt and
+  service-cleanup-owned. Descriptor DUP and final CLOSE are local reference
+  transitions; the netd CLOSE/ACK calls run only in the maintenance turn, whose
+  single absolute deadline is `MAINTENANCE_TURN_MS` =
+  `IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS` (100 ms) from the turn start. Each call
+  is classed `StateMutation` (5 s ceiling) but spends only the remainder of that
+  turn. Only early transport failures may retry within the remaining time, never
+  a real timeout; a timeout leaves the operation `Unknown` and the same
+  operation identity is replayed in a later turn. Exact operation replay and
+  acknowledgement are separate housekeeping turns. The 16 ms rail is for
+  non-consuming readiness queries, not reference mutations. Eight-entry
+  operation-plus-ack bursts or retries that restart the deadline are forbidden.
 - Performance diagnostics are bounded evidence: early-call samples and
   threshold crossings only. They may not print per request, hold a policy
   lock, allocate an unbounded record, or become a prerequisite for forward

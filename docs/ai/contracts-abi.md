@@ -6,6 +6,9 @@ Cross-owner composition is indexed by `system-flows.md` and
 
 Deadline propagation, mutation custody and provider recovery are composed in
 [Timeout and recovery ownership](timeout-recovery.md), with links to each owner.
+The rules a Ring3 service follows while it waits on another service (work
+classes, reply authority, overload refusal, outcome vocabulary, deadline
+constants) are in the [service concurrency contract](service-concurrency-contract.md).
 
 ## Kernel/Userspace ABI Surface
 

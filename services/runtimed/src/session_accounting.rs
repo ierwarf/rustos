@@ -6,7 +6,6 @@ use std::mem::size_of;
 use rustos_component_model::client_session_wire::{
     self, SessionControl, CHARGE, RELEASE,
 };
-use rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS;
 use rustos_user_abi::syscall::{
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
@@ -51,7 +50,7 @@ fn build_request(
     Ok((req, control))
 }
 
-fn call(op: u16, token: u64, client_pid: u64) -> Result<(), i32> {
+fn call(op: u16, token: u64, client_pid: u64, timeout_ms: u64) -> Result<(), i32> {
     let endpoint = super::lookup_service_endpoint(IPC_SERVICE_ROOTD);
     if endpoint <= 0 {
         return Err(if endpoint == 0 { libc::EIO } else { (-endpoint) as i32 });
@@ -71,7 +70,7 @@ fn call(op: u16, token: u64, client_pid: u64) -> Result<(), i32> {
             size_of::<CommercialMaxProtocolRequest>() as u64,
             (&mut response as *mut CommercialMaxProtocolResponse) as u64,
             size_of::<CommercialMaxProtocolResponse>() as u64,
-            IPC_BOOT_CONTROL_HARD_LIMIT_MS,
+            timeout_ms,
         )
     };
     if received < 0 {
@@ -99,10 +98,14 @@ fn ambiguous(error: i32) -> bool {
     matches!(error, libc::ETIMEDOUT | libc::EINTR | libc::EAGAIN | libc::ENOMEM | libc::EPROTO)
 }
 
-fn bounded_retry(op: u16, token: u64, pid: u64) -> Result<(), i32> {
+/// Retries an ambiguous failure, but every attempt spends only what is left of
+/// `deadline_ns` (the launch's absolute deadline). `None` is the cleanup path,
+/// which has no caller to be late for and keeps the fixed per-attempt budget.
+fn bounded_retry(op: u16, token: u64, pid: u64, deadline_ns: Option<u64>) -> Result<(), i32> {
     let mut last = libc::ETIMEDOUT;
     for _ in 0..3 {
-        match call(op, token, pid) {
+        let timeout_ms = super::bounded_timeout_ms(deadline_ns)?;
+        match call(op, token, pid, timeout_ms) {
             Ok(()) => return Ok(()),
             Err(error) if ambiguous(error) => last = error,
             Err(error) => return Err(error),
@@ -111,11 +114,16 @@ fn bounded_retry(op: u16, token: u64, pid: u64) -> Result<(), i32> {
     Err(last)
 }
 
-pub(super) fn charge(token: u64, pid: i32) -> Result<(), i32> {
+pub(super) fn charge(token: u64, pid: i32, deadline_ns: Option<u64>) -> Result<(), i32> {
     if pid <= 0 {
         return Err(libc::EINVAL);
     }
-    match bounded_retry(COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_CHARGE, token, pid as u64) {
+    match bounded_retry(
+        COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_CHARGE,
+        token,
+        pid as u64,
+        deadline_ns,
+    ) {
         Ok(()) => Ok(()),
         Err(error) if ambiguous(error) => {
             // A lost ACK cannot be distinguished from a committed charge.
@@ -162,7 +170,7 @@ pub(super) fn retry_deferred() {
 }
 
 pub(super) fn release(token: u64) -> Result<(), i32> {
-    bounded_retry(COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_RELEASE, token, 0)
+    bounded_retry(COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_RELEASE, token, 0, None)
 }
 
 #[cfg(test)]
@@ -189,5 +197,17 @@ mod tests {
         ).unwrap();
         assert_eq!(refund.operation, RELEASE);
         assert!(build_request(COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_CHARGE, 0, 900, 41, 4).is_err());
+    }
+
+    /// R5: a nested rootd call spends only what the launch has left. A spent
+    /// deadline refuses before any message is built, so no rootd work starts
+    /// on behalf of a caller who has already given up.
+    #[test]
+    fn a_spent_deadline_refuses_the_nested_call_before_it_starts() {
+        let past = runtime_control::monotonic_nanos().unwrap() - 1;
+        assert_eq!(
+            bounded_retry(COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_CHARGE, 88, 41, Some(past)),
+            Err(libc::ETIMEDOUT)
+        );
     }
 }

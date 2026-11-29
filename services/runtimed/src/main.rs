@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use runtime_control::{StartupMode, DEFAULT_RUNTIME_SOCKET_PATH};
@@ -19,9 +18,11 @@ use rustos_user_abi::performance::IPC_CONTROL_DRAIN_BUDGET;
 use rustos_user_abi::syscall::{SYS_RUSTOS_SCHED_DEMOTE_SELF, TASK_WEIGHT_INTERACTIVE_FLAG};
 
 mod catalog;
+mod classes;
 mod dbus;
 mod heartbeat;
 mod image_probe;
+mod ingress;
 mod kvm_launch_desktop;
 mod kvm_smp_qualification;
 mod launch_profile;
@@ -31,7 +32,10 @@ mod runtime_transactions;
 mod session;
 mod socket;
 mod spawn;
+mod terminate_worker;
+mod turn;
 mod util;
+mod wake;
 
 pub(crate) const DEFAULT_USER_TASK_WEIGHT_MICROS: u64 = 100;
 pub(crate) const MIN_EFFECTIVE_TASK_WEIGHT_MICROS: u64 = 1_000;
@@ -42,10 +46,15 @@ pub(crate) const MAX_UNTRUSTED_TASK_WEIGHT_MICROS: u64 = 1_000;
 pub(crate) const UI_SERVER_CATALOG_WEIGHT_MICROS: u64 = 2_000;
 pub(crate) const UI_SERVER_TASK_WEIGHT_MICROS: u64 =
     TASK_WEIGHT_INTERACTIVE_FLAG | UI_SERVER_CATALOG_WEIGHT_MICROS;
-// Session IPC, child lifecycle, and the AF_UNIX listener do not yet share one
-// wait object. Bound their idle observation latency without waking this
-// User-class supervisor five hundred times per second at steady state.
-pub(crate) const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+// The broker parks in one place: the bounded receive on its session endpoint.
+// An IPC request ends it by arriving; the AF_UNIX ingress thread and every
+// worker (launch, terminate, reaper, catalog reads) end it through
+// `wake::Wake` after publishing their result. So no event is discovered by a
+// timer. The wait is still bounded, for two reasons only: the soonest deadline
+// the broker has promised to act on (`spawn::next_idle_delay`), and this
+// ceiling, a liveness backstop that the loop audits - a turn that finds work
+// after a backstop expiry is a lost wake and is reported, not tolerated.
+pub(crate) const IDLE_BACKSTOP: Duration = Duration::from_millis(1_000);
 pub(crate) const RETRY_BACKOFF: Duration = Duration::from_millis(100);
 pub(crate) const MAX_LAUNCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 // Runtimed also owns the sessiond endpoint. A single session request must not
@@ -58,8 +67,6 @@ const SESSION_REQUEST_DRAIN_BUDGET: usize = IPC_CONTROL_DRAIN_BUDGET;
 pub(crate) const STORAGE_NOT_READY_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const UI_BOOTSTRAP_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 pub(crate) const SERVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const MAX_RUNTIME_CLIENTS_PER_TICK: usize = 8;
-pub(crate) const MAX_PENDING_RUNTIME_CLIENTS: usize = 16;
 pub(crate) const MAX_POLICY_LAUNCH_ATTEMPTS_PER_TICK: usize = 1;
 pub(crate) const MAX_EXEC_ARG_COUNT: usize = 32;
 pub(crate) const MAX_EXEC_ENV_COUNT: usize = 64;
@@ -168,6 +175,12 @@ pub(crate) struct BrokerState {
     pub(crate) launch_worker: Option<launch_worker::LaunchWorker>,
     pub(crate) launch_worker_retry_at: Option<Instant>,
     pub(crate) launch_in_flight: Option<spawn::InFlightLaunch>,
+    /// The thread that performs a termination's `kill` service calls and the
+    /// one termination in flight (`classes::TERMINATE_EXEC_LIMIT`). Absent
+    /// after thread-creation failure; recreated on `RETRY_BACKOFF`.
+    pub(crate) terminate_worker: Option<terminate_worker::TerminateWorker>,
+    pub(crate) terminate_worker_retry_at: Option<Instant>,
+    pub(crate) terminate_in_flight: Option<terminate_worker::InFlightTerminate>,
     pub(crate) runtime_transactions: runtime_transactions::Transactions,
     /// The private qualification contract read, which reaches DVM-volume
     /// storage and took 104 ms on the loop.
@@ -220,6 +233,9 @@ impl Default for BrokerState {
             launch_worker: launch_worker::start(spawn::launch_calls()),
             launch_worker_retry_at: None,
             launch_in_flight: None,
+            terminate_worker: terminate_worker::start(),
+            terminate_worker_retry_at: None,
+            terminate_in_flight: None,
             runtime_transactions: runtime_transactions::Transactions::default(),
             launch_catalog_load: offload::Offload::start(
                 "runtimed-launch-catalog",
@@ -253,6 +269,119 @@ pub(crate) fn debug_line(message: &str) {
     rustos_svc_runtime::ipc::debug_bytes(&line[..len + 1]);
 }
 
+/// Everything one broker turn reads and writes.
+struct Broker {
+    state: BrokerState,
+    connections: socket::RuntimeConnections,
+    session_endpoint: Option<u64>,
+}
+
+/// The turn, in the order the loop has always run it. Each phase is bounded on
+/// its own and reports whether it left work (`turn::Served::more`), so the
+/// three event sources - IPC, sockets, worker completions - are each visited
+/// every turn and none can hold the others for the length of its backlog.
+const PHASES: [turn::Phase<Broker>; 12] = [
+    turn::Phase { name: "drain", run: phase_drain },
+    turn::Phase { name: "console-waiters", run: phase_console_waiters },
+    turn::Phase { name: "reap", run: phase_reap },
+    turn::Phase { name: "launch-worker", run: phase_launch_worker },
+    turn::Phase { name: "terminate-worker", run: phase_terminate_worker },
+    turn::Phase { name: "watchers", run: phase_watchers },
+    turn::Phase { name: "ui-bootstrap", run: phase_ui_bootstrap },
+    turn::Phase { name: "catalog", run: phase_catalog },
+    turn::Phase { name: "qualification", run: phase_qualification },
+    turn::Phase { name: "policy-launches", run: phase_policy_launches },
+    turn::Phase { name: "kvm-launch-desktop", run: phase_kvm_launch_desktop },
+    turn::Phase { name: "listener", run: phase_listener },
+];
+
+/// The session endpoint: a bounded ready burst, served with `TRY_RECV`.
+fn phase_drain(broker: &mut Broker) -> turn::Served {
+    let served = drain_session_request_burst(broker.session_endpoint, &mut broker.state);
+    turn::Served {
+        did_work: served != 0,
+        more: served == SESSION_REQUEST_DRAIN_BUDGET,
+    }
+}
+
+/// Immediately after the drain, so a keystroke delivered by that same burst
+/// releases the reader parked on it within this turn rather than after another
+/// idle wait; and, in the same turn, so a keystroke echo or a shell write that
+/// moved the console graph answers the compositor parked on exactly that edge.
+/// That is what keeps shell output a scheduling delay rather than a polling
+/// interval.
+fn phase_console_waiters(broker: &mut Broker) -> turn::Served {
+    let reads = session::service_console_read_waiters(&mut broker.state);
+    let graph = session::service_console_graph_waiters(&mut broker.state);
+    (reads | graph).into()
+}
+
+fn phase_reap(broker: &mut Broker) -> turn::Served {
+    spawn::reap_children(&mut broker.state).into()
+}
+
+/// Before the watchers, so a launch that finished in this turn is published to
+/// anyone parked on the running set without waiting for the next one.
+fn phase_launch_worker(broker: &mut Broker) -> turn::Served {
+    spawn::service_launch_worker(&mut broker.state)
+}
+
+/// Also before the watchers: a termination applied here changes the running
+/// set, and the watcher publication below must see it in the same turn.
+fn phase_terminate_worker(broker: &mut Broker) -> turn::Served {
+    terminate_worker::service(&mut broker.state)
+}
+
+/// Publish the running set to anyone parked on a change before the turn does
+/// anything else with it. A launch later in this turn sets `did_work`, which
+/// sends the loop straight back here, so a watcher never waits out an idle wait
+/// for an edge this turn produced.
+fn phase_watchers(broker: &mut Broker) -> turn::Served {
+    socket::service_running_program_watchers(&mut broker.connections, &broker.state).into()
+}
+
+fn phase_ui_bootstrap(broker: &mut Broker) -> turn::Served {
+    ensure_ui_bootstrap(&mut broker.state).into()
+}
+
+/// The private SMP qualification workload validates scheduler and IPC
+/// progress, not display readiness. Load the signed catalog after the
+/// synchronous UI bootstrap attempt even when the display provider later fails;
+/// `ensure_policy_launches` still keeps every ordinary service and desktop
+/// entry behind the UI-ready policy boundary.
+fn phase_catalog(broker: &mut Broker) -> turn::Served {
+    let state = &mut broker.state;
+    if policy_catalog_load_due(state.launch_catalog_loaded) {
+        return catalog::load_launch_catalog_into_state(state).into();
+    }
+    turn::Served::IDLE
+}
+
+/// The signed ordinary launch catalog is an early-system dependency; the
+/// private qualification contract is deliberately DVM-volume state. Reconcile
+/// the latter independently so an unavailable storage topology cannot hold the
+/// ordinary UI/application catalog hostage, while a requested qualification
+/// remains pending until an exact snapshot is visible.
+fn phase_qualification(broker: &mut Broker) -> turn::Served {
+    catalog::reconcile_kvm_smp_qualification_into_state(&mut broker.state).into()
+}
+
+/// Converge signed launch policy before servicing another control client. In
+/// particular, a background snapshot client must not delay the first desktop
+/// launch after the catalog-ready transition.
+fn phase_policy_launches(broker: &mut Broker) -> turn::Served {
+    socket::ensure_policy_launches(&mut broker.state).into()
+}
+
+fn phase_kvm_launch_desktop(broker: &mut Broker) -> turn::Served {
+    kvm_launch_desktop::drive(&mut broker.state).into()
+}
+
+/// The control socket: complete requests the ingress thread handed over.
+fn phase_listener(broker: &mut Broker) -> turn::Served {
+    socket::service_listener(&mut broker.connections, &mut broker.state)
+}
+
 fn main() {
     spawn::debug_line("runtimed: service start");
     boot_line("runtimed: service start");
@@ -284,24 +413,36 @@ fn main() {
             return;
         }
     };
+    // Bind the wake handle before any producer thread exists: every worker
+    // below clones it at creation, and a producer holding a detached handle
+    // would publish results the parked loop is never told about.
+    if let Some(endpoint) = session_endpoint {
+        wake::install(endpoint);
+    }
 
-    let mut state = BrokerState::default();
-    // Listener admission has its own bounded worker hand-off while this loop
-    // also serves the session endpoint. AF_UNIX data I/O is kernel-local.
-    let mut runtime_connections = match socket::RuntimeConnections::with_acceptor(listener) {
+    let state = BrokerState::default();
+    // Listener admission, framing and per-class limits live on the ingress
+    // thread; this loop only ever sees complete, already-admitted requests.
+    let connections = match socket::RuntimeConnections::with_ingress(listener) {
         Ok(connections) => connections,
         Err(errno) => {
             spawn::debug_line(&format!(
-                "runtimed: fatal control acceptor thread failed errno={errno}"
+                "runtimed: fatal control ingress thread failed errno={errno}"
             ));
             boot_line(&format!(
-                "runtimed: fatal control acceptor thread failed errno={errno}"
+                "runtimed: fatal control ingress thread failed errno={errno}"
             ));
             return;
         }
     };
-    let _ = ensure_ui_bootstrap(&mut state);
+    let mut broker = Broker {
+        state,
+        connections,
+        session_endpoint,
+    };
+    let _ = ensure_ui_bootstrap(&mut broker.state);
     let mut pass = LoopPassTiming::default();
+    let mut backstop = BackstopAudit::default();
     let mut service_health = heartbeat::Heartbeat::new();
     // Pulses come from their own thread when one can be had, so a blocked pass
     // never silences them; otherwise the loop pulses as it always did.
@@ -311,64 +452,13 @@ fn main() {
         if !health_thread {
             service_health.poll();
         }
-        let mut did_work = false;
-        did_work |= drain_session_request_burst(session_endpoint, &mut state) != 0;
-        pass.mark(LoopPhase::Drain);
-        // Immediately after the drain, so a keystroke delivered by that same
-        // burst releases the reader parked on it within this pass rather than
-        // after another idle interval.
-        did_work |= session::service_console_read_waiters(&mut state);
-        // Same pass, same reason: a keystroke echo or a shell write moved the
-        // console graph inside that drain, and the compositor is parked on
-        // exactly that edge. Answering it here is what keeps shell output a
-        // scheduling delay rather than a polling interval.
-        did_work |= session::service_console_graph_waiters(&mut state);
-        pass.mark(LoopPhase::ConsoleWaiters);
-        did_work |= spawn::reap_children(&mut state);
-        pass.mark(LoopPhase::Reap);
-        // Before the watchers, so a launch that finished in this pass is
-        // published to anyone parked on the running set without waiting for the
-        // next one.
-        did_work |= spawn::service_launch_worker(&mut state);
-        pass.mark(LoopPhase::LaunchWorker);
-        // Publish the running set to anyone parked on a change before the pass
-        // does anything else with it. A launch later in this pass sets
-        // `did_work`, which sends the loop straight back here, so a watcher
-        // never waits out an idle interval for an edge this pass produced.
-        did_work |= socket::service_running_program_watchers(&mut runtime_connections, &state);
-        pass.mark(LoopPhase::Watchers);
-        did_work |= ensure_ui_bootstrap(&mut state);
-        pass.mark(LoopPhase::UiBootstrap);
-        // The private SMP qualification workload validates scheduler and IPC
-        // progress, not display readiness.  Load the signed catalog after the
-        // synchronous UI bootstrap attempt even when the display provider
-        // later fails; `ensure_policy_launches` still keeps every ordinary
-        // service and desktop entry behind the UI-ready policy boundary.
-        if policy_catalog_load_due(state.launch_catalog_loaded) {
-            did_work |= catalog::load_launch_catalog_into_state(&mut state);
-        }
-        // The signed ordinary launch catalog is an early-system dependency;
-        // the private qualification contract is deliberately DVM-volume
-        // state. Reconcile the latter independently so an unavailable storage
-        // topology cannot hold the ordinary UI/application catalog hostage,
-        // while a requested qualification remains pending until an exact
-        // snapshot is visible.
-        pass.mark(LoopPhase::Catalog);
-        did_work |= catalog::reconcile_kvm_smp_qualification_into_state(&mut state);
-        pass.mark(LoopPhase::Qualification);
-        // Converge signed launch policy before servicing another control
-        // client. In particular, a background snapshot client must not delay
-        // the first desktop launch after the catalog-ready transition.
-        did_work |= socket::ensure_policy_launches(&mut state);
-        pass.mark(LoopPhase::PolicyLaunches);
-        did_work |= kvm_launch_desktop::drive(&mut state);
-        did_work |= socket::service_listener(&mut runtime_connections, &mut state);
-        pass.mark(LoopPhase::Listener);
-        if did_work {
+        let report = turn::run_turn(&mut broker, &PHASES, |index| pass.mark(index));
+        backstop.after_turn(report.did_work);
+        if report.did_work || report.requeue {
             pass.report_if_slow("busy");
             continue;
         }
-        // Idle. Wait on the session endpoint rather than on a timer.
+        // Idle. Park on the session endpoint, the loop's one wait point.
         //
         // This loop used to sleep a flat interval here, which meant an arriving
         // request waited out the remainder of that sleep before the broker
@@ -376,22 +466,24 @@ fn main() {
         // every console round trip, and the shell issues one of those per
         // keystroke.
         //
-        // The endpoint is the only source with a wake object, so it is the one
-        // worth blocking on; the budget preserves the old visiting interval for
-        // child exits, the control socket, and retry deadlines, none of which
-        // can wake anything. Without an endpoint there is nothing to block on,
-        // so that case keeps the timer.
-        let idle_delay =
-            spawn::next_idle_delay(&state, runtime_connections.earliest_watch_deadline());
+        // The endpoint wakes the park for an IPC request on its own. Every
+        // other event source (socket ingress, worker completions) publishes its
+        // result and then notifies this endpoint, ending the park with
+        // `EAGAIN`; see `wake`. What remains is a deadline: the soonest retry,
+        // parked reply or probe the broker owes (`next_idle_delay`).
+        let idle_delay = spawn::next_idle_delay(
+            &broker.state,
+            broker.connections.earliest_watch_deadline(),
+        );
         pass.report_if_slow("idle");
         let idle_started = Instant::now();
-        let wait_elapsed = if session_endpoint.is_some() {
-            session::service_session_endpoint(session_endpoint, &mut state, Some(idle_delay));
-            session::take_last_session_wait().unwrap_or_else(|| idle_started.elapsed())
-        } else {
-            thread::sleep(idle_delay);
-            idle_started.elapsed()
-        };
+        let received = session::service_session_endpoint(
+            broker.session_endpoint,
+            &mut broker.state,
+            Some(idle_delay),
+        );
+        let wait_elapsed = session::take_last_session_wait().unwrap_or_else(|| idle_started.elapsed());
+        backstop.after_wait(received, idle_delay, wait_elapsed);
         // An idle wait that outruns the budget it was given is the broker
         // failing to be where its parked callers were promised it would be,
         // and it is invisible from inside any single phase above.
@@ -399,40 +491,37 @@ fn main() {
     }
 }
 
-/// Phases of one broker pass, in the order the loop runs them.
-#[derive(Clone, Copy)]
-enum LoopPhase {
-    Drain,
-    ConsoleWaiters,
-    Reap,
-    LaunchWorker,
-    Watchers,
-    UiBootstrap,
-    Catalog,
-    Qualification,
-    PolicyLaunches,
-    Listener,
+/// Audits the one thing the backstop must never be: the way work is found.
+///
+/// A park that ends only because [`IDLE_BACKSTOP`] expired (no request, no
+/// notification, no owned deadline) and is then followed by a turn that does
+/// work means some producer made work without waking the loop. That would be
+/// the old timer cadence returning through the back door, so it is reported
+/// (rate limited) instead of being absorbed.
+#[derive(Default)]
+struct BackstopAudit {
+    expired: bool,
+    lost_wakes: u64,
 }
 
-impl LoopPhase {
-    const COUNT: usize = 10;
-
-    const fn index(self) -> usize {
-        self as usize
+impl BackstopAudit {
+    fn after_wait(&mut self, received: bool, delay: Duration, elapsed: Duration) {
+        // Only a backstop-length park with no request and no early return can
+        // be a missed wake; a park that ended early was woken by something.
+        self.expired = !received && delay >= IDLE_BACKSTOP && elapsed >= IDLE_BACKSTOP;
     }
 
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Drain => "drain",
-            Self::ConsoleWaiters => "console-waiters",
-            Self::Reap => "reap",
-            Self::LaunchWorker => "launch-worker",
-            Self::Watchers => "watchers",
-            Self::UiBootstrap => "ui-bootstrap",
-            Self::Catalog => "catalog",
-            Self::Qualification => "qualification",
-            Self::PolicyLaunches => "policy-launches",
-            Self::Listener => "listener",
+    fn after_turn(&mut self, did_work: bool) {
+        let expired = core::mem::take(&mut self.expired);
+        if !(expired && did_work) {
+            return;
+        }
+        self.lost_wakes += 1;
+        if self.lost_wakes <= 4 || self.lost_wakes.is_power_of_two() {
+            debug_line(&format!(
+                "runtimed: work found after an idle backstop expiry; a producer did not wake the loop total={}",
+                self.lost_wakes
+            ));
         }
     }
 }
@@ -448,7 +537,7 @@ impl LoopPhase {
 struct LoopPassTiming {
     started: Instant,
     phase_started: Instant,
-    phases: [Duration; LoopPhase::COUNT],
+    phases: [Duration; PHASES.len()],
     last_report: Option<Instant>,
     suppressed_reports: u32,
 }
@@ -459,7 +548,7 @@ impl Default for LoopPassTiming {
         Self {
             started: now,
             phase_started: now,
-            phases: [Duration::ZERO; LoopPhase::COUNT],
+            phases: [Duration::ZERO; PHASES.len()],
             last_report: None,
             suppressed_reports: 0,
         }
@@ -480,12 +569,12 @@ impl LoopPassTiming {
         let now = Instant::now();
         self.started = now;
         self.phase_started = now;
-        self.phases = [Duration::ZERO; LoopPhase::COUNT];
+        self.phases = [Duration::ZERO; PHASES.len()];
     }
 
-    fn mark(&mut self, phase: LoopPhase) {
+    fn mark(&mut self, phase: usize) {
         let now = Instant::now();
-        self.phases[phase.index()] = now.saturating_duration_since(self.phase_started);
+        self.phases[phase] = now.saturating_duration_since(self.phase_started);
         self.phase_started = now;
     }
 
@@ -508,23 +597,11 @@ impl LoopPassTiming {
             "runtimed: slow broker pass outcome={outcome} total_us={} suppressed={suppressed}",
             elapsed.as_micros()
         );
-        for (index, duration) in self.phases.iter().enumerate() {
+        for (phase, duration) in PHASES.iter().zip(self.phases.iter()) {
             if duration.is_zero() {
                 continue;
             }
-            let phase = [
-                LoopPhase::Drain,
-                LoopPhase::ConsoleWaiters,
-                LoopPhase::Reap,
-                LoopPhase::LaunchWorker,
-                LoopPhase::Watchers,
-                LoopPhase::UiBootstrap,
-                LoopPhase::Catalog,
-                LoopPhase::Qualification,
-                LoopPhase::PolicyLaunches,
-                LoopPhase::Listener,
-            ][index];
-            line.push_str(&format!(" {}_us={}", phase.name(), duration.as_micros()));
+            line.push_str(&format!(" {}_us={}", phase.name, duration.as_micros()));
         }
         debug_line(&line);
     }
@@ -566,12 +643,15 @@ fn drain_session_request_burst(endpoint: Option<u64>, state: &mut BrokerState) -
     })
 }
 
-fn drain_bounded_requests(mut remaining: usize, mut serve_one: impl FnMut() -> bool) -> usize {
+/// Counts what [`turn::drain_budgeted`] serves; the session drain reports a
+/// count to its callers and tests.
+fn drain_bounded_requests(budget: usize, mut serve_one: impl FnMut() -> bool) -> usize {
     let mut served = 0;
-    while remaining != 0 && serve_one() {
-        served += 1;
-        remaining -= 1;
-    }
+    turn::drain_budgeted(budget, || {
+        let found = serve_one();
+        served += usize::from(found);
+        found
+    });
     served
 }
 
@@ -641,7 +721,7 @@ fn require_post_ui_user_class() {
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_bounded_requests, policy_catalog_load_due, IDLE_POLL_INTERVAL,
+        drain_bounded_requests, policy_catalog_load_due, IDLE_BACKSTOP,
         IPC_CONTROL_DRAIN_BUDGET, SESSION_REQUEST_DRAIN_BUDGET,
     };
 
@@ -665,23 +745,24 @@ mod tests {
     }
 
     #[test]
-    fn steady_supervisor_poll_is_bounded_without_two_millisecond_churn() {
-        assert_eq!(IDLE_POLL_INTERVAL, std::time::Duration::from_millis(10));
+    fn the_idle_backstop_is_a_liveness_ceiling_not_a_cadence() {
+        // A cadence would be ~10 ms; the ceiling is a second, and nothing may
+        // be found through it (see `BackstopAudit`).
+        assert_eq!(IDLE_BACKSTOP, std::time::Duration::from_millis(1_000));
     }
 
     #[test]
-    fn idle_supervisor_waits_on_session_messages_with_a_deadline() {
+    fn idle_supervisor_parks_on_the_session_endpoint_and_never_sleeps() {
         let source = include_str!("main.rs");
-        assert!(source.contains(
-            "session::service_session_endpoint(session_endpoint, &mut state, Some(idle_delay))"
+        let production = source.split("#[cfg(test)]").next().expect("production source");
+        assert!(production.contains(
+            "session::service_session_endpoint(\n            broker.session_endpoint,\n            &mut broker.state,\n            Some(idle_delay),\n        )"
         ));
-        assert_eq!(
-            source
-                .lines()
-                .filter(|line| line.trim() == "thread::sleep(idle_delay);")
-                .count(),
-            1
+        assert!(
+            !production.contains("thread::sleep(idle_delay)"),
+            "the idle wait is the endpoint's bounded receive, woken by every source"
         );
+        assert!(!production.contains("IDLE_POLL_INTERVAL"));
     }
 
     #[test]

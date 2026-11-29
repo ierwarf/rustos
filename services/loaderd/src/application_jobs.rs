@@ -23,6 +23,29 @@ use rustos_user_abi::syscall::*;
 
 /// Authority delegated for application supervision, never root or policy grants.
 pub const REALM_RIGHTS: u32 = LOADER_APPLICATION_REALM_RIGHTS;
+pub const UI_SERVER_EXEC_PATH: &str = "/services/uiserver/uiserver.elf";
+
+/// Memory rules for a launch authenticated as coming from runtimed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchMemory {
+    Inherit,
+    StrictWx,
+    ProbePages(u64),
+}
+
+impl LaunchMemory {
+    pub fn for_executable(limit_probe: bool, exec_path: &[u8]) -> Self {
+        if exec_path == UI_SERVER_EXEC_PATH.as_bytes() {
+            // The deferred UI service is supervised via the realm for budget
+            // and lifetime, but must be strict before it can publish IPC.
+            Self::StrictWx
+        } else if limit_probe && exec_path == b"/apps/oomhog/oomhog.elf" {
+            Self::ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES)
+        } else {
+            Self::Inherit
+        }
+    }
+}
 
 /// The three counted limits installed on a Job (`SYS_RUSTOS_JOB` SET_LIMITS).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -268,13 +291,12 @@ impl ApplicationJobs {
     /// Grants the application's request against the observed capacity, then
     /// retains the child before setting limits. In particular a failed
     /// SET_LIMITS cannot strand a newly allocated job, even when its first kill
-    /// is incomplete. `memory_probe_pages` only tightens the Job's page limit
-    /// (the opt-in limit proof).
+    /// is incomplete. The opt-in limit proof only tightens the Job's page limit.
     ///
     /// A request that cannot be granted in full is refused before any Job is
     /// created (`Failure::refusal` names the limit); nothing is clamped.
     pub fn prepare(
-        &mut self, request_for: &ApplicationRequest, memory_probe_pages: Option<u64>,
+        &mut self, request_for: &ApplicationRequest, memory: LaunchMemory,
         jobs: &mut impl Jobs,
     ) -> Result<Prepared, Failure> {
         // Provisioning/replacement is transient. EACCES would make runtimed
@@ -287,10 +309,16 @@ impl ApplicationJobs {
         let limits = Limits {
             processes: granted.processes,
             threads: granted.threads,
-            memory_pages: memory_probe_pages
-                .map_or(granted.job_memory_pages(), |probe| probe.min(granted.job_memory_pages())),
+            memory_pages: match memory {
+                LaunchMemory::ProbePages(pages) => pages.min(granted.job_memory_pages()),
+                _ => granted.job_memory_pages(),
+            },
         };
-        let child = jobs.call(request(JOB_OP_CREATE_CHILD, realm.handle))?;
+        let mut create = request(JOB_OP_CREATE_CHILD, realm.handle);
+        if memory == LaunchMemory::StrictWx {
+            create.flags = JOB_CREATE_STRICT_CHILD;
+        }
+        let child = jobs.call(create)?;
         let handle = child.result_handle;
         self.children.push(Child {
             authority: Authority { handle, id: child.job }, leader: None, retiring: false,
@@ -389,17 +417,11 @@ impl ApplicationJobs {
     }
 }
 
-/// Pages of the opt-in limit proof: only the explicit hog's Job is tightened to
-/// this, and only in builds that set `RUSTOS_LOADERD_LIMIT_PROBE=1`.
-pub fn memory_probe_pages(limit_probe: bool, exec_path: &[u8]) -> Option<u64> {
-    (limit_probe && exec_path == b"/apps/oomhog/oomhog.elf")
-        .then_some(LOADER_APPLICATION_LIMIT_PROBE_PAGES)
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+    use LaunchMemory::Inherit;
     use crate::application_grant::{PAGE_BYTES, PAGES_PER_TABLE_FRAME};
     use std::collections::VecDeque;
     use std::vec;
@@ -486,10 +508,11 @@ mod tests {
     #[test]
     fn limit_proof_only_tightens_the_explicit_hog_and_is_off_by_default() {
         let hog = b"/apps/oomhog/oomhog.elf";
-        assert_eq!(memory_probe_pages(false, hog), None);
-        assert_eq!(memory_probe_pages(true, hog), Some(LOADER_APPLICATION_LIMIT_PROBE_PAGES));
-        for path in [b"/services/uiserver/uiserver.elf".as_slice(), b"/apps/oomhog/oomhog.elf.extra", b""] {
-            assert_eq!(memory_probe_pages(true, path), None);
+        use LaunchMemory::ProbePages;
+        assert_eq!(LaunchMemory::for_executable(false, hog), Inherit);
+        assert_eq!(LaunchMemory::for_executable(true, hog), ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES));
+        for path in [b"/apps/oomhog/oomhog.elf.extra".as_slice(), b""] {
+            assert_eq!(LaunchMemory::for_executable(true, path), Inherit);
         }
         // The proof lowers the page limit only; it never raises it, and the
         // thread and process grants are untouched.
@@ -498,7 +521,7 @@ mod tests {
             (JOB_OP_CREATE_CHILD, Ok(info(80, 8))),
             (JOB_OP_SET_LIMITS, Ok(in_force(Limits { memory_pages: LOADER_APPLICATION_LIMIT_PROBE_PAGES, ..DEFAULT_LIMITS }))),
         ]);
-        let prepared = state.prepare(&NONE, Some(LOADER_APPLICATION_LIMIT_PROBE_PAGES), &mut jobs).unwrap();
+        let prepared = state.prepare(&NONE, ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES), &mut jobs).unwrap();
         assert_eq!(prepared.limits.memory_pages, LOADER_APPLICATION_LIMIT_PROBE_PAGES);
         assert_eq!((prepared.limits.processes, prepared.limits.threads), (12, 48));
         let mut jobs = fake(vec![
@@ -507,8 +530,27 @@ mod tests {
             (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 2, threads: 2, memory_pages: 2 * 4 }))),
         ]);
         let tiny = ApplicationRequest { processes: 2, threads: 2, memory_pages_per_process: 4 };
-        let prepared = state.prepare(&tiny, Some(LOADER_APPLICATION_LIMIT_PROBE_PAGES), &mut jobs).unwrap();
+        let prepared = state.prepare(&tiny, ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES), &mut jobs).unwrap();
         assert_eq!(prepared.limits.memory_pages, 8, "a probe never raises the limit");
+    }
+
+    #[test]
+    fn only_the_exact_ui_service_is_prepared_with_strict_wx() {
+        for path in [b"/apps/chrome/chrome".as_slice(), b"/services/uiserver/uiserver.elf.extra"] {
+            assert_eq!(LaunchMemory::for_executable(false, path), LaunchMemory::Inherit);
+        }
+        for probe in [false, true] {
+            let memory = LaunchMemory::for_executable(probe, UI_SERVER_EXEC_PATH.as_bytes());
+            assert_eq!(memory, LaunchMemory::StrictWx);
+            let mut jobs = fake(vec![
+                (JOB_OP_CREATE_CHILD, Ok(info(80, 8))),
+                (JOB_OP_SET_LIMITS, Ok(in_force(DEFAULT_LIMITS))),
+            ]);
+            let prepared = installed().prepare(&NONE, memory, &mut jobs).unwrap();
+            assert_eq!(jobs.calls[0].flags, JOB_CREATE_STRICT_CHILD);
+            assert_eq!(jobs.calls[0].job_handle, 7);
+            assert_eq!(prepared.limits, DEFAULT_LIMITS);
+        }
     }
 
     #[test]
@@ -518,7 +560,8 @@ mod tests {
             (JOB_OP_CREATE_CHILD, Ok(info(80, 8))),
             (JOB_OP_SET_LIMITS, Ok(in_force(DEFAULT_LIMITS))),
         ]);
-        let prepared = state.prepare(&NONE, None, &mut jobs).unwrap();
+        let prepared = state.prepare(&NONE, Inherit, &mut jobs).unwrap();
+        assert_eq!(jobs.calls[0].flags, 0);
         assert_eq!(prepared.limits, DEFAULT_LIMITS);
         assert_eq!(jobs.observed, 1, "capacity is observed once per launch");
         // A wider table moves the default; nothing is a literal.
@@ -528,7 +571,7 @@ mod tests {
             (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 48, threads: 192, memory_pages: 48 * 2 * GIB_PAGES }))),
         ]);
         jobs.machine = Machine { ram_pages: 4 * GIB_PAGES, ..machine(1024, 56) };
-        let prepared = state.prepare(&NONE, None, &mut jobs).unwrap();
+        let prepared = state.prepare(&NONE, Inherit, &mut jobs).unwrap();
         assert_eq!((prepared.limits.processes, prepared.limits.threads), (48, 192));
     }
 
@@ -542,7 +585,7 @@ mod tests {
             (JOB_OP_SET_LIMITS, Ok(in_force(limits))),
             (JOB_OP_PROCESS_JOB, Ok(info(80, 0))),
         ]);
-        let prepared = state.prepare(&request, None, &mut jobs).unwrap();
+        let prepared = state.prepare(&request, Inherit, &mut jobs).unwrap();
         assert_eq!(prepared.handle, 8);
         assert_eq!(prepared.limits, limits);
         assert_eq!(state.children.len(), 1);
@@ -566,7 +609,7 @@ mod tests {
         let mut jobs = fake(vec![]);
         // Above the application thread budget (192): structural, EINVAL.
         let failure = state
-            .prepare(&ApplicationRequest { threads: 193, ..NONE }, None, &mut jobs)
+            .prepare(&ApplicationRequest { threads: 193, ..NONE }, Inherit, &mut jobs)
             .unwrap_err();
         let refusal = failure.refusal.expect("a refusal, not a syscall failure");
         assert_eq!((failure.errno, refusal.limit, refusal.requested, refusal.available),
@@ -582,7 +625,7 @@ mod tests {
         state.children.push(child(8, 80, 10, 150));
         let mut jobs = fake(vec![(JOB_OP_GET_INFO, Ok(usage(80, 130)))]);
         let failure = state
-            .prepare(&ApplicationRequest { threads: 43, ..NONE }, None, &mut jobs)
+            .prepare(&ApplicationRequest { threads: 43, ..NONE }, Inherit, &mut jobs)
             .unwrap_err();
         let refusal = failure.refusal.unwrap();
         assert_eq!((failure.errno, refusal.limit, refusal.requested, refusal.available),
@@ -594,7 +637,7 @@ mod tests {
             (JOB_OP_CREATE_CHILD, Ok(info(81, 9))),
             (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 12, threads: 42, memory_pages: 12 * 2 * GIB_PAGES }))),
         ]);
-        state.prepare(&ApplicationRequest { threads: 42, ..NONE }, None, &mut jobs).unwrap();
+        state.prepare(&ApplicationRequest { threads: 42, ..NONE }, Inherit, &mut jobs).unwrap();
         let held: u64 = state.children.iter().map(|child| child.granted_threads).sum();
         assert_eq!(held, 192);
     }
@@ -609,7 +652,7 @@ mod tests {
         // budget = 192, max_slots = 193, live_tasks = 133 => 60 free, 50 promised => 10 left.
         jobs.machine = machine(256, 133);
         let failure = state
-            .prepare(&ApplicationRequest { threads: 20, ..NONE }, None, &mut jobs)
+            .prepare(&ApplicationRequest { threads: 20, ..NONE }, Inherit, &mut jobs)
             .unwrap_err();
         let refusal = failure.refusal.unwrap();
         assert_eq!((failure.errno, refusal.limit, refusal.available), (11, Limit::ReservableTaskSlots, 10));
@@ -625,11 +668,11 @@ mod tests {
             (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 12, threads: 192, memory_pages: 12 * 2 * GIB_PAGES }))),
         ]);
         jobs.machine = machine(256, 1);
-        assert!(state.prepare(&ApplicationRequest { threads: 192, ..NONE }, None, &mut jobs).is_ok());
+        assert!(state.prepare(&ApplicationRequest { threads: 192, ..NONE }, Inherit, &mut jobs).is_ok());
         let mut state = installed();
         state.children.push(child(8, 80, 10, 150));
         let mut jobs = fake(vec![(JOB_OP_GET_INFO, Err(5))]);
-        let failure = state.prepare(&ApplicationRequest { threads: 100, ..NONE }, None, &mut jobs).unwrap_err();
+        let failure = state.prepare(&ApplicationRequest { threads: 100, ..NONE }, Inherit, &mut jobs).unwrap_err();
         assert_eq!(failure.refusal.unwrap().available, 42, "unreadable counts in full");
     }
 
@@ -638,7 +681,7 @@ mod tests {
         let mut state = installed();
         state.children.push(Child { retiring: true, ..child(8, 80, 10, 150) });
         let mut jobs = fake(vec![(JOB_OP_GET_INFO, Ok(usage(80, 150)))]);
-        let failure = state.prepare(&NONE, None, &mut jobs).unwrap_err();
+        let failure = state.prepare(&NONE, Inherit, &mut jobs).unwrap_err();
         let refusal = failure.refusal.unwrap();
         // The default (48) does not fit beside the retiring Job's 150 of 192.
         assert_eq!((failure.errno, refusal.limit, refusal.requested, refusal.available),
@@ -654,7 +697,7 @@ mod tests {
             (JOB_OP_SET_LIMITS, Ok(clamped)),
             (JOB_OP_KILL, Ok(info(80, 0))),
         ]);
-        let failure = state.prepare(&NONE, None, &mut jobs).unwrap_err();
+        let failure = state.prepare(&NONE, Inherit, &mut jobs).unwrap_err();
         let refusal = failure.refusal.unwrap();
         assert_eq!((refusal.limit, refusal.requested, refusal.available), (Limit::AncestorJob, 48, 20));
         assert!(state.children.is_empty(), "the Job was retired");
@@ -671,7 +714,7 @@ mod tests {
             (JOB_OP_KILL, Ok(info(80, 0))),
         ]);
         jobs.enforce = Err(12);
-        assert_eq!(state.prepare(&NONE, None, &mut jobs), Err(Failure { errno: 12, refusal: None }));
+        assert_eq!(state.prepare(&NONE, Inherit, &mut jobs), Err(Failure { errno: 12, refusal: None }));
         assert!(state.children.is_empty());
         assert_eq!(jobs.closed, vec![8]);
     }
@@ -725,7 +768,7 @@ mod tests {
             (JOB_OP_GET_INFO, Ok(info(70, 0))),
             (JOB_OP_DUPLICATE_HANDLE, Err(24)),
         ]);
-        assert_eq!(state.prepare(&NONE, None, &mut jobs), Err(Failure { errno: 11, refusal: None }));
+        assert_eq!(state.prepare(&NONE, Inherit, &mut jobs), Err(Failure { errno: 11, refusal: None }));
         assert_eq!(jobs.observed, 0, "no realm: nothing is observed or granted");
         assert_eq!(state.install(3, &mut jobs), Err(24));
         assert!(state.realm.is_none());
@@ -760,14 +803,20 @@ mod tests {
         assert!(request.find("authorize_loader_operation(request.op, sender_pid)").unwrap()
             < request.find("image_work.begin(request").unwrap());
         let staging = include_str!("image_staging.rs");
-        assert!(staging.find("pending.ticket.poll()").unwrap()
-            < staging.find("application_launch::spawn(&pending.request").unwrap());
-        assert!(staging.find("authorize_loader_operation(pending.request.op").unwrap()
-            < staging.find("application_launch::spawn(&pending.request").unwrap());
+        assert!(staging.find("ticket.poll()").unwrap()
+            < staging.find("application_launch::spawn(&pending_request").unwrap());
+        assert!(staging.find("authorize_loader_operation(pending_request.op").unwrap()
+            < staging.find("application_launch::spawn(&pending_request").unwrap());
         let placed = main.split_once("fn handle_placed_request(").unwrap().1;
         let placed = placed.split_once("fn authorize_loader_operation(").unwrap().0;
         assert!(!placed.contains("open_immutable_file_snapshot("));
-        assert!(placed.contains("snapshot.take_fd()"));
+        assert!(placed.contains("main_snapshot.take_fd()"));
+        // Commit never waits on storage: admission and the interpreter arrive
+        // staged, so the commit turn neither validates a path nor opens one.
+        assert!(!placed.contains("validate_executable_fd("));
+        assert!(!include_str!("elf.rs").split_once("fn map_elf_interpreter(").unwrap().1
+            .split_once("fn program_header_table_addr_from_phdrs").unwrap().0
+            .contains("open_immutable_file_snapshot"));
     }
 
     #[test]
@@ -780,7 +829,7 @@ mod tests {
             (JOB_OP_KILL, Err(1)),
             (JOB_OP_KILL, Ok(info(80, 0))),
         ]);
-        assert_eq!(state.prepare(&NONE, None, &mut jobs), Err(Failure { errno: 22, refusal: None }));
+        assert_eq!(state.prepare(&NONE, Inherit, &mut jobs), Err(Failure { errno: 22, refusal: None }));
         assert_eq!(state.children.len(), 1);
         state.collect(&mut jobs);
         assert_eq!(state.children.len(), 1);
@@ -801,7 +850,7 @@ mod tests {
             (JOB_OP_PROCESS_JOB, Ok(info(90, 0))),
             (JOB_OP_KILL, Err(3)),
         ]);
-        let handle = state.prepare(&NONE, None, &mut jobs).unwrap().handle;
+        let handle = state.prepare(&NONE, Inherit, &mut jobs).unwrap().handle;
         assert_eq!(state.published(handle, 41, &mut jobs), Err(1));
         assert_eq!(state.children[0].leader, None);
         state.abort(handle, &mut jobs);

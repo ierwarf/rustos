@@ -853,7 +853,7 @@ the read-only accelerator; TmpFs has it (next section).
   so a rootfs overlay change cannot silently re-serialize storage behind DHCP
   or GPU startup.
 - A DVM image carrying GPU vendor modules, GPU firmware, Mesa/LLVM, and a
-  storage relay cannot satisfy the five-second mutable-volume readiness
+  storage relay cannot satisfy the four-second (`DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS`) mutable-volume readiness
   requirement merely by reordering init scripts: kernel initramfs unpack is
   itself before every service. The required bootstrap topology is therefore a
   separate signed **storage-bootstrap DVM** with only the fixed block relay,
@@ -865,7 +865,7 @@ the read-only accelerator; TmpFs has it (next section).
   authority. A storage-bootstrap `READY` proves only its exact block DVM
   identity, and RustOS still requires the generation-bound FLUSH completion
   before mounting the mutable volume. A staging/validation implementation must
-  measure kernel-start-to-peer-ready independently, reject a five-second
+  measure kernel-start-to-peer-ready independently, reject a four-second
   breach, and prove that a display/network DVM restart neither revokes nor
   stalls an already-live storage generation.
 - Boot diagnosis records kernel-stamped `dvm-block-transport-installed`,
@@ -877,7 +877,7 @@ the read-only accelerator; TmpFs has it (next section).
   `ipc-service-register`, these delimit transport admission, the first real
   DVM completion, terminal transport evidence, rootd capability latency, and
   endpoint publication without treating debug print ordering as timing
-  evidence. A UI-critical path above five seconds is a failed performance
+  evidence. A UI-critical path above ten seconds (`BOOT_TO_UI_HARD_LIMIT_MS`) is a failed performance
   acceptance result; the three-second target is the optimization objective,
   not permission to bypass storage or rootd authorization.
 - Physical display and storage device classes are signed loadable modules:

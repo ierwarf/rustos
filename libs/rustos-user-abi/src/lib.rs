@@ -13,6 +13,7 @@ pub mod deadline;
 pub mod desktop_session;
 pub mod device;
 pub mod handle_kind;
+pub mod outcome;
 pub mod retired;
 pub mod ioctl;
 pub mod pager;
@@ -147,6 +148,7 @@ mod tests {
             syscall::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
             0x5255_004a
         );
+        assert_eq!(syscall::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY, 0x5255_0069);
         assert_eq!(size_of::<syscall::IpcRecvWithSenderArgs>(), 48);
         assert_eq!(syscall::SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT, 0x5255_0039);
         assert_eq!(syscall::SYS_RUSTOS_PROC_ACTIVATE_BROKER, 0x5255_003a);
@@ -211,7 +213,7 @@ mod tests {
         assert_eq!(syscall::DEVMGRD_IOCTL_LINUX_TTY_TCSETSW, 0x5403);
         assert_eq!(syscall::DEVMGRD_IOCTL_LINUX_TTY_TCSETSF, 0x5404);
         assert_eq!(syscall::DEVMGRD_IOCTL_LINUX_TTY_FIONREAD, 0x541b);
-        assert_eq!(syscall::INPUTD_IPC_ABI_VERSION, 5);
+        assert_eq!(syscall::INPUTD_IPC_ABI_VERSION, 6);
         assert_eq!(syscall::VFS_IPC_ABI_VERSION, 5);
         assert_eq!(syscall::VFS_IPC_OP_CURSOR_SETTLE, 24);
         assert_eq!(syscall::VFS_IPC_OP_CHECKPOINT_ACK, 25);
@@ -260,6 +262,8 @@ mod tests {
         assert_eq!(size_of::<syscall::InputPointerPacketWire>(), 12);
         assert_eq!(size_of::<syscall::InputPointerPositionWire>(), 16);
         assert_eq!(size_of::<syscall::InputIngressWire>(), 52);
+        assert_eq!(syscall::INPUTD_READ_HEADER_BYTES, 16);
+        assert_eq!(core::mem::offset_of!(syscall::InputdReadResponse, payload), syscall::INPUTD_READ_HEADER_BYTES);
         assert!(size_of::<syscall::InputdReadResponse>() <= syscall::IPC_MAX_INLINE_BYTES);
         assert!(size_of::<syscall::NetdIpcRequest>() <= syscall::IPC_MAX_INLINE_BYTES);
         assert!(size_of::<syscall::NetdIpcResponse>() <= syscall::IPC_MAX_INLINE_BYTES);
@@ -352,7 +356,30 @@ mod tests {
     #[test]
     fn mm_broker_abi_layout_is_stable() {
         assert_eq!(syscall::SYS_RUSTOS_MM_BROKER, 0x5255_001e);
-        assert_eq!(size_of::<syscall::RustosMmBrokerArgs>(), 88);
+        // v3 appended `deadline_ns` to the v2 layout (88 B).
+        assert_eq!(size_of::<syscall::RustosMmBrokerArgs>(), 96);
+        assert_eq!(syscall::MM_BROKER_ABI_VERSION, 3);
+        // The file-map frame is told apart by size alone, so it must differ from
+        // every other frame the syscalld endpoint receives.
+        let file_map = size_of::<syscall::LinuxSyscallOffloadFileMapRequest>();
+        assert_eq!(file_map, 88);
+        for other in [
+            size_of::<syscall::LinuxSyscallOffloadFastRequest>(),
+            size_of::<syscall::LinuxSyscallOffloadFastMemRequest>(),
+            size_of::<syscall::LinuxSyscallOffloadRequest>(),
+            size_of::<syscall::CommercialMaxProtocolRequest>(),
+            size_of::<syscall::Win32SyscallOffloadRequest>(),
+        ] {
+            assert_ne!(file_map, other);
+        }
+        // Typed refusals live outside the Linux errno range and never collide.
+        assert!(syscall::SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED > 4095);
+        assert!(syscall::MM_BROKER_STATUS_NOT_RESIDENT > 4095);
+        assert_ne!(
+            syscall::SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED,
+            syscall::MM_BROKER_STATUS_NOT_RESIDENT
+        );
+        assert_eq!(syscall::MM_BROKER_OP_PREPARE_RESIDENT, 13);
         assert_eq!(size_of::<syscall::RustosMmLayoutBrokerResult>(), 48);
         assert_eq!(
             size_of::<syscall::RustosMmFdBrokerResult>(),

@@ -289,3 +289,141 @@ fn concurrent_enqueue_and_receive_have_no_unowned_empty_window() {
         }
     });
 }
+
+const OWNER: u64 = 41;
+
+fn notifiable(
+    endpoint: KernelEndpointHandle,
+    receiver: u64,
+    may_wait: bool,
+) -> Result<EndpointReceivePayload<IPC_FAST_INLINE_BYTES>, IpcError> {
+    receive_or_wait_notifiable_inline_payload::<IPC_FAST_INLINE_BYTES>(
+        endpoint, receiver, 16, 0, may_wait,
+    )
+}
+
+#[test]
+fn notification_ends_one_bounded_receive_and_never_publishes_a_waiter() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint_for_process(OWNER).unwrap();
+        // Latched before the receiver parks: not lost, and coalesced.
+        assert!(notify_endpoint(endpoint, OWNER).unwrap().receivers().is_empty());
+        assert!(notify_endpoint(endpoint, OWNER).unwrap().receivers().is_empty());
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Empty)));
+        assert_eq!(remove_endpoint_waiter_for_task(endpoint, 11), 0, "no phantom waiter");
+        // Consumed once: the next bounded receive parks normally.
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+    });
+}
+
+#[test]
+fn notification_names_parked_receivers_and_is_consumed_by_their_next_receive() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint_for_process(OWNER).unwrap();
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+        assert!(matches!(
+            receive_or_wait_inline_payload::<IPC_FAST_INLINE_BYTES>(endpoint, 12, 16, 0, true),
+            Ok(EndpointReceivePayload::Waiting)
+        ));
+        let wake = notify_endpoint(endpoint, OWNER).unwrap();
+        assert_eq!(wake.receivers(), &[11, 12]);
+        // The woken receiver withdraws itself like a timer wake, then re-receives.
+        remove_endpoint_waiter_for_task(endpoint, 11);
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Empty)));
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+    });
+}
+
+#[test]
+fn a_request_is_always_offered_before_the_notification() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint_for_process(OWNER).unwrap();
+        let (reply, _) = enqueue_endpoint_call(endpoint, 7, b"first").unwrap();
+        notify_endpoint(endpoint, OWNER).unwrap();
+        let Ok(EndpointReceivePayload::Queued((got, _, _, sender))) = notifiable(endpoint, 11, true)
+        else {
+            panic!("a queued request must not be hidden by a notification")
+        };
+        assert_eq!((got, sender), (reply, 7));
+        // The latch survives delivery and ends the next bounded receive once.
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Empty)));
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+    });
+}
+
+#[test]
+fn an_unbounded_receive_never_consumes_the_notification() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint_for_process(OWNER).unwrap();
+        notify_endpoint(endpoint, OWNER).unwrap();
+        assert!(matches!(
+            receive_or_wait_inline_payload::<IPC_FAST_INLINE_BYTES>(endpoint, 11, 16, 0, true),
+            Ok(EndpointReceivePayload::Waiting)
+        ));
+        remove_endpoint_waiter_for_task(endpoint, 11);
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Empty)));
+    });
+}
+
+#[test]
+fn notifying_a_dead_endpoint_is_an_invalid_handle() {
+    with_isolated_ipc_test(|| {
+        assert!(matches!(
+            notify_endpoint(KernelEndpointHandle::from_raw(0xdead_beef), OWNER),
+            Err(IpcError::InvalidHandle)
+        ));
+    });
+}
+
+#[test]
+fn only_the_owning_process_may_notify_an_endpoint() {
+    with_isolated_ipc_test(|| {
+        let owned = create_endpoint_for_process(OWNER).unwrap();
+        assert!(matches!(
+            notify_endpoint(owned, OWNER + 1),
+            Err(IpcError::PermissionDenied)
+        ));
+        // Kernel-owned and task-owned endpoints are never notifiable from ring3.
+        for endpoint in [create_endpoint().unwrap(), create_endpoint_for_task(Some(OWNER)).unwrap()] {
+            assert!(matches!(
+                notify_endpoint(endpoint, OWNER),
+                Err(IpcError::PermissionDenied)
+            ));
+            assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+        }
+        // A refused notification latched nothing.
+        assert!(matches!(notifiable(owned, 11, true), Ok(EndpointReceivePayload::Waiting)));
+    });
+}
+
+#[test]
+fn notifications_between_requests_neither_hide_nor_reorder_them() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint_for_process(OWNER).unwrap();
+        let (first, _) = enqueue_endpoint_call(endpoint, 7, b"first").unwrap();
+        notify_endpoint(endpoint, OWNER).unwrap();
+        let (second, _) = enqueue_endpoint_call(endpoint, 8, b"second").unwrap();
+        notify_endpoint(endpoint, OWNER).unwrap();
+        // Both requests precede the (coalesced) notification, in arrival order.
+        for (expected, sender) in [(first, 7), (second, 8)] {
+            let Ok(EndpointReceivePayload::Queued((got, _, _, from))) = notifiable(endpoint, 11, true)
+            else {
+                panic!("a queued request must be offered before the notification")
+            };
+            assert_eq!((got, from), (expected, sender));
+        }
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Empty)));
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+    });
+}
+
+#[test]
+fn an_expired_bounded_receive_clears_the_latch_with_its_empty_result() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint_for_process(OWNER).unwrap();
+        notify_endpoint(endpoint, OWNER).unwrap();
+        // Deadline already passed: Empty either way, and the latch is spent.
+        assert!(matches!(notifiable(endpoint, 11, false), Ok(EndpointReceivePayload::Empty)));
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+    });
+}

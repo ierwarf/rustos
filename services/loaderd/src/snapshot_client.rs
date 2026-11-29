@@ -50,7 +50,7 @@ impl Drop for JobLease {
         let _ = rpc(self.endpoint, &self.request, grace);
     }
 }
-pub(super) enum Poll { Pending { completed: u64, total: u64 }, Ready(ImmutableFileSnapshot) }
+pub(super) enum Poll { Pending, Ready(ImmutableFileSnapshot) }
 pub(super) struct Ticket {
     lease: JobLease,
     deadline: AbsoluteDeadline,
@@ -106,7 +106,7 @@ impl Ticket {
                     debug_line(&format!("loaderd: snapshot progress exec={} completed={completed} total={total}", self.path));
                     self.next_report += 64 * 1024 * 1024;
                 }
-                Ok(Poll::Pending { completed, total })
+                Ok(Poll::Pending)
             }
         }
     }
@@ -115,6 +115,16 @@ impl Ticket {
 pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDeadline) -> Result<ImmutableFileSnapshot, i32> {
     let mut ticket = Ticket::begin(path, target_pid, dirfd, deadline)?;
     loop {
-        match ticket.poll()? { Poll::Ready(snapshot) => return Ok(snapshot), Poll::Pending { .. } => rustos_svc_runtime::syscall::sleep_millis(5) }
+        match ticket.poll()? {
+            Poll::Ready(snapshot) => return Ok(snapshot),
+            Poll::Pending => {
+                const POLL_BACKOFF_MS: u64 = 5;
+                let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
+                    .ok_or(ETIMEDOUT)?;
+                let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
+                if delay_ms == 0 { return Err(ETIMEDOUT); }
+                rustos_svc_runtime::syscall::sleep_millis(delay_ms);
+            }
+        }
     }
 }

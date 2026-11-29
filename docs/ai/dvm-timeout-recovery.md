@@ -1,5 +1,9 @@
 # DVM timeout recovery
 
+Outcome words (`unknown outcome`, quarantine) follow the
+[service concurrency contract](service-concurrency-contract.md): a timeout
+leaves a mutation `Unknown`, and an unknown write is never replayed.
+
 ## Block
 
 The Linux block relay forks an independent supervisor before accepting I/O. Its

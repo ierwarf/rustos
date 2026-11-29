@@ -29,7 +29,8 @@ use rustos_user_abi::syscall::{
     LINUX_DEFAULT_STACK_RLIMIT_BYTES, LINUX_RLIMIT_SIZE, MM_BROKER_ABI_VERSION,
     MM_BROKER_BIND_FLAG_DEMAND, MM_BROKER_FD_KIND_DEVICE, MM_BROKER_FD_KIND_DEVICE_BUFFER,
     MM_BROKER_FD_KIND_DISPLAY_SURFACE, MM_BROKER_FD_KIND_FILE, MM_BROKER_FD_KIND_MEMFD,
-    MM_BROKER_FD_RIGHT_READ, MM_BROKER_FD_RIGHT_WRITE, MM_BROKER_OP_BIND_LIBRARY,
+    MM_BROKER_FD_RIGHT_READ, MM_BROKER_FD_RIGHT_WRITE, MM_BROKER_FLAG_NO_STORAGE_WAIT, MM_BROKER_STATUS_NOT_RESIDENT,
+    MM_BROKER_OP_BIND_LIBRARY, MM_BROKER_OP_PREPARE_RESIDENT,
     MM_BROKER_OP_DESCRIBE_FD, MM_BROKER_OP_MAP_ANON, MM_BROKER_OP_MAP_DEVICE_SHARED,
     MM_BROKER_OP_MAP_FILE_PRIVATE, MM_BROKER_OP_MAP_FILE_SHARED, MM_BROKER_OP_MAP_MEMFD_SHARED,
     MM_BROKER_OP_PROTECT, MM_BROKER_OP_QUERY_CONFLICT, MM_BROKER_OP_QUERY_LAYOUT,
@@ -42,6 +43,7 @@ use rustos_user_abi::syscall::{
 use spin::Mutex;
 
 use crate::errno;
+use crate::mm_table::{Acquire, MmTable};
 use crate::mmap_policy::{
     library_bind_candidate, library_demand_candidate, parse_mmap_sharing, plan_mmap_with_write, MmapFdKind, MmapPlan,
     MmapPlanError, MAP_PRIVATE, MAP_SHARED, MAP_TYPE,
@@ -52,6 +54,9 @@ use crate::vma_policy::{next_fit_with_wrap, AddressRange, VmaEntry, VmaMap};
 mod mremap_policy;
 pub use mremap_policy::handle_mremap;
 
+/// `NotAccepted` as a handler status: refused before any side effect, always
+/// safe to retry the same operation (see `SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED`).
+pub const NOT_ACCEPTED: i32 = rustos_user_abi::syscall::SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED;
 const DEFAULT_UMASK: u32 = 0o022;
 const GETRANDOM_MAX_BYTES: u32 = (SYSCALL_OFFLOAD_PAYLOAD_CAPACITY as u32) & !3;
 const GETRANDOM_FLAG_NONBLOCK: u64 = 0x0001;
@@ -189,7 +194,8 @@ impl Deref for ProcessPolicyTable {
 static PROCESS_POLICY: Mutex<ProcessPolicyTable> = Mutex::new(ProcessPolicyTable::new());
 // A borrowed state leaves its tree slot allocated. Repeated MM requests must
 // not remove/reallocate a B-tree node just to transfer exclusive ownership.
-static MM_POLICY: Mutex<BTreeMap<u64, Option<MmPolicyState>>> = Mutex::new(BTreeMap::new());
+// Ownership across concurrent SHORT and SLOW requests is `mm_table`'s contract.
+static MM_POLICY: Mutex<MmTable<MmPolicyState>> = Mutex::new(MmTable::new());
 
 #[derive(Clone, Debug)]
 struct MmPolicyState {
@@ -257,6 +263,12 @@ impl VmaEntry for MmVma {
 struct MmTarget {
     pid: u64,
     ticket: u64,
+    /// Absolute `CLOCK_MONOTONIC` end of the caller's budget; every broker wait
+    /// on vfsd/storaged spends only what remains of it. Zero: no deadline (the
+    /// SHORT receive-thread path, whose broker operations never wait on a peer).
+    deadline_ns: u64,
+    /// `MM_BROKER_FLAG_*` for map operations of this request.
+    map_flags: u32,
 }
 
 impl MmTarget {
@@ -264,7 +276,18 @@ impl MmTarget {
     /// `expand_mem_request`); a full-form request has none and is refused by
     /// the kernel rather than served unbound.
     fn of(request: &LinuxSyscallOffloadRequest) -> Self {
-        Self { pid: request.pid, ticket: request.arg3 }
+        Self { pid: request.pid, ticket: request.arg3, deadline_ns: 0, map_flags: 0 }
+    }
+
+    /// The same request on the SLOW lane: its waits end at the caller's deadline.
+    fn bounded(self, deadline_ns: u64) -> Self {
+        Self { deadline_ns, ..self }
+    }
+
+    /// COMMIT form: the map must not wait on storage (see
+    /// `MM_BROKER_FLAG_NO_STORAGE_WAIT`).
+    fn committing_without_storage_wait(self) -> Self {
+        Self { map_flags: self.map_flags | MM_BROKER_FLAG_NO_STORAGE_WAIT, ..self }
     }
 }
 
@@ -757,10 +780,6 @@ fn policy_db() -> &'static Mutex<ProcessPolicyTable> {
     &PROCESS_POLICY
 }
 
-fn mm_db() -> &'static Mutex<BTreeMap<u64, Option<MmPolicyState>>> {
-    &MM_POLICY
-}
-
 fn default_rlimits() -> [LinuxRlimit; errno::RLIMIT_COUNT] {
     let unlimited = LinuxRlimit {
         rlim_cur: errno::RLIM_INFINITY,
@@ -1238,6 +1257,17 @@ pub fn handle_mmap(
     request: &LinuxSyscallOffloadRequest,
     response: &mut LinuxSyscallOffloadResponse,
 ) {
+    handle_mmap_with(request, response, MmTarget::of(request));
+}
+
+/// One `mmap` attempt against a fixed request target (deadline and commit
+/// flags included). SHORT requests use `MmTarget::of`; the SLOW file-map lane
+/// uses `handle_file_map`, which owns the PREPARE/COMMIT sequence.
+fn handle_mmap_with(
+    request: &LinuxSyscallOffloadRequest,
+    response: &mut LinuxSyscallOffloadResponse,
+    target: MmTarget,
+) {
     let requested_addr = request.arg0;
     let len = request.arg1;
     let prot = request.mask as u64;
@@ -1249,7 +1279,7 @@ pub fn handle_mmap(
         return;
     }
 
-    let mut state = match mm_state_for(MmTarget::of(request)) {
+    let mut state = match mm_state_for(target) {
         Ok(state) => state,
         Err(errno) => {
             response.status = errno;
@@ -1291,7 +1321,7 @@ pub fn handle_mmap(
                 response.status = errno::EEXIST;
                 return;
             }
-            match query_conflict(MmTarget::of(request), requested_addr, map_len) {
+            match query_conflict(target, requested_addr, map_len) {
                 Ok(None) => {}
                 Ok(Some(_)) => {
                     response.status = errno::EEXIST;
@@ -1305,7 +1335,7 @@ pub fn handle_mmap(
         }
         requested_addr
     } else {
-        match find_current_free_region(MmTarget::of(request), &state, requested_addr, map_len) {
+        match find_current_free_region(target, &state, requested_addr, map_len) {
             Ok(addr) => addr,
             Err(errno) => {
                 response.status = errno;
@@ -1327,24 +1357,14 @@ pub fn handle_mmap(
         }
     };
     let (fd_kind, fd_rights) = if !anonymous {
-        let fd_info = match describe_fd(MmTarget::of(request), fd) {
+        let fd_info = match describe_fd(target, fd) {
             Ok(info) => info,
             Err(errno) => {
                 response.status = errno;
                 return;
             }
         };
-        (
-            Some(match fd_info.kind {
-                MM_BROKER_FD_KIND_FILE => MmapFdKind::File,
-                MM_BROKER_FD_KIND_MEMFD => MmapFdKind::Memfd,
-                MM_BROKER_FD_KIND_DISPLAY_SURFACE => MmapFdKind::DisplaySurface,
-                MM_BROKER_FD_KIND_DEVICE => MmapFdKind::Device,
-                MM_BROKER_FD_KIND_DEVICE_BUFFER => MmapFdKind::DeviceBuffer,
-                _ => MmapFdKind::Other,
-            }),
-            fd_info.rights,
-        )
+        (Some(mmap_fd_kind(fd_info.kind)), fd_info.rights)
     } else {
         (None, 0)
     };
@@ -1382,7 +1402,7 @@ pub fn handle_mmap(
 
     if fixed {
         if let Err(errno) = replace_fixed_range_after_prevalidation(
-            MmTarget::of(request),
+            target,
             &mut state,
             addr,
             addr + map_len,
@@ -1431,10 +1451,10 @@ pub fn handle_mmap(
         } else {
             0
         };
-        let _ = broker_bind_library(MmTarget::of(request), fd, demand_len);
+        let _ = broker_bind_library(target, fd, demand_len);
     }
 
-    match broker_map(MmTarget::of(request), op, addr, map_len, prot, flags, fd, offset) {
+    match broker_map(target, op, addr, map_len, prot, flags, fd, offset) {
         Ok(mapped_addr) => {
             insert_vma(
                 &mut state,
@@ -1455,6 +1475,140 @@ pub fn handle_mmap(
             response.status = errno;
         }
     }
+}
+
+fn mmap_fd_kind(kind: u16) -> MmapFdKind {
+    match kind {
+        MM_BROKER_FD_KIND_FILE => MmapFdKind::File,
+        MM_BROKER_FD_KIND_MEMFD => MmapFdKind::Memfd,
+        MM_BROKER_FD_KIND_DISPLAY_SURFACE => MmapFdKind::DisplaySurface,
+        MM_BROKER_FD_KIND_DEVICE => MmapFdKind::Device,
+        MM_BROKER_FD_KIND_DEVICE_BUFFER => MmapFdKind::DeviceBuffer,
+        _ => MmapFdKind::Other,
+    }
+}
+
+/// How many times a COMMIT that found its prepared range evicted re-prepares
+/// before the waiting commit serves the mapping (a declined fill, or a range
+/// that keeps being evicted under memory pressure, must still be mapped).
+const FILE_MAP_REPREPARE_LIMIT: usize = 2;
+
+/// SLOW-lane `mmap` of a descriptor: PREPARE, then COMMIT.
+///
+/// - PREPARE holds no process-policy lease: it attests the file with vfsd and
+///   makes the library pages the mapping will alias resident, every wait bounded
+///   by `deadline_ns`. It maps nothing, so abandoning it (caller timeout, exit,
+///   exec) needs no undo: the residue is shared cache fill.
+/// - COMMIT is the ordinary `mmap` under the process lease with
+///   `MM_BROKER_FLAG_NO_STORAGE_WAIT`: it re-validates the descriptor, the
+///   library binding, the lease ticket's process/MM generations and the
+///   residency, and refuses with `MM_BROKER_STATUS_NOT_RESIDENT` before any
+///   side effect when the range was evicted, which re-prepares.
+/// - A mapping that cannot be prepared (not a bound library: eager private
+///   copy, shared TmpFs backing, declined fill) commits with the waiting path.
+///   That wait is on this executor, never the policy receive thread, but it
+///   holds the process lease: see docs/ai/address-space-lifecycle-contract.md.
+pub fn handle_file_map(
+    request: &LinuxSyscallOffloadRequest,
+    response: &mut LinuxSyscallOffloadResponse,
+    deadline_ns: u64,
+) {
+    let target = MmTarget::of(request).bounded(deadline_ns);
+    let attempt = drive_file_map(
+        deadline_ns,
+        rustos_svc_runtime::syscall::monotonic_nanos,
+        || prepare_file_map(target, request).is_ok(),
+        |no_storage_wait| {
+            let commit = if no_storage_wait { target.committing_without_storage_wait() } else { target };
+            let mut attempt =
+                LinuxSyscallOffloadResponse { op: request.op, ..LinuxSyscallOffloadResponse::default() };
+            handle_mmap_with(request, &mut attempt, commit);
+            attempt
+        },
+    );
+    match attempt {
+        Ok(done) => *response = done,
+        Err(status) => response.status = status,
+    }
+}
+
+/// The PREPARE -> COMMIT driver of `handle_file_map`, separated from the broker
+/// calls so its refusal and retry rules are testable.
+///
+/// - `prepare()` is `true` when a no-wait commit can alias.
+/// - `commit(no_storage_wait)` runs one COMMIT attempt.
+/// - A no-wait commit answering `MM_BROKER_STATUS_NOT_RESIDENT` (the range was
+///   evicted between PREPARE and COMMIT; it had no side effect) re-prepares at
+///   most `FILE_MAP_REPREPARE_LIMIT` times, then commits with the waiting path.
+/// - The caller's deadline is checked before every attempt: `Err(ETIMEDOUT)`.
+fn drive_file_map(
+    deadline_ns: u64,
+    mut now_ns: impl FnMut() -> u64,
+    mut prepare: impl FnMut() -> bool,
+    mut commit: impl FnMut(bool) -> LinuxSyscallOffloadResponse,
+) -> Result<LinuxSyscallOffloadResponse, i32> {
+    let mut prepared = prepare();
+    let mut reprepares = 0;
+    loop {
+        if now_ns() >= deadline_ns {
+            return Err(errno::ETIMEDOUT);
+        }
+        let attempt = commit(prepared);
+        if prepared && attempt.status == MM_BROKER_STATUS_NOT_RESIDENT {
+            reprepares += 1;
+            prepared = reprepares < FILE_MAP_REPREPARE_LIMIT && prepare();
+            continue;
+        }
+        return Ok(attempt);
+    }
+}
+
+/// PREPARE of `handle_file_map`; `Ok` means "a no-wait commit can alias".
+fn prepare_file_map(target: MmTarget, request: &LinuxSyscallOffloadRequest) -> Result<(), i32> {
+    let flags = request.flags & !(MAP_DENYWRITE | MAP_EXECUTABLE);
+    let prot = request.mask as u64;
+    let offset = mmap_offset(request);
+    if flags & MAP_ANONYMOUS != 0 || !offset.is_multiple_of(PAGE_SIZE) {
+        return Err(NOT_ACCEPTED);
+    }
+    let map_len = validate_mmap_len(request.arg1)?;
+    validate_prot(prot)?;
+    let sharing = parse_mmap_sharing(flags).map_err(|_| errno::EINVAL)?;
+    let fd_info = describe_fd(target, request.dirfd)?;
+    if fd_info.rights & MM_BROKER_FD_RIGHT_READ == 0 {
+        return Err(NOT_ACCEPTED);
+    }
+    let plan = plan_mmap_with_write(
+        false,
+        sharing,
+        prot == 0,
+        prot & PROT_WRITE != 0,
+        Some(mmap_fd_kind(fd_info.kind)),
+    )
+    .map_err(|_| NOT_ACCEPTED)?;
+    if !library_bind_candidate(plan, prot, offset) {
+        return Err(NOT_ACCEPTED);
+    }
+    let demand_len = if library_demand_candidate(plan, prot, offset, map_len) { map_len } else { 0 };
+    if !broker_bind_library(target, request.dirfd, demand_len)? {
+        return Err(NOT_ACCEPTED);
+    }
+    broker_prepare_resident(target, request.dirfd, offset, map_len)
+}
+
+fn broker_prepare_resident(target: MmTarget, fd: u64, offset: u64, len: u64) -> Result<(), i32> {
+    let args = RustosMmBrokerArgs {
+        abi_version: MM_BROKER_ABI_VERSION,
+        op: MM_BROKER_OP_PREPARE_RESIDENT,
+        target_pid: target.pid,
+        ticket: target.ticket,
+        deadline_ns: target.deadline_ns,
+        fd,
+        offset,
+        len,
+        ..RustosMmBrokerArgs::default()
+    };
+    mm_broker_call(&args)
 }
 
 pub fn handle_mprotect(
@@ -1647,15 +1801,13 @@ pub fn handle_munmap(
 
 fn mm_state_for(target: MmTarget) -> Result<MmLease, i32> {
     let pid = target.pid;
-    let stored = {
-        let mut states = mm_db().lock();
-        match states.get_mut(&pid) {
-            Some(slot) => Some(slot.take().ok_or(errno::EAGAIN)?),
-            None => None,
-        }
-    };
-    if let Some(state) = stored {
-        return Ok(MmLease { pid, state: Some(state) });
+    let acquired = MM_POLICY.lock().acquire(pid);
+    match acquired {
+        Acquire::Taken(state) => return Ok(MmLease { pid, state: Some(state) }),
+        // NotAccepted: another request owns this process's state. No side
+        // effect happened; the caller retries inside its own deadline.
+        Acquire::Busy => return Err(NOT_ACCEPTED),
+        Acquire::Fresh => {}
     }
     let mut layout = RustosMmLayoutBrokerResult::default();
     let args = RustosMmBrokerArgs {
@@ -1663,11 +1815,15 @@ fn mm_state_for(target: MmTarget) -> Result<MmLease, i32> {
         op: MM_BROKER_OP_QUERY_LAYOUT,
         target_pid: pid,
         ticket: target.ticket,
+        deadline_ns: target.deadline_ns,
         out_ptr: (&mut layout as *mut RustosMmLayoutBrokerResult) as u64,
         out_len: size_of::<RustosMmLayoutBrokerResult>() as u64,
         ..RustosMmBrokerArgs::default()
     };
-    mm_broker_call(&args)?;
+    if let Err(errno) = mm_broker_call(&args) {
+        MM_POLICY.lock().abandon(pid);
+        return Err(errno);
+    }
     Ok(MmLease { pid, state: Some(mm_state_from_layout(layout)) })
 }
 
@@ -1709,7 +1865,8 @@ fn mmap_range_below_ceiling(state: &MmPolicyState, addr: u64, len: u64) -> bool 
 }
 
 fn save_mm_state(pid: u64, state: MmPolicyState) {
-    mm_db().lock().insert(pid, Some(state));
+    // A process retired while this request owned its state discards it.
+    MM_POLICY.lock().release(pid, state);
 }
 
 /// `demand_len` is the length of the large private mapping about to be made, or
@@ -1723,6 +1880,7 @@ fn broker_bind_library(target: MmTarget, fd: u64, demand_len: u64) -> Result<boo
         len: demand_len,
         target_pid: target.pid,
         ticket: target.ticket,
+        deadline_ns: target.deadline_ns,
         fd,
         out_ptr: (&mut result as *mut RustosMmLibraryBindBrokerResult) as u64,
         out_len: size_of::<RustosMmLibraryBindBrokerResult>() as u64,
@@ -1739,6 +1897,7 @@ fn describe_fd(target: MmTarget, fd: u64) -> Result<RustosMmFdBrokerResult, i32>
         op: MM_BROKER_OP_DESCRIBE_FD,
         target_pid: target.pid,
         ticket: target.ticket,
+        deadline_ns: target.deadline_ns,
         fd,
         out_ptr: (&mut info as *mut RustosMmFdBrokerResult) as u64,
         out_len: size_of::<RustosMmFdBrokerResult>() as u64,
@@ -1764,6 +1923,7 @@ fn broker_simple(
         op,
         target_pid: target.pid,
         ticket: target.ticket,
+        deadline_ns: target.deadline_ns,
         addr,
         len,
         prot,
@@ -1790,8 +1950,10 @@ fn broker_map(
     let args = RustosMmBrokerArgs {
         abi_version: MM_BROKER_ABI_VERSION,
         op,
+        flags: target.map_flags,
         target_pid: target.pid,
         ticket: target.ticket,
+        deadline_ns: target.deadline_ns,
         addr,
         len,
         prot,
@@ -1878,24 +2040,17 @@ pub fn handle_process_fork_pid(child_pid: u64, parent_pid: u64) {
             policy.remove(&child_pid);
         }
     }
-    {
-        let mut mm = MM_POLICY.lock();
-        if let Some(parent_mm) = mm.get(&parent_pid).and_then(Option::as_ref).cloned() {
-            mm.insert(child_pid, Some(parent_mm));
-        } else {
-            mm.remove(&child_pid);
-        }
-    }
+    MM_POLICY.lock().fork(parent_pid, child_pid);
 }
 
 pub fn handle_process_exec_pid(pid: u64) {
     // Credentials/umask survive exec; image-specific brk/VMA/guard state does not.
-    MM_POLICY.lock().remove(&pid);
+    MM_POLICY.lock().retire(pid);
 }
 
 pub fn handle_process_exit_pid(dead_pid: u64) {
     PROCESS_POLICY.lock().remove(&dead_pid);
-    MM_POLICY.lock().remove(&dead_pid);
+    MM_POLICY.lock().retire(dead_pid);
 }
 
 pub fn clear_process_policy() {
@@ -1941,6 +2096,7 @@ fn query_conflict(target: MmTarget, address: u64, len: u64) -> Result<Option<(u6
         op: MM_BROKER_OP_QUERY_CONFLICT,
         target_pid: target.pid,
         ticket: target.ticket,
+        deadline_ns: target.deadline_ns,
         addr: address,
         len,
         out_ptr: (&mut result as *mut RustosMmConflictBrokerResult) as u64,
@@ -2109,6 +2265,90 @@ mod tests {
         map
     }
 
+    fn commit_status(status: i32) -> LinuxSyscallOffloadResponse {
+        LinuxSyscallOffloadResponse { status, ..LinuxSyscallOffloadResponse::default() }
+    }
+
+    #[test]
+    fn file_map_commits_without_waiting_after_a_successful_prepare() {
+        let mut modes = alloc::vec::Vec::new();
+        let done = drive_file_map(1_000, || 10, || true, |no_wait| {
+            modes.push(no_wait);
+            commit_status(0)
+        })
+        .unwrap();
+        assert_eq!((done.status, modes.as_slice()), (0, &[true][..]));
+    }
+
+    #[test]
+    fn file_map_without_a_prepared_range_commits_with_the_waiting_path_once() {
+        let mut modes = alloc::vec::Vec::new();
+        let done = drive_file_map(1_000, || 10, || false, |no_wait| {
+            modes.push(no_wait);
+            commit_status(0)
+        })
+        .unwrap();
+        assert_eq!((done.status, modes.as_slice()), (0, &[false][..]));
+    }
+
+    #[test]
+    fn a_range_evicted_after_prepare_is_re_prepared_a_bounded_number_of_times() {
+        let mut prepares = 0;
+        let mut modes = alloc::vec::Vec::new();
+        let done = drive_file_map(
+            1_000,
+            || 10,
+            || {
+                prepares += 1;
+                true
+            },
+            |no_wait| {
+                modes.push(no_wait);
+                // The no-wait commit keeps finding the range evicted; the
+                // waiting commit finally serves it.
+                if no_wait { commit_status(MM_BROKER_STATUS_NOT_RESIDENT) } else { commit_status(0) }
+            },
+        )
+        .unwrap();
+        assert_eq!(done.status, 0);
+        // One initial prepare plus a bounded re-prepare, then the waiting path.
+        assert_eq!(prepares, FILE_MAP_REPREPARE_LIMIT);
+        assert_eq!(modes.last(), Some(&false));
+        assert!(modes.len() <= FILE_MAP_REPREPARE_LIMIT + 1);
+    }
+
+    #[test]
+    fn a_spent_caller_budget_stops_the_file_map_before_the_next_attempt() {
+        let mut clock = [10_u64, 1_000].into_iter();
+        let mut commits = 0;
+        let outcome = drive_file_map(
+            1_000,
+            || clock.next().unwrap(),
+            || true,
+            |_| {
+                commits += 1;
+                commit_status(MM_BROKER_STATUS_NOT_RESIDENT)
+            },
+        );
+        assert_eq!(outcome.err(), Some(errno::ETIMEDOUT));
+        assert_eq!(commits, 1, "no further commit starts after the deadline");
+    }
+
+    #[test]
+    fn a_commit_refusal_other_than_not_resident_is_final() {
+        let mut commits = 0;
+        let done = drive_file_map(1_000, || 10, || true, |_| {
+            commits += 1;
+            commit_status(NOT_ACCEPTED)
+        })
+        .unwrap();
+        assert_eq!((done.status, commits), (NOT_ACCEPTED, 1));
+    }
+
+    fn seed_mm_state(pid: u64, state: MmPolicyState) {
+        MM_POLICY.lock().seed(pid, state);
+    }
+
     fn spans(state: &MmPolicyState) -> Vec<(u64, u64)> {
         state.vmas.iter().map(|vma| (vma.start, vma.end)).collect()
     }
@@ -2126,14 +2366,14 @@ mod tests {
             user_range_start: LINUX_USER_SPACE_BASE,
             user_range_end: ceiling,
         };
-        save_mm_state(pid, mm_state_from_layout(layout(old_guard)));
+        seed_mm_state(pid, mm_state_from_layout(layout(old_guard)));
         assert!(mmap_range_below_ceiling(
-            mm_db().lock()[&pid].as_ref().unwrap(),
+            MM_POLICY.lock().resident_ref(pid).unwrap(),
             new_guard,
             PAGE_SIZE
         ));
         handle_process_exec_pid(pid);
-        assert!(!mm_db().lock().contains_key(&pid));
+        assert!(!MM_POLICY.lock().contains(pid));
         // The next request rebuilds from the replacement MM's broker layout.
         let fresh = mm_state_from_layout(layout(new_guard));
         assert!(!mmap_range_below_ceiling(&fresh, new_guard, PAGE_SIZE));
@@ -2141,8 +2381,9 @@ mod tests {
         assert!(selected < new_guard);
         assert!(mmap_range_below_ceiling(&fresh, selected, PAGE_SIZE));
         let main_source = include_str!("main.rs");
-        assert!(main_source.contains(
-            "LIFECYCLE_EVENT_EXEC {\n            linux_policy::handle_process_exec_pid(event.pid)"
+        let normalized: alloc::string::String = main_source.split_whitespace().collect();
+        assert!(normalized.contains(
+            "LIFECYCLE_EVENT_EXEC=>linux_policy::handle_process_exec_pid(event.pid)"
         ));
     }
 
@@ -2456,23 +2697,23 @@ mod tests {
                 kind: MmVmaKind::Anonymous,
             },
         );
-        save_mm_state(pid, seed);
+        seed_mm_state(pid, seed);
         {
-            let mut lease = mm_state_for(MmTarget { pid, ticket: 1 }).unwrap();
+            let mut lease = mm_state_for(MmTarget { pid, ticket: 1, deadline_ns: 0, map_flags: 0 }).unwrap();
             assert!(
-                mm_db().lock().get(&pid).is_some_and(Option::is_none),
+                MM_POLICY.lock().is_borrowed(pid),
                 "state moves while its index slot stays allocated"
             );
             assert!(matches!(
-                mm_state_for(MmTarget { pid, ticket: 1 }),
-                Err(errno::EAGAIN)
+                mm_state_for(MmTarget { pid, ticket: 1, deadline_ns: 0, map_flags: 0 }),
+                Err(NOT_ACCEPTED)
             ));
             // A fixed unmap completed, then the replacement map was refused.
             let result: Result<(), i32> =
                 unmap_range_with(&mut lease, 0x4000, 0x6000, |_, _| Ok(()));
             assert_eq!(result, Ok(()));
         }
-        let lease = mm_state_for(MmTarget { pid, ticket: 1 }).unwrap();
+        let lease = mm_state_for(MmTarget { pid, ticket: 1, deadline_ns: 0, map_flags: 0 }).unwrap();
         assert!(lease.vmas.is_empty(), "the hole was persisted by the lease");
         drop(lease);
         handle_process_exit_pid(pid);
@@ -2745,22 +2986,21 @@ mod tests {
                 kind: MmVmaKind::MemfdShared,
             },
         );
-        save_mm_state(parent_pid, parent_state);
+        seed_mm_state(parent_pid, parent_state);
 
         handle_process_fork_pid(child_pid, parent_pid);
 
         // Parent mutates and exits; child retains its exact fork snapshot.
         {
-            let mut db = mm_db().lock();
-            let parent = db.get_mut(&parent_pid).unwrap().as_mut().unwrap();
+            let mut db = MM_POLICY.lock();
+            let parent = db.resident_mut(parent_pid).unwrap();
             remove_vma_range(parent, 0x30_0000, 0x30_4000);
         }
         handle_process_exit_pid(parent_pid);
 
-        let child_vmas: Vec<MmVma> = mm_db()
+        let child_vmas: Vec<MmVma> = MM_POLICY
             .lock()
-            .get(&child_pid)
-            .and_then(Option::as_ref)
+            .resident_ref(child_pid)
             .expect("child should inherit parent MM policy on fork")
             .vmas
             .iter()
@@ -2782,8 +3022,9 @@ mod tests {
         assert_eq!(child_vmas[3].kind, MmVmaKind::MemfdShared);
 
         let main_source = include_str!("main.rs");
-        assert!(main_source.contains(
-            "LIFECYCLE_EVENT_FORK {\n            linux_policy::handle_process_fork_pid(event.pid, event.parent_pid)"
+        let normalized: alloc::string::String = main_source.split_whitespace().collect();
+        assert!(normalized.contains(
+            "LIFECYCLE_EVENT_FORK=>linux_policy::handle_process_fork_pid(event.pid,event.parent_pid)"
         ));
 
         handle_process_exit_pid(child_pid);
@@ -2815,7 +3056,7 @@ mod tests {
                 kind: MmVmaKind::MemfdShared,
             },
         );
-        save_mm_state(parent_pid, parent_state);
+        seed_mm_state(parent_pid, parent_state);
         handle_process_fork_pid(child_pid, parent_pid);
 
         for pid in [parent_pid, child_pid] {
@@ -2878,10 +3119,8 @@ mod tests {
 
     #[test]
     fn handle_fast_id_request_uses_and_invalidates_last_creds_cache() {
-        let _guard = super::super::linux_policy::PROCESS_POLICY.lock();
-        drop(_guard);
-        clear_process_policy();
-
+        // Use a dedicated PID and retire only that entry; clearing the global
+        // tables would erase other tests' in-flight credential or MM state.
         let req = LinuxSyscallOffloadFastRequest {
             version: SYSCALL_OFFLOAD_ABI_VERSION,
             op: SYSCALL_OFFLOAD_OP_LINUX_GETUID,
@@ -2898,7 +3137,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(resp1.payload[..4].try_into().unwrap()), 1000);
 
         // Mutate credentials through setuid(0): MRU cache must invalidate.
-        let mut setuid_req = LinuxSyscallOffloadRequest {
+        let setuid_req = LinuxSyscallOffloadRequest {
             op: rustos_user_abi::syscall::SYSCALL_OFFLOAD_OP_LINUX_SETUID,
             pid: req.pid,
             tid: req.tid,
@@ -2918,6 +3157,6 @@ mod tests {
         let reused = LinuxSyscallOffloadFastRequest { uid: 2000, ..req };
         let resp3 = handle_fast_id_request(&reused, req.pid, req.tid);
         assert_eq!(u32::from_le_bytes(resp3.payload[..4].try_into().unwrap()), 2000);
-        clear_process_policy();
+        handle_process_exit_pid(req.pid);
     }
 }

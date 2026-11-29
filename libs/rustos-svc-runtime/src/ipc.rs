@@ -12,6 +12,7 @@ use rustos_user_abi::syscall::{
     SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER, SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER,
     ProductExecutableSnapshotEvidence, RustosIpcValidateServiceOwnerArgs, SYS_RUSTOS_DEBUG_PRINT,
     SYS_RUSTOS_IPC_CALL, SYS_RUSTOS_IPC_CALL_BOUNDED, SYS_RUSTOS_IPC_ENDPOINT_CREATE,
+    SYS_RUSTOS_IPC_ENDPOINT_NOTIFY,
     SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, SYS_RUSTOS_IPC_RECV_WITH_SENDER,
     SYS_RUSTOS_IPC_REGISTER_LINUX_SYSCALL_ENDPOINT, SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT,
     SYS_RUSTOS_IPC_REPLY, SYS_RUSTOS_IPC_REPLY_RECV_WITH_SENDER,
@@ -129,6 +130,19 @@ pub fn validate_service_owner(service_id: u64, sender_pid: u64) -> i64 {
             (&args as *const RustosIpcValidateServiceOwnerArgs) as u64,
         )
     }
+}
+
+/// Ends the owner's current or next *bounded* receive on `endpoint` early.
+///
+/// This is the wake half of a supervisor's single wait point: a worker thread
+/// queues its result, then notifies the endpoint the supervisor is parked on.
+/// The receive returns `-EAGAIN`, exactly as an expired deadline does, and the
+/// supervisor visits its sources. Never blocks, never creates a reply, and
+/// repeats coalesce into one wake. `-EPERM` when this process does not own the
+/// endpoint; `-EINVAL` for a dead handle.
+#[inline]
+pub fn notify_endpoint(endpoint: u64) -> i64 {
+    unsafe { syscall1(SYS_RUSTOS_IPC_ENDPOINT_NOTIFY, endpoint) }
 }
 
 /// # Safety
@@ -282,6 +296,52 @@ pub unsafe fn reply(reply_cap: u64, response: *const u8, response_len: usize) ->
         response as u64,
         response_len as u64,
     )
+}
+
+/// What happened to a reply sent from an executor thread rather than the
+/// receiving thread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyOutcome {
+    /// The caller consumed the reply.
+    Delivered,
+    /// The reply capability is retired: the caller's deadline expired and the
+    /// kernel cancelled it, the caller or its endpoint exited, or the
+    /// capability was already completed. Not an error: drop the response. A
+    /// mutation the executor already committed is `Unknown` to its caller,
+    /// who must query the same identity.
+    CallerGone,
+    /// Any other refusal (for example `-EPERM` for a rendezvous frame pinned
+    /// to the receiving task, which a `Detachable` call never uses). A caller
+    /// that sees this has a wiring bug, not a lost reply.
+    Refused(i64),
+}
+
+/// Maps the raw `SYS_RUSTOS_IPC_REPLY` result onto [`ReplyOutcome`]. The
+/// kernel reports a retired reply object as `-EINVAL` (invalid handle) and a
+/// gone caller or endpoint as `-EPIPE`.
+pub const fn classify_reply_result(result: i64) -> ReplyOutcome {
+    const EINVAL: i64 = 22;
+    const EPIPE: i64 = 32;
+    if result >= 0 {
+        ReplyOutcome::Delivered
+    } else if result == -EINVAL || result == -EPIPE {
+        ReplyOutcome::CallerGone
+    } else {
+        ReplyOutcome::Refused(result)
+    }
+}
+
+/// Sends exactly one reply to a request that another thread of this process
+/// received (its call used `ReplyAuthority::Detachable`, so the kernel queued
+/// it and any thread of the process may complete it). The capability is
+/// one-shot: whatever the outcome, the caller must not reply again.
+///
+/// # Safety
+/// `response` is readable for `response_len` bytes (may be null when empty)
+/// and the caller owns the one-shot reply capability.
+#[inline]
+pub unsafe fn reply_detached(reply_cap: u64, response: *const u8, response_len: usize) -> ReplyOutcome {
+    classify_reply_result(unsafe { reply(reply_cap, response, response_len) })
 }
 
 /// Complete `reply_cap` and enter the next authenticated receive without an
@@ -558,6 +618,18 @@ pub fn product_executable_snapshot_evidence(evidence: &ProductExecutableSnapshot
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_retired_reply_capability_is_a_typed_non_error() {
+        use super::{classify_reply_result, ReplyOutcome};
+        assert_eq!(classify_reply_result(0), ReplyOutcome::Delivered);
+        assert_eq!(classify_reply_result(-22), ReplyOutcome::CallerGone);
+        assert_eq!(classify_reply_result(-32), ReplyOutcome::CallerGone);
+        // A pinned rendezvous frame answered from the wrong task is a wiring
+        // bug, never "the caller went away".
+        assert_eq!(classify_reply_result(-1), ReplyOutcome::Refused(-1));
+        assert_eq!(classify_reply_result(-14), ReplyOutcome::Refused(-14));
+    }
+
     #[test]
     fn debug_output_retries_only_unaccepted_suffix_and_bounds_backpressure() {
         let mut responses = [2, -11, 3].into_iter();

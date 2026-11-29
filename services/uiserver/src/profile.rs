@@ -48,6 +48,36 @@ struct ProfileWindow {
     partial_present_micros: u64,
     present_pixels: u64,
     throttle_spins: u64,
+    /// Wayland protocol turns that dispatched or probed at least one client.
+    wl_turns: u64,
+    wl_requests: u64,
+    wl_requests_max_turn: u64,
+    wl_slices: u64,
+    wl_exhausted_slices: u64,
+    wl_empty_slices: u64,
+    wl_deferred_max: u64,
+    wl_requeued_max: u64,
+    wl_ready_max: u64,
+    wl_ready_poll_failures: u64,
+    wl_turn_micros_max: u64,
+    /// Input consumption to the accepted display submit it caused, for every
+    /// armed input (the slow-only `input-to-submit` diagnostic has a threshold).
+    its_count: u64,
+    its_micros_sum: u64,
+    its_micros_max: u64,
+}
+
+/// One bounded Wayland protocol turn, as measured by the compositor.
+pub(crate) struct WaylandDispatchSample {
+    pub(crate) requests: usize,
+    pub(crate) slices: usize,
+    pub(crate) exhausted_slices: usize,
+    pub(crate) empty_slices: usize,
+    pub(crate) deferred: usize,
+    pub(crate) requeued: usize,
+    pub(crate) ready: usize,
+    pub(crate) ready_poll_failed: bool,
+    pub(crate) elapsed: Duration,
 }
 
 fn window() -> &'static Mutex<ProfileWindow> {
@@ -243,6 +273,51 @@ pub(crate) fn record_present(
         .saturating_add(duration_micros(present_elapsed));
 }
 
+/// Account one Wayland turn into the window. Turns that visited no client are
+/// not counted, so `wl_turns` is the number of turns that did protocol work and
+/// `wl_turn_max_us` bounds the longest time the UI loop spent inside dispatch.
+pub(crate) fn record_wayland_dispatch(sample: WaylandDispatchSample) {
+    if !enabled() || (sample.slices == 0 && !sample.ready_poll_failed) {
+        return;
+    }
+    let mut window = window().lock().unwrap();
+    accumulate_wayland_dispatch(&mut window, &sample);
+}
+
+fn accumulate_wayland_dispatch(window: &mut ProfileWindow, sample: &WaylandDispatchSample) {
+    let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+    window.wl_turns = window.wl_turns.saturating_add(1);
+    window.wl_requests = window.wl_requests.saturating_add(count(sample.requests));
+    window.wl_requests_max_turn = window.wl_requests_max_turn.max(count(sample.requests));
+    window.wl_slices = window.wl_slices.saturating_add(count(sample.slices));
+    window.wl_exhausted_slices = window
+        .wl_exhausted_slices
+        .saturating_add(count(sample.exhausted_slices));
+    window.wl_empty_slices = window
+        .wl_empty_slices
+        .saturating_add(count(sample.empty_slices));
+    window.wl_deferred_max = window.wl_deferred_max.max(count(sample.deferred));
+    window.wl_requeued_max = window.wl_requeued_max.max(count(sample.requeued));
+    window.wl_ready_max = window.wl_ready_max.max(count(sample.ready));
+    if sample.ready_poll_failed {
+        window.wl_ready_poll_failures = window.wl_ready_poll_failures.saturating_add(1);
+    }
+    window.wl_turn_micros_max = window
+        .wl_turn_micros_max
+        .max(duration_micros(sample.elapsed));
+}
+
+/// Input consumption to display submit for one armed input.
+pub(crate) fn record_input_to_submit(elapsed: Duration) {
+    if !enabled() {
+        return;
+    }
+    let mut window = window().lock().unwrap();
+    window.its_count = window.its_count.saturating_add(1);
+    window.its_micros_sum = window.its_micros_sum.saturating_add(duration_micros(elapsed));
+    window.its_micros_max = window.its_micros_max.max(duration_micros(elapsed));
+}
+
 pub(crate) fn record_backpressure_retry() {
     if !enabled() {
         return;
@@ -274,7 +349,7 @@ pub(crate) fn maybe_emit() {
             .saturating_div(elapsed_micros);
 
         let line = format!(
-            "uiserver profile: elapsed_ms={} frame_hz_milli={} loops={} input_events={} input_ms={} input_gap_ms={} input_last_age_ms={} input_drops={} input_slow={} input_errors={} cursor_mismatches={} cursor={},{} presented_cursor={},{} background_thread_demotions={} motion={} position={} other={} backlog={} cursor_moves={} wayland_calls={} wayland_ms={} runtime_calls={} runtime_ms={} con_calls={} con_chg={} con_ms={} full={} part={} rects={} full_ren_ms={} full_prs_ms={} part_ren_ms={} part_prs_ms={} mpix={} spins={}",
+            "uiserver profile: elapsed_ms={} frame_hz_milli={} loops={} input_events={} input_ms={} input_gap_ms={} input_last_age_ms={} input_drops={} input_slow={} input_errors={} cursor_mismatches={} cursor={},{} presented_cursor={},{} background_thread_demotions={} motion={} position={} other={} backlog={} cursor_moves={} wayland_calls={} wayland_ms={} runtime_calls={} runtime_ms={} con_calls={} con_chg={} con_ms={} full={} part={} rects={} full_ren_ms={} full_prs_ms={} part_ren_ms={} part_prs_ms={} mpix={} spins={} wl_turns={} wl_req={} wl_req_max_turn={} wl_slices={} wl_exh={} wl_empty={} wl_deferred_max={} wl_requeued_max={} wl_ready_max={} wl_ready_fail={} wl_turn_max_us={} its_n={} its_avg_us={} its_max_us={}",
             elapsed_micros / 1_000,
             frame_hz_milli,
             window.input_loops,
@@ -312,6 +387,20 @@ pub(crate) fn maybe_emit() {
             window.partial_present_micros / 1000,
             window.present_pixels / 1_000_000,
             window.throttle_spins,
+            window.wl_turns,
+            window.wl_requests,
+            window.wl_requests_max_turn,
+            window.wl_slices,
+            window.wl_exhausted_slices,
+            window.wl_empty_slices,
+            window.wl_deferred_max,
+            window.wl_requeued_max,
+            window.wl_ready_max,
+            window.wl_ready_poll_failures,
+            window.wl_turn_micros_max,
+            window.its_count,
+            window.its_micros_sum.checked_div(window.its_count).unwrap_or(0),
+            window.its_micros_max,
         );
         let last_input_at = window.last_input_at;
         let input_counter_baseline_valid = window.input_counter_baseline_valid;
@@ -339,7 +428,10 @@ pub(crate) fn maybe_emit() {
 
 #[cfg(test)]
 mod tests {
-    use super::{record_input_arrival, record_input_counter_sample, ProfileWindow};
+    use super::{
+        accumulate_wayland_dispatch, record_input_arrival, record_input_counter_sample,
+        ProfileWindow, WaylandDispatchSample,
+    };
     use std::time::{Duration, Instant};
 
     #[test]
@@ -376,5 +468,29 @@ mod tests {
             (window.input_drops, window.input_slow, window.input_errors),
             (1, 1, 2)
         );
+    }
+
+    #[test]
+    fn wayland_dispatch_window_keeps_totals_and_per_turn_maxima() {
+        let mut window = ProfileWindow::default();
+        let sample = |requests, requeued, micros| WaylandDispatchSample {
+            requests,
+            slices: 4,
+            exhausted_slices: 1,
+            empty_slices: 0,
+            deferred: 2,
+            requeued,
+            ready: 3,
+            ready_poll_failed: false,
+            elapsed: Duration::from_micros(micros),
+        };
+        accumulate_wayland_dispatch(&mut window, &sample(64, 1, 900));
+        accumulate_wayland_dispatch(&mut window, &sample(10, 0, 300));
+        assert_eq!(window.wl_turns, 2);
+        assert_eq!(window.wl_requests, 74);
+        assert_eq!(window.wl_requests_max_turn, 64);
+        assert_eq!(window.wl_requeued_max, 1);
+        assert_eq!(window.wl_turn_micros_max, 900);
+        assert_eq!(window.wl_slices, 8);
     }
 }

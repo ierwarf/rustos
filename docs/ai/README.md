@@ -20,6 +20,7 @@ not be preloaded for unrelated work.
 | `contracts-infra.md` | Manifest/stage/build/logging/fault contracts. Search the owning heading first. |
 | `contracts-abi.md` | IPC service IDs, broker syscalls, service routing contracts. Search the owning heading first. |
 | `core-engineering-contract.md` | Routed source-writing/review contract: ownership, lifecycle, concurrency, comments, refactoring, evidence. |
+| `service-concurrency-contract.md` | Cross-cutting Ring3 service rules: work classes, reply authority, overload, deadline constants, outcome vocabulary, anti-patterns. |
 | `smp-contract.md` | Multi-CPU release gate: AP startup, per-CPU scheduler/IPI/TLB/futex ownership, qualification matrix. |
 | `system-flows.md` | Machine-linked end-to-end exception, IPC, wait-set, VFS, endpoint, and restart lifecycles. |
 | `pager-protocol-contract.md` | Demand-paging protocol across ring0 and pagerd. Search the owning heading first. |

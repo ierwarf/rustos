@@ -90,6 +90,21 @@ impl AbsoluteDeadline {
         }
     }
 
+    /// Wraps an end instant that was fixed elsewhere (a wire `deadline_ns`, a
+    /// parent transaction's `end_ns()`), without inventing a start.
+    ///
+    /// `start_ns` equals `end_ns`, so `elapsed_ns` reads zero: the true start
+    /// is unknown here, and `remaining_ns`/`child_timeout_*` depend only on the
+    /// end. Never pass an end instant to [`Self::after`] as its `now_ns`; that
+    /// reads as a zero budget created at the end and hides the intent.
+    #[must_use]
+    pub const fn at(end_ns: u64) -> Self {
+        Self {
+            start_ns: end_ns,
+            end_ns,
+        }
+    }
+
     /// The instant this transaction started.
     #[must_use]
     pub const fn start_ns(&self) -> u64 {
@@ -251,6 +266,20 @@ mod tests {
         assert_eq!(deadline.elapsed_ns(50), 0);
         assert_eq!(deadline.elapsed_ns(300), 200);
         assert_eq!(deadline.elapsed_ns(5_000), 400);
+    }
+
+    #[test]
+    fn at_wraps_an_existing_end_instant_without_inventing_a_budget() {
+        let end = 7_000 * MS;
+        let deadline = AbsoluteDeadline::at(end);
+        assert_eq!(deadline.end_ns(), end);
+        assert_eq!(deadline.remaining_ns(end - 1), Some(1));
+        assert_eq!(deadline.remaining_ns(end), None);
+        assert_eq!(deadline.child_timeout_ms(end - 30 * MS, 100), Ok(30));
+        assert_eq!(deadline.child_timeout_ms(end, 100), Err(DeadlineExpired));
+        // Same end as the old `after(end, 0)` spelling it replaces.
+        assert_eq!(deadline.end_ns(), AbsoluteDeadline::after(end, 0).end_ns());
+        assert_eq!(deadline.elapsed_ns(end + 5), 0);
     }
 
     #[test]

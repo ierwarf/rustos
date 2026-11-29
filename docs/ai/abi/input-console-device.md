@@ -4,25 +4,20 @@
 
 ## Input Surface (`inputd`)
 
-- Linux input reads call `InputdIpcRequest` with `INPUTD_IPC_OP_READ`.
-- Compat input-device reads call `INPUTD_IPC_OP_AUTHORIZE_READ` before
-  `INPUTD_IPC_OP_READ`; inputd consumes the authorization by `(pid, tid, fd,
-  access)` so raw reads are not accepted as standalone event-drain authority.
-  At most 256 grants may be outstanding; an exact-subject retry replaces its
-  previous grant. Each expires after the five-second boot-control budget,
-  checked at monotonic request admission before the queue mutex is acquired.
-  Abandoned/cancelled callers therefore retain only bounded, expiring state.
-  Failed stats preparation publishes no grant, and a full live quota returns
-  `EAGAIN` without silently evicting another reader's authority.
-  The grant is issued by ring0 on behalf of the descriptor's owner: inputd
-  cannot see the fd table, so it trusts the `(pid, tid, fd, access)` tuple only
-  because no ordinary process can reach the inputd endpoint. That holds because
-  `authorize_service_lookup` fails closed for any caller rootd has not bound to a
-  service identity, and rootd's routing matrix
-  (`component_policy::immutable_routing_table_matches_legacy_service_capability_matrix`)
-  lets only initd and uiserver look up `IPC_SERVICE_INPUTD`. Widening that matrix
-  hands the holder the ability to mint read grants for any pid, so such a change
-  must also move the grant check into ring0.
+- Input ABI v6 sends one `INPUTD_IPC_OP_READ` for a Linux input read. Inputd
+  matches the request PID/TID against the kernel-stamped sender and uses the
+  `InputPolicy`-gated `SYS_RUSTOS_INPUT_READ_CHECK_BROKER` to verify that live
+  subject's readable input descriptor and matching access class, before taking
+  the event-queue lock. Service lookup authority is not read authority. The
+  check admits this read only; there is no separately issued grant to retain
+  or expire. Ring 3 remains the sole owner of queueing and event translation.
+- The reply is a 16-byte `InputdReadHeader` and exactly `payload_len` bytes;
+  an error carries no payload. Stats remain an explicit request, never part
+  of a data read. Nonblocking transport timeout is distinct from an empty
+  queue and is not replayed. Uiserver opens the handle nonblocking and reads
+  after the level-triggered epoll event without doing another poll. Its
+  bounded handoff wakes the UI and backpressures the reader rather than
+  discarding the remainder of an already consumed input batch.
 - When the userspace event queue is full, `inputd` sheds pointer samples,
   repeats, scroll, then presses. An obsolete duplicate release can be
   replaced, but a unique key/button release is retained rather than evicted
@@ -257,7 +252,8 @@
   version, or provenance flag is discarded rather than translated into a
   fabricated event.
 - Ring0 performs only current-process user-copy of service-returned bytes.
-- `INPUTD_IPC_OP_AUTHORIZE_READ` + `SYS_RUSTOS_INPUT_STATS_BROKER` remain compat/observability surfaces while remaining event queue is evacuated.
+- `SYS_RUSTOS_INPUT_STATS_BROKER` remains an explicit observability surface; the
+  Linux read path does not query it.
 
 ## Console / TTY Surface (`runtimed` session policy)
 
@@ -289,4 +285,5 @@
 - Device-open uses `DevmgrdDeviceOpenRequest`/`Response` with typed `DeviceId + access + rights`. Broker must install fd with the **exact reduced `DeviceHandleRights` chosen by devmgrd**, not default native-device rights. Broker must not infer policy from paths.
 - `ioctl` route ownership lives in devmgrd: kernel compat asks `DEVMGRD_IPC_OP_IOCTL_ROUTE` and follows `DEVMGRD_IOCTL_ROUTE_DEVMGRD`, `DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY`, `DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT`, or `DEVMGRD_IOCTL_ROUTE_DIRECT`. Do not add new ioctl policy match tables to ring0.
 - Policy-sensitive `ioctl` routes through devmgrd → `SYS_RUSTOS_DEVICE_IOCTL_BROKER` (gated by `DEVICE_POLICY`). Direct ioctl fallback allowed only pre-devmgrd. Hot data-path ioctls (display present) may stay direct broker calls to avoid per-frame policy IPC.
+- An exact-sender ioctl that needs sessiond execution or uiserver authorization transfers its reply capability to that provider's bounded worker queue in devmgrd. Full queues return `EAGAIN`. One devmgrd admission budget covers both queue time and the nested IPC; it does not extend the original caller's deadline, and ambiguous completions are not replayed. The current uiserver owner takes its checked self path on the receiver so a worker already waiting on uiserver cannot block the owner from proceeding.
 

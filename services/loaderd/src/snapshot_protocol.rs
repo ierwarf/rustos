@@ -5,7 +5,10 @@ pub enum SnapshotReply { Pending { id: u64, completed: u64, total: u64 }, Ready,
 
 pub fn validate_response(r: &VfsExecutableSnapshotResponse, op: u16, id: u64, handles: u16) -> Result<SnapshotReply, i32> {
     let invalid = 22;
-    if r.version != VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION || r.op != op || r.reserved0 != 0 || r.status < 0
+    if !(0..=4095).contains(&r.status) {
+        return Err(71); // EPROTO: not a Linux status.
+    }
+    if r.version != VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION || r.op != op || r.reserved0 != 0
         || !matches!(op, VFS_EXECUTABLE_SNAPSHOT_OP_OPEN | VFS_EXECUTABLE_SNAPSHOT_OP_POLL)
     { return Err(invalid); }
     if r.status != 0 && r.status != VFS_EXECUTABLE_SNAPSHOT_PENDING {
@@ -56,6 +59,10 @@ mod tests {
         assert!(validate_response(&r, r.op, 7, 0).is_err());
         r.completed_bytes = 8;
         assert!(validate_response(&r, r.op, 7, 1).is_err());
+        for status in [-1, 4096, i32::MAX] {
+            r.status = status;
+            assert_eq!(validate_response(&r, r.op, 7, 0), Err(71));
+        }
         r.status = 5;
         assert_eq!(validate_response(&r, r.op, 7, 0), Ok(SnapshotReply::Failed(5)));
         assert!(validate_response(&r, r.op, 7, 1).is_err());

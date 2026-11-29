@@ -14,7 +14,7 @@ use rustos_user_abi::syscall::{
     IPC_SERVICE_SESSIOND, SYS_RUSTOS_IPC_CALL_BOUNDED,
 };
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
-const HEARTBEAT_CALL_TIMEOUT_MS: u64 = 250;
+const HEARTBEAT_CALL_TIMEOUT_MS: u64 = rustos_svc_runtime::heartbeat::CALL_LIMIT_MS;
 
 pub(super) struct Heartbeat {
     due: Instant,

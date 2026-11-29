@@ -250,10 +250,12 @@ or launch policy.
   not fail lookup merely because it was omitted from the boot registry.
   Initial session
   autostart must not depend on a background thread completing before the first
-  policy drain. Accepted nonblocking clients are retained in a bounded partial
-  request set and serviced incrementally; a lower-class client preempted after
-  `connect()` cannot make the supervisor busy-yield or delay catalog-policy
-  convergence.
+  policy drain. A dedicated ingress thread owns the listener and every
+  incomplete request frame, waits on readiness (not a timer), and hands the
+  broker only complete requests that already hold a per-class admission slot;
+  over a limit it answers `EBUSY` itself. A client preempted after `connect()`
+  therefore cannot make the supervisor busy-yield or delay catalog-policy
+  convergence. See [runtime RPC deadlines](runtime-rpc-deadlines.md).
 - `runtimed` spawns uiserver suspended, admits its rootd lease, activates it,
   and waits for the exact PID's display-policy endpoint before committing the
   tracked process.

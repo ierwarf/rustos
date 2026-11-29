@@ -13,6 +13,7 @@ pub const EEXIST: i32 = 17;
 pub const EINVAL: i32 = 22;
 pub const EOVERFLOW: i32 = 75;
 pub const ENOSYS: i32 = 38;
+pub const ETIMEDOUT: i32 = 110;
 
 /// Linux `RLIMIT_*` resource codes we care about.
 pub const RLIMIT_STACK: u64 = 3;

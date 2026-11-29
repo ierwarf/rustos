@@ -23,7 +23,7 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod dvm_protocol;
 mod dvm_session_sync;
@@ -43,7 +43,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_INPUTD, INPUTD_ACCESS_EVDEV, INPUTD_ACCESS_NATIVE,
     INPUTD_INGEST_MAX_EVENTS, INPUTD_INGRESS_FLAG_DVM_SOURCE, INPUTD_INGRESS_FLAG_RESET_STATE,
     INPUTD_INGRESS_KIND_DVM_LINUX_KEY, INPUTD_INGRESS_KIND_POINTER_PACKET,
-    INPUTD_INGRESS_KIND_POINTER_POSITION, INPUTD_IPC_ABI_VERSION, INPUTD_IPC_OP_AUTHORIZE_READ,
+    INPUTD_INGRESS_KIND_POINTER_POSITION, INPUTD_IPC_ABI_VERSION, INPUTD_READ_HEADER_BYTES,
     INPUTD_IPC_OP_PING, INPUTD_IPC_OP_READ, INPUTD_IPC_OP_SET_POINTER_SURFACE, INPUTD_IPC_OP_STATS,
     INPUTD_READ_FLAG_NONBLOCK, INPUTD_READ_PAYLOAD_CAPACITY, IPC_MAX_INLINE_BYTES,
     IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, IPC_SERVICE_UISERVER, NETD_DVM_SESSION_GRANT,
@@ -63,10 +63,6 @@ use rustos_user_abi::syscall::{
 // requests still own reader authorization and event serialization; no polling
 // client is allowed to become the liveness dependency for transport progress.
 const INPUTD_QUEUE_MAX_EVENTS: usize = 4096;
-const INPUTD_MAX_READ_AUTHORIZATIONS: usize = 256;
-const INPUTD_READ_AUTHORIZATION_LIFETIME: Duration = Duration::from_millis(
-    rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS,
-);
 static REPLY_FAILURE_DIAGNOSTICS: rustos_svc_runtime::ipc::ReplyFailureDiagnostics =
     rustos_svc_runtime::ipc::ReplyFailureDiagnostics::new();
 const INPUTD_MAX_NATIVE_READ_BYTES: u64 = input_evdev::MAX_NATIVE_READ_BYTES as u64;
@@ -95,7 +91,6 @@ struct InputQueue {
     dvm_pointer_buttons: u8,
     published_pointer_buttons: u8,
     dvm_pointer_position: Option<(i32, i32)>,
-    read_authorizations: VecDeque<InputReadAuthorization>,
     readiness_generation: u64,
 }
 
@@ -112,7 +107,6 @@ impl Default for InputQueue {
             dvm_pointer_buttons: 0,
             published_pointer_buttons: 0,
             dvm_pointer_position: None,
-            read_authorizations: VecDeque::new(),
             readiness_generation: 1,
         }
     }
@@ -212,16 +206,6 @@ fn lock_input_queue_for_ingestion(queue: &SharedInputQueue) -> MutexGuard<'_, In
         queue.handoff_changed.notify_all();
     }
     guard
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct InputReadAuthorization {
-    pid: u64,
-    tid: u64,
-    fd: u64,
-    access: u16,
-    approved_len: u64,
-    expires_at: Instant,
 }
 
 impl InputQueue {
@@ -679,7 +663,7 @@ mod tests {
     use crate::dvm_session_sync;
     use rustos_user_abi::syscall::{
         CommercialMaxProtocolRequest, InputIngressWire, InputPointerPacketWire,
-        InputPointerPositionWire, InputdIpcRequest, COMMERCIAL_MAX_INPUTD_OP_INPUT_READER,
+        InputPointerPositionWire, COMMERCIAL_MAX_INPUTD_OP_INPUT_READER,
         COMMERCIAL_MAX_PROTOCOL_INPUTD, INPUTD_ACCESS_NATIVE, INPUTD_INGRESS_FLAG_DVM_SOURCE,
         INPUTD_INGRESS_FLAG_RESET_STATE, INPUTD_INGRESS_KIND_DVM_LINUX_KEY,
     };
@@ -1234,111 +1218,6 @@ mod tests {
     }
 
     #[test]
-    fn inputd_read_authorization_is_bound_to_pid_tid_fd_and_access() {
-        let now = std::time::Instant::now();
-        let mut queue = InputQueue::default();
-        queue
-            .read_authorizations
-            .push_back(super::InputReadAuthorization {
-                pid: 10,
-                tid: 11,
-                fd: 3,
-                access: rustos_user_abi::syscall::INPUTD_ACCESS_EVDEV,
-                approved_len: 64,
-                expires_at: now + super::INPUTD_READ_AUTHORIZATION_LIFETIME,
-            });
-
-        let wrong_fd = InputdIpcRequest {
-            pid: 10,
-            tid: 11,
-            fd: 4,
-            access: rustos_user_abi::syscall::INPUTD_ACCESS_EVDEV,
-            ..InputdIpcRequest::default()
-        };
-        assert_eq!(
-            super::consume_read_authorization(&mut queue, &wrong_fd, now),
-            None
-        );
-
-        let matching = InputdIpcRequest { fd: 3, ..wrong_fd };
-        assert_eq!(
-            super::consume_read_authorization(&mut queue, &matching, now),
-            Some(64)
-        );
-        assert_eq!(
-            super::consume_read_authorization(&mut queue, &matching, now),
-            None
-        );
-    }
-
-    #[test]
-    fn inputd_read_authorization_failed_preparation_publishes_nothing() {
-        let mut queue = InputQueue::default();
-        let request = InputdIpcRequest {
-            pid: 10, tid: 11, fd: 3, access: super::INPUTD_ACCESS_NATIVE,
-            requested_len: 64, ..InputdIpcRequest::default()
-        };
-        let mut response = super::InputdIpcResponse::default();
-        assert_eq!(super::authorize_read_with_stats(
-            &request, &mut response, &mut queue, std::time::Instant::now(),
-            |_| Err(libc::EIO),
-        ), libc::EIO);
-        assert!(queue.read_authorizations.is_empty());
-        assert_eq!(response.approved_len, 0);
-    }
-
-    #[test]
-    fn inputd_read_authorization_retries_replace_and_abandoned_grants_expire() {
-        let now = std::time::Instant::now();
-        let mut queue = InputQueue::default();
-        let request = InputdIpcRequest {
-            pid: 10, tid: 11, fd: 3, access: super::INPUTD_ACCESS_NATIVE,
-            requested_len: 64, ..InputdIpcRequest::default()
-        };
-        let mut response = super::InputdIpcResponse::default();
-        for _ in 0..super::INPUTD_MAX_READ_AUTHORIZATIONS * 2 {
-            assert_eq!(super::authorize_read_with_stats(
-                &request, &mut response, &mut queue, now,
-                |_| Ok(super::InputStatsWire::default()),
-            ), 0);
-        }
-        assert_eq!(queue.read_authorizations.len(), 1);
-        assert_eq!(super::consume_read_authorization(
-            &mut queue, &request, now + super::INPUTD_READ_AUTHORIZATION_LIFETIME,
-        ), None);
-        assert!(queue.read_authorizations.is_empty());
-    }
-
-    #[test]
-    fn inputd_read_authorization_quota_recovers_after_abandoned_callers_expire() {
-        let now = std::time::Instant::now();
-        let mut queue = InputQueue::default();
-        let mut request = InputdIpcRequest {
-            pid: 10, tid: 11, fd: 3, access: super::INPUTD_ACCESS_NATIVE,
-            requested_len: 64, ..InputdIpcRequest::default()
-        };
-        for tid in 1..=super::INPUTD_MAX_READ_AUTHORIZATIONS as u64 {
-            request.tid = tid;
-            assert_eq!(super::authorize_read_with_stats(
-                &request, &mut super::InputdIpcResponse::default(), &mut queue, now,
-                |_| Ok(super::InputStatsWire::default()),
-            ), 0);
-        }
-        request.tid += 1;
-        assert_eq!(super::authorize_read_with_stats(
-            &request, &mut super::InputdIpcResponse::default(), &mut queue, now,
-            |_| Ok(super::InputStatsWire::default()),
-        ), libc::EAGAIN);
-        assert_eq!(queue.read_authorizations.len(), super::INPUTD_MAX_READ_AUTHORIZATIONS);
-        assert_eq!(super::authorize_read_with_stats(
-            &request, &mut super::InputdIpcResponse::default(), &mut queue,
-            now + super::INPUTD_READ_AUTHORIZATION_LIFETIME,
-            |_| Ok(super::InputStatsWire::default()),
-        ), 0);
-        assert_eq!(queue.read_authorizations.len(), 1);
-    }
-
-    #[test]
     fn commercial_reader_rejects_noncanonical_access_values() {
         let mut request = CommercialMaxProtocolRequest::default();
         request.header.protocol = COMMERCIAL_MAX_PROTOCOL_INPUTD;
@@ -1674,7 +1553,6 @@ fn dispatch(
     request: &InputdIpcRequest,
     response: &mut InputdIpcResponse,
     queue: &mut InputQueue,
-    now: Instant,
 ) -> i32 {
     match request.op {
         INPUTD_IPC_OP_PING => {
@@ -1688,7 +1566,6 @@ fn dispatch(
             }
             Err(errno) => errno,
         },
-        INPUTD_IPC_OP_AUTHORIZE_READ => authorize_read_with_stats(request, response, queue, now, fetch_stats),
         _ => libc::EINVAL,
     }
 }
@@ -1714,24 +1591,14 @@ fn dispatch_read(
     request: &InputdIpcRequest,
     response: &mut InputdReadResponse,
     queue: &mut InputQueue,
-    now: Instant,
 ) -> i32 {
-    if request.pid == 0 || request.tid == 0 || request.fd > i32::MAX as u64 {
-        return libc::EINVAL;
-    }
-    let Some(approved_len) = consume_read_authorization(queue, request, now) else {
-        return libc::EACCES;
+    // The received subject and fd were verified before taking the queue.
+    let limit = match request.access {
+        INPUTD_ACCESS_NATIVE => INPUTD_MAX_NATIVE_READ_BYTES,
+        INPUTD_ACCESS_EVDEV => INPUTD_MAX_EVDEV_READ_BYTES,
+        _ => return libc::EINVAL,
     };
-    let requested = request
-        .requested_len
-        .min(approved_len)
-        .min(INPUTD_READ_PAYLOAD_CAPACITY as u64) as usize;
-    // Read the broker counters before dequeuing: a failure after events were
-    // popped would drop them with an error reply.
-    let mut stats = match fetch_broker_stats() {
-        Ok(stats) => stats,
-        Err(errno) => return errno,
-    };
+    let requested = request.requested_len.min(limit) as usize;
     let status = match request.access {
         INPUTD_ACCESS_NATIVE => fill_native_payload(queue, &mut response.payload, requested),
         INPUTD_ACCESS_EVDEV => fill_evdev_payload(queue, &mut response.payload, requested),
@@ -1740,9 +1607,7 @@ fn dispatch_read(
     let Ok(len) = status else {
         return status.err().unwrap_or(libc::EINVAL);
     };
-    response.payload_len = len as u32;
-    merge_queue_stats(&mut stats, queue);
-    response.stats = stats;
+    response.header.payload_len = len as u32;
     0
 }
 
@@ -1994,72 +1859,12 @@ fn fill_evdev_payload(
     })
 }
 
-fn authorize_read_with_stats(
-    request: &InputdIpcRequest,
-    response: &mut InputdIpcResponse,
-    queue: &mut InputQueue,
-    now: Instant,
-    stats: impl FnOnce(&InputQueue) -> Result<InputStatsWire, i32>,
-) -> i32 {
-    if request.pid == 0 || request.tid == 0 || request.fd > i32::MAX as u64 {
-        return libc::EINVAL;
-    }
-    let max_len = match request.access {
-        INPUTD_ACCESS_NATIVE => INPUTD_MAX_NATIVE_READ_BYTES,
-        INPUTD_ACCESS_EVDEV => INPUTD_MAX_EVDEV_READ_BYTES,
-        _ => return libc::EINVAL,
-    };
-    // Failed preparation must not publish a grant the caller never received.
-    let stats = match stats(queue) {
-        Ok(stats) => stats,
-        Err(errno) => return errno,
-    };
-    // A thread cannot issue two reads concurrently. A retry replaces its exact
-    // subject's previous grant; abandoned callers retain no authority past the
-    // finite lifetime and cannot grow this queue without bound.
-    queue.read_authorizations.retain(|auth| {
-        auth.expires_at > now && !read_authorization_matches(auth, request)
-    });
-    if queue.read_authorizations.len() >= INPUTD_MAX_READ_AUTHORIZATIONS {
-        return libc::EAGAIN;
-    }
-    if queue.read_authorizations.try_reserve(1).is_err() {
-        return libc::ENOMEM;
-    }
-    let approved_len = request.requested_len.min(max_len);
-    queue.read_authorizations.push_back(InputReadAuthorization {
-        pid: request.pid,
-        tid: request.tid,
-        fd: request.fd,
-        access: request.access,
-        approved_len,
-        expires_at: now + INPUTD_READ_AUTHORIZATION_LIFETIME,
-    });
-    response.approved_len = approved_len;
-    response.stats = stats;
-    0
-}
-
-fn read_authorization_matches(auth: &InputReadAuthorization, request: &InputdIpcRequest) -> bool {
-    auth.pid == request.pid
-        && auth.tid == request.tid
-        && auth.fd == request.fd
-        && auth.access == request.access
-}
-
-fn consume_read_authorization(
-    queue: &mut InputQueue,
-    request: &InputdIpcRequest,
-    now: Instant,
-) -> Option<u64> {
-    queue.read_authorizations.retain(|auth| auth.expires_at > now);
-    let index = queue.read_authorizations.iter().position(|auth| {
-        read_authorization_matches(auth, request)
-    })?;
-    queue
-        .read_authorizations
-        .remove(index)
-        .map(|auth| auth.approved_len)
+fn check_read_descriptor(request: &InputdIpcRequest) -> Result<(), i32> {
+    let result = syscall1(
+        rustos_user_abi::syscall::SYS_RUSTOS_INPUT_READ_CHECK_BROKER,
+        (request as *const InputdIpcRequest) as u64,
+    );
+    if result == 0 { Ok(()) } else if result < 0 { Err(last_errno()) } else { Err(libc::EPROTO) }
 }
 
 fn fetch_stats(queue: &InputQueue) -> Result<InputStatsWire, i32> {
@@ -2224,7 +2029,6 @@ fn validate(received: usize, request: &InputdIpcRequest) -> Result<(), i32> {
     match request.op {
         INPUTD_IPC_OP_PING => Ok(()),
         INPUTD_IPC_OP_STATS => Ok(()),
-        INPUTD_IPC_OP_AUTHORIZE_READ => Ok(()),
         INPUTD_IPC_OP_READ => Ok(()),
         _ => Err(libc::EINVAL),
     }

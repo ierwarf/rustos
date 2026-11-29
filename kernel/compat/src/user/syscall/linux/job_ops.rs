@@ -12,7 +12,8 @@
 use super::*;
 use kernel_object::api::handle::{HandleRights, JobHandleRights};
 use rustos_user_abi::syscall::{
-    JOB_ABI_VERSION, JOB_CREATE_APPLICATION_REALM, JOB_OP_CREATE_CHILD, JOB_OP_DUPLICATE_HANDLE, JOB_OP_GET_INFO,
+    JOB_ABI_VERSION, JOB_CREATE_APPLICATION_REALM, JOB_CREATE_STRICT_CHILD, JOB_OP_CREATE_CHILD,
+    JOB_OP_DUPLICATE_HANDLE, JOB_OP_GET_INFO,
     JOB_OP_KILL, JOB_OP_OPEN_SUBTREE, JOB_OP_PROCESS_JOB, JOB_OP_SET_LIMITS, JOB_STATE_KILLING, JOB_STATE_LIVE, RustosJobArgs,
 };
 
@@ -66,7 +67,9 @@ fn job_args_are_valid(args: &RustosJobArgs) -> bool {
         _ => false,
     };
     args.abi_version == JOB_ABI_VERSION
-        && (args.flags == 0 || (args.op == JOB_OP_CREATE_CHILD && args.flags == JOB_CREATE_APPLICATION_REALM))
+        && (args.flags == 0
+            || (args.op == JOB_OP_CREATE_CHILD
+                && matches!(args.flags, JOB_CREATE_APPLICATION_REALM | JOB_CREATE_STRICT_CHILD)))
         && args.reserved0 == 0
         && args.reserved1 == 0
         && limits_ok
@@ -262,11 +265,12 @@ fn run_job_op(args: &mut RustosJobArgs, caller: u64) -> Result<Option<PendingJob
                 return Err(LINUX_EPERM);
             }
             let mut pending = PendingJobHandle::reserve(caller)?;
-            let child = if application_realm {
-                multitask::job_create_application_realm()
-            } else {
-                multitask::job_create_child(job)
-            }.map_err(job_error_errno)?;
+            let child = match args.flags {
+                JOB_CREATE_APPLICATION_REALM => multitask::job_create_application_realm(),
+                JOB_CREATE_STRICT_CHILD => multitask::job_create_strict_child(job),
+                _ => multitask::job_create_child(job),
+            }
+            .map_err(job_error_errno)?;
             pending.child = Some(child);
             pending.target = Some((child, rights));
             args.result_handle = pending.fd;
@@ -616,10 +620,14 @@ mod tests {
     }
 
     #[test]
-    fn application_realm_flag_is_create_only() {
-        assert!(job_args_are_valid(&RustosJobArgs { flags: JOB_CREATE_APPLICATION_REALM, ..request(JOB_OP_CREATE_CHILD) }));
-        assert!(!job_args_are_valid(&RustosJobArgs { flags: JOB_CREATE_APPLICATION_REALM, ..request(JOB_OP_GET_INFO) }));
-        assert!(!job_args_are_valid(&RustosJobArgs { flags: JOB_CREATE_APPLICATION_REALM << 1, ..request(JOB_OP_CREATE_CHILD) }));
+    fn execution_memory_flags_are_create_only_and_exclusive() {
+        let valid = |op, flags| job_args_are_valid(&RustosJobArgs { flags, ..request(op) });
+        for flags in [JOB_CREATE_APPLICATION_REALM, JOB_CREATE_STRICT_CHILD] {
+            assert!(valid(JOB_OP_CREATE_CHILD, flags));
+            assert!(!valid(JOB_OP_GET_INFO, flags));
+        }
+        assert!(!valid(JOB_OP_CREATE_CHILD, JOB_CREATE_APPLICATION_REALM | JOB_CREATE_STRICT_CHILD));
+        assert!(!valid(JOB_OP_CREATE_CHILD, 1 << 2));
     }
 
     #[test]

@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn execveat_rejects_unknown_flags_before_reading_userspace_or_calling_procd() {
+    // SAFETY: every SyscallFrame field is an integer, and these rejected
+    // invocations must not read or publish the frame.
+    let mut frame: SyscallFrame = unsafe { core::mem::zeroed() };
+    let dirfd = linux_abi::AT_FDCWD as i64 as u64;
+    let known = (linux_abi::AT_SYMLINK_NOFOLLOW | linux_abi::AT_EMPTY_PATH) as u64;
+    for (flags, errno) in [(2, LINUX_EINVAL), (known | 2, LINUX_EINVAL), (known, LINUX_ENOSYS)] {
+        assert_eq!(procd_exec(&mut frame, PROCD_OP_EXECVEAT, dirfd, 0, 0, 0, flags), linux_errno(errno));
+    }
+}
+
+#[test]
 fn proc_exe_paths_resolve_to_caller_attested_executable() {
     assert_eq!(
         resolve_exec_path("/proc/self/exe", Some(116), Some("/apps/chrome/chrome")),
@@ -164,6 +176,34 @@ fn vfs_response_envelope_rejects_oversized_payload_before_slice_use() {
         validate_vfs_response_envelope(VFS_IPC_OP_OPENAT, &response),
         Err(LINUX_EINVAL)
     );
+}
+
+#[test]
+fn compact_input_read_replies_require_exact_framing() {
+    let request = InputdIpcRequest {
+        op: INPUTD_IPC_OP_READ,
+        requested_len: 4,
+        ..InputdIpcRequest::default()
+    };
+    let mut header = InputdReadHeader {
+        version: INPUTD_IPC_ABI_VERSION,
+        op: request.op,
+        status: 0,
+        flags: 0,
+        payload_len: 2,
+    };
+    let encode = |header: &InputdReadHeader, payload: &[u8]| {
+        let mut bytes = as_bytes(header).to_vec();
+        bytes.extend_from_slice(payload);
+        bytes
+    };
+    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3, 5])), Ok(&[3, 5][..]));
+    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3])), Err(LINUX_EINVAL));
+    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3, 5, 7])), Err(LINUX_EINVAL));
+    header.status = i32::try_from(LINUX_EBADF).unwrap();
+    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3, 5])), Err(LINUX_EINVAL));
+    header.payload_len = 0;
+    assert_eq!(decode_inputd_read(&request, &encode(&header, &[])), Err(LINUX_EBADF));
 }
 
 #[test]

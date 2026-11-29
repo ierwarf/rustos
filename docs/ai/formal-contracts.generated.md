@@ -2,12 +2,12 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `285dabeae70aacd21d35418611a44605945a3627cd0ff75ade6ea588540e10e7`
+- Registry SHA-256: `382b1543022c39ff06defdca1f5698c0d82dee13252245ff35f349e240374266`
 - Models: `161`
 - Whole flows: `84`
-- Transitions: `1030`
+- Transitions: `1031`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1580`
+- Exact source witnesses: `1587`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`
@@ -47,7 +47,7 @@
 | `dvm-network-ingress` | `critical` | kernel-io-manager, netd | dvm-network-ring/DvmNetworkRing | 8 | 8 | delivered, rejected, revoked |
 | `dvm-read-cache` | `critical` | storaged | dvm-read-cache/DvmReadCache | 8 | 8 | cache-served, fill-failed, fresh-served, mutated, restarted, stale |
 | `dvm-volume-io` | `critical` | kernel-io-manager, vfsd | dvm-volume-io/DvmVolumeIo | 14 | 14 | complete, failed, geometry-rejected, image-rejected, rejected, reply-rejected, timed-out, unavailable |
-| `endpoint-lifecycle` | `critical` | kernel-compat, kernel-ipc-runtime, kernel-ps | endpoint-publication/EndpointPublication, endpoint-receiver-wakeup/EndpointReceiverWakeup, ipc-endpoint-ownership/IpcEndpointOwnership | 8 | 8 | rejected |
+| `endpoint-lifecycle` | `critical` | kernel-compat, kernel-ipc-runtime, kernel-ps | endpoint-publication/EndpointPublication, endpoint-receiver-wakeup/EndpointReceiverWakeup, ipc-endpoint-ownership/IpcEndpointOwnership | 9 | 9 | rejected |
 | `entropy-boundary` | `critical` | kernel-compat, kernel-executive | entropy-broker-boundary/EntropyBrokerBoundary | 5 | 5 | boot-rejected, denied, served |
 | `exception-retirement` | `critical` | kernel-compat, kernel-executive, kernel-hal, kernel-ps, nucleus-core | exception-diagnostic-custody/ExceptionDiagnosticCustody, exception-retirement-lifecycle/ExceptionRetirementLifecycle, user-stack-growth/UserStackGrowth | 14 | 14 | growth-committed, kernel-panicked, nmi-returned, process-retired, resumed, thread-retired |
 | `executable-image-admission` | `critical` | image-admission | validator:image-admission | 4 | 4 | admitted, rejected |

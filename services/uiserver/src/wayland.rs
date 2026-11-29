@@ -38,7 +38,7 @@ use wayland_protocols::xdg::decoration::zv1::server::{
 use wayland_protocols::xdg::shell::server::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
-use wayland_server::backend::{ClientData, ClientId, ObjectId};
+use wayland_server::backend::{Backend, ClientData, ClientId, ObjectId};
 use wayland_server::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output,
     wl_pointer, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
@@ -65,6 +65,7 @@ mod buffer;
 mod commit;
 mod compositor;
 mod data_device;
+mod dispatch_budget;
 mod dmabuf;
 mod extensions;
 mod input;
@@ -86,6 +87,10 @@ mod xdg;
 use self::buffer::*;
 use self::commit::CommitSlot;
 use self::data_device::{DataDeviceResource, DragState, Selection};
+use self::dispatch_budget::{
+    DispatchScheduler, Slice, SliceDispatcher, TurnOutcome, MAX_WAYLAND_REQUESTS_PER_SLICE,
+    MAX_WAYLAND_REQUESTS_PER_TURN,
+};
 use self::popup::PopupState;
 use self::subsurface::SubsurfaceState;
 use self::snapshot::{SnapshotLayout, SnapshotPixels, SnapshotService, SnapshotSpec};
@@ -102,7 +107,6 @@ const MAX_WAYLAND_SHM_POOL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WAYLAND_BUFFER_DIMENSION: usize = 8192;
 const MAX_WAYLAND_BUFFER_PIXELS: usize = MAX_WAYLAND_SHM_POOL_BYTES / 4;
 const MAX_WAYLAND_CLIENT_ACCEPTS_PER_TICK: usize = 8;
-const MAX_WAYLAND_CLIENT_DISPATCHES_PER_TICK: usize = 8;
 const MAX_WAYLAND_SURFACES: usize = 64;
 /// One client may not consume the whole compositor-wide surface table.
 const MAX_WAYLAND_SURFACES_PER_CLIENT: usize = 16;
@@ -279,11 +283,98 @@ pub(crate) fn release_window_snapshot_pixels(windows: &mut [WaylandWindowSnapsho
     }
 }
 
+/// Adapter from the scheduler to the patched backend's limited dispatch.
+struct BackendSlices<'a> {
+    backend: &'a mut Backend<WaylandState>,
+    state: &'a mut WaylandState,
+}
+
+impl SliceDispatcher<ClientId> for BackendSlices<'_> {
+    fn dispatch_slice(&mut self, client: &ClientId, max_requests: usize) -> std::io::Result<Slice> {
+        let (dispatched, exhausted) =
+            self.backend
+                .dispatch_single_client_limited(self.state, client.clone(), max_requests)?;
+        Ok(Slice {
+            dispatched,
+            exhausted,
+        })
+    }
+}
+
+struct BudgetedTurn {
+    stats: dispatch_budget::TurnStats,
+    failed: Vec<(ClientId, std::io::Error)>,
+    ready: usize,
+    ready_poll_failed: bool,
+}
+
+/// One bounded protocol turn: at most `MAX_WAYLAND_REQUESTS_PER_TURN`
+/// requests, only from clients the backend reports readable (when
+/// `socket_input`) or that already hold requeued requests.
+fn dispatch_budgeted_turn(
+    display: &mut Display<WaylandState>,
+    state: &mut WaylandState,
+    clients: &mut DispatchScheduler<ClientId>,
+    socket_input: bool,
+    ui_wake: &UiWakeSender,
+) -> BudgetedTurn {
+    if !socket_input && !clients.has_requeued() {
+        return BudgetedTurn {
+            stats: Default::default(),
+            failed: Vec::new(),
+            ready: 0,
+            ready_poll_failed: false,
+        };
+    }
+    let mut ready_poll_failed = false;
+    let ready = if socket_input {
+        match display.backend().ready_clients(MAX_WAYLAND_CLIENTS) {
+            Ok(ready) => Some(ready),
+            Err(err) => {
+                // Readiness is unknown, not absent: visit every client (one
+                // WouldBlock probe each) rather than strand a readable one.
+                ready_poll_failed = true;
+                diag_line(format!("uiserver: wayland readiness query failed: {err}"));
+                None
+            }
+        }
+    } else {
+        Some(Vec::new())
+    };
+    let ready_count = ready.as_ref().map_or(0, Vec::len);
+    let TurnOutcome { stats, failed } = clients.run_turn(
+        &mut BackendSlices {
+            backend: display.backend(),
+            state,
+        },
+        ready.as_deref(),
+        MAX_WAYLAND_REQUESTS_PER_TURN,
+        MAX_WAYLAND_REQUESTS_PER_SLICE,
+    );
+    if clients.has_requeued() {
+        // Return to the UI loop so input, presentation and callbacks run
+        // between slices. Requeued requests are already in the backend's
+        // memory, so no socket edge will announce them: the wake generation
+        // makes the loop's next idle wait return immediately.
+        ui_wake.signal();
+    }
+    BudgetedTurn {
+        stats,
+        failed,
+        ready: ready_count,
+        ready_poll_failed,
+    }
+}
+
 pub(crate) struct WaylandCompositor {
     display: Display<WaylandState>,
     acceptor: WaylandAcceptor,
-    clients: VecDeque<ClientId>,
+    /// Round-robin ring plus requeue set; see `dispatch_budget`.
+    clients: DispatchScheduler<ClientId>,
     state: WaylandState,
+    /// Signals the UI loop when a client's buffered requests need another
+    /// turn without any socket edge.
+    ui_wake: UiWakeSender,
     readiness: Option<WaylandReadiness>,
 }
 
@@ -321,6 +412,7 @@ impl WaylandCompositor {
             return Err(err);
         }
         let snapshot_waker = ui_wake_sender.clone();
+        let requeue_waker = ui_wake_sender.clone();
         let acceptor = match start_wayland_acceptor(listener, ui_wake_sender) {
             Ok(acceptor) => acceptor,
             Err(err) => {
@@ -344,8 +436,9 @@ impl WaylandCompositor {
         Ok(Self {
             display,
             acceptor,
-            clients: VecDeque::new(),
+            clients: DispatchScheduler::new(),
             state,
+            ui_wake: requeue_waker,
             readiness: None,
         })
     }
@@ -450,12 +543,15 @@ impl WaylandCompositor {
     pub(crate) fn has_pending_protocol_input(&self) -> bool {
         self.acceptor.has_pending()
             || self.state.snapshots_need_service()
-            || self
-                .readiness
-                .as_ref()
-                // ORDERING: Acquire pairs with the readiness worker's Release store, so a
-                // UI turn that sees the edge is ordered after the worker's epoll wakeup.
-                .is_some_and(|readiness| readiness.needs_rearm.load(Ordering::Acquire))
+            || self.has_socket_input()
+            || self.clients.has_requeued()
+    }
+
+    fn has_socket_input(&self) -> bool {
+        self.readiness.as_ref()
+            // ORDERING: Acquire pairs with the readiness worker's Release
+            // store after the backend epoll wake.
+            .is_some_and(|readiness| readiness.needs_rearm.load(Ordering::Acquire))
     }
 
     pub(crate) fn tick(&mut self, windows: &mut [WaylandWindowSnapshot]) -> bool {
@@ -480,7 +576,7 @@ impl WaylandCompositor {
                         .insert_client(stream, Arc::new(WaylandClientState::default()))
                     {
                         Ok(client) => {
-                            self.clients.push_back(client.id());
+                            self.clients.insert(client.id());
                             diag_line("uiserver: wayland client accepted");
                             crate::sys::debug_line("uiserver: wayland client accepted");
                             self.state.dirty = true;
@@ -501,50 +597,46 @@ impl WaylandCompositor {
 
         let dispatch_started = Instant::now();
         crate::note_wayland_step(crate::WAYLAND_STEP_DISPATCH);
-        let mut dispatched_requests = 0_usize;
-        let mut active_dispatches = 0_usize;
-        let client_count = self.clients.len();
-        for _ in 0..client_count {
-            if active_dispatches >= MAX_WAYLAND_CLIENT_DISPATCHES_PER_TICK {
-                break;
-            }
-            let Some(client_id) = self.clients.pop_front() else {
-                break;
-            };
-            match self
-                .display
-                .backend()
-                .dispatch_single_client(&mut self.state, client_id.clone())
+        // Accept and snapshot edges do not authorize AF_UNIX reads. Only the
+        // backend's readiness edge, or a requeued client whose requests are
+        // already in memory, does. Rearming the level-triggered backend after
+        // this turn publishes another edge for any ready client the budget
+        // left unvisited.
+        let socket_input = self.has_socket_input();
+        let turn = dispatch_budgeted_turn(
+            &mut self.display,
+            &mut self.state,
+            &mut self.clients,
+            socket_input,
+            &self.ui_wake,
+        );
+        let dispatched_requests = turn.stats.dispatched;
+        for (client_id, err) in turn.failed {
+            self.state.cleanup_disconnected_client(&client_id);
+            if WAYLAND_DISPATCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < MAX_WAYLAND_DISPATCH_LOGS
             {
-                Ok(dispatched) => {
-                    dispatched_requests = dispatched_requests.saturating_add(dispatched);
-                    if dispatched > 0 {
-                        active_dispatches = active_dispatches.saturating_add(1);
-                    }
-                    self.clients.push_back(client_id);
-                    if ui_profile_enabled()
-                        && dispatched > 0
-                        && WAYLAND_DISPATCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed)
-                            < MAX_WAYLAND_DISPATCH_LOGS
-                    {
-                        diag_line(format!("uiserver: wayland dispatched count={dispatched}"));
-                        crate::sys::debug_line("uiserver: wayland dispatched");
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    self.clients.push_back(client_id);
-                }
-                Err(err) => {
-                    self.state.cleanup_disconnected_client(&client_id);
-                    if WAYLAND_DISPATCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed)
-                        < MAX_WAYLAND_DISPATCH_LOGS
-                    {
-                        diag_line(format!("uiserver: wayland client dropped: {err}"));
-                    }
-                }
+                diag_line(format!("uiserver: wayland client dropped: {err}"));
             }
         }
+        if ui_profile_enabled()
+            && dispatched_requests > 0
+            && WAYLAND_DISPATCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < MAX_WAYLAND_DISPATCH_LOGS
+        {
+            diag_line(format!("uiserver: wayland dispatched count={dispatched_requests}"));
+            crate::sys::debug_line("uiserver: wayland dispatched");
+        }
         let dispatch_elapsed = dispatch_started.elapsed();
+        crate::profile::record_wayland_dispatch(crate::profile::WaylandDispatchSample {
+            requests: turn.stats.dispatched,
+            slices: turn.stats.slices,
+            exhausted_slices: turn.stats.exhausted_slices,
+            empty_slices: turn.stats.empty_slices,
+            deferred: turn.stats.deferred,
+            requeued: turn.stats.requeued,
+            ready: turn.ready,
+            ready_poll_failed: turn.ready_poll_failed,
+            elapsed: dispatch_elapsed,
+        });
         // Storage custody is settled by the dispatch that just copied it, so
         // this runs every tick rather than on a frame permit.
         let released = self.state.flush_buffer_releases();
@@ -559,11 +651,7 @@ impl WaylandCompositor {
         crate::note_wayland_step(crate::WAYLAND_STEP_POINTER_FLUSH);
         self.state.flush_pointer_motion(false);
         self.state.update_idle_notifications(Instant::now());
-        let flush_started = Instant::now();
-        crate::note_wayland_step(crate::WAYLAND_STEP_FLUSH);
-        self.flush_clients();
         crate::note_wayland_step(crate::WAYLAND_STEP_NONE);
-        let flush_elapsed = flush_started.elapsed();
         let tick_elapsed = tick_started.elapsed();
         if ui_profile_enabled()
             && tick_elapsed.as_millis() >= SLOW_WAYLAND_TICK_MS
@@ -571,13 +659,12 @@ impl WaylandCompositor {
                 < MAX_WAYLAND_SLOW_TICK_LOGS
         {
             diag_line(format!(
-                "uiserver: wayland slow tick total_ms={} accept_ms={} accepted={} dispatch_ms={} dispatched={} flush_ms={} clients={}",
+                "uiserver: wayland slow tick total_ms={} accept_ms={} accepted={} dispatch_ms={} dispatched={} clients={}",
                 tick_elapsed.as_millis(),
                 accept_elapsed.as_millis(),
                 accepted,
                 dispatch_elapsed.as_millis(),
                 dispatched_requests,
-                flush_elapsed.as_millis(),
                 self.clients.len(),
             ));
         }
@@ -591,8 +678,6 @@ impl WaylandCompositor {
     pub(crate) fn consume_frame_callback_permit(&mut self) {
         crate::note_wayland_step(crate::WAYLAND_STEP_SEND_CALLBACKS);
         self.state.send_frame_callbacks();
-        crate::note_wayland_step(crate::WAYLAND_STEP_CALLBACK_FLUSH);
-        self.flush_clients();
         crate::note_wayland_step(crate::WAYLAND_STEP_NONE);
     }
 

@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+mod admission;
+
 use alloc::collections::BTreeMap;
 use core::mem::size_of;
 #[cfg(not(test))]
@@ -13,10 +15,11 @@ use core::panic::PanicInfo;
 
 use rustos_svc_runtime::ipc;
 use rustos_svc_runtime::syscall::{syscall0, syscall1};
+use rustos_user_abi::deadline::{AbsoluteDeadline, DeadlineExpired, NANOS_PER_MILLI};
 use rustos_user_abi::syscall::{
     identity_is_exact_sender, procd_sigchld_is_suppressed, CommercialMaxCapabilityLeaseWire,
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
-    CommercialMaxProtocolResponse, LifecycleDrainBrokerArgs, LifecycleEventWire,
+    CommercialMaxProtocolResponse, LifecycleEventWire,
     LoaderSpawnRequest, LoaderSpawnResponse, ProcdIpcRequest, ProcdIpcResponse,
     RustosProcAuthorizeExecBrokerArgs, RustosProcCancelExecBrokerArgs, RustosProcForkBrokerArgs,
     RustosProcSignalQueueBrokerArgs, COMMERCIAL_MAX_PROCD_OP_EXEC_TICKET,
@@ -24,16 +27,16 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROCD_OP_SIGNAL_POLICY, COMMERCIAL_MAX_PROCD_OP_THREAD_PLAN,
     COMMERCIAL_MAX_PROCD_OP_WAIT_NAMESPACE, COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
     COMMERCIAL_MAX_PROTOCOL_PROCD, IPC_MAX_INLINE_BYTES, IPC_SERVICE_LOADERD, IPC_SERVICE_PROCD,
-    LIFECYCLE_DRAIN_BROKER_ABI_VERSION, LIFECYCLE_DRAIN_MAX_EVENTS, LIFECYCLE_EVENT_EXIT,
+    LIFECYCLE_EVENT_EXIT,
     LIFECYCLE_EVENT_THREAD_EXIT, LIFECYCLE_EVENT_THREAD_EXIT_LOST, LINUX_SIGACTION_SIZE, LOADER_OP_EXEC_TARGET, LOADER_REQUEST_ABI_VERSION,
     LOADER_SPAWN_MAX_ARG_COUNT, LOADER_SPAWN_MAX_ENV_COUNT, PROCD_ARG_BYTES, PROCD_ENV_BYTES,
-    PROCD_IPC_ABI_VERSION, PROCD_OP_EXECVE, PROCD_OP_EXECVEAT, PROCD_OP_FORK,
+    PROCD_IPC_ABI_VERSION, PROCD_NOT_ACCEPTED_QUEUE_EXPIRED, PROCD_OP_EXECVE, PROCD_OP_EXECVEAT, PROCD_OP_FORK,
     PROCD_OP_RT_SIGACTION, PROCD_OP_RT_SIGPROCMASK, PROCD_OP_SELECT_SIGNAL, PROCD_OP_SIGALTSTACK,
     PROCD_OP_TGKILL, PROCD_OP_WAIT4, PROCD_PATH_CAPACITY,
     PROCD_PAYLOAD_CAPACITY, PROCD_SELECT_SIGNAL_HANDLER, PROCD_SELECT_SIGNAL_IGNORE,
     PROCD_SELECT_SIGNAL_NONE, PROCD_SELECT_SIGNAL_STOP, PROCD_SELECT_SIGNAL_TERMINATE,
     PROCD_SIGCHLD_EVENT_MASK, PROC_BROKER_USER_SPACE_BASE, PROC_BROKER_USER_SPACE_END_EXCLUSIVE,
-    SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER, SYS_RUSTOS_PROC_AUTHORIZE_EXEC_BROKER,
+    SYS_RUSTOS_PROC_AUTHORIZE_EXEC_BROKER,
     SYS_RUSTOS_PROC_CANCEL_EXEC_BROKER, SYS_RUSTOS_PROC_FORK_BROKER,
     SYS_RUSTOS_PROC_SIGNAL_QUEUE_BROKER,
 };
@@ -70,18 +73,16 @@ static THREAD_SIGNAL_POLICY: Mutex<BTreeMap<(u64, u64), ThreadSignalPolicy>> =
 /// Serializes "drain the kernel's lifecycle queue and apply it" across the
 /// receiver threads, so a request never runs before exit evidence another
 /// receiver already took from the queue has been applied.
-static LIFECYCLE_DRAIN: Mutex<()> = Mutex::new(());
+use rustos_svc_runtime::lifecycle::DrainCursor;
+
+static LIFECYCLE_DRAIN: Mutex<DrainCursor> = Mutex::new(DrainCursor::new());
 /// Parents with a fork in progress, with the number of forks outstanding.
 static FORKS_IN_FLIGHT: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
-/// Monotonic epoch bumped whenever a `ForkInFlight` finishes, so child
-/// requests sleep on a futex instead of spinning on `sched_yield`.
-static FORK_IN_FLIGHT_EPOCH: core::sync::atomic::AtomicU32 =
+/// Monotonic count of finished forks. Carried in every `InheritPending`
+/// refusal so the caller can tell that a fork completed since its last refusal
+/// and retry at once instead of sleeping.
+static FORK_COMPLETION_EPOCH: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
-/// Upper bound a child's first request waits for its parent's fork to finish
-/// inheriting policy. A fork that is still unpublished never has a running
-/// child, so reaching this bound means procd itself is wedged.
-const FORK_INHERIT_WAIT_NS: u64 = 5_000_000_000;
-const EAGAIN: i32 = 11;
 
 #[cfg(not(test))]
 rustos_svc_runtime::entry!(service_main);
@@ -113,15 +114,19 @@ fn service_main() {
     // Rebase this generation's private fan-out queue before serving policy.
     // A replacement procd must not wait for sixteen new requests before it
     // acknowledges evidence accumulated while its predecessor was absent.
+    if LIFECYCLE_DRAIN.lock().init() {
+        ipc::debug_line("procd: lifecycle notification mapped");
+    }
     drain_lifecycle_events();
     ipc::debug_line("procd: lifecycle drain ready");
     pool::publish_endpoint(endpoint as u64);
     serve(endpoint as u64);
 }
 
-/// Main receive loop. Long-running fork/exec calls spawn transient overflow
-/// receivers (see `pool`) so signal-policy calls do not queue behind them
-/// without occupying permanent task-table slots when procd is idle.
+/// The single receive loop. It executes only SHORT requests; fork/exec are
+/// handed with their reply capability to the bounded SLOW queue (see `pool`
+/// and `admission`), so signal-policy calls never queue behind them and no
+/// resident helper thread occupies a task-table slot when procd is idle.
 fn serve(endpoint: u64) {
     let mut request = [0_u8; IPC_MAX_INLINE_BYTES];
     let mut reply_cap = 0_u64;
@@ -144,7 +149,14 @@ fn serve(endpoint: u64) {
         // drain is a bounded local broker call and never discovers syscalld or
         // rootd, so it cannot recreate the bootstrap authorization cycle.
         drain_lifecycle_events();
-        let response = handle_wire_request(received as usize, &request, sender_pid, sender_tid);
+        let Some(response) =
+            handle_wire_request(received as usize, &request, sender_pid, sender_tid, reply_cap)
+        else {
+            // A SLOW request now belongs to the queue together with its reply
+            // capability; an executor replies. Nothing to answer here.
+            received = receive_request(endpoint, &mut request, &mut reply_cap, &mut sender_pid, &mut sender_tid);
+            continue;
+        };
         // Reply and receive in one syscall: a receiver already parked on the
         // endpoint is what lets the kernel's same-CPU lane switch directly.
         // SAFETY: request and response storage are live and disjoint until the
@@ -168,70 +180,6 @@ fn serve(endpoint: u64) {
         } else {
             next
         };
-    }
-}
-
-/// Transient overflow receive loop run only while a fork or exec is in flight.
-/// Replies on the same thread that received each request, preserving the
-/// rendezvous reply-thread invariant, and exits as soon as no slow op remains.
-#[cfg(not(test))]
-fn serve_transient(endpoint: u64) {
-    const TRANSIENT_IDLE_TIMEOUT_MS: u64 = 5;
-    const EINTR: i64 = 4;
-    let mut request = [0_u8; IPC_MAX_INLINE_BYTES];
-    let mut reply_cap = 0_u64;
-    let mut sender_pid = 0_u64;
-    let mut sender_tid = 0_u64;
-    loop {
-        // Drain any immediately queued request before parking on the endpoint.
-        // SAFETY: every output is exclusive and live for the non-blocking receive.
-        let mut received = unsafe {
-            ipc::try_recv_with_sender(
-                endpoint,
-                request.as_mut_ptr(),
-                request.len(),
-                &mut reply_cap as *mut u64,
-                &mut sender_pid as *mut u64,
-                &mut sender_tid as *mut u64,
-            )
-        };
-        if received < 0 {
-            if pool::slow_ops_in_flight() == 0 {
-                break;
-            }
-            let args = rustos_user_abi::syscall::IpcRecvWithSenderArgs {
-                endpoint,
-                request_ptr: request.as_mut_ptr() as u64,
-                request_capacity: request.len() as u64,
-                reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
-                sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
-                sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
-            };
-            // Park on the endpoint with a short bounded budget instead of spinning
-            // on `sched_yield`, so idle helpers consume zero scheduling budget.
-            // SAFETY: `args` and all output buffers are live and exclusive.
-            received = unsafe {
-                rustos_svc_runtime::syscall::syscall2(
-                    rustos_user_abi::syscall::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
-                    (&args as *const rustos_user_abi::syscall::IpcRecvWithSenderArgs) as u64,
-                    TRANSIENT_IDLE_TIMEOUT_MS,
-                )
-            };
-        }
-        if received >= 0 {
-            drain_lifecycle_events();
-            let response = handle_wire_request(received as usize, &request, sender_pid, sender_tid);
-            // SAFETY: `reply_cap` is the one-shot capability from the receive
-            // above and `response` lives for the synchronous reply copy.
-            let _ = unsafe { ipc::reply(reply_cap, response.as_ptr(), response.len()) };
-            continue;
-        }
-        if pool::slow_ops_in_flight() == 0 {
-            break;
-        }
-        if received != -i64::from(EAGAIN) && received != -EINTR {
-            break;
-        }
     }
 }
 
@@ -281,54 +229,42 @@ impl ProcdReply {
     }
 }
 
+/// Decodes and runs one request on the receiving thread. `None` means the
+/// request was a SLOW one accepted into the queue together with `reply_cap`:
+/// an executor owns the reply and this thread must not answer it.
 fn handle_wire_request(
     received: usize,
     bytes: &[u8],
     sender_pid: u64,
     sender_tid: u64,
-) -> ProcdReply {
+    reply_cap: u64,
+) -> Option<ProcdReply> {
     if received == size_of::<CommercialMaxProtocolRequest>() {
         let request = read_unaligned::<CommercialMaxProtocolRequest>(bytes);
-        return ProcdReply::Commercial(handle_commercial_request(&request, sender_pid, sender_tid));
+        return Some(ProcdReply::Commercial(handle_commercial_request(
+            &request, sender_pid, sender_tid,
+        )));
     }
     if received == size_of::<ProcdIpcRequest>() {
         let request = read_unaligned::<ProcdIpcRequest>(bytes);
-        return ProcdReply::Ipc(handle_request(received, &request, sender_pid, sender_tid));
+        return handle_request(&SLOW_QUEUE, reply_cap, received, &request, sender_pid, sender_tid)
+            .map(ProcdReply::Ipc);
     }
-    ProcdReply::Ipc(ProcdIpcResponse {
+    Some(ProcdReply::Ipc(ProcdIpcResponse {
         status: EINVAL,
         ..ProcdIpcResponse::default()
-    })
+    }))
 }
 
 fn drain_lifecycle_events() {
-    let _serialized = LIFECYCLE_DRAIN.lock();
-    let mut events = [LifecycleEventWire::default(); LIFECYCLE_DRAIN_MAX_EVENTS];
-    let mut count: u32 = 0;
-    let args = LifecycleDrainBrokerArgs {
-        abi_version: LIFECYCLE_DRAIN_BROKER_ABI_VERSION,
-        out_events_ptr: events.as_mut_ptr() as u64,
-        out_capacity: LIFECYCLE_DRAIN_MAX_EVENTS as u32,
-        out_count_ptr: &mut count as *mut u32 as u64,
-        ..LifecycleDrainBrokerArgs::default()
-    };
-    let ret = unsafe {
-        syscall1(
-            SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER,
-            (&args as *const LifecycleDrainBrokerArgs) as u64,
-        )
-    };
-    if ret < 0 {
+    let mut cursor = LIFECYCLE_DRAIN.lock();
+    if cursor.drain(apply_lifecycle_event).is_err() {
         // This consumer has independent lifecycle evidence. Any failed drain,
         // especially EOVERFLOW, makes cached per-process policy identities
         // suspect; forget them all before accepting another request.
         PROCESS_SIGNAL_POLICY.lock().clear();
         THREAD_SIGNAL_POLICY.lock().clear();
         ipc::debug_line("procd: lifecycle evidence reset after drain failure");
-        return;
-    }
-    for event in &events[..(count as usize).min(LIFECYCLE_DRAIN_MAX_EVENTS)] {
-        apply_lifecycle_event(event);
     }
 }
 
@@ -362,34 +298,75 @@ fn apply_lifecycle_event(event: &LifecycleEventWire) {
     }
 }
 
+/// Admission and dispatch of one procd request on the receiving thread.
+///
+/// Returns the reply for a request this thread answers (every SHORT request
+/// and every refusal), or `None` once a SLOW request has been queued with its
+/// reply capability. A refusal is `NotAccepted`: made before any side effect.
 fn handle_request(
+    queue: &'static SlowJobQueue,
+    reply_cap: u64,
     received: usize,
     request: &ProcdIpcRequest,
     sender_pid: u64,
     sender_tid: u64,
-) -> ProcdIpcResponse {
+) -> Option<ProcdIpcResponse> {
     let mut response = ProcdIpcResponse {
         op: request.op,
         ..ProcdIpcResponse::default()
     };
     if !identity_is_exact_sender(request.pid, request.tid, sender_pid, sender_tid) {
         response.status = EACCES;
-        return response;
+        return Some(response);
     }
     if let Err(errno) = validate_request(received, request) {
         response.status = errno;
-        return response;
+        return Some(response);
     }
     // A child's first request can be received on another thread before the
-    // forking thread has copied the parent's dispositions to it.
-    if request.op != PROCD_OP_FORK && !wait_for_parent_fork(request.parent_pid) {
-        response.status = EAGAIN;
-        return response;
+    // forking thread has copied the parent's dispositions to it. The receiver
+    // never parks on that precondition: it refuses (`NotAccepted`, no side
+    // effect) and the caller retries inside its own remaining deadline.
+    if request.op != PROCD_OP_FORK {
+        if let Err(reason) = admission::inherit_gate(parent_is_forking(request.parent_pid)) {
+            return Some(ProcdIpcResponse::not_accepted(request.op, reason, fork_completion_epoch()));
+        }
+    }
+    if admission::classify(request.op) == admission::WorkClass::Slow {
+        // Cheap structural refusal on the receiver: a malformed fork never
+        // consumes a queue slot.
+        if request.op == PROCD_OP_FORK && !valid_process_fork_plan(request) {
+            response.status = EINVAL;
+            return Some(response);
+        }
+        let budget_ms = if request.budget_ms == 0 {
+            rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS
+        } else {
+            u64::from(request.budget_ms)
+        };
+        let job = SlowJob {
+            reply_cap,
+            deadline: AbsoluteDeadline::after(
+                rustos_svc_runtime::syscall::monotonic_nanos(),
+                budget_ms.saturating_mul(NANOS_PER_MILLI),
+            ),
+            request: *request,
+        };
+        return match queue.try_push(job) {
+            Ok(()) => {
+                pool::ensure_executors();
+                None
+            }
+            // The reply capability was never moved: answer the refusal here.
+            Err(_refused) => Some(ProcdIpcResponse::not_accepted(
+                request.op,
+                admission::slow_queue_full(),
+                fork_completion_epoch(),
+            )),
+        };
     }
 
     match request.op {
-        PROCD_OP_EXECVE | PROCD_OP_EXECVEAT => handle_exec(request, &mut response),
-        PROCD_OP_FORK => handle_fork(request, &mut response),
         PROCD_OP_WAIT4 => handle_wait4(request, &mut response),
         PROCD_OP_RT_SIGACTION => handle_rt_sigaction(request, &mut response),
         PROCD_OP_RT_SIGPROCMASK => handle_rt_sigprocmask(request, &mut response),
@@ -398,7 +375,100 @@ fn handle_request(
         PROCD_OP_SELECT_SIGNAL => handle_select_signal(request, &mut response),
         _ => response.status = EINVAL,
     }
+    Some(response)
+}
+
+/// A SLOW request accepted by the receiver: everything an executor needs to run
+/// it and answer exactly once on the one-shot reply capability.
+struct SlowJob {
+    reply_cap: u64,
+    /// The caller's remaining budget when the receiver accepted the request.
+    deadline: AbsoluteDeadline,
+    request: ProcdIpcRequest,
+}
+
+type SlowJobQueue = admission::SlowQueue<SlowJob, { admission::SLOW_QUEUE_DEPTH as usize }>;
+
+/// A failed worker startup never leaves an accepted reply cap parked until a
+/// future external request. The same queue pop arbitrates custody with any
+/// retiring worker that races back in: only the winner may reply or execute.
+fn refuse_unstarted_jobs_if_unstaffed(
+    queue: &SlowJobQueue,
+    mut has_executor: impl FnMut() -> bool,
+    mut reply: impl FnMut(&SlowJob, &ProcdIpcResponse),
+) {
+    while !has_executor() {
+        let Some(job) = queue.pop() else { break };
+        let response = ProcdIpcResponse::not_accepted(
+            job.request.op,
+            admission::slow_queue_full(),
+            fork_completion_epoch(),
+        );
+        reply(&job, &response);
+    }
+}
+
+/// Executes one accepted SLOW job on an executor thread and sends its single
+/// reply. Prepare/commit are owned by the handlers: nothing is started once the
+/// caller's budget has ended, so a job that waited too long is dropped with no
+/// side effect.
+fn run_slow_job(job: &SlowJob) -> ProcdIpcResponse {
+    let request = &job.request;
+    let mut response = ProcdIpcResponse {
+        op: request.op,
+        ..ProcdIpcResponse::default()
+    };
+    let now = rustos_svc_runtime::syscall::monotonic_nanos();
+    let budget_ms = match job
+        .deadline
+        .child_timeout_ms(now, rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS)
+    {
+        Ok(ms) => ms,
+        Err(DeadlineExpired) => {
+            admission::STATS.expired_in_queue.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return ProcdIpcResponse::not_accepted(
+                request.op,
+                PROCD_NOT_ACCEPTED_QUEUE_EXPIRED,
+                fork_completion_epoch(),
+            );
+        }
+    };
+    let mut bounded = *request;
+    bounded.budget_ms = budget_ms as u32;
+    match bounded.op {
+        PROCD_OP_EXECVE | PROCD_OP_EXECVEAT => handle_exec(&bounded, &mut response),
+        PROCD_OP_FORK => handle_fork(&bounded, &mut response),
+        _ => response.status = EINVAL,
+    }
     response
+}
+
+/// Sends the job's one reply from the executor thread and classifies it.
+#[cfg(not(test))]
+fn reply_slow_job(job: &SlowJob, response: &ProcdIpcResponse) {
+    use rustos_svc_runtime::ipc::ReplyOutcome;
+    // SAFETY: `job.reply_cap` is the one-shot capability the receiver took with
+    // this request and never used; `response` lives for the synchronous copy.
+    let outcome = unsafe {
+        ipc::reply_detached(
+            job.reply_cap,
+            (response as *const ProcdIpcResponse).cast::<u8>(),
+            size_of::<ProcdIpcResponse>(),
+        )
+    };
+    match outcome {
+        ReplyOutcome::Delivered => {}
+        // The caller's deadline ended and the kernel cancelled the capability.
+        // Drop the response; a committed mutation is `Unknown` to that caller.
+        ReplyOutcome::CallerGone => {
+            admission::STATS.caller_gone.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        ReplyOutcome::Refused(_) => {
+            if admission::STATS.reply_refused.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 0 {
+                ipc::debug_line("procd: detached reply refused; slow call was not detachable");
+            }
+        }
+    }
 }
 
 fn handle_commercial_request(
@@ -443,9 +513,18 @@ fn handle_commercial_request(
             let thread_count = THREAD_SIGNAL_POLICY.lock().len() as u64;
             response.value0 = process_count;
             response.value1 = thread_count;
-            response.descriptor_count = 1;
             response.descriptors[0] =
                 procd_descriptor("signal-policy", request.header.op, process_count);
+            // Admission counters (bounded; no per-request logging).
+            let stats = &admission::STATS;
+            let relaxed = core::sync::atomic::Ordering::Relaxed;
+            response.descriptors[1] = procd_descriptor("slow-refused", request.header.op, stats.refused_slow.load(relaxed));
+            response.descriptors[1].value1 = u64::from(stats.max_concurrent_slow());
+            response.descriptors[2] = procd_descriptor("inherit-pending", request.header.op, stats.inherit_pending.load(relaxed));
+            response.descriptors[2].value1 = stats.expired_in_queue.load(relaxed);
+            response.descriptors[3] = procd_descriptor("reply-gone", request.header.op, stats.caller_gone.load(relaxed));
+            response.descriptors[3].value1 = stats.reply_refused.load(relaxed);
+            response.descriptor_count = 4;
         }
         COMMERCIAL_MAX_PROCD_OP_WAIT_NAMESPACE => {
             response.descriptor_count = 1;
@@ -471,7 +550,7 @@ fn handle_commercial_request(
 fn validate_request(received: usize, request: &ProcdIpcRequest) -> Result<(), i32> {
     if received != size_of::<ProcdIpcRequest>()
         || request.version != PROCD_IPC_ABI_VERSION
-        || request.reserved0 != 0
+        || u64::from(request.budget_ms) > rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS
         || request.path_len as usize > PROCD_PATH_CAPACITY
         || request.argv_bytes_len as usize > PROCD_ARG_BYTES
         || request.env_bytes_len as usize > PROCD_ENV_BYTES
@@ -543,11 +622,20 @@ fn copy_label(label: &str, target: &mut [u8], len: &mut u16) {
 fn handle_exec(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
     // The existing exec control lease starts before ticket/endpoint work and
     // is carried unchanged through loader staging; it is not a bulk-app grant.
-    let deadline_ns = rustos_svc_runtime::syscall::monotonic_nanos().saturating_add(
-        rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS * 1_000_000);
-    if request.op == PROCD_OP_EXECVEAT && unsupported_execveat_flags(request.flags as u64) {
-        response.status = ENOSYS;
-        return;
+    // The caller's remaining budget, never a fresh constant: the caller
+    // retries `NotAccepted` refusals inside one absolute deadline.
+    let budget_ms = if request.budget_ms == 0 {
+        rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS
+    } else {
+        u64::from(request.budget_ms)
+    };
+    let deadline_ns = rustos_svc_runtime::syscall::monotonic_nanos()
+        .saturating_add(budget_ms * 1_000_000);
+    if request.op == PROCD_OP_EXECVEAT {
+        if let Some(errno) = execveat_flags_refusal(request.flags as u64) {
+            response.status = errno;
+            return;
+        }
     }
     if request.op == PROCD_OP_EXECVEAT && request.dirfd != AT_FDCWD {
         response.status = ENOSYS;
@@ -573,8 +661,6 @@ fn handle_exec(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
         response.status = EINVAL;
         return;
     }
-    let _slow = pool::SlowOpGuard::enter();
-
     let ticket_args = RustosProcAuthorizeExecBrokerArgs {
         abi_version: rustos_user_abi::syscall::PROC_BROKER_ABI_VERSION,
         target_pid: request.pid,
@@ -671,8 +757,19 @@ fn cancel_exec_ticket(exec_ticket: u64, target_pid: u64, target_tid: u64) {
     };
 }
 
-fn unsupported_execveat_flags(flags: u64) -> bool {
-    flags != 0
+/// `EINVAL` for bits Linux does not define; `ENOSYS` for the defined
+/// `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`, which this path does not implement
+/// (glibc `fexecve` falls back only on `ENOSYS`).
+fn execveat_flags_refusal(flags: u64) -> Option<i32> {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        Some(EINVAL)
+    } else if flags != 0 {
+        Some(ENOSYS)
+    } else {
+        None
+    }
 }
 
 fn handle_fork(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
@@ -682,7 +779,6 @@ fn handle_fork(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
     }
     let clone_flags = request.arg0;
     let _fork = ForkInFlight::begin(request.pid);
-    let _slow = pool::SlowOpGuard::enter();
     let args = RustosProcForkBrokerArgs {
         abi_version: rustos_user_abi::syscall::PROC_BROKER_ABI_VERSION,
         source_pid: request.pid,
@@ -731,17 +827,9 @@ impl Drop for ForkInFlight {
                 }
             }
         }
-        // ORDERING: Release ensures the FORKS_IN_FLIGHT removal above is visible
-        // before any woken waiter re-reads `parent_is_forking`.
-        FORK_IN_FLIGHT_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
-        #[cfg(not(test))]
-        // SAFETY: `FORK_IN_FLIGHT_EPOCH` is a static aligned `AtomicU32`.
-        unsafe {
-            let _ = rustos_svc_runtime::syscall::futex_wake_private(
-                FORK_IN_FLIGHT_EPOCH.as_ptr(),
-                u32::MAX,
-            );
-        }
+        // ORDERING: Release publishes the FORKS_IN_FLIGHT removal before a
+        // refused caller can observe the advanced epoch and retry.
+        FORK_COMPLETION_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -749,122 +837,76 @@ fn parent_is_forking(parent: u64) -> bool {
     parent != 0 && FORKS_IN_FLIGHT.lock().contains_key(&parent)
 }
 
-/// Blocks while `parent_pid` is inside a fork, so the child it may be creating
-/// never observes (or overwrites) policy before inheritance. `false` means
-/// the bound expired and the request must fail rather than run on state that
-/// may be missing.
-fn wait_for_parent_fork(parent_pid: u64) -> bool {
-    if !parent_is_forking(parent_pid) {
-        return true;
-    }
-    // Keep endpoint service capacity available while this worker waits for the
-    // parent's fork inheritance to settle.
-    let _slow = pool::SlowOpGuard::enter();
-    let deadline = rustos_svc_runtime::syscall::monotonic_nanos().saturating_add(FORK_INHERIT_WAIT_NS);
-    loop {
-        // ORDERING: Acquire pairs with the Release bump in `ForkInFlight::drop`
-        // so we cannot miss a concurrent completion between checking the map
-        // and entering the futex sleep.
-        let epoch = FORK_IN_FLIGHT_EPOCH.load(core::sync::atomic::Ordering::Acquire);
-        if !parent_is_forking(parent_pid) {
-            return true;
-        }
-        let now = rustos_svc_runtime::syscall::monotonic_nanos();
-        if now >= deadline {
-            return false;
-        }
-        #[cfg(not(test))]
-        {
-            const FUTEX_WAIT_PRIVATE: u64 = 128;
-            let wait_ns = deadline.saturating_sub(now).min(100_000_000);
-            let ts = rustos_svc_runtime::syscall::KTimespec {
-                tv_sec: (wait_ns / 1_000_000_000) as i64,
-                tv_nsec: (wait_ns % 1_000_000_000) as i64,
-            };
-            // SAFETY: `FORK_IN_FLIGHT_EPOCH` and `ts` are live, aligned, and
-            // read-only for the kernel across the bounded private futex wait.
-            let _ = unsafe {
-                rustos_svc_runtime::syscall::syscall4(
-                    rustos_svc_runtime::syscall::SYS_FUTEX,
-                    FORK_IN_FLIGHT_EPOCH.as_ptr() as u64,
-                    FUTEX_WAIT_PRIVATE,
-                    u64::from(epoch),
-                    (&ts as *const rustos_svc_runtime::syscall::KTimespec) as u64,
-                )
-            };
-        }
-        #[cfg(test)]
-        {
-            let _ = epoch;
-            std::thread::yield_now();
-        }
-    }
+/// Fork completions so far; see `FORK_COMPLETION_EPOCH`.
+fn fork_completion_epoch() -> u32 {
+    // ORDERING: Acquire pairs with the Release bump in `ForkInFlight::drop`.
+    FORK_COMPLETION_EPOCH.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Extra receive threads on procd's endpoint. A thread is created through the
-/// kernel's own policy-owner path for procd, exactly like the heartbeat
-/// thread, so it never needs procd to plan it. If the kernel refuses (clone
-/// Transient overflow receive workers for slow fork/exec operations.
+/// SLOW executors: transient threads that run accepted fork/exec jobs.
 ///
 /// Every resident service thread consumes one slot of the 256-slot task table
 /// that application launch policy reserves against (Chrome requests 144 slots).
-/// Keeping zero resident workers preserves full launch headroom while still
-/// spawning up to `TRANSIENT_WORKERS` short-lived helpers onto static stacks
-/// whenever a fork or exec is in flight, releasing the stack in the same asm
-/// block that exits the thread (mirroring vfsd's snapshot stage threads).
+/// Keeping zero resident executors preserves full launch headroom: executors
+/// are spawned onto static stacks when a job is queued and retire when the
+/// queue is empty, releasing the stack in the same asm block that exits the
+/// thread (mirroring vfsd's snapshot stage threads). The receive thread never
+/// runs a job; an executor replies to the job's own capability exactly once.
 #[cfg(not(test))]
 mod pool {
-    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use super::admission::{self, SLOW_EXEC, SLOW_EXECUTORS};
+    use super::SLOW_QUEUE;
+    use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-    const TRANSIENT_WORKERS: usize = 6;
+    const EXECUTOR_STACKS: usize = SLOW_EXECUTORS as usize;
     const STACK_BYTES: usize = 256 * 1024;
     const STACK_FREE: u32 = 0;
     const STACK_BUSY: u32 = 1;
     const SYS_EXIT: u64 = 60;
+    /// Scans for a free stack while a retiring executor finishes its exit.
+    const STACK_CLAIM_SCANS: usize = 256;
 
     #[repr(align(16))]
-    // LAYOUT: the field is only addressed, never read, as a worker's stack.
+    // LAYOUT: the field is only addressed, never read, as an executor's stack.
     struct Stack(#[allow(dead_code)] [u8; STACK_BYTES]);
 
-    // Each stack slot is exclusively owned by one transient worker from the
+    // Each stack slot is exclusively owned by one executor from the
     // `STACK_FREE -> STACK_BUSY` CAS until `exit_releasing_stack` stores
     // `STACK_FREE` immediately before `SYS_EXIT`.
-    static mut STACKS: [Stack; TRANSIENT_WORKERS] = [const { Stack([0; STACK_BYTES]) }; TRANSIENT_WORKERS];
-    static STACK_STATE: [AtomicU32; TRANSIENT_WORKERS] = [const { AtomicU32::new(STACK_FREE) }; TRANSIENT_WORKERS];
-    static SLOW_OPS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-    static ENDPOINT: AtomicU64 = AtomicU64::new(0);
+    static mut STACKS: [Stack; EXECUTOR_STACKS] = [const { Stack([0; STACK_BYTES]) }; EXECUTOR_STACKS];
+    static STACK_STATE: [AtomicU32; EXECUTOR_STACKS] = [const { AtomicU32::new(STACK_FREE) }; EXECUTOR_STACKS];
+    /// Executors that are running or reserved for spawn and have not retired.
+    static LIVE_EXECUTORS: AtomicUsize = AtomicUsize::new(0);
+    static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 
-    pub struct SlowOpGuard;
-
-    impl SlowOpGuard {
-        pub fn enter() -> Self {
-            // ORDERING: AcqRel publishes the active slow-op count before a
-            // newly spawned or running helper checks `slow_ops_in_flight`.
-            SLOW_OPS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-            maybe_spawn_helper();
-            Self
-        }
-    }
-
-    impl Drop for SlowOpGuard {
-        fn drop(&mut self) {
-            // ORDERING: Release pairs with the Acquire load in
-            // `slow_ops_in_flight` so helpers observe completion before exit.
-            SLOW_OPS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
-        }
-    }
-
+    /// Enables spawning; called once the endpoint is serving.
     pub fn publish_endpoint(endpoint: u64) {
-        // ORDERING: Release pairs with the Acquire load in `entry`.
-        ENDPOINT.store(endpoint, Ordering::Release);
+        // ORDERING: Release pairs with the Acquire load in `ensure_executors`.
+        PUBLISHED.store(endpoint, Ordering::Release);
     }
 
-    pub fn slow_ops_in_flight() -> usize {
-        // ORDERING: Acquire pairs with the Release decrement in `SlowOpGuard::drop`.
-        SLOW_OPS_IN_FLIGHT.load(Ordering::Acquire)
+    /// An executor's idle-exit decision. Returns `true` (and has already left
+    /// `LIVE_EXECUTORS`) only when the queue is empty.
+    ///
+    /// Dekker pairing with `ensure_executors`: the retiring executor publishes
+    /// its departure and then re-reads the queue; a producer publishes the job
+    /// and then reads the executor count. Both sides fence, so either the
+    /// executor sees the new job and stays, or the producer sees the departure
+    /// and spawns a replacement. A queued job is never stranded.
+    fn retire_if_idle() -> bool {
+        if SLOW_QUEUE.len() != 0 {
+            return false;
+        }
+        LIVE_EXECUTORS.fetch_sub(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if SLOW_QUEUE.len() != 0 {
+            LIVE_EXECUTORS.fetch_add(1, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
-    fn current_worker_index() -> usize {
+    fn current_executor_index() -> usize {
         let sp: usize;
         // SAFETY: reads the current thread's stack pointer only.
         unsafe {
@@ -893,66 +935,102 @@ mod pool {
     }
 
     extern "C" fn entry() -> ! {
-        let index = current_worker_index();
-        // ORDERING: Acquire pairs with the Release store in `publish_endpoint`.
-        let endpoint = ENDPOINT.load(Ordering::Acquire);
-        if endpoint != 0 {
-            super::serve_transient(endpoint);
+        let index = current_executor_index();
+        loop {
+            while let Some(job) = SLOW_QUEUE.pop() {
+                // The execution limit is the class's, not a spawn heuristic:
+                // at most `SLOW_EXECUTORS` executors exist, so this always
+                // succeeds; the permit makes the running count observable.
+                let running = SLOW_EXEC.try_acquire();
+                admission::STATS.note_slow_running(SLOW_EXEC.in_flight());
+                super::drain_lifecycle_events();
+                let response = super::run_slow_job(&job);
+                super::reply_slow_job(&job, &response);
+                drop(running);
+            }
+            if retire_if_idle() {
+                break;
+            }
         }
         exit_releasing_stack(&STACK_STATE[index])
     }
 
-    fn maybe_spawn_helper() {
+    /// Brings live executors up to queued + running load. If no executor can
+    /// be started or can take custody, refuse unstarted jobs immediately; a
+    /// signal-only workload may never submit another slow job to retry spawn.
+    pub fn ensure_executors() {
         // ORDERING: Acquire pairs with `publish_endpoint`.
-        if ENDPOINT.load(Ordering::Acquire) == 0 {
+        if PUBLISHED.load(Ordering::Acquire) == 0 {
             return;
         }
-        let target = SLOW_OPS_IN_FLIGHT
-            .load(Ordering::Acquire)
-            .min(TRANSIENT_WORKERS);
-        let mut active = STACK_STATE
-            .iter()
-            .filter(|state| state.load(Ordering::Acquire) == STACK_BUSY)
-            .count();
-        for index in 0..TRANSIENT_WORKERS {
-            if active >= target {
+        fence(Ordering::SeqCst);
+        loop {
+            let need = admission::executors_needed(SLOW_QUEUE.len(), SLOW_EXEC.in_flight());
+            let live = LIVE_EXECUTORS.load(Ordering::SeqCst);
+            if live >= need {
                 return;
             }
-            // ORDERING: AcqRel claims exclusive ownership of `STACKS[index]`
-            // after the previous worker released it in `exit_releasing_stack`.
-            if STACK_STATE[index]
-                .compare_exchange(STACK_FREE, STACK_BUSY, Ordering::AcqRel, Ordering::Acquire)
+            // Reserve the slot first so concurrent producers never spawn more
+            // than `need`.
+            if LIVE_EXECUTORS
+                .compare_exchange(live, live + 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
                 continue;
             }
-            // SAFETY: `index < TRANSIENT_WORKERS` and the CAS above granted
-            // exclusive ownership of this stack slot until `entry` releases it.
-            let top = unsafe {
-                (core::ptr::addr_of_mut!(STACKS) as *mut Stack).add(index) as *mut u8
-            }
-            .wrapping_add(STACK_BYTES) as u64;
-            // SAFETY: `top` ends an exclusively owned 16-byte aligned static
-            // stack, and `entry` never returns into this frame.
-            if unsafe { rustos_svc_runtime::worker::spawn(top, entry) }.is_err() {
-                // ORDERING: Release returns the unused stack slot to `STACK_FREE`.
-                STACK_STATE[index].store(STACK_FREE, Ordering::Release);
+            if !spawn_one() {
+                LIVE_EXECUTORS.fetch_sub(1, Ordering::SeqCst);
+                super::refuse_unstarted_jobs_if_unstaffed(
+                    &SLOW_QUEUE,
+                    || LIVE_EXECUTORS.load(Ordering::SeqCst) != 0,
+                    super::reply_slow_job,
+                );
                 return;
             }
-            active += 1;
         }
+    }
+
+    fn spawn_one() -> bool {
+        for _ in 0..STACK_CLAIM_SCANS {
+            for index in 0..EXECUTOR_STACKS {
+                // ORDERING: AcqRel claims exclusive ownership of `STACKS[index]`
+                // after the previous executor released it in `exit_releasing_stack`.
+                if STACK_STATE[index]
+                    .compare_exchange(STACK_FREE, STACK_BUSY, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                // SAFETY: `index < EXECUTOR_STACKS` and the CAS above granted
+                // exclusive ownership of this stack slot until `entry` releases it.
+                let top = unsafe {
+                    (core::ptr::addr_of_mut!(STACKS) as *mut Stack).add(index) as *mut u8
+                }
+                .wrapping_add(STACK_BYTES) as u64;
+                // SAFETY: `top` ends an exclusively owned 16-byte aligned static
+                // stack, and `entry` never returns into this frame.
+                if unsafe { rustos_svc_runtime::worker::spawn(top, entry) }.is_err() {
+                    // ORDERING: Release returns the unused stack slot to `STACK_FREE`.
+                    STACK_STATE[index].store(STACK_FREE, Ordering::Release);
+                    return false;
+                }
+                return true;
+            }
+            // Every stack is owned: a retiring executor is between its idle
+            // decision and `exit_releasing_stack`, a few instructions.
+            core::hint::spin_loop();
+        }
+        false
     }
 }
 
+/// The accepted-but-not-started SLOW jobs; see `admission`.
+static SLOW_QUEUE: SlowJobQueue = SlowJobQueue::new();
+
 #[cfg(test)]
 mod pool {
-    pub struct SlowOpGuard;
-    impl SlowOpGuard {
-        pub fn enter() -> Self {
-            Self
-        }
-    }
     pub fn publish_endpoint(_endpoint: u64) {}
+    pub fn ensure_executors() {}
 }
 
 fn user_pointer_in_range(ptr: u64) -> bool {
@@ -1195,21 +1273,18 @@ fn handle_select_signal(request: &ProcdIpcRequest, response: &mut ProcdIpcRespon
         return;
     }
     response.signal = signal as u16;
-    let sigchld_events = if signal == SIGCHLD {
-        let events = request.arg1 as u32;
-        if request.arg1 > u64::from(u32::MAX) || events & !PROCD_SIGCHLD_EVENT_MASK != 0 {
-            response.status = EINVAL;
-            return;
-        }
-        response.reserved0 = events;
-        events
-    } else {
-        if request.arg1 != 0 {
-            response.status = EINVAL;
-            return;
-        }
-        0
-    };
+    let sigchld_events = request.arg1 as u32;
+    if request.arg1 & !u64::from(PROCD_SIGCHLD_EVENT_MASK) != 0
+        || (sigchld_events != 0 && pending & signal_bit(SIGCHLD).unwrap_or(0) == 0)
+    {
+        response.status = EINVAL;
+        return;
+    }
+    // The request snapshots all pending signals. A lower-numbered signal
+    // may win while SIGCHLD is pending, but only a SIGCHLD reply owns its causes.
+    if signal == SIGCHLD {
+        response.reserved0 = sigchld_events;
+    }
     let action = PROCESS_SIGNAL_POLICY
         .lock()
         .get(&request.pid)
@@ -1444,6 +1519,11 @@ fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustos_user_abi::syscall::{
+        PROCD_NOT_ACCEPTED_INHERIT_PENDING, PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL,
+    };
+
+    const EAGAIN: i32 = 11;
 
     fn sigaltstack_request(pid: u64, flags: u32, size: u64) -> (ProcdIpcRequest, ProcdIpcResponse) {
         let mut request = ProcdIpcRequest::default();
@@ -1467,6 +1547,7 @@ mod tests {
             core::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>())
         };
         request.payload[..bytes.len()].copy_from_slice(bytes);
+        request.payload_len = bytes.len() as u32;
     }
 
     #[test]
@@ -1520,7 +1601,6 @@ mod tests {
     fn fork_in_flight_gates_only_children_of_the_forking_parent() {
         let parent = 7_001;
         assert!(!parent_is_forking(parent));
-        assert!(wait_for_parent_fork(parent));
         let outer = ForkInFlight::begin(parent);
         let sibling = ForkInFlight::begin(parent);
         assert!(parent_is_forking(parent));
@@ -1534,21 +1614,157 @@ mod tests {
         assert!(FORKS_IN_FLIGHT.lock().get(&parent).is_none());
     }
 
+    fn leaked_queue() -> &'static SlowJobQueue {
+        std::boxed::Box::leak(std::boxed::Box::new(SlowJobQueue::new()))
+    }
+
+    fn request_for(op: u16, pid: u64, parent_pid: u64) -> ProcdIpcRequest {
+        ProcdIpcRequest {
+            op,
+            pid,
+            tid: pid,
+            parent_pid,
+            ..ProcdIpcRequest::default()
+        }
+    }
+
+    fn submit(
+        queue: &'static SlowJobQueue,
+        request: &ProcdIpcRequest,
+        reply_cap: u64,
+    ) -> Option<ProcdIpcResponse> {
+        handle_request(
+            queue,
+            reply_cap,
+            size_of::<ProcdIpcRequest>(),
+            request,
+            request.pid,
+            request.tid,
+        )
+    }
+
     #[test]
-    fn child_request_waits_for_parent_inheritance_then_runs() {
-        let parent = 7_101;
-        let epoch_before = FORK_IN_FLIGHT_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
+    fn child_before_inheritance_gets_not_accepted_and_is_admitted_once_inherited() {
+        let (parent, child) = (7_201, 7_202);
+        let queue = leaked_queue();
+        let mut sigaction = request_for(PROCD_OP_RT_SIGACTION, child, parent);
+        sigaction.arg0 = 10;
+        sigaction.flags = 0x2;
         let fork = ForkInFlight::begin(parent);
-        let waiter = std::thread::spawn(move || wait_for_parent_fork(parent));
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(!waiter.is_finished(), "child must wait while the fork is open");
+        let epoch = fork_completion_epoch();
+        // No parked receiver: the call returns at once with a typed refusal.
+        let refused = submit(queue, &sigaction, 1).expect("refusal is a reply");
+        assert_eq!(refused.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_INHERIT_PENDING));
+        assert_eq!(refused.op, PROCD_OP_RT_SIGACTION);
+        assert_eq!(refused.result, i64::from(epoch));
+        // The refusal is not an errno, so compat can never surface it.
+        assert!(i64::from(refused.status) > 4095);
+        assert_ne!(refused.status, EAGAIN);
+        assert_eq!(queue.len(), 0);
+        assert!(!PROCESS_SIGNAL_POLICY.lock().contains_key(&child), "no side effect");
         drop(fork);
-        assert!(waiter.join().unwrap());
         assert_ne!(
-            FORK_IN_FLIGHT_EPOCH.load(core::sync::atomic::Ordering::Relaxed),
-            epoch_before,
-            "completing an in-flight fork must advance the wake epoch"
+            fork_completion_epoch(),
+            epoch,
+            "a finished fork advances the epoch so the caller retries at once"
         );
+        let admitted = submit(queue, &sigaction, 1).expect("short request answered");
+        assert_eq!(admitted.not_accepted_reason(), None);
+        assert_eq!(admitted.status, 0);
+    }
+
+    #[test]
+    fn a_failed_first_executor_refuses_unstarted_jobs_without_waiting_for_another_call() {
+        let queue = leaked_queue();
+        let exec = request_for(PROCD_OP_EXECVE, 7_320, 0);
+        assert!(submit(queue, &exec, 301).is_none());
+        assert!(submit(queue, &exec, 302).is_none());
+        refuse_unstarted_jobs_if_unstaffed(queue, || true, |_, _| panic!("live executor"));
+        let mut replied = alloc::vec::Vec::new();
+        refuse_unstarted_jobs_if_unstaffed(queue, || false, |job, response| {
+            assert_eq!(response.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL));
+            assert_eq!(response.op, PROCD_OP_EXECVE);
+            replied.push(job.reply_cap);
+        });
+        assert_eq!(replied, [301, 302]);
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn a_full_slow_queue_refuses_slow_requests_while_short_requests_are_served() {
+        let queue = leaked_queue();
+        let fork = |pid| {
+            let mut request = request_for(PROCD_OP_FORK, pid, 0);
+            request.arg0 = 17;
+            request
+        };
+        // Accepted SLOW requests are handed off: the receiver sends no reply.
+        for index in 0..admission::SLOW_QUEUE_DEPTH {
+            assert!(submit(queue, &fork(7_300 + u64::from(index)), 100 + u64::from(index)).is_none());
+        }
+        let refused = submit(queue, &fork(7_310), 200).expect("the next one is refused");
+        assert_eq!(refused.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL));
+        let exec = request_for(PROCD_OP_EXECVE, 7_311, 0);
+        let refused = submit(queue, &exec, 201).expect("exec is refused too");
+        assert_eq!(refused.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL));
+        // SHORT work is still answered at full SLOW occupancy.
+        let mut sigaction = request_for(PROCD_OP_RT_SIGACTION, 7_312, 0);
+        sigaction.arg0 = 10;
+        let served = submit(queue, &sigaction, 202).expect("short answered");
+        assert_eq!((served.status, served.not_accepted_reason()), (0, None));
+        // An invalid fork plan is answered EINVAL without consuming a slot.
+        let mut bad = fork(7_313);
+        bad.arg0 = 0xdead_0000;
+        assert_eq!(submit(queue, &bad, 203).expect("invalid").status, EINVAL);
+        // Each queued job kept exactly its own reply capability and sender.
+        for index in 0..admission::SLOW_QUEUE_DEPTH {
+            let job = queue.pop().expect("queued");
+            assert_eq!(job.reply_cap, 100 + u64::from(index));
+            assert_eq!(job.request.pid, 7_300 + u64::from(index));
+        }
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn a_job_that_outlived_its_budget_is_dropped_before_any_side_effect() {
+        let queue = leaked_queue();
+        let parent = 7_401;
+        let mut request = request_for(PROCD_OP_FORK, parent, 0);
+        request.arg0 = 17;
+        request.budget_ms = 1;
+        assert!(submit(queue, &request, 300).is_none());
+        let mut job = queue.pop().expect("queued");
+        // The caller's one-millisecond budget has ended by the time an
+        // executor starts the job.
+        job.deadline = AbsoluteDeadline::after(0, 1);
+        let before = admission::STATS.expired_in_queue.load(core::sync::atomic::Ordering::Relaxed);
+        let reply = run_slow_job(&job);
+        assert_eq!(reply.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_QUEUE_EXPIRED));
+        assert_eq!(
+            admission::STATS.expired_in_queue.load(core::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
+        assert!(!parent_is_forking(parent), "no fork was started");
+    }
+
+    #[test]
+    fn the_budget_the_caller_sends_bounds_the_job_deadline() {
+        let queue = leaked_queue();
+        let mut request = request_for(PROCD_OP_EXECVE, 7_501, 0);
+        request.budget_ms = 250;
+        assert!(submit(queue, &request, 1).is_none());
+        let job = queue.pop().expect("queued");
+        assert_eq!(job.deadline.end_ns() - job.deadline.start_ns(), 250 * NANOS_PER_MILLI);
+        request.budget_ms = 0;
+        assert!(submit(queue, &request, 2).is_none());
+        let job = queue.pop().expect("queued");
+        assert_eq!(
+            job.deadline.end_ns() - job.deadline.start_ns(),
+            rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS * NANOS_PER_MILLI
+        );
+        // A budget beyond the hard limit is malformed.
+        request.budget_ms = 1_000_000;
+        assert_eq!(submit(queue, &request, 3).expect("invalid").status, EINVAL);
     }
 
     #[test]
@@ -1568,6 +1784,15 @@ mod tests {
             tid,
             ..LifecycleEventWire::default()
         }
+    }
+
+    #[test]
+    fn execveat_flags_distinguish_undefined_bits_from_unimplemented_ones() {
+        assert_eq!(execveat_flags_refusal(0), None);
+        assert_eq!(execveat_flags_refusal(0x1000), Some(ENOSYS));
+        assert_eq!(execveat_flags_refusal(0x100 | 0x1000), Some(ENOSYS));
+        assert_eq!(execveat_flags_refusal(0x2), Some(EINVAL));
+        assert_eq!(execveat_flags_refusal(0x1000 | 0x4), Some(EINVAL));
     }
 
     #[test]
@@ -1620,6 +1845,28 @@ mod tests {
         let mut response = ProcdIpcResponse::default();
         handle_select_signal(&request, &mut response);
         assert_eq!(response.status, EINVAL);
+    }
+
+    #[test]
+    fn select_signal_keeps_sigchld_causes_out_of_another_signals_reply() {
+        let mut request = ProcdIpcRequest {
+            pid: u64::MAX - 29,
+            tid: u64::MAX - 29,
+            arg0: signal_bit(SIGCHLD).unwrap() | signal_bit(SIGKILL).unwrap(),
+            arg1: u64::from(rustos_user_abi::syscall::PROCD_SIGCHLD_EVENT_EXIT),
+            ..ProcdIpcRequest::default()
+        };
+        let mut response = ProcdIpcResponse::default();
+        handle_select_signal(&request, &mut response);
+        assert_eq!(response.status, 0);
+        assert_eq!(response.signal, SIGKILL as u16);
+        assert_eq!(response.reserved0, 0);
+        request.arg0 = signal_bit(SIGCHLD).unwrap();
+        let mut response = ProcdIpcResponse::default();
+        handle_select_signal(&request, &mut response);
+        assert_eq!(response.status, 0);
+        assert_eq!(response.signal, SIGCHLD as u16);
+        assert_eq!(response.reserved0, request.arg1 as u32);
     }
 
     #[test]

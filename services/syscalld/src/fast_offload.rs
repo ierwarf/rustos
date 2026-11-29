@@ -1,7 +1,7 @@
 //! Compact fixed-frame adapter for high-frequency syscalld requests.
 
 use rustos_user_abi::syscall::{
-    identity_is_exact_sender, LinuxSyscallOffloadFastMemRequest, LinuxSyscallOffloadFastRequest,
+    identity_is_exact_sender, LinuxSyscallOffloadFastMemRequest, LinuxSyscallOffloadFileMapRequest, LinuxSyscallOffloadFastRequest,
     LinuxSyscallOffloadFastResponse, LinuxSyscallOffloadRequest, LinuxSyscallOffloadResponse,
     SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_OP_LINUX_BRK, SYSCALL_OFFLOAD_OP_LINUX_GETEGID,
     SYSCALL_OFFLOAD_OP_LINUX_GETEUID, SYSCALL_OFFLOAD_OP_LINUX_GETGID,
@@ -86,6 +86,24 @@ pub fn expand_mem_request(
     Ok(full)
 }
 
+/// Admits an `mmap` frame that may wait on a peer (`LinuxSyscallOffloadFileMapRequest`)
+/// and expands it exactly like the compact address-space frame. Only `mmap`
+/// rides this frame, and its deadline must name a future instant: an absent
+/// deadline would make every nested wait unbounded.
+pub fn expand_file_map_request(
+    request: &LinuxSyscallOffloadFileMapRequest,
+    sender_pid: u64,
+    sender_tid: u64,
+) -> Result<LinuxSyscallOffloadRequest, i32> {
+    if request.map.op != SYSCALL_OFFLOAD_OP_LINUX_MMAP
+        || request.deadline_ns == 0
+        || request.reserved != 0
+    {
+        return Err(errno::EINVAL);
+    }
+    expand_mem_request(&request.map, sender_pid, sender_tid)
+}
+
 pub fn compact_response(
     op: u16,
     response: &LinuxSyscallOffloadResponse,
@@ -120,7 +138,7 @@ mod tests {
             size_of::<LinuxSyscallOffloadFastRequest>(),
             size_of::<LinuxSyscallOffloadRequest>(),
         ] {
-            assert_ne!(size, other, "the frame size is the wire discriminator");
+            assert_ne!(size, other, "the frame size is the wire discriminator (other={other})");
         }
         let request = LinuxSyscallOffloadFastMemRequest {
             version: SYSCALL_OFFLOAD_ABI_VERSION,
@@ -170,6 +188,52 @@ mod tests {
             (0x7000_0000, 8192, 3, 0x103, 0x5000_0000, 0x1234_5678)
         );
         assert_eq!(&full.path[0..8], &0x8000_u64.to_le_bytes());
+    }
+
+    #[test]
+    fn file_map_frame_is_distinct_exact_sender_mmap_only_and_deadline_bearing() {
+        use rustos_user_abi::syscall::{
+            CommercialMaxProtocolRequest, Win32SyscallOffloadRequest,
+        };
+        let size = size_of::<LinuxSyscallOffloadFileMapRequest>();
+        for (index, other) in [
+            size_of::<LinuxSyscallOffloadFastMemRequest>(),
+            size_of::<LinuxSyscallOffloadFastRequest>(),
+            size_of::<LinuxSyscallOffloadRequest>(),
+            size_of::<CommercialMaxProtocolRequest>(),
+            size_of::<Win32SyscallOffloadRequest>(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_ne!(size, other, "the frame size is the wire discriminator (index={index})");
+        }
+        let map = LinuxSyscallOffloadFastMemRequest {
+            version: SYSCALL_OFFLOAD_ABI_VERSION,
+            op: SYSCALL_OFFLOAD_OP_LINUX_MMAP,
+            prot: 1,
+            pid: 5,
+            tid: 6,
+            addr: 0,
+            len: 4096,
+            flags: 2,
+            fd: 3,
+            offset: 0x1000,
+            ticket: 77,
+        };
+        let request = LinuxSyscallOffloadFileMapRequest { map, deadline_ns: 9_000, reserved: 0 };
+        let full = expand_file_map_request(&request, 5, 6).expect("exact sender");
+        assert_eq!((full.dirfd, full.arg3, full.arg1), (3, 77, 4096));
+        assert!(expand_file_map_request(&request, 5, 7).is_err());
+        let no_deadline = LinuxSyscallOffloadFileMapRequest { deadline_ns: 0, ..request };
+        assert!(expand_file_map_request(&no_deadline, 5, 6).is_err());
+        let dirty = LinuxSyscallOffloadFileMapRequest { reserved: 1, ..request };
+        assert!(expand_file_map_request(&dirty, 5, 6).is_err(), "reserved must be zero");
+        let munmap = LinuxSyscallOffloadFileMapRequest {
+            map: LinuxSyscallOffloadFastMemRequest { op: SYSCALL_OFFLOAD_OP_LINUX_MUNMAP, ..map },
+            ..request
+        };
+        assert!(expand_file_map_request(&munmap, 5, 6).is_err(), "only mmap may take the SLOW lane");
     }
 
     #[test]

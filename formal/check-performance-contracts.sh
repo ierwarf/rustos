@@ -129,12 +129,12 @@ rg -Fq 'const SESSION_REQUEST_DRAIN_BUDGET: usize = IPC_CONTROL_DRAIN_BUDGET;' "
     echo "runtimed session control burst drain bound drifted" >&2
     exit 1
 }
-rg -Fq 'drain_session_request_burst(session_endpoint, &mut state)' "$runtimed_main" || {
+rg -Fq 'drain_session_request_burst(broker.session_endpoint, &mut broker.state)' "$runtimed_main" || {
     echo "runtimed main loop stopped draining its ready session dependency burst" >&2
     exit 1
 }
 rg -Fq 'const POLL_INTERVAL: Duration = Duration::from_millis(10);' services/initd/src/main.rs \
-    && rg -Fq 'pub(crate) const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(10);' "$runtimed_main" \
+    && rg -Fq 'pub(crate) const IDLE_BACKSTOP: Duration = Duration::from_millis(1_000);' "$runtimed_main" \
     && rg -Fq 'const INET_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(10);' services/netd/src/main.rs || {
         echo "steady-state Ring3 pollers regained sub-10ms scheduler churn" >&2
         exit 1
@@ -202,6 +202,10 @@ rg -Fq 'const HOUSEKEEPING_VFS_MAINTENANCE_ATTEMPTS: usize = 1;' "$ipc_helpers" 
     echo "housekeeping VFS maintenance attempt bound drifted" >&2
     exit 1
 }
+if rg -Fq 'then_some(30_000)' "$ipc_helpers"; then
+    echo "VFS replay-safe call reintroduced an unclassified 30 s literal; use the request class limit" >&2
+    exit 1
+fi
 rg -Fq 'IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS' "$ipc_helpers" || {
     echo "housekeeping VFS maintenance lost its bounded control deadline" >&2
     exit 1
@@ -644,7 +648,7 @@ rg -Fq 'fn trace_line(message: &str)' "$loaderd_main" &&
 }
 for phase in \
     'loaderd: open done' \
-    'loaderd: validate begin' \
+    'loaderd: validate done' \
     'loaderd: prepare begin' \
     'loaderd: commit begin'; do
     rg -Fq "trace_line(&format!(\"$phase" "$loaderd_main" || {

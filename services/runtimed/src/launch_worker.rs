@@ -31,6 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::kvm_smp_qualification::KvmSmpQualificationContract;
+use crate::wake::Wake;
 use crate::LaunchEntry;
 
 /// How long the worker will hold a spawned-but-unrecorded child while waiting
@@ -90,7 +91,7 @@ pub(crate) enum RecordAck {
 /// without a loader, a console, or ring0.
 pub(crate) struct LaunchCalls {
     pub(crate) spawn: fn(&LaunchEntry, u64, Option<u64>) -> Result<i32, i32>,
-    pub(crate) charge_session: fn(u64, i32) -> Result<(), i32>,
+    pub(crate) charge_session: fn(u64, i32, Option<u64>) -> Result<(), i32>,
     pub(crate) report_lease: fn(&LaunchEntry, i32, Option<u64>) -> Result<(), i32>,
     pub(crate) bind_and_activate: fn(
         i32,
@@ -141,9 +142,43 @@ impl LaunchWorker {
     }
 }
 
+/// Where the worker reports. Production reports through a channel *and* wakes
+/// the broker loop; tests report through a bare channel.
+///
+/// # Why the wake follows the send
+/// The loop reads the channel, never the notification, so a result is published
+/// before anything is signalled. A notification that raced ahead of its result
+/// would send the loop back to sleep with the result unseen.
+pub(crate) trait ProgressSink {
+    fn send(&self, progress: LaunchProgress) -> Result<(), ()>;
+}
+
+impl ProgressSink for SyncSender<LaunchProgress> {
+    fn send(&self, progress: LaunchProgress) -> Result<(), ()> {
+        SyncSender::send(self, progress).map_err(|_| ())
+    }
+}
+
+struct WakingProgress {
+    sender: SyncSender<LaunchProgress>,
+    wake: Wake,
+}
+
+impl ProgressSink for WakingProgress {
+    fn send(&self, progress: LaunchProgress) -> Result<(), ()> {
+        self.sender.send(progress).map_err(|_| ())?;
+        self.wake.notify();
+        Ok(())
+    }
+}
+
 /// Start the worker. Thread creation failure returns `None`; the broker then
 /// refuses launches with EAGAIN instead of blocking its control loop inline.
 pub(crate) fn start(calls: LaunchCalls) -> Option<LaunchWorker> {
+    start_with(calls, crate::wake::handle())
+}
+
+pub(crate) fn start_with(calls: LaunchCalls, wake: Wake) -> Option<LaunchWorker> {
     // One launch in flight, one answer outstanding. A deeper queue would only
     // let the loop run ahead of a supervisor transaction it has to stay in step
     // with.
@@ -151,7 +186,16 @@ pub(crate) fn start(calls: LaunchCalls) -> Option<LaunchWorker> {
     let (progress_sender, progress_receiver) = mpsc::sync_channel::<LaunchProgress>(2);
     let spawned = thread::Builder::new()
         .name(String::from("runtimed-launch"))
-        .spawn(move || run(job_receiver, progress_sender, calls));
+        .spawn(move || {
+            run(
+                job_receiver,
+                WakingProgress {
+                    sender: progress_sender,
+                    wake,
+                },
+                calls,
+            )
+        });
     if spawned.is_err() {
         return None;
     }
@@ -162,10 +206,10 @@ pub(crate) fn start(calls: LaunchCalls) -> Option<LaunchWorker> {
     })
 }
 
-fn run(jobs: Receiver<LaunchJob>, progress: SyncSender<LaunchProgress>, calls: LaunchCalls) {
+fn run(jobs: Receiver<LaunchJob>, progress: WakingProgress, calls: LaunchCalls) {
     while let Ok(job) = jobs.recv() {
         let outcome = execute(&job, &progress, &calls);
-        let _ = progress.send(outcome);
+        let _ = ProgressSink::send(&progress, outcome);
     }
 }
 
@@ -177,7 +221,7 @@ fn run(jobs: Receiver<LaunchJob>, progress: SyncSender<LaunchProgress>, calls: L
 /// loop keep answering the console while this runs.
 fn execute(
     job: &LaunchJob,
-    progress: &SyncSender<LaunchProgress>,
+    progress: &impl ProgressSink,
     calls: &LaunchCalls,
 ) -> LaunchProgress {
     if job.deadline.is_some_and(|end| Instant::now() >= end) {
@@ -279,7 +323,7 @@ fn execute(
         // The loop already owns the suspended PID and the obligation to
         // release this token. Rootd admission can take a whole IPC deadline;
         // it must not stop that same loop from answering console requests.
-        if let Err(errno) = (calls.charge_session)(token, pid) {
+        if let Err(errno) = (calls.charge_session)(token, pid, job.deadline_ns) {
             (calls.retire)(pid, "session-admission");
             return LaunchProgress::Finished {
                 pid: Some(pid),
@@ -355,7 +399,7 @@ mod tests {
     fn calls() -> LaunchCalls {
         LaunchCalls {
             spawn: |_, _, _| Ok(41),
-            charge_session: |_, _| Ok(()),
+            charge_session: |_, _, _| Ok(()),
             report_lease: |_, _, _| Ok(()),
             bind_and_activate: |_, _, _| Ok(()),
             await_endpoint: |_, _| Ok(()),
@@ -433,7 +477,7 @@ mod tests {
         ACTIVATED_AT.store(-1, Ordering::SeqCst);
         CHARGED_AT.store(-1, Ordering::SeqCst);
         let mut calls = calls();
-        calls.charge_session = |token, pid| {
+        calls.charge_session = |token, pid, _| {
             assert_eq!((token, pid), (88, 41));
             CHARGED_AT.store(ORDER.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
             Ok(())
@@ -487,12 +531,94 @@ mod tests {
         );
     }
 
+    /// Spin until `wake` has been notified `count` times. The production loop
+    /// parks in the kernel; a counter is the host stand-in for that park.
+    fn await_notifications(wake: &Wake, count: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wake.notifications() < count {
+            assert!(Instant::now() < deadline, "no notification arrived");
+            thread::yield_now();
+        }
+    }
+
+    /// Every progress record is published before the loop is told to look, so
+    /// a wake can never send the loop back to sleep with the record unseen, and
+    /// no timer is needed to discover it.
+    #[test]
+    fn every_progress_record_is_readable_the_moment_its_wake_arrives() {
+        let wake = Wake::detached();
+        let worker = super::start_with(calls(), wake.clone()).expect("worker starts");
+        worker
+            .submit(LaunchJob {
+                entry: entry(),
+                qualification_contract: None,
+                session_handle: None,
+                is_ui_server: false,
+                deadline: None,
+                deadline_ns: None,
+                report_started: true,
+            })
+            .expect("accepted");
+
+        // Started, then Spawned (which parks the worker on the custody ack).
+        await_notifications(&wake, 1);
+        assert!(matches!(worker.poll(), Some(LaunchProgress::Started)));
+        await_notifications(&wake, 2);
+        let Some(LaunchProgress::Spawned { pid, record_ack }) = worker.poll() else {
+            panic!("the wake for the spawn must find the spawn record");
+        };
+        assert_eq!(pid, 41);
+        assert!(worker.poll().is_none(), "the worker is parked on its custody ack");
+
+        // The ack is the event that releases the worker; completion then wakes.
+        record_ack.try_send(RecordAck::Recorded).expect("ack");
+        await_notifications(&wake, 3);
+        assert!(matches!(
+            worker.poll(),
+            Some(LaunchProgress::Finished { pid: Some(41), result: Ok(()) })
+        ));
+    }
+
+    /// The launch's absolute deadline reaches the rootd charge, so a nested
+    /// call spends only what the transaction has left.
+    #[test]
+    fn the_session_charge_receives_the_launch_deadline_not_a_fresh_budget() {
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        SEEN.store(0, Ordering::SeqCst);
+        let mut calls = calls();
+        calls.charge_session = |_, _, deadline| {
+            SEEN.store(deadline.unwrap_or(u64::MAX), Ordering::SeqCst);
+            Ok(())
+        };
+        let worker = super::start(calls).expect("worker starts");
+        worker
+            .submit(LaunchJob {
+                entry: entry(),
+                qualification_contract: None,
+                session_handle: Some(88),
+                is_ui_server: false,
+                deadline: None,
+                deadline_ns: Some(777_000_000_000),
+                report_started: false,
+            })
+            .expect("accepted");
+        let LaunchProgress::Spawned { record_ack, .. } = wait_for_progress(&worker) else {
+            panic!("spawned first");
+        };
+        record_ack.try_send(RecordAck::Recorded).expect("ack");
+        assert!(matches!(
+            wait_for_progress(&worker),
+            LaunchProgress::Finished { result: Ok(()), .. }
+        ));
+        assert_eq!(SEEN.load(Ordering::SeqCst), 777_000_000_000);
+    }
+
     #[test]
     fn refused_session_admission_retires_the_recorded_child_without_activation() {
         static RETIRED: AtomicI32 = AtomicI32::new(0);
         RETIRED.store(0, Ordering::SeqCst);
         let mut calls = calls();
-        calls.charge_session = |token, pid| {
+        calls.charge_session = |token, pid, _| {
             assert_eq!((token, pid), (99, 41));
             Err(libc::ENOSPC)
         };

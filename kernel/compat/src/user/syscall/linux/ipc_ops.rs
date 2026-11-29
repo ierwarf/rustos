@@ -236,6 +236,7 @@ pub(super) fn is_linux_rustos_ipc_syscall(syscall_number: u64) -> bool {
         syscall_number,
         linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE
             | linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE_WITH_LIMITS
+            | linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY
             | linux_abi::SYS_RUSTOS_IPC_CALL
             | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_CALL
             | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_RECV
@@ -290,6 +291,7 @@ pub(super) fn dispatch_linux_rustos_ipc_syscall(frame: &mut SyscallFrame) -> u64
         | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY => registers::dispatch(frame),
         linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE => syscall_linux_rustos_ipc_endpoint_create(),
         linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE_WITH_LIMITS => syscall_linux_rustos_ipc_endpoint_create_with_limits(frame.rdi, frame.rsi),
+        linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY => syscall_linux_rustos_ipc_endpoint_notify(frame.rdi),
         linux_abi::SYS_RUSTOS_IPC_CALL => {
             ipc_trace!(
                 "ipc dispatch call: rdi={} rsi={:#x} rdx={} r10={:#x} r8={:#x}",
@@ -905,6 +907,30 @@ pub(super) fn syscall_linux_rustos_ipc_endpoint_create() -> u64 {
     )
 }
 
+/// Latches a coalescing notification on an endpoint the caller's process owns
+/// and wakes its parked receivers. It never blocks, creates no reply and reads
+/// no user memory; a bounded receive consumes it as an early `EAGAIN`.
+fn syscall_linux_rustos_ipc_endpoint_notify(endpoint: u64) -> u64 {
+    linux_unit_result((|| {
+        let process_id = multitask::current_user_process_id().ok_or(LINUX_EINVAL)?;
+        let wake = kernel_ipc_runtime::api::endpoint::notify_endpoint(
+            KernelEndpointHandle::from_raw(endpoint),
+            process_id,
+        )
+        .map_err(ipc_error_to_linux_errno)?;
+        let mut woke = false;
+        for task_id in wake.receivers() {
+            // A receiver that is not yet committed to blocking withdraws its arm
+            // here and re-reads the latch; one already woken is a no-op.
+            woke |= multitask::wake_task(*task_id);
+        }
+        if woke {
+            multitask::request_deferred_reschedule();
+        }
+        Ok(())
+    })())
+}
+
 fn syscall_linux_rustos_ipc_endpoint_create_with_limits(bytes: u64, handles: u64) -> u64 {
     linux_result((|| {
         let (bytes, handles) = (
@@ -1376,7 +1402,7 @@ fn finish_ipc_call_response(
                 2
             };
             usermem::write_current_user_bytes_batch(&writes[..count])
-                .map_err(address_space_error_to_linux_errno)?;
+                .map_err(user_pointer_error_to_linux_errno)?;
         } else {
             validate_received_handle_outputs(recv_fds_ptr, recv_fd_count_ptr, reply_handles.len())
                 .inspect_err(|_| drop_transfer_descriptors(reply_handles))?;
@@ -1395,7 +1421,7 @@ fn finish_ipc_call_response(
                         3
                     };
                     usermem::write_current_user_bytes_batch(&writes[..write_count])
-                        .map_err(address_space_error_to_linux_errno)
+                        .map_err(user_pointer_error_to_linux_errno)
                 })
             {
                 drop_transfer_descriptors(reply_handles);
@@ -1523,7 +1549,7 @@ fn syscall_linux_rustos_ipc_call_with_timeout(
                 &retained_mm,
                 &[(reply_ptr, declared_reply_capacity)],
             )
-            .map_err(address_space_error_to_linux_errno)?;
+            .map_err(user_pointer_error_to_linux_errno)?;
         }
         ipc_trace!(
             "ipc call copied: endpoint={} request_len={}",
@@ -1617,7 +1643,7 @@ fn try_fast_ipc_call(
         declared_capacity,
     ) {
         note_fast_ipc(IpcFastCounter::CallerMmRejected);
-        return Err(address_space_error_to_linux_errno(error));
+        return Err(user_pointer_error_to_linux_errno(error));
     }
     let request: &[u8] = request;
     let Some(response) =
@@ -1637,7 +1663,7 @@ fn try_fast_ipc_call(
     };
     if response.len != 0 {
         usermem::write_retained_user_bytes(retained_mm, reply_ptr, response.data())
-            .map_err(address_space_error_to_linux_errno)?;
+            .map_err(user_pointer_error_to_linux_errno)?;
     }
     Ok(Some(response.len))
 }
@@ -2099,7 +2125,7 @@ pub(super) fn read_retained_user_struct_as<T: Copy + Default>(
 ) -> LinuxResult<T> {
     usermem::with_retained_user_access(retained, |user| user.read_struct::<T>(ptr))
         .map_err(address_space_error_to_linux_errno)?
-        .map_err(address_space_error_to_linux_errno)
+        .map_err(user_pointer_error_to_linux_errno)
 }
 
 pub(super) fn syscall_linux_rustos_ipc_recv(
@@ -2329,7 +2355,7 @@ fn prepare_recv_buffers(
         2
     };
     usermem::validate_retained_user_write_buffers(&retained_mm, &buffers[..count])
-        .map_err(address_space_error_to_linux_errno)?;
+        .map_err(user_pointer_error_to_linux_errno)?;
     Ok((endpoint, task_id, process_id, request_capacity, retained_mm))
 }
 
@@ -2435,13 +2461,25 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
             continue;
         }
         let may_wait = deadline_tick.is_none_or(|deadline| crate::arch::rtc::ticks() < deadline);
-        let received = kernel_ipc_runtime::api::endpoint::receive_or_wait_inline_payload::<N>(
-            endpoint,
-            task_id,
-            request_capacity,
-            destination.handle_capacity(),
-            may_wait,
-        );
+        // Only a bounded receive can be ended early by an owner notification;
+        // an unbounded one has no caller prepared for an `EAGAIN`.
+        let received = if deadline_tick.is_some() {
+            kernel_ipc_runtime::api::endpoint::receive_or_wait_notifiable_inline_payload::<N>(
+                endpoint,
+                task_id,
+                request_capacity,
+                destination.handle_capacity(),
+                may_wait,
+            )
+        } else {
+            kernel_ipc_runtime::api::endpoint::receive_or_wait_inline_payload::<N>(
+                endpoint,
+                task_id,
+                request_capacity,
+                destination.handle_capacity(),
+                may_wait,
+            )
+        };
         if !matches!(&received, Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Waiting)) {
             let _ = multitask::cancel_block_current_task();
         }
@@ -2578,7 +2616,7 @@ fn write_fast_endpoint_request_with_sender<const N: usize>(
             (sender_tid_ptr, &tid),
         ],
     )
-    .map_err(address_space_error_to_linux_errno)?;
+    .map_err(user_pointer_error_to_linux_errno)?;
     Ok(received.request_len)
 }
 
@@ -2815,7 +2853,7 @@ fn syscall_linux_rustos_ipc_call_with_handles_timeout(args_ptr: u64, timeout_ms:
             (args.recv_fds_ptr, recv_fd_capacity * size_of::<i32>()),
         ];
         usermem::validate_retained_user_write_buffers(&retained_mm, &output_buffers)
-            .map_err(address_space_error_to_linux_errno)?;
+            .map_err(user_pointer_error_to_linux_errno)?;
         // Reject incompatible attachments before exporting descriptors. The
         // runtime enqueue enforces the same immutable bound for kernel producers.
         let endpoint = KernelEndpointHandle::from_raw(args.endpoint);
@@ -3034,20 +3072,17 @@ pub(super) fn call_linux_syscall_endpoint(request: &[u8]) -> Result<Vec<u8>, i64
         SERVICE_IPC_TIMEOUT_MS,
         phase_mark(),
     )?;
-    let reply_ticks = crate::arch::rtc::ticks();
-    let send_ticks = reply_ticks;
-    log_slow_ipc_call(
-        "linux-syscall",
-        endpoint.raw(),
-        start_ticks,
-        start_ticks,
-        start_ticks,
-        send_ticks,
-        reply_ticks,
-        reply_ticks,
-        request.len(),
-        response.len(),
-    );
+    let total_ms = ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks());
+    maybe_log_slow_ipc(total_ms, || {
+        // The queued helper includes the wait; no send-only stamp is
+        // available here. Report the measured round trip, not a fake phase.
+        let pid = multitask::current_user_process_id().unwrap_or(0);
+        let tid = multitask::current_task_id().unwrap_or(0);
+        debug::println_serialized(format_args!(
+            "ipc slow linux-syscall: endpoint={} total_ms={} phase=roundtrip pid={} tid={} request_len={} response_len={}",
+            endpoint.raw(), total_ms, pid, tid, request.len(), response.len(),
+        ));
+    });
     Ok(response.into_vec())
 }
 
@@ -3189,8 +3224,34 @@ fn call_service_endpoint_with_timeout(
     timeout_ms: u64,
     log_slow: bool,
 ) -> Result<Vec<u8>, i64> {
+    call_service_endpoint_with_authority(
+        service_id,
+        request,
+        timeout_ms,
+        ReplyAuthority::service_default(service_id),
+        log_slow,
+    )
+}
+
+/// One service call whose reply authority the call site chose. `Detachable`
+/// forces the queued transport, so the service may answer from any thread of
+/// its process (an executor that took the request off the receive loop).
+pub(super) fn call_service_endpoint_with_authority(
+    service_id: u64,
+    request: &[u8],
+    timeout_ms: u64,
+    authority: ReplyAuthority,
+    log_slow: bool,
+) -> Result<Vec<u8>, i64> {
     let endpoint = service_endpoint(service_id).ok_or(LINUX_ENOSYS)?;
-    call_bound_service_endpoint_with_timeout(service_id, endpoint, request, timeout_ms, log_slow)
+    call_bound_service_endpoint_with_timeout(
+        service_id,
+        endpoint,
+        request,
+        timeout_ms,
+        authority,
+        log_slow,
+    )
 }
 
 /// Reconcile an object only with the exact provider incarnation that owned it.
@@ -3220,6 +3281,7 @@ pub(super) fn call_service_endpoint_at_epoch_with_deadline(
         endpoint,
         request,
         class.cap_timeout_ms(timeout_ms),
+        ReplyAuthority::service_default(service_id),
         true,
     )
 }
@@ -3229,6 +3291,7 @@ fn call_bound_service_endpoint_with_timeout(
     endpoint: KernelEndpointHandle,
     request: &[u8],
     timeout_ms: u64,
+    authority: ReplyAuthority,
     log_slow: bool,
 ) -> Result<Vec<u8>, i64> {
     let start_ticks = log_slow.then(crate::arch::rtc::ticks);
@@ -3236,7 +3299,7 @@ fn call_bound_service_endpoint_with_timeout(
     // neither the rendezvous attempt nor its queued fallback renews it.
     let reply_deadline = service_reply_deadline_tick_for_service(service_id, request, timeout_ms);
     if let Some(response) =
-        try_service_rendezvous_call(service_id, endpoint, request, reply_deadline, timeout_ms)?
+        try_service_rendezvous_call(authority, endpoint, request, reply_deadline, timeout_ms)?
     {
         if let Some(start) = start_ticks {
             let reply_ticks = crate::arch::rtc::ticks();
@@ -3280,6 +3343,40 @@ fn call_bound_service_endpoint_with_timeout(
         );
     }
     Ok(response)
+}
+
+/// Who may complete the reply of one service call, chosen at the call site.
+///
+/// A rendezvous (direct-switch) frame is pinned to the exact receiving task, so
+/// only a request the receiver answers on that same thread may use it. The
+/// queued transport lets any thread of the receiving process reply, and a
+/// caller timeout cancels the reply capability so a late reply fails typed.
+/// The choice is per call: one service answers SHORT operations on the receive
+/// thread and hands SLOW operations to executors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReplyAuthority {
+    /// The receiving thread replies. Eligible for the rendezvous transport.
+    ReceiveThread,
+    /// Any thread of the service process may reply. Never uses the rendezvous
+    /// transport, so the receiver can hand the reply capability to a worker.
+    Detachable,
+}
+
+impl ReplyAuthority {
+    /// Authority for a call site that did not choose: the service's audited
+    /// receive-loop discipline. A service not on the list keeps the queued
+    /// transport.
+    pub(super) const fn service_default(service_id: u64) -> Self {
+        if service_replies_on_receive_thread(service_id) {
+            Self::ReceiveThread
+        } else {
+            Self::Detachable
+        }
+    }
+
+    pub(super) const fn admits_rendezvous(self) -> bool {
+        matches!(self, Self::ReceiveThread)
+    }
 }
 
 /// Services whose receive loops reply from the thread that received the
@@ -3329,13 +3426,13 @@ const fn service_rendezvous_shape_admits(
 /// response capacity is that maximum rather than a per-service guess; a larger
 /// reply would have been refused by the queued transport as well.
 fn try_service_rendezvous_call(
-    service_id: u64,
+    authority: ReplyAuthority,
     endpoint: KernelEndpointHandle,
     request: &[u8],
     deadline_tick: u64,
     timeout_ms: u64,
 ) -> Result<Option<Vec<u8>>, i64> {
-    if !service_replies_on_receive_thread(service_id) {
+    if !authority.admits_rendezvous() {
         return Ok(None);
     }
     if !service_rendezvous_shape_admits(
@@ -4451,7 +4548,7 @@ fn copy_payload_from_user(
     } else {
         kernel_ipc_runtime::api::EndpointPayload::from_vec(
             usermem::copy_from_current_user_to_vec(user_ptr, len)
-                .map_err(address_space_error_to_linux_errno)?,
+                .map_err(user_pointer_error_to_linux_errno)?,
         )
     };
     let _ = charge_phase(IpcCallPhase::CopyAlloc, alloc_mark);
@@ -4467,7 +4564,7 @@ fn copy_request_from_user(user_ptr: u64, user_len: u64) -> Result<Vec<u8>, i64> 
     // staging copy. The charge keeps its historical phase name (allocation).
     let alloc_mark = phase_mark();
     let bytes = usermem::copy_from_current_user_to_vec(user_ptr, len)
-        .map_err(address_space_error_to_linux_errno);
+        .map_err(user_pointer_error_to_linux_errno);
     let _ = charge_phase(IpcCallPhase::CopyAlloc, alloc_mark);
     bytes
 }

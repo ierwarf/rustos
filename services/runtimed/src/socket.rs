@@ -22,7 +22,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::runtime_transactions::Outcome;
@@ -30,28 +30,33 @@ use runtime_control::protocol::{MAX_TRANSACTION_LIFETIME_NS, REQUEST_FLAG_QUERY}
 use runtime_control::RuntimeRunningProgram;
 use rustos_user_abi::syscall::IPC_SERVICE_UISERVER;
 
+use super::classes::SOCKET_REQUEST_BUDGET;
+use super::turn::{drain_budgeted, Served};
 use super::{
     boot_line, op_carries_program_payload, running_programs_digest, LAUNCH_TARGET_NEW_SESSION,
-    MAX_LAUNCH_RETRY_BACKOFF, MAX_PENDING_RUNTIME_CLIENTS, MAX_POLICY_LAUNCH_ATTEMPTS_PER_TICK,
-    MAX_RUNTIME_CLIENTS_PER_TICK, MAX_RUNTIME_PROGRAMS, MAX_RUNTIME_WATCHERS, OP_NOTIFY_READY,
+    MAX_LAUNCH_RETRY_BACKOFF, MAX_POLICY_LAUNCH_ATTEMPTS_PER_TICK, MAX_RUNTIME_PROGRAMS, MAX_RUNTIME_WATCHERS, OP_NOTIFY_READY,
     OP_REQUEST_LAUNCH_PATH, OP_REQUEST_TERMINATE, OP_SNAPSHOT_RUNNING_PROGRAMS,
     OP_WATCH_RUNNING_PROGRAMS, PROTOCOL_VERSION, READY_COMPONENT_UI_SERVER, RETRY_BACKOFF,
     RUNTIME_WATCH_MAX_WAIT_MS, SERVICE_REQUEST_TIMEOUT, STORAGE_NOT_READY_RETRY_BACKOFF,
-    TERMINATE_TARGET_PID, TERMINATE_TARGET_SESSION, UI_SERVER_EXEC_PATH,
+    UI_SERVER_EXEC_PATH,
 };
 use super::{BrokerState, LaunchEntry, RuntimeRequest, RuntimeResponse};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RuntimePeerCredentials {
-    pid: i32,
+pub(super) struct RuntimePeerCredentials {
+    pub(super) pid: i32,
 }
 
-struct PendingRuntimeClient {
-    stream: UnixStream,
-    peer: RuntimePeerCredentials,
-    request: RuntimeRequest,
-    bytes_read: usize,
-    deadline: Instant,
+/// A connection with its request frame, as the ingress thread builds it and the
+/// broker loop consumes it. `permit` is the class slot the request occupies
+/// while it waits for and is served by the broker; dropping the client frees it.
+pub(super) struct PendingRuntimeClient {
+    pub(super) stream: UnixStream,
+    pub(super) peer: RuntimePeerCredentials,
+    pub(super) request: RuntimeRequest,
+    pub(super) bytes_read: usize,
+    pub(super) deadline: Instant,
+    pub(super) permit: Option<rustos_svc_runtime::admission::Permit<'static>>,
 }
 
 /// A watch whose reply is deliberately owed rather than sent.
@@ -68,130 +73,45 @@ struct RuntimeWatchClient {
     deadline: Instant,
 }
 
-/// A connection the acceptor thread has accepted and authenticated at the
-/// kernel level (peer credentials), not yet read from.
-struct AcceptedClient {
-    stream: UnixStream,
-    peer: RuntimePeerCredentials,
-    accepted_at: Instant,
-}
-
 pub(super) struct RuntimeConnections {
-    pending: VecDeque<PendingRuntimeClient>,
     watchers: VecDeque<RuntimeWatchClient>,
     /// Scratch only: rebuilt from live state before each watched pass. Keeping
     /// capacity must never turn an old snapshot into a readiness observation.
     watch_programs: Vec<RuntimeRunningProgram>,
-    /// Connections handed over by the acceptor thread. The broker thread never
-    /// calls `accept4`/`SO_PEERCRED` itself. The bounded hand-off separates
-    /// listener admission from the loop that also drains the session endpoint;
-    /// accepted AF_UNIX streams use the kernel-local transport.
-    accepted: Receiver<AcceptedClient>,
-    acceptor_stop_reported: bool,
+    /// Complete requests handed over by the ingress thread. The broker never
+    /// accepts, never reads a partial frame and never waits on a client: a
+    /// request appears here only when it is whole, already authenticated at
+    /// the kernel level (peer credentials) and already holding its class slot.
+    ready: Receiver<PendingRuntimeClient>,
+    ingress_stop_reported: bool,
 }
 
 impl RuntimeConnections {
-    /// Move the listener onto its own acceptor thread and return the broker's
-    /// side of the hand-off. The queue is bounded, so a slow broker applies
-    /// back-pressure to the listener backlog instead of pinning descriptors.
-    pub(super) fn with_acceptor(listener: UnixListener) -> Result<Self, i32> {
-        let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_RUNTIME_CLIENTS);
-        std::thread::Builder::new()
-            .name(String::from("runtimed-accept"))
-            .spawn(move || accept_loop(&listener, |client| sender.send(client).is_ok()))
-            .map_err(|err| err.raw_os_error().unwrap_or(libc::EAGAIN))?;
-        Ok(Self::from_receiver(receiver))
+    /// Move the listener onto the ingress thread and return the broker's side
+    /// of the hand-over. Per-class limits bound the queue, so a flood is
+    /// refused with `EBUSY` before it reaches this loop.
+    pub(super) fn with_ingress(listener: UnixListener) -> Result<Self, i32> {
+        let ready = super::ingress::start(
+            listener,
+            &super::classes::LIMITS,
+            super::wake::handle(),
+            SERVICE_REQUEST_TIMEOUT,
+        )?;
+        Ok(Self::from_receiver(ready))
     }
 
-    fn from_receiver(accepted: Receiver<AcceptedClient>) -> Self {
+    fn from_receiver(ready: Receiver<PendingRuntimeClient>) -> Self {
         Self {
-            pending: VecDeque::with_capacity(MAX_PENDING_RUNTIME_CLIENTS),
             watchers: VecDeque::with_capacity(MAX_RUNTIME_WATCHERS),
             watch_programs: Vec::new(),
-            accepted,
-            acceptor_stop_reported: false,
-        }
-    }
-}
-
-/// Pause after a failed accept or listener wait so a persistent fault cannot
-/// become a hot loop. An idle listener is waited on with `poll`, never probed.
-const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
-
-/// Block until the listener has a connection to accept. Readiness-driven so an
-/// idle control socket costs no wakeups (the previous 10 ms probe issued ~100
-/// `accept4` calls per second for the lifetime of the service).
-fn wait_listener_readable(listener: &UnixListener) -> std::io::Result<()> {
-    let mut pollfd = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: `pollfd` is a live local and the count passed is exactly one
-        // entry; a negative timeout blocks until readiness or a signal.
-        let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
-        if ready > 0 {
-            return Ok(());
-        }
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
-    }
-}
-
-/// Accept until `deliver` reports the broker is gone. Never exits on an
-/// accept error: the control socket must outlive transient listener failures.
-fn accept_loop(listener: &UnixListener, mut deliver: impl FnMut(AcceptedClient) -> bool) {
-    let mut consecutive_errors = 0_u32;
-    loop {
-        match accept_runtime_client(listener) {
-            Ok((stream, peer)) => {
-                consecutive_errors = 0;
-                let client = AcceptedClient {
-                    stream,
-                    peer,
-                    accepted_at: Instant::now(),
-                };
-                if !deliver(client) {
-                    return;
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                if let Err(err) = wait_listener_readable(listener) {
-                    observability_client::error!(
-                        "runtimed",
-                        service,
-                        "listener wait failed: errno={}",
-                        super::util::io_errno(err)
-                    );
-                    std::thread::sleep(ACCEPT_ERROR_BACKOFF);
-                }
-            }
-            Err(err) => {
-                // Log the first failure of a run, then every 64th, so a
-                // persistent fault is visible without flooding the console.
-                if consecutive_errors % 64 == 0 {
-                    observability_client::error!(
-                        "runtimed",
-                        service,
-                        "accept failed: errno={} consecutive={}",
-                        super::util::io_errno(err),
-                        consecutive_errors + 1
-                    );
-                }
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                std::thread::sleep(ACCEPT_ERROR_BACKOFF);
-            }
+            ready,
+            ingress_stop_reported: false,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RequestReadProgress {
+pub(super) enum RequestReadProgress {
     Pending,
     Complete,
 }
@@ -303,121 +223,108 @@ fn bind_timing(stage: &str, started_at: Instant) {
     );
 }
 
-/// Adopt connections the acceptor thread has queued, then make progress on the
-/// ones already pending. Never performs a socket-creation or accept syscall, so
-/// its cost is bounded by the (nonblocking) reads of clients already admitted.
+/// Serve the complete requests the ingress thread has handed over, at most
+/// [`SOCKET_REQUEST_BUDGET`] per loop turn.
+///
+/// Never accepts, reads a partial frame or waits on a peer, so its cost is the
+/// dispatch of requests that are already whole. The budget is what keeps a
+/// socket burst from starving the session endpoint and worker completions:
+/// when it is spent the turn reports `more`, the loop takes another turn
+/// without parking, and the other sources get their share in between.
 pub(super) fn service_listener(
     connections: &mut RuntimeConnections,
     state: &mut BrokerState,
-) -> bool {
-    let mut did_work = service_pending_clients(connections, state);
-    for _ in 0..MAX_RUNTIME_CLIENTS_PER_TICK {
-        if connections.pending.len() >= MAX_PENDING_RUNTIME_CLIENTS {
-            break;
+) -> Served {
+    // While the signed launch catalog is the next thing the loop owes, serve
+    // one request per turn so a background snapshot client cannot delay the
+    // first desktop launch after the catalog-ready transition.
+    let budget = if state.ui_ready && !state.launch_catalog_loaded {
+        1
+    } else {
+        SOCKET_REQUEST_BUDGET
+    };
+    let RuntimeConnections {
+        ready,
+        watchers,
+        ingress_stop_reported,
+        ..
+    } = connections;
+    drain_budgeted(budget, || match ready.try_recv() {
+        Ok(client) => {
+            serve_ready_client(client, state, watchers);
+            true
         }
-        match connections.accepted.try_recv() {
-            Ok(accepted) => {
-                did_work = true;
-                connections.pending.push_back(PendingRuntimeClient {
-                    stream: accepted.stream,
-                    peer: accepted.peer,
-                    request: RuntimeRequest::default(),
-                    bytes_read: 0,
-                    // The request clock starts when the peer connected, not
-                    // when this pass got around to it.
-                    deadline: accepted.accepted_at + SERVICE_REQUEST_TIMEOUT,
-                });
-                if state.ui_ready && !state.launch_catalog_loaded {
-                    break;
-                }
+        Err(TryRecvError::Empty) => false,
+        Err(TryRecvError::Disconnected) => {
+            // The ingress thread ended, so the control socket is dead.
+            // Say so once rather than pretend it is idle.
+            if !*ingress_stop_reported {
+                *ingress_stop_reported = true;
+                observability_client::error!(
+                    "runtimed",
+                    service,
+                    "control socket ingress stopped"
+                );
             }
-            Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => {
-                // The acceptor thread ended, so the control socket is dead.
-                // Say so once per pass rather than pretend it is idle.
-                if !connections.acceptor_stop_reported {
-                    connections.acceptor_stop_reported = true;
-                    observability_client::error!(
-                        "runtimed",
-                        service,
-                        "control socket acceptor stopped"
-                    );
-                }
-                break;
-            }
+            false
         }
-    }
-    did_work
+    })
 }
 
-fn service_pending_clients(connections: &mut RuntimeConnections, state: &mut BrokerState) -> bool {
-    let mut did_work = false;
-    let service_count = connections.pending.len().min(MAX_RUNTIME_CLIENTS_PER_TICK);
-    for _ in 0..service_count {
-        let Some(mut client) = connections.pending.pop_front() else {
-            break;
-        };
-        if Instant::now() >= client.deadline {
-            write_runtime_error(&mut client.stream, libc::ETIMEDOUT);
-            did_work = true;
-            continue;
+/// Dispatch one complete request. The client's class permit is released when
+/// it drops at the end of this call (a parked watch keeps only its stream, and
+/// is bounded separately by `MAX_RUNTIME_WATCHERS`).
+fn serve_ready_client(
+    mut client: PendingRuntimeClient,
+    state: &mut BrokerState,
+    watchers: &mut VecDeque<RuntimeWatchClient>,
+) {
+    if Instant::now() >= client.deadline {
+        write_runtime_error(&mut client.stream, libc::ETIMEDOUT);
+        return;
+    }
+    if let Err(err) = admit_request(&client.request, client.peer, state) {
+        write_runtime_error(&mut client.stream, err);
+        return;
+    }
+    let anchor = Instant::now();
+    let now_ns = match runtime_control::monotonic_nanos() {
+        Ok(now) => now,
+        Err(err) => {
+            write_runtime_error(&mut client.stream, err);
+            return;
         }
-        match read_request_progress(&mut client) {
-            Ok(RequestReadProgress::Pending) => {
-                connections.pending.push_back(client);
-            }
-            Ok(RequestReadProgress::Complete) => {
-                did_work = true;
-                if let Err(err) = admit_request(&client.request, client.peer, state) {
-                    write_runtime_error(&mut client.stream, err);
-                    continue;
-                }
-                let anchor = Instant::now();
-                let now_ns = match runtime_control::monotonic_nanos() {
-                    Ok(now) => now,
-                    Err(err) => {
-                        write_runtime_error(&mut client.stream, err);
-                        continue;
-                    }
-                };
-                if client.request.deadline_ns <= now_ns
-                    || client.request.deadline_ns - now_ns > MAX_TRANSACTION_LIFETIME_NS
-                {
-                    write_runtime_error(&mut client.stream, libc::ETIMEDOUT);
-                    continue;
-                }
-                let remaining = Duration::from_nanos(client.request.deadline_ns - now_ns);
-                client.deadline = client.deadline.min(anchor + remaining);
-                if matches!(
-                    client.request.op,
-                    OP_REQUEST_LAUNCH_PATH | OP_REQUEST_TERMINATE
-                ) {
-                    service_mutation(&mut client, state, now_ns);
-                    continue;
-                }
-                if client.request.op == OP_WATCH_RUNNING_PROGRAMS {
-                    begin_running_program_watch(client, state, &mut connections.watchers);
-                    continue;
-                }
-                if let Err((err, response_started)) =
-                    dispatch_request(&mut client.stream, client.request, state)
-                {
-                    // A nonblocking write_all can send a *prefix* before it
-                    // fails with EAGAIN. Appending another error frame would
-                    // corrupt the response stream. Only pre-write rejections
-                    // are allowed to transmit a fresh terminal error.
-                    if !response_started {
-                        write_runtime_error(&mut client.stream, err);
-                    }
-                }
-            }
-            Err(err) => {
-                did_work = true;
-                write_runtime_error(&mut client.stream, err);
-            }
+    };
+    if client.request.deadline_ns <= now_ns
+        || client.request.deadline_ns - now_ns > MAX_TRANSACTION_LIFETIME_NS
+    {
+        write_runtime_error(&mut client.stream, libc::ETIMEDOUT);
+        return;
+    }
+    let remaining = Duration::from_nanos(client.request.deadline_ns - now_ns);
+    client.deadline = client.deadline.min(anchor + remaining);
+    if matches!(
+        client.request.op,
+        OP_REQUEST_LAUNCH_PATH | OP_REQUEST_TERMINATE
+    ) {
+        service_mutation(&mut client, state, now_ns);
+        return;
+    }
+    if client.request.op == OP_WATCH_RUNNING_PROGRAMS {
+        begin_running_program_watch(client, state, watchers);
+        return;
+    }
+    if let Err((err, response_started)) =
+        dispatch_request(&mut client.stream, client.request, state)
+    {
+        // A nonblocking write_all can send a *prefix* before it
+        // fails with EAGAIN. Appending another error frame would
+        // corrupt the response stream. Only pre-write rejections
+        // are allowed to transmit a fresh terminal error.
+        if !response_started {
+            write_runtime_error(&mut client.stream, err);
         }
     }
-    did_work
 }
 
 /// Retain a watch whose answer is not yet true, or answer it now.
@@ -500,7 +407,7 @@ pub(super) fn service_running_program_watchers(
     answered
 }
 
-fn read_request_progress(client: &mut PendingRuntimeClient) -> Result<RequestReadProgress, i32> {
+pub(super) fn read_request_progress(client: &mut PendingRuntimeClient) -> Result<RequestReadProgress, i32> {
     let request_bytes = super::util::as_bytes_mut(&mut client.request);
     while client.bytes_read < request_bytes.len() {
         if Instant::now() >= client.deadline {
@@ -522,7 +429,7 @@ fn read_request_progress(client: &mut PendingRuntimeClient) -> Result<RequestRea
     Ok(RequestReadProgress::Complete)
 }
 
-fn write_runtime_error(stream: &mut UnixStream, err: i32) {
+pub(super) fn write_runtime_error(stream: &mut UnixStream, err: i32) {
     let _ = super::util::write_response(
         stream,
         RuntimeResponse {
@@ -534,7 +441,7 @@ fn write_runtime_error(stream: &mut UnixStream, err: i32) {
     );
 }
 
-fn accept_runtime_client(
+pub(super) fn accept_runtime_client(
     listener: &UnixListener,
 ) -> std::io::Result<(UnixStream, RuntimePeerCredentials)> {
     // SAFETY: null address pointers are the documented form of `accept4` when the peer
@@ -768,11 +675,19 @@ fn service_mutation(client: &mut PendingRuntimeClient, state: &mut BrokerState, 
                     effective_ns.min(request.transaction_deadline_ns),
                 )
             } else {
-                let deadline = client.deadline.min(transaction_deadline);
-                terminate_request(state, request, deadline)
+                // Admission only: the kills run on the terminate worker and
+                // `terminate_worker::service` finishes this record.
+                let deadline = transaction_deadline;
+                super::terminate_worker::begin(
+                    state,
+                    key,
+                    request.target_kind,
+                    request.target_value,
+                    deadline,
+                )
             }
         });
-        if request.op == OP_REQUEST_TERMINATE || result.is_err() {
+        if result.is_err() {
             outcome = match result {
                 Err(libc::EOWNERDEAD) => Outcome::Unknown,
                 result => Outcome::Finished(result),
@@ -842,80 +757,6 @@ fn begin_rpc_launch(
         deadline,
         deadline_ns.min(request.transaction_deadline_ns),
     )
-}
-
-fn terminate_request(
-    state: &mut BrokerState,
-    request: RuntimeRequest,
-    deadline: Instant,
-) -> Result<(), i32> {
-    if Instant::now() >= deadline {
-        return Err(libc::ETIMEDOUT);
-    }
-    let mut terminated = false;
-    match request.target_kind {
-        TERMINATE_TARGET_PID => {
-            let pid = i32::try_from(request.target_value).map_err(|_| libc::EINVAL)?;
-            // Runtime policy owns only the programs it launched. A pid it does
-            // not track (service, reused pid) is never a kill target.
-            if !state.running.contains_key(&pid) {
-                return Err(libc::ESRCH);
-            }
-            super::spawn::terminate_pid(pid).map_err(|_| libc::EOWNERDEAD)?;
-            terminated = true;
-        }
-        TERMINATE_TARGET_SESSION => {
-            if request.target_value == 0 {
-                return Err(libc::EINVAL);
-            }
-            let pids = state
-                .running
-                .values()
-                .filter(|program| program.session_handle == request.target_value)
-                .map(|program| program.pid)
-                .collect::<Vec<_>>();
-            for pid in pids {
-                if Instant::now() >= deadline {
-                    return Err(if terminated {
-                        libc::EOWNERDEAD
-                    } else {
-                        libc::ETIMEDOUT
-                    });
-                }
-                match super::spawn::terminate_pid(pid) {
-                    Ok(()) => terminated = true,
-                    Err(err) if err == libc::ESRCH => {
-                        if let Some(process) = super::session::remove_running_process(state, pid) {
-                            // Removing the record prevents the reaper from
-                            // refunding it later; settle its session now.
-                            super::spawn::release_failed_session(
-                                state,
-                                Some(process.session_handle),
-                            );
-                        }
-                    }
-                    Err(_) => return Err(libc::EOWNERDEAD),
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(if terminated {
-                    libc::EOWNERDEAD
-                } else {
-                    libc::ETIMEDOUT
-                });
-            }
-            state.session_runtime.remove_session(request.target_value);
-            super::session::clear_focused_session_if(state, request.target_value);
-            terminated = true;
-        }
-        _ => return Err(libc::EOPNOTSUPP),
-    }
-
-    if !terminated {
-        return Err(libc::ESRCH);
-    }
-
-    Ok(())
 }
 
 fn handle_ready(
@@ -1135,13 +976,13 @@ fn last_errno() -> i32 {
 mod tests {
     use std::collections::VecDeque;
     use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
     use super::{
         bind_listener, dispatch_request, handle_ready, launch_may_precede_ui_ready,
         launch_retry_backoff, read_request_progress, runtime_request_role_authorized,
-        AcceptedClient, PendingRuntimeClient, RequestReadProgress, RuntimeConnections,
+        PendingRuntimeClient, RequestReadProgress, RuntimeConnections,
         RuntimePeerCredentials, OP_NOTIFY_READY, OP_REQUEST_LAUNCH_PATH, OP_REQUEST_TERMINATE,
         OP_SNAPSHOT_RUNNING_PROGRAMS, OP_WATCH_RUNNING_PROGRAMS,
     };
@@ -1150,7 +991,7 @@ mod tests {
     };
     use crate::{
         BrokerState, LaunchEntry, RunningProcess, RuntimeRequest, RuntimeResponse,
-        DEFAULT_USER_TASK_WEIGHT_MICROS, MAX_LAUNCH_RETRY_BACKOFF, MAX_PENDING_RUNTIME_CLIENTS,
+        DEFAULT_USER_TASK_WEIGHT_MICROS, MAX_LAUNCH_RETRY_BACKOFF,
         PROTOCOL_VERSION, READY_COMPONENT_UI_SERVER, RETRY_BACKOFF, SERVICE_REQUEST_TIMEOUT,
         STORAGE_NOT_READY_RETRY_BACKOFF, UI_SERVER_EXEC_PATH,
     };
@@ -1209,6 +1050,7 @@ mod tests {
             request,
             bytes_read: 0,
             deadline: Instant::now() + Duration::from_secs(1),
+            permit: None,
         };
         super::service_mutation(&mut client, &mut state, now);
         let (_, outcome, fresh) = state
@@ -1236,7 +1078,7 @@ mod tests {
                     );
                     Err(libc::ENOENT)
                 },
-                charge_session: |_, _| Ok(()),
+                charge_session: |_, _, _| Ok(()),
                 report_lease: |_, _, _| Ok(()),
                 bind_and_activate: |_, _, _| Ok(()),
                 await_endpoint: |_, _| Ok(()),
@@ -1282,6 +1124,7 @@ mod tests {
             request,
             bytes_read: 0,
             deadline: Instant::now() + Duration::from_secs(5),
+            permit: None,
         };
         super::service_mutation(&mut client, &mut state, now);
         drop(client);
@@ -1334,24 +1177,6 @@ mod tests {
             ),
             "write failure must never trigger a second reply frame",
         );
-    }
-
-    #[test]
-    fn vanished_session_process_is_refunded_before_its_reaper_record_is_lost() {
-        let source = include_str!("socket.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        let missing = source
-            .split_once("Err(err) if err == libc::ESRCH => {")
-            .unwrap()
-            .1;
-        let compact: String = missing.chars().filter(|ch| !ch.is_whitespace()).collect();
-        let removed = compact.find("remove_running_process(state,pid)").unwrap();
-        let refunded = compact
-            .find("release_failed_session(state,Some(process.session_handle),)")
-            .unwrap();
-        assert!(removed < refunded);
     }
 
     #[test]
@@ -1417,6 +1242,7 @@ mod tests {
             request: RuntimeRequest::default(),
             bytes_read: 0,
             deadline: Instant::now() + SERVICE_REQUEST_TIMEOUT,
+            permit: None,
         };
 
         assert_eq!(
@@ -1451,6 +1277,7 @@ mod tests {
             },
             bytes_read: 0,
             deadline: Instant::now() + SERVICE_REQUEST_TIMEOUT,
+            permit: None,
         }
     }
 
@@ -1652,121 +1479,109 @@ mod tests {
     }
 
     fn test_connections() -> (
-        std::sync::mpsc::SyncSender<AcceptedClient>,
+        std::sync::mpsc::SyncSender<PendingRuntimeClient>,
         RuntimeConnections,
     ) {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_PENDING_RUNTIME_CLIENTS);
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel(crate::classes::READY_QUEUE_CAPACITY);
         (sender, RuntimeConnections::from_receiver(receiver))
     }
 
-    fn accepted_at(age: Duration) -> (UnixStream, AcceptedClient) {
+    fn leaked_limits() -> &'static crate::classes::ClassLimits {
+        Box::leak(Box::new(crate::classes::ClassLimits::new()))
+    }
+
+    /// A complete request whose client deadline has already lapsed, holding a
+    /// real class slot: the cheapest request the broker can serve (it answers
+    /// `ETIMEDOUT` without touching any service).
+    fn lapsed_ready_client(
+        limits: &'static crate::classes::ClassLimits,
+    ) -> (UnixStream, PendingRuntimeClient) {
         let (peer, server) = UnixStream::pair().expect("socket pair");
-        server.set_nonblocking(true).expect("nonblocking");
+        let permit = limits
+            .queue(crate::classes::RequestClass::Query)
+            .try_acquire()
+            .expect("query slot");
         (
             peer,
-            AcceptedClient {
+            PendingRuntimeClient {
                 stream: server,
                 peer: RuntimePeerCredentials { pid: 1 },
-                accepted_at: Instant::now() - age,
+                request: RuntimeRequest::default(),
+                bytes_read: 0,
+                deadline: Instant::now() - Duration::from_millis(1),
+                permit: Some(permit),
             },
         )
     }
 
+    fn status_of(peer: &mut UnixStream) -> i32 {
+        let mut response = RuntimeResponse::default();
+        peer.read_exact(crate::util::as_bytes_mut(&mut response))
+            .expect("reply frame");
+        response.status
+    }
+
     #[test]
-    fn a_stalled_acceptor_never_holds_up_the_broker_pass() {
-        // The acceptor thread is the one that can sit inside an IPC deadline.
-        // While it has nothing to hand over, the broker pass must return
-        // immediately and report no work, not wait for it.
-        let (_acceptor, mut connections) = test_connections();
+    fn an_empty_hand_over_never_holds_up_the_broker_turn() {
+        // The ingress thread owns every wait. With nothing handed over, the
+        // broker's phase returns at once and reports no work and no backlog.
+        let (_ingress, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut connections = RuntimeConnections::from_receiver(receiver);
         let mut state = BrokerState::default();
         let started = Instant::now();
-        assert!(!super::service_listener(&mut connections, &mut state));
+        assert_eq!(
+            super::service_listener(&mut connections, &mut state),
+            crate::turn::Served::IDLE
+        );
         assert!(started.elapsed() < Duration::from_millis(250));
-        assert!(connections.pending.is_empty());
     }
 
     #[test]
-    fn accepted_clients_are_adopted_and_their_request_clock_starts_at_accept() {
-        let (acceptor, mut connections) = test_connections();
-        let (_peer, client) = accepted_at(Duration::from_secs(2));
-        let accepted_at = client.accepted_at;
-        acceptor.send(client).expect("queue");
+    fn a_served_request_releases_its_class_slot_and_is_answered() {
+        let limits = leaked_limits();
+        let (_ingress, receiver) =
+            std::sync::mpsc::sync_channel(crate::classes::READY_QUEUE_CAPACITY);
+        let mut connections = RuntimeConnections::from_receiver(receiver);
+        let (mut peer, client) = lapsed_ready_client(limits);
+        _ingress.send(client).expect("queue");
+        let class = limits.queue(crate::classes::RequestClass::Query);
+        assert_eq!(class.in_flight(), 1);
         let mut state = BrokerState::default();
-        assert!(super::service_listener(&mut connections, &mut state));
-        let pending = connections.pending.front().expect("adopted");
-        assert_eq!(pending.deadline, accepted_at + SERVICE_REQUEST_TIMEOUT);
-        assert!(
-            pending.deadline < Instant::now() + SERVICE_REQUEST_TIMEOUT,
-            "time spent queued behind a stalled pass counts against the client"
-        );
+        let served = super::service_listener(&mut connections, &mut state);
+        assert!(served.did_work && !served.more);
+        assert_eq!(status_of(&mut peer), -libc::ETIMEDOUT);
+        assert_eq!(class.in_flight(), 0, "serving frees the slot for the next request");
     }
 
     #[test]
-    fn adoption_is_bounded_by_the_pending_queue() {
-        let (acceptor, mut connections) = test_connections();
+    fn a_socket_burst_is_served_in_budgeted_turns_and_requeues() {
+        let limits = leaked_limits();
+        let (ingress, receiver) =
+            std::sync::mpsc::sync_channel(crate::classes::READY_QUEUE_CAPACITY);
+        let mut connections = RuntimeConnections::from_receiver(receiver);
+        let total = crate::classes::SOCKET_REQUEST_BUDGET + 3;
         let mut peers = Vec::new();
-        for _ in 0..MAX_PENDING_RUNTIME_CLIENTS {
-            let (peer, client) = accepted_at(Duration::ZERO);
+        for _ in 0..total {
+            let (peer, client) = lapsed_ready_client(limits);
             peers.push(peer);
-            acceptor.send(client).expect("queue");
+            ingress.send(client).expect("queue");
         }
         let mut state = BrokerState::default();
-        for _ in 0..4 {
-            super::service_listener(&mut connections, &mut state);
-        }
-        assert_eq!(connections.pending.len(), MAX_PENDING_RUNTIME_CLIENTS);
-        let (_peer, extra) = accepted_at(Duration::ZERO);
-        acceptor.send(extra).expect("queued, not adopted");
-        super::service_listener(&mut connections, &mut state);
+        let first = super::service_listener(&mut connections, &mut state);
+        assert_eq!(first, crate::turn::Served { did_work: true, more: true });
+        let answered = peers.iter().filter(|peer| peer_has_reply(peer)).count();
         assert_eq!(
-            connections.pending.len(),
-            MAX_PENDING_RUNTIME_CLIENTS,
-            "a full pending queue leaves the rest with the acceptor"
+            answered,
+            crate::classes::SOCKET_REQUEST_BUDGET,
+            "one turn serves exactly its budget, so the other sources get their share"
         );
-    }
-
-    #[test]
-    fn an_idle_listener_wait_blocks_until_a_client_connects() {
-        let path = std::env::temp_dir().join(format!("rtd-wait-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let connect_path = path.clone();
-        let connector = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            UnixStream::connect(connect_path).expect("connect")
-        });
-        let started = Instant::now();
-        super::wait_listener_readable(&listener).expect("wait");
-        assert!(
-            started.elapsed() >= Duration::from_millis(80),
-            "the wait returned before any client connected"
-        );
-        let _client = connector.join().expect("connector");
-        assert!(super::accept_runtime_client(&listener).is_ok());
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn the_acceptor_thread_delivers_a_real_connection_with_kernel_credentials() {
-        let dir = std::env::temp_dir().join(format!("rtd-accept-{}", std::process::id()));
-        let _ = std::fs::remove_file(&dir);
-        let listener = UnixListener::bind(&dir).expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let mut connections = RuntimeConnections::with_acceptor(listener).expect("acceptor");
-        let _client = UnixStream::connect(&dir).expect("connect");
-        let mut state = BrokerState::default();
-        let started = Instant::now();
-        while connections.pending.is_empty() {
-            super::service_listener(&mut connections, &mut state);
-            assert!(started.elapsed() < Duration::from_secs(5), "never adopted");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let second = super::service_listener(&mut connections, &mut state);
+        assert_eq!(second, crate::turn::Served { did_work: true, more: false });
         assert_eq!(
-            connections.pending.front().expect("adopted").peer.pid,
-            std::process::id() as i32
+            limits.queue(crate::classes::RequestClass::Query).in_flight(),
+            0
         );
-        let _ = std::fs::remove_file(&dir);
     }
 
     fn ready_request() -> RuntimeRequest {

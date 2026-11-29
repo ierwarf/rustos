@@ -2,21 +2,14 @@
 
 use super::*;
 
-pub(crate) fn read_input(fds: &[OwnedFd], events: &mut [InputEvent]) -> Result<usize, i32> {
+/// Read after the input worker's level-triggered epoll wake. All fds are
+/// nonblocking: another consumer or a stale edge just yields an empty batch.
+pub(crate) fn read_ready_input(fds: &[OwnedFd], events: &mut [InputEvent]) -> Result<usize, i32> {
     if fds.is_empty() || events.is_empty() {
         return Ok(0);
     }
     if running_on_rustos() {
         let fd = fds[0].as_raw_fd();
-        // A direct inputd READ is a stateful authorize/read transaction with
-        // the generic service IPC deadline.  Never start it merely to discover
-        // that the queue is empty: the 0-time poll path performs the existing
-        // 16 ms-bounded, non-consuming STATS recheck first.  This keeps an idle
-        // or wedged input service from pinning uiserver's reader until its
-        // process-wide watchdog fires and withdraws the display compositor.
-        if !input_fd_ready(fd)? {
-            return Ok(0);
-        }
         let bytes = match read(
             fd,
             events.as_mut_ptr().cast::<c_void>(),
@@ -70,27 +63,6 @@ pub(crate) fn read_input(fds: &[OwnedFd], events: &mut [InputEvent]) -> Result<u
         }
     }
     Ok(written)
-}
-
-pub(super) fn input_fd_ready(fd: RawFd) -> Result<bool, i32> {
-    let mut poll_fd = LinuxPollFd {
-        fd,
-        events: POLLIN,
-        revents: 0,
-    };
-    let ready = unsafe { syscall3(SYS_POLL, (&mut poll_fd as *mut LinuxPollFd) as usize, 1, 0) };
-    let ready = syscall_usize(ready)?;
-    if ready == 0 {
-        return Ok(false);
-    }
-    input_poll_revents(poll_fd.revents)
-}
-
-pub(super) fn input_poll_revents(revents: i16) -> Result<bool, i32> {
-    if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-        return Err(5);
-    }
-    Ok(revents & POLLIN != 0)
 }
 
 pub(super) fn translate_linux_input_event(

@@ -129,6 +129,7 @@ pub use self::process_table::{
 };
 pub use self::process_table::jobs::{
     job_admits_process, job_collect_members, job_create_child, job_create_application_realm,
+    job_create_strict_child,
     job_exec_memory_policy, job_info, job_is_within,
     job_kill_begin, job_set_limits, JobLimits, LimitMask, LIMIT_UNSET,
     job_policy_allows, job_policy_info, job_set_policy, JobPolicy, JobPolicyInfo,

@@ -36,6 +36,14 @@ impl ExecutableAdmission {
             Self::Pe64 => PROC_BROKER_FORMAT_PE64,
         }
     }
+
+    /// The PT_INTERP path PREPARE must make resident before commit.
+    fn interpreter_path(&self) -> Option<&str> {
+        match self {
+            Self::Elf64 { interpreter_path, .. } => interpreter_path.as_deref(),
+            Self::Pe64 => None,
+        }
+    }
 }
 
 fn map_executable_segments(
@@ -46,6 +54,7 @@ fn map_executable_segments(
     argv: &loaderd::RequestStrings<'_>,
     env: &loaderd::RequestStrings<'_>,
     deadline: AbsoluteDeadline,
+    interpreter: Option<ImmutableFileSnapshot>,
 ) -> Result<PreparedExecutable, i32> {
     match admission {
         ExecutableAdmission::Elf64 {
@@ -67,6 +76,7 @@ fn map_executable_segments(
                 program_headers,
                 *load_bias,
                 deadline,
+                interpreter,
             )
             .map(|mut result| {
                 let mut cleanup_fds = core::mem::take(&mut result.backing_fds);
@@ -463,6 +473,7 @@ fn map_elf_segments_fd(
         &phdrs,
         load_bias,
         deadline,
+        None,
     )
 }
 
@@ -474,6 +485,7 @@ fn map_admitted_elf_segments_fd(
     phdrs: &[u8],
     load_bias: u64,
     deadline: AbsoluteDeadline,
+    interpreter: Option<ImmutableFileSnapshot>,
 ) -> Result<ElfMapResult, i32> {
     let _phoff = read_u64(header, 32);
     let e_entry = read_u64(header, 24);
@@ -510,7 +522,10 @@ fn map_admitted_elf_segments_fd(
 
     let (interpreter_base, actual_entry, interp_path_out, interp_max_end) =
         if let Some(path) = admitted_interpreter_path {
-            let interp = match map_elf_interpreter(path, prepare_handle, deadline) {
+            // PREPARE made the dynamic linker resident; the commit turn never
+            // opens a path. A missing snapshot is a protocol error, not a retry.
+            let Some(interpreter) = interpreter else { return Err(EINVAL); };
+            let interp = match map_elf_interpreter(interpreter, prepare_handle, deadline) {
                 Ok(interp) => interp,
                 Err(errno) => {
                     close_fds(&backing_fds);
@@ -545,16 +560,10 @@ fn map_admitted_elf_segments_fd(
     })
 }
 
-fn map_elf_interpreter(path: &str, prepare_handle: u64, deadline: AbsoluteDeadline) -> Result<ElfMapResult, i32> {
-    let fd = open_immutable_file_snapshot_until(path, 0, 0, deadline)?.into_fd();
-    let mut result = match map_elf_segments_fd(fd, prepare_handle, ELF_INTERP_LOAD_OFFSET, false, deadline) {
-        Ok(result) => result,
-        Err(errno) => {
-            let _ = syscall1(SYS_CLOSE, fd as u64);
-            return Err(errno);
-        }
-    };
-    result.backing_fds.push(fd);
+fn map_elf_interpreter(mut snapshot: ImmutableFileSnapshot, prepare_handle: u64, deadline: AbsoluteDeadline) -> Result<ElfMapResult, i32> {
+    // The snapshot guard closes its fd on every error return (exact undo).
+    let mut result = map_elf_segments_fd(snapshot.fd, prepare_handle, ELF_INTERP_LOAD_OFFSET, false, deadline)?;
+    result.backing_fds.push(snapshot.take_fd());
     Ok(result)
 }
 

@@ -68,6 +68,26 @@ fn compact_fast_images_preserve_exact_authority_padding_and_one_shot_reply() {
 }
 
 #[test]
+fn slab_compact_response_zeroes_bytes_past_the_exact_reply_length() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint().unwrap();
+        add_endpoint_receiver_waiter_with_capacity(endpoint, 11, 32).unwrap();
+        let (reply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, &[3; 17], 16, None,
+        ).unwrap();
+        assert!(!virtual_rendezvous::is_virtual_reply_token(reply.raw()));
+        take_fast_endpoint_request(endpoint, 11).unwrap().unwrap();
+        complete_fast_endpoint_reply_for_task(reply, 11, &[4; 3]).unwrap();
+        let FastEndpointResponseTake::Response { response_len, response } =
+            take_fast_endpoint_response_inline::<16>(reply, 7).unwrap()
+        else { panic!("lost slab reply") };
+        assert_eq!(response_len, 3);
+        assert_eq!(&response[..3], &[4; 3]);
+        assert_eq!(&response[3..], &[0; 13]);
+    });
+}
+
+#[test]
 fn compact_request_refusal_preserves_frame_and_response_overflow_retires_once() {
     with_isolated_ipc_test(|| {
         let endpoint = create_endpoint().unwrap();

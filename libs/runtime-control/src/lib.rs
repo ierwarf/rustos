@@ -117,6 +117,32 @@ pub struct RuntimeTransaction {
 }
 
 /// A validated server outcome is distinct from a lost or malformed reply.
+///
+/// # Mapping to the shared vocabulary
+/// `rustos_user_abi::outcome::OperationPhase` is the four-phase answer every
+/// service mutation gives. The wire carries the finer client-side distinctions
+/// below, and [`MutationOutcome::phase`] is the one definition of how they fold:
+///
+/// | `MutationOutcome` | `OperationPhase` | what the caller does |
+/// |---|---|---|
+/// | `Committed` | `Committed` | done; a repeat returns the same record |
+/// | `Pending` | `Prepared` | accepted and queued or running; **query** the same identity |
+/// | `Rejected(err)` | `NotAccepted` | the server refused or definitively failed; no effect |
+/// | `Unknown(err)` | `Unknown` | the server cannot attest; query, never assume rollback |
+/// | `Transport(err)` | `Unknown` | **this client** saw no valid reply; query the same identity |
+///
+/// `Transport` is a statement about the client's reply path, not the server's
+/// state, so it is `Unknown` until a query answers. `Pending` is "queued or
+/// prepared": the broker has recorded the identity (`EINPROGRESS` before the
+/// worker starts, `EALREADY` once it runs) and the effect has not committed.
+///
+/// `Rejected` is `NotAccepted` for the *effect*; whether the *identity* may be
+/// reused depends on where the refusal happened. `EBUSY` from the socket's
+/// admission limits (see `runtimed`'s `classes`) happens before any record
+/// exists, so the identity is still fresh. A refusal the broker recorded
+/// (including its own `EBUSY` while a launch or termination runs) is replayed
+/// verbatim for that identity, so a caller that wants another attempt submits
+/// a new transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MutationOutcome {
     Committed,
@@ -124,6 +150,20 @@ pub enum MutationOutcome {
     Rejected(i32),
     Unknown(i32),
     Transport(i32),
+}
+
+impl MutationOutcome {
+    /// The shared phase this outcome reports; see the type documentation.
+    #[must_use]
+    pub const fn phase(self) -> rustos_user_abi::outcome::OperationPhase {
+        use rustos_user_abi::outcome::OperationPhase;
+        match self {
+            Self::Committed => OperationPhase::Committed,
+            Self::Pending => OperationPhase::Prepared,
+            Self::Rejected(_) => OperationPhase::NotAccepted,
+            Self::Unknown(_) | Self::Transport(_) => OperationPhase::Unknown,
+        }
+    }
 }
 
 impl RuntimeTransaction {
@@ -344,7 +384,16 @@ impl RuntimeClient {
             status => {
                 let err = status.checked_neg().ok_or(libc::EPROTO)?;
                 if response.op == 0 && request.flags == REQUEST_FLAG_QUERY {
-                    MutationOutcome::Unknown(err)
+                    if err == libc::EBUSY {
+                        // The server's admission limit refused the *query*
+                        // before reading it. That says nothing about the
+                        // mutation: this client has no answer yet and asks
+                        // again, so it is a reply-path miss (`Transport`), not
+                        // a terminal `Unknown`.
+                        MutationOutcome::Transport(err)
+                    } else {
+                        MutationOutcome::Unknown(err)
+                    }
                 } else {
                     match err {
                         libc::EINPROGRESS | libc::EALREADY if response.op == request.op => {
@@ -1909,6 +1958,67 @@ mod tests {
                 requests[1].flags,
                 super::super::protocol::REQUEST_FLAG_QUERY
             );
+        }
+
+        #[test]
+        fn outcomes_fold_into_the_shared_operation_phases() {
+            use super::super::MutationOutcome::*;
+            use rustos_user_abi::outcome::OperationPhase;
+            assert_eq!(Committed.phase(), OperationPhase::Committed);
+            assert_eq!(Pending.phase(), OperationPhase::Prepared);
+            assert_eq!(Rejected(libc::EBUSY).phase(), OperationPhase::NotAccepted);
+            assert_eq!(Unknown(libc::EOWNERDEAD).phase(), OperationPhase::Unknown);
+            assert_eq!(Transport(libc::EPIPE).phase(), OperationPhase::Unknown);
+            // The caller-facing consequences follow from the phase alone.
+            assert!(Pending.phase().requires_query());
+            assert!(Transport(libc::EPIPE).phase().requires_query());
+            assert!(Rejected(libc::EINVAL).phase().resend_is_safe());
+            assert!(!Unknown(libc::ETIMEDOUT).phase().resend_is_safe());
+        }
+
+        #[test]
+        fn a_busy_refusal_of_a_submit_is_not_accepted_and_of_a_query_is_a_retryable_miss() {
+            for (name, query, expected) in [
+                ("busy-submit", false, super::super::MutationOutcome::Rejected(libc::EBUSY)),
+                ("busy-query", true, super::super::MutationOutcome::Transport(libc::EBUSY)),
+            ] {
+                // Ingress refuses before it reads a request: op 0, status -EBUSY.
+                let (client, server) = serve_once(name, |stream, _request| {
+                    stream
+                        .write_all(as_bytes(&RuntimeResponse {
+                            version: PROTOCOL_VERSION,
+                            op: 0,
+                            status: -libc::EBUSY,
+                            count: 0,
+                        }))
+                        .unwrap();
+                });
+                let transaction = client.launch_transaction("app.desktop").unwrap();
+                let outcome = if query {
+                    client.query_transaction(&transaction)
+                } else {
+                    client.submit_transaction(&transaction)
+                };
+                assert_eq!(outcome, expected, "{name}");
+                server.join().unwrap();
+            }
+            // Any other op-0 query refusal stays a server statement.
+            let (client, server) = serve_once("query-unknown", |stream, _request| {
+                stream
+                    .write_all(as_bytes(&RuntimeResponse {
+                        version: PROTOCOL_VERSION,
+                        op: 0,
+                        status: -libc::ENOENT,
+                        count: 0,
+                    }))
+                    .unwrap();
+            });
+            let transaction = client.launch_transaction("app.desktop").unwrap();
+            assert_eq!(
+                client.query_transaction(&transaction),
+                super::super::MutationOutcome::Unknown(libc::ENOENT)
+            );
+            server.join().unwrap();
         }
 
         #[test]
