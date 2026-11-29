@@ -475,15 +475,28 @@ Implemented (verified: unit tests in ipc-runtime/kernel-compat/svc-runtime,
   endpoint instead of sleeping; loader request ABI v6 carries the endpoint to
   vfsd for the main image and interpreter stages.
 
-Not done, so the Phase 3 exit is **not met**: the client still wakes on a 5 ms
-cadence as a backstop and re-POLLs, because loaderd's other stage transitions
-(prepare broker, spawn) are advanced by POLL turns and emit no event. Empty
-polls therefore still occur; this edge removes the average half-interval of
-latency after vfsd finishes, not the polls. Not converted: snapshot client
-`Ticket` POLL turns inside loaderd, vfsd storage wait, syscalld file-map worker
-wait, procd inheritance wait, the vfsd worker's 1 ms futex backstop. The
-remaining step for zero empty polls is a typed "next event is X" field in the
-pending reply plus loaderd notifying the client from its own stage changes.
+Second step (2026-11-30): the loader client and loaderd's `snapshot_client::open`
+are event-driven through `completion_wait::CompletionPacer`. A pending
+`POLL_WORK` reply always means loaderd waits on exactly one vfsd job (admission,
+prepare and commit all complete inside one POLL turn), so the client parks on
+its wait endpoint and reads once after vfsd's notification. The park is bounded
+by `timeouts::COMPLETION_WAIT_BACKSTOP_MS` (250 ms, scaled). A wait that ran the
+full backstop and whose next read finds the work finished counts as a lost wake;
+three of them in a process make new pacers poll on the old 5 ms cadence, and each
+is logged. A legitimately long job just re-reads once per backstop.
+
+Measured (KVM Chrome, 16/4/16 vCPU): loaderd logs `staging polls=32
+pending_polls=0 committed=16 begun=16`, i.e. exactly two POLLs per exec (main
+image, interpreter) and no poll that found the job still running, where the old
+cadence sent at least one per stage plus one per 5 ms of staging. No lost-wake
+line appeared.
+
+Still polling, so the Phase 3 exit is only met for the loader path: the
+`begin_work` busy retry (waiting for loaderd capacity, 5 to 50 ms), snapshot
+`Ticket` use outside `open`, vfsd storage wait, syscalld file-map worker wait,
+procd inheritance wait, and the vfsd worker's 1 ms futex backstop. The counter is
+`pending_polls` in the `loaderd: staging` line (logged at powers of two of
+`committed`).
 
 ## 7. Risks and open decisions
 

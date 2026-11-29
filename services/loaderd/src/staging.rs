@@ -75,12 +75,17 @@ pub struct StageStats {
     pub interpreter_stages: u64,
     pub committed: u64,
     pub undone: u64,
+    /// `POLL_WORK` turns that reached a vfsd ticket, and how many of those found
+    /// the job still running. The second is the empty-poll count of the wake
+    /// design: it should stay near zero when vfsd's completion wake is wired.
+    pub polls: u64,
+    pub pending_polls: u64,
     pub high_water: u32,
 }
 
 impl StageStats {
     pub const fn new() -> Self {
-        Self { begun: 0, refused_full: 0, interpreter_stages: 0, committed: 0, undone: 0, high_water: 0 }
+        Self { begun: 0, refused_full: 0, interpreter_stages: 0, committed: 0, undone: 0, polls: 0, pending_polls: 0, high_water: 0 }
     }
     pub fn note_begun(&mut self, in_use: u32) {
         self.begun += 1;
@@ -96,6 +101,10 @@ impl StageStats {
     }
     pub fn note_committed(&mut self) {
         self.committed += 1;
+    }
+    pub fn note_poll(&mut self, pending: bool) {
+        self.polls += 1;
+        self.pending_polls += u64::from(pending);
     }
     pub fn note_undone(&mut self) {
         self.undone += 1;

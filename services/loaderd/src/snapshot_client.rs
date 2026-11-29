@@ -114,23 +114,30 @@ impl Ticket {
     pub(super) fn progress(&self) -> (u64, u64) { (self.completed, self.total) }
 }
 pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDeadline) -> Result<ImmutableFileSnapshot, i32> {
-    // vfsd notifies this wait endpoint when the job finishes; without a free
-    // slot the loop keeps its fixed delay.
-    let wait = rustos_svc_runtime::completion_wait::CompletionWait::acquire(IPC_SERVICE_VFSD);
-    let mut ticket = Ticket::begin(path, target_pid, dirfd, wait.as_ref().map_or(0, |wait| wait.endpoint()), deadline)?;
+    // vfsd notifies the pacer's endpoint when the job ends: park for that, then
+    // read once. Without a wake the loop keeps its fixed cadence.
+    let mut pacer = rustos_svc_runtime::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
+    let mut ticket = Ticket::begin(path, target_pid, dirfd, pacer.endpoint(), deadline)?;
     loop {
-        match ticket.poll()? {
+        if pacer.event_driven() {
+            let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
+                .ok_or(ETIMEDOUT)?;
+            let remaining_ms = remaining / NANOS_PER_MILLI;
+            if remaining_ms == 0 { return Err(ETIMEDOUT); }
+            pacer.wait_event(remaining_ms);
+        }
+        let polled = ticket.poll()?;
+        pacer.observe(matches!(polled, Poll::Ready(_)));
+        match polled {
             Poll::Ready(snapshot) => return Ok(snapshot),
             Poll::Pending => {
-                const POLL_BACKOFF_MS: u64 = 5;
-                let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
-                    .ok_or(ETIMEDOUT)?;
-                let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
-                if delay_ms == 0 { return Err(ETIMEDOUT); }
-                match &wait {
-                    Some(wait) => wait.wait_ms(delay_ms),
-                    // timing(backoff): fixed poll delay used only when no wait endpoint could be borrowed or granted
-                    None => rustos_svc_runtime::syscall::sleep_millis(delay_ms),
+                if !pacer.event_driven() {
+                    const POLL_BACKOFF_MS: u64 = 5;
+                    let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
+                        .ok_or(ETIMEDOUT)?;
+                    let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
+                    if delay_ms == 0 { return Err(ETIMEDOUT); }
+                    pacer.sleep_poll(delay_ms);
                 }
             }
         }

@@ -307,6 +307,11 @@ no cell/epoch state to refine.
   per endpoint. The wait is a hint: the result is always re-read through the
   request path, and `None` (no slot, grant refused) falls back to the caller's
   own fixed delay.
+  `CompletionPacer` wraps it for a "wait for the provider, then re-read" loop:
+  park, read once, park again, bounded by
+  `timeouts::COMPLETION_WAIT_BACKSTOP_MS`; a backstop followed by finished work
+  is counted as a lost wake and, after three, pacers fall back to the loop's
+  fixed cadence.
 - A service that answers a request the caller is blocked on may hold the reply
   capability instead of answering "not yet", provided the wait budget it honours
   is statically below the caller's own IPC class deadline, the number of held

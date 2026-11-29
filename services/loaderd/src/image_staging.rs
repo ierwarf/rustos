@@ -131,7 +131,9 @@ impl ImageStaging {
                 (outcome, bytes, bytes, true)
             }
         };
-        if let Ok(snapshot_client::Poll::Pending) = outcome {
+        let pending = matches!(outcome, Ok(snapshot_client::Poll::Pending));
+        self.stats.note_poll(pending);
+        if pending {
             return spawn_response(LoaderSpawnResponse { work_id: request.work_id, completed_bytes: completed,
                 file_bytes: total, ..response(request.op, LOADER_WORK_PENDING) });
         }
@@ -226,6 +228,10 @@ impl ImageStaging {
         if rustos_svc_runtime::syscall::monotonic_nanos() >= pending_request.deadline_ns { return reply_with(ETIMEDOUT); }
         // Commit: every snapshot is already resident; this turn waits on no storage.
         self.stats.note_committed();
+        if self.stats.committed.is_power_of_two() {
+            debug_line(&format!("loaderd: staging polls={} pending_polls={} committed={} begun={}",
+                self.stats.polls, self.stats.pending_polls, self.stats.committed, self.stats.begun));
+        }
         let mut handled = application_launch::spawn(&pending_request, owner.0,
             placement.as_ref().map(|fd| fd.0 as u64), applications, Some(staged));
         if let LoaderReply::Spawn(ref mut result) = handled.reply {

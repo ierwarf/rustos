@@ -6,6 +6,18 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Ring 3 Phase 3 loader path event-driven (2026-11-30)
+
+`CompletionPacer` (svc-runtime) replaces the fixed sleep in `loader_client::call`
+and `snapshot_client::open`: park on vfsd's notification, read once, park again,
+backstop `COMPLETION_WAIT_BACKSTOP_MS` = 250 ms with lost-wake counting (three
+misses degrade new pacers to the 5 ms cadence). Measured on KVM Chrome (16/4/16
+vCPU): `loaderd: staging polls=32 pending_polls=0` - two POLLs per exec, none
+empty. Not converted: `begin_work` capacity-busy retry, vfsd storage wait,
+syscalld file-map worker wait, procd inheritance wait, vfsd worker 1 ms futex
+backstop. Unverified: behavior when vfsd restarts mid-job (grant is per service,
+so it should survive; not exercised), and 8 vCPU.
+
 ## Ring 3 Phase 3 first edge: notify grant (2026-11-30)
 
 Implemented: `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW` (owner names a *service*
@@ -17,8 +29,8 @@ on the pool instead of sleeping. Verified: unit tests, `cargo xtask check`,
 KVM Chrome boots 4 vCPU x1 and 16 vCPU x12 (vfsd logs `snapshot completion
 notify first ok`); `cargo test -p rootd` SIGSEGVs on clean HEAD too (pre-existing).
 
-Not met: the Phase 3 exit (zero empty polls). The client keeps a 5 ms backstop
-because loaderd's other stages emit no event. One 16 vCPU boot (1 of 13) failed
+Update: empty polls on the loader path are now zero (see the next entry). Earlier
+state: the client kept a 5 ms cadence. One 16 vCPU boot (1 of 13) failed
 early: netd could not map `libc.so.6` after pid 22 logged `mm-broker-refused
 arg1=0xe` (EFAULT) and `library-bind-mismatch`; not reproduced in 12 more
 boots and no link to this change was found, so it is unattributed (log:
