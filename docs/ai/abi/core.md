@@ -368,18 +368,17 @@ Rootd must also remain the sole consumer of its supervisor endpoint while a
 loaderd launch is in flight. Because loaderd executable open can synchronously
 enter `vfsd`, and vfsd commits open-description state through rootd's
 checkpoint protocol, rootd may not block its supervisor thread in
-`SYS_RUSTOS_IPC_CALL` to loaderd without another receiver. It delegates the
-sole supervisor endpoint turn to exactly one same-process, fixed-stack worker
-while the original rootd thread performs the loader call. The worker blocks in
-endpoint receive, drains lifecycle evidence, and services nested loaderd/vfsd
-requests without scheduler polling. After the loader call publishes the exact
-PID or errno, the original thread issues the sender-stamped
-`COMMERCIAL_MAX_ROOTD_OP_LOADER_WORKER_COMPLETE` wake on the same endpoint;
-only that same-process request may advance `RESULT_READY` to `COMPLETE`, and
-the original thread does not touch the borrowed supervisor state until the
-worker publishes `EXITED`. The worker receives no new capability and concurrent
-jobs fail closed; direct spawn and deferred checkpointing are not permitted
-substitutes. A core restart deferred because a required service (including
+`SYS_RUSTOS_IPC_CALL` to loaderd. The original supervisor retains its receiver,
+lease and checkpoint state. It submits one typed loader job to a private
+mailbox. A fixed-stack reusable worker waits for jobs on a private futex and
+owns only copied arguments plus the exact descriptor retained for the call.
+It publishes the terminal PID or errno into the same slot, then notifies the
+supervisor endpoint. The notification carries no result and grants no authority;
+the supervisor consumes the mailbox once and continues to answer loaderd/vfsd
+callbacks without lending state or sending a self-RPC. Opcode 13 (old worker
+completion) is retired, not reusable. An unobservable result fails closed
+rather than abandoning possible PID custody. Concurrent jobs are refused;
+direct spawn and deferred checkpointing are not permitted substitutes. A core restart deferred because a required service (including
 loaderd) is not ready reschedules with backoff without spending the dependent
 lease's restart budget. A real restart failure, including an EAGAIN returned
 by the restart operation, still spends a retry. A continuously healthy running

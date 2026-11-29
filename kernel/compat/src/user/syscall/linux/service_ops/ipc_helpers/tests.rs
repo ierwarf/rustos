@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn open_diagnostic_includes_exact_operation_even_without_a_valid_path() {
+    let request = VfsIpcRequest {
+        op: VFS_IPC_OP_OPENAT,
+        operation_hi: 1,
+        operation_lo: 2,
+        path_len: u32::MAX,
+        ..VfsIpcRequest::default()
+    };
+    assert_eq!(vfs_log_detail(&request).as_deref(),
+        Some("operation=00000000000000010000000000000002 path=unavailable"));
+}
+
+#[test]
 fn execveat_rejects_unknown_flags_before_reading_userspace_or_calling_procd() {
     // SAFETY: every SyscallFrame field is an integer, and these rejected
     // invocations must not read or publish the frame.

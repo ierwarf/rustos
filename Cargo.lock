@@ -1076,6 +1076,7 @@ dependencies = [
  "rustos-component-model",
  "rustos-svc-runtime",
  "rustos-user-abi",
+ "spin 0.10.0",
 ]
 
 [[package]]

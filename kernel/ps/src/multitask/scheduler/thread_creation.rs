@@ -148,13 +148,61 @@ struct Publication {
     parent: identity::cohort::Cohort,
     task_mask: u64,
 }
+/// Why a thread publication was refused. Every refusal reaches the user as
+/// `EAGAIN`, so the code is the only place the cause survives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::multitask) enum Refusal {
+    ReservationDead = 1,
+    SlotAlreadyBound = 2,
+    ProcessExiting = 3,
+    MembershipGrant = 4,
+    ParentCohort = 5,
+    ParentContext = 6,
+    ParentChanged = 7,
+    EmptyAffinity = 8,
+    MemoryContext = 9,
+    DomainAdmission = 10,
+    DomainShape = 11,
+    ReceiptLost = 12,
+    RowPoisoned = 13,
+}
+
+/// Bounded record of a refusal; failure storms stay cheap.
+pub(in crate::multitask) fn record_refusal(reason: Refusal, task_id: u64, slot: usize) {
+    static RECORDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    // ORDERING: Relaxed; saturating telemetry budget counter.
+    let within_budget = RECORDED
+        .fetch_update(
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+            |recorded| (recorded < 16).then_some(recorded + 1),
+        )
+        .is_ok();
+    if within_budget {
+        crate::debug::record_milestone(
+            crate::debug::LogCategory::Sched,
+            "thread-publication-refused",
+            reason as u64,
+            (slot as u64) << 32 | (task_id & 0xffff_ffff),
+        );
+    }
+}
+
 impl Publication {
+    #[cfg(test)]
     fn capture(r: &Reservation, abi: UserAbi) -> Option<Self> {
-        if !r.live
-            || stack_resources::context::read(r.ticket().slot()).is_some()
-            || process_table::is_process_exiting(r.pid) != Some(false)
-        {
-            return None;
+        Self::capture_reason(r, abi).ok()
+    }
+
+    fn capture_reason(r: &Reservation, abi: UserAbi) -> Result<Self, Refusal> {
+        if !r.live {
+            return Err(Refusal::ReservationDead);
+        }
+        if stack_resources::context::read(r.ticket().slot()).is_some() {
+            return Err(Refusal::SlotAlreadyBound);
+        }
+        if process_table::is_process_exiting(r.pid) != Some(false) {
+            return Err(Refusal::ProcessExiting);
         }
         let membership = thread_slots::CommitGrant::capture_ticket(
             r.ticket(),
@@ -162,26 +210,27 @@ impl Publication {
             r.parent,
             r.root,
             abi,
-            r.mm.as_ref()?,
-        )?;
+            r.mm.as_ref().ok_or(Refusal::MemoryContext)?,
+        )
+        .ok_or(Refusal::MembershipGrant)?;
         // Capture actual parent backing and seal its task-mask writer before
         // using any copied inheritance. Process Join separately owns C55 mask.
-        let parent = identity::cohort::Cohort::begin(&[r.parent])?;
-        let context = stack_resources::context::read(r.parent.0)?;
-        if stack_resources::task_start::read(r.parent.0)?.id != r.parent.1
+        let parent = identity::cohort::Cohort::begin(&[r.parent]).ok_or(Refusal::ParentCohort)?;
+        let context = stack_resources::context::read(r.parent.0).ok_or(Refusal::ParentContext)?;
+        if stack_resources::task_start::read(r.parent.0).ok_or(Refusal::ParentContext)?.id != r.parent.1
             || !context.user_mode
             || context.user_abi != Some(abi)
             || context.process_handle != Some(r.handle)
             || context.process_id != Some(r.pid)
             || identity::lifecycle(r.parent.0).retired
         {
-            return None;
+            return Err(Refusal::ParentChanged);
         }
         let task_mask = runqueue::affinity_payload::affinity_snapshot(r.parent.0).0 & membership.mask();
         if task_mask == 0 {
-            return None;
+            return Err(Refusal::EmptyAffinity);
         }
-        Some(Self {
+        Ok(Self {
             membership,
             parent,
             task_mask,
@@ -206,6 +255,7 @@ fn publish(
     match (r.policy, r.domain, r.domain_generation) {
         (Some(policy), Some(domain), Some(generation)) => {
             if !scheduling_context.admit(policy, domain, generation) {
+                record_refusal(Refusal::DomainAdmission, id, slot);
                 drop(publication);
                 cancel_owned(r, preemption);
                 return None;
@@ -213,6 +263,7 @@ fn publish(
         }
         (None, None, None) => {}
         _ => {
+            record_refusal(Refusal::DomainShape, id, slot);
             drop(publication);
             cancel_owned(r, preemption);
             return None;
@@ -338,8 +389,8 @@ pub(in crate::multitask) fn commit(
     let result = {
         let mut preemption = nucleus_core::util::lockdep::DispatchPreemption::enter();
         preemption.mask_irqs();
-        match Publication::capture(&reservation, bootstrap.abi) {
-            Some(publication) => publish(
+        match Publication::capture_reason(&reservation, bootstrap.abi) {
+            Ok(publication) => publish(
                 reservation,
                 bootstrap,
                 cs,
@@ -350,7 +401,8 @@ pub(in crate::multitask) fn commit(
                 |_, _| {},
             )
             .ok_or(SpawnTaskError::ThreadPublicationRefused),
-            None => {
+            Err(reason) => {
+                record_refusal(reason, reservation.ticket().task_id(), reservation.ticket().slot());
                 cancel_owned(reservation, &preemption);
                 Err(SpawnTaskError::ThreadPublicationRefused)
             }

@@ -958,6 +958,16 @@ fn decode_and_check_vfs_reply(op: u16, bytes: &[u8]) -> LinuxResult<()> {
     check_ipc_status(response.status)
 }
 
+fn vfs_log_detail(request: &VfsIpcRequest) -> Option<String> {
+    let detail = deadline::vfs_request_log_detail(request);
+    if request.op == VFS_IPC_OP_OPENAT {
+        Some(alloc::format!("operation={:016x}{:016x} {}", request.operation_hi,
+            request.operation_lo, detail.as_deref().unwrap_or("path=unavailable")))
+    } else {
+        detail
+    }
+}
+
 fn call_vfs_ipc_request_impl(
     request: &VfsIpcRequest,
     timeout_ms: Option<u64>,
@@ -1026,7 +1036,7 @@ fn call_vfs_ipc_request_impl(
             }
         }
     }
-    let detail = deadline::vfs_request_log_detail(request);
+    let detail = vfs_log_detail(request);
     let response = match response {
         Some(response) => response,
         None => {

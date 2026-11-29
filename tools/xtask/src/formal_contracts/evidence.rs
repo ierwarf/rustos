@@ -154,6 +154,15 @@ pub(super) fn write_evidence(
     allow_dirty: bool,
     sign: bool,
 ) -> Result<()> {
+    // A scaled build only exercises diagnostic timeouts, so it is not product
+    // evidence. This sees the scale of this xtask build; artifacts built
+    // earlier under another scale are not detected here.
+    if !rustos_user_abi::timeouts::PRODUCT_TIMEOUTS {
+        bail!(
+            "refusing evidence: RUSTOS_TIMEOUT_EXPOSE_SCALE is not 1, so IPC timeouts are \
+             diagnostic values, not product values"
+        );
+    }
     let registry = ContractRegistry::load(root)?;
     registry.validate(root)?;
     registry.check_generated_doc(root)?;

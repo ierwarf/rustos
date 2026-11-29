@@ -160,6 +160,8 @@ struct LaneJob {
     chunk_bytes: usize,
     out_ptr: *mut u8,
     out_len: usize,
+    /// End of the operation this read serves (`CLOCK_MONOTONIC` ns, 0 = none).
+    operation_end_ns: u64,
 }
 
 /// Rendezvous between one caller and the helpers for one [`LaneJob`].
@@ -277,6 +279,7 @@ pub(super) fn read_parallel(
     lba: u64,
     out: &mut [u8],
     caller_response: &mut [u64],
+    operation_end_ns: u64,
 ) -> Option<Result<(), i32>> {
     if !is_parallel_read(block_size, chunk_blocks, out.len()) {
         return None;
@@ -296,6 +299,7 @@ pub(super) fn read_parallel(
         chunk_bytes,
         out_ptr: out.as_mut_ptr(),
         out_len: out.len(),
+        operation_end_ns,
     };
     slot.publish(&job);
     WORK.fetch_add(1, Ordering::Release);
@@ -350,7 +354,7 @@ fn read_chunk(
     // and chunk indexes are claimed exactly once so no two lanes hold the same
     // bytes.
     let chunk = unsafe { core::slice::from_raw_parts_mut(job.out_ptr.add(offset), len) };
-    call_storaged_bulk(request, chunk, response)
+    call_storaged_bulk(request, job.operation_end_ns, chunk, response)
 }
 
 fn ensure_helpers() -> bool {

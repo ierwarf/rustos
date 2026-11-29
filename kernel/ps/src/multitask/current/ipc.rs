@@ -84,6 +84,11 @@ pub fn endpoint_receiver_still_waiting(task_id: u64, endpoint: u64) -> bool {
     scheduler::wake_publication::receive_phase_on_endpoint(task_id, endpoint)
 }
 
+/// Stall diagnostics only; see `wake_publication::receiver_wait_snapshot`.
+pub fn receiver_wait_snapshot(task_id: u64, endpoint: u64) -> u8 {
+    scheduler::wake_publication::receiver_wait_snapshot(task_id, endpoint)
+}
+
 pub fn wake_task(task_id: u64) -> bool {
     if nucleus_core::util::lockdep::preemption_disabled() {
         return deferred_wake::defer_current_cpu(task_id);

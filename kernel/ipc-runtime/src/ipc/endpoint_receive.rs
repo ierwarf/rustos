@@ -222,6 +222,7 @@ fn receive_or_wait_payload_with<const N: usize>(
             if let Some(received) =
                 take_queued_request_payload(object, endpoint, request_capacity, handle_capacity)?
             {
+                object.history.record(b'T', object.pending_len().min(255) as u8, receiver_task_id);
                 return Ok(EndpointReceivePayload::Queued(received));
             }
             // Cleared even when the wait has already expired: the receiver is
@@ -419,6 +420,7 @@ pub(super) fn register_receiver(
         .find(|w| w.task_id == task_id)
     {
         waiter.request_capacity = request_capacity;
+        object.history.record(b'r', 0, task_id);
     } else {
         if !object.waiter_capacity_available() {
             return Err(IpcError::NoMemory);
@@ -429,6 +431,7 @@ pub(super) fn register_receiver(
                 task_id,
                 request_capacity,
             });
+        object.history.record(b'R', object.waiting_receivers.len().min(255) as u8, task_id);
     }
     Ok(())
 }

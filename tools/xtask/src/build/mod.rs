@@ -377,6 +377,8 @@ pub(crate) fn check(config: &Config, show_timings: bool) -> Result<()> {
     let mut timings = StepTimings::new(show_timings);
     validate_workspace_layering(&config.root_dir)?;
     timings.mark("layering");
+    crate::timeout_audit::check(&config.root_dir)?;
+    timings.mark("timeout-audit");
     let manifests = load_manifests(&config.root_dir)?;
     timings.mark("manifests");
     crate::native_abi::check_native_abi_stamps(config)?;

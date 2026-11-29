@@ -452,11 +452,16 @@ extern "C" fn snapshot_worker_entry() -> ! {
         let job = unsafe { (*SNAPSHOT_JOB[index].0.get()).assume_init_read() };
         // Storage is acquired inside, per phase, never held across the bulk
         // read.
-        let result = super::open_executable_snapshot(&job.request, &job.control).map(|snapshot| {
-            CompletedSnapshot {
-                snapshot,
-                request: job.request,
-            }
+        // The caller of this snapshot stops waiting at the request's end; every
+        // storaged chunk call below is bounded by it.
+        let result = {
+            let _operation_end =
+                super::operation_end::enter(super::block::current_tid(), job.request.deadline_ns);
+            super::open_executable_snapshot(&job.request, &job.control)
+        }
+        .map(|snapshot| CompletedSnapshot {
+            snapshot,
+            request: job.request,
         });
         if let Err(errno) = &result {
             ipc::debug_line(&format!(

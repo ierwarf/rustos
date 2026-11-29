@@ -1517,7 +1517,7 @@ pub fn handle_file_map(
     let attempt = drive_file_map(
         deadline_ns,
         rustos_svc_runtime::syscall::monotonic_nanos,
-        || prepare_file_map(target, request).is_ok(),
+        || prepare_file_map(target, request),
         |no_storage_wait| {
             let commit = if no_storage_wait { target.committing_without_storage_wait() } else { target };
             let mut attempt =
@@ -1535,7 +1535,8 @@ pub fn handle_file_map(
 /// The PREPARE -> COMMIT driver of `handle_file_map`, separated from the broker
 /// calls so its refusal and retry rules are testable.
 ///
-/// - `prepare()` is `true` when a no-wait commit can alias.
+/// - `prepare()` distinguishes a prepared range, a declined optimization,
+///   and a terminal broker failure.
 /// - `commit(no_storage_wait)` runs one COMMIT attempt.
 /// - A no-wait commit answering `MM_BROKER_STATUS_NOT_RESIDENT` (the range was
 ///   evicted between PREPARE and COMMIT; it had no side effect) re-prepares at
@@ -1544,56 +1545,73 @@ pub fn handle_file_map(
 fn drive_file_map(
     deadline_ns: u64,
     mut now_ns: impl FnMut() -> u64,
-    mut prepare: impl FnMut() -> bool,
+    mut prepare: impl FnMut() -> Result<FileMapPreparation, i32>,
     mut commit: impl FnMut(bool) -> LinuxSyscallOffloadResponse,
 ) -> Result<LinuxSyscallOffloadResponse, i32> {
-    let mut prepared = prepare();
     let mut reprepares = 0;
     loop {
+        if now_ns() >= deadline_ns {
+            return Err(errno::ETIMEDOUT);
+        }
+        let prepared = if reprepares < FILE_MAP_REPREPARE_LIMIT {
+            prepare()? == FileMapPreparation::Prepared
+        } else {
+            false
+        };
         if now_ns() >= deadline_ns {
             return Err(errno::ETIMEDOUT);
         }
         let attempt = commit(prepared);
         if prepared && attempt.status == MM_BROKER_STATUS_NOT_RESIDENT {
             reprepares += 1;
-            prepared = reprepares < FILE_MAP_REPREPARE_LIMIT && prepare();
             continue;
         }
         return Ok(attempt);
     }
 }
 
-/// PREPARE of `handle_file_map`; `Ok` means "a no-wait commit can alias".
-fn prepare_file_map(target: MmTarget, request: &LinuxSyscallOffloadRequest) -> Result<(), i32> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileMapPreparation {
+    Prepared,
+    NotPrepared,
+}
+
+/// A declined optimization is distinct from a failed broker operation.
+fn prepare_file_map(target: MmTarget, request: &LinuxSyscallOffloadRequest) -> Result<FileMapPreparation, i32> {
     let flags = request.flags & !(MAP_DENYWRITE | MAP_EXECUTABLE);
     let prot = request.mask as u64;
     let offset = mmap_offset(request);
     if flags & MAP_ANONYMOUS != 0 || !offset.is_multiple_of(PAGE_SIZE) {
-        return Err(NOT_ACCEPTED);
+        return Ok(FileMapPreparation::NotPrepared);
     }
-    let map_len = validate_mmap_len(request.arg1)?;
-    validate_prot(prot)?;
-    let sharing = parse_mmap_sharing(flags).map_err(|_| errno::EINVAL)?;
+    // Leave ordinary request validation to COMMIT so its error precedence is
+    // unchanged; these are only eligibility checks for the optimization.
+    let Ok(map_len) = validate_mmap_len(request.arg1) else { return Ok(FileMapPreparation::NotPrepared) };
+    if validate_prot(prot).is_err() { return Ok(FileMapPreparation::NotPrepared); }
+    let Ok(sharing) = parse_mmap_sharing(flags) else { return Ok(FileMapPreparation::NotPrepared) };
     let fd_info = describe_fd(target, request.dirfd)?;
     if fd_info.rights & MM_BROKER_FD_RIGHT_READ == 0 {
-        return Err(NOT_ACCEPTED);
+        return Ok(FileMapPreparation::NotPrepared);
     }
-    let plan = plan_mmap_with_write(
+    let Ok(plan) = plan_mmap_with_write(
         false,
         sharing,
         prot == 0,
         prot & PROT_WRITE != 0,
         Some(mmap_fd_kind(fd_info.kind)),
-    )
-    .map_err(|_| NOT_ACCEPTED)?;
+    ) else { return Ok(FileMapPreparation::NotPrepared) };
     if !library_bind_candidate(plan, prot, offset) {
-        return Err(NOT_ACCEPTED);
+        return Ok(FileMapPreparation::NotPrepared);
     }
     let demand_len = if library_demand_candidate(plan, prot, offset, map_len) { map_len } else { 0 };
     if !broker_bind_library(target, request.dirfd, demand_len)? {
-        return Err(NOT_ACCEPTED);
+        return Ok(FileMapPreparation::NotPrepared);
     }
-    broker_prepare_resident(target, request.dirfd, offset, map_len)
+    match broker_prepare_resident(target, request.dirfd, offset, map_len) {
+        Ok(()) => Ok(FileMapPreparation::Prepared),
+        Err(NOT_ACCEPTED) => Ok(FileMapPreparation::NotPrepared),
+        Err(status) => Err(status),
+    }
 }
 
 fn broker_prepare_resident(target: MmTarget, fd: u64, offset: u64, len: u64) -> Result<(), i32> {
@@ -2272,7 +2290,7 @@ mod tests {
     #[test]
     fn file_map_commits_without_waiting_after_a_successful_prepare() {
         let mut modes = alloc::vec::Vec::new();
-        let done = drive_file_map(1_000, || 10, || true, |no_wait| {
+        let done = drive_file_map(1_000, || 10, || Ok(FileMapPreparation::Prepared), |no_wait| {
             modes.push(no_wait);
             commit_status(0)
         })
@@ -2283,7 +2301,7 @@ mod tests {
     #[test]
     fn file_map_without_a_prepared_range_commits_with_the_waiting_path_once() {
         let mut modes = alloc::vec::Vec::new();
-        let done = drive_file_map(1_000, || 10, || false, |no_wait| {
+        let done = drive_file_map(1_000, || 10, || Ok(FileMapPreparation::NotPrepared), |no_wait| {
             modes.push(no_wait);
             commit_status(0)
         })
@@ -2300,7 +2318,7 @@ mod tests {
             || 10,
             || {
                 prepares += 1;
-                true
+                Ok(FileMapPreparation::Prepared)
             },
             |no_wait| {
                 modes.push(no_wait);
@@ -2319,12 +2337,12 @@ mod tests {
 
     #[test]
     fn a_spent_caller_budget_stops_the_file_map_before_the_next_attempt() {
-        let mut clock = [10_u64, 1_000].into_iter();
+        let mut clock = [10_u64, 10, 1_000].into_iter();
         let mut commits = 0;
         let outcome = drive_file_map(
             1_000,
             || clock.next().unwrap(),
-            || true,
+            || Ok(FileMapPreparation::Prepared),
             |_| {
                 commits += 1;
                 commit_status(MM_BROKER_STATUS_NOT_RESIDENT)
@@ -2335,9 +2353,55 @@ mod tests {
     }
 
     #[test]
+    fn file_map_prepare_failure_never_commits_or_retries() {
+        let mut commits = 0;
+        let result = drive_file_map(1_000, || 10, || Err(errno::ETIMEDOUT), |_| {
+            commits += 1;
+            commit_status(0)
+        });
+        assert_eq!(result.err(), Some(errno::ETIMEDOUT));
+        assert_eq!(commits, 0);
+    }
+
+    #[test]
+    fn failed_reprepare_after_eviction_does_not_fall_back_to_waiting_commit() {
+        let mut prepares = 0;
+        let mut commits = 0;
+        let result = drive_file_map(1_000, || 10, || {
+            prepares += 1;
+            if prepares == 1 { Ok(FileMapPreparation::Prepared) } else { Err(errno::ETIMEDOUT) }
+        }, |no_wait| {
+            assert!(no_wait);
+            commits += 1;
+            commit_status(MM_BROKER_STATUS_NOT_RESIDENT)
+        });
+        assert_eq!(result.err(), Some(errno::ETIMEDOUT));
+        assert_eq!((prepares, commits), (2, 1));
+    }
+
+    #[test]
+    fn expiration_during_prepare_prevents_commit() {
+        let mut clock = [10, 1_000].into_iter();
+        let result = drive_file_map(1_000, || clock.next().unwrap(),
+            || Ok(FileMapPreparation::Prepared), |_| panic!("must not commit"));
+        assert_eq!(result.err(), Some(errno::ETIMEDOUT));
+    }
+
+    #[test]
+    fn expired_file_map_never_starts_prepare() {
+        let mut prepares = 0;
+        let result = drive_file_map(1_000, || 1_000, || {
+            prepares += 1;
+            Ok(FileMapPreparation::Prepared)
+        }, |_| panic!("must not commit"));
+        assert_eq!(result.err(), Some(errno::ETIMEDOUT));
+        assert_eq!(prepares, 0);
+    }
+
+    #[test]
     fn a_commit_refusal_other_than_not_resident_is_final() {
         let mut commits = 0;
-        let done = drive_file_map(1_000, || 10, || true, |_| {
+        let done = drive_file_map(1_000, || 10, || Ok(FileMapPreparation::Prepared), |_| {
             commits += 1;
             commit_status(NOT_ACCEPTED)
         })

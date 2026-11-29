@@ -48,7 +48,7 @@ pub use ipc::{
     cancel_ipc_priority_reservation, complete_fast_ipc_reply_wake_handoff_with_custody,
     fast_ipc_reply_deferred, publish_fast_ipc_reply, publish_ipc_reply, settle_deferred_fast_ipc_reply,
     take_deferred_fast_ipc_reply,
-    endpoint_receiver_still_waiting,
+    endpoint_receiver_still_waiting, receiver_wait_snapshot,
     complete_ipc_reply_wake_handoff, complete_ipc_reply_wake_handoff_with_custody,
     complete_pager_fault_wake_handoff, demote_current_user_task_to_user_class,
     inherit_ipc_priority, inherit_pager_fault_priority,

@@ -76,7 +76,7 @@ pub use self::current::{
     current_user_id, current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows, current_user_log_ids, current_user_process_id, current_user_process_identity,
     current_user_process_thread_count, current_user_snapshot, current_user_stack_state,
     current_user_thread_id, current_user_wait_binding, demote_current_user_task_to_user_class,
-    endpoint_receiver_still_waiting, exec_current_user_process, exec_user_process_by_pid,
+    endpoint_receiver_still_waiting, receiver_wait_snapshot, exec_current_user_process, exec_user_process_by_pid,
     exec_user_process_by_pid_checked, exit_current_user_process, exit_current_user_task,
     halt_current_retired_task, inherit_ipc_priority, inherit_pager_fault_priority,
     is_user_process_exiting, is_user_task_alive, ipc_sender_ids_for_task, linux_task_affinity, linux_thread_runnable_by_ids, linux_thread_snapshot_by_ids, set_linux_thread_comm_by_ids,

@@ -2572,8 +2572,12 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
                 }
                 match committed {
                     Some(true) => yielded = true,
-                    Some(false) => continue,
+                    Some(false) => {
+                        kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'c', 0, task_id);
+                        continue;
+                    }
                     None => {
+                        kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'N', 0, task_id);
                         kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
                         let _ = multitask::cancel_block_current_task();
                         return Err((LINUX_EINVAL, yielded));
@@ -3720,6 +3724,7 @@ fn call_queued_and_wait_payload(
                     timeout_ms,
                 );
             }
+            kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'q', handoff as u8, receiver_task_id);
         }
         let _ = multitask::cancel_block_current_task();
     }
@@ -3946,6 +3951,7 @@ fn enqueue_wake_after_published(
         ) {
             Ok(handoff) => handoff,
             Err(refusal) => {
+                kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'e', refusal as u8, receiver_task_id);
                 // Classify the exact original transport edge only after all
                 // scheduler loans returned. This observation is not a wake or
                 // permission to replace the original scheduling context.
@@ -3991,6 +3997,7 @@ fn enqueue_wake_after_published(
         };
         donation_admitted |= handoff.inherited;
         if !handoff.woke {
+            kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'n', u8::from(handoff.inherited), receiver_task_id);
             recover_unwoken_receiver(endpoint, receiver_task_id);
         }
         ipc_trace!(
@@ -4060,10 +4067,24 @@ fn restore_refused_receiver(endpoint: KernelEndpointHandle, receiver: u64) {
 /// one poll.
 fn recover_unwoken_receiver(endpoint: KernelEndpointHandle, receiver: u64) {
     if !multitask::endpoint_receiver_still_waiting(receiver, endpoint.raw()) {
+        kernel_ipc_runtime::api::endpoint::note_endpoint_event(
+            endpoint,
+            b'D',
+            multitask::receiver_wait_snapshot(receiver, endpoint.raw()),
+            receiver,
+        );
         return;
     }
     let _ = kernel_ipc_runtime::api::restore_endpoint_receiver_waiter(endpoint, receiver);
+    let snapshot = multitask::receiver_wait_snapshot(receiver, endpoint.raw());
     if !multitask::wake_task(receiver) {
+        kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'Z', snapshot, receiver);
+        // A paired receiver is not independently wakeable by design; the
+        // refused wake is recorded for replay at the owning CPU's next
+        // scheduler entry, so only other refusals are anomalies.
+        if snapshot >> 5 == 7 {
+            return;
+        }
         debug::record_milestone(
             debug::LogCategory::Compat,
             "ipc-unwoken-receiver-wake-refused",

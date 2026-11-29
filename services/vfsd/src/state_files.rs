@@ -186,6 +186,10 @@ impl VfsState {
             match self.resolve_path_follow(request, request.dirfd, path, follow_last) {
                 Ok(path) => path,
                 Err(errno) => {
+                    if errno == EBUSY {
+                        debug_line(&format!("vfsd: open busy stage=resolve pid={} tid={} operation={:016x}{:016x}",
+                            request.pid, request.tid, request.operation_hi, request.operation_lo));
+                    }
                     response.status = errno;
                     return;
                 }
@@ -232,7 +236,13 @@ impl VfsState {
                     self.emit_inotify(path, linux_abi::IN_OPEN, is_dir);
                 }
             }
-            Err(errno) => response.status = errno,
+            Err(errno) => {
+                if errno == EBUSY {
+                    debug_line(&format!("vfsd: open busy stage=open pid={} tid={} operation={:016x}{:016x}",
+                        request.pid, request.tid, request.operation_hi, request.operation_lo));
+                }
+                response.status = errno;
+            }
         }
     }
 

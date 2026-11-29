@@ -134,11 +134,17 @@ pub(in crate::multitask) fn submit(
 pub(in crate::multitask) fn poll(receipt: Receipt) -> Option<Result<(), SpawnTaskError>> {
     let row = task_table::get(receipt.slot).creation_work.lock();
     if row.nonce != receipt.nonce || row.id != receipt.id {
+        // The slot was reused before this creator read its outcome. The thread
+        // may have been created and already exited, so this is not a refusal.
+        super::record_refusal(super::Refusal::ReceiptLost, receipt.id, receipt.slot);
         return Some(Err(SpawnTaskError::ThreadPublicationRefused));
     }
     match row.phase {
         Phase::Complete => Some(row.outcome),
-        Phase::Poisoned | Phase::Vacant => Some(Err(SpawnTaskError::ThreadPublicationRefused)),
+        Phase::Poisoned | Phase::Vacant => {
+            super::record_refusal(super::Refusal::RowPoisoned, receipt.id, receipt.slot);
+            Some(Err(SpawnTaskError::ThreadPublicationRefused))
+        }
         Phase::Pending | Phase::Executing => None,
     }
 }

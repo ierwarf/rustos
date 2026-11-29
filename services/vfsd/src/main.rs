@@ -122,6 +122,7 @@ mod snapshot_worker;
 mod snapshot_output;
 mod shared_frames;
 use snapshot_output::{ExecutableSnapshotOpen, SnapshotWriter};
+mod operation_end;
 mod storage_owner;
 mod util;
 

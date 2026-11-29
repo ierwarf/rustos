@@ -468,6 +468,10 @@ impl VfsState {
                             create_attrs,
                         )
                     }.inspect_err(|&errno| {
+                        if errno == EBUSY {
+                            debug_line(&format!("vfsd: open busy stage=mount-open pid={} tid={} operation={:016x}{:016x}",
+                                request.pid, request.tid, request.operation_hi, request.operation_lo));
+                        }
                         if !open_metadata_errno_is_routine(errno) {
                             debug_line(&format!(
                                 "vfsd: open failed stage=metadata errno={errno} path={path}"
@@ -543,16 +547,29 @@ impl VfsState {
         // Never publish a new open description without charging its exact
         // client Job. The storage metadata lock has been dropped above and
         // the rootd control IPC runs in the service receiver, not ring0.
-        self.bill_open_description(id, request.pid)?;
+        self.bill_open_description(id, request.pid).inspect_err(|&errno| {
+            if errno == EBUSY {
+                debug_line(&format!("vfsd: open busy stage=billing pid={} tid={} operation={:016x}{:016x}",
+                    request.pid, request.tid, request.operation_hi, request.operation_lo));
+            }
+        })?;
         if let Err(errno)=self.checkpoint_open_description(request, id, &handle) {
             // A checkpoint partial write can be replayed, but its unexposed
             // session charge must not leak when an OPEN did not complete.
             // The exact ticket survives if the refund ACK is ambiguous.
-            let refund=self.cancel_unpublished_open_description(id);
-            if refund.is_err() {
-                return Err(EBUSY);
+            if errno == EBUSY {
+                debug_line(&format!("vfsd: open busy stage=checkpoint pid={} tid={} operation={:016x}{:016x}",
+                    request.pid, request.tid, request.operation_hi, request.operation_lo));
             }
-            return Err(errno);
+            let refund = self.cancel_unpublished_open_description(id);
+            if let Err(refund_errno) = refund {
+                debug_line(&format!(
+                    "vfsd: open checkpoint cancellation unconfirmed pid={} tid={} operation={:016x}{:016x} checkpoint_errno={} cancel_errno={}",
+                    request.pid, request.tid, request.operation_hi, request.operation_lo,
+                    errno, refund_errno
+                ));
+            }
+            return Err(vfsd::open_billing::failed_open_checkpoint_errno(errno, refund));
         }
         // This source point remains before the live handle table insert.
         // No later fallible transition may forget this exact client ticket.

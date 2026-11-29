@@ -14,10 +14,12 @@
 //!   widening, guessed owner identity, or unbounded policy worker creation.
 //! - **Evidence:** `commercial-envelope`, `service-call-authority`.
 mod app_buffer;
+use std::collections::HashMap;
 use std::io::Write;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -60,6 +62,8 @@ const SYS_GETTID: u64 = 186;
 const SESSIOND_IOCTL_WORKERS: usize = 4;
 const UISERVER_IOCTL_WORKERS: usize = 1;
 const IOCTL_WORKER_QUEUE_CAPACITY: usize = 8;
+// Include active calls as well as queued calls; each provider has its own quota.
+const IOCTL_PER_CALLER_LIMIT: usize = 2;
 const IOCTL_POLICY_BUDGET_MS: u64 = rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
 
 static REPLY_FAILURE_DIAGNOSTICS: rustos_svc_runtime::ipc::ReplyFailureDiagnostics =
@@ -71,11 +75,46 @@ struct IoctlWork {
     reply_cap: u64,
     request: DevmgrdDeviceIoctlRequest,
     deadline: AbsoluteDeadline,
+    _permit: IoctlPermit,
+}
+
+#[derive(Default)]
+struct IoctlAdmission {
+    callers: Mutex<HashMap<u64, usize>>,
+}
+
+struct IoctlPermit {
+    admission: Arc<IoctlAdmission>,
+    pid: u64,
+}
+
+impl IoctlAdmission {
+    fn try_acquire(self: &Arc<Self>, pid: u64) -> Option<IoctlPermit> {
+        let mut callers = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+        let count = callers.entry(pid).or_default();
+        if *count >= IOCTL_PER_CALLER_LIMIT {
+            return None;
+        }
+        *count += 1;
+        Some(IoctlPermit { admission: Arc::clone(self), pid })
+    }
+}
+
+impl Drop for IoctlPermit {
+    fn drop(&mut self) {
+        let mut callers = self.admission.callers.lock().unwrap_or_else(|e| e.into_inner());
+        let count = callers.get_mut(&self.pid).expect("live ioctl permit");
+        *count -= 1;
+        if *count == 0 {
+            callers.remove(&self.pid);
+        }
+    }
 }
 
 struct IoctlWorkers {
     senders: Vec<SyncSender<IoctlWork>>,
     next_worker: AtomicUsize,
+    admission: Arc<IoctlAdmission>,
 }
 
 fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
@@ -175,6 +214,7 @@ fn start_ioctl_workers(owner: &'static str, count: usize) -> Result<IoctlWorkers
     Ok(IoctlWorkers {
         senders,
         next_worker: AtomicUsize::new(0),
+        admission: Arc::default(),
     })
 }
 
@@ -277,9 +317,14 @@ fn serve(
                         rustos_svc_runtime::syscall::monotonic_nanos(),
                         IOCTL_POLICY_BUDGET_MS * NANOS_PER_MILLI,
                     );
-                    match workers.try_send(IoctlWork { reply_cap, request, deadline }) {
-                        Ok(()) => continue,
-                        Err(reply_cap) => reply_device_ioctl_status(reply_cap, libc::EAGAIN),
+                    if let Some(permit) = workers.admission.try_acquire(sender_pid) {
+                        match workers.try_send(IoctlWork { reply_cap, request, deadline, _permit: permit }) {
+                            Ok(()) => continue,
+                            Err(reply_cap) => reply_device_ioctl_status(reply_cap, libc::EAGAIN),
+                        }
+                    } else {
+                        // Refused before enqueue or any provider mutation.
+                        reply_device_ioctl_status(reply_cap, libc::EAGAIN)
                     }
                 } else {
                     reply_device_ioctl(reply_cap, &request, None)
@@ -1350,6 +1395,46 @@ mod tests {
         assert_eq!(lane(authorize, CONSOLE_IOCTL_GET_STATE, false), Some(IoctlLane::Sessiond));
         assert_eq!(lane(DEVMGRD_IPC_OP_IOCTL_ROUTE, DISPLAY_IOCTL_GET_INFO, false), None);
         assert_eq!(lane(authorize, CONSOLE_IOCTL_CREATE_SESSION, false), None);
+    }
+
+    #[test]
+    fn delegated_admission_is_per_caller_and_released_on_drop() {
+        let session = Arc::new(IoctlAdmission::default());
+        let display = Arc::new(IoctlAdmission::default());
+        let a = session.try_acquire(10).unwrap();
+        let b = session.try_acquire(10).unwrap();
+        assert!(session.try_acquire(10).is_none());
+        let other = session.try_acquire(11).unwrap();
+        let independent_provider = display.try_acquire(10).unwrap();
+        drop(a);
+        let replacement = session.try_acquire(10).unwrap();
+        drop((b, other, independent_provider, replacement));
+        assert!(session.callers.lock().unwrap().is_empty());
+        assert!(display.callers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejected_queue_work_releases_caller_permit() {
+        let admission = Arc::new(IoctlAdmission::default());
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let workers = IoctlWorkers {
+            senders: vec![sender],
+            next_worker: AtomicUsize::new(0),
+            admission: Arc::clone(&admission),
+        };
+        let work = |reply_cap| IoctlWork {
+            reply_cap,
+            request: DevmgrdDeviceIoctlRequest::default(),
+            deadline: AbsoluteDeadline::at(1),
+            _permit: admission.try_acquire(10).unwrap(),
+        };
+        assert!(workers.try_send(work(1)).is_ok());
+        assert_eq!(workers.try_send(work(2)), Err(2));
+        // The full queue did not leak its rejected permit.
+        assert!(admission.try_acquire(10).is_some());
+        drop(receiver);
+        assert_eq!(workers.try_send(work(3)), Err(3));
+        assert!(admission.callers.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -12,7 +12,8 @@ const EINVAL: i32 = 22;
 const ESTALE: i32 = 116;
 const ENOSPC: i32 = 28;
 const CAPACITY: usize = BOOTSTRAP_MANIFEST.len() + POST_INIT_MANIFEST.len();
-pub(crate) const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000;
+pub(crate) const DEFAULT_TIMEOUT_NS: u64 =
+    rustos_user_abi::timeouts::SERVICE_HEALTH_TIMEOUT_MS * 1_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Witness {

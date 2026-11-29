@@ -581,6 +581,21 @@ fn reply_commercial_request(
     None
 }
 
+/// The instant a read for a requester that stops waiting at `end_ns` must
+/// finish by. `ETIMEDOUT` when that instant has already passed, so an abandoned
+/// request costs no device work.
+fn request_deadline(end_ns: u64) -> Result<Instant, i32> {
+    if end_ns == 0 {
+        // No end supplied: the class ceiling, with no clock read.
+        return Ok(Instant::now() + read_engine::COMPLETION_TIMEOUT);
+    }
+    let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
+    let ceiling_ns = read_engine::COMPLETION_TIMEOUT.as_nanos() as u64;
+    let budget_ns = rustos_user_abi::timeouts::callee_budget_ns(now_ns, end_ns, ceiling_ns)
+        .ok_or(libc::ETIMEDOUT)?;
+    Ok(Instant::now() + Duration::from_nanos(budget_ns))
+}
+
 fn reply_bulk_read(
     reply_cap: u64,
     request: &CommercialMaxProtocolRequest,
@@ -607,12 +622,16 @@ fn reply_bulk_read(
         }
         Ok(()) => match dvm_e2e_ready_cached(cached_info).and_then(|info| {
             require_request_generation(request, info)?;
+            // The requester stops waiting at `arg3`; work for nobody is not
+            // started, and a started read is bounded by that end.
+            let deadline = request_deadline(request.arg3)?;
             block::read_into_with_info(
                 info,
                 request.arg0,
                 request.arg1,
                 request.arg2,
                 &mut response.payload,
+                deadline,
             )
         }) {
             Ok(written) => {
@@ -704,6 +723,7 @@ fn dispatch_commercial(
                 request.arg1,
                 request.arg2,
                 &mut response.payload,
+                Instant::now() + read_engine::COMPLETION_TIMEOUT,
             )?;
             response.value0 = request.arg0;
             response.value1 = written as u64;
@@ -805,12 +825,21 @@ fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result
             Ok(())
         }
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ
-        | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK
             if request.path_len == 0
                 && request.payload_len == 0
                 && request.arg0 != 0
                 && request.arg2 != 0
                 && request.arg3 == 0 =>
+        {
+            Ok(())
+        }
+        // `arg3` is the `CLOCK_MONOTONIC` instant at which the requester stops
+        // waiting, or 0 for a requester that supplies none.
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK
+            if request.path_len == 0
+                && request.payload_len == 0
+                && request.arg0 != 0
+                && request.arg2 != 0 =>
         {
             Ok(())
         }
@@ -947,20 +976,15 @@ mod tests {
     fn bulk_read_reuses_read_authority_instead_of_minting_a_new_right() {
         // Authority is the service's single typed capability; an op carries no
         // right of its own. The bulk variant is therefore the same request
-        // class as a plain read: identical admission and refusal.
-        for (arg0, arg2, arg3, payload_len) in [
-            (7, 15, 0, 0),
-            (0, 15, 0, 0),
-            (7, 0, 0, 0),
-            (7, 15, 1, 0),
-            (7, 15, 0, 1),
-        ] {
+        // class as a plain read: identical admission and refusal, except that
+        // `arg3` is the requester's end instant on the bulk form and must stay
+        // zero on the plain form.
+        for (arg0, arg2, payload_len) in [(7, 15, 0), (0, 15, 0), (7, 0, 0), (7, 15, 1)] {
             let shape = |op| {
                 let mut r = request(op);
                 r.arg0 = arg0;
                 r.arg1 = 11;
                 r.arg2 = arg2;
-                r.arg3 = arg3;
                 r.payload_len = payload_len;
                 validate_commercial_request(&r)
             };
@@ -969,6 +993,33 @@ mod tests {
                 shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ)
             );
         }
+    }
+
+    #[test]
+    fn only_the_bulk_read_carries_a_requester_end_in_arg3() {
+        let shape = |op, arg3| {
+            let mut r = request(op);
+            r.arg0 = 7;
+            r.arg1 = 11;
+            r.arg2 = 15;
+            r.arg3 = arg3;
+            validate_commercial_request(&r)
+        };
+        assert_eq!(shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, 0), Ok(()));
+        assert_eq!(shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, 123_456), Ok(()));
+        assert_eq!(shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ, 0), Ok(()));
+        assert_eq!(
+            shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ, 1),
+            Err(libc::EINVAL)
+        );
+    }
+
+    #[test]
+    fn a_request_without_an_end_gets_the_ceiling_and_never_reads_the_clock() {
+        let deadline = request_deadline(0).expect("no end is admitted");
+        let budget = deadline.saturating_duration_since(Instant::now());
+        assert!(budget <= read_engine::COMPLETION_TIMEOUT);
+        assert!(budget > read_engine::COMPLETION_TIMEOUT / 2);
     }
 
     #[test]

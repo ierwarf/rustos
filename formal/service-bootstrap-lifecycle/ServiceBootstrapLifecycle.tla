@@ -2,9 +2,10 @@
 EXTENDS Naturals
 
 (*******************************************************************************
-Models the root supervisor entry, helper-thread handoff, and initd dependency
-authorization path. Rust code is entered only through a stack-aligning raw
-trampoline, a non-final helper exit preserves the process-owned endpoint, and
+Models the root supervisor entry, private loader mailbox completion, and
+initd dependency authorization path. Rust code is entered only through a
+stack-aligning raw trampoline. The loader worker can remain parked after
+completion; a non-final helper exit preserves the process-owned endpoint, and
 initd receives lookup authority for exactly the bootstrap dependencies declared
 by rootd before it starts post-init services.
 
@@ -62,19 +63,26 @@ CloneWorker ==
     /\ UNCHANGED <<entryAligned, workerCompleted, endpointPublished,
                    declaredDependenciesAuthorized, lookupOutcome>>
 
-ExitNonfinalWorker ==
+CompleteWorker ==
     /\ phase = "supervisor-worker"
     /\ processThreads = 2
     /\ endpointPublished
     /\ phase' = "supervisor"
-    /\ processThreads' = 1
     /\ workerCompleted' = TRUE
-    /\ UNCHANGED <<entryAligned, endpointPublished,
+    /\ UNCHANGED <<entryAligned, processThreads, endpointPublished,
+                   declaredDependenciesAuthorized, lookupOutcome>>
+
+ExitNonfinalWorker ==
+    /\ phase = "supervisor"
+    /\ processThreads = 2
+    /\ workerCompleted
+    /\ processThreads' = 1
+    /\ UNCHANGED <<phase, entryAligned, workerCompleted, endpointPublished,
                    declaredDependenciesAuthorized, lookupOutcome>>
 
 ActivateInitd ==
     /\ phase = "supervisor"
-    /\ processThreads = 1
+    /\ processThreads \in 1..2
     /\ workerCompleted
     /\ endpointPublished
     /\ phase' = "initd-active"
@@ -116,6 +124,7 @@ Next ==
     \/ RejectMissingTrampoline
     \/ EnterSupervisor
     \/ CloneWorker
+    \/ CompleteWorker
     \/ ExitNonfinalWorker
     \/ ActivateInitd
     \/ AuthorizeDeclaredDependencies

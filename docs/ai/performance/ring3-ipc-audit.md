@@ -10,7 +10,7 @@ For service identity and routing policy see [core ABI](../abi/core.md).
 
 | Owner and traffic | Direct and transitive dependencies | Important source anchors |
 | --- | --- | --- |
-| `rootd`: bootstrap, replacement and supervisor policy | Boot starts core services through the kernel; later stages through loaderd. Cooperative loader transactions dispatch loaderd/vfsd callbacks while a worker owns the rootd receiver. The rootd worker still sends a completion to its own endpoint. Rootd issues typed service/Job/kernel grants, serves incarnation-bound personality authorization, scheduling, accounting and replay/checkpoint requests. | `services/rootd/src/{main,loader_transaction,loader_realm,jobs,kernel_policy,service_checkpoint}.rs` |
+| `rootd`: bootstrap, replacement and supervisor policy | Boot starts core services through the kernel; later stages through loaderd. The original rootd supervisor dispatches loaderd/vfsd callbacks while a private worker owns only the loader call. The worker posts the exact terminal result to a one-slot mailbox and notifies rootd without a self-RPC. Rootd issues typed service/Job/kernel grants, serves incarnation-bound personality authorization, scheduling, accounting and replay/checkpoint requests. | `services/rootd/src/{main,loader_transaction,loader_realm,jobs,kernel_policy,service_checkpoint}.rs` |
 | `initd`: startup and operator updates | Loaderd spawn, atomic activation batch, then exact-PID kernel endpoint waits; rootd grants, registers, reconciles and retires leases. Update loop queries rootd or asks loaderd to stage a release. | `services/initd/src/{main,activation,lease_reconciliation,scheduling_context,update_control,update_supervisor}.rs` |
 | `runtimed` / `sessiond`: launch, console and control | `runtimed` owns the named `SESSIOND` endpoint; client/sessiond binary uses local AF_UNIX `RuntimeClient` requests. Runtime calls rootd for scheduling grants, deferred service admission and session debit/refund; loaderd for spawn, activation and opt-in image probe. UI console graph get, input, focus and output reach runtimed via compat ioctl, some through devmgrd. | `services/runtimed/src/{main,socket,spawn,launch_worker,session_accounting,scheduling_context}.rs`, `services/sessiond/src/main.rs`, `libs/runtime-control/src/lib.rs` |
 | `loaderd`: executable admission | Main snapshot, interpreter and PE imports: thread-bound `BEGIN/POLL/CANCEL` with vfsd, ultimately storaged for volume reads. ELF/PE admission and Job placement stay in loaderd; rootd personality/resource or release attestation remains an explicit policy call. Process construction/activation brokers in Ring 0 are not procd IPC. | `services/loaderd/src/{main,image_staging,snapshot_client,personality_gate,release_attestation,elf,pe_runtime}.rs`, `libs/rustos-svc-runtime/src/loader_client.rs` |
@@ -54,6 +54,9 @@ For service identity and routing policy see [core ABI](../abi/core.md).
   PID/TID, not invented send time.
 
 ## Integrated follow-up
+
+For a per-service replacement plan and the later interactive Chrome evidence,
+see the [structure audit](ring3-structure-audit.md).
 
 See the [service concurrency contract](../service-concurrency-contract.md) for
 current class limits and the [errno audit](../abi/ipc-errno-audit.md) for the

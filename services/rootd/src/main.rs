@@ -67,7 +67,7 @@ use core::mem::size_of;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
 use core::slice;
-use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rustos_user_abi::syscall::{
     CommercialMaxCapabilityLeaseWire, CommercialMaxProtocolDescriptorWire,
@@ -81,7 +81,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_CAPABILITY, COMMERCIAL_MAX_PROTOCOL_MAX_DESCRIPTORS,
     COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR, COMMERCIAL_MAX_ROOTD_OP_BOOTSTRAP_MANIFEST,
     COMMERCIAL_MAX_ROOTD_OP_CORE_SERVICE_LEASE, COMMERCIAL_MAX_ROOTD_OP_DEPENDENCY_GRAPH,
-    COMMERCIAL_MAX_ROOTD_OP_LOADER_WORKER_COMPLETE, COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_IDL,
+    COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_IDL,
     COMMERCIAL_MAX_ROOTD_OP_SLOW_REQUEST_AUTHORIZE,
     COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_RECLAIM_IDL, COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL,
     COMMERCIAL_MAX_ROOTD_OP_RESTART_POLICY, COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT,
@@ -171,21 +171,20 @@ static INITD_LOADER_REQUEST: RootdIpcCell<LoaderSpawnRequest> =
 static INITD_LOADER_RESPONSE: RootdIpcCell<LoaderSpawnResponse> =
     RootdIpcCell(UnsafeCell::new(empty_loader_spawn_response()));
 
-const LOADER_WORKER_IDLE: usize = 0;
-const LOADER_WORKER_RUNNING: usize = 1;
-const LOADER_WORKER_RESULT_READY: usize = 2;
-const LOADER_WORKER_COMPLETE: usize = 3;
-const LOADER_WORKER_EXITED: usize = 4;
 const LOADER_WORKER_STACK_BYTES: usize = 64 * 1024;
-
-static LOADER_WORKER_STATE: AtomicUsize = AtomicUsize::new(LOADER_WORKER_IDLE);
+/// Wake-loss backstop; ordinary completion notifies the supervisor endpoint.
+const LOADER_SUPERVISOR_WAIT_MS: u64 = 50;
+static LOADER_MAILBOX: loader_transaction::Mailbox<LoaderJob> = loader_transaction::Mailbox::new();
+#[cfg(not(test))]
 static LOADER_WORKER_ENDPOINT: AtomicU64 = AtomicU64::new(0);
-static LOADER_WORKER_LEASES_PTR: AtomicUsize = AtomicUsize::new(0);
-static LOADER_WORKER_LEASES_LEN: AtomicUsize = AtomicUsize::new(0);
-static LOADER_WORKER_POST_INIT_PTR: AtomicUsize = AtomicUsize::new(0);
-static LOADER_WORKER_POST_INIT_LEN: AtomicUsize = AtomicUsize::new(0);
-static LOADER_WORKER_CHECKPOINTS_PTR: AtomicUsize = AtomicUsize::new(0);
-static LOADER_WORKER_RESULT: AtomicI64 = AtomicI64::new(0);
+#[cfg(not(test))]
+static LOADER_WORKER_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+enum LoaderJob {
+    Spawn { path: &'static [u8], weight_micros: u64, job_handle: u64 },
+    ConfigureRealm { endpoint: u64, descriptor: i32 },
+}
 
 #[repr(align(16))]
 struct LoaderWorkerStack([u8; LOADER_WORKER_STACK_BYTES]);
@@ -1332,8 +1331,7 @@ fn validate_commercial_max_request(
             | COMMERCIAL_MAX_ROOTD_OP_UPDATE_ROLLBACK
             | COMMERCIAL_MAX_ROOTD_OP_UPDATE_SEAL
             | COMMERCIAL_MAX_ROOTD_OP_UPDATE_INSPECT
-            | COMMERCIAL_MAX_ROOTD_OP_SLOW_REQUEST_AUTHORIZE
-            | COMMERCIAL_MAX_ROOTD_OP_LOADER_WORKER_COMPLETE => Ok(()),
+            | COMMERCIAL_MAX_ROOTD_OP_SLOW_REQUEST_AUTHORIZE => Ok(()),
             COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT => {
                 if request.path_len == 0
                     || request.payload_len != 0
@@ -1534,11 +1532,6 @@ fn fill_commercial_max_response(
             )?;
             response.value0 = revision;
             response.value1 = service;
-            Ok(())
-        }
-        COMMERCIAL_MAX_ROOTD_OP_LOADER_WORKER_COMPLETE => {
-            complete_loader_worker(request, sender)?;
-            response.value0 = 1;
             Ok(())
         }
         COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT => {
@@ -1993,37 +1986,6 @@ fn fill_commercial_max_response(
         }
         _ => Err(22),
     }
-}
-
-fn complete_loader_worker(
-    request: &CommercialMaxProtocolRequest,
-    sender: IpcSenderIdentity,
-) -> Result<(), i32> {
-    if request.path_len != 0
-        || request.payload_len != 0
-        || request.arg0 != 0
-        || request.arg1 != 0
-        || request.arg2 != 0
-        || request.arg3 != 0
-    {
-        return Err(22);
-    }
-    let rootd_pid = syscall0(SYS_GETPID);
-    if rootd_pid <= 0 || sender.pid != rootd_pid as u64 {
-        return Err(13);
-    }
-    LOADER_WORKER_STATE
-        .compare_exchange(
-            LOADER_WORKER_RESULT_READY,
-            LOADER_WORKER_COMPLETE,
-            // ORDERING: exact-state handoff RESULT_READY -> COMPLETE. Acquire pairs with
-            // complete_loader_supervision's Release store of RESULT_READY, so the result is
-            // visible; Release publishes COMPLETE to the worker loop's Acquire load.
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .map(|_| ())
-        .map_err(|_| 16)
 }
 
 fn fill_capability_response(
@@ -3444,9 +3406,16 @@ fn spawn_exec_via_loaderd_cooperative(
     weight_micros: u64,
     job_handle: u64,
 ) -> Result<u64, i64> {
-    with_loader_supervision(endpoint, leases, post_init_leases, service_checkpoints, || {
-        spawn_exec_via_loaderd_blocking(path, weight_micros, job_handle)
-    })
+    use rustos_user_abi::syscall::{JOB_RIGHT_CREATE_PROCESS, JOB_RIGHT_DUPLICATE,
+        JOB_RIGHT_INSPECT, JOB_RIGHT_KILL, JOB_RIGHT_TRANSFER};
+    // Callback/lifecycle handling on the supervisor may close the original
+    // descriptor; this exact duplicate stays live until the one job settles.
+    let owned = jobs::duplicate(job_handle, JOB_RIGHT_CREATE_PROCESS | JOB_RIGHT_DUPLICATE
+        | JOB_RIGHT_INSPECT | JOB_RIGHT_KILL | JOB_RIGHT_TRANSFER)?;
+    let result = with_loader_supervision(endpoint, leases, post_init_leases, service_checkpoints,
+        LoaderJob::Spawn { path, weight_micros, job_handle: owned });
+    jobs::close(owned);
+    result
 }
 
 fn with_loader_supervision(
@@ -3454,247 +3423,90 @@ fn with_loader_supervision(
     leases: &mut [Lease],
     post_init_leases: &mut [PostInitLease],
     service_checkpoints: &mut ServiceCheckpointStore,
-    operation: impl FnOnce() -> Result<u64, i64>,
+    job: LoaderJob,
 ) -> Result<u64, i64> {
+    // All loader jobs have the existing boot-control budget. An unobservable
+    // worker cannot be abandoned: it still owns a potentially committed PID.
+    let deadline = rustos_svc_runtime::syscall::monotonic_nanos().saturating_add(
+        2 * rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS * 1_000_000,
+    );
     loader_transaction::run(
-        || start_loader_supervisor_worker(endpoint, leases, post_init_leases, service_checkpoints),
-        operation,
-        complete_loader_supervision,
+        || submit_loader_work(endpoint, job),
+        || LOADER_MAILBOX.take_result(),
+        || {
+            let now = rustos_svc_runtime::syscall::monotonic_nanos();
+            if now >= deadline {
+                fail_closed(b"rootd: fatal loader worker outcome unavailable\n");
+            }
+            service_memory_pressure(leases, post_init_leases, now);
+            drain_lifecycle_events(leases, post_init_leases, service_checkpoints);
+            serve_rootd_once(endpoint, leases, post_init_leases, service_checkpoints,
+                true, Some(LOADER_SUPERVISOR_WAIT_MS));
+        },
     )
 }
 
-fn complete_loader_supervision(result: Result<u64, i64>) -> Result<u64, i64> {
-    let encoded = match result {
-        Ok(pid) => i64::try_from(pid).unwrap_or(-75),
-        Err(errno) => errno.checked_neg().unwrap_or(-75),
-    };
-    // ORDERING: the Release store of RESULT_READY below publishes this result; its
-    // acquirer is complete_loader_worker's AcqRel CAS (RESULT_READY -> COMPLETE).
-    LOADER_WORKER_RESULT.store(encoded, Ordering::Relaxed);
-    LOADER_WORKER_STATE.store(LOADER_WORKER_RESULT_READY, Ordering::Release);
-    if signal_loader_worker_completion().is_err() {
-        fail_closed(b"rootd: fatal loader supervisor completion rejected\n");
-    }
-    // ORDERING: Acquire pairs with the worker's Release store of EXITED: after it
-    // the worker no longer touches the borrowed lease/checkpoint storage, so this
-    // thread may use it again.
-    while LOADER_WORKER_STATE.load(Ordering::Acquire) != LOADER_WORKER_EXITED {
-        yield_now();
-    }
-    // ORDERING: read after the EXITED Acquire above; it is either the value stored
-    // at the top of this function or the worker's -22 start failure, which the
-    // worker's Release store of EXITED orders.
-    let result = decode_loader_worker_result(LOADER_WORKER_RESULT.load(Ordering::Acquire));
-    LOADER_WORKER_RESULT.store(0, Ordering::Relaxed);
-    LOADER_WORKER_ENDPOINT.store(0, Ordering::Relaxed);
-    LOADER_WORKER_LEASES_PTR.store(0, Ordering::Relaxed);
-    LOADER_WORKER_LEASES_LEN.store(0, Ordering::Relaxed);
-    LOADER_WORKER_POST_INIT_PTR.store(0, Ordering::Relaxed);
-    LOADER_WORKER_POST_INIT_LEN.store(0, Ordering::Relaxed);
-    LOADER_WORKER_CHECKPOINTS_PTR.store(0, Ordering::Relaxed);
-    // ORDERING: Release returns the handoff slot to IDLE after the words above were
-    // cleared; pairs with the AcqRel CAS that starts the next transaction.
-    LOADER_WORKER_STATE.store(LOADER_WORKER_IDLE, Ordering::Release);
-    debug_line(b"rootd: loader supervisor worker completed\n");
-    result
-}
-
-fn start_loader_supervisor_worker(
-    endpoint: u64,
-    leases: &mut [Lease],
-    post_init_leases: &mut [PostInitLease],
-    service_checkpoints: &mut ServiceCheckpointStore,
-) -> Result<(), i64> {
-    LOADER_WORKER_STATE
-        .compare_exchange(
-            LOADER_WORKER_IDLE,
-            LOADER_WORKER_RUNNING,
-            // ORDERING: CAS IDLE -> RUNNING admits at most one worker. Acquire pairs with
-            // complete_loader_supervision's Release IDLE store, so the previous
-            // transaction's cleanup is visible before the handoff words are rewritten.
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .map_err(|_| 16_i64)?;
-    // ORDERING: Release stores publish the handoff words (endpoint, lease and
-    // post-init slices, checkpoint store) to the new worker, whose Acquire loads in
-    // loader_supervisor_worker_entry pair with them.
-    LOADER_WORKER_ENDPOINT.store(endpoint, Ordering::Release);
-    LOADER_WORKER_LEASES_PTR.store(leases.as_mut_ptr() as usize, Ordering::Release);
-    // ORDERING: lease-slice length handoff, same pairing as above.
-    LOADER_WORKER_LEASES_LEN.store(leases.len(), Ordering::Release);
-    // ORDERING: post-init slice handoff, same pairing as above.
-    LOADER_WORKER_POST_INIT_PTR.store(post_init_leases.as_mut_ptr() as usize, Ordering::Release);
-    LOADER_WORKER_POST_INIT_LEN.store(post_init_leases.len(), Ordering::Release);
-    // ORDERING: checkpoint-store handoff, same pairing as above.
-    LOADER_WORKER_CHECKPOINTS_PTR.store(
-        service_checkpoints as *mut ServiceCheckpointStore as usize,
-        Ordering::Release,
-    );
-    LOADER_WORKER_RESULT.store(0, Ordering::Relaxed);
-    if let Err(errno) = spawn_loader_worker_thread() {
-        // ORDERING: Release rolls the slot back to IDLE; no worker was created, so no
-        // thread observes the handoff words stored above.
-        LOADER_WORKER_STATE.store(LOADER_WORKER_IDLE, Ordering::Release);
-        return Err(errno);
-    }
-    Ok(())
-}
-
 #[cfg(not(test))]
-fn spawn_loader_worker_thread() -> Result<(), i64> {
-    // SAFETY: `LOADER_WORKER_STACK` is a private 16-aligned static; the pointer is
-    // one-past-the-end of its array (in bounds for arithmetic) and no reference
-    // is formed. The IDLE -> RUNNING CAS above admits a single user of the stack.
-    let stack_top = unsafe {
-        core::ptr::addr_of_mut!(LOADER_WORKER_STACK.0)
-            .cast::<u8>()
-            .add(LOADER_WORKER_STACK_BYTES) as u64
-    };
-    let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-    let result: i64;
-    // SAFETY: `clone` with CLONE_VM|CLONE_THREAD on the exclusive static stack; the
-    // child branch never returns (`call` into a `-> !` entry, then `ud2`) and only
-    // the parent reaches the code after the block. rcx/r11 are declared clobbered.
-    unsafe {
-        asm!(
-            "syscall",
-            "test rax, rax",
-            "jnz 2f",
-            "call {entry}",
-            "ud2",
-            "2:",
-            entry = sym loader_supervisor_worker_entry,
-            inlateout("rax") SYS_CLONE as i64 => result,
-            in("rdi") flags,
-            in("rsi") stack_top,
-            in("rdx") 0_u64,
-            in("r10") 0_u64,
-            in("r8") 0_u64,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    if result <= 0 {
-        Err(if result < 0 { -result } else { 11 })
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-fn spawn_loader_worker_thread() -> Result<(), i64> {
-    Err(38)
-}
-
-#[cfg(not(test))]
-extern "C" fn loader_supervisor_worker_entry() -> ! {
-    // ORDERING: Acquire pairs with start_loader_supervisor_worker's Release stores
-    // of the handoff words (clone itself also orders thread start).
-    let endpoint = LOADER_WORKER_ENDPOINT.load(Ordering::Acquire);
-    let leases_ptr = LOADER_WORKER_LEASES_PTR.load(Ordering::Acquire) as *mut Lease;
-    let leases_len = LOADER_WORKER_LEASES_LEN.load(Ordering::Acquire);
-    // ORDERING: same Acquire pairing with the Release handoff stores.
-    let post_init_ptr = LOADER_WORKER_POST_INIT_PTR.load(Ordering::Acquire) as *mut PostInitLease;
-    let post_init_len = LOADER_WORKER_POST_INIT_LEN.load(Ordering::Acquire);
-    let checkpoints_ptr =
-        LOADER_WORKER_CHECKPOINTS_PTR.load(Ordering::Acquire) as *mut ServiceCheckpointStore;
-    if endpoint == 0 || leases_ptr.is_null() || post_init_ptr.is_null() || checkpoints_ptr.is_null()
-    {
-        // ORDERING: the Relaxed failure result is published by the Release EXITED store
-        // below, which complete_loader_supervision acquires before reading it.
-        LOADER_WORKER_RESULT.store(-22, Ordering::Relaxed);
-        LOADER_WORKER_STATE.store(LOADER_WORKER_EXITED, Ordering::Release);
-    } else {
-        // SAFETY: the pointers and lengths were derived from the parent's exclusive
-        // slices in start_loader_supervisor_worker (checked non-null). The parent is
-        // blocked in the loader transaction, whose operation closure does not capture
-        // them, so these are the only live accesses until EXITED is stored.
-        let leases = unsafe { slice::from_raw_parts_mut(leases_ptr, leases_len) };
-        // SAFETY: same handoff and exclusivity as `leases`, for the post-init slice.
-        let post_init_leases = unsafe { slice::from_raw_parts_mut(post_init_ptr, post_init_len) };
-        // SAFETY: same handoff and exclusivity: the parent's ServiceCheckpointStore,
-        // non-null checked above, used by nothing else until EXITED.
-        let service_checkpoints = unsafe { &mut *checkpoints_ptr };
-        // ORDERING: Acquire pairs with complete_loader_worker's AcqRel CAS
-        // (RESULT_READY -> COMPLETE), which this worker handles in serve_rootd_once.
-        while LOADER_WORKER_STATE.load(Ordering::Acquire) != LOADER_WORKER_COMPLETE {
-            // The supervisor loop is parked in the loaderd call; keep the
-            // pid snapshot fresh and cover the pass if the thread is absent.
-            service_memory_pressure(
-                leases,
-                post_init_leases,
-                rustos_svc_runtime::syscall::monotonic_nanos(),
-            );
-            drain_lifecycle_events(leases, post_init_leases, service_checkpoints);
-            serve_rootd_once(
-                endpoint,
-                leases,
-                post_init_leases,
-                service_checkpoints,
-                true,
-                None,
-            );
+fn submit_loader_work(endpoint: u64, job: LoaderJob) -> Result<(), i64> {
+    // Only the supervisor can start or submit from this call path. The static
+    // worker lives until process exit and never borrows the supervisor stack.
+    let owner = LOADER_WORKER_ENDPOINT.load(Ordering::Acquire);
+    if owner == 0 {
+        if endpoint == 0 { return Err(22); }
+        // ORDERING: Release publishes the owner endpoint to the new worker.
+        LOADER_WORKER_ENDPOINT.store(endpoint, Ordering::Release);
+        // SAFETY: only this single startup uses the private aligned stack.
+        let stack_top = unsafe { core::ptr::addr_of_mut!(LOADER_WORKER_STACK.0)
+            .cast::<u8>().add(LOADER_WORKER_STACK_BYTES) as u64 };
+        // SAFETY: the worker exclusively owns this stack and never returns.
+        if let Err(errno) = unsafe { rustos_svc_runtime::worker::spawn(stack_top, loader_worker_entry) } {
+            LOADER_WORKER_ENDPOINT.store(0, Ordering::Release);
+            return Err(errno);
         }
-        // ORDERING: Release publishes that the worker's use of the borrowed storage has
-        // ended; pairs with the Acquire wait in complete_loader_supervision. The
-        // worker still runs its exit syscall on LOADER_WORKER_STACK after this store.
-        LOADER_WORKER_STATE.store(LOADER_WORKER_EXITED, Ordering::Release);
+    } else if owner != endpoint {
+        return Err(116); // worker is bound to the published rootd endpoint.
     }
-    let _ = syscall1(SYS_EXIT, 0);
-    loop {
-        core::hint::spin_loop();
-    }
-}
-
-#[cfg(not(test))]
-fn signal_loader_worker_completion() -> Result<(), i64> {
-    let endpoint = syscall1(SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, IPC_SERVICE_ROOTD);
-    let pid = syscall0(SYS_GETPID);
-    let tid = syscall0(SYS_GETTID);
-    if endpoint <= 0 || pid <= 0 || tid <= 0 {
-        return Err(5);
-    }
-    let mut request = CommercialMaxProtocolRequest::default();
-    request.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
-    request.header.protocol = COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR;
-    request.header.op = COMMERCIAL_MAX_ROOTD_OP_LOADER_WORKER_COMPLETE;
-    request.header.subject_pid = pid as u64;
-    request.header.subject_tid = tid as u64;
-    let mut response = CommercialMaxProtocolResponse::default();
-    let received = syscall5(
-        SYS_RUSTOS_IPC_CALL,
-        endpoint as u64,
-        (&request as *const CommercialMaxProtocolRequest) as u64,
-        size_of::<CommercialMaxProtocolRequest>() as u64,
-        (&mut response as *mut CommercialMaxProtocolResponse) as u64,
-        size_of::<CommercialMaxProtocolResponse>() as u64,
-    );
-    if received as usize != size_of::<CommercialMaxProtocolResponse>()
-        || !response.is_valid_envelope_for(&request)
-        || response.status != 0
-        || response.descriptor_count != 0
-        || response.payload_len != 0
-        || response.value0 != 1
-        || response.value1 != 0
-    {
-        return Err(5);
+    LOADER_MAILBOX.submit(job)?;
+    // ORDERING: Release makes the new wake generation visible to the idle
+    // worker's Acquire load. Futex compares the value after its wait arm.
+    LOADER_WORKER_EPOCH.fetch_add(1, Ordering::Release);
+    // SAFETY: permanent aligned futex word. A wake before park is also fine.
+    if unsafe { rustos_svc_runtime::syscall::futex_wake_private(LOADER_WORKER_EPOCH.as_ptr(), 1) } < 0 {
+        fail_closed(b"rootd: fatal loader worker wake failed\n");
     }
     Ok(())
 }
 
 #[cfg(test)]
-fn signal_loader_worker_completion() -> Result<(), i64> {
-    Err(38)
-}
+fn submit_loader_work(_endpoint: u64, _job: LoaderJob) -> Result<(), i64> { Err(38) }
 
-fn decode_loader_worker_result(encoded: i64) -> Result<u64, i64> {
-    if encoded > 0 {
-        Ok(encoded as u64)
-    } else if encoded < 0 {
-        Err(encoded.checked_neg().ok_or(75)?)
-    } else {
-        Err(5)
+#[cfg(not(test))]
+extern "C" fn loader_worker_entry() -> ! {
+    let endpoint = LOADER_WORKER_ENDPOINT.load(Ordering::Acquire);
+    loop {
+        // Sample before inspecting the queue: a submission after either read
+        // is visible in the mailbox or makes the kernel futex compare fail.
+        let epoch = LOADER_WORKER_EPOCH.load(Ordering::Acquire);
+        let Some(job) = LOADER_MAILBOX.take_job() else {
+            // SAFETY: permanent aligned futex word, never unmaps in rootd.
+            let rc = unsafe { rustos_svc_runtime::syscall::futex_wait_private(LOADER_WORKER_EPOCH.as_ptr(), epoch) };
+            if rc < 0 && rc != -11 && rc != -4 {
+                fail_closed(b"rootd: fatal loader worker wait failed\n");
+            }
+            continue;
+        };
+        let result = match job {
+            LoaderJob::Spawn { path, weight_micros, job_handle } =>
+                spawn_exec_via_loaderd_blocking(path, weight_micros, job_handle),
+            LoaderJob::ConfigureRealm { endpoint, descriptor } =>
+                loader_realm::configure_blocking(endpoint, descriptor).map(|()| 1),
+        };
+        if !LOADER_MAILBOX.complete(result) {
+            fail_closed(b"rootd: fatal loader mailbox lost running job\n");
+        }
+        // Shared completion is already authoritative. Receive uses a bounded
+        // backstop in case the coalescing wake itself is not observed.
+        let _ = rustos_svc_runtime::ipc::notify_endpoint(endpoint);
     }
 }
 
@@ -3712,8 +3524,8 @@ fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros: u64, job_
     {
         return Err(22);
     }
-    // SAFETY: INITD_LOADER_REQUEST is used only by the rootd supervisor thread, one
-    // spawn at a time. The worker never touches this storage.
+    // SAFETY: only the private loader worker uses this request buffer,
+    // and the one-slot mailbox admits just one operation.
     let request = unsafe { &mut *INITD_LOADER_REQUEST.0.get() };
     *request = empty_loader_spawn_request();
     request.version = LOADER_REQUEST_ABI_VERSION;
@@ -3750,8 +3562,8 @@ fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros: u64, job_
     copy_bytes(path, &mut request.argv_bytes);
     request.argv_bytes[path.len()] = 0;
 
-    // SAFETY: INITD_LOADER_RESPONSE is used only by the supervisor thread, one call
-    // at a time; the blocking call below returns before it is touched again.
+    // SAFETY: only the private loader worker uses this response buffer,
+    // and the blocking call returns before the next job.
     let response = unsafe { &mut *INITD_LOADER_RESPONSE.0.get() };
     *response = empty_loader_spawn_response();
     let result = jobs::call_loader(endpoint as u64, job_handle, request, response)?;
@@ -4364,14 +4176,6 @@ mod tests {
     }
 
     #[test]
-    fn loader_worker_result_is_fail_closed_and_preserves_errno() {
-        assert_eq!(decode_loader_worker_result(41), Ok(41));
-        assert_eq!(decode_loader_worker_result(-11), Err(11));
-        assert_eq!(decode_loader_worker_result(0), Err(5));
-        assert_eq!(decode_loader_worker_result(i64::MIN), Err(75));
-    }
-
-    #[test]
     fn root_supervisor_requests_require_exact_sender_and_canonical_unused_fields() {
         let mut request = CommercialMaxProtocolRequest::default();
         request.header.protocol = COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR;
@@ -4390,40 +4194,14 @@ mod tests {
     }
 
     #[test]
-    fn loader_worker_completion_is_same_process_and_exact_state_only() {
-        let pid = syscall0(SYS_GETPID) as u64;
-        let tid = syscall0(SYS_GETTID) as u64;
+    fn retired_loader_completion_opcode_cannot_publish_a_result() {
         let mut request = CommercialMaxProtocolRequest::default();
-        request.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
         request.header.protocol = COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR;
-        request.header.op = COMMERCIAL_MAX_ROOTD_OP_LOADER_WORKER_COMPLETE;
-        request.header.subject_pid = pid;
-        request.header.subject_tid = tid;
-        let sender = IpcSenderIdentity { pid, tid };
-
-        // ORDERING: test-only setup of the exact RESULT_READY state; same pairing as
-        // the production Release store.
-        LOADER_WORKER_STATE.store(LOADER_WORKER_RESULT_READY, Ordering::Release);
-        assert_eq!(complete_loader_worker(&request, sender), Ok(()));
-        // ORDERING: test-only read of the state after complete_loader_worker's CAS.
-        assert_eq!(
-            LOADER_WORKER_STATE.load(Ordering::Acquire),
-            LOADER_WORKER_COMPLETE
-        );
-        assert_eq!(complete_loader_worker(&request, sender), Err(16));
-        // ORDERING: test-only reset to IDLE between cases.
-        LOADER_WORKER_STATE.store(LOADER_WORKER_IDLE, Ordering::Release);
-
-        assert_eq!(
-            complete_loader_worker(
-                &request,
-                IpcSenderIdentity {
-                    pid: pid.saturating_add(1),
-                    tid,
-                },
-            ),
-            Err(13)
-        );
+        request.header.op = rustos_user_abi::syscall::COMMERCIAL_MAX_ROOTD_OP_LOADER_WORKER_COMPLETE;
+        request.header.subject_pid = 41;
+        request.header.subject_tid = 7;
+        let sender = IpcSenderIdentity { pid: 41, tid: 7 };
+        assert_eq!(validate_commercial_max_request(&request, sender), Err(22));
     }
 
     fn leases_with_live_initd(initd_pid: u64) -> [Lease; 6] {

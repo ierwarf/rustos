@@ -134,6 +134,16 @@ pub mod endpoint {
         crate::ipc::endpoint_diagnostic(endpoint)
     }
 
+    /// Appends one caller-observed transition to the endpoint's history.
+    pub fn note_endpoint_event(endpoint: KernelEndpointHandle, kind: u8, detail: u8, task: u64) {
+        crate::ipc::note_endpoint_event(endpoint, kind, detail, task)
+    }
+
+    /// Stall diagnostics only: the endpoint's last receiver-list transitions.
+    pub fn endpoint_history(endpoint: u64) -> Option<[u64; 4]> {
+        crate::ipc::endpoint_history(endpoint)
+    }
+
     pub fn reserve_fast_call_with_response_capacity(
         endpoint: KernelEndpointHandle,
         caller_process_id: u64,

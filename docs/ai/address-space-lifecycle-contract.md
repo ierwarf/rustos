@@ -560,6 +560,10 @@ way.
 | PREPARE | executor, `MM_BROKER_OP_PREPARE_RESIDENT` | vfsd/storaged, each wait <= remaining deadline | shared library cache fill only | `Prepared`, `NotAccepted` (not a bound library range, fill declined), `ETIMEDOUT` |
 | COMMIT | executor, `mmap` + `MM_BROKER_FLAG_NO_STORAGE_WAIT` | none | VMA + PTEs, all-or-nothing | `Committed`, `NotAccepted` (`MM_BROKER_STATUS_NOT_RESIDENT`, no effect), or errno |
 
+- **Prepare outcomes:** a declined optimization is distinct from a broker
+  failure. A broker failure terminates the attempt instead of entering the
+  waiting commit path; expiry is checked before each prepare and commit. Local
+  eligibility checks defer ordinary mmap validation to COMMIT.
 - **Table:** the prepared state is the shared library residency of the object
   (kernel `library_cache`, bounded by its own slots and budget) plus the
   executor's own stack; there is no per-request record to leak. The lane is the

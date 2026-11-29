@@ -54,7 +54,8 @@ use std::time::{Duration, Instant};
 use rustos_user_abi::syscall::{DvmBlockTicketWire, BLOCK_BROKER_MAX_IO_BYTES};
 
 pub(crate) const WINDOW_BYTES: usize = BLOCK_BROKER_MAX_IO_BYTES;
-pub(crate) const COMPLETION_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const COMPLETION_TIMEOUT: Duration =
+    Duration::from_millis(rustos_user_abi::timeouts::STORAGED_COMPLETION_CEILING_MS);
 
 /// Cached plus in-flight windows (12 MiB). Streamed data is marked evict-first
 /// once consumed, so this bounds read-ahead, not the working set.
@@ -672,6 +673,7 @@ impl Engine {
     /// Reads `block_count` blocks at `lba` into `out`, returning the byte count.
     /// Missing windows are fetched; a window already in flight is waited for, not
     /// fetched again.
+    #[cfg(test)]
     pub(crate) fn read<T: Transport + ?Sized>(
         &self,
         transport: &T,
@@ -679,6 +681,28 @@ impl Engine {
         lba: u64,
         block_count: u64,
         out: &mut [u8],
+    ) -> Result<usize, i32> {
+        self.read_before(
+            transport,
+            geometry,
+            lba,
+            block_count,
+            out,
+            Instant::now() + COMPLETION_TIMEOUT,
+        )
+    }
+
+    /// [`Self::read`] bounded by `deadline`, the instant the requester stops
+    /// waiting. Waiting for a window past it reports `ETIMEDOUT`; the window
+    /// itself stays in flight and is reused or reaped by its own ceiling.
+    pub(crate) fn read_before<T: Transport + ?Sized>(
+        &self,
+        transport: &T,
+        geometry: Geometry,
+        lba: u64,
+        block_count: u64,
+        out: &mut [u8],
+        deadline: Instant,
     ) -> Result<usize, i32> {
         let end = lba
             .checked_add(block_count)
@@ -693,7 +717,6 @@ impl Engine {
         }
         let first = lba / geometry.window_blocks;
         let last = (end - 1) / geometry.window_blocks;
-        let deadline = Instant::now() + COMPLETION_TIMEOUT;
         let mut waited_since = None;
         let segments;
         let mut inner = self.lock();

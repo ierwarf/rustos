@@ -1753,11 +1753,10 @@ fn enqueue_endpoint_call_with_handles_owned_faultable(
             endpoint.raw(),
             depth,
         );
+        let popped = endpoint_object.waiting_receivers.pop_front().map(|waiter| waiter.task_id);
+        endpoint_object.history.record(b'E', depth.min(255) as u8, popped.unwrap_or(0));
         Ok(
-            endpoint_object
-                .waiting_receivers
-                .pop_front()
-                .map(|waiter| waiter.task_id)
+            popped
                 .or(match endpoint_object.owner {
                     Some(EndpointOwner::Task(task_id)) => Some(task_id),
                     Some(EndpointOwner::Process(_)) | None => None,
@@ -1923,6 +1922,7 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
             };
 
             endpoint_object.waiting_receivers.pop_front();
+            endpoint_object.history.record(b'F', 0, receiver_waiter.task_id);
             endpoint_object.fast_reply = Some(reply_id);
             Ok((
                 KernelReplyHandle::from_raw(reply_id),
@@ -1991,6 +1991,7 @@ pub fn rollback_fast_endpoint_call(
                     .ok_or(IpcError::InvalidHandle)??
             };
             endpoint_object.fast_reply = None;
+            endpoint_object.history.record(b'B', 0, receiver_task_id);
             if let Some(waiter) = endpoint_object.waiting_receivers.iter_mut()
                 .find(|waiter| waiter.task_id == receiver_task_id)
             {
@@ -2352,6 +2353,19 @@ pub fn reply_diagnostic(reply: KernelReplyHandle) -> Option<(u64, u64, u64)> {
 
 /// Read-only endpoint summary for stall reports: `(pending messages,
 /// parked receivers, first parked receiver task, fast reply present)`.
+/// Appends a caller-observed transition to the endpoint's history. Used only
+/// on anomalous paths (a refused or unfinished wake, a withdrawn receive), so
+/// the stall report can show what the sender and receiver concluded.
+pub fn note_endpoint_event(endpoint: KernelEndpointHandle, kind: u8, detail: u8, task: u64) {
+    let _ = ENDPOINTS.with_mut(endpoint.raw(), |object| object.history.record(kind, detail, task));
+}
+
+/// Read-only: the endpoint's last receiver-list transitions, oldest first,
+/// two packed per word (see `endpoint_priority::WakeHistory`).
+pub fn endpoint_history(endpoint: u64) -> Option<[u64; 4]> {
+    ENDPOINTS.with(endpoint, |object| object.history.packed())
+}
+
 pub fn endpoint_diagnostic(endpoint: u64) -> Option<(u64, u64, u64, bool)> {
     ENDPOINTS.with(endpoint, |object| {
         (
@@ -3368,7 +3382,11 @@ pub fn remove_endpoint_waiter_for_task(endpoint: KernelEndpointHandle, task_id: 
             endpoint_object
                 .waiting_receivers
                 .retain(|waiter| waiter.task_id != task_id);
-            before.saturating_sub(endpoint_object.waiting_receivers.len())
+            let removed = before.saturating_sub(endpoint_object.waiting_receivers.len());
+            if removed != 0 {
+                endpoint_object.history.record(b'X', removed.min(255) as u8, task_id);
+            }
+            removed
         })
         .unwrap_or(0)
 }
@@ -3385,9 +3403,11 @@ pub fn restore_endpoint_receiver_waiter(
     ENDPOINTS
         .with_mut(endpoint.raw(), |object| {
             if object.waiting_receivers.iter().any(|w| w.task_id == task_id) {
+                object.history.record(b'S', 2, task_id);
                 return Ok(false);
             }
             if !object.waiter_capacity_available() {
+                object.history.record(b'S', 3, task_id);
                 return Err(IpcError::NoMemory);
             }
             object
@@ -3396,6 +3416,7 @@ pub fn restore_endpoint_receiver_waiter(
                     task_id,
                     request_capacity: 0,
                 });
+            object.history.record(b'S', 1, task_id);
             Ok(true)
         })
         .ok_or(IpcError::InvalidHandle)?

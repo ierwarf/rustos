@@ -379,6 +379,20 @@ fn report_long_blocked_tasks() {
                     first,
                 );
                 report_endpoint_receivers(endpoint);
+                if let Some(history) = kernel_ipc_runtime::api::endpoint::endpoint_history(endpoint) {
+                    crate::debug::record_milestone(
+                        crate::debug::LogCategory::Sched,
+                        "kernel-scheduler-long-blocked-history-old",
+                        history[0],
+                        history[1],
+                    );
+                    crate::debug::record_milestone(
+                        crate::debug::LogCategory::Sched,
+                        "kernel-scheduler-long-blocked-history-new",
+                        history[2],
+                        history[3],
+                    );
+                }
             }
         }
         crate::debug::record_milestone(

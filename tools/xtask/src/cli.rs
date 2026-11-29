@@ -57,6 +57,15 @@ enum XtaskCommand {
     },
     #[command(name = "dev-plan")]
     DevPlan,
+    /// Inventory timeouts and polling in Ring 3 services and check the ratchet.
+    ///
+    /// Fails when an untagged sleep, duration literal or timing constant appears
+    /// that `docs/ai/performance/timeout-baseline.tsv` does not list.
+    Timeouts {
+        /// Regenerate the baseline and the inventory instead of checking.
+        #[arg(long)]
+        write: bool,
+    },
     #[command(name = "formal-contracts")]
     FormalContracts {
         #[command(subcommand)]
@@ -273,6 +282,10 @@ pub(crate) fn run() -> Result<()> {
         let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
         return crate::dev::print_plan(&root);
     }
+    if let Some(XtaskCommand::Timeouts { write }) = &cli.command {
+        let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
+        return crate::timeout_audit::run(&root, *write);
+    }
     if let Some(XtaskCommand::FormalContracts { command }) = &cli.command {
         let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
         return crate::formal_contracts::run(&root, command);
@@ -294,6 +307,9 @@ pub(crate) fn run() -> Result<()> {
             dry_run,
         }) => build::clean(&config, stale, scratch, dry_run),
         Some(XtaskCommand::DevPlan) => unreachable!("dev-plan returned before loading config"),
+        Some(XtaskCommand::Timeouts { .. }) => {
+            unreachable!("timeouts returned before loading config")
+        }
         Some(XtaskCommand::FormalContracts { .. }) => {
             unreachable!("formal-contracts returned before loading config")
         }

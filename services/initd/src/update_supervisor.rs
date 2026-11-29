@@ -104,6 +104,7 @@ pub(super) struct UpdateReconciler {
     /// Polls spent looking for the KVM release-stage probe bundle.
     probe_polls: u32,
     probe_done: bool,
+    probe_result: Option<std::sync::mpsc::Receiver<Result<u64, super::update_control::StageReleaseError>>>,
 }
 
 /// Where the KVM harness drops a signed release bundle (see
@@ -195,6 +196,42 @@ impl UpdateReconciler {
     /// `RUSTOS_INITD_RELEASE_PROBE=1`, so product images never poll. With the
     /// shipped empty keyring the answer is EACCES, which is logged and final.
     fn release_probe(&mut self, parent_deadline: Option<Instant>) {
+        use super::update_control::StageReleaseError;
+        use std::sync::mpsc::{self, TryRecvError};
+
+        if let Some(receiver) = &self.probe_result {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    // A worker may have sent the request before it died.
+                    self.probe_done = true;
+                    self.probe_result = None;
+                    boot_line("initd: release stage probe worker lost; outcome unknown");
+                    return;
+                }
+                Ok(result) => {
+                    self.probe_result = None;
+                    match result {
+                        Ok(generation) => {
+                            self.probe_done = true;
+                            observability_client::info!("initd", service,
+                                "release stage probe ok service={} epoch={} generation={}",
+                                RELEASE_PROBE_SERVICE, RELEASE_PROBE_EPOCH, generation);
+                        }
+                        Err(StageReleaseError::NotSubmitted(errno)) => {
+                            observability_client::info!("initd", service,
+                                "release stage probe not submitted errno={}", errno);
+                        }
+                        Err(StageReleaseError::Unknown(errno)) => {
+                            self.probe_done = true;
+                            observability_client::warn!("initd", service,
+                                "release stage probe outcome unknown errno={}; automatic retry disabled", errno);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         if option_env!("RUSTOS_INITD_RELEASE_PROBE") != Some("1")
             || self.probe_done
             || self.probe_polls >= RELEASE_PROBE_MAX_POLLS
@@ -202,53 +239,22 @@ impl UpdateReconciler {
             return;
         }
         self.probe_polls += 1;
-        // One attempt every five seconds: the volume, loaderd's snapshot
-        // service and netd's lease all appear late on a slow boot.
         if (self.probe_polls - 1) % 20 != 0 {
             return;
         }
-        let deadline = rustos_svc_runtime::syscall::monotonic_nanos()
-            .saturating_add(RELEASE_PROBE_TRIAL_NS);
-        match super::update_control::stage_release_via_loaderd(
-            RELEASE_PROBE_BUNDLE,
-            RELEASE_PROBE_SERVICE,
-            RELEASE_PROBE_EPOCH,
-            deadline,
-            RELEASE_PROBE_FLOOR, parent_deadline,
-        ) {
-            Ok(generation) => {
-                self.probe_done = true;
-                observability_client::info!(
-                    "initd",
-                    service,
-                    "release stage probe ok service={} epoch={} generation={}",
-                    RELEASE_PROBE_SERVICE,
-                    RELEASE_PROBE_EPOCH,
-                    generation
-                );
-            }
-            // ENOENT/ENODEV/ENOSYS: bundle or volume not there yet; EAGAIN,
-            // ETIMEDOUT, ESTALE: loaderd, vfsd or netd's lease not ready.
-            Err(errno) if matches!(errno, 2 | 11 | 19 | 38 | 110 | 116) => {
-                if self.probe_polls % 200 == 1 {
-                    observability_client::info!(
-                        "initd",
-                        service,
-                        "release stage probe retrying errno={}",
-                        errno
-                    );
-                }
-            }
-            Err(errno) => {
-                self.probe_done = true;
-                observability_client::warn!(
-                    "initd",
-                    service,
-                    "release stage probe refused service={} errno={}",
-                    RELEASE_PROBE_SERVICE,
-                    errno
-                );
-            }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().name("initd-release-probe".into()).spawn(move || {
+            let deadline = rustos_svc_runtime::syscall::monotonic_nanos()
+                .saturating_add(RELEASE_PROBE_TRIAL_NS);
+            let result = super::update_control::stage_release_via_loaderd(
+                RELEASE_PROBE_BUNDLE, RELEASE_PROBE_SERVICE, RELEASE_PROBE_EPOCH,
+                deadline, RELEASE_PROBE_FLOOR, parent_deadline,
+            );
+            let _ = sender.send(result);
+        });
+        match worker {
+            Ok(_) => self.probe_result = Some(receiver),
+            Err(error) => boot_line(&format!("initd: release stage probe worker not started: {error}")),
         }
     }
 
@@ -272,6 +278,37 @@ impl UpdateReconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_probe_does_not_block_or_submit_another_and_unknown_is_retained() {
+        use super::super::update_control::StageReleaseError;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut reconciler = UpdateReconciler::default();
+        reconciler.probe_result = Some(receiver);
+        for _ in 0..3 {
+            reconciler.release_probe(None);
+            assert!(reconciler.probe_result.is_some());
+            assert!(!reconciler.probe_done);
+            assert_eq!(reconciler.probe_polls, 0);
+        }
+        sender.send(Err(StageReleaseError::Unknown(libc::ETIMEDOUT))).unwrap();
+        reconciler.release_probe(None);
+        assert!(reconciler.probe_done);
+        assert!(reconciler.probe_result.is_none());
+        reconciler.release_probe(None);
+        assert_eq!(reconciler.probe_polls, 0);
+    }
+
+    #[test]
+    fn lost_probe_worker_keeps_ambiguous_mutation_custody() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut reconciler = UpdateReconciler::default();
+        reconciler.probe_result = Some(receiver);
+        drop(sender);
+        reconciler.release_probe(None);
+        assert!(reconciler.probe_done);
+        assert!(reconciler.probe_result.is_none());
+    }
 
     #[test]
     fn rollback_is_never_inferred_from_an_empty_snapshot() {

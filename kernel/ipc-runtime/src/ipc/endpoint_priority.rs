@@ -47,6 +47,39 @@ pub(super) struct EndpointReceiverWaiter {
     pub(super) request_capacity: usize,
 }
 
+/// The last few receiver-list transitions of one endpoint, kept under the
+/// endpoint's own slot guard so recording costs one array store. A receiver
+/// that ends up blocked outside the parked list while requests queue is only
+/// attributable from what happened to the list just before; the stall report
+/// prints this. Diagnostic only: nothing reads it to decide delivery.
+#[derive(Default)]
+pub(super) struct WakeHistory {
+    next: u32,
+    events: [u32; Self::SLOTS],
+}
+
+impl WakeHistory {
+    const SLOTS: usize = 8;
+
+    /// `kind` is one ASCII letter naming the transition, `detail` a small
+    /// transition-specific count, `task` the low 16 bits of the task involved.
+    pub(super) fn record(&mut self, kind: u8, detail: u8, task: u64) {
+        let event = u32::from(kind) << 24 | u32::from(detail) << 16 | (task & 0xffff) as u32;
+        self.events[self.next as usize % Self::SLOTS] = event;
+        self.next = self.next.wrapping_add(1);
+    }
+
+    /// Oldest first, two events per word (earlier in the high half).
+    pub(super) fn packed(&self) -> [u64; Self::SLOTS / 2] {
+        let mut out = [0; Self::SLOTS / 2];
+        for (index, word) in out.iter_mut().enumerate() {
+            let at = |n: usize| self.events[(self.next as usize + n) % Self::SLOTS];
+            *word = u64::from(at(index * 2)) << 32 | u64::from(at(index * 2 + 1));
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EndpointObject {
     pub(super) owner: Option<EndpointOwner>,
@@ -69,6 +102,7 @@ pub(super) struct EndpointObject {
     /// and only after a queued or fast request has been offered first, so a
     /// notification can never hide or reorder a request.
     pub(super) notified: bool,
+    pub(super) history: WakeHistory,
 }
 
 impl EndpointObject {
@@ -90,6 +124,7 @@ impl EndpointObject {
             kmem: None,
             queue_full_hits: 0,
             notified: false,
+            history: WakeHistory::default(),
         }
     }
 

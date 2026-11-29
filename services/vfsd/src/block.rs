@@ -16,7 +16,7 @@ use rustos_user_abi::syscall::{
 };
 use storage_core::{BlockDevice, IoResult, StorageError};
 
-use super::{EAGAIN, EINVAL, EIO, ENODEV, ENOMEM, ENOSYS};
+use super::{EAGAIN, EINVAL, EIO, ENODEV, ENOMEM, ENOSYS, ETIMEDOUT};
 use vfsd::{
     admit_dvm_block_geometry_with_allowed_flags, cooperative_bulk_yield_state,
     storage_error_from_linux_status, storage_service_lookup_errno, validate_dvm_block_range,
@@ -150,6 +150,10 @@ impl BootBlockDevice {
         if max_blocks == 0 {
             return Err(StorageError::Unsupported);
         }
+        // The end of the operation this thread serves, if it records one. Every
+        // chunk call below is bounded by it, so no read outlives the caller.
+        let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
+        let operation_end_ns = super::operation_end::current(request.header.subject_tid);
         // A large range keeps several storaged calls in flight; a small one, or
         // a pool that is unavailable or busy, reads on this thread.
         if let Some(result) = super::bulk_lanes::read_parallel(
@@ -159,6 +163,7 @@ impl BootBlockDevice {
             lba,
             out,
             &mut self.bulk_response,
+            operation_end_ns,
         ) {
             result.map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
             // Parallel lanes already block across storaged IPC round trips and
@@ -170,7 +175,6 @@ impl BootBlockDevice {
             }
             return Ok(());
         }
-        let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
         request.arg0 = self.generation;
         let mut done = 0usize;
         while done < out.len() {
@@ -183,7 +187,8 @@ impl BootBlockDevice {
             request.arg1 = chunk_lba;
             request.arg2 = block_count;
             call_storaged_bulk(
-                &request,
+                &mut request,
+                operation_end_ns,
                 &mut out[done..done + byte_len],
                 &mut self.bulk_response,
             )
@@ -315,6 +320,12 @@ impl BlockDevice for BootBlockDevice {
     }
 }
 
+/// The calling thread's TID, or 0 when the kernel refuses it.
+pub(super) fn current_tid() -> u64 {
+    let raw = unsafe { rustos_svc_runtime::syscall::syscall0(rustos_user_abi::linux::SYS_GETTID) };
+    if raw > 0 { raw as u64 } else { 0 }
+}
+
 pub(super) fn storage_request(operation: u16) -> CommercialMaxProtocolRequest {
     let mut request = CommercialMaxProtocolRequest::default();
     request.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
@@ -443,7 +454,16 @@ unsafe fn bulk_read_round_trip(
     endpoint: u64,
     request: &CommercialMaxProtocolRequest,
     response: *mut StoragedBulkReadResponse,
+    wait_end_ns: u64,
 ) -> i64 {
+    // Each attempt waits only for what is left of the one wait end, so a retry
+    // on a fresh endpoint cannot renew the budget.
+    let remaining_ns = wait_end_ns
+        .saturating_sub(rustos_svc_runtime::syscall::monotonic_nanos());
+    if remaining_ns == 0 {
+        return -(ETIMEDOUT as i64);
+    }
+    let timeout_ms = remaining_ns.div_ceil(1_000_000);
     // ORDERING: Relaxed; a statistics counter. The returned sequence number
     // only picks which calls pay for a clock reading.
     let sequence = BULK_READ_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -463,7 +483,7 @@ unsafe fn bulk_read_round_trip(
             size_of::<CommercialMaxProtocolRequest>() as u64,
             response as u64,
             size_of::<StoragedBulkReadResponse>() as u64,
-            rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS,
+            timeout_ms,
         )
     };
     if sampled {
@@ -520,8 +540,14 @@ fn validate_bulk_reply<'a>(
     }
 }
 
+/// One storaged bulk read. `operation_end_ns` is the instant the caller of the
+/// serving operation stops waiting (0 when it supplies none); the call waits for
+/// the sooner of that and `VFS_STORAGED_CALL_LIMIT_MS`, and stamps that instant
+/// in `arg3` so storaged bounds its ticket by the same end and drops a request
+/// that is already late.
 pub(super) fn call_storaged_bulk(
-    request: &CommercialMaxProtocolRequest,
+    request: &mut CommercialMaxProtocolRequest,
+    operation_end_ns: u64,
     out: &mut [u8],
     response_words: &mut [u64],
 ) -> Result<(), i32> {
@@ -531,6 +557,18 @@ pub(super) fn call_storaged_bulk(
     {
         return Err(EINVAL);
     }
+    let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
+    if operation_end_ns != 0 && now_ns >= operation_end_ns {
+        // The operation's caller has stopped waiting: no storaged work for it.
+        return Err(ETIMEDOUT);
+    }
+    let wait_end_ns = rustos_user_abi::timeouts::caller_wait_end_ns(
+        now_ns,
+        operation_end_ns,
+        rustos_user_abi::timeouts::VFS_STORAGED_CALL_LIMIT_MS * 1_000_000,
+    );
+    request.arg3 = wait_end_ns;
+    let request = &*request;
     let (mut endpoint, mut cached) = storaged_endpoint().inspect_err(|errno| {
         if should_log_storage_failure(*errno) {
             super::debug_line(&format!(
@@ -545,7 +583,7 @@ pub(super) fn call_storaged_bulk(
         .cast::<StoragedBulkReadResponse>();
     let received = loop {
         // SAFETY: `response` is the exclusive, large-enough reply buffer.
-        let received = unsafe { bulk_read_round_trip(endpoint, request, response) };
+        let received = unsafe { bulk_read_round_trip(endpoint, request, response, wait_end_ns) };
         if received >= 0 {
             break received;
         }
@@ -575,6 +613,24 @@ pub(super) fn call_storaged_bulk(
     Ok(())
 }
 
+/// A transport failure does not prove that the write was never accepted.
+/// Invalidate only the failed binding, then return the error. A different live
+/// endpoint (even at the same media generation) must not receive a replay.
+fn submit_storage_mutation_once(
+    cache: &AtomicU64,
+    endpoint: u64,
+    send: impl FnOnce() -> i64,
+) -> Result<usize, i32> {
+    let received = send();
+    if received < 0 {
+        // ORDERING: this is a hint, not authority; keep a replacement cached by
+        // another worker while this call was in flight.
+        let _ = cache.compare_exchange(endpoint, 0, Ordering::Relaxed, Ordering::Relaxed);
+        return Err((-received) as i32);
+    }
+    Ok(received as usize)
+}
+
 fn call_storaged_bulk_write(
     generation: u64,
     lba: u64,
@@ -588,7 +644,7 @@ fn call_storaged_bulk_write(
     {
         return Err(EINVAL);
     }
-    let (mut endpoint, mut cached) = storaged_endpoint().inspect_err(|errno| {
+    let (endpoint, _) = storaged_endpoint().inspect_err(|errno| {
         if should_log_storage_failure(*errno) {
             super::debug_line(&format!(
                 "vfsd: storaged bulk write rejected stage=lookup errno={errno}"
@@ -619,40 +675,24 @@ fn call_storaged_bulk_write(
         );
     }
     let mut response = CommercialMaxProtocolResponse::default();
-    let received = loop {
-        let received = unsafe {
-            rustos_svc_runtime::syscall::syscall5(
-                SYS_RUSTOS_IPC_CALL,
-                endpoint,
-                req_ptr as u64,
-                request_len as u64,
-                (&mut response as *mut CommercialMaxProtocolResponse) as u64,
-                size_of::<CommercialMaxProtocolResponse>() as u64,
-            )
-        };
-        if received >= 0 {
-            break received;
-        }
-        // The retry is an idempotent rewrite of the same blocks at the same
-        // generation, and only happens when storaged was replaced.
-        if cached {
-            if let Some(fresh) = retry_with_fresh_endpoint(endpoint) {
-                endpoint = fresh;
-                cached = false;
-                continue;
-            }
-        } else {
-            STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
-        }
-        let errno = (-received) as i32;
+    let received = submit_storage_mutation_once(&STORAGED_ENDPOINT, endpoint, || {
+        // SAFETY: request and response buffers are disjoint and live for the call.
+        unsafe { rustos_svc_runtime::syscall::syscall5(
+            SYS_RUSTOS_IPC_CALL,
+            endpoint,
+            req_ptr as u64,
+            request_len as u64,
+            (&mut response as *mut CommercialMaxProtocolResponse) as u64,
+            size_of::<CommercialMaxProtocolResponse>() as u64,
+        ) }
+    }).inspect_err(|&errno| {
         if should_log_storage_failure(errno) {
             super::debug_line(&format!(
-                "vfsd: storaged bulk write rejected stage=ipc-call errno={errno}"
+                "vfsd: storaged bulk write outcome unknown stage=ipc-call errno={errno}"
             ));
         }
-        return Err(errno);
-    };
-    if received as usize != size_of::<CommercialMaxProtocolResponse>()
+    })?;
+    if received != size_of::<CommercialMaxProtocolResponse>()
         || response.header != base.header
     {
         STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
@@ -703,6 +743,28 @@ fn read_block_info(payload: &[u8]) -> Option<DvmBlockInfoWire> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_write_is_never_submitted_to_a_replacement() {
+        let cache = AtomicU64::new(5);
+        let calls = core::cell::Cell::new(0);
+        for errno in [110, 32, 9] {
+            cache.store(5, Ordering::Relaxed);
+            let result = submit_storage_mutation_once(&cache, 5, || {
+                calls.set(calls.get() + 1);
+                // Simulate concurrent publication of a new endpoint while the
+                // previous mutation is still awaiting its reply.
+                cache.store(9, Ordering::Relaxed);
+                -i64::from(errno)
+            });
+            assert_eq!(result, Err(errno));
+            assert_eq!(cache.load(Ordering::Relaxed), 9);
+        }
+        assert_eq!(calls.get(), 3);
+        cache.store(5, Ordering::Relaxed);
+        assert_eq!(submit_storage_mutation_once(&cache, 5, || -110), Err(110));
+        assert_eq!(cache.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn storage_requests_are_versioned_and_target_storaged() {

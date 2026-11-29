@@ -2,12 +2,12 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `382b1543022c39ff06defdca1f5698c0d82dee13252245ff35f349e240374266`
+- Registry SHA-256: `6ed4493a88f23232aea212359c467393f3c7d49886a260d6f56e1ba1b5791d0f`
 - Models: `161`
 - Whole flows: `84`
-- Transitions: `1031`
+- Transitions: `1032`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1587`
+- Exact source witnesses: `1588`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`
@@ -86,7 +86,7 @@
 | `scheduler-owner-word` | `critical` | kernel-ps | scheduler-owner-word/SchedulerOwnerWord | 7 | 7 | dormant, withdrawn |
 | `scheduler-resident-cell` | `critical` | kernel-ps | scheduler-resident-cell/SchedulerResidentCell | 6 | 6 | evicted, released, resumed |
 | `scheduler-terminal-producer` | `critical` | kernel-ps | scheduler-terminal-producer/SchedulerTerminalProducer | 7 | 7 | published |
-| `service-bootstrap` | `critical` | initd, kernel-compat, rootd | service-bootstrap-lifecycle/ServiceBootstrapLifecycle | 10 | 10 | denied, entry-rejected, ready |
+| `service-bootstrap` | `critical` | initd, kernel-compat, rootd | service-bootstrap-lifecycle/ServiceBootstrapLifecycle | 11 | 11 | denied, entry-rejected, ready |
 | `service-call-authority` | `critical` | kernel-compat, kernel-ipc-runtime | service-call-authority/ServiceCallAuthority | 6 | 6 | admitted, cleared, denied, stale |
 | `service-heap-lifecycle` | `critical` | rootd, svc-runtime, syscalld, xtask-kvm | service-heap-lifecycle/ServiceHeapLifecycle | 12 | 12 | failed |
 | `service-restart` | `critical` | kernel-compat, rootd | endpoint-publication/EndpointPublication, rootd-restart-backoff/RootdRestartBackoff, service-mutation-recovery/ServiceMutationRecovery | 5 | 5 | failed, ready |

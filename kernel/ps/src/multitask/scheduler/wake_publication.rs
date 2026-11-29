@@ -80,7 +80,10 @@ pub(in crate::multitask) fn wake_task(task_id: u64) -> bool {
 }
 
 /// Observation only, after a refused call wake: does `task_id` still hold an
-/// armed or committed receive phase for exactly `endpoint`? Grants no wake,
+/// armed or committed receive phase for exactly `endpoint`? A receiver parked
+/// in a paired execution descriptor keeps its published receive wait while it
+/// is neither armed, blocked nor runnable; the pair dissolves into a committed
+/// block outside the endpoint waiter list, so it counts as still waiting. Grants no wake,
 /// funding, frame or queue custody; the caller only republishes the endpoint
 /// waiter entry its own enqueue consumed.
 pub(in crate::multitask) fn receive_phase_on_endpoint(task_id: u64, endpoint: u64) -> bool {
@@ -89,8 +92,29 @@ pub(in crate::multitask) fn receive_phase_on_endpoint(task_id: u64, endpoint: u6
             .find(|&slot| stack_resources::task_start::read(slot).map(|s| s.id) == Some(task_id))
             .is_some_and(|slot| {
                 runqueue::wait::reason(slot) == (runqueue::wait::REASON_ENDPOINT_RECEIVE, endpoint)
-                    && (runqueue::wait::armed(slot) || runqueue::wait::blocked(slot))
+                    && (runqueue::wait::armed(slot)
+                        || runqueue::wait::blocked(slot)
+                        || runqueue::owner(slot).state == runqueue::ownership::RunOwnerState::Paired)
             })
+}
+
+/// Stall diagnostics only: what the scheduler records for `task_id` as a
+/// receiver of `endpoint`, packed into one byte. Bit 0 slot found, bit 1 wait
+/// reason is a receive on exactly `endpoint`, bit 2 armed, bit 3 blocked, bit 4
+/// runnable, bits 5..8 owner state (Paired = 7, others saturated at 6). Grants nothing.
+pub(in crate::multitask) fn receiver_wait_snapshot(task_id: u64, endpoint: u64) -> u8 {
+    task_directory::candidates(task_id)
+        .find(|&slot| stack_resources::task_start::read(slot).map(|s| s.id) == Some(task_id))
+        .map_or(0, |slot| {
+            let (kind, object) = runqueue::wait::reason(slot);
+            let on_endpoint = kind == runqueue::wait::REASON_ENDPOINT_RECEIVE && object == endpoint;
+            let owner = runqueue::owner(slot);
+            1 | u8::from(on_endpoint) << 1
+                | u8::from(runqueue::wait::armed(slot)) << 2
+                | u8::from(runqueue::wait::blocked(slot)) << 3
+                | u8::from(owner.runnable) << 4
+                | (if owner.state == runqueue::ownership::RunOwnerState::Paired { 7 } else { (owner.state as u8).min(6) }) << 5
+        })
 }
 
 /// User-qualified entry retains the SAME original binding through every wake

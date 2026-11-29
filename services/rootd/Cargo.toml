@@ -15,3 +15,4 @@ host-test = []
 rustos-svc-runtime = { path = "../../libs/rustos-svc-runtime" }
 rustos-user-abi = { path = "../../libs/rustos-user-abi" }
 rustos-component-model = { path = "../../libs/rustos-component-model" }
+spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }

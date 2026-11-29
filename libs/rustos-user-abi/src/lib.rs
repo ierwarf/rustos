@@ -20,6 +20,7 @@ pub mod pager;
 pub mod performance;
 pub mod procfs;
 pub mod syscall;
+pub mod timeouts;
 pub mod ui;
 pub mod windows;
 pub mod wire;

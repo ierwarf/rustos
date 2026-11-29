@@ -1,7 +1,7 @@
 //! Rootd retains a separate application realm for each loader incarnation.
-//! Lost provisioning replies retry the same realm. Blocking IPC always lends
-//! the endpoint receiver to the existing cooperative supervisor, so an earlier
-//! loader spawn can obtain its first VFSD authorization without a wait cycle.
+//! Lost provisioning replies retry the same realm. The loader worker waits
+//! while the supervisor still owns its receiver, so an earlier loader spawn
+//! can obtain its first VFSD authorization without a wait cycle.
 use super::*;
 use rustos_user_abi::syscall::{
     IpcCallWithHandlesArgs, LoaderJobRealmRequest, LoaderSpawnResponse,
@@ -40,11 +40,11 @@ pub(super) fn configure_ready(
     };
     let result = with_loader_supervision(
         rootd_endpoint, leases, post_init_leases, service_checkpoints,
-        || configure_blocking(endpoint as u64, descriptor).map(|()| 1),
+        LoaderJob::ConfigureRealm { endpoint: endpoint as u64, descriptor },
     );
     jobs::close(borrowed);
     result?;
-    // The worker may have consumed the loader's exit while the reply arrived.
+    // Our receiver may have drained the loader's exit while the worker waited.
     // Do not mark a retired/replaced incarnation as provisioned.
     let lease = leases.iter_mut().find(|lease| lease.service_id == IPC_SERVICE_LOADERD).ok_or(3)?;
     if lease.pid != loader_pid || lease.state != ROOTD_LEASE_STATE_RUNNING
@@ -57,7 +57,7 @@ pub(super) fn configure_ready(
     Ok(())
 }
 
-fn configure_blocking(endpoint: u64, descriptor: i32) -> Result<(), i64> {
+pub(super) fn configure_blocking(endpoint: u64, descriptor: i32) -> Result<(), i64> {
     let request = LoaderJobRealmRequest {
         version: LOADER_JOB_REALM_ABI_VERSION, op: LOADER_OP_CONFIGURE_JOB_REALM,
         requester_pid: syscall0(SYS_GETPID) as u64, reserved: 0,
@@ -112,7 +112,8 @@ mod tests {
             < startup.find("spawn_exec_via_loaderd_cooperative(").unwrap());
         let supervision = main.split_once("fn with_loader_supervision(").unwrap().1;
         assert!(supervision.contains("loader_transaction::run("));
-        assert!(supervision.contains("|| start_loader_supervisor_worker("));
-        assert!(supervision.contains("complete_loader_supervision,"));
+        assert!(supervision.contains("|| submit_loader_work(endpoint, job)"));
+        assert!(supervision.contains("|| LOADER_MAILBOX.take_result()"));
+        assert!(supervision.contains("serve_rootd_once("));
     }
 }

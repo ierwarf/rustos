@@ -5,6 +5,7 @@
 //! limits requires updating the owning contract and its executable evidence.
 
 use crate::syscall::WAITSET_MAX_INTERESTS;
+use crate::timeouts::{TIMEOUT_EXPOSE_SCALE, scaled_ms};
 
 /// Optimization objective from kernel entry to an interactive desktop.
 pub const BOOT_TO_UI_TARGET_MS: u64 = 3_000;
@@ -25,16 +26,16 @@ pub const UI_INPUT_TO_PRESENT_HARD_LIMIT_US: u64 = 50_000;
 pub const UI_BOOT_GPU_ACTIVATION_BUDGET_MS: u64 = 750;
 
 /// Non-consuming readiness and lifecycle maintenance queries.
-pub const IPC_READINESS_QUERY_HARD_LIMIT_MS: u64 = 16;
+pub const IPC_READINESS_QUERY_HARD_LIMIT_MS: u64 = scaled_ms(16);
 /// Policy-only work that may affect an interactive syscall.
-pub const IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS: u64 = 100;
+pub const IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS: u64 = scaled_ms(100);
 /// State-changing service calls: descriptor close/dup, cursor settle,
 /// checkpoint ACK, epoll interest control and netd reference mutations. A
 /// timeout leaves the provider's outcome unknown and forces the replay and
 /// reconciliation machinery, so these are not charged to the interactive rail
 /// but to a lease that survives one executable snapshot queued ahead of them
 /// on a single-receiver service (see `EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS`).
-pub const IPC_STATE_MUTATION_HARD_LIMIT_MS: u64 = 5_000;
+pub const IPC_STATE_MUTATION_HARD_LIMIT_MS: u64 = scaled_ms(5_000);
 /// Maximum already-queued control requests one service processes before it
 /// returns to lifecycle, launch, socket, or other policy work.  The kernel
 /// endpoint admission ceiling must retain at least two such bursts so a busy
@@ -53,7 +54,7 @@ pub const ROOTD_SUPERVISOR_IDLE_POLL_MS: u64 = 10;
 /// `StartLimitIntervalSec`).
 pub const SERVICE_HEALTHY_FORGIVENESS_MS: u64 = 60_000;
 /// Boot/control work that may hash, validate, or commit service state.
-pub const IPC_BOOT_CONTROL_HARD_LIMIT_MS: u64 = 5_000;
+pub const IPC_BOOT_CONTROL_HARD_LIMIT_MS: u64 = scaled_ms(5_000);
 /// One immutable executable snapshot on an interactive launch path. The
 /// remaining boot/launch budget must still cover image validation, mapping,
 /// activation, Wayland configure, and the first presented frame.
@@ -63,12 +64,12 @@ pub const IPC_BOOT_CONTROL_HARD_LIMIT_MS: u64 = 5_000;
 /// 2 s rail failed a launch whenever boot-time contention stretched one read.
 /// 4 s keeps 3x headroom over that cost and stays inside the boot-control and
 /// boot-to-UI rails.
-pub const EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS: u64 = 4_000;
+pub const EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS: u64 = scaled_ms(4_000);
 /// One shared absolute deadline covers DVM block readiness and its first
 /// generation-bound flush proof during product boot.
-pub const DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS: u64 = 4_000;
+pub const DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS: u64 = scaled_ms(4_000);
 /// Bulk data operations whose external device may legitimately be slow.
-pub const IPC_BULK_DATA_HARD_LIMIT_MS: u64 = 30_000;
+pub const IPC_BULK_DATA_HARD_LIMIT_MS: u64 = scaled_ms(30_000);
 
 /// A live frame/present turn may not synchronously enter another policy
 /// service. GPU submission is a direct, capability-checked broker operation.
@@ -213,7 +214,10 @@ const _: () = assert!(IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS < IPC_STATE_MUTATION
 const _: () = assert!(EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS < IPC_STATE_MUTATION_HARD_LIMIT_MS);
 const _: () = assert!(IPC_STATE_MUTATION_HARD_LIMIT_MS <= IPC_BULK_DATA_HARD_LIMIT_MS);
 const _: () = assert!(EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS < IPC_BOOT_CONTROL_HARD_LIMIT_MS);
-const _: () = assert!(DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS < BOOT_TO_UI_HARD_LIMIT_MS);
+// Product acceptance numbers are never scaled, so compare the unscaled value.
+const _: () = assert!(
+    DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS / TIMEOUT_EXPOSE_SCALE < BOOT_TO_UI_HARD_LIMIT_MS
+);
 const _: () = assert!(IPC_BOOT_CONTROL_HARD_LIMIT_MS < IPC_BULK_DATA_HARD_LIMIT_MS);
 // A receive reports four buffers through the two batched forms, so its ceiling
 // is exactly two of theirs. Raising the batch ceiling without raising this one

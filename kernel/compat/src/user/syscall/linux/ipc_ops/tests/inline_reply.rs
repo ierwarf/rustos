@@ -51,7 +51,7 @@ fn inline_wait_has_two_polls_and_one_transport_independent_park() {
         .nth(1).unwrap().split("fn recv_endpoint_once(").next().unwrap();
     let commit = receive.find("let committed = match").unwrap();
     let clear = receive.find("deferred_fast_reply = None;").unwrap();
-    let retry = receive.find("Some(false) => continue").unwrap();
+    let retry = receive.find("Some(false) => {").unwrap();
     assert!(commit < clear && clear < retry, "a wake-before-commit retry must not consume the reply twice");
     let fused = include_str!("../../ipc_reply_recv.rs");
     assert_eq!(fused.matches("fn finish_committed_reply_receive(").count(), 1);

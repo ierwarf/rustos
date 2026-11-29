@@ -101,14 +101,22 @@ mod tests {
 /// (a sealed read-only file) and stage its digest with rootd. Returns the
 /// verified release generation. Loaderd, not initd, holds the keyring and
 /// decides; initd only names the bundle, service, epoch and deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StageReleaseError {
+    NotSubmitted(i32),
+    /// Loaderd may already have staged the update, including when it returned
+    /// an error from its own rootd call. Do not submit another mutation.
+    Unknown(i32),
+}
+
 pub(super) fn stage_release_via_loaderd(
     path:&str,service:u64,epoch:u64,trial_deadline_ns:u64,durable_floor:u64, deadline:Option<std::time::Instant>,
-)->Result<u64,i32>{
+)->Result<u64,StageReleaseError>{
     let mut request=CommercialMaxProtocolRequest::default();
     if path.is_empty()||path.len()>request.path.len()||path.as_bytes().contains(&0){
-        return Err(EINVAL)
+        return Err(StageReleaseError::NotSubmitted(EINVAL))
     }
-    let endpoint=super::lookup_service_endpoint(IPC_SERVICE_LOADERD)?;
+    let endpoint=super::lookup_service_endpoint(IPC_SERVICE_LOADERD).map_err(StageReleaseError::NotSubmitted)?;
     request.header.version=COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
     request.header.protocol=COMMERCIAL_MAX_PROTOCOL_LOADERD;
     request.header.op=COMMERCIAL_MAX_LOADERD_OP_STAGE_RELEASE;
@@ -119,6 +127,8 @@ pub(super) fn stage_release_via_loaderd(
     request.path_len=path.len() as u32;
     request.path[..path.len()].copy_from_slice(path.as_bytes());
     let mut response=CommercialMaxProtocolResponse::default();
+    let timeout = super::startup_timeout_ms(deadline,STAGE_RELEASE_CALL_TIMEOUT_MS,std::time::Instant::now())
+        .map_err(StageReleaseError::NotSubmitted)?;
     // SAFETY: both records are initialized, exact-sized ABI structs that stay
     // exclusively live for the whole bounded synchronous call.
     let got=unsafe{rustos_svc_runtime::syscall::syscall6(
@@ -128,23 +138,23 @@ pub(super) fn stage_release_via_loaderd(
         size_of::<CommercialMaxProtocolRequest>() as u64,
         (&mut response as *mut CommercialMaxProtocolResponse) as u64,
         size_of::<CommercialMaxProtocolResponse>() as u64,
-        super::startup_timeout_ms(deadline,STAGE_RELEASE_CALL_TIMEOUT_MS,std::time::Instant::now())?,
+        timeout,
     )};
-    if got<0{return Err((-got) as i32)}
+    if got<0{return Err(StageReleaseError::Unknown((-got) as i32))}
     if got as usize!=size_of::<CommercialMaxProtocolResponse>()
         ||!response.is_valid_envelope_for(&request)
         ||response.descriptor_count!=0
     {
-        return Err(EPROTO)
+        return Err(StageReleaseError::Unknown(EPROTO))
     }
-    if response.status!=0{return Err(response.status)}
-    if response.value0!=epoch||response.value1==0{return Err(EPROTO)}
+    if response.status!=0{return Err(StageReleaseError::Unknown(response.status))}
+    if response.value0!=epoch||response.value1==0{return Err(StageReleaseError::Unknown(EPROTO))}
     Ok(response.value1)
 }
 /// Reading and hashing two images is bulk work, not a heartbeat: this is a
 /// deliberately shorter-than-class bound inside `IPC_BULK_DATA_HARD_LIMIT_MS`
 /// (an owner may be shorter than its class limit, never longer).
-const STAGE_RELEASE_CALL_TIMEOUT_MS:u64=15_000;
+const STAGE_RELEASE_CALL_TIMEOUT_MS:u64=rustos_user_abi::timeouts::STAGE_RELEASE_CALL_LIMIT_MS;
 const _:()=assert!(
     STAGE_RELEASE_CALL_TIMEOUT_MS<=rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS
 );

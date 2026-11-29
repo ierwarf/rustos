@@ -225,6 +225,7 @@ pub(super) fn read_into_with_info(
     lba: u64,
     block_count: u64,
     out: &mut [u8],
+    deadline: Instant,
 ) -> Result<usize, i32> {
     require_generation(info, expected_generation).inspect_err(|errno| {
         clear_read_cache();
@@ -246,7 +247,7 @@ pub(super) fn read_into_with_info(
     require_unquarantined_for(&QUARANTINED_GENERATION, info.generation)?;
     let geometry = read_geometry(info).ok_or(libc::EINVAL)?;
     ENGINE
-        .read(&DvmTransport, geometry, lba, block_count, out)
+        .read_before(&DvmTransport, geometry, lba, block_count, out, deadline)
         .inspect_err(|errno| {
             eprintln!(
                 "storaged: dvm read rejected stage=engine lba={lba} blocks={block_count} errno={errno}"

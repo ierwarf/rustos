@@ -24,6 +24,17 @@ use rustos_user_abi::syscall::{IPC_SERVICE_VFSD, PROVIDER_RECEIPT_ACK_BATCH_MAX_
 const EPROTO: i32 = 71;
 const EBUSY: i32 = 16;
 const EAGAIN: i32 = 11;
+const ETIMEDOUT: i32 = 110;
+
+/// A failed cancellation leaves the exact billing receipt in custody. It does
+/// not prove that a partially checkpointed open was not committed.
+pub fn failed_open_checkpoint_errno(checkpoint_errno: i32, cancellation: Result<(), i32>) -> i32 {
+    match cancellation {
+        Ok(()) => checkpoint_errno,
+        Err(_) => ETIMEDOUT,
+    }
+}
+
 const MAX_RETRIES: usize = 3;
 /// Receipt ACKs are sent only once this many are queued, in one batched call.
 pub const ACK_LOW_WATER: usize = PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES;
@@ -47,7 +58,7 @@ fn errno(error: Error) -> i32 {
         Error::Missing => 2,
         Error::Phase => EBUSY,
         Error::WrongAck => EPROTO,
-        Error::Uncertain => EAGAIN,
+        Error::Uncertain => ETIMEDOUT,
         Error::Overflow => 75,
         Error::Kernel(code) => code,
     }
@@ -258,6 +269,15 @@ mod tests {
     }
     fn book() -> OpenDescriptionBilling<FakeRootd> {
         OpenDescriptionBilling::new(50, 7, FakeRootd::default()).unwrap()
+    }
+
+    #[test]
+    fn failed_open_checkpoint_with_unsettled_cancellation_is_unknown_not_busy() {
+        assert_eq!(failed_open_checkpoint_errno(5, Ok(())), 5);
+        assert_eq!(failed_open_checkpoint_errno(16, Ok(())), 16);
+        assert_eq!(failed_open_checkpoint_errno(5, Err(110)), 110);
+        assert_eq!(failed_open_checkpoint_errno(16, Err(5)), 110);
+        assert_eq!(errno(Error::Uncertain), 110);
     }
 
     #[test]

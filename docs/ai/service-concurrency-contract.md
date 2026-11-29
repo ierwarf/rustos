@@ -100,7 +100,7 @@ are current limitations, not alternatives to the invariants above.
 
 | Service | SHORT ops | SLOW ops | Receive capacity | Admission limit | Refusal | Reply | Owner doc |
 |---|---|---|---|---|---|---|---|
-| rootd | grants, registry, attestation, leases, provider ops | cooperative loader transaction (worker owns the receiver), realm provisioning | one supervisor loop; drains `IPC_CONTROL_DRAIN_BUDGET`=32 per turn; kernel endpoint ceiling 64 calls | drain budget 32 | none typed today (kernel ceiling) | ReceiveThread | `abi/core.md`, `abi/loader-scheduling.md` |
+| rootd | grants, registry, attestation, leases, provider ops | loader spawn and realm calls on one reusable worker | original supervisor always owns its receiver; `IPC_CONTROL_DRAIN_BUDGET`=32 per turn; kernel endpoint ceiling 64 | one private loader job and terminal result, no queue behind it | `EBUSY` before mailbox admission; kernel receive ceiling separate | ReceiveThread (peer replies); private result slot (worker) | `abi/core.md`, `abi/loader-scheduling.md` |
 | procd | signal policy, wait, status | fork/exec | short receive loop; separate transient executors for queued slow requests | `SLOW_EXECUTORS`=4, `SLOW_QUEUE_DEPTH`=4 | typed `NotAccepted` for saturation, failure to start any executor, or pending inheritance; compat retries within the original deadline | Detachable | `abi/ipc.md` |
 | runtimed | control requests, replay queries, watches | launch/terminate workers (off-loop), console parks | ingress thread (epoll) admits whole frames; control drain 32, sockets 8, launch progress 8 per turn; one wait point = bounded session-endpoint receive + `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY` | ACCEPT 16, LAUNCH queue 4, TERMINATE queue 4, QUERY 16, exec 1+1, `MAX_RUNTIME_WATCHERS`=8, 128 replay records | `EBUSY` at class limit or full table (NotAccepted, no record); watch past cap answered immediately | held socket / worker | `runtime-rpc-deadlines.md` |
 | syscalld | ordinary policy syscalls | file-backed mmap | queued file-map frame to transient executors; inline on pre-planning clone `ENOSYS` | `FILE_MAP_EXECUTORS`=4, no waiting queue; one MM policy lease per process | typed `NotAccepted` on saturation | Detachable | `address-space-lifecycle-contract.md` |
@@ -171,6 +171,28 @@ shorter limit, never a longer one.
 | `heartbeat::CALL_LIMIT_MS` (svc-runtime; runtimed reuses it) | 250 ms | health pulse: a control call below `IPC_BOOT_CONTROL_HARD_LIMIT_MS` (tested) |
 | `VFS_CURSOR_GATE_WAIT_MS` | 5 s (= `IPC_STATE_MUTATION_HARD_LIMIT_MS`) | compat cursor gate; expiry is `ETIMEDOUT`, never `EBUSY` |
 | `COMPLETION_TIMEOUT` (storaged), relay watchdog | 15 s, 10 s | storaged completion; Linux relay supervisor |
+
+Shared sub-limits (`COMPLETION_TIMEOUT` of storaged, the initd release-stage
+call, the pagerd library read, the heartbeat interval and call limit, the rootd
+health timeout, the vfsd→storaged call) are spelled once in
+`libs/rustos-user-abi/src/timeouts.rs`, together with the declared orderings
+(`NESTINGS`). An ordering that does not hold is listed there as open with its
+closing phase; none is open. The two that were (storaged ticket vs the vfsd call
+that waits for it, a vfsd chunk call vs the executable snapshot budget) are
+closed by derivation, not by constants: vfsd stamps its wait end on the storaged
+bulk read and storaged takes `min(ceiling, remaining)` (see `abi/vfs-storage.md`). The remaining
+local timers and polls are inventoried by `cargo xtask timeouts`
+([inventory](performance/timeout-inventory.md)); `cargo xtask check` fails on a
+new untagged site. A site is accepted with
+`// timing(<expiry|backoff|heartbeat|hardware|pace|park>): <reason>`.
+
+**Diagnostic scale.** `RUSTOS_TIMEOUT_EXPOSE_SCALE=<1..100>` at build time
+multiplies the IPC classes and the manifest limits by one factor (order is
+preserved; the kernel and every service read the same value). A path that works
+only because a timer expires then stalls for that many times longer. It scales
+only what is routed through `timeouts.rs`, so unrouted local timers keep their
+product value; evidence from a scaled build is not product evidence and
+`formal-contracts evidence` refuses it from a scaled xtask.
 
 An end instant that already exists (a wire `deadline_ns`, a parent
 `end_ns()`) is wrapped with `AbsoluteDeadline::at(end_ns)`; passing it to

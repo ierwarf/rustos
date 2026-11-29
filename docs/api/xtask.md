@@ -12,6 +12,7 @@ is defined in `tools/xtask/src/cli.rs`.
 | Command | Purpose |
 | --- | --- |
 | `cargo xtask check` | Validate layering, manifests, targets, and workspace contracts. |
+| `cargo xtask timeouts` | Inventory timeouts and polling in Ring 3 services; fail on an untagged site missing from `docs/ai/performance/timeout-baseline.tsv`. `--write` regenerates the baseline and inventory. |
 | `cargo xtask build` | Build and stage the signed RustOS boot disk. |
 | `cargo xtask build-kernel` | Build the nucleus only. |
 | `cargo xtask build-user` | Build every current Rust ELF, C ABI app, Windows PE, and Windows DLL userspace artifact. |
@@ -137,6 +138,7 @@ surface는 `tools/xtask/src/cli.rs`에 있습니다.
 | Command | 용도 |
 | --- | --- |
 | `cargo xtask check` | layering, manifest, target, workspace contract를 검증합니다. |
+| `cargo xtask timeouts` | Ring 3 서비스의 timeout과 polling을 집계하고, `docs/ai/performance/timeout-baseline.tsv`에 없는 태그 없는 지점이 있으면 실패합니다. `--write`는 baseline과 inventory를 다시 생성합니다. |
 | `cargo xtask build` | 서명된 RustOS boot disk를 빌드·stage합니다. |
 | `cargo xtask build-kernel` | nucleus만 빌드합니다. |
 | `cargo xtask build-user` | 현재 Rust ELF, C ABI app, Windows PE/DLL userspace artifact를 모두 빌드합니다. |

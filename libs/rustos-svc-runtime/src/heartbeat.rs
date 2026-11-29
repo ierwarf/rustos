@@ -18,10 +18,10 @@ const SYS_GETTID:u64=186;
 const EINVAL:i32=22;
 const EAGAIN:i32=11;
 const EPROTO:i32=71;
-pub const INTERVAL_NS:u64=2_000_000_000;
+pub const INTERVAL_NS:u64=rustos_user_abi::timeouts::HEARTBEAT_INTERVAL_MS*1_000_000;
 /// Supervisor health pulse: a control transaction, shorter than (never above)
 /// `IPC_BOOT_CONTROL_HARD_LIMIT_MS`. Runtimed reuses this constant.
-pub const CALL_LIMIT_MS:u64=250;
+pub const CALL_LIMIT_MS:u64=rustos_user_abi::timeouts::HEARTBEAT_CALL_LIMIT_MS;
 
 pub struct Heartbeat {
     service:u64,sequence:u64,next_due_ns:u64,

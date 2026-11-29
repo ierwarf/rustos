@@ -40,7 +40,7 @@
   Compat never classifies `/dev/*` path strings: vfsd resolves the namespace,
   then compat either transfers the devmgrd handle or retains the explicitly
   selected DRM compatibility description.
-- Linux `openat` installs `KernelHandle::RemoteVfs` for regular files + directories after vfsd registration.
+- Linux `openat` installs `KernelHandle::RemoteVfs` for regular files + directories after vfsd registration. If an open checkpoint fails and cancellation of its exact billing receipt is unconfirmed, vfsd returns `ETIMEDOUT`, not `EBUSY`: that result does not establish that the checkpoint or cancellation had no effect. The receipt remains in the billing ledger. Open busy diagnostics include the caller PID/TID and the original 128-bit operation identity at resolution or open; compat includes the same identity in its open failure diagnostics. These diagnostics do not by themselves establish a non-consuming admission refusal or provide reconciliation of an abandoned open.
 - Linux `dup`/`dup2`/`dup3` acquire the exact open-description reference before
   publishing the local duplicate. Socket, remote VFS and epoll descriptor
   references are counted locally by the kernel fd substrate; input descriptions
@@ -808,7 +808,17 @@ the read-only accelerator; TmpFs has it (next section).
   resource. This follows Linux `__pci_size_stdbars`/`__pci_read_base`; QEMU's
   ivshmem contract assigns the shared-memory object to BAR2.
 - `storaged` binds every I/O to the current DVM generation, owns a 15-second
-  operation deadline, and cancels timed-out tickets. Control operations and
+  operation ceiling (`timeouts::STORAGED_COMPLETION_CEILING_MS`), and cancels
+  timed-out tickets. `COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK` carries in
+  `arg3` the `CLOCK_MONOTONIC` instant at which `vfsd` stops waiting, or 0 when
+  the requester supplies none (the plain `..._BLOCK_READ` keeps `arg3 == 0`).
+  `vfsd` stamps the sooner of its serving operation's end (the executable
+  snapshot request's `deadline_ns`) and `now + VFS_STORAGED_CALL_LIMIT_MS`, and
+  waits on that one instant across retries. `storaged` replies `ETIMEDOUT`
+  without touching the device when the instant has passed, and bounds a started
+  read by `min(ceiling, remaining)` (`timeouts::callee_budget_ns`), so a read
+  cannot outlive the caller that wanted it. A window already in flight when its
+  requester gives up stays in flight and is reused or reaped by its own ceiling. Control operations and
   writes retain the generic 4-KiB commercial payload. Reads additionally use
   operation 12 and one dedicated exact 64-KiB response: an 80-byte fixed
   header plus at most 65,456 payload bytes. `vfsd` chooses only a
@@ -843,7 +853,11 @@ the read-only accelerator; TmpFs has it (next section).
   write, flush, or bulk-read argument returns `EAGAIN` before it can submit a
   DVM ticket. If the sole readiness worker cannot start, storaged exits for
   rootd revocation/restart rather than advertising an endpoint that can remain
-  not-ready indefinitely.
+  not-ready indefinitely. A bulk write whose IPC reply is lost is not retried
+  through a replacement storaged endpoint. A matching media generation does
+  not prove that the previous write never ran or authorize repeating it after
+  a later write. Vfsd invalidates only the failed cache binding and returns
+  the transport error; same-generation DVM quarantine remains storaged-owned.
 - The Linux-DVM block relay starts immediately after the guest's module
   admission turn (`S12` after Buildroot `S11modules`), before unrelated guest
   network, display, and control-agent scripts. It still discovers exactly one

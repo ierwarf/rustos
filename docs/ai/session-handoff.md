@@ -6,6 +6,63 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Stranded paired receiver (2026-11-29)
+
+- Symptom: 16-vCPU Chrome stalled on a Ring 3 service (procd, once vfsd) with
+  every later call to its endpoint timing out (5 s / 30 s IPC deadlines).
+  Evidence: endpoint wake history (`WakeHistory`, `kernel-scheduler-long-blocked-history-*`)
+  showed `R`egister, `E`nqueue pop, `e` refusal, then `D`: the popped receiver
+  held `(RECEIVE, endpoint)` but was neither armed, blocked nor runnable, in the
+  owner state `Paired` (inactive member of a per-CPU paired descriptor).
+- Cause: `receive_phase_on_endpoint` accepted only armed/blocked receivers, so
+  `recover_unwoken_receiver` / `restore_refused_receiver` dropped a refused
+  receiver. The pair then dissolved into a committed block outside the endpoint
+  waiter list, and nothing could reach it.
+- Fix: a receiver in `Paired` with the receive reason counts as still waiting,
+  so the waiter entry is restored; the refused wake of a paired task is queued
+  by `wake_retry` for the owning CPU. Expected paired refusals no longer emit
+  `ipc-unwoken-receiver-wake-refused`.
+- Evidence: 16-vCPU Chrome, 8 runs before the fix 7 stalled (`long-blocked`
+  rows); 8 runs after the fix 0 stalled, `wayland_windows=2` in every run.
+- Open: `thread-publication-refused` reason 4 (`MembershipGrant`) seen 0-3
+  times per run, clone EAGAIN origin unconfirmed; one DVM display fence
+  `errno=110` under host compile load, not reproduced; netd late-reply
+  rejections stay a design question (1 ms poll deadlines).
+
+## Ring 3 structural follow-up — first integrated batch (2026-11-29)
+
+- [Audit and acceptance plan](performance/ring3-structure-audit.md) covers 14
+  services and the manual 16-vCPU Chrome `openat`/`EBUSY` failure. Archived
+  evidence: `build/ring3-structure-audit/interactive-16v.*.log`; no exact VFS
+  producing branch was present in that trace.
+- `openai-codex/gpt-6.1-terra` workflow `bc4db0fa-410b-4bd9-9883-8105dbe9a85d`
+  finished five segregated worktrees plus review. Paths remain at
+  `/home/hongii2/worktrees/rustos/ring3-structure.HqpcWh/`. Reviewed actual
+  diffs and integrated storage, execution, supervisors and realtime partials.
+  Do not apply the launch worktree as-is: an Unknown result could permanently
+  block clicks without showing the outcome or retaining the transaction for
+  query. The review did not sign off on the all-service conversion.
+- Parent changes: rootd retains endpoint/lease/checkpoint state. One reusable
+  worker owns only the loader call, private mailbox publishes the terminal
+  result once, endpoint notification is wake-only. Dropped raw state handoff,
+  self-RPC and yield join. Vfsd no longer resubmits a write after ambiguous
+  transport failure, even if storaged's endpoint changes at the same media
+  generation. Uncertain open billing/cancel now stays a timeout and logs
+  the operation ID; open custody across cancellation/restart is not closed.
+- `cargo xtask check`, 1,200 focused host tests, formal preflight 23/23 and
+  changed rootd TLC (17 distinct states) passed. Signed Chrome smoke on 8 vCPU
+  reached `rootd: initd activated` but failed `wayland_windows=2` (exit 1);
+  Chrome PID 232 had five logged 30 s IPC timeouts, without provider identity.
+  Failure snapshot was partial (IPC diagnostic row budget exceeded). On the
+  same signed image, 16 vCPU passed with input exercise, verified 1648×1164
+  Chrome pixels, 15 s hold, final acceptance and exit 0. Artifacts are under
+  `build/ring3-structure-audit/`. No matched manual/load or PR formal seal.
+- Next: exact VFS open settlement and storaged control lane; pinned MM prepare
+  without waiting fallback, reusable procd/syscalld executors and exact loader
+  completion; connect runtime intent/PID incarnation/exit/first-buffer/UI;
+  initd/rootd lease/update watches, one owner per session startup policy and
+  remaining UI/data-plane isolation. No commit or push for this batch.
+
 ## Ring 3 IPC integration: P/R/M/W/E and endpoint notification (2026-11-29)
 
 - Current contracts: [service concurrency](service-concurrency-contract.md),
