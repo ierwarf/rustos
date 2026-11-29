@@ -296,6 +296,7 @@ pub(super) fn take_fast_request_inline<const N: usize>(
         )?;
         if received.is_some() {
             object.fast_reply = None;
+            object.settle_reservation_by_token(reply_id, true);
         }
         return Ok(received);
     }
@@ -347,7 +348,10 @@ pub(super) fn take_fast_request_inline<const N: usize>(
             }))
         })
         .ok_or(IpcError::PermissionDenied)??;
-    if received.is_some() { object.fast_reply = None; }
+    if received.is_some() {
+        object.fast_reply = None;
+        object.settle_reservation_by_token(reply_id, true);
+    }
     Ok(received)
 }
 
@@ -420,6 +424,9 @@ pub(super) fn register_receiver(
         .find(|w| w.task_id == task_id)
     {
         waiter.request_capacity = request_capacity;
+        // The receiver is polling again; any sender's claim on this entry is
+        // moot because its request is already queued where this receive looks.
+        waiter.reservation = 0;
         object.history.record(b'r', 0, task_id);
     } else {
         if !object.waiter_capacity_available() {
@@ -430,6 +437,7 @@ pub(super) fn register_receiver(
             .push_back(endpoint_priority::EndpointReceiverWaiter {
                 task_id,
                 request_capacity,
+                reservation: 0,
             });
         object.history.record(b'R', object.waiting_receivers.len().min(255) as u8, task_id);
     }

@@ -21,7 +21,6 @@ use crate::ipc_probes::{bench_server, BenchMsg, BENCH_OP_PING, BENCH_OP_STOP};
 use crate::{debug_line, syscall0, syscall5};
 
 const EFAULT: i64 = -14;
-const EINVAL: i64 = -22;
 const PAGE: usize = 4096;
 /// The user half is one PML4 slot starting at 512 GiB; this sits inside it.
 const UNMAPPED: u64 = 0x0000_0090_0000_0000;
@@ -38,7 +37,9 @@ fn fail(what: &str, detail: impl std::fmt::Debug) -> bool {
     false
 }
 
-/// Unmapped, read-only and out-of-range ranges must come back as errno.
+/// Unmapped, read-only and out-of-range ranges must come back as `EFAULT`: a
+/// pointer the kernel cannot use is a fault, as on Linux (`EINVAL` is reserved
+/// for mapping requests).
 fn fault_recovery(endpoint: u64) -> bool {
     let mut good = BenchMsg::default();
     let good_ptr = (&mut good as *mut BenchMsg) as u64;
@@ -49,7 +50,7 @@ fn fault_recovery(endpoint: u64) -> bool {
         call(endpoint, 0xffff_8000_0000_0000, good_ptr),
         call(endpoint, good_ptr, 0xffff_8000_0000_0000),
     ];
-    let expected = [EFAULT, EFAULT, EFAULT, EINVAL, EINVAL];
+    let expected = [EFAULT; 5];
     results == expected || fail("fault-recovery", results)
 }
 

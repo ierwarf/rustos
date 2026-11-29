@@ -31,7 +31,7 @@ fn receive_or_wait_is_one_endpoint_transaction_for_empty_queued_and_fast() {
             Ok(EndpointReceive::Waiting)
         ));
         let (reply, receiver) = enqueue_endpoint_call(endpoint, 7, b"queued").unwrap();
-        assert_eq!(receiver, Some(11));
+        assert_eq!(receiver.as_ref().map(|claim| claim.task_id()), Some(11));
         let EndpointReceive::Queued((received_reply, bytes, handles, sender)) =
             counted_receive(endpoint, 11, 16, true).unwrap()
         else {
@@ -40,7 +40,9 @@ fn receive_or_wait_is_one_endpoint_transaction_for_empty_queued_and_fast() {
         assert_eq!((received_reply, sender), (reply, 7));
         assert_eq!(bytes, b"queued");
         assert!(handles.is_empty());
-        // A successful receive never publishes a phantom waiter.
+        // The sender's wake was delivered; settling its claim withdraws the
+        // entry, and a successful receive never publishes a phantom waiter.
+        receiver.unwrap().commit();
         assert_eq!(remove_endpoint_waiter_for_task(endpoint, 11), 0);
         assert!(matches!(
             counted_receive(endpoint, 11, 16, true),
@@ -80,11 +82,17 @@ fn receive_rejection_preserves_exact_fast_frame_and_publishes_no_waiter() {
             Err(IpcError::BufferTooSmall)
         ));
         assert_eq!(remove_endpoint_waiter_for_task(endpoint, 12), 1);
-        assert_eq!(remove_endpoint_waiter_for_task(endpoint, 11), 0);
+        // The rejected receive neither consumed nor re-registered anything: the
+        // original entry stays claimed by the pinned fast frame.
+        assert_eq!(
+            ENDPOINTS.with(endpoint.raw(), |object| object.waiting_receivers.len()),
+            Some(1)
+        );
         assert!(matches!(
             counted_receive(endpoint, 11, 4, false),
             Ok(EndpointReceive::Fast(_))
         ));
+        assert_eq!(remove_endpoint_waiter_for_task(endpoint, 11), 0, "taking the frame withdraws the claim");
     });
 }
 
@@ -128,14 +136,14 @@ fn byte_only_admission_rejects_attachments_without_wedging_the_next_call() {
         let handle = super::transferable_file_handle(11);
         assert_eq!(validate_endpoint_request_shape(endpoint, 6, 1), Err(IpcError::InvalidArgument));
         assert_eq!(validate_endpoint_request_shape(endpoint, 17, 0), Err(IpcError::InvalidArgument));
-        assert_eq!(enqueue_endpoint_call(endpoint, 41, b"0123456789abcdefg"), Err(IpcError::InvalidArgument));
+        assert_eq!(enqueue_endpoint_call(endpoint, 41, b"0123456789abcdefg").map(|_| ()), Err(IpcError::InvalidArgument));
         assert_eq!(reserve_fast_endpoint_call(endpoint, 41, 41, b"0123456789abcdefg", None), Err(IpcError::InvalidArgument));
-        assert_eq!(enqueue_endpoint_call_with_handles_priority_and_custody(endpoint, 41, b"attack", &[handle], EndpointCallPriority::Ordinary, super::test_scheduling_custody(41)), Err(IpcError::InvalidArgument));
+        assert_eq!(enqueue_endpoint_call_with_handles_priority_and_custody(endpoint, 41, b"attack", &[handle], EndpointCallPriority::Ordinary, super::test_scheduling_custody(41)).map(|_| ()), Err(IpcError::InvalidArgument));
         assert!(REPLIES.find_handle(|_| true).is_none());
         assert!(ENDPOINT_MESSAGES.find_handle(|_| true).is_none());
         assert_eq!(ENDPOINTS.with(endpoint.raw(), |object| object.waiting_receivers.len()), Some(1));
         let (reply, receiver) = enqueue_endpoint_call(endpoint, 41, b"legitimate").unwrap();
-        assert_eq!(receiver, Some(10));
+        assert_eq!(receiver.as_ref().map(|claim| claim.task_id()), Some(10));
         let EndpointReceive::Queued((received, bytes, handles, _)) = receive_or_wait(endpoint, 10, 16, 0, false).unwrap() else { panic!("legitimate request was blocked"); };
         assert_eq!(received, reply);
         assert_eq!(bytes, b"legitimate");
@@ -151,7 +159,7 @@ fn declared_handle_limit_preserves_generic_receivers_but_rejects_oversized_batch
         assert_eq!(create_endpoint_for_process_with_limits(10, MAX_ENDPOINT_INLINE_MESSAGE_BYTES + 1, 0, None), Err(IpcError::InvalidArgument));
         let endpoint = create_endpoint_for_process_with_limits(10, 16, 1, None).unwrap();
         let handle = super::transferable_file_handle(11);
-        assert_eq!(enqueue_endpoint_call_with_handles(endpoint, 41, b"too many", &[handle, handle]), Err(IpcError::InvalidArgument));
+        assert_eq!(enqueue_endpoint_call_with_handles(endpoint, 41, b"too many", &[handle, handle]).map(|_| ()), Err(IpcError::InvalidArgument));
         let (reply, _) = enqueue_endpoint_call_with_handles(endpoint, 41, b"placement", &[handle]).unwrap();
         assert!(matches!(receive_or_wait(endpoint, 10, 16, 0, false), Err(IpcError::BufferTooSmall)));
         let EndpointReceive::Queued((received, _, handles, _)) = receive_or_wait(endpoint, 11, 16, 1, false).unwrap() else { panic!("capable receiver lost the request"); };
@@ -269,17 +277,19 @@ fn concurrent_enqueue_and_receive_have_no_unowned_empty_window() {
                 let sent = enqueue_endpoint_call(endpoint, 7, b"request").unwrap();
                 (receiver.join().unwrap(), sent)
             });
+            let (enqueued_reply, claim) = enqueued;
             match received {
                 EndpointReceive::Waiting => {
-                    assert_eq!(enqueued.1, Some(11), "published wait must be woken");
+                    assert_eq!(claim.as_ref().map(|claim| claim.task_id()), Some(11), "published wait must be woken");
+                    claim.unwrap().commit();
                     assert!(matches!(
                         receive_or_wait(endpoint, 11, 16, 0, false),
                         Ok(EndpointReceive::Queued(_))
                     ));
                 }
                 EndpointReceive::Queued((reply, bytes, _, sender)) => {
-                    assert_eq!(enqueued.1, None, "delivery must not leave a waiter");
-                    assert_eq!(reply, enqueued.0);
+                    assert!(claim.is_none(), "delivery must not leave a waiter");
+                    assert_eq!(reply, enqueued_reply);
                     assert_eq!(sender, 7);
                     assert_eq!(bytes, b"request");
                 }

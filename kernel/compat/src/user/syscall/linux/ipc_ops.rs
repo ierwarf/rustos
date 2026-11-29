@@ -3693,7 +3693,8 @@ fn call_queued_and_wait_payload(
     // and we can directly arm + switch to it before any response exists, reuse the
     // scheduler's direct same-CPU IPC switch (`ipc_lane`) instead of doing a
     // generic wakeup followed by a separate blocking yield.
-    if let Some(receiver_task_id) = receiver_to_wake
+    let mut receiver_to_wake = receiver_to_wake;
+    if let Some(receiver_task_id) = receiver_to_wake.as_ref().map(|claim| claim.task_id())
         && !reply_deadline_expired(deadline_tick)
         && multitask::arm_block_current_task_on_reply(reply.raw())
     {
@@ -3711,6 +3712,9 @@ fn call_queued_and_wait_payload(
                 multitask::FastIpcCallHandoffOutcome::CommittedSameCpu
                     | multitask::FastIpcCallHandoffOutcome::CommittedCrossCpu
             ) {
+                if let Some(claim) = receiver_to_wake.take() {
+                    claim.commit();
+                }
                 let _ = charge_phase(IpcCallPhase::EnqueueWake, wake_mark);
                 if let Some(response) =
                     reply_wait::take_endpoint_response_for_wait(reply, handle_capacity)?
@@ -3867,7 +3871,7 @@ fn enqueue_wake_after_published(
     endpoint: KernelEndpointHandle,
     task_id: u64,
     reply: KernelReplyHandle,
-    receiver_to_wake: Option<u64>,
+    receiver_to_wake: Option<kernel_ipc_runtime::api::ReceiverReservation>,
     receiver_process_id: Option<u64>,
     wake_mark: u64,
 ) -> Result<KernelReplyHandle, i64> {
@@ -3928,7 +3932,8 @@ fn enqueue_wake_after_published(
             pager_task_id,
         );
     }
-    if let Some(receiver_task_id) = receiver_to_wake {
+    if let Some(claim) = receiver_to_wake {
+        let receiver_task_id = claim.task_id();
         // The reply capability is the lifetime authority for this donation.
         // Install it before the wake/handoff so a User-class server that is
         // directly needed by a System caller is eligible for the very next
@@ -3947,7 +3952,7 @@ fn enqueue_wake_after_published(
                     receiver_task_id,
                 )
             },
-            || multitask::endpoint_receiver_still_waiting(receiver_task_id, endpoint.raw()),
+            || multitask::endpoint_receive_wait(receiver_task_id, endpoint.raw()).is_waiting(),
         ) {
             Ok(handoff) => handoff,
             Err(refusal) => {
@@ -3960,7 +3965,7 @@ fn enqueue_wake_after_published(
                     task_id,
                     donation_admitted,
                 ) {
-                    recover_unwoken_receiver(endpoint, receiver_task_id);
+                    abort_unwoken_receiver(endpoint, claim);
                     return Ok(reply);
                 }
                 // Failure-only, after every scheduler loan returned. Preserve
@@ -3991,14 +3996,17 @@ fn enqueue_wake_after_published(
                     ((receiver_task_id & 0xffff_ffff) << 32) | proofs | refusal as u64,
                 );
                 cancel_reply_wait(reply, task_id, ReplyCancelReason::SchedulingCustody);
-                restore_refused_receiver(endpoint, receiver_task_id);
+                let wait = multitask::endpoint_receive_wait(receiver_task_id, endpoint.raw());
+                claim.abort(wait.is_waiting());
                 return Err(LINUX_ENOSPC);
             }
         };
         donation_admitted |= handoff.inherited;
-        if !handoff.woke {
+        if handoff.woke {
+            claim.commit();
+        } else {
             kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'n', u8::from(handoff.inherited), receiver_task_id);
-            recover_unwoken_receiver(endpoint, receiver_task_id);
+            abort_unwoken_receiver(endpoint, claim);
         }
         ipc_trace!(
             "ipc call wake: endpoint={} receiver_task={} woke={} inherited={}",
@@ -4045,46 +4053,26 @@ fn enqueue_wake_after_published(
     Ok(reply)
 }
 
-/// Enqueue popped `receiver` from the endpoint's waiter list before the
-/// scheduler refused its wake (for example while it was still running between
-/// its receive arm and block commit). Like the fast-path rollback, put it back
-/// while it still holds that receive phase; otherwise it commits its block
-/// outside the waiter list and every later call to the endpoint times out.
-fn restore_refused_receiver(endpoint: KernelEndpointHandle, receiver: u64) {
-    if multitask::endpoint_receiver_still_waiting(receiver, endpoint.raw()) {
-        let _ = kernel_ipc_runtime::api::restore_endpoint_receiver_waiter(endpoint, receiver);
-    }
-}
-
-/// The enqueue popped `receiver` from the endpoint's parked list, but the
-/// handoff left the request queued without waking it (a withdrawn receive
-/// phase, a racing receiver, or a refused wake that kept the delivered reply).
-/// A receiver that still holds its receive phase is then blocked outside the
-/// parked list with work pending, and no later call can reach it: each
-/// subsequent enqueue popped the next receiver the same way until a service's
-/// whole worker pool was stranded at eight vCPUs. Re-park it and wake it; its
-/// receive loop re-polls the queue and re-registers, so a spurious wake costs
-/// one poll.
-fn recover_unwoken_receiver(endpoint: KernelEndpointHandle, receiver: u64) {
-    if !multitask::endpoint_receiver_still_waiting(receiver, endpoint.raw()) {
-        kernel_ipc_runtime::api::endpoint::note_endpoint_event(
-            endpoint,
-            b'D',
-            multitask::receiver_wait_snapshot(receiver, endpoint.raw()),
-            receiver,
-        );
+/// The enqueue claimed `claim`'s receiver but the handoff left the request
+/// queued without delivering a wake (a withdrawn receive phase, a racing
+/// receiver, or a refused wake that kept the delivered reply). The entry never
+/// left the endpoint's list, so a receiver that still holds its receive wait
+/// stays reachable by the next request; release the claim and ask the
+/// scheduler to wake it once more (a paired receiver is replayed by the
+/// scheduler's wake retry at its owning CPU). A receiver that no longer waits
+/// on the endpoint has a stale entry, which the abort withdraws.
+fn abort_unwoken_receiver(
+    endpoint: KernelEndpointHandle,
+    claim: kernel_ipc_runtime::api::ReceiverReservation,
+) {
+    let receiver = claim.task_id();
+    let wait = multitask::endpoint_receive_wait(receiver, endpoint.raw());
+    claim.abort(wait.is_waiting());
+    if !wait.is_waiting() {
         return;
     }
-    let _ = kernel_ipc_runtime::api::restore_endpoint_receiver_waiter(endpoint, receiver);
-    let snapshot = multitask::receiver_wait_snapshot(receiver, endpoint.raw());
-    if !multitask::wake_task(receiver) {
-        kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'Z', snapshot, receiver);
-        // A paired receiver is not independently wakeable by design; the
-        // refused wake is recorded for replay at the owning CPU's next
-        // scheduler entry, so only other refusals are anomalies.
-        if snapshot >> 5 == 7 {
-            return;
-        }
+    if !multitask::wake_task(receiver) && wait != multitask::ReceiveWait::Paired {
+        kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'Z', 0, receiver);
         debug::record_milestone(
             debug::LogCategory::Compat,
             "ipc-unwoken-receiver-wake-refused",

@@ -465,6 +465,7 @@ pub(super) fn cancel_call(reply_id: u64, caller_task_id: u64) -> Result<Cancelle
     let _ = ENDPOINTS.with_mut(endpoint_id, |endpoint| {
         if endpoint.fast_reply == Some(reply_id) {
             endpoint.fast_reply.take();
+            endpoint.settle_reservation_by_token(reply_id, false);
             was_queued = request_was_published;
         }
     });

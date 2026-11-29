@@ -103,7 +103,7 @@ fn alternating_queued_and_fast_replies_preserve_exact_caller_custody() {
                 // the next call must stay queued, not borrow a stale waiter.
                 let (reply, receiver) =
                     enqueue_endpoint_call(endpoint, 7, &[seq]).expect("queue slow call");
-                assert_eq!(receiver, None);
+                assert!(receiver.is_none());
                 let EndpointReceive::Queued((taken, request, handles, caller)) =
                     receive_or_wait(endpoint, 11, 256, 0, true).expect("take queued call")
                 else {
@@ -166,7 +166,7 @@ fn fast_call_rejects_oversize_and_ordinary_queue_without_partial_publication() {
         );
         let (_slow_reply, receiver) =
             super::super::enqueue_endpoint_call(endpoint, 8, b"slow").expect("slow enqueue");
-        assert_eq!(receiver, Some(21));
+        assert_eq!(receiver.as_ref().map(|claim| claim.task_id()), Some(21));
         assert_eq!(
             super::super::reserve_fast_endpoint_call(endpoint, 90, 9, b"fast", None),
             Err(super::super::IpcError::NoMemory)
@@ -526,22 +526,39 @@ fn an_inline_sized_reply_longer_than_the_callers_capacity_is_terminal() {
 
 
 #[test]
-fn fast_rollback_reserves_waiter_capacity_during_publication() {
+fn fast_rollback_releases_the_claim_on_the_same_waiter_entry() {
     use super::super::*;
     super::with_isolated_ipc_test(|| {
         let endpoint = create_endpoint().unwrap();
         add_endpoint_receiver_waiter_with_capacity(endpoint, 100, 37).unwrap();
+        add_endpoint_receiver_waiter_with_capacity(endpoint, 101, 37).unwrap();
         let (reply, receiver) = reserve_fast_endpoint_call(endpoint, 1, 1, b"call", None).unwrap();
         assert_eq!(receiver, 100);
-        for task in 101..(100 + MAX_ENDPOINT_WAITERS as u64) {
-            assert_eq!(restore_endpoint_receiver_waiter(endpoint, task), Ok(true));
-        }
-        assert_eq!(restore_endpoint_receiver_waiter(endpoint, 9999), Err(IpcError::NoMemory));
+        ENDPOINTS.with(endpoint.raw(), |object| {
+            assert_eq!(object.waiting_receivers.len(), 2, "the claim keeps the entry");
+            assert_eq!(object.waiting_receivers[0].reservation, reply.raw());
+        }).unwrap();
         rollback_fast_endpoint_call(endpoint, reply, 1, receiver).unwrap();
         ENDPOINTS.with(endpoint.raw(), |object| {
-            assert_eq!(object.waiting_receivers.len(), MAX_ENDPOINT_WAITERS);
-            assert_eq!(object.waiting_receivers.front().unwrap().task_id, receiver);
-            assert_eq!(object.waiting_receivers.front().unwrap().request_capacity, 37);
+            assert_eq!(object.waiting_receivers.len(), 2);
+            assert_eq!(object.waiting_receivers[0].task_id, receiver);
+            assert_eq!(object.waiting_receivers[0].request_capacity, 37);
+            assert_eq!(object.waiting_receivers[0].reservation, 0);
+        }).unwrap();
+    });
+}
+
+#[test]
+fn the_receiver_that_takes_a_fast_request_withdraws_its_claimed_entry() {
+    use super::super::*;
+    super::with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint().unwrap();
+        add_endpoint_receiver_waiter_with_capacity(endpoint, 100, 37).unwrap();
+        let (_reply, receiver) = reserve_fast_endpoint_call(endpoint, 1, 1, b"call", None).unwrap();
+        assert_eq!(receiver, 100);
+        assert!(take_fast_endpoint_request(endpoint, receiver).unwrap().is_some());
+        ENDPOINTS.with(endpoint.raw(), |object| {
+            assert!(object.waiting_receivers.is_empty());
         }).unwrap();
     });
 }

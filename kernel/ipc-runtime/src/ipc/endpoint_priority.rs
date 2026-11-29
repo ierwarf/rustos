@@ -45,6 +45,11 @@ pub(super) enum EndpointQueueLane {
 pub(super) struct EndpointReceiverWaiter {
     pub(super) task_id: u64,
     pub(super) request_capacity: usize,
+    /// Zero, or the token of the one sender (reply id) that has claimed this
+    /// receiver and is about to wake it. A claimed entry stays in the list, so
+    /// a wake the scheduler refuses never takes the receiver out of reach of
+    /// the next request; other senders skip it while the claim is held.
+    pub(super) reservation: u64,
 }
 
 /// The last few receiver-list transitions of one endpoint, kept under the
@@ -146,11 +151,60 @@ impl EndpointObject {
         }
     }
 
-    // A published fast call temporarily owns the waiter's queue slot so that
-    // rollback can restore it without allocating or exceeding the bound.
+    // A fast rollback that finds its receiver already withdrawn republishes it
+    // in a slot the bound must still have, so a published fast call counts.
     pub(super) fn waiter_capacity_available(&self) -> bool {
         self.waiting_receivers.len() + usize::from(self.fast_reply.is_some())
             < super::MAX_ENDPOINT_WAITERS
+    }
+
+    /// Claims the first parked receiver that no sender has claimed and that is
+    /// not `excluded`, for the one sender identified by `token`. The entry
+    /// stays published.
+    pub(super) fn reserve_receiver(&mut self, token: u64, excluded: u64) -> Option<u64> {
+        debug_assert_ne!(token, 0);
+        let waiter = self
+            .waiting_receivers
+            .iter_mut()
+            .find(|waiter| waiter.reservation == 0 && waiter.task_id != excluded)?;
+        waiter.reservation = token;
+        Some(waiter.task_id)
+    }
+
+    /// Ends the claim `token` holds on `task_id`'s entry: `remove` withdraws
+    /// the entry (the wake was delivered, or the receiver no longer waits on
+    /// this endpoint); otherwise the entry is released for the next sender.
+    /// An entry the receiver itself re-registered (which clears the claim) or
+    /// withdrew is not touched. Returns whether a claimed entry was found.
+    pub(super) fn settle_reservation(&mut self, task_id: u64, token: u64, remove: bool) -> bool {
+        let Some(index) = self
+            .waiting_receivers
+            .iter()
+            .position(|waiter| waiter.task_id == task_id && waiter.reservation == token)
+        else {
+            self.history.record(b'a', u8::from(remove), task_id);
+            return false;
+        };
+        if remove {
+            self.waiting_receivers.remove(index);
+        } else {
+            self.waiting_receivers[index].reservation = 0;
+        }
+        self.history.record(if remove { b'C' } else { b'A' }, 0, task_id);
+        true
+    }
+
+    /// Settles whichever entry `token` claims, for a fast request that was
+    /// taken or cancelled without the claiming sender being involved.
+    pub(super) fn settle_reservation_by_token(&mut self, token: u64, remove: bool) {
+        if let Some(task_id) = self
+            .waiting_receivers
+            .iter()
+            .find(|waiter| waiter.reservation == token)
+            .map(|waiter| waiter.task_id)
+        {
+            self.settle_reservation(task_id, token, remove);
+        }
     }
 
     pub(super) fn pending_len(&self) -> usize {

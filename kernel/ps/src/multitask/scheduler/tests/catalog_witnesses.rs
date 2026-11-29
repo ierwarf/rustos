@@ -77,8 +77,8 @@ pub(super) fn endpoint_revocation() {
                 Ok(EndpointResponseTake::Error { error: IpcError::PeerClosed,
                     discarded_request_handles }) if discarded_request_handles.is_empty()));
         }
-        assert_eq!(kernel_ipc_runtime::api::enqueue_endpoint_call(task, 953, b"late-task"), Err(IpcError::InvalidHandle));
-        assert_eq!(kernel_ipc_runtime::api::enqueue_endpoint_call(process, 954, b"late-process"), Err(IpcError::InvalidHandle));
+        assert_eq!(kernel_ipc_runtime::api::enqueue_endpoint_call(task, 953, b"late-task").map(|_| ()), Err(IpcError::InvalidHandle));
+        assert_eq!(kernel_ipc_runtime::api::enqueue_endpoint_call(process, 954, b"late-process").map(|_| ()), Err(IpcError::InvalidHandle));
     }, s::terminal_publication::tests::release_after_kernel_ack);
 }
 
