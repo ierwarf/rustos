@@ -6,6 +6,23 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Ring 3 redesign status (2026-11-29, branch ring3/phase-k-receiver-claim)
+
+Done and verified (tests, `cargo xtask check`, Chrome KVM boots at 4/16 vCPU,
+0 long-blocked): Phase K1/K2 receiver claim protocol (reserve/commit/abort,
+Drop aborts, front-only fast eligibility; commit 95442874) and Phase 0/2
+occupancy counters plus requester end on storaged INFO/FLUSH/bulk write
+(commit 110a3eb7).
+
+NOT done (see `docs/ai/performance/ring3-redesign-plan.md`): K3 formal witness,
+K4 audit write-up, K5 spin bound and `monotonic_nanos` degrade, K6; Phase 0
+request-id join and vfsd/storaged counters plus the 4/8/16-vCPU matrix that
+would attribute clone EAGAIN, errno=110 and netd late replies; Phase 2
+residuals; Phases 3-7, R and 8. Phase 3 needs a decision: `notify_endpoint` is
+owner-process only, so event-driven completion needs either a cross-service
+notify-grant primitive or a long-poll design. The 223 untagged timing sites are
+unchanged. No multi-vCPU PR-gate evidence for the Phase 0/2 batch yet.
+
 ## Stranded paired receiver (2026-11-29)
 
 - Symptom: 16-vCPU Chrome stalled on a Ring 3 service (procd, once vfsd) with

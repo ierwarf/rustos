@@ -441,10 +441,16 @@ run at the time of writing):
 - The two open orderings in `timeouts::NESTINGS` are closed by derivation, with
   tests that a ticket never ends after the wait that stamped it.
 
-Not done in Phase 2: other vfsd→storaged operations (INFO, flush, write) and
-`vfsd`'s plain `SYS_RUSTOS_IPC_CALL` control call still carry no end; the
-file-map bulk path has no operation end and is bounded only by the 5 s call
-limit; a window already in flight is not cancelled at the transport when its
+Added afterwards (verified: unit tests, `cargo xtask check`, three 16/4/16-vCPU
+Chrome `kvm-smoke` boots with zero long-blocked milestones): storaged INFO, FLUSH
+and bulk write carry the requester end too (arg3 / `end_ns`), and storaged drops
+them at dequeue when late. Phase 0 `ClassLimit` occupancy counters, a registry
+and a heartbeat-thread reporter exist; procd and syscalld register their
+classes and the heartbeat prints `occupancy class=...` lines (4 per boot seen).
+
+Not done in Phase 2: `vfsd`'s plain `SYS_RUSTOS_IPC_CALL` control call and the
+legacy WRITE/READ frames still carry no end; the file-map bulk path has no
+operation end in vfsd and is bounded only by the 5 s call limit; a window already in flight is not cancelled at the transport when its
 requester gives up; the same derivation is not applied to the loader→vfsd
 snapshot POLL, procd or syscalld edges. Phase 3 (event-driven completion) is
 unchanged.
