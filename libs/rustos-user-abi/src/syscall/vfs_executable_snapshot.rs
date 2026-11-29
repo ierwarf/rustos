@@ -57,6 +57,13 @@ pub struct VfsExecutableSnapshotRequest {
     pub deadline_ns: u64,
     /// Zero on OPEN; exact owner/lease-bound token on POLL and CANCEL.
     pub job_id: u64,
+    /// OPEN only (zero on POLL/CANCEL): an endpoint the requester owns and has
+    /// opened to vfsd with `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`. vfsd notifies
+    /// it once the job reaches a terminal state, so the requester parks on its
+    /// own bounded receive instead of sleeping between POLLs. Zero asks for no
+    /// wake. The wake is a hint: POLL stays the sole source of the result, and
+    /// an endpoint that did not allow vfsd simply refuses the notify.
+    pub notify_endpoint: u64,
     pub path: [u8; VFS_IPC_PATH_CAPACITY],
 }
 
@@ -80,6 +87,7 @@ impl Default for VfsExecutableSnapshotRequest {
             reserved0: 0,
             deadline_ns: 0,
             job_id: 0,
+            notify_endpoint: 0,
             path: [0; VFS_IPC_PATH_CAPACITY],
         }
     }

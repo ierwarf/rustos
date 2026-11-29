@@ -21,7 +21,8 @@ pub mod endpoint {
         receive_or_wait_inline_payload,
     };
     pub use crate::ipc::{
-        EndpointNotifyWake, notify_endpoint, receive_or_wait_notifiable_inline_payload,
+        EndpointNotifyWake, allow_notify_service, notify_endpoint, notify_services,
+        receive_or_wait_notifiable_inline_payload,
     };
 
     pub fn create_for_task(owner_task_id: u64) -> Result<KernelEndpointHandle, IpcError> {

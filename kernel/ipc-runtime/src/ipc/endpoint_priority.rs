@@ -107,6 +107,12 @@ pub(super) struct EndpointObject {
     /// and only after a queued or fast request has been offered first, so a
     /// notification can never hide or reorder a request.
     pub(super) notified: bool,
+    /// Bit `n` lets the process that currently owns service `n` notify this
+    /// endpoint. The owner sets bits (`allow_notify_service`); nothing clears one
+    /// short of the endpoint's destruction. The grant names a *service*, not a
+    /// pid, so a restarted provider keeps the right and a process that is no
+    /// longer the provider loses it without any revoke call.
+    pub(super) notify_services: u64,
     pub(super) history: WakeHistory,
 }
 
@@ -129,6 +135,7 @@ impl EndpointObject {
             kmem: None,
             queue_full_hits: 0,
             notified: false,
+            notify_services: 0,
             history: WakeHistory::default(),
         }
     }

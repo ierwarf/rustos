@@ -237,6 +237,7 @@ pub(super) fn is_linux_rustos_ipc_syscall(syscall_number: u64) -> bool {
         linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE
             | linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE_WITH_LIMITS
             | linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY
+            | linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW
             | linux_abi::SYS_RUSTOS_IPC_CALL
             | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_CALL
             | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_RECV
@@ -292,6 +293,9 @@ pub(super) fn dispatch_linux_rustos_ipc_syscall(frame: &mut SyscallFrame) -> u64
         linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE => syscall_linux_rustos_ipc_endpoint_create(),
         linux_abi::SYS_RUSTOS_IPC_ENDPOINT_CREATE_WITH_LIMITS => syscall_linux_rustos_ipc_endpoint_create_with_limits(frame.rdi, frame.rsi),
         linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY => syscall_linux_rustos_ipc_endpoint_notify(frame.rdi),
+        linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW => {
+            syscall_linux_rustos_ipc_endpoint_notify_allow(frame.rdi, frame.rsi)
+        }
         linux_abi::SYS_RUSTOS_IPC_CALL => {
             ipc_trace!(
                 "ipc dispatch call: rdi={} rsi={:#x} rdx={} r10={:#x} r8={:#x}",
@@ -907,15 +911,29 @@ pub(super) fn syscall_linux_rustos_ipc_endpoint_create() -> u64 {
     )
 }
 
-/// Latches a coalescing notification on an endpoint the caller's process owns
-/// and wakes its parked receivers. It never blocks, creates no reply and reads
-/// no user memory; a bounded receive consumes it as an early `EAGAIN`.
+/// Latches a coalescing notification on an endpoint the caller's process owns,
+/// or one whose owner allowed a service the caller currently owns
+/// (`SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`), and wakes its parked receivers. It
+/// never blocks, creates no reply and reads no user memory; a bounded receive
+/// consumes it as an early `EAGAIN`.
 fn syscall_linux_rustos_ipc_endpoint_notify(endpoint: u64) -> u64 {
     linux_unit_result((|| {
         let process_id = multitask::current_user_process_id().ok_or(LINUX_EINVAL)?;
+        let handle = KernelEndpointHandle::from_raw(endpoint);
+        // Which of the owner's allowed services does the caller own right now?
+        // Judged outside the endpoint slot guard, from the registry's stable
+        // publication tuple, so a mutation in flight fails closed.
+        let allowed = kernel_ipc_runtime::api::endpoint::notify_services(handle);
+        let mut caller_services = 0u64;
+        for service_id in (0..MAX_SERVICE_ENDPOINTS as u64).filter(|id| allowed & (1 << id) != 0) {
+            if process_owns_stable_live_service_endpoint(process_id, service_id) {
+                caller_services |= 1 << service_id;
+            }
+        }
         let wake = kernel_ipc_runtime::api::endpoint::notify_endpoint(
-            KernelEndpointHandle::from_raw(endpoint),
+            handle,
             process_id,
+            caller_services,
         )
         .map_err(ipc_error_to_linux_errno)?;
         let mut woke = false;
@@ -928,6 +946,20 @@ fn syscall_linux_rustos_ipc_endpoint_notify(endpoint: u64) -> u64 {
             multitask::request_deferred_reschedule();
         }
         Ok(())
+    })())
+}
+
+/// Lets the process owning service `service_id` notify `endpoint`; owner only.
+fn syscall_linux_rustos_ipc_endpoint_notify_allow(endpoint: u64, service_id: u64) -> u64 {
+    linux_unit_result((|| {
+        let process_id = multitask::current_user_process_id().ok_or(LINUX_EINVAL)?;
+        service_index(service_id).ok_or(LINUX_EINVAL)?;
+        kernel_ipc_runtime::api::endpoint::allow_notify_service(
+            KernelEndpointHandle::from_raw(endpoint),
+            process_id,
+            service_id,
+        )
+        .map_err(ipc_error_to_linux_errno)
     })())
 }
 

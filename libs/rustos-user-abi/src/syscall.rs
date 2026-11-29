@@ -263,6 +263,14 @@ pub const SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED: u64 = 0x5255_004a;
 /// therefore never call the endpoint: there is no reply to wait for and no
 /// synchronous self-call.
 pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY: u64 = 0x5255_0069;
+/// Lets the process that owns service `rsi` notify the caller's endpoint `rdi`
+/// with [`SYS_RUSTOS_IPC_ENDPOINT_NOTIFY`]. Owner-only (`EPERM` otherwise),
+/// idempotent, `EINVAL` for a dead handle or a service id of 16 or more. The
+/// grant names the service rather than a pid, so a restarted provider keeps it
+/// and a process that stops owning the service loses it with no revoke call.
+/// It lets a provider end a client's bounded receive early and nothing else:
+/// no data, no reply, no authority to call or to read.
+pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW: u64 = 0x5255_006a;
 /// Flushes the `ipc-call-phase-*`/`usermem-phase-*` diagnostics immediately
 /// instead of waiting for their ordinary once-per-second housekeeping drain.
 /// Diagnostics only: nothing reads these counters to make a decision, and
@@ -1482,7 +1490,8 @@ pub const LINUX_DEFAULT_STACK_RLIMIT_BYTES: u64 = 8 * 1024 * 1024;
 pub const LINUX_TIMESPEC_SIZE: usize = 16;
 pub const LINUX_SIGACTION_SIZE: usize = 32;
 /// v5 adds `LoaderSpawnRequest::application_request` (the application's Job request).
-pub const LOADER_REQUEST_ABI_VERSION: u16 = 5;
+/// v6 adds `LoaderSpawnRequest::completion_endpoint` (provider-notified wait).
+pub const LOADER_REQUEST_ABI_VERSION: u16 = 6;
 pub const LOADER_OP_SPAWN_EXEC: u16 = 1;
 pub const LOADER_OP_EXEC_TARGET: u16 = 2;
 /// Nonblocking continuation of an authenticated image-staging transaction.
@@ -4276,6 +4285,13 @@ pub struct LoaderSpawnRequest {
     /// against the capacity it observes at launch, exactly or by refusal.
     pub application_request: crate::application_request::ApplicationRequest,
     pub scheduling_context: RustosSchedulingContextAuthority,
+    /// Begin requests only (zero on POLL_WORK/CANCEL_WORK): an endpoint the
+    /// requester owns and opened to vfsd with `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`.
+    /// loaderd forwards it on the vfsd snapshot OPEN, so vfsd ends the
+    /// requester's bounded wait when the image is staged instead of the
+    /// requester sleeping a fixed interval between POLL_WORKs. A hint only:
+    /// zero, or an endpoint that did not allow vfsd, leaves the poll cadence.
+    pub completion_endpoint: u64,
     pub exec_path: [u8; LOADER_SPAWN_EXEC_PATH_CAPACITY],
     pub argv_bytes: [u8; LOADER_SPAWN_ARG_BYTES],
     pub env_bytes: [u8; LOADER_SPAWN_ENV_BYTES],
@@ -4303,6 +4319,7 @@ impl Default for LoaderSpawnRequest {
             requester_pid: 0,
             application_request: crate::application_request::ApplicationRequest::NONE,
             scheduling_context: RustosSchedulingContextAuthority::default(),
+            completion_endpoint: 0,
             exec_path: [0; LOADER_SPAWN_EXEC_PATH_CAPACITY],
             argv_bytes: [0; LOADER_SPAWN_ARG_BYTES],
             env_bytes: [0; LOADER_SPAWN_ENV_BYTES],

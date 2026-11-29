@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod admission;
 pub mod allocator;
+pub mod completion_wait;
 pub mod ipc;
 pub mod pager;
 pub mod provider_client;

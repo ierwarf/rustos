@@ -455,6 +455,36 @@ requester gives up; the same derivation is not applied to the loader→vfsd
 snapshot POLL, procd or syscalld edges. Phase 3 (event-driven completion) is
 unchanged.
 
+## Phase 3 status (completion wake, first edge)
+
+Chosen design (user decision, 2026-11-30): a cross-service notify grant, not a
+long-poll. `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW` lets the owner of an endpoint
+name a *service* whose owner may notify it; the wake stays the existing
+level-triggered latch consumed by a bounded receive. Details in
+`docs/ai/abi/ipc.md`.
+
+Implemented (verified: unit tests in ipc-runtime/kernel-compat/svc-runtime,
+`cargo xtask check`; KVM below):
+
+- Kernel grant and notify authorization, the svc-runtime wrapper, and the pooled
+  `CompletionWait` waiter.
+- The vfsd snapshot job notifies the requester's endpoint after publishing its
+  terminal state (`VfsExecutableSnapshotRequest.notify_endpoint`).
+- The loader client (`loader_client::call`, used by procd/syscalld/initd paths
+  that go through it) and loaderd's own `snapshot_client::open` wait on a pooled
+  endpoint instead of sleeping; loader request ABI v6 carries the endpoint to
+  vfsd for the main image and interpreter stages.
+
+Not done, so the Phase 3 exit is **not met**: the client still wakes on a 5 ms
+cadence as a backstop and re-POLLs, because loaderd's other stage transitions
+(prepare broker, spawn) are advanced by POLL turns and emit no event. Empty
+polls therefore still occur; this edge removes the average half-interval of
+latency after vfsd finishes, not the polls. Not converted: snapshot client
+`Ticket` POLL turns inside loaderd, vfsd storage wait, syscalld file-map worker
+wait, procd inheritance wait, the vfsd worker's 1 ms futex backstop. The
+remaining step for zero empty polls is a typed "next event is X" field in the
+pending reply plus loaderd notifying the client from its own stage changes.
+
 ## 7. Risks and open decisions
 
 - Phase 2 and the wake primitive change wire formats and a kernel-visible

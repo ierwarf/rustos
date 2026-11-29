@@ -24,6 +24,21 @@ fn endpoint_notification_is_a_nonblocking_ipc_primitive_that_needs_a_live_owner(
 }
 
 #[test]
+fn a_notify_grant_needs_a_live_owner_and_a_service_that_exists() {
+    let number = linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW;
+    assert!(is_linux_rustos_ipc_syscall(number));
+    assert_eq!(number, rustos_user_abi::syscall::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW);
+    assert_ne!(number, linux_abi::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY);
+    // No user process, so no owned endpoint; and a service id past the table is
+    // refused before any endpoint is touched.
+    assert_eq!(syscall_linux_rustos_ipc_endpoint_notify_allow(1, 2), linux_errno(LINUX_EINVAL));
+    assert_eq!(
+        syscall_linux_rustos_ipc_endpoint_notify_allow(1, MAX_SERVICE_ENDPOINTS as u64),
+        linux_errno(LINUX_EINVAL)
+    );
+}
+
+#[test]
 fn public_ipc_calls_share_the_finite_service_deadline() {
     const {
         assert!(SERVICE_IPC_TIMEOUT_MS > 0);

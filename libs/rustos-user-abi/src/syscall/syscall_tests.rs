@@ -359,7 +359,7 @@ fn loader_requester_identity_is_bound_to_the_kernel_sender() {
 fn loader_spawn_request_carries_the_application_request_after_the_requester() {
     use crate::application_request::ApplicationRequest;
     use crate::syscall::LOADER_REQUEST_ABI_VERSION;
-    assert_eq!(LOADER_REQUEST_ABI_VERSION, 5);
+    assert_eq!(LOADER_REQUEST_ABI_VERSION, 6);
     assert_eq!(core::mem::size_of::<ApplicationRequest>(), 24);
     assert_eq!(
         core::mem::offset_of!(LoaderSpawnRequest, application_request),

@@ -97,7 +97,7 @@ impl ImageStaging {
         if application && (placement.is_some() || !applications.realm_configured()) { return Err(EACCES); }
         let path = request_text(&request.exec_path, request.exec_path_len as usize)?;
         let end = snapshot_stage_end(now, request.deadline_ns);
-        let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd, AbsoluteDeadline::at(end))?;
+        let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd, request.completion_endpoint, AbsoluteDeadline::at(end))?;
         let pending = PendingImage { request: *request, stage: Stage::Main(ticket), placement };
         match self.leases.insert(owner, request.deadline_ns, pending) {
             Ok(id) => { self.stats.note_begun(self.leases.in_use()); Ok(id) }
@@ -192,7 +192,7 @@ impl ImageStaging {
                     AfterMain::StageInterpreter(path) => {
                         // Spends only what the request deadline has left.
                         let end = snapshot_stage_end(rustos_svc_runtime::syscall::monotonic_nanos(), pending_request.deadline_ns);
-                        match snapshot_client::Ticket::begin(path, 0, 0, AbsoluteDeadline::at(end)) {
+                        match snapshot_client::Ticket::begin(path, 0, 0, pending_request.completion_endpoint, AbsoluteDeadline::at(end)) {
                             Ok(ticket) => Some(ticket),
                             Err(status) => {
                                 self.stats.note_undone();

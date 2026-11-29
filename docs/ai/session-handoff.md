@@ -6,6 +6,25 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Ring 3 Phase 3 first edge: notify grant (2026-11-30)
+
+Implemented: `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW` (owner names a *service*
+whose owner may notify its endpoint), `rustos_svc_runtime::completion_wait`
+(32-slot pool of private wait endpoints), vfsd notifies the requester's endpoint
+after publishing a snapshot job's terminal state, loader request ABI v6
+(`completion_endpoint`), loader client and loaderd `snapshot_client::open` wait
+on the pool instead of sleeping. Verified: unit tests, `cargo xtask check`,
+KVM Chrome boots 4 vCPU x1 and 16 vCPU x12 (vfsd logs `snapshot completion
+notify first ok`); `cargo test -p rootd` SIGSEGVs on clean HEAD too (pre-existing).
+
+Not met: the Phase 3 exit (zero empty polls). The client keeps a 5 ms backstop
+because loaderd's other stages emit no event. One 16 vCPU boot (1 of 13) failed
+early: netd could not map `libc.so.6` after pid 22 logged `mm-broker-refused
+arg1=0xe` (EFAULT) and `library-bind-mismatch`; not reproduced in 12 more
+boots and no link to this change was found, so it is unattributed (log:
+scratchpad `runs/p02dc1.txt`). Next edge: typed "next event" in the pending
+reply and loaderd notifying the client on its own stage changes.
+
 ## Ring 3 redesign status (2026-11-29, branch ring3/phase-k-receiver-claim)
 
 Done and verified (tests, `cargo xtask check`, Chrome KVM boots at 4/16 vCPU,

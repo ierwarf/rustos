@@ -128,6 +128,12 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
         || request.deadline_ns == 0 || request.work_id != 0 || request.requester_pid == 0
     { return Err(22); }
     let deadline = AbsoluteDeadline::at(request.deadline_ns);
+    // vfsd ends the wait below the moment the image is staged. `None` (no free
+    // slot, grant refused) keeps the fixed poll delay.
+    let completion = crate::completion_wait::CompletionWait::acquire(IPC_SERVICE_VFSD);
+    let mut begin_request = *request;
+    begin_request.completion_endpoint = completion.as_ref().map_or(0, |wait| wait.endpoint());
+    let request = &begin_request;
     let (response, state) = begin_work(
         request.op,
         || rpc(endpoint, request, placement, deadline),
@@ -162,7 +168,11 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
                 let remaining = deadline.remaining_ns(crate::syscall::monotonic_nanos()).ok_or(110)?;
                 let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
                 if delay_ms == 0 { return Err(110); }
-                crate::syscall::sleep_millis(delay_ms);
+                match &completion {
+                    Some(wait) => wait.wait_ms(delay_ms),
+                    // timing(backoff): fixed poll delay used only when no wait endpoint could be borrowed or granted
+                    None => crate::syscall::sleep_millis(delay_ms),
+                }
             }
             ReplyState::Terminal => {
                 lease.active = response.status != 0;

@@ -292,6 +292,21 @@ no cell/epoch state to refine.
   on its own channel first, then notifies; the loop reads the channel on its next
   turn, so a lost or coalesced notification costs at most the loop's backstop
   wait, never a result. The notification is policy-free and carries no data.
+- `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW` (`0x5255_006a`, `rdi` = endpoint,
+  `rsi` = service id) lets a *provider* end a client's wait. The endpoint's
+  owning process (`EPERM` otherwise; `EINVAL` for a dead handle or a service id
+  of 16 or more) records the service in a 64-bit set on the endpoint, and
+  `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY` then also accepts a caller that currently
+  owns that service (judged from the registry's stable publication tuple, so a
+  publish in flight fails closed). The grant names the *service*, not a pid: a
+  restarted provider keeps it, and a process that stops owning the service
+  loses it with no revoke call. It is idempotent, never cleared before the
+  endpoint dies, and grants nothing beyond that one early return. The client
+  side is `rustos_svc_runtime::completion_wait::CompletionWait`, a bounded pool
+  (32) of private wait endpoints, one per concurrent waiter because the latch is
+  per endpoint. The wait is a hint: the result is always re-read through the
+  request path, and `None` (no slot, grant refused) falls back to the caller's
+  own fixed delay.
 - A service that answers a request the caller is blocked on may hold the reply
   capability instead of answering "not yet", provided the wait budget it honours
   is statically below the caller's own IPC class deadline, the number of held

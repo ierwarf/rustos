@@ -6,7 +6,6 @@ libs/rustos-svc-runtime/src/heartbeat.rs	sleep	crate::syscall::sleep_millis(250)
 libs/rustos-svc-runtime/src/ipc.rs	sleep	yield_now();
 libs/rustos-svc-runtime/src/loader_client.rs	const	const POLL_BACKOFF_MS: u64 = 5;
 libs/rustos-svc-runtime/src/loader_client.rs	sleep	crate::syscall::sleep_millis(delay_ms);
-libs/rustos-svc-runtime/src/loader_client.rs	sleep	crate::syscall::sleep_millis(delay_ms);
 services/devmgrd/src/app_buffer.rs	const	const BROKER_TIMEOUT_MS: u32 = 500;
 services/devmgrd/src/app_buffer.rs	literal	Err(mpsc::RecvTimeoutError::Timeout) => drain(Duration::from_millis(50)),
 services/devmgrd/src/app_buffer.rs	literal	const IDLE_REAP: Duration = Duration::from_millis(250);
@@ -44,7 +43,6 @@ services/inputd/src/main.rs	sleep	thread::sleep(Duration::from_nanos(backoff_ns)
 services/inputd/src/main.rs	sleep	thread::yield_now();
 services/inputd/src/service_loop.rs	sleep	thread::sleep(Duration::from_millis(10));
 services/loaderd/src/snapshot_client.rs	const	const POLL_BACKOFF_MS: u64 = 5;
-services/loaderd/src/snapshot_client.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(delay_ms);
 services/netd/src/inet_tcp.rs	literal	const MAX_TIMEOUT_SLACK: Duration = Duration::from_millis(100);
 services/netd/src/main.rs	const	const BLOCKING_RETRY_MAX_DOUBLINGS: u32 = 2;
 services/netd/src/main.rs	literal	const AUTHENTICATED_CONTROL_RETRY: Duration = Duration::from_millis(4);

@@ -15,24 +15,26 @@ and kernel-side compat timers.
 | devmgrd | 5 | 5 | 1 | 11 | 0 |
 | initd | 5 | 8 | 2 | 15 | 0 |
 | inputd | 5 | 1 | 4 | 10 | 0 |
-| loaderd | 1 | 0 | 1 | 2 | 0 |
+| loaderd | 1 | 0 | 1 | 1 | 1 |
 | netd | 7 | 12 | 2 | 21 | 0 |
 | pagerd | 3 | 0 | 2 | 5 | 0 |
 | procd | 1 | 0 | 0 | 1 | 0 |
 | rootd | 8 | 0 | 13 | 21 | 0 |
 | runtimed | 4 | 12 | 2 | 18 | 0 |
-| rustos-svc-runtime | 4 | 0 | 2 | 6 | 0 |
+| rustos-svc-runtime | 4 | 0 | 2 | 5 | 1 |
 | sessiond | 5 | 4 | 0 | 9 | 0 |
 | storaged | 4 | 2 | 1 | 7 | 0 |
 | syscalld | 1 | 0 | 0 | 1 | 0 |
 | uiserver | 22 | 45 | 13 | 80 | 0 |
 | vfsd | 5 | 0 | 11 | 16 | 0 |
-| **total** | 80 | 89 | 54 | 223 | 0 |
+| **total** | 80 | 89 | 54 | 221 | 2 |
 
 ## Justified sites
 
 | Site | Kind | Tag |
 |---|---|---|
+| `libs/rustos-svc-runtime/src/loader_client.rs:174` | sleep | backoff |
+| `services/loaderd/src/snapshot_client.rs:133` | sleep | backoff |
 
 ## Declared orderings
 
