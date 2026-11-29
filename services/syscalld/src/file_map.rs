@@ -40,7 +40,7 @@ pub const FILE_MAP_STACK_BYTES: usize = 128 * 1024;
 
 pub type FileMapLane = Lane<FileMapJob, FILE_MAP_EXECUTORS, FILE_MAP_STACK_BYTES>;
 
-pub static LANE: FileMapLane = FileMapLane::new();
+pub static LANE: FileMapLane = FileMapLane::named("syscalld.file_map");
 
 /// What an executor owns until it replies.
 #[derive(Clone, Copy)]

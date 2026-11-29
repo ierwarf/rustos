@@ -82,6 +82,7 @@ fn service_main() {
         return;
     }
     ipc::debug_line("syscalld: linux syscall endpoint registered");
+    rustos_svc_runtime::admission::register(file_map::LANE.class());
     // Independent thread: the receive loop (the IPC fast path) is untouched.
     if let Err(errno) = rustos_svc_runtime::heartbeat::spawn_thread(rustos_user_abi::syscall::IPC_SERVICE_LINUX_SYSCALLD) {
         ipc::debug_line(&alloc::format!("syscalld: heartbeat thread unavailable errno={errno}"));

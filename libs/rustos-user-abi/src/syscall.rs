@@ -2435,7 +2435,11 @@ pub struct StoragedBulkWriteRequest {
     pub generation: u64,
     pub lba: u64,
     pub block_count: u64,
-    pub reserved0: u64,
+    /// `CLOCK_MONOTONIC` instant at which the requester stops waiting, or 0 when
+    /// it supplies none. storaged answers `ETIMEDOUT` without writing when the
+    /// request is dequeued at or after it, so a write the requester already
+    /// abandoned (and may have reported as outcome-unknown) never executes late.
+    pub end_ns: u64,
     pub payload: [u8; STORAGED_BULK_WRITE_PAYLOAD_CAPACITY],
 }
 
@@ -2457,7 +2461,7 @@ impl StoragedBulkWriteRequest {
             generation: 0,
             lba: 0,
             block_count: 0,
-            reserved0: 0,
+            end_ns: 0,
             payload: [0; STORAGED_BULK_WRITE_PAYLOAD_CAPACITY],
         }
     }
@@ -2466,7 +2470,6 @@ impl StoragedBulkWriteRequest {
         self.header.version == COMMERCIAL_MAX_PROTOCOL_ABI_VERSION
             && self.header.protocol == COMMERCIAL_MAX_PROTOCOL_STORAGED
             && self.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK
-            && self.reserved0 == 0
             && (self.flags as u64) & !COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA == 0
             && self.generation != 0
             && self.block_count != 0

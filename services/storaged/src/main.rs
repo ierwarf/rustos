@@ -471,6 +471,8 @@ fn reply_bulk_write_request(
                 return Err(libc::EAGAIN);
             }
             let payload = request.payload_of_request(received).ok_or(libc::EINVAL)?;
+            // A write is never started for a requester that stopped waiting.
+            reject_if_late(request.end_ns)?;
             let fua = u64::from(request.flags) & COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA != 0;
             block::write_with_info(
                 info,
@@ -596,6 +598,16 @@ fn request_deadline(end_ns: u64) -> Result<Instant, i32> {
     Ok(Instant::now() + Duration::from_nanos(budget_ns))
 }
 
+/// `ETIMEDOUT` when the requester that stamped `end_ns` has already stopped
+/// waiting (0 supplies none). No device work is started for an abandoned request.
+fn reject_if_late(end_ns: u64) -> Result<(), i32> {
+    if end_ns != 0 && rustos_svc_runtime::syscall::monotonic_nanos() >= end_ns {
+        Err(libc::ETIMEDOUT)
+    } else {
+        Ok(())
+    }
+}
+
 fn reply_bulk_read(
     reply_cap: u64,
     request: &CommercialMaxProtocolRequest,
@@ -701,6 +713,7 @@ fn dispatch_commercial(
             Ok(())
         }
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO => {
+            reject_if_late(request.arg3)?;
             response.value0 = info.generation;
             response.value1 = info.capacity_sectors;
             let wire = DvmBlockInfoWire {
@@ -747,6 +760,7 @@ fn dispatch_commercial(
         }
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH => {
             require_request_generation(request, info)?;
+            reject_if_late(request.arg3)?;
             block::flush_with_info(info, request.arg0)?;
             response.value0 = request.arg0;
             Ok(())
@@ -814,13 +828,13 @@ fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result
         {
             Ok(())
         }
+        // `arg3` is the requester's end instant on INFO, FLUSH and the bulk read.
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO
             if request.path_len == 0
                 && request.payload_len == 0
                 && request.arg0 == 0
                 && request.arg1 == 0
-                && request.arg2 == 0
-                && request.arg3 == 0 =>
+                && request.arg2 == 0 =>
         {
             Ok(())
         }
@@ -857,8 +871,7 @@ fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result
                 && request.payload_len == 0
                 && request.arg0 != 0
                 && request.arg1 == 0
-                && request.arg2 == 0
-                && request.arg3 == 0 =>
+                && request.arg2 == 0 =>
         {
             Ok(())
         }
@@ -993,6 +1006,29 @@ mod tests {
                 shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ)
             );
         }
+    }
+
+    #[test]
+    fn info_and_flush_carry_a_requester_end_and_late_requests_are_refused() {
+        let shape = |op, arg0, arg3| {
+            let mut r = request(op);
+            r.arg0 = arg0;
+            r.arg3 = arg3;
+            validate_commercial_request(&r)
+        };
+        assert_eq!(shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO, 0, 0), Ok(()));
+        assert_eq!(shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO, 0, 123_456), Ok(()));
+        assert_eq!(shape(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH, 7, 123_456), Ok(()));
+        assert_eq!(reject_if_late(0), Ok(()), "no end supplied is not late");
+        assert_eq!(
+            reject_if_late(rustos_svc_runtime::syscall::monotonic_nanos()),
+            Err(libc::ETIMEDOUT),
+            "an end that has passed refuses before any device work"
+        );
+        assert_eq!(
+            reject_if_late(rustos_svc_runtime::syscall::monotonic_nanos() + 60_000_000_000),
+            Ok(())
+        );
     }
 
     #[test]

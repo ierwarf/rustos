@@ -507,9 +507,10 @@ fn storaged_bulk_write_request_fills_one_exact_inline_message() {
         ..StoragedBulkWriteRequest::default()
     };
     assert!(req.has_valid_shape());
-    req.reserved0 = 1;
-    assert!(!req.has_valid_shape());
-    req.reserved0 = 0;
+    // The requester's end instant is any value: 0 supplies none.
+    req.end_ns = 123_456_789;
+    assert!(req.has_valid_shape());
+    req.end_ns = 0;
     req.payload_len = (req.payload.len() + 1) as u32;
     assert!(!req.has_valid_shape());
 }

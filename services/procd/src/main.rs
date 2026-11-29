@@ -108,6 +108,7 @@ fn service_main() {
         return;
     }
     ipc::debug_line("procd: process policy endpoint registered");
+    rustos_svc_runtime::admission::register(&admission::SLOW_EXEC);
     if let Err(errno) = rustos_svc_runtime::heartbeat::spawn_thread(rustos_user_abi::syscall::IPC_SERVICE_PROCD) {
         ipc::debug_line(&alloc::format!("procd: heartbeat thread unavailable errno={errno}"));
     }

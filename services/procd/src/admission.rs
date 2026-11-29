@@ -32,7 +32,7 @@ pub const SLOW_EXECUTORS: u32 = 4;
 pub const SLOW_QUEUE_DEPTH: u32 = 4;
 
 /// Bounds running SLOW jobs; held by an executor for the life of one job.
-pub static SLOW_EXEC: ClassLimit = ClassLimit::new(SLOW_EXECUTORS);
+pub static SLOW_EXEC: ClassLimit = ClassLimit::named("procd.slow_exec", SLOW_EXECUTORS);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkClass {
