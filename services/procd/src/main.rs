@@ -139,6 +139,7 @@ fn serve(endpoint: u64) {
         if received < 0 {
             // A persistently failing receive must not become a 1 kHz spin;
             // widen the pause to 16 ms, restarting at 1 ms after any success.
+            // timing(backoff): fresh receive after an endpoint error; exponential, capped
             rustos_svc_runtime::syscall::sleep_millis(1 << failed_receives.min(4));
             failed_receives = failed_receives.saturating_add(1);
             received = receive_request(endpoint, &mut request, &mut reply_cap, &mut sender_pid, &mut sender_tid);

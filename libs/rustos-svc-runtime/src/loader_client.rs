@@ -7,6 +7,7 @@ use rustos_user_abi::syscall::*;
 
 const EPROTO: i32 = 71;
 const MAX_LINUX_ERRNO: i32 = 4095;
+// timing(backoff): re-read cadence used only when no completion wake is available
 const POLL_BACKOFF_MS: u64 = 5;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -143,6 +144,7 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
             // even for a minimal backoff. The next RPC rechecks the deadline.
             let delay_ms = (remaining / NANOS_PER_MILLI).min(backoff_ms);
             if delay_ms == 0 { return Err(110); }
+            // timing(backoff): loaderd answered busy (no staging capacity); retry cadence, not a completion wait
             crate::syscall::sleep_millis(delay_ms);
             Ok(())
         },

@@ -4,8 +4,6 @@
 libs/rustos-svc-runtime/src/allocator.rs	const	const LOCK_SPINS: u32 = 64;
 libs/rustos-svc-runtime/src/heartbeat.rs	sleep	crate::syscall::sleep_millis(250);
 libs/rustos-svc-runtime/src/ipc.rs	sleep	yield_now();
-libs/rustos-svc-runtime/src/loader_client.rs	const	const POLL_BACKOFF_MS: u64 = 5;
-libs/rustos-svc-runtime/src/loader_client.rs	sleep	crate::syscall::sleep_millis(delay_ms);
 services/devmgrd/src/app_buffer.rs	const	const BROKER_TIMEOUT_MS: u32 = 500;
 services/devmgrd/src/app_buffer.rs	literal	Err(mpsc::RecvTimeoutError::Timeout) => drain(Duration::from_millis(50)),
 services/devmgrd/src/app_buffer.rs	literal	const IDLE_REAP: Duration = Duration::from_millis(250);
@@ -42,7 +40,6 @@ services/inputd/src/main.rs	sleep	thread::sleep(Duration::from_millis(250));
 services/inputd/src/main.rs	sleep	thread::sleep(Duration::from_nanos(backoff_ns));
 services/inputd/src/main.rs	sleep	thread::yield_now();
 services/inputd/src/service_loop.rs	sleep	thread::sleep(Duration::from_millis(10));
-services/loaderd/src/snapshot_client.rs	const	const POLL_BACKOFF_MS: u64 = 5;
 services/netd/src/inet_tcp.rs	literal	const MAX_TIMEOUT_SLACK: Duration = Duration::from_millis(100);
 services/netd/src/main.rs	const	const BLOCKING_RETRY_MAX_DOUBLINGS: u32 = 2;
 services/netd/src/main.rs	literal	const AUTHENTICATED_CONTROL_RETRY: Duration = Duration::from_millis(4);
@@ -69,7 +66,6 @@ services/pagerd/src/main.rs	const	const RETRY_MS: u64 = 250;
 services/pagerd/src/main.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(60_000);
 services/pagerd/src/main.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(RECLAIM_POLL_MS);
 services/pagerd/src/main.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(RETRY_MS);
-services/procd/src/main.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(1 << failed_receives.min(4));
 services/rootd/src/main.rs	const	const CORE_READINESS_POLL_INTERVAL_MS: u32 = 250;
 services/rootd/src/main.rs	const	const LOADER_SUPERVISOR_WAIT_MS: u64 = 50;
 services/rootd/src/main.rs	const	const MEMORY_CENSUS_INTERVAL_NS: u64 = 20_000_000;
@@ -125,7 +121,6 @@ services/storaged/src/main.rs	sleep	thread::sleep(Duration::from_millis(250));
 services/storaged/src/main.rs	sleep	thread::sleep(RECV_BACKOFF);
 services/storaged/src/main.rs	sleep	thread::sleep(RECV_BACKOFF);
 services/storaged/src/read_engine.rs	const	const REPORT_INTERVAL_READS: u64 = 1024;
-services/syscalld/src/main.rs	sleep	errno::sleep_millis(1);
 services/uiserver/src/acceptance_profile.rs	literal	const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 services/uiserver/src/acceptance_profile.rs	literal	const WATCH_LIMIT: Duration = Duration::from_secs(30);
 services/uiserver/src/acceptance_profile.rs	sleep	thread::sleep(WATCH_INTERVAL);
@@ -210,15 +205,10 @@ services/vfsd/src/bulk_lanes.rs	const	const HELPER_IDLE_WAIT_NS: i64 = 100_000_0
 services/vfsd/src/bulk_lanes.rs	const	const HELPER_SPIN_BEFORE_PARK: u32 = 512;
 services/vfsd/src/bulk_lanes.rs	const	const PARK_NS: i64 = 1_000_000;
 services/vfsd/src/bulk_lanes.rs	const	const RETIRE_SPIN_BEFORE_PARK: u32 = 128;
-services/vfsd/src/bulk_lanes.rs	sleep	_ => rustos_svc_runtime::syscall::sleep_millis(1),
 services/vfsd/src/bulk_read_worker.rs	const	const IDLE_FUTEX_STEP_NS: u64 = 250_000_000;
 services/vfsd/src/bulk_read_worker.rs	const	const WORKER_IDLE_RETIRE_NS: u64 = 2_000_000_000;
 services/vfsd/src/locks.rs	const	pub const LIVENESS_RECHECK_NS: u64 = 100_000_000;
 services/vfsd/src/locks.rs	const	pub const WAIT_TTL_NS: u64 = 250_000_000;
-services/vfsd/src/main.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(1);
 services/vfsd/src/open_billing.rs	const	const MAX_RETRIES: usize = 3;
-services/vfsd/src/snapshot_worker.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(1);
-services/vfsd/src/state_storage.rs	sleep	|| rustos_svc_runtime::syscall::sleep_millis(1),
-services/vfsd/src/storage_owner.rs	const	const STORAGE_ACQUIRE_SPIN_BEFORE_SLEEP: u64 = 4_096;
-services/vfsd/src/storage_owner.rs	const	const STORAGE_ACQUIRE_SPIN_LIMIT: u64 = 1 << 24;
-services/vfsd/src/storage_owner.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(1);
+services/vfsd/src/snapshot_sessions.rs	const	const FLOOR_NS: u64 = 1_000_000;
+services/vfsd/src/storage_gate.rs	const	pub const SPINS_BEFORE_PARK: u32 = 4_096;

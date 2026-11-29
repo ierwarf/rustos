@@ -319,9 +319,11 @@ fn wake_snapshot_workers(word: &AtomicU32) {
 #[cfg(not(test))]
 fn wait_snapshot_work(word: &AtomicU32, expected: u32) {
     reap_expired_sessions();
+    let now = rustos_svc_runtime::syscall::monotonic_nanos();
+    let wait_ns = vfsd::snapshot_sessions::idle_wait_ns(SESSIONS.lock().next_lease_end(now), now);
     let timeout = linux_abi::LinuxTimespec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000,
+        tv_sec: (wait_ns / 1_000_000_000) as i64,
+        tv_nsec: (wait_ns % 1_000_000_000) as i64,
     };
     // SAFETY: the static word and initialized timeout outlive the synchronous
     // syscall. WAIT compares and registers atomically with respect to WAKE;
@@ -340,6 +342,7 @@ fn wait_snapshot_work(word: &AtomicU32, expected: u32) {
     // Success, stale comparison, interruption and timeout all re-scan READY.
     // Unsupported/refused waiter admission must not turn into a busy loop.
     if !matches!(status, 0 | -11 | -4 | -110) {
+        // timing(backoff): refused futex admission must not become a busy loop
         rustos_svc_runtime::syscall::sleep_millis(1);
     }
 }

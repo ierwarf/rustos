@@ -112,6 +112,7 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
         rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_LINUX_SYSCALLD);
         if received < 0 {
             // Brief back-off before a fresh receive after an endpoint error.
+            // timing(backoff): fresh receive after an endpoint error; must not spin
             errno::sleep_millis(1);
             received = recv_syscall_request(
                 endpoint,

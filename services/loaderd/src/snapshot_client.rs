@@ -132,6 +132,7 @@ pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDe
             Poll::Ready(snapshot) => return Ok(snapshot),
             Poll::Pending => {
                 if !pacer.event_driven() {
+                    // timing(backoff): re-read cadence used only when no completion wake is available
                     const POLL_BACKOFF_MS: u64 = 5;
                     let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
                         .ok_or(ETIMEDOUT)?;

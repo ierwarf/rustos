@@ -129,6 +129,12 @@ impl CompletionWait {
     }
 }
 
+impl Drop for CompletionWait {
+    fn drop(&mut self) {
+        release_slot(&BUSY, self.slot);
+    }
+}
+
 /// How a [`CompletionWait::wait_ms`] ended. `Notified` also covers an
 /// interrupted wait and a stale latch; both only cost one extra read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -227,6 +233,17 @@ mod tests {
         let claimed: alloc::vec::Vec<usize> = (0..SLOTS).map(|_| claim_slot(&busy).unwrap()).collect();
         assert_eq!(claimed, (0..SLOTS).collect::<alloc::vec::Vec<_>>());
         assert_eq!(claim_slot(&busy), None, "a full pool refuses instead of sharing");
+    }
+
+    #[test]
+    fn dropping_a_wait_returns_its_slot_to_the_pool() {
+        // Without the Drop impl every request leaked a slot and the pool
+        // silently degraded to the fixed cadence after SLOTS requests.
+        for _ in 0..(SLOTS * 3) {
+            let slot = claim_slot(&BUSY).expect("a slot must be free again after each drop");
+            drop(CompletionWait { slot });
+        }
+        assert_eq!(BUSY.load(Ordering::Relaxed), 0);
     }
 
     #[test]

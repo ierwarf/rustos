@@ -21,6 +21,7 @@ pub mod proc_snapshot;
 pub mod snapshot_budget;
 pub mod snapshot_pipeline;
 pub mod snapshot_sessions;
+pub mod storage_gate;
 pub mod tmpfs;
 mod snapshot_lease;
 pub use snapshot_lease::ExecutableSnapshotLease;

@@ -15,25 +15,34 @@ and kernel-side compat timers.
 | devmgrd | 5 | 5 | 1 | 11 | 0 |
 | initd | 5 | 8 | 2 | 15 | 0 |
 | inputd | 5 | 1 | 4 | 10 | 0 |
-| loaderd | 0 | 0 | 1 | 1 | 0 |
+| loaderd | 0 | 0 | 1 | 0 | 1 |
 | netd | 7 | 12 | 2 | 21 | 0 |
 | pagerd | 3 | 0 | 2 | 5 | 0 |
-| procd | 1 | 0 | 0 | 1 | 0 |
+| procd | 1 | 0 | 0 | 0 | 1 |
 | rootd | 8 | 0 | 13 | 21 | 0 |
 | runtimed | 4 | 12 | 2 | 18 | 0 |
-| rustos-svc-runtime | 4 | 0 | 2 | 5 | 1 |
+| rustos-svc-runtime | 4 | 0 | 2 | 3 | 3 |
 | sessiond | 5 | 4 | 0 | 9 | 0 |
 | storaged | 4 | 2 | 1 | 7 | 0 |
-| syscalld | 1 | 0 | 0 | 1 | 0 |
+| syscalld | 1 | 0 | 0 | 0 | 1 |
 | uiserver | 22 | 45 | 13 | 80 | 0 |
-| vfsd | 5 | 0 | 11 | 16 | 0 |
-| **total** | 79 | 89 | 54 | 221 | 1 |
+| vfsd | 4 | 0 | 11 | 11 | 4 |
+| **total** | 78 | 89 | 54 | 211 | 10 |
 
 ## Justified sites
 
 | Site | Kind | Tag |
 |---|---|---|
-| `libs/rustos-svc-runtime/src/completion_wait.rs:216` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/completion_wait.rs:222` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/loader_client.rs:11` | const | backoff |
+| `libs/rustos-svc-runtime/src/loader_client.rs:148` | sleep | backoff |
+| `services/loaderd/src/snapshot_client.rs:136` | const | backoff |
+| `services/procd/src/main.rs:143` | sleep | backoff |
+| `services/syscalld/src/main.rs:116` | sleep | backoff |
+| `services/vfsd/src/bulk_lanes.rs:146` | sleep | backoff |
+| `services/vfsd/src/main.rs:430` | sleep | backoff |
+| `services/vfsd/src/snapshot_worker.rs:346` | sleep | backoff |
+| `services/vfsd/src/state_storage.rs:1393` | sleep | hardware |
 
 ## Declared orderings
 

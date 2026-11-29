@@ -426,6 +426,7 @@ fn serve(endpoint: u64, mut state: VfsState) {
     loop {
         rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_VFSD);
         if received < 0 {
+            // timing(backoff): fresh receive after an endpoint error; must not spin
             rustos_svc_runtime::syscall::sleep_millis(1);
             received = receive_request(
                 endpoint,

@@ -491,12 +491,43 @@ image, interpreter) and no poll that found the job still running, where the old
 cadence sent at least one per stage plus one per 5 ms of staging. No lost-wake
 line appeared.
 
-Still polling, so the Phase 3 exit is only met for the loader path: the
-`begin_work` busy retry (waiting for loaderd capacity, 5 to 50 ms), snapshot
-`Ticket` use outside `open`, vfsd storage wait, syscalld file-map worker wait,
-procd inheritance wait, and the vfsd worker's 1 ms futex backstop. The counter is
-`pending_polls` in the `loaderd: staging` line (logged at powers of two of
-`committed`).
+Third step (2026-11-30), remaining paths:
+
+- vfsd storage owner: the acquire loop slept 1 ms between attempts. It is now a
+  futex mutex (`vfsd::storage_gate::Gate`: FREE/HELD/HELD_CONTENDED, release
+  wakes one only when contended) with a time-based overhold bound
+  (`IPC_BULK_DATA_HARD_LIMIT_MS`) that still fails loudly. Tested for mutual
+  exclusion under four contending threads.
+- vfsd snapshot worker: the idle futex wait was 1 ms (1000 wakeups per second
+  per idle worker). It now parks until the next lease end a worker must act on,
+  at most `COMPLETION_WAIT_BACKSTOP_MS`; publication and cancellation still wake
+  it through the futex word (`snapshot_sessions::idle_wait_ns`,
+  `SnapshotSessions::next_lease_end`).
+- Fixed a defect in the previous step: `CompletionWait` had lost its `Drop`, so
+  every request leaked a pool slot and, after 32 requests, every pacer silently
+  degraded to the 5 ms cadence. A test now drops waits repeatedly and checks the
+  pool is whole. The earlier KVM figures (`pending_polls=0`) covered at most 16
+  execs per boot, so they could not have shown the leak.
+
+Examined and deliberately not converted:
+
+- syscalld file-map executor: it blocks in kernel IPC calls bounded by the
+  caller's deadline and contains no sleep or poll; there is nothing to convert.
+  Its executor-stack spin is a few instructions between an idle decision and
+  stack release.
+- procd inheritance wait: this is the kernel's `call_until_accepted` retry of a
+  `NOT_ACCEPTED` reply (yield for the first retries, then 1/2/4/8 ms, immediate
+  when the fork epoch advanced). Event-driven would need the kernel to park the
+  caller on a procd-owned event, which `NOTIFY_ALLOW` does not provide (it
+  notifies a user endpoint, not a kernel waiter). Left as is, bounded by the
+  caller's deadline; it is progress-driven when forks complete.
+- Tagged as backoff or hardware with reasons: receive-error back-offs (syscalld,
+  procd, vfsd), the loaderd capacity-busy retry, the pool-spawn wait, and the
+  FAT admission retry while the block provider comes up.
+
+Still timer-driven: initd's 10 ms endpoint admission poll, storaged's 1 ms device
+poll and 50 ms receive back-off, the vfsd bulk helper park (1 ms) and idle wait
+(100 ms), and the heartbeat. The untagged count is 211 (was 221).
 
 ## 7. Risks and open decisions
 

@@ -6,6 +6,21 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Ring 3 Phase 3 remaining paths (2026-11-30)
+
+Converted: vfsd storage owner (1 ms sleep loop -> futex `storage_gate::Gate`),
+vfsd snapshot worker idle wait (1 ms -> next lease end, <= 250 ms backstop).
+Fixed a regression from the previous entry: `CompletionWait` lacked `Drop` and
+leaked a slot per request (pool of 32 exhausted, silent fall back to 5 ms);
+unit-tested now. Not converted, with reasons, in the plan's "Third step":
+syscalld file-map (no poll exists), procd inheritance (kernel `call_until_accepted`
+retry; needs a kernel waiter primitive), initd 10 ms endpoint poll, storaged
+device polls, vfsd bulk helper parks. Tests: user-abi, svc-runtime, vfsd,
+loaderd, syscalld, storaged pass; `cargo test -p procd` and `-p rootd` SIGSEGV
+at startup on host (bin targets run their own `_start`; Phase 4 lib split).
+Unverified: >32 execs in one boot on KVM (smoke boots do 16), 8 vCPU, vfsd
+contention under load beyond boot.
+
 ## Ring 3 Phase 3 loader path event-driven (2026-11-30)
 
 `CompletionPacer` (svc-runtime) replaces the fixed sleep in `loader_client::call`
