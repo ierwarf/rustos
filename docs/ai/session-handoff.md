@@ -16,8 +16,10 @@ unit-tested now. Not converted, with reasons, in the plan's "Third step":
 syscalld file-map (no poll exists), procd inheritance (kernel `call_until_accepted`
 retry; needs a kernel waiter primitive), initd 10 ms endpoint poll, storaged
 device polls, vfsd bulk helper parks. Tests: user-abi, svc-runtime, vfsd,
-loaderd, syscalld, storaged pass; `cargo test -p procd` and `-p rootd` SIGSEGV
-at startup on host (bin targets run their own `_start`; Phase 4 lib split).
+loaderd, syscalld, storaged pass; procd (193) and rootd (29) pass only with
+`--features procd/host-test,rootd/host-test`. Without it the host test binary
+runs the freestanding `_start` and SIGSEGVs at startup; that is the intended
+build split, not a defect (an earlier note here called it pre-existing breakage).
 Unverified: >32 execs in one boot on KVM (smoke boots do 16), 8 vCPU, vfsd
 contention under load beyond boot.
 
@@ -42,7 +44,8 @@ after publishing a snapshot job's terminal state, loader request ABI v6
 (`completion_endpoint`), loader client and loaderd `snapshot_client::open` wait
 on the pool instead of sleeping. Verified: unit tests, `cargo xtask check`,
 KVM Chrome boots 4 vCPU x1 and 16 vCPU x12 (vfsd logs `snapshot completion
-notify first ok`); `cargo test -p rootd` SIGSEGVs on clean HEAD too (pre-existing).
+notify first ok`); `cargo test -p rootd` needs `--features rootd/host-test` (without it the binary
+runs its freestanding entry and SIGSEGVs; I first mis-recorded this as breakage).
 
 Update: empty polls on the loader path are now zero (see the next entry). Earlier
 state: the client kept a 5 ms cadence. One 16 vCPU boot (1 of 13) failed
