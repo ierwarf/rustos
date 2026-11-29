@@ -7,6 +7,7 @@ use rustos_user_abi::syscall::*;
 
 const EPROTO: i32 = 71;
 const MAX_LINUX_ERRNO: i32 = 4095;
+// timing(backoff): re-read cadence used only when no completion wake is available
 const POLL_BACKOFF_MS: u64 = 5;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -128,6 +129,12 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
         || request.deadline_ns == 0 || request.work_id != 0 || request.requester_pid == 0
     { return Err(22); }
     let deadline = AbsoluteDeadline::at(request.deadline_ns);
+    // vfsd ends the wait below the moment the image is staged. `None` (no free
+    // slot, grant refused) keeps the fixed poll delay.
+    let mut pacer = crate::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
+    let mut begin_request = *request;
+    begin_request.completion_endpoint = pacer.endpoint();
+    let request = &begin_request;
     let (response, state) = begin_work(
         request.op,
         || rpc(endpoint, request, placement, deadline),
@@ -137,6 +144,7 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
             // even for a minimal backoff. The next RPC rechecks the deadline.
             let delay_ms = (remaining / NANOS_PER_MILLI).min(backoff_ms);
             if delay_ms == 0 { return Err(110); }
+            // timing(backoff): loaderd answered busy (no staging capacity); retry cadence, not a completion wait
             crate::syscall::sleep_millis(delay_ms);
             Ok(())
         },
@@ -151,18 +159,29 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
     let mut completed = response.completed_bytes;
     let mut total = response.file_bytes;
     loop {
+        // A pending reply means loaderd is waiting on one vfsd job, and vfsd
+        // notifies this pacer when it ends: park for that, then read once.
+        if pacer.event_driven() {
+            let remaining = deadline.remaining_ns(crate::syscall::monotonic_nanos()).ok_or(110)?;
+            let remaining_ms = remaining / NANOS_PER_MILLI;
+            if remaining_ms == 0 { return Err(110); }
+            pacer.wait_event(remaining_ms);
+        }
         let mut response = rpc(endpoint, &lease.request, None, deadline)?;
         let state = validate_reply(&response, lease.request.op, request.op, id)?;
+        pacer.observe(state == ReplyState::Terminal);
         if matches!(response.status, 0 | LOADER_WORK_PENDING)
             && (response.completed_bytes < completed || (total != 0 && total != response.file_bytes)) { return Err(22); }
         completed = response.completed_bytes;
         total = response.file_bytes;
         match state {
             ReplyState::Pending(_) => {
-                let remaining = deadline.remaining_ns(crate::syscall::monotonic_nanos()).ok_or(110)?;
-                let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
-                if delay_ms == 0 { return Err(110); }
-                crate::syscall::sleep_millis(delay_ms);
+                if !pacer.event_driven() {
+                    let remaining = deadline.remaining_ns(crate::syscall::monotonic_nanos()).ok_or(110)?;
+                    let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
+                    if delay_ms == 0 { return Err(110); }
+                    pacer.sleep_poll(delay_ms);
+                }
             }
             ReplyState::Terminal => {
                 lease.active = response.status != 0;

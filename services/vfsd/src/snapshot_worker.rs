@@ -215,6 +215,7 @@ pub(super) fn continue_executable_snapshot(
     if request.version != VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION
         || request.flags != 0
         || request.reserved0 != 0
+        || request.notify_endpoint != 0
         || request.job_id == 0
         || request.path_len != 0
         || request.target_pid != 0
@@ -270,6 +271,20 @@ pub(super) fn continue_executable_snapshot(
     }
 }
 
+/// First refusal and first success are reported once each: a refusal means the
+/// requester's grant chain is mis-wired and every wait degrades to its poll
+/// cadence, which is correct but silently slow.
+fn report_completion_notify(result: i64) {
+    static REPORTED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let which = usize::from(result >= 0);
+    if REPORTED[which].swap(1, Ordering::Relaxed) == 0 {
+        ipc::debug_line(&format!(
+            "vfsd: snapshot completion notify first {} result={result}",
+            if result >= 0 { "ok" } else { "refusal" }
+        ));
+    }
+}
+
 fn reap_expired_sessions() {
     loop {
         let expired = {
@@ -304,9 +319,11 @@ fn wake_snapshot_workers(word: &AtomicU32) {
 #[cfg(not(test))]
 fn wait_snapshot_work(word: &AtomicU32, expected: u32) {
     reap_expired_sessions();
+    let now = rustos_svc_runtime::syscall::monotonic_nanos();
+    let wait_ns = vfsd::snapshot_sessions::idle_wait_ns(SESSIONS.lock().next_lease_end(now), now);
     let timeout = linux_abi::LinuxTimespec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000,
+        tv_sec: (wait_ns / 1_000_000_000) as i64,
+        tv_nsec: (wait_ns % 1_000_000_000) as i64,
     };
     // SAFETY: the static word and initialized timeout outlive the synchronous
     // syscall. WAIT compares and registers atomically with respect to WAKE;
@@ -325,6 +342,7 @@ fn wait_snapshot_work(word: &AtomicU32, expected: u32) {
     // Success, stale comparison, interruption and timeout all re-scan READY.
     // Unsupported/refused waiter admission must not turn into a busy loop.
     if !matches!(status, 0 | -11 | -4 | -110) {
+        // timing(backoff): refused futex admission must not become a busy loop
         rustos_svc_runtime::syscall::sleep_millis(1);
     }
 }
@@ -480,6 +498,13 @@ extern "C" fn snapshot_worker_entry() -> ! {
         // Frame release and budget refunds happen outside every table/storage
         // lock, on a worker, including cancellation and an abandoned client.
         drop(rejected);
+        // The terminal state is published; only now may the requester's wait be
+        // ended, so the POLL it issues next cannot see Pending. A refused
+        // notify (the requester never opened vfsd, or already exited) costs the
+        // requester its backstop wait, never the result.
+        if job.request.notify_endpoint != 0 {
+            report_completion_notify(ipc::notify_endpoint(job.request.notify_endpoint));
+        }
         SNAPSHOT_JOB_ADMISSION[index].release();
     }
 }

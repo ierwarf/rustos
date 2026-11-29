@@ -485,7 +485,7 @@ fn endpoint_enqueue_rejects_cross_endpoint_reply_binding() {
             let (reply, receiver) =
                 super::enqueue_endpoint_call_with_handles(endpoint, 41, b"request", &[handle])
                     .expect("re-enqueue transfer after rejected binding");
-            assert_eq!(receiver, Some(10));
+            assert_eq!(receiver.as_ref().map(|claim| claim.task_id()), Some(10));
             let (server_reply, request, received_handles) =
                 recv_endpoint_with_limits_and_handles(endpoint, usize::MAX, 1)
                     .expect("receive admitted request")
@@ -1167,7 +1167,7 @@ fn endpoint_remove_waiters_for_task_prunes_stale_waiters() {
         assert_eq!(super::remove_endpoint_waiters_for_task(9), 2);
         let (_reply, receiver_to_wake) =
             super::enqueue_endpoint_call(first, 22, b"request").expect("enqueue first");
-        assert_eq!(receiver_to_wake, Some(10));
+        assert_eq!(receiver_to_wake.as_ref().map(|claim| claim.task_id()), Some(10));
         let (_reply, receiver_to_wake) =
             super::enqueue_endpoint_call(second, 23, b"request").expect("enqueue second");
         assert_eq!(receiver_to_wake, None);

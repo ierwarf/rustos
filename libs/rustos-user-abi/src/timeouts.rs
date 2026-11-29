@@ -103,6 +103,12 @@ pub const SERVICE_HEALTH_TIMEOUT_MS: u64 = scaled_ms(30_000);
 pub const SERVICE_HEALTH_TOLERATED_MISSES: u64 = 2;
 /// initd's release-stage call into loaderd.
 pub const STAGE_RELEASE_CALL_LIMIT_MS: u64 = scaled_ms(15_000);
+/// The longest an event-driven wait parks before it re-reads its source anyway.
+/// A provider's notification is the normal wake; this bounds the cost of a lost
+/// or never-wired one, and the waiter falls back to its poll cadence when it is
+/// reached. It is a backstop, not a poll interval: a wired wait that works never
+/// sees it. Scaled so a lost wake becomes visible under `TIMEOUT_EXPOSE_SCALE`.
+pub const COMPLETION_WAIT_BACKSTOP_MS: u64 = scaled_ms(250);
 /// One pager library-warm chunk read from vfsd. Shorter than the bulk class
 /// so a stuck read frees the warm actor early.
 pub const PAGER_LIBRARY_READ_CALL_LIMIT_MS: u64 = scaled_ms(5_000);

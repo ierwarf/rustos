@@ -186,12 +186,39 @@ pub fn ensure_thread(service: u64) {
     let _ = spawn_thread(service);
 }
 
+/// One measured-capacity line per changed class, formatted on the stack: the
+/// heartbeat thread's frame is small and it never allocates.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn report_occupancy(seen: crate::admission::Occupancy) {
+    use core::fmt::Write;
+    struct Line { bytes: [u8; 128], len: usize }
+    impl Write for Line {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let room = self.bytes.len() - self.len;
+            let take = text.len().min(room);
+            self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+    let mut line = Line { bytes: [0; 128], len: 0 };
+    let _ = write!(
+        line,
+        "occupancy class={} limit={} in_flight={} high_water={} refused={}",
+        seen.name, seen.limit, seen.in_flight, seen.high_water, seen.refused
+    );
+    if let Ok(text) = core::str::from_utf8(&line.bytes[..line.len]) {
+        crate::ipc::debug_line(text);
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", not(test)))]
 extern "C" fn heartbeat_thread_entry() -> ! {
     let service = THREAD_SERVICE.load(core::sync::atomic::Ordering::Acquire);
     let mut beat = Heartbeat::new(service);
     loop {
         let _ = beat.poll(crate::syscall::monotonic_nanos());
+        crate::admission::report_changes(report_occupancy);
         crate::syscall::sleep_millis(250);
     }
 }

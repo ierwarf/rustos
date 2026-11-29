@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod endpoint_priority;
 mod endpoint_receive;
+mod receiver_reservation;
 mod reply_publication;
 mod shared_region_hold;
 mod slab;
@@ -33,11 +34,12 @@ mod virtual_rendezvous;
 pub use endpoint_priority::EndpointCallPriority;
 use endpoint_priority::EndpointObject;
 pub use endpoint_receive::{
-    EndpointNotifyWake, EndpointReceive, EndpointReceivePayload, notify_endpoint,
-    published_request_retains_custody, receive_or_wait, receive_or_wait_inline,
+    EndpointNotifyWake, EndpointReceive, EndpointReceivePayload, allow_notify_service,
+    notify_endpoint, notify_services, published_request_retains_custody, receive_or_wait, receive_or_wait_inline,
     receive_or_wait_inline_payload, receive_or_wait_notifiable_inline_payload,
     received_request_custody_conditions, received_request_retains_custody,
 };
+pub use receiver_reservation::ReceiverReservation;
 pub use shared_region_hold::KernelSharedRegionMappingHold;
 
 use kernel_object::api::{
@@ -374,10 +376,10 @@ pub type EndpointReceivedPayloadWithSender = (
 );
 pub type EndpointResponseWithHandles = (Vec<u8>, Vec<KernelTransferredHandle>);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct EnqueuedCall {
     pub reply: KernelReplyHandle,
-    pub receiver_to_wake: Option<u64>,
+    pub receiver_to_wake: Option<ReceiverReservation>,
     pub receiver_owner_process: Option<u64>,
 }
 
@@ -1454,7 +1456,7 @@ pub fn enqueue_endpoint_call(
     endpoint: KernelEndpointHandle,
     caller_task_id: u64,
     request: &[u8],
-) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
     enqueue_endpoint_call_with_handles(endpoint, caller_task_id, request, &[])
 }
 
@@ -1463,7 +1465,7 @@ pub fn enqueue_endpoint_call_with_handles(
     caller_task_id: u64,
     request: &[u8],
     attached_handles: &[KernelTransferredHandle],
-) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
     enqueue_endpoint_call_with_handles_and_priority(
         endpoint,
         caller_task_id,
@@ -1479,7 +1481,7 @@ pub fn enqueue_endpoint_call_with_handles_and_priority(
     request: &[u8],
     attached_handles: &[KernelTransferredHandle],
     priority: EndpointCallPriority,
-) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
     enqueue_endpoint_call_with_handles_priority_and_optional_custody(
         endpoint,
         caller_task_id,
@@ -1498,7 +1500,7 @@ pub fn enqueue_endpoint_call_with_handles_priority_and_custody(
     attached_handles: &[KernelTransferredHandle],
     priority: EndpointCallPriority,
     scheduling_context: ReplySchedulingContextCustody,
-) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
     enqueue_endpoint_call_with_handles_priority_custody_in_group(
         endpoint,
         caller_task_id,
@@ -1522,7 +1524,7 @@ pub fn enqueue_endpoint_call_with_handles_priority_custody_in_group(
     priority: EndpointCallPriority,
     scheduling_context: ReplySchedulingContextCustody,
     kmem_group: Option<usize>,
-) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
     if scheduling_context.donor_task_id() != caller_task_id {
         return Err(IpcError::InvalidArgument);
     }
@@ -1545,7 +1547,7 @@ fn enqueue_endpoint_call_with_handles_priority_and_optional_custody(
     priority: EndpointCallPriority,
     scheduling_context: Option<ReplySchedulingContextCustody>,
     kmem_group: Option<usize>,
-) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
     enqueue_endpoint_call_with_handles_faultable(
         endpoint,
         caller_task_id,
@@ -1595,7 +1597,7 @@ fn enqueue_endpoint_call_with_handles_faultable(
     scheduling_context: Option<ReplySchedulingContextCustody>,
     kmem_group: Option<usize>,
     injected_failure: bool,
-) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
     let payload = EndpointPayload::try_from_slice(request)?;
     enqueue_endpoint_call_with_handles_owned_faultable(
         endpoint,
@@ -1753,19 +1755,24 @@ fn enqueue_endpoint_call_with_handles_owned_faultable(
             endpoint.raw(),
             depth,
         );
-        let popped = endpoint_object.waiting_receivers.pop_front().map(|waiter| waiter.task_id);
-        endpoint_object.history.record(b'E', depth.min(255) as u8, popped.unwrap_or(0));
-        Ok(
-            popped
-                .or(match endpoint_object.owner {
-                    Some(EndpointOwner::Task(task_id)) => Some(task_id),
-                    Some(EndpointOwner::Process(_)) | None => None,
-                })
-                .filter(|task_id| *task_id != caller_task_id),
-        )
+        let claimed = endpoint_object.reserve_receiver(reply_id, caller_task_id);
+        endpoint_object.history.record(b'E', depth.min(255) as u8, claimed.unwrap_or(0));
+        Ok(match claimed {
+            Some(task_id) => Some((task_id, reply_id)),
+            None => match endpoint_object.owner {
+                Some(EndpointOwner::Task(task_id)) if task_id != caller_task_id => Some((task_id, 0)),
+                _ => None,
+            },
+        })
     });
     let receiver_to_wake = match receiver_to_wake {
-        Some(Ok(wake)) => wake,
+        Some(Ok(wake)) => wake.map(|(task_id, token)| {
+            if token == 0 {
+                ReceiverReservation::owner_fallback(endpoint, task_id)
+            } else {
+                ReceiverReservation::claimed(endpoint, task_id, token)
+            }
+        }),
         Some(Err(queue_full)) => {
             reply_publication::clear_reply_publication(reply_id);
             let _ = REPLIES.remove(reply_id);
@@ -1862,14 +1869,17 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
             if endpoint_object.has_pending() {
                 return Err(IpcError::NoMemory);
             }
-            let receiver_waiter = endpoint_object
+            // Only the first unclaimed waiter is eligible, as the front waiter
+            // was before claims: a smaller-capacity head is not bypassed.
+            let waiter_index = endpoint_object
                 .waiting_receivers
-                .front()
-                .copied()
-                .filter(|waiter| {
-                    waiter.task_id != caller_task_id && request.len() <= waiter.request_capacity
-                })
+                .iter()
+                .position(|waiter| waiter.reservation == 0)
                 .ok_or(IpcError::NoMemory)?;
+            let receiver_waiter = endpoint_object.waiting_receivers[waiter_index];
+            if receiver_waiter.task_id == caller_task_id || request.len() > receiver_waiter.request_capacity {
+                return Err(IpcError::NoMemory);
+            }
 
             // LOCK ORDER: IpcEndpoint precedes IpcReply, matching request
             // consumption below. One endpoint transaction binds the exact
@@ -1921,7 +1931,7 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
                 .ok_or(IpcError::NoMemory)?
             };
 
-            endpoint_object.waiting_receivers.pop_front();
+            endpoint_object.waiting_receivers[waiter_index].reservation = reply_id;
             endpoint_object.history.record(b'F', 0, receiver_waiter.task_id);
             endpoint_object.fast_reply = Some(reply_id);
             Ok((
@@ -1933,11 +1943,12 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
 }
 
 /// Removes an unpublished-to-userspace fast rendezvous and restores the exact
-/// receiver to the front of the endpoint wait queue.  This is deliberately
-/// narrower than cancellation: it succeeds only while the request remains in
+/// receiver to the endpoint wait queue.  This is deliberately narrower than
+/// cancellation: it succeeds only while the request remains in
 /// `RequestReady`, so a receiver that took the frame and a rollback can never
-/// both own the same request.  `pop_front` during reservation left capacity in
-/// the bounded deque, making the matching `push_front` allocation-free.
+/// both own the same request.  The reservation only claimed the receiver's
+/// entry, so releasing the claim needs no allocation; a receiver that
+/// withdrew in between is republished in the slot the reservation held.
 pub fn rollback_fast_endpoint_call(
     endpoint: KernelEndpointHandle,
     reply: KernelReplyHandle,
@@ -1996,11 +2007,16 @@ pub fn rollback_fast_endpoint_call(
                 .find(|waiter| waiter.task_id == receiver_task_id)
             {
                 waiter.request_capacity = capacity;
+                if waiter.reservation == reply.raw() {
+                    waiter.reservation = 0;
+                }
             } else {
+                // The receiver withdrew while the request was reserved.
                 endpoint_object.waiting_receivers.push_front(
                     endpoint_priority::EndpointReceiverWaiter {
                         task_id: receiver_task_id,
                         request_capacity: capacity,
+                        reservation: 0,
                     },
                 );
             }
@@ -3165,6 +3181,7 @@ pub fn cancel_endpoint_call_with_transfers(
             let _ = ENDPOINTS.with_mut(endpoint_id, |endpoint| {
                 if endpoint.fast_reply == Some(reply.raw()) {
                     endpoint.fast_reply.take();
+                    endpoint.settle_reservation_by_token(reply.raw(), false);
                     was_queued = request_was_published;
                 }
             });
@@ -3389,37 +3406,6 @@ pub fn remove_endpoint_waiter_for_task(endpoint: KernelEndpointHandle, task_id: 
             removed
         })
         .unwrap_or(0)
-}
-
-/// Republishes a receive waiter that this call's own enqueue popped when the
-/// scheduler then refused to wake it. Mirrors `rollback_fast_endpoint_call`:
-/// without it the receiver commits its block outside the waiter list and no
-/// later call can ever wake it. Capacity 0 keeps the fast path off this entry
-/// until the receiver re-registers its real capacity on its next receive.
-pub fn restore_endpoint_receiver_waiter(
-    endpoint: KernelEndpointHandle,
-    task_id: u64,
-) -> Result<bool, IpcError> {
-    ENDPOINTS
-        .with_mut(endpoint.raw(), |object| {
-            if object.waiting_receivers.iter().any(|w| w.task_id == task_id) {
-                object.history.record(b'S', 2, task_id);
-                return Ok(false);
-            }
-            if !object.waiter_capacity_available() {
-                object.history.record(b'S', 3, task_id);
-                return Err(IpcError::NoMemory);
-            }
-            object
-                .waiting_receivers
-                .push_front(endpoint_priority::EndpointReceiverWaiter {
-                    task_id,
-                    request_capacity: 0,
-                });
-            object.history.record(b'S', 1, task_id);
-            Ok(true)
-        })
-        .ok_or(IpcError::InvalidHandle)?
 }
 
 pub fn remove_endpoint_waiters_for_task(task_id: u64) -> usize {

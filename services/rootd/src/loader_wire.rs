@@ -42,6 +42,7 @@ pub(super) const fn empty_loader_spawn_request() -> LoaderSpawnRequest {
                 reserved1: 0,
             },
         },
+        completion_endpoint: 0,
         exec_path: [0; LOADER_SPAWN_EXEC_PATH_CAPACITY],
         argv_bytes: [0; LOADER_SPAWN_ARG_BYTES],
         env_bytes: [0; LOADER_SPAWN_ENV_BYTES],

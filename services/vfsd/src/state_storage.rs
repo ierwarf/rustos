@@ -1389,6 +1389,7 @@ impl VfsStorage {
                     shared_dev,
                     device_read_only,
                     storage_epoch,
+                    // timing(hardware): FAT admission retry while the block provider is still bringing the volume up
                     || rustos_svc_runtime::syscall::sleep_millis(1),
                 )
                 .inspect_err(|&errno| {

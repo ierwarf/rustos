@@ -10,8 +10,9 @@
 //!   bounded chunks while it is not, and committed under a fresh acquisition.
 //! - **Concurrency:** no holder ever retains storage across a bulk read, so
 //!   the longest wait is one chunk. That hold discipline, not the waiter, is
-//!   what bounds contention; this service must not use yield as a progress
-//!   mechanism.
+//!   what bounds contention; a waiter parks on a futex word and the release
+//!   wakes it, and this service must not use yield or a timed poll as a
+//!   progress mechanism.
 //! - **Failure:** a short or over-long chunk read fails the snapshot rather
 //!   than sealing a partial image.
 //! - **Forbidden:** no second `FatVolume` over the same device, no storage
@@ -19,7 +20,7 @@
 //! - **Evidence:** `vfs-open-description` and the vfsd recovery scenarios.
 
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 use storage_core::file_io::{FileIdentity, ReadAt, TransferControl, TransferError, TransferFailure};
 use vfsd::snapshot_pipeline::{PipelineControl, WindowDigest};
@@ -120,67 +121,75 @@ impl VfsStorage {
 /// The single storage owner, shared by the receive owner and the snapshot
 /// worker, which run as threads of one address space.
 pub(crate) struct SharedVfsStorage {
-    held: AtomicBool,
+    gate: vfsd::storage_gate::Gate,
     storage: UnsafeCell<VfsStorage>,
 }
 
-// SAFETY: `held` is the sole admission gate. A caller enters the cell only
-// after winning the Acquire compare-exchange and leaves before the Release
-// store, so exactly one thread ever holds a reference to the storage.
+// SAFETY: `gate` is the sole admission gate. A caller enters the cell only
+// after `Gate::lock` succeeds and leaves before `Gate::unlock`, so exactly one
+// thread ever holds a reference to the storage.
 unsafe impl Sync for SharedVfsStorage {}
 
 static VFS_STORAGE: SharedVfsStorage = SharedVfsStorage {
-    held: AtomicBool::new(false),
+    gate: vfsd::storage_gate::Gate::new(),
     storage: UnsafeCell::new(VfsStorage::new()),
 };
 
-/// Spin bound for one storage acquisition.
+/// Upper bound for one storage acquisition.
 ///
 /// No holder retains storage across a bulk read, so a legitimate wait is one
-/// short phase or one chunk. Exceeding this bound means the owner will never be
-/// released, which is a lock-discipline bug rather than contention. Failing
-/// loudly is mandatory: a silent spin here strands every filesystem request in
-/// the system with no diagnostic.
-const STORAGE_ACQUIRE_SPIN_LIMIT: u64 = 1 << 24;
-/// Spins before falling back to sleeping. Short holds resolve inside this.
-const STORAGE_ACQUIRE_SPIN_BEFORE_SLEEP: u64 = 4_096;
+/// short phase or one chunk, far inside one bulk-data call. Exceeding this means
+/// the owner will never be released, which is a lock-discipline bug rather than
+/// contention. Failing loudly is mandatory: a silent wait here strands every
+/// filesystem request in the system with no diagnostic.
+const STORAGE_ACQUIRE_LIMIT_NS: u64 =
+    rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS * 1_000_000;
 
 pub(crate) struct VfsStorageGuard;
 
+/// Parks on `word` while it still equals `expected`, for at most `timeout_ns`.
+/// Spurious wakes, `EAGAIN` and the timeout all return; the gate re-checks.
+fn park_on(word: &AtomicU32, expected: u32, timeout_ns: u64) {
+    let timeout = linux_abi::LinuxTimespec {
+        tv_sec: (timeout_ns / 1_000_000_000) as i64,
+        tv_nsec: (timeout_ns % 1_000_000_000) as i64,
+    };
+    // SAFETY: `word` is static shared process memory and `timeout` stays live
+    // for the synchronous futex wait, which only reads both.
+    unsafe {
+        rustos_svc_runtime::syscall::syscall6(
+            linux_abi::SYS_FUTEX,
+            word.as_ptr() as u64,
+            (linux_abi::FUTEX_WAIT | linux_abi::FUTEX_PRIVATE_FLAG) as u64,
+            u64::from(expected),
+            (&timeout as *const linux_abi::LinuxTimespec) as u64,
+            0,
+            0,
+        );
+    }
+}
+
 /// Acquires the single storage owner.
 ///
-/// Spinning is admissible here only because no holder ever retains storage
-/// across a bulk read: a snapshot takes it for its plan, releases it for the
-/// chunked read, and re-takes it to commit. The longest possible wait is one
-/// chunk. This service must not use yield as a progress mechanism, so the
-/// bound has to come from the hold discipline rather than from the waiter.
+/// A waiter spins briefly, then parks on the gate's word until the holder's
+/// release wakes it; nothing polls on a timer. Parking is admissible because no
+/// holder ever retains storage across a bulk read: a snapshot takes it for its
+/// plan, releases it for the chunked read, and re-takes it to commit, so the
+/// longest wait is one chunk. The bound comes from that hold discipline, and
+/// [`STORAGE_ACQUIRE_LIMIT_NS`] turns a violation into a loud failure.
 pub(crate) fn lock_vfs_storage() -> VfsStorageGuard {
-    let mut spins: u64 = 0;
-    loop {
-        // ORDERING: Acquire observes the previous holder's complete storage
-        // mutation before this caller may reach it.
-        if VFS_STORAGE
-            .held
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            return VfsStorageGuard;
-        }
-        spins = spins.saturating_add(1);
-        assert!(
-            spins < STORAGE_ACQUIRE_SPIN_LIMIT,
-            "vfsd storage owner was not released within its bounded hold; the \
-             usual cause is two live guards in one expression or a re-entrant \
-             acquisition, which this owner does not support"
-        );
-        if spins < STORAGE_ACQUIRE_SPIN_BEFORE_SLEEP {
-            core::hint::spin_loop();
-        } else {
-            // The holder may own storage for one device read. Spinning through
-            // that would burn a scheduling turn that the holder needs.
-            rustos_svc_runtime::syscall::sleep_millis(1);
-        }
-    }
+    let acquired = VFS_STORAGE.gate.lock(
+        STORAGE_ACQUIRE_LIMIT_NS,
+        rustos_svc_runtime::syscall::monotonic_nanos,
+        park_on,
+    );
+    assert!(
+        acquired.is_ok(),
+        "vfsd storage owner was not released within its bounded hold; the \
+         usual cause is two live guards in one expression or a re-entrant \
+         acquisition, which this owner does not support"
+    );
+    VfsStorageGuard
 }
 
 impl core::ops::Deref for VfsStorageGuard {
@@ -201,9 +210,11 @@ impl core::ops::DerefMut for VfsStorageGuard {
 
 impl Drop for VfsStorageGuard {
     fn drop(&mut self) {
-        // ORDERING: Release publishes this holder's storage mutation to the
-        // next acquirer.
-        VFS_STORAGE.held.store(false, Ordering::Release);
+        VFS_STORAGE.gate.unlock(|word| {
+            // SAFETY: the word is static shared process memory; WAKE only reads
+            // its address.
+            let _ = unsafe { rustos_svc_runtime::syscall::futex_wake_private(word.as_ptr(), 1) };
+        });
     }
 }
 

@@ -142,6 +142,7 @@ impl ThreadPool {
                 }
                 // Another thread is spawning; the wait is bounded by a few
                 // clone calls.
+                // timing(backoff): another thread is mid-spawn of the pool; bounded by a few clone calls and only at first use
                 _ => rustos_svc_runtime::syscall::sleep_millis(1),
             }
         }

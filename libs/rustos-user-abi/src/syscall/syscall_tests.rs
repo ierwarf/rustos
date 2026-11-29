@@ -359,7 +359,7 @@ fn loader_requester_identity_is_bound_to_the_kernel_sender() {
 fn loader_spawn_request_carries_the_application_request_after_the_requester() {
     use crate::application_request::ApplicationRequest;
     use crate::syscall::LOADER_REQUEST_ABI_VERSION;
-    assert_eq!(LOADER_REQUEST_ABI_VERSION, 5);
+    assert_eq!(LOADER_REQUEST_ABI_VERSION, 6);
     assert_eq!(core::mem::size_of::<ApplicationRequest>(), 24);
     assert_eq!(
         core::mem::offset_of!(LoaderSpawnRequest, application_request),
@@ -507,9 +507,10 @@ fn storaged_bulk_write_request_fills_one_exact_inline_message() {
         ..StoragedBulkWriteRequest::default()
     };
     assert!(req.has_valid_shape());
-    req.reserved0 = 1;
-    assert!(!req.has_valid_shape());
-    req.reserved0 = 0;
+    // The requester's end instant is any value: 0 supplies none.
+    req.end_ns = 123_456_789;
+    assert!(req.has_valid_shape());
+    req.end_ns = 0;
     req.payload_len = (req.payload.len() + 1) as u32;
     assert!(!req.has_valid_shape());
 }

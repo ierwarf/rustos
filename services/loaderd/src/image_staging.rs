@@ -97,7 +97,7 @@ impl ImageStaging {
         if application && (placement.is_some() || !applications.realm_configured()) { return Err(EACCES); }
         let path = request_text(&request.exec_path, request.exec_path_len as usize)?;
         let end = snapshot_stage_end(now, request.deadline_ns);
-        let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd, AbsoluteDeadline::at(end))?;
+        let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd, request.completion_endpoint, AbsoluteDeadline::at(end))?;
         let pending = PendingImage { request: *request, stage: Stage::Main(ticket), placement };
         match self.leases.insert(owner, request.deadline_ns, pending) {
             Ok(id) => { self.stats.note_begun(self.leases.in_use()); Ok(id) }
@@ -131,7 +131,9 @@ impl ImageStaging {
                 (outcome, bytes, bytes, true)
             }
         };
-        if let Ok(snapshot_client::Poll::Pending) = outcome {
+        let pending = matches!(outcome, Ok(snapshot_client::Poll::Pending));
+        self.stats.note_poll(pending);
+        if pending {
             return spawn_response(LoaderSpawnResponse { work_id: request.work_id, completed_bytes: completed,
                 file_bytes: total, ..response(request.op, LOADER_WORK_PENDING) });
         }
@@ -192,7 +194,7 @@ impl ImageStaging {
                     AfterMain::StageInterpreter(path) => {
                         // Spends only what the request deadline has left.
                         let end = snapshot_stage_end(rustos_svc_runtime::syscall::monotonic_nanos(), pending_request.deadline_ns);
-                        match snapshot_client::Ticket::begin(path, 0, 0, AbsoluteDeadline::at(end)) {
+                        match snapshot_client::Ticket::begin(path, 0, 0, pending_request.completion_endpoint, AbsoluteDeadline::at(end)) {
                             Ok(ticket) => Some(ticket),
                             Err(status) => {
                                 self.stats.note_undone();
@@ -226,6 +228,10 @@ impl ImageStaging {
         if rustos_svc_runtime::syscall::monotonic_nanos() >= pending_request.deadline_ns { return reply_with(ETIMEDOUT); }
         // Commit: every snapshot is already resident; this turn waits on no storage.
         self.stats.note_committed();
+        if self.stats.committed.is_power_of_two() {
+            debug_line(&format!("loaderd: staging polls={} pending_polls={} committed={} begun={}",
+                self.stats.polls, self.stats.pending_polls, self.stats.committed, self.stats.begun));
+        }
         let mut handled = application_launch::spawn(&pending_request, owner.0,
             placement.as_ref().map(|fd| fd.0 as u64), applications, Some(staged));
         if let LoaderReply::Spawn(ref mut result) = handled.reply {

@@ -79,23 +79,55 @@ pub(in crate::multitask) fn wake_task(task_id: u64) -> bool {
     result
 }
 
-/// Observation only, after a refused call wake: does `task_id` still hold an
-/// armed or committed receive phase for exactly `endpoint`? A receiver parked
-/// in a paired execution descriptor keeps its published receive wait while it
-/// is neither armed, blocked nor runnable; the pair dissolves into a committed
-/// block outside the endpoint waiter list, so it counts as still waiting. Grants no wake,
-/// funding, frame or queue custody; the caller only republishes the endpoint
-/// waiter entry its own enqueue consumed.
-pub(in crate::multitask) fn receive_phase_on_endpoint(task_id: u64, endpoint: u64) -> bool {
-    endpoint != 0
-        && task_directory::candidates(task_id)
-            .find(|&slot| stack_resources::task_start::read(slot).map(|s| s.id) == Some(task_id))
-            .is_some_and(|slot| {
-                runqueue::wait::reason(slot) == (runqueue::wait::REASON_ENDPOINT_RECEIVE, endpoint)
-                    && (runqueue::wait::armed(slot)
-                        || runqueue::wait::blocked(slot)
-                        || runqueue::owner(slot).state == runqueue::ownership::RunOwnerState::Paired)
-            })
+/// Where a receiver stands in its wait on one endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiveWait {
+    /// No receive wait on this endpoint is published (or the task is gone).
+    None,
+    /// The receive wait is published and armed; the block is not committed.
+    Armed,
+    /// The receive wait is published and the block is committed.
+    Blocked,
+    /// The receive wait is published while the task is an inactive member of a
+    /// paired execution descriptor: not armed, blocked or runnable, and not
+    /// independently wakeable. The pair dissolves into a committed block.
+    Paired,
+}
+
+impl ReceiveWait {
+    pub const fn is_waiting(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Observation only, after a refused call wake: the receive phase `task_id`
+/// still holds on exactly `endpoint`. Grants no wake, funding, frame or queue
+/// custody; the caller only decides whether the endpoint waiter entry its
+/// enqueue claimed is still a live one. Every state in which the receive wait
+/// is published must be listed here; the endpoint keeps the entry of a waiting
+/// receiver, so a state missing from this list withdraws a receiver that will
+/// block unreachable.
+pub(in crate::multitask) fn receive_wait_on_endpoint(task_id: u64, endpoint: u64) -> ReceiveWait {
+    if endpoint == 0 {
+        return ReceiveWait::None;
+    }
+    let Some(slot) = task_directory::candidates(task_id)
+        .find(|&slot| stack_resources::task_start::read(slot).map(|s| s.id) == Some(task_id))
+    else {
+        return ReceiveWait::None;
+    };
+    if runqueue::wait::reason(slot) != (runqueue::wait::REASON_ENDPOINT_RECEIVE, endpoint) {
+        return ReceiveWait::None;
+    }
+    if runqueue::wait::blocked(slot) {
+        ReceiveWait::Blocked
+    } else if runqueue::wait::armed(slot) {
+        ReceiveWait::Armed
+    } else if runqueue::owner(slot).state == runqueue::ownership::RunOwnerState::Paired {
+        ReceiveWait::Paired
+    } else {
+        ReceiveWait::None
+    }
 }
 
 /// Stall diagnostics only: what the scheduler records for `task_id` as a

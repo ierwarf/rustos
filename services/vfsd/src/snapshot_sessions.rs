@@ -17,6 +17,8 @@ impl SnapshotControl {
     pub fn set_total(&self, bytes: u64) { self.total.store(bytes, Ordering::Release); }
     pub fn progress(&self, bytes: u64) { self.completed.store(bytes, Ordering::Release); }
     fn cancel(&self) { self.cancelled.store(true, Ordering::Release); }
+    #[cfg(test)]
+    fn cancel_for_test(&self) { self.cancel(); }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionError { Full, Exhausted, Unknown, Owner, Lease }
@@ -84,6 +86,16 @@ impl<T, const N: usize> SnapshotSessions<T, N> {
         self.slots[index].as_mut().unwrap().state = State::Ready(result);
         None
     }
+    /// The earliest lease end after `now` that a worker must act on, or `None`
+    /// when no session has a future end to wait for. An active session that is
+    /// already cancelled or past its end waits on its worker, not on a timer, so
+    /// it is skipped: counting it would make an idle worker wake on every turn.
+    pub fn next_lease_end(&self, now: u64) -> Option<u64> {
+        self.slots.iter().flatten()
+            .filter(|s| s.end_ns > now && !s.control.cancelled())
+            .map(|s| s.end_ns)
+            .min()
+    }
     /// Called periodically even without client traffic. Expired active work is
     /// cancelled; completed orphan payloads are returned for out-of-lock drop.
     pub fn expire_one(&mut self, now: u64) -> Option<Result<T, i32>> {
@@ -98,9 +110,43 @@ impl<T, const N: usize> SnapshotSessions<T, N> {
         None
     }
 }
+/// How long an idle snapshot worker parks: until the next lease end a worker
+/// must act on, never longer than the event-wait backstop. Publication wakes it
+/// through the futex word, so the timer exists only to retire leases on time and
+/// to bound a lost wake; it is not a polling interval.
+pub fn idle_wait_ns(next_lease_end: Option<u64>, now: u64) -> u64 {
+    const BACKSTOP_NS: u64 = rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS * 1_000_000;
+    // The kernel rejects a zero timeout, and a lease due this instant must not
+    // turn the wait into a spin.
+    const FLOOR_NS: u64 = 1_000_000;
+    next_lease_end
+        .map_or(BACKSTOP_NS, |end| end.saturating_sub(now).min(BACKSTOP_NS))
+        .max(FLOOR_NS)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_idle_worker_parks_to_the_next_lease_but_never_past_the_backstop() {
+        let backstop = rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS * 1_000_000;
+        assert_eq!(idle_wait_ns(None, 7), backstop);
+        assert_eq!(idle_wait_ns(Some(7 + 5_000_000), 7), 5_000_000);
+        assert_eq!(idle_wait_ns(Some(7 + 10 * backstop), 7), backstop);
+        assert_eq!(idle_wait_ns(Some(7), 7), 1_000_000, "a due lease floors, it does not spin");
+    }
+    #[test]
+    fn the_next_lease_end_ignores_cancelled_and_past_sessions() {
+        let mut table = SnapshotSessions::<u32, 3>::new();
+        assert_eq!(table.next_lease_end(0), None);
+        let (a, _) = table.begin((1, 1), 500, 0).unwrap();
+        let (_, late) = table.begin((1, 2), 300, 0).unwrap();
+        assert_eq!(table.next_lease_end(0), Some(300));
+        late.cancel_for_test();
+        assert_eq!(table.next_lease_end(0), Some(500), "a cancelled session waits on its worker");
+        assert_eq!(table.next_lease_end(500), None, "an ended lease is not a future timer");
+        assert!(table.cancel(a, (1, 1), 500).is_ok());
+        assert_eq!(table.next_lease_end(0), None);
+    }
     #[test]
     fn ownership_consumption_progress_and_no_lease_renewal() {
         let mut table = SnapshotSessions::<u32, 2>::new();

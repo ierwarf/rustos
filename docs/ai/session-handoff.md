@@ -6,6 +6,72 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Ring 3 Phase 3 remaining paths (2026-11-30)
+
+Converted: vfsd storage owner (1 ms sleep loop -> futex `storage_gate::Gate`),
+vfsd snapshot worker idle wait (1 ms -> next lease end, <= 250 ms backstop).
+Fixed a regression from the previous entry: `CompletionWait` lacked `Drop` and
+leaked a slot per request (pool of 32 exhausted, silent fall back to 5 ms);
+unit-tested now. Not converted, with reasons, in the plan's "Third step":
+syscalld file-map (no poll exists), procd inheritance (kernel `call_until_accepted`
+retry; needs a kernel waiter primitive), initd 10 ms endpoint poll, storaged
+device polls, vfsd bulk helper parks. Tests: user-abi, svc-runtime, vfsd,
+loaderd, syscalld, storaged pass; procd (193) and rootd (29) pass only with
+`--features procd/host-test,rootd/host-test`. Without it the host test binary
+runs the freestanding `_start` and SIGSEGVs at startup; that is the intended
+build split, not a defect (an earlier note here called it pre-existing breakage).
+Unverified: >32 execs in one boot on KVM (smoke boots do 16), 8 vCPU, vfsd
+contention under load beyond boot.
+
+## Ring 3 Phase 3 loader path event-driven (2026-11-30)
+
+`CompletionPacer` (svc-runtime) replaces the fixed sleep in `loader_client::call`
+and `snapshot_client::open`: park on vfsd's notification, read once, park again,
+backstop `COMPLETION_WAIT_BACKSTOP_MS` = 250 ms with lost-wake counting (three
+misses degrade new pacers to the 5 ms cadence). Measured on KVM Chrome (16/4/16
+vCPU): `loaderd: staging polls=32 pending_polls=0` - two POLLs per exec, none
+empty. Not converted: `begin_work` capacity-busy retry, vfsd storage wait,
+syscalld file-map worker wait, procd inheritance wait, vfsd worker 1 ms futex
+backstop. Unverified: behavior when vfsd restarts mid-job (grant is per service,
+so it should survive; not exercised), and 8 vCPU.
+
+## Ring 3 Phase 3 first edge: notify grant (2026-11-30)
+
+Implemented: `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW` (owner names a *service*
+whose owner may notify its endpoint), `rustos_svc_runtime::completion_wait`
+(32-slot pool of private wait endpoints), vfsd notifies the requester's endpoint
+after publishing a snapshot job's terminal state, loader request ABI v6
+(`completion_endpoint`), loader client and loaderd `snapshot_client::open` wait
+on the pool instead of sleeping. Verified: unit tests, `cargo xtask check`,
+KVM Chrome boots 4 vCPU x1 and 16 vCPU x12 (vfsd logs `snapshot completion
+notify first ok`); `cargo test -p rootd` needs `--features rootd/host-test` (without it the binary
+runs its freestanding entry and SIGSEGVs; I first mis-recorded this as breakage).
+
+Update: empty polls on the loader path are now zero (see the next entry). Earlier
+state: the client kept a 5 ms cadence. One 16 vCPU boot (1 of 13) failed
+early: netd could not map `libc.so.6` after pid 22 logged `mm-broker-refused
+arg1=0xe` (EFAULT) and `library-bind-mismatch`; not reproduced in 12 more
+boots and no link to this change was found, so it is unattributed (log:
+scratchpad `runs/p02dc1.txt`). Next edge: typed "next event" in the pending
+reply and loaderd notifying the client on its own stage changes.
+
+## Ring 3 redesign status (2026-11-29, branch ring3/phase-k-receiver-claim)
+
+Done and verified (tests, `cargo xtask check`, Chrome KVM boots at 4/16 vCPU,
+0 long-blocked): Phase K1/K2 receiver claim protocol (reserve/commit/abort,
+Drop aborts, front-only fast eligibility; commit 95442874) and Phase 0/2
+occupancy counters plus requester end on storaged INFO/FLUSH/bulk write
+(commit 110a3eb7).
+
+NOT done (see `docs/ai/performance/ring3-redesign-plan.md`): K3 formal witness,
+K4 audit write-up, K5 spin bound and `monotonic_nanos` degrade, K6; Phase 0
+request-id join and vfsd/storaged counters plus the 4/8/16-vCPU matrix that
+would attribute clone EAGAIN, errno=110 and netd late replies; Phase 2
+residuals; Phases 3-7, R and 8. Phase 3 needs a decision: `notify_endpoint` is
+owner-process only, so event-driven completion needs either a cross-service
+notify-grant primitive or a long-poll design. The 223 untagged timing sites are
+unchanged. No multi-vCPU PR-gate evidence for the Phase 0/2 batch yet.
+
 ## Stranded paired receiver (2026-11-29)
 
 - Symptom: 16-vCPU Chrome stalled on a Ring 3 service (procd, once vfsd) with

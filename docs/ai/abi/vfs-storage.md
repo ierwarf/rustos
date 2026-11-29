@@ -818,8 +818,12 @@ the read-only accelerator; TmpFs has it (next section).
   without touching the device when the instant has passed, and bounds a started
   read by `min(ceiling, remaining)` (`timeouts::callee_budget_ns`), so a read
   cannot outlive the caller that wanted it. A window already in flight when its
-  requester gives up stays in flight and is reused or reaped by its own ceiling. Control operations and
-  writes retain the generic 4-KiB commercial payload. Reads additionally use
+  requester gives up stays in flight and is reused or reaped by its own ceiling.
+  INFO and FLUSH carry the same requester end in `arg3`, and the bulk write
+  carries it in `StoragedBulkWriteRequest.end_ns` (formerly `reserved0`, which
+  was required zero); storaged drops each at dequeue with `ETIMEDOUT` when the
+  instant has passed, so a write the requester abandoned never executes late.
+  Control operations and writes retain the generic 4-KiB commercial payload. Reads additionally use
   operation 12 and one dedicated exact 64-KiB response: an 80-byte fixed
   header plus at most 65,456 payload bytes. `vfsd` chooses only a
   block-aligned prefix of that payload (60 KiB for a 4-KiB logical block) and

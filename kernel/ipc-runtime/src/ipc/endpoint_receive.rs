@@ -253,18 +253,22 @@ impl EndpointNotifyWake {
 }
 
 /// Latch one coalescing notification on `endpoint` and name the receivers to
-/// wake. Only the endpoint's owning *process* may notify it: a kernel-owned or
-/// task-owned endpoint, or another process's, is `PermissionDenied`, decided
-/// under the same slot guard that latches it. The latch carries no data and
-/// grants no authority; it only ends one bounded receive early. Fixed storage
-/// keeps the slot guard allocation-free.
+/// wake. The caller must be the endpoint's owning *process*, or own a service
+/// the owner allowed with [`allow_notify_service`] (`caller_services` is the set
+/// of services the caller currently owns, judged by the caller's layer). A
+/// kernel-owned or task-owned endpoint, or an unlisted caller, is
+/// `PermissionDenied`, decided under the same slot guard that latches it. The
+/// latch carries no data and grants no authority beyond ending one bounded
+/// receive early. Fixed storage keeps the slot guard allocation-free.
 pub fn notify_endpoint(
     endpoint: KernelEndpointHandle,
-    owner_process_id: u64,
+    caller_process_id: u64,
+    caller_services: u64,
 ) -> Result<EndpointNotifyWake, IpcError> {
     ENDPOINTS
         .with_mut(endpoint.raw(), |object| {
-            if object.owner != Some(EndpointOwner::Process(owner_process_id)) {
+            let owner = object.owner == Some(EndpointOwner::Process(caller_process_id));
+            if !owner && (object.notify_services & caller_services) == 0 {
                 return Err(IpcError::PermissionDenied);
             }
             object.notified = true;
@@ -276,6 +280,35 @@ pub fn notify_endpoint(
             Ok(wake)
         })
         .ok_or(IpcError::InvalidHandle)?
+}
+
+/// Lets the process that owns `service_id` notify `endpoint`. Only the
+/// endpoint's owning process may grant, and `service_id` must fit the 64-bit
+/// set. Idempotent.
+pub fn allow_notify_service(
+    endpoint: KernelEndpointHandle,
+    owner_process_id: u64,
+    service_id: u64,
+) -> Result<(), IpcError> {
+    if service_id >= 64 {
+        return Err(IpcError::InvalidArgument);
+    }
+    ENDPOINTS
+        .with_mut(endpoint.raw(), |object| {
+            if object.owner != Some(EndpointOwner::Process(owner_process_id)) {
+                return Err(IpcError::PermissionDenied);
+            }
+            object.notify_services |= 1 << service_id;
+            Ok(())
+        })
+        .ok_or(IpcError::InvalidHandle)?
+}
+
+/// The services whose owner may notify `endpoint`; zero for a dead handle.
+pub fn notify_services(endpoint: KernelEndpointHandle) -> u64 {
+    ENDPOINTS
+        .with(endpoint.raw(), |object| object.notify_services)
+        .unwrap_or(0)
 }
 
 pub(super) fn take_fast_request_inline<const N: usize>(
@@ -296,6 +329,7 @@ pub(super) fn take_fast_request_inline<const N: usize>(
         )?;
         if received.is_some() {
             object.fast_reply = None;
+            object.settle_reservation_by_token(reply_id, true);
         }
         return Ok(received);
     }
@@ -347,7 +381,10 @@ pub(super) fn take_fast_request_inline<const N: usize>(
             }))
         })
         .ok_or(IpcError::PermissionDenied)??;
-    if received.is_some() { object.fast_reply = None; }
+    if received.is_some() {
+        object.fast_reply = None;
+        object.settle_reservation_by_token(reply_id, true);
+    }
     Ok(received)
 }
 
@@ -420,6 +457,9 @@ pub(super) fn register_receiver(
         .find(|w| w.task_id == task_id)
     {
         waiter.request_capacity = request_capacity;
+        // The receiver is polling again; any sender's claim on this entry is
+        // moot because its request is already queued where this receive looks.
+        waiter.reservation = 0;
         object.history.record(b'r', 0, task_id);
     } else {
         if !object.waiter_capacity_available() {
@@ -430,6 +470,7 @@ pub(super) fn register_receiver(
             .push_back(endpoint_priority::EndpointReceiverWaiter {
                 task_id,
                 request_capacity,
+                reservation: 0,
             });
         object.history.record(b'R', object.waiting_receivers.len().min(255) as u8, task_id);
     }

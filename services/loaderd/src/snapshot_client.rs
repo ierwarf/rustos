@@ -62,7 +62,7 @@ pub(super) struct Ticket {
     _thread_bound: core::marker::PhantomData<alloc::rc::Rc<()>>,
 }
 impl Ticket {
-    pub(super) fn begin(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDeadline) -> Result<Self, i32> {
+    pub(super) fn begin(path: &str, target_pid: u64, dirfd: u64, notify_endpoint: u64, deadline: AbsoluteDeadline) -> Result<Self, i32> {
         if path.is_empty() || path.len() > VFS_IPC_PATH_CAPACITY || path.as_bytes().contains(&0) { return Err(EINVAL); }
         let endpoint = rustos_svc_runtime::ipc::lookup_service_endpoint(IPC_SERVICE_VFSD);
         if endpoint < 0 { return Err((-endpoint) as i32); }
@@ -70,7 +70,8 @@ impl Ticket {
         if pid <= 0 || tid <= 0 { return Err(EACCES); }
         let mut request = VfsExecutableSnapshotRequest { requester_pid: pid as u64, requester_tid: tid as u64,
             target_pid, dirfd, max_bytes: VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
-            path_len: path.len() as u32, deadline_ns: deadline.end_ns(), ..VfsExecutableSnapshotRequest::default() };
+            path_len: path.len() as u32, deadline_ns: deadline.end_ns(), notify_endpoint,
+            ..VfsExecutableSnapshotRequest::default() };
         request.path[..path.len()].copy_from_slice(path.as_bytes());
         let reply = rpc(endpoint as u64, &request, deadline)?;
         let id = match validate_response(&reply.response, request.op, 0, reply.count)? {
@@ -113,17 +114,32 @@ impl Ticket {
     pub(super) fn progress(&self) -> (u64, u64) { (self.completed, self.total) }
 }
 pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDeadline) -> Result<ImmutableFileSnapshot, i32> {
-    let mut ticket = Ticket::begin(path, target_pid, dirfd, deadline)?;
+    // vfsd notifies the pacer's endpoint when the job ends: park for that, then
+    // read once. Without a wake the loop keeps its fixed cadence.
+    let mut pacer = rustos_svc_runtime::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
+    let mut ticket = Ticket::begin(path, target_pid, dirfd, pacer.endpoint(), deadline)?;
     loop {
-        match ticket.poll()? {
+        if pacer.event_driven() {
+            let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
+                .ok_or(ETIMEDOUT)?;
+            let remaining_ms = remaining / NANOS_PER_MILLI;
+            if remaining_ms == 0 { return Err(ETIMEDOUT); }
+            pacer.wait_event(remaining_ms);
+        }
+        let polled = ticket.poll()?;
+        pacer.observe(matches!(polled, Poll::Ready(_)));
+        match polled {
             Poll::Ready(snapshot) => return Ok(snapshot),
             Poll::Pending => {
-                const POLL_BACKOFF_MS: u64 = 5;
-                let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
-                    .ok_or(ETIMEDOUT)?;
-                let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
-                if delay_ms == 0 { return Err(ETIMEDOUT); }
-                rustos_svc_runtime::syscall::sleep_millis(delay_ms);
+                if !pacer.event_driven() {
+                    // timing(backoff): re-read cadence used only when no completion wake is available
+                    const POLL_BACKOFF_MS: u64 = 5;
+                    let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())
+                        .ok_or(ETIMEDOUT)?;
+                    let delay_ms = (remaining / NANOS_PER_MILLI).min(POLL_BACKOFF_MS);
+                    if delay_ms == 0 { return Err(ETIMEDOUT); }
+                    pacer.sleep_poll(delay_ms);
+                }
             }
         }
     }

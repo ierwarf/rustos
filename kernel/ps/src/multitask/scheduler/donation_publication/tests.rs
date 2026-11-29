@@ -335,7 +335,7 @@ fn actual_queued_receive_moves_original_reply_funding_from_wake_candidate_to_con
         assert!(!ipc::add_endpoint_receiver_waiter_with_capacity(endpoint, ID + 1, 16).unwrap());
         let (reply, candidate) = endpoint::enqueue_call_with_handles_priority_and_custody(
             endpoint, ID, &[0xa7; 16], &[], ipc::EndpointCallPriority::System, custody).unwrap();
-        assert_eq!(candidate, Some(ID + 1));
+        assert_eq!(candidate.as_ref().map(|claim| claim.task_id()), Some(ID + 1));
         assert!(donation_ledger::attach(reply.raw(), IpcReply, ID));
         // The SAME real sender-side bind also occurs before a fallible wake.
         // A sibling may actually dequeue before that selected waiter resumes.

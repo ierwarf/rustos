@@ -24,6 +24,8 @@
 
 use x86_64::instructions::interrupts;
 
+pub use crate::multitask::scheduler::wake_publication::ReceiveWait;
+
 use super::super::{deferred_wake, scheduler};
 
 /// Arms a race-free block on the current task; must be paired with
@@ -79,9 +81,9 @@ pub fn cancel_block_current_task() -> bool {
 }
 
 /// Whether a receiver whose call wake was refused still waits on `endpoint`.
-/// Observation only; see `wake_publication::receive_phase_on_endpoint`.
-pub fn endpoint_receiver_still_waiting(task_id: u64, endpoint: u64) -> bool {
-    scheduler::wake_publication::receive_phase_on_endpoint(task_id, endpoint)
+/// Observation only; see `wake_publication::receive_wait_on_endpoint`.
+pub fn endpoint_receive_wait(task_id: u64, endpoint: u64) -> ReceiveWait {
+    scheduler::wake_publication::receive_wait_on_endpoint(task_id, endpoint)
 }
 
 /// Stall diagnostics only; see `wake_publication::receiver_wait_snapshot`.

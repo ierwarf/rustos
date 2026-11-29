@@ -6,7 +6,7 @@ pub use crate::ipc::{
     FastEndpointRollback, FastReplyCompletion, IPC_FAST_INLINE_BYTES, IPC_FAST_MAX_BYTES,
     IPC_QUEUED_INLINE_BYTES, IpcError, KernelEndpointHandle, KernelReplyHandle,
     KernelSharedRegionHandle, KernelSharedRegionMappingHold, KernelTransferTicket,
-    KernelTransferredHandle, PreparedReplyHandleBindError, ProcessIdentity, ReplyCompletion,
+    KernelTransferredHandle, PreparedReplyHandleBindError, ProcessIdentity, ReceiverReservation, ReplyCompletion,
     ReplySchedulingContextCustody, ReplySchedulingContextReturn, ServiceIdentity, TransferContext,
 };
 
@@ -16,12 +16,13 @@ pub mod endpoint {
         EndpointReceivePayload, EndpointWakeSet, EnqueuedCall, FastEndpointReceived,
         FastEndpointResponseTake, FastEndpointRollback, FastReplyCompletion, IpcError,
         KernelEndpointHandle, KernelReplyHandle, KernelTransferredHandle,
-        PreparedReplyHandleBindError, ReplyCompletion, ReplySchedulingContextCustody,
-        ReplySchedulingContextReturn, receive_or_wait, receive_or_wait_inline,
+        PreparedReplyHandleBindError, ReceiverReservation, ReplyCompletion,
+        ReplySchedulingContextCustody, ReplySchedulingContextReturn, receive_or_wait, receive_or_wait_inline,
         receive_or_wait_inline_payload,
     };
     pub use crate::ipc::{
-        EndpointNotifyWake, notify_endpoint, receive_or_wait_notifiable_inline_payload,
+        EndpointNotifyWake, allow_notify_service, notify_endpoint, notify_services,
+        receive_or_wait_notifiable_inline_payload,
     };
 
     pub fn create_for_task(owner_task_id: u64) -> Result<KernelEndpointHandle, IpcError> {
@@ -57,7 +58,7 @@ pub mod endpoint {
         endpoint: KernelEndpointHandle,
         caller_task_id: u64,
         request: &[u8],
-    ) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+    ) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
         crate::ipc::enqueue_endpoint_call(endpoint, caller_task_id, request)
     }
 
@@ -68,7 +69,7 @@ pub mod endpoint {
         attached_handles: &[KernelTransferredHandle],
         priority: EndpointCallPriority,
         scheduling_context: ReplySchedulingContextCustody,
-    ) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+    ) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
         crate::ipc::enqueue_endpoint_call_with_handles_priority_and_custody(
             endpoint,
             caller_task_id,
@@ -87,7 +88,7 @@ pub mod endpoint {
         priority: EndpointCallPriority,
         scheduling_context: ReplySchedulingContextCustody,
         kmem_group: Option<usize>,
-    ) -> Result<(KernelReplyHandle, Option<u64>), IpcError> {
+    ) -> Result<(KernelReplyHandle, Option<ReceiverReservation>), IpcError> {
         crate::ipc::enqueue_endpoint_call_with_handles_priority_custody_in_group(
             endpoint,
             caller_task_id,
@@ -371,15 +372,6 @@ pub mod endpoint {
         crate::ipc::remove_endpoint_waiter_for_task(endpoint, task_id)
     }
 
-    /// Republishes a receiver popped by a call whose wake was refused; see
-    /// `crate::ipc::restore_endpoint_receiver_waiter`.
-    pub fn restore_receiver_waiter(
-        endpoint: KernelEndpointHandle,
-        task_id: u64,
-    ) -> Result<bool, IpcError> {
-        crate::ipc::restore_endpoint_receiver_waiter(endpoint, task_id)
-    }
-
     pub fn fail_owned_by_task(task_id: u64, err: IpcError) -> EndpointWakeSet {
         crate::ipc::fail_endpoints_owned_by_task(task_id, err)
     }
@@ -442,7 +434,6 @@ pub use endpoint::{
     recv_with_sender_and_limits as recv_endpoint_with_sender_and_limits,
     remove_waiter_for_task as remove_endpoint_waiter_for_task,
     remove_waiters_for_task as remove_endpoint_waiters_for_task,
-    restore_receiver_waiter as restore_endpoint_receiver_waiter,
     reply_custody_returned as endpoint_reply_custody_returned,
     reply_for_process_with_custody as complete_endpoint_reply_for_process_with_custody,
     reply_payload_for_process_with_custody as complete_endpoint_reply_payload_for_process_with_custody,

@@ -12,7 +12,7 @@ use rustos_user_abi::syscall::{
     SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER, SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER,
     ProductExecutableSnapshotEvidence, RustosIpcValidateServiceOwnerArgs, SYS_RUSTOS_DEBUG_PRINT,
     SYS_RUSTOS_IPC_CALL, SYS_RUSTOS_IPC_CALL_BOUNDED, SYS_RUSTOS_IPC_ENDPOINT_CREATE,
-    SYS_RUSTOS_IPC_ENDPOINT_NOTIFY,
+    SYS_RUSTOS_IPC_ENDPOINT_NOTIFY, SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW,
     SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, SYS_RUSTOS_IPC_RECV_WITH_SENDER,
     SYS_RUSTOS_IPC_REGISTER_LINUX_SYSCALL_ENDPOINT, SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT,
     SYS_RUSTOS_IPC_REPLY, SYS_RUSTOS_IPC_REPLY_RECV_WITH_SENDER,
@@ -143,6 +143,15 @@ pub fn validate_service_owner(service_id: u64, sender_pid: u64) -> i64 {
 #[inline]
 pub fn notify_endpoint(endpoint: u64) -> i64 {
     unsafe { syscall1(SYS_RUSTOS_IPC_ENDPOINT_NOTIFY, endpoint) }
+}
+
+/// Lets the process that owns `service_id` notify `endpoint` (which the caller
+/// owns), so a provider can complete a client's wait without being called.
+/// Idempotent; `-EPERM` when the caller does not own `endpoint`, `-EINVAL` for a
+/// dead handle or an out-of-range service id.
+#[inline]
+pub fn allow_notify_service(endpoint: u64, service_id: u64) -> i64 {
+    unsafe { syscall2(SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW, endpoint, service_id) }
 }
 
 /// # Safety

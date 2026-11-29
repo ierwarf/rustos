@@ -102,7 +102,8 @@ pub(super) struct BootBlockDevice {
 
 impl BootBlockDevice {
     pub(super) fn open() -> Result<Self, i32> {
-        let request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO);
+        let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO);
+        request.arg3 = stamped_end_ns(request.header.subject_tid);
         let response = call_storaged(&request)?;
         if response.status != 0
             || response.value0 == 0
@@ -301,6 +302,7 @@ impl BlockDevice for BootBlockDevice {
         }
         let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH);
         request.arg0 = self.generation;
+        request.arg3 = stamped_end_ns(request.header.subject_tid);
         let response = call_storaged(&request)
             .map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
         if response.status != 0
@@ -318,6 +320,16 @@ impl BlockDevice for BootBlockDevice {
         }
         Ok(())
     }
+}
+
+/// The instant a storaged call made now by thread `tid` stops waiting: the
+/// serving operation's end when it records one, capped by the call limit.
+fn stamped_end_ns(tid: u64) -> u64 {
+    rustos_user_abi::timeouts::caller_wait_end_ns(
+        rustos_svc_runtime::syscall::monotonic_nanos(),
+        super::operation_end::current(tid),
+        rustos_user_abi::timeouts::VFS_STORAGED_CALL_LIMIT_MS * 1_000_000,
+    )
 }
 
 /// The calling thread's TID, or 0 when the kernel refuses it.
@@ -652,6 +664,9 @@ fn call_storaged_bulk_write(
         }
     })?;
     let base = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK);
+    // The instant this call stops waiting; storaged refuses to start the write
+    // after it, so an abandoned write cannot land late as an unknown outcome.
+    let write_end_ns = stamped_end_ns(base.header.subject_tid);
     let req_ptr = request_words
         .as_mut_ptr()
         .cast::<StoragedBulkWriteRequest>();
@@ -667,7 +682,7 @@ fn call_storaged_bulk_write(
         (*req_ptr).generation = generation;
         (*req_ptr).lba = lba;
         (*req_ptr).block_count = block_count;
-        (*req_ptr).reserved0 = 0;
+        (*req_ptr).end_ns = write_end_ns;
         core::ptr::copy_nonoverlapping(
             bytes.as_ptr(),
             core::ptr::addr_of_mut!((*req_ptr).payload).cast::<u8>(),

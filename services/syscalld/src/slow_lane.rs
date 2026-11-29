@@ -82,8 +82,13 @@ unsafe impl<J: Send, const SLOTS: usize, const STACK: usize> Sync for Lane<J, SL
 
 impl<J: 'static, const SLOTS: usize, const STACK: usize> Lane<J, SLOTS, STACK> {
     pub const fn new() -> Self {
+        Self::named("")
+    }
+
+    /// A lane whose class is reported by name once registered.
+    pub const fn named(name: &'static str) -> Self {
         Self {
-            class: ClassLimit::new(SLOTS as u32),
+            class: ClassLimit::named(name, SLOTS as u32),
             state: [const { AtomicU32::new(SLOT_FREE) }; SLOTS],
             jobs: [const { Cell(UnsafeCell::new(None)) }; SLOTS],
             stacks: [const { Stack(UnsafeCell::new([0; STACK])) }; SLOTS],
@@ -93,6 +98,11 @@ impl<J: 'static, const SLOTS: usize, const STACK: usize> Lane<J, SLOTS, STACK> {
             refused_spawn: AtomicU64::new(0),
             high_water: AtomicU32::new(0),
         }
+    }
+
+    /// The lane's admission class, for registration with the occupancy report.
+    pub fn class(&'static self) -> &'static ClassLimit {
+        &self.class
     }
 
     /// Claims capacity for one job. Never blocks.

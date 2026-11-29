@@ -92,6 +92,16 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   exactly against `SYS_RUSTOS_TASK_CAPACITY` or refuses (`EINVAL` structural,
   `EAGAIN` transient, naming the limit in its debug line); see
   [Application Job request and grant](../../architecture/job-model.md#application-job-request-and-grant).
+- Loader request ABI v6 adds `completion_endpoint`: on a begin request, an
+  endpoint the requester owns and opened to vfsd with
+  `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`. loaderd forwards it to vfsd's snapshot
+  OPEN (`VfsExecutableSnapshotRequest.notify_endpoint`) for the main image and
+  the interpreter, and vfsd notifies it when the job reaches a terminal state,
+  so the client's wait between `POLL_WORK` calls ends on completion instead of
+  after a fixed 5 ms. POLL_WORK and CANCEL_WORK carry zero. It is a hint: a
+  zero or an endpoint that did not allow vfsd leaves the poll cadence, and
+  loaderd does not check that the endpoint belongs to the sender because vfsd's
+  notify is refused unless the endpoint's own owner granted it.
 - Loader request ABI v4 requires `requester_pid` to equal the kernel-stamped
   IPC sender. Process broker ABI v3 carries that identity into deferred
   commit: ring0 binds the suspended target PID to the exact requester in a

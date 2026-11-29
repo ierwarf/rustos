@@ -151,7 +151,7 @@ mod tests {
         assert!(!ipc::add_endpoint_receiver_waiter_with_capacity(endpoint, RECEIVER, 16).unwrap());
         let (reply, candidate) = endpoint::enqueue_call_with_handles_priority_and_custody(
             endpoint, CALLER, b"request", &[], ipc::EndpointCallPriority::Ordinary, custody).unwrap();
-        assert_eq!(candidate, Some(RECEIVER));
+        assert_eq!(candidate.as_ref().map(|claim| claim.task_id()), Some(RECEIVER));
         // Still queued with admitted custody is the no-parked-receiver state:
         // the next receive serves it. Cancelling it here raced that receive
         // and killed a service launch at eight vCPUs.
