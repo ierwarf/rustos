@@ -115,6 +115,13 @@ pub fn arm_teardown_waiter(task: u64) -> bool {
     arm_waiter_slot(&TEARDOWN_WAITER, task, crate::multitask::is_user_task_alive)
 }
 
+/// Service retirement is not a buffer release: wake without advancing the
+/// reference-count epoch. The waiter revalidates its exact devmgrd lease.
+pub fn notify_teardown_owner_revoked() {
+    let task = TEARDOWN_WAITER.swap(0, Ordering::SeqCst);
+    if task != 0 { let _ = crate::multitask::wake_task(task); }
+}
+
 pub fn disarm_teardown_waiter(task: u64) {
     let _ = TEARDOWN_WAITER.compare_exchange(task, 0, Ordering::SeqCst, Ordering::SeqCst);
 }

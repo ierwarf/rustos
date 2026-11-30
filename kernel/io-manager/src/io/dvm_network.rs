@@ -292,7 +292,7 @@ fn network_interrupt(_vector: u8) {
     wake_receive_waiter();
 }
 
-fn wake_receive_waiter() {
+pub(crate) fn wake_receive_waiter() {
     let task = RX_WAITER.holder();
     if task != 0 {
         let _ = crate::multitask::wake_task(task);

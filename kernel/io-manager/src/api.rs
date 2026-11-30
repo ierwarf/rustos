@@ -322,6 +322,9 @@ pub mod network {
         crate::io::dvm_network::wait_receive(authorize)
     }
 
+    /// End a predecessor's RX park without modifying the successor's lease.
+    pub fn notify_owner_revoked() { crate::io::dvm_network::wake_receive_waiter(); }
+
     pub fn grant_dvm_transport_lease(generation: u32, authorize: impl FnOnce() -> bool) -> bool {
         crate::io::dvm_network::grant_transport_lease(generation, authorize)
     }
@@ -553,10 +556,14 @@ pub mod gpu_control {
     pub fn epoch() -> u64 { crate::io::dvm_display::gpu_wake_epoch() }
     pub fn arm(tid: u64) -> bool { crate::io::dvm_display::arm_gpu_wake(tid) }
     pub fn disarm(tid: u64) { crate::io::dvm_display::disarm_gpu_wake(tid); }
+    /// Wake the old waiter after service authority has been withdrawn.
+    pub fn notify_owner_revoked() { crate::io::dvm_display::publish_gpu_wake(); }
 }
 
 pub mod app_buffer {
     pub use crate::io::dvm_display::AppBufferTransportError;
+    /// A content-free hint; the waiter must revalidate the service lease.
+    pub fn notify_owner_revoked() { crate::io::dvm_display::notify_app_buffer_owner_revoked(); }
     /// Verified physical address of `[offset, offset+len)` in the app aperture.
     pub fn aperture_phys(offset: u64, len: u64) -> Option<u64> {
         crate::io::dvm_display::app_buffer_aperture_phys(offset, len)

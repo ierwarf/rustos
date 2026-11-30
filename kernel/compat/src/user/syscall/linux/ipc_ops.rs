@@ -462,6 +462,7 @@ pub(crate) fn cleanup_service_endpoints_for_process(process_id: u64) {
     for (service_id, epoch) in revoked_services.into_iter().zip(revoked_epochs).take(revoked_count) {
         withdraw_frame_source_owner(service_id, epoch);
         super::broker_ops::waitset_broker_ops::revoke_waitset_provider(service_id);
+        notify_service_revocation(service_id);
         if service_exit_requires_input_policy_withdrawal(service_id) {
             // The fixed DVM ring publishes a separate policy-consumer lease.
             // Service endpoint revocation must withdraw it in the same
@@ -472,6 +473,21 @@ pub(crate) fn cleanup_service_endpoints_for_process(process_id: u64) {
     }
     super::broker_ops::waitset_broker_ops::remove_waitset_waiters_for_process(process_id);
     wake_exited_service_endpoint_waiters(process_id);
+}
+
+/// A registry transition is published before its wake hints. No registry
+/// guard may be held here. A late hint is harmless to a successor: every
+/// waiter revalidates its own state and exact authority.
+fn notify_service_revocation(service_id: u64) {
+    match service_id {
+        linux_abi::IPC_SERVICE_UISERVER => kernel_io_manager::api::gpu_control::notify_owner_revoked(),
+        linux_abi::IPC_SERVICE_DEVMGRD => {
+            kernel_io_manager::api::app_buffer::notify_owner_revoked();
+            kernel_ps::api::handles::notify_teardown_owner_revoked();
+        }
+        linux_abi::IPC_SERVICE_NETD => kernel_io_manager::api::network::notify_owner_revoked(),
+        _ => {}
+    }
 }
 
 fn service_exit_requires_input_policy_withdrawal(service_id: u64) -> bool {
@@ -1106,6 +1122,7 @@ fn revoke_service_endpoint_publication(service_id: u64) -> LinuxResult<()> {
     drop(registry_mutation);
     withdraw_frame_source_owner(service_id, retired_epoch);
     super::broker_ops::waitset_broker_ops::revoke_waitset_provider(service_id);
+    notify_service_revocation(service_id);
     record_service_endpoint_milestone("ipc-service-revoke", service_id, process_id, 0);
     ipc_trace!("ipc service revoked: service={}", service_id);
     Ok(())

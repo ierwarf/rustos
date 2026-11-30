@@ -1390,7 +1390,7 @@ pub(crate) fn disarm_gpu_wake(tid: u64) {
     let _ = GPU_WAKE_TASK.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 
-fn publish_gpu_wake() {
+pub(crate) fn publish_gpu_wake() {
     let _ = GPU_WAKE_EPOCH.fetch_update(Ordering::Release, Ordering::Relaxed, |epoch| {
         Some(if epoch == i64::MAX as u64 { 1 } else { epoch + 1 })
     });
@@ -1398,6 +1398,10 @@ fn publish_gpu_wake() {
     core::sync::atomic::fence(Ordering::SeqCst);
     let tid = GPU_WAKE_TASK.load(Ordering::Acquire);
     if tid != 0 { let _ = crate::multitask::wake_task(tid); }
+}
+
+pub(crate) fn notify_app_buffer_owner_revoked() {
+    app_buffer_event::publish();
 }
 
 fn gui_dvm_control_interrupt(_vector: u8) {

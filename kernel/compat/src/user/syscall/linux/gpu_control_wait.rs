@@ -8,7 +8,10 @@ pub(super) fn wait(observed: u64, timeout_ms: u64) -> u64 {
     if !(1..=1000).contains(&timeout_ms) { return linux_errno(22); }
     let Some(pid) = multitask::current_user_process_id() else { return linux_errno(22); };
     let Some(tid) = multitask::current_task_id() else { return linux_errno(22); };
-    let authorized = || ipc_ops::process_owns_stable_live_service_endpoint(pid, IPC_SERVICE_UISERVER);
+    let Some(expected) = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_UISERVER)
+        .filter(|(owner, _)| *owner == pid) else { return linux_errno(13); };
+    // A revoke followed by a republish by the same PID is still a new lease.
+    let authorized = || ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_UISERVER) == Some(expected);
     let ticks = crate::arch::rtc::ticks_per_second().max(1).saturating_mul(timeout_ms).div_ceil(1000);
     let end = crate::arch::rtc::ticks().saturating_add(ticks.max(1));
     loop {
