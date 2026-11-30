@@ -288,8 +288,13 @@
     #[test]
     fn held_state_fails_on_any_regression_and_passes_when_clean() {
         let options = parse(&["--hold-seconds", "10"]).unwrap();
-        let mut rustos = options.expected_markers.join("\n");
-        rustos.push('\n');
+        use super::marker_tests::wayclick_frame_callback;
+        let mut rustos = options.expected_markers.iter()
+            .map(String::as_str)
+            .filter(|marker| *marker != WAYCLICK_FIRST_FRAME_MARKER)
+            .collect::<Vec<_>>()
+            .join("\n");
+        rustos.push_str(&format!("\n{}\n", wayclick_frame_callback()));
         let mut dvm = options.expected_dvm_markers.join("\n");
         dvm.push('\n');
         // Clean logs hold only when the display relay is also healthy; the

@@ -340,6 +340,9 @@ const ACPI_VFCT_IMAGE_LENGTH_OFFSET: usize = 24;
 const ACPI_VFCT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 fn rustos_marker_present(log: &str, marker: &str) -> bool {
+    if marker == WAYCLICK_FIRST_FRAME_MARKER {
+        return wayclick_first_frame_observed(log);
+    }
     log.contains(marker)
         || marker == RUSTOS_BOOT_MARKER
             && (log.contains(RUSTOS_BOOT_MILESTONE)
@@ -351,6 +354,23 @@ fn rustos_marker_present(log: &str, marker: &str) -> bool {
         || marker == RUSTOS_DVM_BLOCK_FIRST_COMPLETION_MARKER
             && log.contains(RUSTOS_DVM_BLOCK_FIRST_COMPLETION_MILESTONE)
         || marker == RUSTOS_DVM_BLOCK_E2E_MARKER && log.contains(RUSTOS_DVM_BLOCK_E2E_MILESTONE)
+}
+
+/// The guest kernel checks the reporting executable and stamps its source.
+/// Neither the application's debug text nor a separate launch log is needed.
+fn wayclick_first_frame_observed(log: &str) -> bool {
+    use rustos_user_abi::syscall::PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE;
+
+    log.lines().enumerate().any(|(index, line)| {
+        line.contains(" name=product-first-frame ")
+            && parse_verified_milestone_frame(line, index + 1).is_some_and(|frame| {
+                frame.category == "compat"
+                    && frame.event == "product-first-frame"
+                    && (frame.event_arg0, frame.event_arg1) == (0, PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE)
+                    && frame.process_id == frame.thread_id
+                    && frame.process_id.is_some_and(|pid| pid != 0)
+            })
+    })
 }
 
 const MILESTONE_FRAME_PREFIX: &str = "milestone-begin v=1 ";
@@ -822,6 +842,38 @@ fn smp_ring3_qualification_is_complete(log: &str, workers: u8) -> bool {
 #[cfg(test)]
 mod marker_tests {
     use super::*;
+
+    use rustos_user_abi::syscall::PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE;
+
+    fn frame_callback(pid: u64, tid: u64, source: u64) -> String {
+        let outer = format!("seq=253 ts_us=1412109 tick=1446 lvl=info cat=compat mod=nucleus_core::debug line=0 pid={pid} tid={tid}");
+        let inner = format!("milestone-begin v=1 output_seq=253 seq=375 ts_us=1412109 tick=1446 cat=compat name=product-first-frame arg0=0x0 arg1=0x{source:x} pid={pid} tid={tid} dropped=5 discarded_bytes=355711");
+        format!("{outer} msg=\"{inner} checksum={:016x} milestone-end\"", milestone_frame_checksum(inner.as_bytes()))
+    }
+
+    pub(super) fn wayclick_frame_callback() -> String {
+        frame_callback(203, 203, PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE)
+    }
+
+    #[test]
+    fn wayclick_readiness_accepts_a_verified_callback_without_either_debug_line() {
+        let log = format!("{}\r\n", wayclick_frame_callback());
+        assert!(rustos_marker_present(&log, WAYCLICK_FIRST_FRAME_MARKER));
+    }
+
+    #[test]
+    fn wayclick_readiness_rejects_unbound_or_lossy_evidence() {
+        for log in [
+            WAYCLICK_FIRST_FRAME_MARKER.to_owned(),
+            frame_callback(203, 203, 0),
+            frame_callback(203, 209, PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE),
+            frame_callback(0, 0, PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE),
+            wayclick_frame_callback().replace("arg0=0x0", "arg0=0x1"),
+            format!("user-debug payload={}\\n", wayclick_frame_callback()),
+        ] {
+            assert!(!rustos_marker_present(&log, WAYCLICK_FIRST_FRAME_MARKER), "{log}");
+        }
+    }
 
     #[test]
     fn storage_acceptance_accepts_the_reliable_kernel_milestones() {

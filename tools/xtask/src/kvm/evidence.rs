@@ -830,7 +830,7 @@ fn interactive_display_ready(layout: &KvmLayout, rustos_log: &str, dvm_log: &str
         && dvm_display_relay_ready(dvm_log, false, layout.display_geometry)
         && surface_ready
         && block_ready
-        && rustos_log.contains(WAYCLICK_FIRST_FRAME_MARKER)
+        && rustos_marker_present(rustos_log, WAYCLICK_FIRST_FRAME_MARKER)
 }
 
 fn validate_interactive_session(layout: &KvmLayout, pointer_observed: bool) -> Result<()> {
@@ -860,7 +860,7 @@ fn validate_interactive_session(layout: &KvmLayout, pointer_observed: bool) -> R
     {
         bail!("interactive KVM DVM acceptance lacks the exact block transport readiness contract");
     }
-    if !rustos_log.contains(WAYCLICK_FIRST_FRAME_MARKER) {
+    if !rustos_marker_present(&rustos_log, WAYCLICK_FIRST_FRAME_MARKER) {
         bail!("interactive KVM DVM acceptance lacks a presented WayClick first frame");
     }
     verify_dvm_block_ready(layout)?;

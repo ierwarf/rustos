@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rustos_user_abi::syscall::{
     product_executable_snapshot_evidence_shape_valid,
     ProductExecutableSnapshotEvidence as ProductSnapshotEvidenceWire,
-    PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED,
+    PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE, PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED,
 };
 
 const SECONDARY_LINUX_SYSCALL_DEBUG_LIMIT: usize = 64;
@@ -108,6 +108,13 @@ fn product_milestone_name(milestone: u64) -> Option<(&'static str, bool)> {
     }
 }
 
+fn first_frame_source(exec_path: &str, process_id: u64, thread_id: u64) -> Option<u64> {
+    (process_id != 0
+        && thread_id == process_id
+        && matches!(exec_path, "/apps/wayclick/wayclick.elf" | "apps/wayclick/wayclick.elf"))
+        .then_some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE)
+}
+
 pub(super) fn syscall_linux_rustos_product_milestone(milestone: u64, arg0: u64, arg1: u64) -> u64 {
     linux_unit_result((|| {
         let (name, requires_nonzero_arg0) = product_milestone_name(milestone).ok_or(LINUX_EINVAL)?;
@@ -123,7 +130,17 @@ pub(super) fn syscall_linux_rustos_product_milestone(milestone: u64, arg0: u64, 
                 | linux_abi::PRODUCT_MILESTONE_SMP_QUALIFICATION_COMPLETE
                 | linux_abi::PRODUCT_MILESTONE_HECS_REGISTERS
         );
-        let recorded_arg1 = if qualification_phase {
+        let recorded_arg1 = if milestone == linux_abi::PRODUCT_MILESTONE_FIRST_FRAME {
+            if (arg0, arg1) != (0, 0) {
+                return Err(LINUX_EINVAL);
+            }
+            let process_id = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
+            multitask::with_current_user_process_state(|thread_id, _, state| {
+                first_frame_source(state.exec_path(), process_id, thread_id)
+            })
+            .flatten()
+            .ok_or(LINUX_EPERM)?
+        } else if qualification_phase {
             admit_smp_qualification_milestone(milestone, arg0, arg1, current_cpu)?
         } else {
             arg1
@@ -208,6 +225,16 @@ mod product_milestone_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn first_frame_evidence_is_owned_by_the_exact_wayclick_main_thread() {
+        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
+        assert_eq!(first_frame_source("apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
+        assert_eq!(first_frame_source("/tmp/wayclick.elf", 203, 203), None);
+        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf.other", 203, 203), None);
+        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf", 203, 204), None);
+        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf", 0, 0), None);
+    }
 
     #[test]
     fn product_milestones_are_a_closed_fixed_name_vocabulary() {

@@ -15,6 +15,8 @@
 //!
 //! Contract: `docs/ai/ui-startup-readiness.md`.
 
+use super::{WAYCLICK_FIRST_FRAME_MARKER, wayclick_first_frame_observed};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UiReadinessState {
     Starting,
@@ -204,7 +206,7 @@ const BOOT_STAGES: &[BootStage] = &[
         "loaderd: spawn done exec=/apps/wayclick/wayclick.elf",
     ),
     stage("wayclick-running", "wayclick: main enter"),
-    stage("wayclick-first-frame", "wayclick: first frame presented"),
+    stage("wayclick-first-frame", WAYCLICK_FIRST_FRAME_MARKER),
 ];
 
 /// Where a boot stopped: the last stage that was reached and the first required
@@ -219,8 +221,14 @@ pub(super) struct BootProgress {
 pub(super) fn boot_progress(log: &str) -> BootProgress {
     let mut last_reached = None;
     let mut first_missing = None;
+    let first_frame = wayclick_first_frame_observed(log);
     for stage in BOOT_STAGES {
-        if log.contains(stage.marker) {
+        let reached = match stage.name {
+            "wayclick-first-frame" => first_frame,
+            "wayclick-spawned" | "wayclick-running" => first_frame || log.contains(stage.marker),
+            _ => log.contains(stage.marker),
+        };
+        if reached {
             last_reached = Some(stage.name);
         } else if !stage.optional && first_missing.is_none() {
             first_missing = Some(stage.name);

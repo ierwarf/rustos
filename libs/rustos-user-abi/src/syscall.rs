@@ -314,7 +314,11 @@ pub const PRODUCT_MILESTONE_ROOT_CORE_READY: u64 = 1;
 pub const PRODUCT_MILESTONE_DISPLAY_READY: u64 = 2;
 pub const PRODUCT_MILESTONE_STORAGE_READY: u64 = 3;
 pub const PRODUCT_MILESTONE_EXECUTABLE_SNAPSHOT_SEALED: u64 = 4;
+/// WayClick's first frame callback. The caller supplies zero for both arguments.
 pub const PRODUCT_MILESTONE_FIRST_FRAME: u64 = 5;
+/// Evidence `arg1` emitted by the kernel only after binding to the live WayClick
+/// main thread's executable. This value is not accepted as an input argument.
+pub const PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE: u64 = 1;
 /// A sealed executable read from the immutable signed bootstrap image. This
 /// never proves that the live DVM storage provider supplied the executable.
 pub const PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED: u64 = 11;

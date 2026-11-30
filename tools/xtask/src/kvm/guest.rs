@@ -1339,7 +1339,7 @@ fn wait_for_rustos_reboot_recovery(
                 && rustos_marker_present(&rustos_log, RUSTOS_DVM_BLOCK_E2E_MARKER));
         let desktop_ready = !options.gui_dvm_surfaces
             || !options.dvm_block_shmem
-            || rustos_log.contains(WAYCLICK_FIRST_FRAME_MARKER);
+            || rustos_marker_present(&rustos_log, WAYCLICK_FIRST_FRAME_MARKER);
         let dvm_ready = options
             .expected_dvm_markers
             .iter()
