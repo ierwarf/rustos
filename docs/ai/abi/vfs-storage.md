@@ -528,7 +528,13 @@ the read-only accelerator; TmpFs has it (next section).
 - Invariant: a ready bit is published only when the mount was admitted against
   exactly the generation storaged currently proves; a new generation, a revoke
   and a same-generation recovery each drop the old volume mounts first. The
-  epoch advances only when the verdict changes. A wake is never the verdict.
+  wire epoch advances only when the verdict changes. A wake is never the verdict.
+  The client assigns a local change token to the provider endpoint and wire
+  snapshot; an observed loss or replacement cannot reuse an earlier token.
+  The kernel latches publication and withdrawal of the opted-in service after
+  committing the registry change, including explicit revoke and process exit.
+  Consumers re-enrol and authenticate the provider; the 5-second audit is a
+  lost-wake backstop, not the restart detection path.
 - Producer: vfsd's `volume_watch` thread, from storaged's authenticated
   readiness subscription (see Storage Surface). Consumers: uiserver
   (`boot_volume`), runtimed (`volume_ready`).

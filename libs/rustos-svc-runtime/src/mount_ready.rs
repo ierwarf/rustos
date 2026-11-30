@@ -1,7 +1,8 @@
 //! Client of vfsd's per-mount ready snapshot (boot-volume readiness edge).
 //!
 //! - **Owner:** each consumer thread owns one [`Watch`]; nothing here is
-//!   shared between threads. vfsd owns the snapshot and its epoch.
+//!   shared between threads. vfsd owns the wire snapshot and its epoch; the
+//!   client assigns a local change token across provider incarnations.
 //! - **Boundary:** the notification is a content-free latch on a private
 //!   endpoint. The only data and the only authority is the reply of
 //!   `COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH` on the authenticated vfsd
@@ -10,7 +11,9 @@
 //!   the snapshot -> park on the latch -> enrol again. Because enrolment
 //!   precedes every check and the latch survives until a receive consumes it,
 //!   a transition at any point between enrol and park either shows in the
-//!   sample or leaves the latch set; it cannot be lost.
+//!   sample or leaves the latch set; it cannot be lost. The kernel also
+//!   latches publication/revocation of the opted-in vfsd service, so restart
+//!   recovery does not wait for the audit.
 //! - **Failure:** a refused enrolment is returned; the caller owns the
 //!   backoff for that real error. The park is bounded by the caller's deadline
 //!   and by [`AUDIT_PARK_MS`], a liveness audit that re-enrols (this re-arms a
@@ -46,7 +49,8 @@ pub const AUDIT_PARK_MS: u64 = 5_000;
 /// One published per-mount ready state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Snapshot {
-    /// Advances on every vfsd publication that changes the state.
+    /// Change token in this source's lifetime. Production endpoints translate
+    /// wire epochs so a replacement provider cannot reuse an old token.
     pub epoch: u64,
     flags: u64,
     /// The mount generation the flags were validated against.
@@ -139,6 +143,8 @@ impl<S: Source> Watch<S> {
 /// The production source: a private notify endpoint enrolled with vfsd.
 pub struct Endpoint {
     endpoint: u64,
+    last: Option<(u64, Snapshot)>,
+    epoch: u64,
 }
 
 impl Endpoint {
@@ -153,7 +159,19 @@ impl Endpoint {
         if allowed < 0 {
             return Err((-allowed) as i32);
         }
-        Ok(Self { endpoint })
+        Ok(Self { endpoint, last: None, epoch: 0 })
+    }
+
+    /// Translate provider-local epochs into a watch-local token. A provider
+    /// replacement or an observed loss of the feed must be a distinct edge.
+    fn observe(&mut self, provider: u64, snapshot: Snapshot) -> Result<Snapshot, i32> {
+        let observation = (provider, snapshot);
+        if self.last != Some(observation) {
+            // runtimed reserves two low bits when publishing this token.
+            self.epoch = self.epoch.checked_add(1).filter(|epoch| *epoch <= u64::MAX >> 2).ok_or(75)?;
+            self.last = Some(observation);
+        }
+        Ok(Snapshot { epoch: self.epoch, ..snapshot })
     }
 
     /// The latch endpoint, for tests and diagnostics.
@@ -177,8 +195,8 @@ fn decode(request: &CommercialMaxProtocolRequest, response: &CommercialMaxProtoc
     Ok(Snapshot::new(response.value0, response.value1, u64::from_le_bytes(generation)))
 }
 
-impl Source for Endpoint {
-    fn enrol(&mut self) -> Result<Snapshot, i32> {
+impl Endpoint {
+    fn enrol_remote(&self) -> Result<(u64, Snapshot), i32> {
         let vfsd = ipc::lookup_service_endpoint(IPC_SERVICE_VFSD);
         if vfsd <= 0 {
             return Err(if vfsd < 0 { (-vfsd) as i32 } else { EAGAIN });
@@ -213,7 +231,24 @@ impl Source for Endpoint {
         if got as usize != size_of::<CommercialMaxProtocolResponse>() {
             return Err(EPROTO);
         }
-        decode(&request, &response)
+        let snapshot = decode(&request, &response)?;
+        // Do not publish a reply from an endpoint replaced during the RPC.
+        if ipc::lookup_service_endpoint(IPC_SERVICE_VFSD) != vfsd {
+            return Err(EAGAIN);
+        }
+        Ok((vfsd as u64, snapshot))
+    }
+}
+
+impl Source for Endpoint {
+    fn enrol(&mut self) -> Result<Snapshot, i32> {
+        match self.enrol_remote() {
+            Ok((provider, snapshot)) => self.observe(provider, snapshot),
+            Err(errno) => {
+                self.last = None;
+                Err(errno)
+            }
+        }
     }
 
     fn park(&mut self, timeout_ms: u64) {
@@ -321,6 +356,18 @@ mod tests {
         let mut watch = Watch::new(fake);
         assert_eq!(watch.wait_root_ready(1_000_000_000), Err(WaitError::Errno(13)));
         assert!(watch.source.parks.is_empty());
+    }
+
+    #[test]
+    fn provider_replacement_and_feed_loss_do_not_alias_wire_epochs() {
+        let mut source = Endpoint { endpoint: 0, last: None, epoch: 0 };
+        let wire = Snapshot::new(2, VFS_MOUNT_READY_ROOT, 1);
+        let first = source.observe(100, wire).unwrap();
+        assert_eq!(source.observe(100, wire).unwrap(), first);
+        let replacement = source.observe(101, wire).unwrap();
+        assert_ne!(replacement.epoch, first.epoch);
+        source.last = None;
+        assert_ne!(source.observe(101, wire).unwrap().epoch, replacement.epoch);
     }
 
     #[test]

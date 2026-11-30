@@ -121,8 +121,8 @@ pub(crate) fn start(wake: crate::wake::Wake) {
     let spawned = std::thread::Builder::new()
         .name("runtimed-volume-ready".into())
         .spawn(move || {
-            let mut watch = match Endpoint::new() {
-                Ok(endpoint) => Watch::new(endpoint),
+            let endpoint = match Endpoint::new() {
+                Ok(endpoint) => endpoint,
                 Err(errno) => {
                     crate::boot_line(&format!(
                         "runtimed: boot-volume readiness feed unavailable errno={errno}"
@@ -130,6 +130,8 @@ pub(crate) fn start(wake: crate::wake::Wake) {
                     return;
                 }
             };
+            let latch = endpoint.endpoint();
+            let mut watch = Watch::new(endpoint);
             let mut last_epoch = None;
             let mut reported_loss = false;
             run(
@@ -145,6 +147,7 @@ pub(crate) fn start(wake: crate::wake::Wake) {
                             }
                         }
                         None => {
+                            last_epoch = None;
                             if !std::mem::replace(&mut reported_loss, true) {
                                 crate::boot_line(
                                     "runtimed: boot-volume readiness feed lost; launch retries use their failure backoff",
@@ -155,8 +158,9 @@ pub(crate) fn start(wake: crate::wake::Wake) {
                     }
                     ControlFlow::Continue(())
                 },
-                // timing(backoff): see ENROL_RETRY_INITIAL_MS
-                |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+                // timing(backoff): failed enrolment only; service publication
+                // can end the backoff immediately through the existing latch.
+                |ms| rustos_svc_runtime::ipc::park_on_notify(latch, ms),
             );
         });
     if spawned.is_err() {
@@ -231,7 +235,8 @@ mod tests {
     #[test]
     fn production_part_has_no_readiness_timer() {
         let production = include_str!("volume_ready.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
-        // The only sleep is the failure pause closure.
-        assert_eq!(production.matches("thread::sleep").count(), 1);
+        // Recovery backoff is interruptible by provider publication as well.
+        assert!(!production.contains("thread::sleep"));
+        assert!(production.contains("park_on_notify(latch, ms)"));
     }
 }
