@@ -135,6 +135,18 @@ impl<S: Source> Watch<S> {
         }
     }
 
+    /// Park on the already-owned latch while recovering from a failed enrolment.
+    /// Service publication and revocation can wake this even without a vfsd
+    /// subscription; the audit covers failures without a lifecycle edge.
+    pub fn park_recovery(&mut self, deadline_ns: u64) -> Result<(), WaitError> {
+        let remaining_ns = deadline_ns.saturating_sub(self.source.now_ns());
+        if remaining_ns == 0 {
+            return Err(WaitError::Deadline);
+        }
+        self.source.park(remaining_ns.div_ceil(1_000_000).min(AUDIT_PARK_MS));
+        Ok(())
+    }
+
     pub fn now_ns(&self) -> u64 {
         self.source.now_ns()
     }
@@ -225,18 +237,19 @@ impl Endpoint {
                 IPC_BOOT_CONTROL_HARD_LIMIT_MS,
             )
         };
+        // Classify a replacement during the RPC before interpreting its result.
+        // In particular, a stale endpoint can fail with an otherwise terminal
+        // errno. Never hide that errno if the same provider remains published.
+        if ipc::lookup_service_endpoint(IPC_SERVICE_VFSD) != vfsd {
+            return Err(EAGAIN);
+        }
         if got < 0 {
             return Err((-got) as i32);
         }
         if got as usize != size_of::<CommercialMaxProtocolResponse>() {
             return Err(EPROTO);
         }
-        let snapshot = decode(&request, &response)?;
-        // Do not publish a reply from an endpoint replaced during the RPC.
-        if ipc::lookup_service_endpoint(IPC_SERVICE_VFSD) != vfsd {
-            return Err(EAGAIN);
-        }
-        Ok((vfsd as u64, snapshot))
+        Ok((vfsd as u64, decode(&request, &response)?))
     }
 }
 
