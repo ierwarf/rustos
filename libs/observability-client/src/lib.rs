@@ -73,7 +73,7 @@ pub fn debug_bytes(bytes: &[u8]) {
         },
         // timing(hardware): the debug console refused the write (EAGAIN, its
         // transmit buffer is full) and has no space-available event; retry, at most
-        // 64 times per line (about 60 ms), then fall back to stderr.
+        // 64 actual refusals per line (about 60 ms), then fall back to stderr.
         {
             // timing(backoff): the sink drains at serial speed, so a bare yield
             // returns before space exists; 4 yields, then 1 ms sleeps.
@@ -101,19 +101,18 @@ fn write_debug_bytes_with(
     mut yield_now: impl FnMut(),
 ) -> usize {
     let mut written = 0;
-    for _ in 0..64 {
-        if written == bytes.len() {
-            break;
-        }
+    let mut refusals = 0;
+    while written < bytes.len() {
         let result = write(&bytes[written..]);
         if result > 0 && result as usize <= bytes.len() - written {
             written += result as usize;
-        } else if result != -(libc::EAGAIN as i64) {
+            continue;
+        }
+        if result != -(libc::EAGAIN as i64) || refusals == 64 {
             break;
         }
-        if written != bytes.len() {
-            yield_now();
-        }
+        refusals += 1;
+        yield_now();
     }
     written
 }
@@ -153,6 +152,7 @@ mod diagnostic_tests {
             2
         );
         assert_eq!(super::write_debug_bytes_with(b"hello", |_| -11, || {}), 0);
+        assert_eq!(super::write_debug_bytes_with(&[0; 128], |_| 1, || panic!("progress does not back off")), 128);
     }
 }
 

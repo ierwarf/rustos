@@ -27,15 +27,17 @@
 static inline size_t rustos_debug_write(const void *bytes, size_t len) {
     const char *cursor = (const char *)bytes;
     size_t written = 0;
-    for (int attempt = 0; written < len && attempt < RUSTOS_DEBUG_ATTEMPTS; attempt++) {
+    int refusals = 0;
+    while (written < len) {
         long result = syscall(SYS_RUSTOS_DEBUG_PRINT, cursor + written, (unsigned long)(len - written));
         if (result > 0 && (size_t)result <= len - written) {
             written += (size_t)result;
             continue;
         }
-        if (result >= 0 || errno != EAGAIN) {
+        if (result >= 0 || errno != EAGAIN || refusals == RUSTOS_DEBUG_ATTEMPTS) {
             break;
         }
+        refusals++;
         /* timing(backoff): the debug sink is full and signals no space; at most
          * RUSTOS_DEBUG_ATTEMPTS sleeps (about 400 ms) per record. */
         struct timespec pause = { 0, RUSTOS_DEBUG_BACKOFF_NS };

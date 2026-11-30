@@ -658,20 +658,21 @@ fn write_debug_bytes_with(
     mut yield_now: impl FnMut(),
 ) -> usize {
     let mut written = 0;
-    for _ in 0..64 {
-        if written == bytes.len() {
-            break;
-        }
+    let mut refusals = 0;
+    while written < bytes.len() {
         let result = write(&bytes[written..]);
         if result > 0 && result as usize <= bytes.len() - written {
             written += result as usize;
-        } else if result != -11 {
+            continue;
+        }
+        if result != -11 || refusals == 64 {
             break;
         }
-        if written != bytes.len() {
-            // timing(backoff): the kernel console buffer was full (EAGAIN) and publishes no space notification; at most 64 retries per diagnostic line (4 yields, then 1 ms sleeps, about 60 ms), then the bytes are counted as abandoned
-            yield_now();
-        }
+        refusals += 1;
+        // timing(backoff): actual EAGAIN only, at most 64 backoffs per
+        // record (4 yields then 1 ms sleeps). Positive progress neither
+        // consumes this budget nor sleeps; the remaining byte count bounds it.
+        yield_now();
     }
     DEBUG_OUTPUT_ABANDONED_BYTES.fetch_add((bytes.len() - written) as u64, Ordering::Relaxed);
     written
@@ -728,8 +729,11 @@ mod tests {
         );
         assert_eq!(written, 5);
         assert_eq!(offsets, [5, 3, 3]);
-        assert_eq!(yields, 2);
-        assert_eq!(super::write_debug_bytes_with(b"x", |_| -11, || {}), 0);
+        assert_eq!(yields, 1);
+        let mut refusals = 0;
+        assert_eq!(super::write_debug_bytes_with(b"x", |_| -11, || refusals += 1), 0);
+        assert_eq!(refusals, 64);
+        assert_eq!(super::write_debug_bytes_with(&[0; 128], |_| 1, || panic!("progress does not back off")), 128);
         assert_eq!(
             super::write_debug_bytes_with(
                 b"x",
