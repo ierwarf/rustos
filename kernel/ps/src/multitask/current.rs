@@ -1106,6 +1106,16 @@ pub fn exit_current_user_process() -> ! {
     group_exit::exit_current()
 }
 
+// Coalesced capacity-release hint, published only after reclamation, not
+// when termination has merely started. The housekeeping task consumes it
+// outside scheduler/process-table locks and notifies opted-in clients.
+static CAPACITY_RELEASE_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn take_capacity_release_pending() -> bool {
+    CAPACITY_RELEASE_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel)
+}
+
 pub fn service_deferred_work() -> usize {
     #[cfg(not(test))]
     let group_exit = {
@@ -1152,11 +1162,11 @@ pub fn service_deferred_work() -> usize {
         retired_slot.complete();
         executor.assert_current();
     }
-    group_exit
-        + materialized_thread
-        + completed_side_effect
-        + reaped_slot
-        + process_table::reap_exited_processes()
+    let reaped_processes = process_table::reap_exited_processes();
+    if reaped_slot != 0 || reaped_processes != 0 {
+        CAPACITY_RELEASE_PENDING.store(true, core::sync::atomic::Ordering::Release);
+    }
+    group_exit + materialized_thread + completed_side_effect + reaped_slot + reaped_processes
 }
 
 fn complete_retirement_side_effects() {

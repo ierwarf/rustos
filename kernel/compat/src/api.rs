@@ -45,6 +45,12 @@ pub mod syscall {
     pub const RETIRED_TASK_CLEANUP_BUDGET: usize =
         crate::user::syscall::linux::RETIRED_TASK_CLEANUP_BUDGET;
 
+    /// Called after actual task/process reclamation, never under a PS lock.
+    /// The latch is a capacity hint; loaderd still owns grant/collection.
+    pub fn notify_application_capacity_release() {
+        crate::user::syscall::linux::ipc_ops::notify_application_capacity_release();
+    }
+
     pub fn service_retired_task_runtime_cleanup(limit: usize) -> usize {
         crate::user::syscall::linux::service_retired_task_runtime_cleanup(limit)
     }

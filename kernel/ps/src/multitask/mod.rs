@@ -93,7 +93,7 @@ pub use self::current::{
     publish_pager_vma_for_process, queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
     release_ipc_priority, reserve_ipc_call_donation,
     reserve_ipc_priority, retain_current_user_process_state, retire_current_user_task_due_to_fault,
-    revoke_pager_vma_for_process, service_deferred_work,
+    revoke_pager_vma_for_process, service_deferred_work, take_capacity_release_pending,
     set_current_linux_tls_fs_base, set_linux_task_affinity, set_next_latency_pick_hint,
     set_next_pick_hint, set_next_process_pick_hint, set_next_spawn_pick_hint,
     set_windows_current_thread_affinity, set_windows_process_affinity,

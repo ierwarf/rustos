@@ -899,6 +899,9 @@ pub(crate) fn housekeeping_once() -> usize {
 
     trace_service_phase("reap");
     work += ps_api::service_deferred_work();
+    if ps_api::take_capacity_release_pending() {
+        compat_api::syscall::notify_application_capacity_release();
+    }
     work += compat_api::pager::service_deferred_work();
     // Shared display mappings may own large contiguous frame sets. Reclaim a
     // bounded page quantum outside process/handle locks so close, exec, and

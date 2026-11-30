@@ -491,6 +491,12 @@ fn notify_service_revocation(service_id: u64) {
     notify_service_lifecycle(service_id);
 }
 
+/// Capacity was returned by the kernel reaper or a completed Job operation.
+/// The opt-in is the same loaderd notify permission; this conveys no grant.
+pub(crate) fn notify_application_capacity_release() {
+    notify_service_lifecycle(linux_abi::IPC_SERVICE_LOADERD);
+}
+
 fn notify_service_lifecycle(service_id: u64) {
     let mut woke = false;
     kernel_ipc_runtime::api::endpoint::notify_service_lifecycle(service_id, |wake| {

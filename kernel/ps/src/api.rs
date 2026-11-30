@@ -32,6 +32,7 @@ pub use crate::multitask::{
     take_deferred_fast_ipc_reply,
     complete_ipc_reply_wake_handoff_with_custody, complete_pager_fault_wake_handoff,
     complete_retired_task_cleanup, consume_pager_fault_reply, current_linux_thread_state,
+    take_capacity_release_pending,
     current_pager_charge_snapshot, current_pager_fault_install_permit, current_pager_vma_snapshot,
     current_thread_may_have_pending_signals, current_user_address_space,
     current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows,
