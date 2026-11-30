@@ -39,7 +39,11 @@ struct Ledger {
 
 impl Ledger {
     fn enroll(&mut self, pid: i32, generation: u32) -> bool {
-        self.watched.insert(pid, generation).is_none()
+        use std::collections::btree_map::Entry;
+        match self.watched.entry(pid) {
+            Entry::Vacant(slot) => { slot.insert(generation); true }
+            Entry::Occupied(_) => false,
+        }
     }
 
     fn cancel(&mut self, pid: i32) -> bool {
@@ -112,6 +116,7 @@ pub(crate) fn enroll(pid: i32) -> Result<(), i32> {
         ..RustosProcExitWatchArgs::default()
     };
     let mut ledger = ledger();
+    if ledger.watched.contains_key(&pid) { return Err(libc::EEXIST); }
     let generation = watch_call(&args)?;
     let generation = u32::try_from(generation).map_err(|_| libc::EINVAL)?;
     ledger.enroll(pid, generation);
@@ -146,6 +151,10 @@ pub(crate) fn take() -> Vec<(i32, i32)> {
         return exited;
     }
     loop {
+        // Keep the ledger and kernel TAKE serialized with enrollment/cancel.
+        // Otherwise TAKE can remove the old kernel record, a reused PID can
+        // enroll, and settlement can then discard the still-owed old record.
+        let mut ledger = ledger();
         let mut records = [RustosProcExitRecord::default(); PROC_EXIT_WATCH_TAKE_MAX as usize];
         let args = RustosProcExitWatchArgs {
             abi_version: PROC_EXIT_WATCH_ABI_VERSION,
@@ -158,7 +167,6 @@ pub(crate) fn take() -> Vec<(i32, i32)> {
             Ok(count) => usize::try_from(count).unwrap_or(0).min(records.len()),
             Err(_) => 0,
         };
-        let mut ledger = ledger();
         exited.extend(ledger.settle(&records[..count]));
         publish_outstanding(&ledger);
         drop(ledger);
@@ -174,6 +182,15 @@ mod tests {
 
     fn record(pid: u64, generation: u32, status: i32) -> RustosProcExitRecord {
         RustosProcExitRecord { pid, generation, status }
+    }
+
+    #[test]
+    fn duplicate_enrollment_preserves_the_previous_generation() {
+        let mut ledger = Ledger::default();
+        assert!(ledger.enroll(41, 7));
+        assert!(!ledger.enroll(41, 8));
+        assert_eq!(ledger.settle(&[record(41, 7, 0)]), vec![(41, 0)]);
+        assert!(ledger.enroll(41, 8));
     }
 
     #[test]

@@ -74,7 +74,10 @@ succeeds (`aperture_phys`).
    count dropped, then wakes the single registered waiter (`TEARDOWN_EPOCH`
    returns it, `WAIT_TEARDOWN` parks until it differs from the caller's
    token, `timeout_ms` 0 = unbounded). devmgrd's watcher reads the epoch
-   before queueing a reap, so a release in between ends the park at once. The
+   before queueing a reap, so a release in between ends the park at once.
+   Withdrawal of the exact devmgrd service publication wakes both mailbox
+   and teardown waiters; they refuse the retired lease after revalidation.
+   The teardown reference-count epoch is not advanced by authority changes. The
    only remaining timer is a 250 ms retry backoff after a REAP that failed or
    exhausted its budget (provider outage, scrub refused); a quiescent worker
    parks on requests and teardown events only. Reclaim also needs the

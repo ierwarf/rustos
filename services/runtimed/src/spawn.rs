@@ -354,6 +354,10 @@ fn record_spawned_launch(
     pid: i32,
     record_ack: std::sync::mpsc::SyncSender<crate::launch_worker::RecordAck>,
 ) {
+    // The old generation may have exited after the turn's reap phase but
+    // before loaderd returned a newly reused PID. Settle its terminal record
+    // before admitting the suspended successor into the PID-keyed table.
+    if state.running.contains_key(&pid) { reap_children(state); }
     let Some(in_flight) = state.launch_in_flight.as_ref() else {
         // Nothing is in flight, so this child has no owner here. Refusing it is
         // what makes the worker retire it rather than activate an orphan.
@@ -576,6 +580,7 @@ pub(super) fn spawn_tracked_process(
     }
     let desktop_file_id = entry.desktop_file_id.clone();
     let inserted_session_handle = session_handle.unwrap_or(0);
+    if state.running.contains_key(&pid) { reap_children(state); }
     if state.running.contains_key(&pid) {
         retire_failed_spawn_or_abort(pid, "duplicate-pid");
         release_failed_session(state, session_handle);
@@ -907,8 +912,11 @@ fn record_unretired_pid(pid: i32) {
 }
 
 fn retire_failed_spawn_or_abort(pid: i32, stage: &str) {
-    // The broker retires this child itself, so no exit record is owed to it.
-    exit_watch::cancel(pid);
+    // Only these stages follow successful enrollment of this child. A
+    // duplicate PID or failed enrollment must never cancel the old generation.
+    if matches!(stage, "smp-qualification-bind" | "loader-activate" | "endpoint-wait") {
+        exit_watch::cancel(pid);
+    }
     if let Err(errno) = cleanup_failed_spawn(pid, terminate_pid) {
         // A refused kill must not take the whole service down (DoS); the pid
         // is not in `running`, so keep retrying it until it is gone.
