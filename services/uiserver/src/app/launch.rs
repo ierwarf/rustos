@@ -130,9 +130,11 @@ fn report_mutation_result(action: &str, result: MutationCompletion) {
 /// Preserve the original 90-second retry window and finite submission count.
 /// Free RAM can also change without a task/Job release, and EAGAIN may be a
 /// personality transport failure, so retain a slow audit of those cases.
+// timing(expiry): overall admission retry window; never extends a transaction deadline.
 const BUDGET_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
 // timing(park): liveness audit for memory-only changes and ambiguous EAGAIN.
 const BUDGET_AUDIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+// timing(expiry): finite attempt cap even during a burst of release notifications.
 const BUDGET_RETRY_ATTEMPTS: u32 = 90;
 
 // Endpoints are process-owned and have no individual close syscall. Reuse at

@@ -51,9 +51,6 @@ services/uiserver/src/acceptance_profile.rs	literal	const WATCH_LIMIT: Duration 
 services/uiserver/src/app/bootstrap.rs	const	const SURFACE_CREATE_RETRIES: usize = 4;
 services/uiserver/src/app/bootstrap.rs	literal	const DISPLAY_RECOVERY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
 services/uiserver/src/app/bootstrap.rs	literal	const DISPLAY_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_millis(2_000);
-services/uiserver/src/app/launch.rs	const	const BUDGET_RETRY_ATTEMPTS: u32 = 90;
-services/uiserver/src/app/launch.rs	literal	const BUDGET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-services/uiserver/src/app/launch.rs	sleep	sleep(BUDGET_RETRY_INTERVAL);
 services/uiserver/src/app/mod.rs	literal	pub(crate) const CLOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 services/uiserver/src/app/mod.rs	literal	pub(crate) const CONSOLE_POLL_SLEEP: Duration = Duration::from_millis(16);
 services/uiserver/src/app/mod.rs	literal	pub(crate) const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);

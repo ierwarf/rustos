@@ -422,6 +422,32 @@ fn an_allowed_service_owner_may_notify_but_an_unlisted_one_may_not() {
 }
 
 #[test]
+fn service_lifecycle_latches_only_opted_in_live_endpoints() {
+    with_isolated_ipc_test(|| {
+        let first = create_endpoint_for_process(OWNER).unwrap();
+        let second = create_endpoint_for_process(OWNER + 1).unwrap();
+        let other = create_endpoint_for_process(OWNER + 2).unwrap();
+        allow_notify_service(first, OWNER, 2).unwrap();
+        allow_notify_service(second, OWNER + 1, 2).unwrap();
+        allow_notify_service(other, OWNER + 2, 3).unwrap();
+        assert!(matches!(notifiable(first, 11, true), Ok(EndpointReceivePayload::Waiting)));
+        let mut woken = alloc::vec::Vec::new();
+        notify_service_lifecycle(2, |wake| {
+            // Calling back into the endpoint slot would deadlock if delivery
+            // were still under that slot's guard.
+            assert_eq!(notify_services(first), 1 << 2);
+            woken.extend_from_slice(wake.receivers());
+        });
+        assert_eq!(woken, [11]);
+        remove_endpoint_waiter_for_task(first, 11);
+        assert!(matches!(notifiable(first, 11, true), Ok(EndpointReceivePayload::Empty)));
+        assert!(matches!(notifiable(second, 12, true), Ok(EndpointReceivePayload::Empty)));
+        assert!(matches!(notifiable(other, 13, true), Ok(EndpointReceivePayload::Waiting)));
+        assert!(matches!(notifiable(second, 12, true), Ok(EndpointReceivePayload::Waiting)));
+    });
+}
+
+#[test]
 fn only_the_owning_process_may_notify_an_endpoint() {
     with_isolated_ipc_test(|| {
         let owned = create_endpoint_for_process(OWNER).unwrap();

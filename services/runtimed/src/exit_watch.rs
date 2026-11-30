@@ -11,9 +11,10 @@
 //!   terminal status and notifies the endpoint -> `take` settles the record
 //!   against the ledger -> the loop retires the running entry. `cancel`
 //!   withdraws a watch for a child the broker retired itself.
-//! - **Concurrency:** the ledger mutex is held across the enroll syscall and
-//!   its ledger insert, and `take` settles under the same mutex, so a record
-//!   the kernel published in the gap cannot be seen before its ledger entry.
+//! - **Concurrency:** the ledger mutex covers the enroll and TAKE syscalls,
+//!   ledger insertion/settlement, and cancel. Duplicate PID enrollment never
+//!   replaces the earlier generation; the loop drains old exit evidence
+//!   before admitting a suspended successor with that PID.
 //! - **Failure:** a record whose generation differs from the ledger entry (a
 //!   reused pid) or that names no ledger entry is dropped, never applied.
 //!   Enrollment refusal is a launch failure: an unwatched child is never

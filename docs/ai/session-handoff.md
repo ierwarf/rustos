@@ -53,8 +53,9 @@ removed with the code they mutated).
 Still timer-driven (named, bounded): frame pacing; provider health probes; GPU 1 s
 authority revalidation and 500 ms/1 s stall bounds; rootd/pagerd paced re-read while
 pressure is engaged and no-subscription mode; netd `PACKET_POLLING_ONLY_CADENCE` and
-protocol deadlines; devmgrd `RETRY_BACKOFF` after a failed REAP; uiserver 1 s x 90
-application-budget `EAGAIN` retry (loaderd budget release is not published to Ring 3);
+protocol deadlines; devmgrd `RETRY_BACKOFF` after a failed REAP; uiserver's 5 s
+application-budget audit for RAM-only changes and ambiguous `EAGAIN` (task/Job
+release now latches opted-in clients; no grant is inferred from the wake);
 uiserver console graph-wait fallback (`app/runtime.rs`); audits (storaged 30 s, vfsd and
 consumers 5 s, initd 5 s); input aperture whose header is unpublished before the first
 MSI-X arm (expires fail-closed at the 30 s deadline).
@@ -74,8 +75,10 @@ unaccepted suffix with a bounded 2 ms sleep, about 400 ms per record; a bare yie
 enough). The header is a c-demo freshness input and a source guard test in
 `tools/xtask/src/build/tests.rs` rejects any raw `syscall(SYS_RUSTOS_DEBUG_PRINT`. Result:
 9/9 network smokes and the Chrome smoke pass (was 2 of 7, then 0 of 9 on a stale image).
-Not changed: the Rust `rustos_svc_runtime::ipc::debug_bytes` retries 64 bare yields and has
-the same weakness under a saturated sink; markers from Rust services are best-effort.
+Rust `rustos_svc_runtime::ipc::debug_bytes` now counts only EAGAIN against its
+64-refusal budget (4 yields, then 1 ms sleeps), matching the suffix-only contract
+of the C and observability writers. Permanent backpressure can still lose a
+best-effort diagnostic; do not use it as mandatory lifecycle evidence.
 No 16-vCPU run, no PR seal, no commit.
 
 ## Ring 3 watch and handoff integration (uncommitted on `master`)
