@@ -128,6 +128,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
             loop {
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=heartbeat.poll(now);
+                // timing(heartbeat): rootd health pulse every 250 ms.
                 thread::sleep(Duration::from_millis(250));
             }
         }).map(|_|())
@@ -270,6 +271,7 @@ fn serve(
             (&mut sender_tid as *mut u64) as u64,
         );
         if received < 0 {
+            // timing(backoff): fresh receive after an endpoint error; fixed RECV_BACKOFF.
             thread::sleep(RECV_BACKOFF);
             continue;
         }
@@ -278,6 +280,8 @@ fn serve(
         // the `EINVAL` arm below instead of stranding the caller until its
         // deadline.
         if empty_receive_without_reply(received, reply_cap) {
+            // timing(backoff): an empty wake without a reply capability repeats only
+            // on a misbehaving sender; fixed RECV_BACKOFF keeps it from spinning.
             thread::sleep(RECV_BACKOFF);
             continue;
         }

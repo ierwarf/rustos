@@ -152,7 +152,11 @@ fn deferred_releases() -> std::sync::MutexGuard<'static, std::collections::BTree
 /// Queue canonical release without waiting on rootd. The broker retains this
 /// obligation until its cleanup worker confirms the idempotent tombstone.
 pub(super) fn release_or_defer(token: u64) {
-    deferred_releases().insert(token);
+    let inserted = deferred_releases().insert(token);
+    // The queue is published and unlocked before the broker's latched wake.
+    if inserted {
+        crate::wake::handle().notify();
+    }
 }
 
 pub(super) fn has_deferred() -> bool {

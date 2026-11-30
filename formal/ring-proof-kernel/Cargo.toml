@@ -1,0 +1,34 @@
+[package]
+name = "rustos-ring-proof-kernel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+# Own workspace: loom and shuttle must not touch the main Cargo.lock.
+[workspace]
+
+# Optimize exhaustive exploration, not its bounds; retain all debug guards.
+[profile.dev]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+[dependencies]
+rustos-user-abi = { path = "../../libs/rustos-user-abi" }
+spin = "0.10.0"
+# `kernel_mm::api::kmem_charge` as endpoint_priority.rs names it.
+kernel_mm = { path = "stubs/kernel_mm", package = "ring-proof-kernel-mm-stub" }
+
+[target.'cfg(kani)'.dependencies]
+rustos-kani-stubs = { path = "../../libs/rustos-kani-stubs" }
+
+[dev-dependencies]
+loom = "=0.7.2"
+shuttle = "=0.9.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[package.metadata.kani.flags]
+default-unwind = "8"

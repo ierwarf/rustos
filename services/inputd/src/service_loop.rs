@@ -20,6 +20,11 @@
 
 use super::*;
 
+// timing(backoff): first pause after a failed receive.
+const RECV_FAILURE_BACKOFF: Duration = Duration::from_millis(10);
+// timing(backoff): cap of the failed-receive backoff.
+const RECV_FAILURE_BACKOFF_CAP: Duration = Duration::from_millis(250);
+
 pub(super) fn run() {
     let endpoint = rustos_svc_runtime::ipc::endpoint_create_with_limits(IPC_MAX_INLINE_BYTES as u64, 0);
     if endpoint < 0 {
@@ -63,6 +68,7 @@ pub(super) fn serve(endpoint: u64) {
         &mut sender_pid,
         &mut sender_tid,
     );
+    let mut recv_backoff = RECV_FAILURE_BACKOFF;
     loop {
         if received < 0 {
             let errno = received.checked_neg().unwrap_or(i64::MAX);
@@ -73,7 +79,10 @@ pub(super) fn serve(endpoint: u64) {
             }
             // An unexpected transient refusal (e.g. EAGAIN/EINTR) must not
             // busy-loop at input priority and starve netd or the DVM worker.
-            thread::sleep(Duration::from_millis(10));
+            // timing(backoff): exponential (10 ms doubling to 250 ms), reset by the
+            // next successful receive.
+            thread::sleep(recv_backoff);
+            recv_backoff = (recv_backoff * 2).min(RECV_FAILURE_BACKOFF_CAP);
             received = recv_input_request(
                 endpoint,
                 &mut request_buf,
@@ -83,6 +92,7 @@ pub(super) fn serve(endpoint: u64) {
             );
             continue;
         }
+        recv_backoff = RECV_FAILURE_BACKOFF;
         let request_size = received as usize;
         let next_received = if request_size == size_of::<CommercialMaxProtocolRequest>() {
             let request = read_unaligned::<CommercialMaxProtocolRequest>(&request_buf);

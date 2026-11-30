@@ -134,3 +134,33 @@ fn actual_blocked_wake_terminal_wins_and_rolls_back_same_queue_turn() {
         u64::from(WEIGHT)
     );
 }
+
+#[test]
+fn actual_arm_commit_return_local_wake_and_duplicate_publish_once() {
+    let _fixture = Fixture::new();
+    neighbour();
+    admit_running(SLOT, CPU);
+    assert!(wait::try_publish_arm(SLOT, wait::REASON_ENDPOINT_RECEIVE, 42));
+    assert_eq!(wait::commit(SLOT), WaitCommitOutcome::Committed);
+    assert!(!wait::try_cancel_arm(SLOT));
+    assert_eq!(wait::reason(SLOT), (wait::REASON_ENDPOINT_RECEIVE, 42));
+    assert_eq!(
+        publish_return(SLOT, CPU, WEIGHT, true),
+        ReturnPublication::Blocked { was_runnable: false }
+    );
+    assert!(wait::clear_wake(SLOT));
+    assert_eq!(
+        publish_local_wake(SLOT, CPU, WEIGHT),
+        RemoteWakeOutcome::Published { cpu: CPU, notify: false }
+    );
+    let published = owner(SLOT);
+    assert!(wait::clear_wake(SLOT));
+    assert_eq!(
+        publish_local_wake(SLOT, CPU, WEIGHT),
+        RemoteWakeOutcome::AlreadyOwned { cpu: Some(CPU) }
+    );
+    assert_eq!(owner(SLOT), published);
+    assert_eq!(wait::reason(SLOT), (wait::REASON_NONE, 0));
+    assert_eq!(published_runnable_count(CPU), 2);
+    assert_eq!(RUN_QUEUES[CPU].inner.lock().runnable_weight, 2 * u64::from(WEIGHT));
+}

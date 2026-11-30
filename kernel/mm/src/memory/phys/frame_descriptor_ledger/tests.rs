@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use crate::memory::phys::ANON_HUGE_PAGE_COUNT;
 use alloc::vec::Vec;
 
 fn ledger() -> (
@@ -69,35 +70,55 @@ fn huge_data_run_preserves_split_table_and_independent_leaf_lifetimes() {
 
 #[test]
 fn exclusive_run_rolls_back_quota_conflicts_and_cancelled_claims_exactly() {
-    let (ledger, _records, _mappings) = ledger();
+    const GROUP: usize = 39;
+    const PAGES: usize = ANON_HUGE_PAGE_COUNT;
+    let (ledger, _records, _mappings) = ledger_with_frames(2 * PAGES);
     let root = PAGE_SIZE;
     let va = 0x8000_0000;
-    let first = PAGE_SIZE * 3;
-    charge::init_group(39, None);
+    let first = PAGE_SIZE * PAGES as u64;
+    let other_va = va + PAGES as u64 * PAGE_SIZE;
+    charge::init_group(GROUP, None);
     ledger.register_root(root);
-    assert!(ledger.bind_charge(root, 39));
-    charge::set_limit(39, 3);
-    assert_eq!(ledger.claim_exclusive_data_run(root, va, first, 4), DataClaim::Quota);
-    assert_eq!(charge::usage(39), 0);
-    charge::set_limit(39, 4);
-    assert_eq!(ledger.claim_exclusive_data_run(root, va, first, 4), DataClaim::Claimed);
-    assert_eq!(charge::usage(39), 4);
-    ledger.cancel_exclusive_data_run(root, va, first, 4);
-    assert_eq!(charge::usage(39), 0);
-    assert_eq!(census(&ledger, root), (0, 0, 0));
+    assert!(ledger.bind_charge(root, GROUP));
+    for pages in [1, 2, 16, PAGES] {
+        charge::set_limit(GROUP, pages as u64 - 1);
+        assert_eq!(ledger.claim_exclusive_data_run(root, va, first, pages), DataClaim::Quota);
+        assert_eq!(charge::usage(GROUP), 0);
+        charge::set_limit(GROUP, pages as u64 + 1);
 
-    let conflicting = first + 2 * PAGE_SIZE;
-    assert_eq!(ledger.claim_exclusive_data(root, va + 8 * PAGE_SIZE, conflicting, true), DataClaim::Claimed);
-    ledger.publish_exclusive_data(root, va + 8 * PAGE_SIZE, conflicting);
-    charge::set_limit(39, 5);
-    assert_eq!(ledger.claim_exclusive_data_run(root, va, first, 4), DataClaim::Invalid);
-    assert_eq!(charge::usage(39), 1);
-    for index in [0, 1, 3] {
-        assert_eq!(ledger.record(first + index * PAGE_SIZE).unwrap().role.load(DESCRIPTOR_ACQUIRE), ROLE_FREE);
+        // Exercise an empty prefix, every partial prefix, and a conflict in
+        // the last descriptor of the real 2 MiB run.
+        for offset in 0..pages {
+            let frame = first + offset as u64 * PAGE_SIZE;
+            publish_exclusive(&ledger, root, other_va, frame);
+            assert_eq!(ledger.claim_exclusive_data_run(root, va, first, pages), DataClaim::Invalid);
+            assert_eq!(charge::usage(GROUP), 1);
+            assert_eq!(census(&ledger, root), (1, 0, 1));
+            assert!(ledger.data_is_owned(root, other_va, frame));
+            assert_eq!(ledger.release_data(root, other_va, frame), Some(DataLeafRelease::FrameReusable));
+            assert_eq!(charge::usage(GROUP), 0);
+
+            // A successful full retry is the accounting and custody check:
+            // no prefix or suffix can remain claimed or charged.
+            assert_eq!(ledger.claim_exclusive_data_run(root, va, first, pages), DataClaim::Claimed);
+            assert_eq!(charge::usage(GROUP), pages as u64);
+            assert_eq!(census(&ledger, root), (0, 0, 0));
+            ledger.cancel_exclusive_data_run(root, va, first, pages);
+            assert_eq!(charge::usage(GROUP), 0);
+        }
+
+        charge::set_limit(GROUP, pages as u64);
+        assert_eq!(ledger.claim_exclusive_data_run(root, va, first, pages), DataClaim::Claimed);
+        ledger.publish_exclusive_data_run(root, va, first, pages);
+        assert_eq!(charge::usage(GROUP), pages as u64);
+        assert_eq!(census(&ledger, root), (pages as u64, 0, pages as u64));
+        for index in (0..pages).rev() {
+            let offset = index as u64 * PAGE_SIZE;
+            assert_eq!(ledger.release_data(root, va + offset, first + offset), Some(DataLeafRelease::FrameReusable));
+            assert_eq!(charge::usage(GROUP), index as u64);
+            assert_eq!(census(&ledger, root), (index as u64, 0, index as u64));
+        }
     }
-    assert!(ledger.data_is_owned(root, va + 8 * PAGE_SIZE, conflicting));
-    assert_eq!(ledger.release_data(root, va + 8 * PAGE_SIZE, conflicting), Some(DataLeafRelease::FrameReusable));
-    assert_eq!(charge::usage(39), 0);
     ledger.unregister_root(root);
 }
 

@@ -133,7 +133,7 @@ rg -Fq 'drain_session_request_burst(broker.session_endpoint, &mut broker.state)'
     echo "runtimed main loop stopped draining its ready session dependency burst" >&2
     exit 1
 }
-rg -Fq 'const POLL_INTERVAL: Duration = Duration::from_millis(10);' services/initd/src/main.rs \
+rg -Fq 'const ROOTD_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_millis(100);' services/initd/src/main.rs \
     && rg -Fq 'pub(crate) const IDLE_BACKSTOP: Duration = Duration::from_millis(1_000);' "$runtimed_main" \
     && rg -Fq 'const INET_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(10);' services/netd/src/main.rs || {
         echo "steady-state Ring3 pollers regained sub-10ms scheduler churn" >&2
@@ -463,9 +463,9 @@ if rg -n 'visit_user_read_spans|source_ptr' \
     exit 1
 fi
 
-heap_tracker=kernel/mm/src/memory/heap.rs
+heap_tracker=kernel/mm/src/memory/heap/tracker.rs
 record_alloc_body="$(
-    sed -n '/^    fn record_alloc(/,/^    fn begin_dealloc(/p' "$heap_tracker"
+    sed -n '/^    pub(super) fn record_alloc(/,/^    pub(super) fn begin_dealloc(/p' "$heap_tracker"
 )"
 grep -Fq 'self.insert_active(ptr, layout.size(), layout.align())' <<<"$record_alloc_body" || {
     echo "kernel allocation hot path lost its direct active-table insertion" >&2
@@ -929,14 +929,15 @@ done
 # and message-id validity. The exact host counter pins pending polls to one
 # reply-slot acquisition instead of the former preliminary lookup plus check.
 for witness in \
-    'static REPLY_MESSAGE_IDS: [AtomicU64; MAX_REPLY_OBJECTS]' \
+    'static REPLY_MIRROR: ReplyMirror<MAX_REPLY_OBJECTS>' \
     'fn insert_reply_object(reply_object: ReplyObject)' \
-    'REPLY_MESSAGE_IDS[index].store(message_id, Ordering::Release);' \
+    'self.message_ids[index].store(message_id, Ordering::Release);' \
     'published_reply_message_id(reply.raw()).ok_or(IpcError::InvalidHandle)?' \
     'if reply_object.message_id != message_id || reply_object.consumed {' \
     'fn pending_detailed_response_takes_one_reply_lock()' ; do
     rg -Fq "$witness" kernel/ipc-runtime/src/ipc/mod.rs \
         kernel/ipc-runtime/src/ipc/reply_publication.rs \
+        kernel/ipc-runtime/src/ipc/reply_mirror.rs \
         kernel/ipc-runtime/src/ipc/tests/reply_publication_tests.rs || {
         echo "published reply message-id performance witness missing: $witness" >&2
         exit 1

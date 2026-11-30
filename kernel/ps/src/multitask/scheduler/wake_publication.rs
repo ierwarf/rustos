@@ -581,10 +581,21 @@ unsafe fn retained_wake_admitted(
                 return Ok(binding);
             }
             Some(cpu_local::TaskExecutionOwner::Transition(target)) => {
-                // Typed clear precedes queue effects. Its pending phase excludes
-                // later arms through publication; return CAS observes restored run
-                // intent atomically. Generic wake retains mailbox-before-clear.
-                if typed.is_some() && !clear_wait(slot, typed.as_ref()) {
+                // Clear before queue effects for both wake kinds: once published,
+                // the task can finish the assembly switch, run, and arm another
+                // wait. This wake must not clear that new arm after enqueue.
+                if !clear_wait(slot, typed.as_ref()) {
+                    // An inactive pair still owns its payload. Only its pair
+                    // owner can dissolve the wait; leave the exact retry live.
+                    let owner = runqueue::owner(slot);
+                    if owner.state == runqueue::RunOwnerState::Paired {
+                        if let Some(pair_cpu) = owner.cpu {
+                            if super::pair::request_break_with_wake(pair_cpu, slot, owner.generation) {
+                                #[cfg(not(test))]
+                                crate::multitask::irq::request_target_reschedule(pair_cpu);
+                            }
+                        }
+                    }
                     return Err(false);
                 }
                 // No read of the assembly-owned frame is allowed.
@@ -593,9 +604,6 @@ unsafe fn retained_wake_admitted(
                     runqueue::RemoteWakeOutcome::Rejected
                 ) {
                     return Err(false);
-                }
-                if typed.is_none() {
-                    let _ = clear_wait(slot, None);
                 }
                 runqueue::wait::set_ready_since_ticks(slot, crate::arch::rtc::ticks().max(1));
                 if !on_wake(&binding) {
@@ -756,8 +764,7 @@ fn clear_wait(slot: usize, typed: Option<&runqueue::wait::TypedWake<'_>>) -> boo
     if let Some(typed) = typed {
         typed.clear()
     } else {
-        runqueue::wait::clear_wake(slot);
-        true
+        runqueue::wait::clear_wake(slot)
     }
 }
 

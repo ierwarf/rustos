@@ -120,6 +120,9 @@ fn allocate(request: &DevmgrdAppBufferRequest) -> Result<u64, i32> {
         }
         let errno = (-result) as i32;
         if errno == libc::EAGAIN && started.elapsed() < WORKER_BUDGET {
+            // timing(hardware): the kernel app-buffer broker completes the allocation
+            // asynchronously and publishes no completion event; TAKE is re-read every
+            // 1 ms until WORKER_BUDGET. Needs a broker completion notification.
             thread::sleep(Duration::from_millis(1));
             continue;
         }
@@ -148,6 +151,8 @@ fn reap() -> i64 {
 fn drain(budget: Duration) {
     let started = Instant::now();
     while reap() == -(libc::EAGAIN as i64) && started.elapsed() < budget {
+        // timing(hardware): retirement and scrubbing run in the kernel and signal no
+        // completion; REAP is re-driven every 2 ms until quiescent or `budget`.
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -187,6 +192,8 @@ fn reply(work: &Work, status: i32, fd: Option<u64>) {
 
 fn run(receiver: Receiver<Work>) {
     loop {
+        // timing(hardware): a request ends the wait at once; the IDLE_REAP timeout only
+        // re-drives kernel retirement/scrubbing, which signals no completion.
         match receiver.recv_timeout(IDLE_REAP) {
             Ok(work) => {
                 if let Err(errno) = validate(&work.request) {

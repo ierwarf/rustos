@@ -1,0 +1,16 @@
+# lane_sb registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	sb_transport	lane_sb	0	loom,shuttle	kernel/io-manager/src/transport_lifecycle.rs	GPU-DVM transport lifecycle word reused for the revoke/reset store-buffering model
+mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	TRANSPORT_REVOKED.store(true, Ordering::SeqCst);
+mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	GPU_LIFECYCLE.request_drain();
+mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	if !GPU_LIFECYCLE.activate(u64::from(next_epoch)) {
+mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	if TRANSPORT_REVOKED.load(Ordering::SeqCst) {\n            GPU_LIFECYCLE.request_drain();
+mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	GPU_EPOCH_RESET_PENDING.store(true, Ordering::
+mirror	sb_transport	kernel/io-manager/src/input/dvm_ring.rs	const fn shared_control_update_order() -> Ordering {
+mirror	sb_transport	kernel/io-manager/src/input/dvm_ring.rs	super::wake_generation::publish_armed_generation(word, next);
+mirror	sb_transport	kernel/io-manager/src/input/wake_generation.rs	fence(Ordering::SeqCst);
+mirror	sb_transport	libs/driver-domain-host/src/lib.rs	std::sync::atomic::fence(Ordering::SeqCst);
+proof	sb-input-ring-weak	loom	sb_transport	input_ring_weak_arm_loses_the_record	loom: the AcqRel arm plus Acquire recheck lets arm and doorbell both miss a record (model of dvm_ring arm_consumer_wake vs the L0 fence)
+proof	sb-input-ring-fenced	loom+shuttle	sb_transport	input_ring_fenced_arm_never_misses_the_record	with a SeqCst fence after the arm, either the doorbell rings or the recheck sees the record
+proof	sb-gpu-revoke-weak	loom	sb_transport	gpu_revoke_weak_reset_leaves_revoked_transport_active	loom: with Release flags and the Acquire lifecycle reads, revoke_transport and the epoch reset both miss each other and leave a revoked transport Active
+proof	sb-gpu-revoke-sc	shuttle	sb_transport	gpu_revoke_seqcst_reset_never_leaves_revoked_transport_active	with SeqCst flags no schedule leaves a revoked transport Active (total-order argument; shuttle only)
+proof	sb-gpu-reset-activate-assert	shuttle	sb_transport	gpu_reset_activation_assert_fires_under_concurrent_revoke	service_gpu_epoch_reset_locked asserts activate(next_epoch); a request_drain from the unguarded revoke_transport between activate_begin and commit makes activate return false and panics (SC-reachable)

@@ -7,7 +7,7 @@
 //!   child's status.
 //! - **Lifecycle:** register (after arming the block) -> re-check the child table
 //!   -> commit the block -> unregister. State producers wake after publishing.
-//! - **Concurrency:** Lock-free fixed table. Both sides separate their store and
+//! - **Concurrency:** Lock-free fixed table (`child_waiter_table.rs`). Both sides separate their store and
 //!   their load with a SeqCst fence, so either the producer sees the registered
 //!   waiter or the waiter's re-check sees the published state.
 //! - **Failure:** A full table makes `register` fail and the caller falls back to
@@ -15,66 +15,28 @@
 //! - **Forbidden:** Consuming child status here, blocking, allocating, or
 //!   taking a lock: producers run under the process-table leaf's caller context.
 //! - **Evidence:** `core_lifecycle` fork+wait latency; `wait4` blocking witness.
-use core::sync::atomic::{fence, AtomicU64, Ordering};
+use super::child_waiter_table::ChildWaiters;
 
 const CAPACITY: usize = 256;
 
-struct Slot {
-    task: AtomicU64,
-    parent: AtomicU64,
-}
-
-static WAITERS: [Slot; CAPACITY] = [const {
-    Slot {
-        task: AtomicU64::new(0),
-        parent: AtomicU64::new(0),
-    }
-}; CAPACITY];
+static WAITERS: ChildWaiters<CAPACITY> = ChildWaiters::new();
 
 /// Publishes `task_id` as waiting for a child of `parent_pid`. The caller must
 /// have armed its block already and must re-check the child table afterwards.
 pub fn register_child_waiter(parent_pid: u64, task_id: u64) -> bool {
-    if task_id == 0 {
-        return false;
-    }
-    for slot in &WAITERS {
-        if slot
-            .task
-            .compare_exchange(0, task_id, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            slot.parent.store(parent_pid, Ordering::Release);
-            // Pairs with the fence in `wake_child_waiters`.
-            fence(Ordering::SeqCst);
-            return true;
-        }
-    }
-    false
+    WAITERS.register(parent_pid, task_id)
 }
 
 /// Withdraws every entry of `task_id`.
 pub fn unregister_child_waiter(task_id: u64) {
-    for slot in &WAITERS {
-        if slot.task.load(Ordering::Relaxed) == task_id {
-            let _ = slot
-                .task
-                .compare_exchange(task_id, 0, Ordering::Release, Ordering::Relaxed);
-        }
-    }
+    WAITERS.unregister(task_id);
 }
 
 /// Wakes parked parents after a child's status or job-control state changed.
 pub fn wake_child_waiters(parent_pid: u64) {
-    if parent_pid == 0 {
-        return;
-    }
-    fence(Ordering::SeqCst);
-    for slot in &WAITERS {
-        let task = slot.task.load(Ordering::Acquire);
-        if task != 0 && slot.parent.load(Ordering::Acquire) == parent_pid {
-            let _ = super::wake_task(task);
-        }
-    }
+    WAITERS.wake(parent_pid, |task| {
+        let _ = super::wake_task(task);
+    });
 }
 
 #[cfg(test)]
@@ -86,13 +48,9 @@ mod tests {
     fn register_unregister_round_trip_frees_the_slot() {
         let _guard = TEST_LOCK.lock().unwrap();
         assert!(register_child_waiter(7, 0xfeed_0001));
-        assert!(WAITERS
-            .iter()
-            .any(|slot| slot.task.load(Ordering::Relaxed) == 0xfeed_0001));
+        assert!(WAITERS.occupied(0xfeed_0001));
         unregister_child_waiter(0xfeed_0001);
-        assert!(WAITERS
-            .iter()
-            .all(|slot| slot.task.load(Ordering::Relaxed) != 0xfeed_0001));
+        assert!(!WAITERS.occupied(0xfeed_0001));
     }
 
     #[test]

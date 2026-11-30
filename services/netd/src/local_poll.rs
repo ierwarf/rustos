@@ -99,34 +99,6 @@ pub(super) fn service_local_poll_waiters() {
     run_serialized_passes(&PASS_REQUESTED, &PASS_RUNNING, service_local_poll_waiters_pass);
 }
 
-/// Runs `pass` at least once after every call, never concurrently with itself.
-pub(super) fn run_serialized_passes(requested: &AtomicBool, running: &AtomicBool, mut pass: impl FnMut()) {
-    // ORDERING: the request flag publishes "state changed before this call";
-    // the running pass consumes it with AcqRel, so it observes that state.
-    requested.store(true, Ordering::Release);
-    loop {
-        // ORDERING: Acquire pairs with the Release that ends the previous pass.
-        if running
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        // ORDERING: AcqRel consumes the requester's Release and orders the pass after it.
-        while requested.swap(false, Ordering::AcqRel) {
-            pass();
-        }
-        // ORDERING: Release publishes the finished pass to the next runner.
-        running.store(false, Ordering::Release);
-        // A request that raced with the release above found the pass running
-        // and returned; take it over rather than strand it.
-        // ORDERING: Acquire pairs with the Release store of a racing requester.
-        if !requested.load(Ordering::Acquire) {
-            return;
-        }
-    }
-}
-
 pub(super) fn service_local_poll_waiters_pass() {
     let (mut pending, queue_poisoned) = take_deferred_queue(local_poll_waiters().lock());
     if pending.is_empty() {
@@ -239,28 +211,4 @@ pub(super) fn take_deferred_queue<T>(locked: LockResult<MutexGuard<'_, VecDeque<
 pub(super) fn release_local_poll_slot(pid: u64) {
     release_pending_slot(&PENDING_LOCAL_POLLS);
     LOCAL_POLL_CLIENTS.release(pid);
-}
-
-pub(super) fn reserve_pending_slot(counter: &AtomicUsize, limit: usize) -> bool {
-    // ORDERING: admission produces a slot reservation; reply completion and
-    // error cleanup consume it by releasing the counter, so AcqRel prevents
-    // two concurrent admissions from exceeding the shared bound.
-    counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-            if pending >= limit {
-                return None;
-            }
-            Some(pending + 1)
-        })
-        .is_ok()
-}
-
-pub(super) fn release_pending_slot(counter: &AtomicUsize) {
-    // ORDERING: completion produces an available slot; a later admission
-    // consumes that availability with an acquire failure-order load, so this
-    // AcqRel decrement publishes the release before reuse.
-    let released = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-        pending.checked_sub(1)
-    });
-    debug_assert!(released.is_ok(), "pending request counter underflow");
 }

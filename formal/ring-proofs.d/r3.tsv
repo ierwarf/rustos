@@ -1,0 +1,42 @@
+# lane_r3 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	r3_serialized_pass	lane_r3	3	kani,loom,shuttle	services/netd/src/serialized_pass.rs	netd deferred-poll serialized rerun protocol and pending-slot counters
+source	r3_snapshot_geometry	lane_r3	3	kani,loom,shuttle	services/vfsd/src/snapshot_geometry.rs	executable-snapshot ring window/slot arithmetic
+source	r3_snapshot_budget	lane_r3	3	kani,loom,shuttle	services/vfsd/src/snapshot_budget.rs	vfsd in-flight snapshot byte budget and reservation sizing
+source	r3_path_normalize	lane_r3	3	kani	services/vfsd/src/path_normalize.rs	vfsd namespace path normalization and symlink component walker
+source	r3_lru	lane_r3	3	kani	services/vfsd/src/lru.rs	bounded weight/entry LRU cache with slab-linked recency list
+source	r3_end_table	lane_r3	3	kani,loom,shuttle	services/vfsd/src/end_table.rs	per-thread operation-end slot table protocol
+source	r3_alloc_lock	lane_r3	3	kani,loom,shuttle	libs/rustos-svc-runtime/src/alloc_lock.rs	service heap three-state futex mutex
+source	r3_pressure_gate	lane_r3	3	loom,shuttle	services/rootd/src/pressure_gate.rs	rootd memory-pressure thread hand-off: seqlock snapshot and pass try-lock
+rule	r3_snapshot_budget	use crate::snapshot_pipeline::RingGeometry;	use super::r3_snapshot_geometry::RingGeometry;
+rule	r3_path_normalize	use crate::EINVAL;	use super::EINVAL;
+rule	r3_path_normalize	crate::ENAMETOOLONG	super::ENAMETOOLONG
+rule	r3_pressure_gate	pub(crate) const PROTECTED_PIDS_MAX: usize = 64;	pub(crate) const PROTECTED_PIDS_MAX: usize = 2;
+rule	r3_pressure_gate	const ZERO: AtomicU64 = AtomicU64::new(0);	const ZERO_UNUSED: () = ();
+rule	r3_pressure_gate	protected: [ZERO; PROTECTED_PIDS_MAX],	protected: core::array::from_fn(|_| AtomicU64::new(0)),
+mirror	r3_path_normalize	services/vfsd/src/lib.rs	pub const ENAMETOOLONG: i32 = 36;
+mirror	r3_path_normalize	services/vfsd/src/lib.rs	const EINVAL: i32 = 22;
+proof	r3-pending-bound	loom+shuttle	r3_serialized_pass	pending_slots_never_exceed_the_limit_and_refund_exactly	racing admissions never exceed the limit and releases refund exactly
+proof	r3-pass-no-stranded-rerun	shuttle	r3_serialized_pass	serialized_passes_never_strand_a_request	a returned call's commit is seen by a later pass and passes never overlap (store-buffering; needs SeqCst, loom cannot model it)
+proof	r3-alloc-lock-mutex	loom+shuttle	r3_alloc_lock	alloc_lock_is_a_mutex_with_publication_and_no_lost_wake	allocator futex lock: one holder, previous holder's writes visible, no sleeper stranded
+proof	r3-end-table-handoff	loom+shuttle	r3_end_table	end_table_slot_handoff_never_leaks_another_threads_end	a successful claim reads back exactly its own end; a cleared slot is reusable and silent
+proof	r3-budget-race	loom+shuttle	r3_snapshot_budget	snapshot_budget_never_exceeds_its_limit_and_refunds_exactly	racing reservations never exceed the byte limit and every drop refunds exactly
+proof	r3-pressure-seqlock	loom+shuttle	r3_pressure_gate	pressure_gate_seqlock_never_returns_a_torn_snapshot	a reader racing a publish sees one whole publication (pids and realm agree), weak-memory honest
+proof	r3-pressure-run-once	loom+shuttle	r3_pressure_gate	pressure_gate_runs_a_due_pass_exactly_once	two contexts due at one instant run the pass exactly once and never concurrently
+proof	r3-path-normalize	exhaustive	r3_path_normalize	path_normalization_matches_the_stack_oracle_never_escapes_and_is_idempotent	normalization equals a stack oracle, is clean, cannot climb above root, ignores base for absolute paths, is a fixed point
+proof	r3-path-refusals	exhaustive	r3_path_normalize	path_normalization_refuses_nul_and_backslash_and_cannot_climb_above_root	NUL and backslash are refused wherever they sit; a .. flood stays at root
+proof	r3-path-capacity	exhaustive	r3_path_normalize	path_normalization_capacity_is_exact_on_both_paths	512 bytes accepted and 513 refused on the verbatim and rebuilt paths; long intermediates that normalize short are accepted
+proof	r3-symlink-walk	exhaustive	r3_path_normalize	symlink_components_yield_the_oracle_sequence_through_nested_targets	component walker yields the non-empty components in order and splices nested symlink targets before the suffix
+proof	r3-lru-model	exhaustive	r3_lru	lru_cache_matches_a_recency_list_model_and_never_exceeds_its_caps	every 5-op sequence matches a recency-list model; caps never exceeded; evictions and drain order exact
+proof	r3-budget-sequences	exhaustive	r3_snapshot_budget	snapshot_budget_used_is_the_live_sum_and_never_exceeds_the_limit	used equals the live reservation sum, refusals change nothing, drops refund exactly
+proof	r3-geometry-tiling	exhaustive	r3_snapshot_geometry	ring_geometry_tiles_the_transfer_and_bounds_the_buffer	windows tile the transfer with no gap or overlap; buffer is window*slots
+proof	r3-reservation-bill	exhaustive	r3_snapshot_budget	snapshot_reservation_bills_the_file_and_refuses_only_overflow	the bill covers the file and overhead; only overflow is refused
+proof	r3-geometry-kani	kani	r3_snapshot_geometry	ring_geometry_last_window_ends_at_len_and_buffer_is_bounded	for any file length the last window ends at len and the ring holds at most three 4 MiB windows
+proof	r3-reservation-kani	kani	r3_snapshot_budget	snapshot_reservation_covers_the_file_and_refuses_only_overflow	for any u64 file size the bill covers it and is refused only above 1 TiB
+proof	r3-alloc-lock-kani	kani	r3_alloc_lock	alloc_lock_marks_contention_before_sleeping_and_wakes_only_then	CONTENDED is set before the first sleep; unlock wakes exactly after a contended acquire
+proof	r3-end-table-kani	kani	r3_end_table	end_table_claim_lookup_clear_round_trip	claim takes the lowest free slot, lookup answers only the owner, clear frees the slot
+proof	r3-pending-kani	kani	r3_serialized_pass	pending_counter_reserve_release_stay_within_the_limit	reserve succeeds exactly below the limit; release restores; the count never wraps
+source	r3_wire	lane_r3	3	kani	libs/rustos-component-model/src/wire.rs	component-model IDL envelope header codec
+source	r3_idl	lane_r3	3	kani	libs/rustos-component-model/src/idl.rs	component-model canonical typed-field IDL codec
+rule	r3_idl	use crate::wire::{Header, WireError, CURRENT_VERSION, HEADER_SIZE, MAGIC, MAX_BODY_BYTES};	use super::r3_wire::{Header, WireError, CURRENT_VERSION, HEADER_SIZE, MAGIC, MAX_BODY_BYTES};
+proof	r3-idl-canonical	exhaustive	r3_idl	idl_decoder_accepts_only_canonical_bytes_and_never_panics_on_mutations	every one-byte mutation, truncation and extension of every encoder message is refused or re-encodes to the same bytes; no panic
+proof	r3-wire-length	exhaustive	r3_wire	wire_header_length_arithmetic_is_exact_around_the_body_cap	the envelope accepts exactly 24 + body_len bytes with body_len at most the cap; others are typed errors

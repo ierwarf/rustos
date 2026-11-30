@@ -49,6 +49,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use crate::read_pump_wake::{publish_submission, wait_until_read_work};
 use std::time::{Duration, Instant};
 
 use rustos_user_abi::syscall::{DvmBlockTicketWire, BLOCK_BROKER_MAX_IO_BYTES};
@@ -86,6 +88,7 @@ const TOP_UP_BATCH_LIMIT: usize = 12;
 /// kernel collect syscalls per wakeup.
 const EARLY_STOP_CONSECUTIVE_PENDING: usize = 3;
 const FREE_BUFFER_LIMIT: usize = 64;
+// timing(pace): diagnostic report spacing counted in reads, not a wait
 const REPORT_INTERVAL_READS: u64 = 1024;
 /// Resolved speculative windows per feedback epoch.
 const FEEDBACK_EPOCH: u64 = 32;
@@ -612,7 +615,7 @@ impl Engine {
                 submitted: Instant::now(),
             },
         );
-        inner.in_flight += 1;
+        publish_submission(&mut inner.in_flight, || self.work.notify_one());
         self.stats
             .in_flight_peak
             .fetch_max(inner.in_flight as u64, Ordering::Relaxed);
@@ -622,7 +625,6 @@ impl Engine {
             &self.stats.ahead_windows
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        self.work.notify_one();
         Ok(())
     }
 
@@ -961,11 +963,16 @@ impl Engine {
     }
 
     /// Blocks the pump while nothing is in flight.
-    pub(crate) fn park_until_work(&self, limit: Duration) {
-        let inner = self.lock();
-        if inner.in_flight == 0 {
-            let _ = self.work.wait_timeout(inner, limit);
-        }
+    pub(crate) fn park_until_work(&self) {
+        self.park_until_work_or(|| false);
+    }
+
+    fn park_until_work_or(&self, stop: impl Fn() -> bool) {
+        wait_until_read_work(
+            self.lock(),
+            |inner| inner.in_flight != 0 || stop(),
+            |guard| self.work.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
     }
 
     /// Collects every completed in-flight window and wakes its readers.
@@ -1302,14 +1309,18 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     let status = engine.pump_once(fake, &mut scratch);
                     if status.in_flight == 0 {
-                        engine.park_until_work(Duration::from_millis(2));
+                        engine.park_until_work_or(|| stop.load(Ordering::Relaxed));
                     } else if status.progressed == 0 {
                         std::thread::sleep(Duration::from_micros(200));
                     }
                 }
             });
             let result = body();
+            // Use the same lock as the pump predicate so shutdown cannot pass
+            // between its predicate check and condvar admission.
+            let _inner = engine.lock();
             stop.store(true, Ordering::Relaxed);
+            engine.work.notify_one();
             result
         })
     }

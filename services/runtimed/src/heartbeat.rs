@@ -13,6 +13,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_HEARTBEAT, IPC_SERVICE_ROOTD,
     IPC_SERVICE_SESSIOND, SYS_RUSTOS_IPC_CALL_BOUNDED,
 };
+// timing(heartbeat): supervisor pulse spacing; the pulse is the clock, not a poll of any condition
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_CALL_TIMEOUT_MS: u64 = rustos_svc_runtime::heartbeat::CALL_LIMIT_MS;
 
@@ -53,6 +54,7 @@ impl Heartbeat {
     /// Returns `false` when the thread cannot be created, and the loop keeps
     /// calling `poll` itself.
     pub(super) fn start_thread() -> bool {
+        // timing(heartbeat): the pulse thread re-checks whether a pulse is due at this spacing; it observes no external condition
         const CHECK: Duration = Duration::from_millis(250);
         std::thread::Builder::new()
             .name(String::from("runtimed-health"))
@@ -60,6 +62,7 @@ impl Heartbeat {
                 let mut health = Heartbeat::new();
                 loop {
                     health.poll();
+                    // timing(heartbeat): the supervisor times the service out when pulses stop, so the pulse is the clock, not a poll of any condition
                     std::thread::sleep(CHECK);
                 }
             })

@@ -27,6 +27,7 @@ use super::{RunOwnerState, owner};
 use crate::multitask::task_table;
 
 mod epoch;
+mod protocol;
 pub(in crate::multitask) use epoch::{WaitEpochLeaf, new_wait_epoch_leaf};
 pub(in crate::multitask::scheduler) use epoch::{TypedWake, WaitInstance, lane_wake_clear, wait_instance};
 
@@ -222,22 +223,7 @@ pub(in crate::multitask) fn publish_arm(slot: usize, kind: u8, id: u64) {
 pub(in crate::multitask) fn try_publish_arm(slot: usize, kind: u8, id: u64) -> bool {
     validate_reason(kind, id);
     let task = task_table::get(slot);
-    epoch::with(slot, |state| {
-        if !state.can_arm() || !state.advance() {
-            return false;
-        }
-        // ORDERING: same epoch leaf owns payload through the arm/reason CAS.
-        // A pending typed wake cannot be overtaken by any later arm.
-        let previous_id = task.wait_reason_id.swap(id, Ordering::AcqRel);
-        if super::publish_wait_arm(slot, kind) {
-            return true;
-        }
-        // ORDERING: refused Running admission must not rewrite a blocked wait.
-        // Every exact payload reader borrows this same leaf, so rollback is
-        // invisible; terminal/return CAS never treats the scalar ID as custody.
-        task.wait_reason_id.store(previous_id, Ordering::Release);
-        false
-    })
+    protocol::try_publish_arm(&task.owner, &task.wait_epoch, &task.wait_reason_id, kind, id)
 }
 
 /// Withdraws an arm and its reason in one store.
@@ -246,33 +232,30 @@ pub(in crate::multitask) fn try_publish_arm(slot: usize, kind: u8, id: u64) -> b
 /// a kind, every reader decodes the kind first, and the next arm overwrites it
 /// before publishing a kind again. Clearing it would add a second store to the
 /// one transition that has to stay indivisible against a racing wake.
+#[cfg(test)]
 pub(in crate::multitask) fn clear_arm(slot: usize) {
-    epoch::with(slot, |state| {
-        assert!(state.advance(), "scheduler wait cancel epoch exhausted");
-        super::clear_wait_arm(slot);
-    });
+    let task = task_table::get(slot);
+    protocol::clear_arm(&task.owner, &task.wait_epoch);
+}
+
+pub(in crate::multitask::scheduler) fn try_cancel_arm(slot: usize) -> bool {
+    let task = task_table::get(slot);
+    protocol::try_cancel_arm(&task.owner, &task.wait_epoch)
 }
 
 /// Shared untyped wake CAS also invalidates captured typed admission.
 pub(super) fn wake(slot: usize) {
-    epoch::with(slot, |state| {
-        assert!(state.advance(), "scheduler wait wake epoch exhausted");
-        super::wake_wait_locked(slot);
-    });
+    let task = task_table::get(slot);
+    protocol::wake(&task.owner, &task.wait_epoch);
 }
 
 fn clear_wake_locked(slot: usize) {
     let task = task_table::get(slot);
-    super::wake_wait_locked(slot);
-    // ORDERING: all scalar payload withdrawal remains inside this SAME leaf.
-    task.wait_blocked_since.store(0, Ordering::Release);
-    task.wait_reason_id.store(0, Ordering::Release);
+    protocol::clear_wake_locked(&task.owner, &task.wait_reason_id, &task.wait_blocked_since);
 }
-pub(in crate::multitask::scheduler) fn clear_wake(slot: usize) {
-    epoch::with(slot, |state| {
-        assert!(state.advance(), "scheduler wait wake epoch exhausted");
-        clear_wake_locked(slot);
-    });
+pub(in crate::multitask::scheduler) fn clear_wake(slot: usize) -> bool {
+    let task = task_table::get(slot);
+    protocol::clear_wake(&task.owner, &task.wait_epoch, &task.wait_reason_id, &task.wait_blocked_since)
 }
 
 pub(in crate::multitask) fn commit(slot: usize) -> super::WaitCommitOutcome {

@@ -253,6 +253,7 @@ fn begin_tracked_launch_inner(
 /// blocks after creating the suspended child and does not activate it until
 /// this function has answered. Running the launch off the loop changed where
 /// the blocking calls happen, not that ordering.
+// timing(backoff): retry spacing after the launch worker thread could not be created
 const LAUNCH_WORKER_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// Worker progress records applied per loop turn. A launch emits three, so
 /// this serves several launches' records while still returning to the session
@@ -876,11 +877,15 @@ fn unretired_pids() -> std::sync::MutexGuard<'static, std::collections::BTreeSet
 
 fn record_unretired_pid(pid: i32) {
     let mut guard = unretired_pids();
-    guard.insert(pid);
+    let inserted = guard.insert(pid);
     // ORDERING: Release publishes non-empty unretired-pid state after mutex insertion.
     // Keep the guard until publication so cleanup cannot clear the set and
     // publish false before this insertion publishes a stale true.
     HAS_UNRETIRED_PIDS.store(true, Ordering::Release);
+    drop(guard);
+    if inserted {
+        super::wake::handle().notify();
+    }
 }
 
 fn retire_failed_spawn_or_abort(pid: i32, stage: &str) {
@@ -921,6 +926,10 @@ fn retry_deferred_cleanup() {
 /// How soon after one reap round trip the next may start. Child exits are
 /// visited at about this granularity, the same order as the idle interval the
 /// loop used to observe them at.
+// timing(pace): the one remaining timer-driven discovery in runtimed. A
+// loader-spawned program is an independent root, not a `wait4` child, and no
+// kernel or service notifies runtimed of its exit; see `reap_probe_deadline` for
+// the exit-notification design that removes it.
 const REAP_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Snapshot of PIDs currently tracked in `BrokerState::running` for the reaper

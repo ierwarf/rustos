@@ -1,7 +1,8 @@
 extern crate std;
 use super::*;
+use core::sync::atomic::AtomicUsize;
 use alloc::sync::Arc;
-static QUEUE: Queue = Queue::new();
+static QUEUE: Queue<Root> = Queue::new();
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[test]
 fn sealing_refuses_new_execution_but_captured_refs_retain_the_root_until_cold_drain() {
@@ -15,15 +16,15 @@ fn sealing_refuses_new_execution_but_captured_refs_retain_the_root_until_cold_dr
     assert!(first.try_clone().is_none());
     drop(owner);
     assert!(QUEUE.head.load(Ordering::Acquire).is_null());
-    assert_eq!(QUEUE.drain(8, |_, _| panic!("live MM reclaimed")), 0);
+    assert_eq!(QUEUE.drain(8, |_| panic!("live MM reclaimed")), 0);
     drop(first);
     assert!(QUEUE.head.load(Ordering::Acquire).is_null());
-    assert_eq!(QUEUE.drain(8, |_, _| panic!("last MM reader ignored")), 0);
+    assert_eq!(QUEUE.drain(8, |_| panic!("last MM reader ignored")), 0);
     drop(second);
     let mut roots = alloc::vec::Vec::new();
-    assert_eq!(QUEUE.drain(8, |root, _| roots.push(root)), 1);
+    assert_eq!(QUEUE.drain(8, |node| roots.push(node.root)), 1);
     assert_eq!(roots, [0x1000]);
-    assert_eq!(QUEUE.drain(8, |_, _| panic!("MM retired twice")), 0);
+    assert_eq!(QUEUE.drain(8, |_| panic!("MM retired twice")), 0);
 }
 #[test]
 fn owner_drop_and_pin_release_never_run_finalization_inline() {
@@ -37,9 +38,9 @@ fn owner_drop_and_pin_release_never_run_finalization_inline() {
     drop(pin);
     assert!(!QUEUE.head.load(Ordering::Acquire).is_null());
     assert_eq!(
-        QUEUE.drain(1, |root, reclaim| {
-            assert_eq!(root, 0x2000);
-            assert!(!reclaim);
+        QUEUE.drain(1, |node| {
+            assert_eq!(node.root, 0x2000);
+            assert!(!node.reclaim);
         }),
         1
     );
@@ -61,13 +62,13 @@ fn old_mapping_backing_payload_survives_until_last_execution_ref_and_cold_finali
     RetirementOwner { owner }.retire(Payload);
     assert_eq!(DROPPED.load(Ordering::Acquire), 0);
     assert_eq!(
-        QUEUE.drain(8, |_, _| panic!("backing retired during execution")),
+        QUEUE.drain(8, |_| panic!("backing retired during execution")),
         0
     );
     drop(pin);
     assert_eq!(DROPPED.load(Ordering::Acquire), 0);
     assert_eq!(
-        QUEUE.drain(8, |_, _| assert_eq!(DROPPED.load(Ordering::Acquire), 0)),
+        QUEUE.drain(8, |_| assert_eq!(DROPPED.load(Ordering::Acquire), 0)),
         1
     );
     assert_eq!(DROPPED.load(Ordering::Acquire), 1);
@@ -94,10 +95,10 @@ fn immutable_backing_custody_precedes_publication_and_survives_all_retirement_ro
         }
         let before = usize::from(explicit_retirement);
         assert_eq!(DROPPED.load(Ordering::Acquire), before);
-        assert_eq!(QUEUE.drain(8, |_, _| panic!("root still pinned")), 0);
+        assert_eq!(QUEUE.drain(8, |_| panic!("root still pinned")), 0);
         drop(pin);
         assert_eq!(
-            QUEUE.drain(8, |_, _| assert_eq!(
+            QUEUE.drain(8, |_| assert_eq!(
                 DROPPED.load(Ordering::Acquire),
                 before
             )),
@@ -122,7 +123,7 @@ fn concurrent_last_releases_enqueue_once_and_pin_cannot_cross_close() {
             });
         }
     });
-    assert_eq!(QUEUE.drain(8, |root, _| assert_eq!(root, 0x3000)), 1);
+    assert_eq!(QUEUE.drain(8, |node| assert_eq!(node.root, 0x3000)), 1);
 }
 #[test]
 fn bounded_single_consumer_drain_survives_reentry_and_concurrent_producers() {
@@ -131,24 +132,24 @@ fn bounded_single_consumer_drain_survives_reentry_and_concurrent_producers() {
         drop(Owner::with_queue(root, false, &QUEUE));
     }
     assert_eq!(
-        QUEUE.drain(1, |_, _| {
-            assert_eq!(QUEUE.drain(1, |_, _| panic!("consumer reentry")), 0);
+        QUEUE.drain(1, |_| {
+            assert_eq!(QUEUE.drain(1, |_| panic!("consumer reentry")), 0);
             drop(Owner::with_queue(0x7000, false, &QUEUE));
         }),
         1
     );
-    assert_eq!(QUEUE.drain(8, |_, _| {}), 3);
+    assert_eq!(QUEUE.drain(8, |_| {}), 3);
 }
 #[test]
 fn checked_reference_saturation_refuses_without_spending_owner_custody() {
     let _serial = SERIAL.lock().unwrap();
     let owner = Owner::with_queue(0x8000, false, &QUEUE);
     let node = unsafe { owner.root.as_ref() };
-    node.state.store(COUNT, Ordering::Release);
+    node.refs.state.store(COUNT, Ordering::Release);
     assert!(owner.pin().is_none());
-    node.state.store(1, Ordering::Release);
+    node.refs.state.store(1, Ordering::Release);
     drop(owner);
-    assert_eq!(QUEUE.drain(1, |_, _| {}), 1);
+    assert_eq!(QUEUE.drain(1, |_| {}), 1);
 }
 
 #[test]
@@ -173,10 +174,10 @@ fn immutable_backing_quota_is_unique_per_root_and_survives_pin_until_cold_reclai
     let pin = owner.pin().unwrap();
     drop(owner);
     assert_eq!(charge::usage(19), 3);
-    QUEUE.drain(8, |_, _| {});
+    QUEUE.drain(8, |_| {});
     assert_eq!(charge::usage(19), 3);
     drop(pin);
-    QUEUE.drain(8, |_, _| {});
+    QUEUE.drain(8, |_| {});
     assert_eq!(charge::usage(19), 0);
 }
 
@@ -196,9 +197,9 @@ fn backing_census_mirror_counts_unique_live_custody_and_failed_map_rollback() {
     assert_eq!(pin.retained_backing_pages(), 8);
     drop(owner);
     assert_eq!(pin.retained_backing_pages(), 8);
-    assert_eq!(QUEUE.drain(8, |_, _| panic!("census pin lost backing custody")), 0);
+    assert_eq!(QUEUE.drain(8, |_| panic!("census pin lost backing custody")), 0);
     drop(pin);
-    assert_eq!(QUEUE.drain(8, |_, _| {}), 1);
+    assert_eq!(QUEUE.drain(8, |_| {}), 1);
 }
 
 #[test]
@@ -230,7 +231,7 @@ fn sibling_roots_atomically_admit_full_backing_against_ancestor() {
     assert_eq!(charge::usage(22), 4);
     release.wait();
     assert_eq!(workers.into_iter().map(|t| t.join().unwrap()).filter(|won| *won).count(), 1);
-    QUEUE.drain(8, |_, _| {});
+    QUEUE.drain(8, |_| {});
     assert_eq!((charge::usage(22), charge::usage(23), charge::usage(24)), (0, 0, 0));
 }
 
@@ -247,8 +248,8 @@ fn mapping_meter_stays_charged_after_owner_drop_until_cold_reclaim() {
     drop(meter);
     drop(owner);
     assert_eq!(kmem_charge::usage(Class::Vma, 22), 80);
-    assert_eq!(QUEUE.drain(8, |_, _| {}), 0);
+    assert_eq!(QUEUE.drain(8, |_| {}), 0);
     drop(pin);
-    assert_eq!(QUEUE.drain(8, |_, _| {}), 1);
+    assert_eq!(QUEUE.drain(8, |_| {}), 1);
     assert_eq!(kmem_charge::usage(Class::Vma, 22), 0);
 }

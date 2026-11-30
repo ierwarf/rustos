@@ -29,14 +29,14 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Distinct supervised pids a whole-job kill must avoid.
-pub(super) const PROTECTED_PIDS_MAX: usize = 64;
-/// A thread that has not beaten for this long no longer excludes the inline pass.
-pub(super) const THREAD_STALE_NS: u64 = 1_000_000_000;
+pub(crate) const PROTECTED_PIDS_MAX: usize = 64;
+// timing(expiry): after the watchdog pulse expires the inline pressure pass may run.
+pub(crate) const THREAD_STALE_NS: u64 = 1_000_000_000;
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 
-pub(super) struct PressureGate {
+pub(crate) struct PressureGate {
     busy: AtomicBool,
     thread_started: AtomicBool,
     thread_beat_ns: AtomicU64,
@@ -53,20 +53,20 @@ pub(super) struct PressureGate {
 /// application lives below. `handle` is rootd's descriptor, `job` the id the
 /// kernel reported for it when it was published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Realm {
-    pub(super) handle: u64,
-    pub(super) job: u64,
+pub(crate) struct Realm {
+    pub(crate) handle: u64,
+    pub(crate) job: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Snapshot {
-    pub(super) len: usize,
-    pub(super) overflow: bool,
-    pub(super) realm: Option<Realm>,
+pub(crate) struct Snapshot {
+    pub(crate) len: usize,
+    pub(crate) overflow: bool,
+    pub(crate) realm: Option<Realm>,
 }
 
 impl PressureGate {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             busy: AtomicBool::new(false),
             thread_started: AtomicBool::new(false),
@@ -83,7 +83,7 @@ impl PressureGate {
 
     /// Publishes the pids a job kill must avoid. Single writer (the supervisor
     /// loop or the loader worker that currently owns the lease tables).
-    pub(super) fn publish_protected(&self, pids: impl Iterator<Item = u64>, realm: Option<Realm>) {
+    pub(crate) fn publish_protected(&self, pids: impl Iterator<Item = u64>, realm: Option<Realm>) {
         let mut len = 0;
         let mut overflow = false;
         // ORDERING: odd `seq` marks the write window; the Release store of the
@@ -112,7 +112,7 @@ impl PressureGate {
 
     /// Copies a consistent snapshot into `out`. `None` means a publish was in
     /// flight on every attempt: skip this pass, never act on a torn list.
-    pub(super) fn read_protected(
+    pub(crate) fn read_protected(
         &self,
         out: &mut [u64; PROTECTED_PIDS_MAX],
     ) -> Option<Snapshot> {
@@ -144,16 +144,16 @@ impl PressureGate {
         None
     }
 
-    pub(super) fn mark_thread_started(&self, now_ns: u64) {
+    pub(crate) fn mark_thread_started(&self, now_ns: u64) {
         self.thread_beat_ns.store(now_ns, Ordering::Release);
         self.thread_started.store(true, Ordering::Release);
     }
 
-    pub(super) fn thread_started(&self) -> bool {
+    pub(crate) fn thread_started(&self) -> bool {
         self.thread_started.load(Ordering::Acquire)
     }
 
-    pub(super) fn beat(&self, now_ns: u64) {
+    pub(crate) fn beat(&self, now_ns: u64) {
         self.thread_beat_ns.store(now_ns, Ordering::Release);
     }
 
@@ -190,14 +190,14 @@ impl PressureGate {
     }
 
     /// The dedicated thread's iteration: always runs when due.
-    pub(super) fn thread_step(&self, now_ns: u64, interval_ns: u64, pass: impl FnOnce()) -> bool {
+    pub(crate) fn thread_step(&self, now_ns: u64, interval_ns: u64, pass: impl FnOnce()) -> bool {
         self.beat(now_ns);
         self.run_due(now_ns, interval_ns, pass)
     }
 
     /// The supervisor loop's / loader worker's fallback: runs only while the
     /// thread is absent or stale, so a healthy thread is the sole driver.
-    pub(super) fn inline_tick(&self, now_ns: u64, interval_ns: u64, pass: impl FnOnce()) -> bool {
+    pub(crate) fn inline_tick(&self, now_ns: u64, interval_ns: u64, pass: impl FnOnce()) -> bool {
         if self.thread_is_serving(now_ns) {
             return false;
         }

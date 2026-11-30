@@ -2,13 +2,16 @@ pub(crate) mod slot_dir;
 pub(in crate::multitask) mod irq_pool;
 pub(in crate::multitask) mod task_table;
 mod child_wait;
+mod child_waiter_table;
 mod context;
 pub use self::child_wait::{register_child_waiter, unregister_child_waiter, wake_child_waiters};
 mod vfork_wait;
+mod vfork_table;
 pub use self::vfork_wait::{
     begin_vfork_wait, cancel_vfork_wait, complete_vfork, take_vfork_done,
 };
 mod housekeeping_kick;
+mod kick_slot;
 pub use self::housekeeping_kick::{
     housekeeping_kicked, kick_housekeeping, kick_housekeeping_executor, kick_service_cleanup, prioritize_housekeeping,
     register_housekeeping_task, register_service_cleanup_task, service_cleanup_kicked,
@@ -26,8 +29,10 @@ mod pager_fault;
 mod pager_vma;
 mod process_placement;
 mod process_state_lock;
+mod process_state_word;
 mod process_table;
 mod reschedule_observation;
+mod request_word;
 mod retirement;
 mod run_authority;
 mod scheduler;

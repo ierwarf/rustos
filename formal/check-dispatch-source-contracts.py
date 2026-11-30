@@ -755,7 +755,7 @@ ordered(body(irq_leaf, 'try_lock'), ['let mask = Mask::enter()', 'self.inner.try
     'Some(Guard { inner, _mask: mask })'], 'failed try restores only original mask')
 for leaf_path in ['retirement_cleanup/busy.rs', 'thread_creation/work.rs', 'scheduling_runtime.rs',
         'donation_ledger.rs', 'runqueue.rs', 'sync_handoff.rs', 'dispatch_policy.rs',
-        'runqueue/affinity_payload.rs', 'runqueue/wait/epoch.rs', 'runtime_profile/owner.rs',
+        'runqueue/affinity_payload.rs', 'runqueue/wait/protocol.rs', 'runtime_profile/owner.rs',
         'linux_thread_state.rs', 'execution_interval.rs']:
     shared_leaf = (base / leaf_path).read_text()
     if 'irq_leaf::' not in shared_leaf or re.search(r'\\bTrackedSpin(?:Lock|Guard)\\b', shared_leaf):
@@ -1148,11 +1148,17 @@ ordered(body(dispatch, 'hint'), ['next_pick_hint.take()', 'current_identity::rea
 # Blocked outgoing custody must bind the same CAS generation before its later
 # reply; requiring a process activation pin for a pure kernel image is invalid.
 returned = body((base / 'runqueue/return_publication.rs').read_text(), 'publish_return_inner')
-ordered(returned, ['if let Ok(committed) = committed {',
-    'frame_publication::bind_local_owner_generation(slot, next.generation)'],
-    'successful outgoing CAS binds Blocked and Local frame generation')
-if 'if local { frame_publication::bind_local_owner_generation' in ' '.join(returned.split()):
-    raise SystemExit('Blocked return lost exact frame generation binding')
+ordered(returned, ['let bind_blocked = |observed: &RunOwnerSnapshot| {',
+    'frame_publication::bind_local_owner_generation(slot, observed.generation + 1)',
+    'match return_blocked(slot, cpu, allow_local, |observed| {',
+    'bind_blocked(observed)', 'before_cas(slot)', 'BlockedReturn::Blocked',
+    'RUN_QUEUES[cpu].inner.lock()', 'OwnerEvent::ReturnLocal',
+    'bind_blocked(&observed)', 'before_cas(slot)', 'OwnerEvent::ReturnBlocked',
+    'if let Ok(committed) = committed {',
+    'committed.into_duty().run_queue_inserted(&rq)',
+    'frame_publication::bind_local_owner_generation(slot, next.generation)',
+    'RUN_QUEUES[cpu].publish_load(&mut rq)'],
+    'both paths prebind blocked returns; only locked Local binds after the CAS')
 # Completion reads only the published root for its statistic; the retained image
 # and the claimed activation are proven once, against the receipt, before any effect.
 ordered(architecture, ['stack_resources::context::retained_architecture(',
@@ -1403,10 +1409,19 @@ ordered(body(resident_source, 'take'), ['compare_exchange(generation, BUSY', 'ce
     'cell.generation.store(0, Ordering::Release)'],
     'the generation CAS decides who owns the parked loans and the word frees only after the payload read')
 runq = (base / 'runqueue/ownership.rs').read_text()
-ordered(body(runq, 'transition'), ['let next = expected.successor(row, cpu)',
-    'owner.cas(expected, next)?', 'if row.duty != DutyKind::ResidentTake',
-    'resident::on_owner_transition(slot, expected.generation)'],
-    'every owner transition out of a generation revokes its parked cell')
+word_impl, slot_wrappers = runq.split('pub(in crate::multitask::scheduler) fn transition(', 1)
+ordered(body(word_impl, 'transition'), ['let next = expected.successor(row, cpu)',
+    'self.cas(expected, next)?', 'settle(row, expected.generation)',
+    'self.record(expected, next, event, actor_for(row))'],
+    'the winning owner CAS settles the generation it leaves')
+ordered('fn transition(' + slot_wrappers, [
+    'word(slot).transition(slot, expected, event, cpu, |row, left| settle_resident(slot, row, left))',
+    'fn settle_resident(', 'if row.duty != DutyKind::ResidentTake',
+    'resident::on_owner_transition(slot, left_generation)',
+    'word(slot).return_blocked(slot, cpu, allow_local, before_cas, |row, left|',
+    'settle_resident(slot, row, left)',
+    'word(slot).claim_blocked_wake(slot, cpu, queue, |row, left| settle_resident(slot, row, left))'],
+    'every slot owner transition revokes its parked cell except a resident take')
 ordered(body(cpu_source, 'commit_context_switch_at_rsp'), ['LANE_ACK_FROM[logical_index].load(',
     'TRANSITION_ACTIVE[logical_index].store(false', 'resident::commit_outgoing_lane(',
     'return;', 'dispatch_turn::begin_commit('],

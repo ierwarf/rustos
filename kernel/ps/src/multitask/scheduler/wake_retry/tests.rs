@@ -74,9 +74,10 @@ fn retry_never_wakes_a_later_wait_of_the_same_task() {
         runqueue::test_running_claim(slot, 0, runqueue::weight::value(slot));
         arm(slot, TOKEN);
         assert!(record_in(&scope, ID, None));
-        // The task finished that wait and armed a new one on the same object:
-        // the epoch advanced, so the stale token must not wake it.
-        runqueue::wait::clear_arm(slot);
+        // A successful generic wake wins; the old refusal must not reach
+        // the next arm even when it names the same object.
+        assert!(wake_publication::wake(&scope, ID, &|_| 1));
+        assert!(!runqueue::wait::try_cancel_arm(slot));
         arm(slot, TOKEN);
         assert_eq!(service(&scope), 1);
         assert!(runqueue::wait::armed(slot));

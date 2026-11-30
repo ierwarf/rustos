@@ -69,23 +69,27 @@ impl Queue {
     /// producer cannot indefinitely postpone or repeat the prolonged-wait
     /// diagnostic by refreshing the timer on every retry.
     fn insert(&mut self, mut token: Token) -> bool {
-        if let Some(existing) =
-            self.tokens.find_mut(&WAKE_RETRY_POOL, |existing| existing.task_id == token.task_id)
-        {
-            if existing.slot == token.slot {
-                if existing.serial > token.serial {
-                    return true;
-                }
-                if existing.serial == token.serial {
-                    if (existing.kind, existing.id) != (token.kind, token.id) {
-                        // One wait serial has one exact typed identity. A
-                        // stale or torn observation must not replace it.
-                        return true;
+        let task_id = token.task_id;
+        if self.tokens.update_first(
+            &WAKE_RETRY_POOL,
+            |existing| existing.task_id == task_id,
+            |existing| {
+                if existing.slot == token.slot {
+                    if existing.serial > token.serial {
+                        return;
                     }
-                    token.expires_tick = existing.expires_tick;
+                    if existing.serial == token.serial {
+                        if (existing.kind, existing.id) != (token.kind, token.id) {
+                            // One wait serial has one exact typed identity. A
+                            // stale or torn observation must not replace it.
+                            return;
+                        }
+                        token.expires_tick = existing.expires_tick;
+                    }
                 }
-            }
-            *existing = token;
+                *existing = token;
+            },
+        ) {
             return true;
         }
         self.tokens.push_back(&WAKE_RETRY_POOL, token)

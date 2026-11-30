@@ -784,6 +784,7 @@ pub(super) fn create_session_endpoint() -> Option<u64> {
 /// cap leaves only 20 ms for arrival, idle-wait wakeup, and reply
 /// under 16-vCPU contention. Capping internal park duration at 40 ms preserves
 /// 60 ms of scheduling headroom while still waking immediately on every edge.
+// timing(expiry): cap of a parked console graph wait; every graph edge ends the park early, the cap is the reply deadline headroom
 const CONSOLE_GRAPH_PARK_BUDGET_CAP_MS: u64 = 40;
 
 static LAST_SESSION_WAIT_NANOS: std::sync::atomic::AtomicU64 =

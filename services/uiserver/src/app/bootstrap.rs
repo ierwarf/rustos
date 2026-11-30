@@ -171,6 +171,8 @@ fn retry_within_budget<T>(
         match operation() {
             Ok(value) => return Ok(value),
             Err(errno) if retryable(errno) && started.elapsed() < budget => {
+                // timing(backoff): display provider re-acquisition after a stale surface;
+                // bounded by DISPLAY_RECOVERY_BUDGET (under the 3 s UI watchdog).
                 std::thread::sleep(backoff);
             }
             Err(errno) => return Err(errno),
@@ -521,6 +523,19 @@ impl AppState {
             .and_then(|runtime| runtime.next_retry_deadline(now))
     }
 
+    /// When the home clock must next be checked for a new minute.
+    pub(crate) fn clock_deadline(&self) -> Option<Instant> {
+        self.desktop_cache
+            .clock_checked
+            .map(|checked| checked + super::CLOCK_POLL_INTERVAL)
+    }
+
+    pub(crate) fn gpu_poll_deadline(&self, now: Instant) -> Option<Instant> {
+        self.gpu_compositor
+            .as_ref()
+            .and_then(|runtime| runtime.next_poll_deadline(now))
+    }
+
     pub(crate) fn poll_gpu_completions(&mut self) -> Result<bool, i32> {
         let mut runtime = self.gpu_compositor.take().ok_or(22)?;
         let result = runtime.poll(self.display_fd.as_raw_fd(), &mut self.display);
@@ -603,6 +618,7 @@ pub(crate) fn start_launcher_program_loader() -> Receiver<Vec<LauncherProgram>> 
         "uiserver-launcher-loader",
         move || {
             let _ = sender.send(load_launcher_programs());
+            crate::input_loop::wake_main_loop();
         },
     )
     .unwrap_or_else(|_| std::process::exit(134));

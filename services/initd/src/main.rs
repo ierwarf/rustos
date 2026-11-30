@@ -9,6 +9,8 @@
 //!   restart or terminal cleanup.
 //! - **Concurrency:** The supervisor loop serializes graph mutation; only
 //!   independent child initialization overlaps before an explicit barrier.
+//!   An idle pass sleeps on `child_events::ChildHub` until a child exit or the
+//!   nearest deadline (`supervisor_wait`); there is no fixed supervisor tick.
 //! - **Failure:** Malformed state, foreign ownership, timeout, or uncertain
 //!   cleanup terminates initd after bounded exact-child cleanup.
 //! - **Forbidden:** No activation-as-readiness, fabricated dependency,
@@ -17,6 +19,8 @@
 //!   `post-init-bootstrap-barrier`, `atomic-process-activation-batch`, and
 //!   `post-init-supervisor-recovery`.
 
+mod child_events;
+mod child_signals;
 mod update_control;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -78,14 +82,19 @@ const LOADERD_EXEC_PATH: &str = "services/loaderd/loaderd.elf";
 const RUNTIMED_EXEC_PATH: &str = "services/runtimed/runtimed.elf";
 const STORAGED_EXEC_PATH: &str = "services/storaged/storaged.elf";
 const INPUTD_EXEC_PATH: &str = "services/inputd/inputd.elf";
-// Until lifecycle and loader control share one event wait object, keep the
-// supervisor's nonblocking sources on one bounded timer. A 2 ms cadence left
-// an otherwise idle User-class task runnable often enough to crowd the UI.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Child exits reach the supervisor through this hub (`child_events`); the
+/// loop sleeps on it until an exit or the nearest deadline it owns.
+static CHILD_HUB: child_events::ChildHub = child_events::ChildHub::new();
 /// First relaunch delay; doubles per recent failure up to `RETRY_BACKOFF_MAX`.
 const RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
+// timing(reconcile): initd re-reads rootd's lease table every 100 ms because rootd
+// publishes no lease-change event toward initd (design: rootd change watch in
+// docs/ai/polling-p1.md). Child exits do not wait for this: `CHILD_HUB` wakes the
+// supervisor on the exit itself.
 const ROOTD_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_millis(100);
+// timing(park): bound immediate turns while a due deadline cannot make progress.
+const SUPERVISOR_WAIT_FLOOR: Duration = Duration::from_millis(2);
 const ROOTD_LEASE_RECOVERY_TIMEOUT: Duration =
     Duration::from_millis(IPC_WAIT_SERVICE_ENDPOINT_MAX_TIMEOUT_MS);
 /// Restart intensity: this many launch failures inside one
@@ -196,6 +205,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
             loop {
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=heartbeat.poll(now);
+                // timing(heartbeat): rootd health pulse every 250 ms.
                 thread::sleep(Duration::from_millis(250));
             }
         }).map(|_|())
@@ -222,6 +232,10 @@ fn main() {
         std::process::exit(1);
     }
     boot_line("initd: identity endpoint registered");
+    if let Err(error) = CHILD_HUB.spawn_reaper() {
+        boot_line(format!("initd: reaper worker failed error={error}").as_str());
+        std::process::exit(1);
+    }
     if let Err(error)=start_supervisor_heartbeat() {
         boot_line(format!("initd: heartbeat worker failed error={error}").as_str());
         std::process::exit(1);
@@ -269,7 +283,11 @@ fn main() {
     let mut pending_activations = Vec::<i32>::with_capacity(LOADER_ACTIVATE_BATCH_MAX_TARGETS);
 
     loop {
-        let mut packages_changed = reap_children(&mut running, &mut retry_state);
+        // The exit epoch is read before the exits are taken: an exit published
+        // after this point changes the epoch, so the wait at the bottom of the
+        // pass returns at once instead of missing it.
+        let (exit_epoch, exits) = CHILD_HUB.begin_pass();
+        let mut packages_changed = reap_children(exits, &mut running, &mut retry_state);
         if !startup_complete && startup_unadmitted(&startup_entries, &initially_admitted).is_none() {
             startup_complete = true;
             boot_line("initd: startup admission complete");
@@ -309,7 +327,7 @@ fn main() {
 
         // Spawn, withdrawal and endpoint admission update these sets in the
         // launch pass below. Only reaping or lease adoption/removal can change
-        // them between passes; an idle 10 ms turn needs no String/tree rebuild.
+        // them between passes; an idle turn needs no String/tree rebuild.
         if packages_changed {
             refresh_package_sets(&running, &mut spawned_packages, &mut ready_packages);
         }
@@ -408,6 +426,7 @@ fn main() {
                             endpoint_ready: false,
                         },
                     );
+                    CHILD_HUB.note_spawn();
                     spawned_packages.insert(entry.package_id.clone());
                     if let Some(retry) = retry_state.get_mut(entry.exec.as_str()) {
                         retry.note_spawned(Instant::now());
@@ -487,10 +506,19 @@ fn main() {
             parent_deadline, &mut initially_admitted,
         );
         if launched_this_round {
+            // timing(progress): a launch changed the graph, so the next pass has
+            // real work; yield once so the new child can run before it.
             thread::yield_now();
             continue;
         }
-        thread::sleep(POLL_INTERVAL);
+        CHILD_HUB.wait_for_exit(exit_epoch, supervisor_wait(
+            Instant::now(),
+            (!startup_complete).then_some(startup_deadline),
+            next_rootd_lease_reconciliation,
+            update_recovery.next_due(),
+            defer_secondary_services_until,
+            retry_state.values().map(|state| state.next_attempt),
+        ));
     }
 }
 
@@ -771,6 +799,9 @@ fn report_rootd_service_lease(exec_path: &str, pid: i32, deadline: Option<Instan
                     "rootd lease report retry exec={} pid={pid} errno={errno} attempt={attempt}",
                     exec_path
                 );
+                // timing(backoff): immediate retry of a lease report whose call
+                // already spent its own bounded deadline; attempts are capped by
+                // ROOTD_LEASE_REPORT_MAX_ATTEMPTS.
                 thread::yield_now();
             }
             Err(errno) => {
@@ -812,6 +843,8 @@ fn wait_reported_service_endpoint(
             } => (timeout_ms, pause_ms),
         };
         if pause_ms != 0 {
+            // timing(backoff): the kernel wait returned early without a verdict
+            // (EARLY_RETURN_PAUSE_MS); pause before re-arming it.
             std::thread::sleep(Duration::from_millis(pause_ms));
         }
         // Account for pauses and scheduling delay before every syscall.
@@ -1086,47 +1119,56 @@ fn refresh_package_sets(
 }
 
 fn reap_children(
+    exits: Vec<(i32, i32)>,
     running: &mut BTreeMap<i32, RunningService>,
     retry_state: &mut BTreeMap<String, RetryState>,
 ) -> bool {
     let mut changed = false;
-    loop {
-        let mut status = 0_i32;
-        // SAFETY: `status` is writable for the syscall duration, WNOHANG makes
-        // the operation bounded, and the optional rusage pointer is null.
-        let pid = unsafe {
-            libc::syscall(
-                libc::SYS_wait4 as libc::c_long,
-                -1_i32,
-                &mut status as *mut i32,
-                libc::WNOHANG,
-                std::ptr::null_mut::<libc::rusage>(),
-            ) as i32
-        };
-        if pid > 0 {
-            if let Some(service) = running.remove(&pid) {
-                changed = true;
-                observability_client::warn!(
-                    "initd",
-                    service,
-                    "service exited package={} exec={} pid={} status={}",
-                    service.package_id,
-                    service.exec,
-                    pid,
-                    status
-                );
-                if service.restart {
-                    record_launch_failure(retry_state, service.exec.as_str(), "exit", status);
-                }
+    for (pid, status) in exits {
+        if let Some(service) = running.remove(&pid) {
+            changed = true;
+            observability_client::warn!(
+                "initd",
+                service,
+                "service exited package={} exec={} pid={} status={}",
+                service.package_id,
+                service.exec,
+                pid,
+                status
+            );
+            if service.restart {
+                record_launch_failure(retry_state, service.exec.as_str(), "exit", status);
             }
-            continue;
         }
-        if pid == 0 || (pid == -1 && last_errno() == libc::ECHILD) {
-            break;
-        }
-        break;
     }
     changed
+}
+
+/// How long an idle supervisor pass may park: until the soonest deadline it
+/// owns. Child exits end the park early through `CHILD_HUB`; every other input
+/// of a pass (the launch graph, endpoint admission, activation) is advanced
+/// inside the pass itself, so only time can make an idle pass productive.
+fn supervisor_wait(
+    now: Instant,
+    startup_deadline: Option<Instant>,
+    next_lease_reconciliation: Instant,
+    next_update_poll: Option<Instant>,
+    defer_secondary_until: Option<Instant>,
+    retry_at: impl Iterator<Item = Instant>,
+) -> Duration {
+    startup_deadline
+        .into_iter()
+        .chain([next_lease_reconciliation])
+        .chain(next_update_poll)
+        // An old defer or retry can remain in the table after its pass (e.g.
+        // a dependency is not ready). An expired owner deadline, in contrast,
+        // may have elapsed during this pass and needs the next bounded turn.
+        .chain(defer_secondary_until.filter(|due| *due > now))
+        .chain(retry_at.filter(|due| *due > now))
+        .map(|due| due.saturating_duration_since(now))
+        .min()
+        .unwrap_or(ROOTD_LEASE_RECONCILIATION_INTERVAL)
+        .clamp(SUPERVISOR_WAIT_FLOOR, ROOTD_LEASE_RECONCILIATION_INTERVAL)
 }
 
 fn record_launch_failure(
@@ -1415,10 +1457,12 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        POLL_INTERVAL, RUNTIMED_EXEC_PATH, TASK_WEIGHT_INTERACTIVE_FLAG,
+        RUNTIMED_EXEC_PATH, TASK_WEIGHT_INTERACTIVE_FLAG,
         classify_service_ready_status, cleanup_spawned_service, endpoint_wait_args,
-        exec_weight_micros,
+        exec_weight_micros, supervisor_wait, ROOTD_LEASE_RECONCILIATION_INTERVAL,
+        SUPERVISOR_WAIT_FLOOR,
     };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn package_snapshots_remove_exited_readiness_and_admit_replacements() {
@@ -1485,8 +1529,39 @@ mod tests {
     }
 
     #[test]
-    fn steady_supervisor_poll_is_bounded_without_two_millisecond_churn() {
-        assert_eq!(POLL_INTERVAL, std::time::Duration::from_millis(10));
+    fn idle_supervisor_parks_until_its_nearest_deadline_not_a_fixed_tick() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let none = || std::iter::empty::<Instant>();
+        // Nothing but the 100 ms lease reconciliation: park for it, once.
+        assert_eq!(
+            supervisor_wait(now, None, now + ms(100), None, None, none()),
+            ms(100)
+        );
+        // A retry backoff shorter than the reconciliation wins.
+        assert_eq!(
+            supervisor_wait(now, None, now + ms(100), None, None, [now + ms(50)].into_iter()),
+            ms(50)
+        );
+        // The startup deadline and update poll are deadlines too.
+        assert_eq!(
+            supervisor_wait(now, Some(now + ms(30)), now + ms(100), Some(now + ms(60)), None, none()),
+            ms(30)
+        );
+        // Owner deadlines can expire during the pass; don't park for a
+        // whole interval. Only stale dependency retries can be ignored.
+        assert_eq!(
+            supervisor_wait(now + ms(500), None, now, None, None, [now].into_iter()),
+            SUPERVISOR_WAIT_FLOOR
+        );
+        assert_eq!(
+            supervisor_wait(now, None, now + ms(100), None, Some(now), [now].into_iter()),
+            ROOTD_LEASE_RECONCILIATION_INTERVAL
+        );
+        assert_eq!(
+            supervisor_wait(now, None, now + ms(100), None, None, [now + Duration::from_micros(10)].into_iter()),
+            SUPERVISOR_WAIT_FLOOR
+        );
     }
 
     #[test]

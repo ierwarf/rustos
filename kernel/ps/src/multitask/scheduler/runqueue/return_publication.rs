@@ -41,27 +41,19 @@ fn publish_return_inner(
     // makes Blocked visible this return writes nothing more. A CAS lost to a raced wake
     // leaves a token naming a generation no owner word carries, which no reader accepts
     // and the next bind overwrites.
-    loop {
-        let observed = owner(slot);
-        if observed.state.is_terminal() {
-            return ReturnPublication::Terminal;
-        }
-        assert!(
-            observed.state == RunOwnerState::Running && observed.cpu == Some(cpu),
-            "CPU return lacks original Running custody slot={slot} owner={observed:?} cpu={cpu}"
-        );
-        if observed.runnable && allow_local {
-            break;
-        }
+    let bind_blocked = |observed: &RunOwnerSnapshot| {
         // I3: the ReturnBlocked row publishes exactly the next generation.
         frame_publication::bind_local_owner_generation(slot, observed.generation + 1);
+    };
+    match return_blocked(slot, cpu, allow_local, |observed| {
+        bind_blocked(observed);
         before_cas(slot);
-        if let Ok(blocked) = transition(slot, observed, OwnerEvent::ReturnBlocked, None) {
-            let _ = blocked.settled();
-            return ReturnPublication::Blocked {
-                was_runnable: observed.runnable,
-            };
+    }) {
+        BlockedReturn::Terminal => return ReturnPublication::Terminal,
+        BlockedReturn::Blocked { was_runnable } => {
+            return ReturnPublication::Blocked { was_runnable };
         }
+        BlockedReturn::Local => {}
     }
     let mut rq = RUN_QUEUES[cpu].inner.lock();
     loop {
@@ -82,6 +74,9 @@ fn publish_return_inner(
             before_cas(slot);
             transition(slot, observed, OwnerEvent::ReturnLocal, Some(cpu))
         } else {
+            // Our leaf excludes only same-CPU wake insertion. Other CPUs can
+            // claim Blocked and rebind immediately after the CAS.
+            bind_blocked(&observed);
             before_cas(slot);
             transition(slot, observed, OwnerEvent::ReturnBlocked, None)
         };
@@ -89,16 +84,10 @@ fn publish_return_inner(
             let next = committed.next;
             if local {
                 committed.into_duty().run_queue_inserted(&rq);
+                frame_publication::bind_local_owner_generation(slot, next.generation);
+                RUN_QUEUES[cpu].publish_load(&mut rq);
             } else {
                 let _ = committed.settled();
-            }
-            // The complete outgoing frame also belongs to a blocked return.
-            // Original Current/Transition still excludes reads until RSP ACK;
-            // afterwards a typed wake must observe THIS committed generation.
-            // The queue leaf excludes a concurrent wake's later rebind here.
-            frame_publication::bind_local_owner_generation(slot, next.generation);
-            if local {
-                RUN_QUEUES[cpu].publish_load(&mut rq);
             }
             return if local {
                 ReturnPublication::Local
@@ -133,37 +122,35 @@ fn publish_blocked_wake_inner(
 ) -> RemoteWakeOutcome {
     validate_cpu(cpu);
     let mut rq = RUN_QUEUES[cpu].inner.lock();
-    loop {
-        let observed = owner(slot);
-        if observed.state.is_terminal() || observed.state == RunOwnerState::Dormant {
-            return RemoteWakeOutcome::Rejected;
+    let claimed = claim_blocked_wake(slot, cpu, |edit| match edit {
+        QueueEdit::Insert => {
+            rq.insert(slot, weight);
+            before_cas(slot);
         }
-        if super::ipc_handoff::local_wake_owner_is_already_owned(observed.state) {
-            return RemoteWakeOutcome::AlreadyOwned { cpu: observed.cpu };
+        QueueEdit::Remove => {
+            rq.remove(slot, weight);
+            RUN_QUEUES[cpu].publish_load(&mut rq);
         }
-        if observed.state == RunOwnerState::Paired {
+    });
+    match claimed {
+        BlockedWake::Rejected => RemoteWakeOutcome::Rejected,
+        BlockedWake::AlreadyOwned { cpu } => RemoteWakeOutcome::AlreadyOwned { cpu },
+        BlockedWake::Paired { cpu, generation } => {
             drop(rq);
-            if let Some(pair_cpu) = observed.cpu {
-                super::super::pair::request_break_with_wake(pair_cpu, slot, observed.generation);
+            if let Some(pair_cpu) = cpu {
+                super::super::pair::request_break_with_wake(pair_cpu, slot, generation);
                 #[cfg(not(test))]
                 crate::multitask::irq::request_target_reschedule(pair_cpu);
             }
-            return RemoteWakeOutcome::Rejected;
+            RemoteWakeOutcome::Rejected
         }
-        if observed.state != RunOwnerState::Blocked {
-            return RemoteWakeOutcome::Rejected;
-        }
-        rq.insert(slot, weight);
-        before_cas(slot);
-        if let Ok(committed) = transition(slot, observed, OwnerEvent::WakeLocal, Some(cpu)) {
+        BlockedWake::Claimed(committed) => {
             let next = committed.next;
             committed.into_duty().run_queue_inserted(&rq);
             frame_publication::bind_local_owner_generation(slot, next.generation);
             RUN_QUEUES[cpu].publish_load(&mut rq);
-            return RemoteWakeOutcome::Published { cpu, notify: false };
+            RemoteWakeOutcome::Published { cpu, notify: false }
         }
-        rq.remove(slot, weight);
-        RUN_QUEUES[cpu].publish_load(&mut rq);
     }
 }
 

@@ -58,8 +58,10 @@ const BULK_READ_WINDOW_BYTES: usize = 512 * 1024;
 const BULK_READ_LOCKED_CHUNK_BYTES: usize = 128 * 1024;
 /// How long an idle worker stays parked for warm reuse before exiting cleanly.
 #[cfg(not(test))]
+// timing(expiry): how long an idle bulk-read worker stays warm before it retires; a real timer, not a poll
 const WORKER_IDLE_RETIRE_NS: u64 = 2_000_000_000;
 /// Bounded futex wait slice so the idle timer stays responsive.
+// timing(expiry): the idle worker's retirement time is a real timer; a submit wakes it at once, so the slice only bounds a lost wake and the retirement check, it is not a poll of the slot.
 #[cfg(not(test))]
 const IDLE_FUTEX_STEP_NS: u64 = 250_000_000;
 

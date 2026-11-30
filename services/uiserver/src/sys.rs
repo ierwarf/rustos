@@ -184,6 +184,9 @@ pub(crate) fn publish_input_pointer_surface(display: DisplayInfo) -> Result<(), 
         };
         if is_syscall_error(endpoint) {
             last_errno = errno_from_result(endpoint);
+            // timing(backoff): inputd may not have registered yet at startup. The
+            // endpoint-wait syscall admits only the supervisor, so a bounded
+            // 10 x 10 ms re-lookup is the whole startup window.
             thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
@@ -201,6 +204,7 @@ pub(crate) fn publish_input_pointer_surface(display: DisplayInfo) -> Result<(), 
         };
         if is_syscall_error(call) {
             last_errno = errno_from_result(call);
+            // timing(backoff): same bounded startup window as the lookup above.
             thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
@@ -226,6 +230,8 @@ pub(crate) fn mark_display_policy_ready() {
 fn serve_display_policy(endpoint: u64) {
     boot_line("uiserver: display policy worker enter");
     let mut first_request = true;
+    // timing(backoff): first pause after a failed receive.
+    let mut receive_backoff = std::time::Duration::from_millis(10);
     loop {
         let mut request = syscall_abi::CommercialMaxProtocolRequest::default();
         let mut reply_cap = 0_u64;
@@ -243,9 +249,15 @@ fn serve_display_policy(endpoint: u64) {
             )
         };
         if is_syscall_error(received) {
-            thread::sleep(std::time::Duration::from_millis(10));
+            // timing(backoff): exponential (10 ms doubling to 250 ms) after a failed
+            // receive, reset by the next success, so a dead endpoint cannot spin.
+            thread::sleep(receive_backoff);
+            // timing(backoff): cap of the receive-failure backoff.
+            receive_backoff = (receive_backoff * 2).min(std::time::Duration::from_millis(250));
             continue;
         }
+        // timing(backoff): reset after a successful receive.
+        receive_backoff = std::time::Duration::from_millis(10);
         let trace_first_request = first_request;
         if trace_first_request {
             boot_line("uiserver: display policy first request received");

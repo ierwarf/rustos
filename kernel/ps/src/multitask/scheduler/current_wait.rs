@@ -158,11 +158,10 @@ impl CurrentSlot {
         runqueue::wait::try_publish_arm(self.slot, kind, id)
     }
     fn cancel(&self) -> bool {
-        if !runqueue::wait::armed(self.slot) || runqueue::wait::blocked(self.slot) {
+        if !runqueue::wait::try_cancel_arm(self.slot) {
             return false;
         }
         runqueue::wait::set_ready_since_ticks(self.slot, 0);
-        runqueue::wait::clear_arm(self.slot);
         true
     }
     fn commit(&self) -> bool {

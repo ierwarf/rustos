@@ -247,6 +247,34 @@ fn fast_call_rollback_restores_exact_front_waiter_and_custody() {
 }
 
 #[test]
+fn fast_call_rollback_restores_exact_front_waiter_and_custody_after_withdrawal() {
+    // The receiver left while its request was reserved: rollback must put it
+    // back at the front with the capacity it advertised, not a default one.
+    with_isolated_ipc_test(|| {
+        let endpoint = super::super::create_endpoint().expect("create endpoint");
+        super::super::add_endpoint_receiver_waiter_with_capacity(endpoint, 41, 7)
+            .expect("add waiter");
+        let (reply, receiver) =
+            super::super::reserve_fast_endpoint_call(endpoint, 400, 40, b"seven12", None)
+                .expect("reserve rollback frame");
+        assert_eq!(receiver, 41);
+        super::super::remove_endpoint_waiter_for_task(endpoint, 41);
+        super::super::rollback_fast_endpoint_call(endpoint, reply, 40, 41)
+            .expect("rollback after withdrawal");
+        assert_eq!(
+            super::super::reserve_fast_endpoint_call(endpoint, 430, 43, b"eight123", None),
+            Err(super::super::IpcError::NoMemory),
+            "the restored waiter keeps its advertised capacity"
+        );
+        let (next_reply, next_receiver) =
+            super::super::reserve_fast_endpoint_call(endpoint, 430, 43, b"seven12", None)
+                .expect("retry uses the restored waiter");
+        assert_eq!(next_receiver, 41);
+        super::super::cancel_endpoint_call(next_reply, 43).expect("cancel retry");
+    });
+}
+
+#[test]
 fn fast_call_cancel_and_endpoint_failure_have_one_terminal_owner() {
     with_isolated_ipc_test(|| {
         let endpoint = super::super::create_endpoint_for_task(Some(90)).expect("create endpoint");

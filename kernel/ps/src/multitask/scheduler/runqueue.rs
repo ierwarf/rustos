@@ -71,7 +71,12 @@ pub(super) use ownership::{
     commit_wait, owner, owner_sequenced, set_runnable, transition, DutyKind, EnqueueDuty,
     OwnerEvent, RunOwnerSnapshot, RunOwnerState, Transition, WaitCommitOutcome,
 };
-use ownership::{clear_wait_arm, publish_wait_arm, set_wait_armed, set_wait_reason, wake_wait_locked};
+use ownership::{
+    claim_blocked_wake, clear_wait_arm, return_blocked, set_wait_armed, set_wait_reason,
+    BlockedReturn, BlockedWake, QueueEdit,
+};
+#[cfg(test)]
+use ownership::{publish_wait_arm, wake_wait_locked};
 pub(super) mod conservation;
 
 const RQ_SLOT_WORDS: usize = task_table::MAX_TASK_SLOTS / 64;
@@ -643,11 +648,11 @@ impl RemoteWakeMailbox {
     }
 
     fn publish(&mut self, record: RunTransfer) -> usize {
-        if let Some(existing) = self
-            .records
-            .find_mut(&MAILBOX_POOL, |queued| queued.slot == record.slot)
-        {
-            *existing = record;
+        if self.records.update_first(
+            &MAILBOX_POOL,
+            |queued| queued.slot == record.slot,
+            |existing| *existing = record,
+        ) {
             return self.len;
         }
         assert!(

@@ -1,5 +1,7 @@
 extern crate std;
+use super::table::*;
 use super::*;
+use core::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 static SERIAL: Mutex<()> = Mutex::new(());

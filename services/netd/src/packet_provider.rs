@@ -87,6 +87,11 @@ where
                 debug_line("netd: authenticated DVM network control timed out");
                 libc::ENODEV
             })?;
+        // timing(hardware): the broker exposes no notification for the DVM
+        // authenticated-control transition (missing primitive: a broker
+        // status-change wait). The retry is bounded by the request deadline
+        // and the 5 s lifecycle timer and only runs while a socket-create
+        // request is parked on a transitional provider.
         sleep(request_wait.min(lifecycle_left));
     }
 }

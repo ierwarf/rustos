@@ -300,20 +300,7 @@ fn reap_expired_sessions() {
 }
 
 fn wake_snapshot_workers(word: &AtomicU32) {
-    // SAFETY: the aligned atomic word is static shared process memory. The
-    // wake is only a hint: READY remains the sole admission authority, and a
-    // timed wait preserves progress even when a wake is refused.
-    let _ = unsafe {
-        rustos_svc_runtime::syscall::syscall6(
-            linux_abi::SYS_FUTEX,
-            word.as_ptr() as u64,
-            (linux_abi::FUTEX_WAKE | linux_abi::FUTEX_PRIVATE_FLAG) as u64,
-            SNAPSHOT_WORKERS as u64,
-            0,
-            0,
-            0,
-        )
-    };
+    super::futex_park::futex_wake(word, SNAPSHOT_WORKERS);
 }
 
 #[cfg(not(test))]
@@ -321,30 +308,7 @@ fn wait_snapshot_work(word: &AtomicU32, expected: u32) {
     reap_expired_sessions();
     let now = rustos_svc_runtime::syscall::monotonic_nanos();
     let wait_ns = vfsd::snapshot_sessions::idle_wait_ns(SESSIONS.lock().next_lease_end(now), now);
-    let timeout = linux_abi::LinuxTimespec {
-        tv_sec: (wait_ns / 1_000_000_000) as i64,
-        tv_nsec: (wait_ns % 1_000_000_000) as i64,
-    };
-    // SAFETY: the static word and initialized timeout outlive the synchronous
-    // syscall. WAIT compares and registers atomically with respect to WAKE;
-    // publication after an empty scan cannot slip through that boundary.
-    let status = unsafe {
-        rustos_svc_runtime::syscall::syscall6(
-            linux_abi::SYS_FUTEX,
-            word.as_ptr() as u64,
-            (linux_abi::FUTEX_WAIT | linux_abi::FUTEX_PRIVATE_FLAG) as u64,
-            u64::from(expected),
-            (&timeout as *const linux_abi::LinuxTimespec) as u64,
-            0,
-            0,
-        )
-    };
-    // Success, stale comparison, interruption and timeout all re-scan READY.
-    // Unsupported/refused waiter admission must not turn into a busy loop.
-    if !matches!(status, 0 | -11 | -4 | -110) {
-        // timing(backoff): refused futex admission must not become a busy loop
-        rustos_svc_runtime::syscall::sleep_millis(1);
-    }
+    super::futex_park::futex_wait(word, expected, wait_ns as i64);
 }
 
 /// Claims any published job, returning the slot the caller now owns.

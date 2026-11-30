@@ -4,11 +4,18 @@
 extern crate alloc;
 
 pub mod admission;
+pub mod class_limit;
+#[cfg(feature = "global-allocator")]
+mod alloc_lock;
 pub mod allocator;
 pub mod completion_wait;
+mod slot_pool;
 pub mod ipc;
 pub mod pager;
 pub mod provider_client;
+pub mod retry_backoff;
+mod wake_audit;
+mod drain_ack;
 pub mod loader_client;
 pub mod lifecycle;
 pub mod checkpoint_idl;

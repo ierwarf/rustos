@@ -209,6 +209,9 @@ pub(super) enum ReadyRecord<'a> {
 /// published cross-CPU successor cannot jump over an earlier scanned CPU.
 /// The caller owns the sink. Producers may continue publishing.
 pub(super) fn drain(limit: usize, mut emit: impl FnMut(ReadyRecord<'_>)) -> usize {
+    // ORDERING: Acquire pairs with the AcqRel sequence allocation in `enqueue`:
+    // only sequence numbers allocated before the observed increment enter
+    // this batch. Earlier reservations can still publish Ready during the scan.
     let cutoff = DEFERRED.next_sequence.load(Ordering::Acquire);
     let mut emitted = 0;
     while emitted < limit {

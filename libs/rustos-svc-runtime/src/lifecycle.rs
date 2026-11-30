@@ -13,12 +13,12 @@ use rustos_user_abi::syscall::{
 
 pub struct DrainCursor {
     notify_addr: u64,
-    acknowledged: Option<u64>,
+    ack: crate::drain_ack::DrainAck,
 }
 
 impl DrainCursor {
     pub const fn new() -> Self {
-        Self { notify_addr: 0, acknowledged: None }
+        Self { notify_addr: 0, ack: crate::drain_ack::DrainAck::new() }
     }
 
     /// Try once at startup. Older kernels and mapping failures leave the
@@ -60,20 +60,18 @@ impl DrainCursor {
         fetch: impl FnOnce(&mut [LifecycleEventWire; LIFECYCLE_DRAIN_MAX_EVENTS]) -> Result<usize, i64>,
         mut apply: impl FnMut(&LifecycleEventWire),
     ) -> Result<(), i64> {
-        if seq.is_some() && self.acknowledged == seq {
+        if self.ack.is_current(seq) {
             return Ok(());
         }
-        self.acknowledged = None;
+        self.ack.begin_turn();
         let mut events = [LifecycleEventWire::default(); LIFECYCLE_DRAIN_MAX_EVENTS];
         let count = fetch(&mut events)?;
         for event in events.get(..count).ok_or(71)? {
             apply(event);
         }
-        if count < events.len() {
-            // A later notification (even if seen during copyout) must be
-            // checked next turn. Never sample again to acknowledge this turn.
-            self.acknowledged = seq;
-        }
+        // A later notification (even if seen during copyout) must be checked
+        // next turn. Never sample again to acknowledge this turn.
+        self.ack.finish_turn(seq, count, events.len());
         Ok(())
     }
 }
@@ -119,6 +117,6 @@ mod tests {
         let mut cursor = DrainCursor::new();
         for _ in 0..2 { cursor.drain_observed(None, |_| Ok(1), |_| {}).unwrap(); }
         assert_eq!(cursor.drain_observed(Some(1), |_| Ok(LIFECYCLE_DRAIN_MAX_EVENTS + 1), |_| unreachable!()), Err(71));
-        assert_eq!(cursor.acknowledged, None);
+        assert_eq!(cursor.ack.acknowledged(), None);
     }
 }

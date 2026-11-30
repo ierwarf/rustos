@@ -132,6 +132,8 @@ fn runtime_sync_worker(runtime: RuntimeClient, shared: Arc<Mutex<SharedRuntimeSt
         let Ok((snapshot, digest)) =
             runtime.watch_running_programs(observed_digest, RUNTIME_WATCH_WAIT)
         else {
+            // timing(backoff): pace re-enrollment after a failed IPC; successful
+            // watches use the broker's change edge and never sleep here.
             thread::sleep(RUNTIME_SYNC_RETRY_BACKOFF);
             continue;
         };
@@ -165,6 +167,10 @@ fn runtime_sync_worker(runtime: RuntimeClient, shared: Arc<Mutex<SharedRuntimeSt
         shared.running_programs = running_programs;
         shared.running_program_count = running_count;
         shared.generation = shared.generation.wrapping_add(1).max(1);
+        // Publish first, then wake: the main loop refreshes on the wake edge
+        // instead of sampling this state on a timer.
+        drop(shared);
+        crate::input_loop::wake_main_loop();
     }
 }
 

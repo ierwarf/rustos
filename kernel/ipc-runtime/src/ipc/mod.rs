@@ -26,10 +26,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 mod endpoint_priority;
 mod endpoint_receive;
 mod receiver_reservation;
+mod reply_mirror;
 mod reply_publication;
 mod shared_region_hold;
 mod slab;
 mod virtual_rendezvous;
+mod virtual_slot_table;
 
 pub use endpoint_priority::EndpointCallPriority;
 use endpoint_priority::EndpointObject;

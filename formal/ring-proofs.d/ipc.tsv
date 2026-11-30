@@ -1,0 +1,54 @@
+# lane_ipc registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	ipc_slab	lane_ipc	0	kani,loom,shuttle	kernel/ipc-runtime/src/ipc/slab.rs	generational slab: slot lock, occupancy bitmap, handle generations
+rule	ipc_slab	use nucleus_core::util::cache_padded::CachePadded;	use super::CachePadded;
+rule	ipc_slab	use nucleus_core::util::lockdep::{MAX_TRACKED_CPUS, TrackedSpinLock, current_cpu_index};	use super::{MAX_TRACKED_CPUS, TrackedSpinLock, current_cpu_index};
+rule	ipc_slab	    pub const fn new() -> Self {	    pub fn new() -> Self {
+rule	ipc_slab	slots: [const { CacheAligned(TrackedSpinLock::new(Slot::new())) }; N],	slots: core::array::from_fn(|_| CacheAligned(TrackedSpinLock::new(Slot::new()))),
+rule	ipc_slab	occupied: [const { AtomicU64::new(0) }; MAX_OCCUPANCY_WORDS],	occupied: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	ipc_slab	let mut hints = [const { CachePadded::new(AtomicUsize::new(0)) }; MAX_TRACKED_CPUS];	let mut hints: [CachePadded<AtomicUsize>; MAX_TRACKED_CPUS] = core::array::from_fn(|_| CachePadded::new(AtomicUsize::new(0)));
+rule	ipc_slab	    const fn initial_hints()	    fn initial_hints()
+rule	ipc_slab	pub(super) struct GenerationalSlab<	pub struct GenerationalSlab<
+rule	ipc_slab	pub(super) fn slot_index<	pub fn slot_index<
+rule	ipc_slab	pub(super) fn identity_components<	pub fn identity_components<
+rule	ipc_slab	struct Slot<T> {	pub struct Slot<T> {
+rule	ipc_slab	    generation: u64,	    pub generation: u64,
+rule	ipc_slab	    value: Option<T>,	    pub value: Option<T>,
+rule	ipc_slab	    const fn new() -> Self {	    pub const fn new() -> Self {
+rule	ipc_slab	    fn handle(&self, index: usize)	    pub fn handle(&self, index: usize)
+rule	ipc_slab	    fn retire_generation(&mut self)	    pub fn retire_generation(&mut self)
+rule	ipc_slab	fn decode_handle<const N: usize>	pub fn decode_handle<const N: usize>
+rule	ipc_slab	const INDEX_BITS:	pub const INDEX_BITS:
+rule	ipc_slab	const INDEX_MASK:	pub const INDEX_MASK:
+rule	ipc_slab	const MAX_GENERATION:	pub const MAX_GENERATION:
+source	ipc_reply_mirror	lane_ipc	0	kani,loom,shuttle	kernel/ipc-runtime/src/ipc/reply_mirror.rs	reply-slot publication mirror (owner/ready/message id words)
+rule	ipc_reply_mirror	    pub const fn new() -> Self {	    pub fn new() -> Self {
+rule	ipc_reply_mirror	message_ids: [const { AtomicU64::new(0) }; N],	message_ids: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	ipc_reply_mirror	owner_handles: [const { AtomicU64::new(0) }; N],	owner_handles: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	ipc_reply_mirror	ready_handles: [const { AtomicU64::new(0) }; N],	ready_handles: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	ipc_reply_mirror	pub(super) struct ReplyMirror<	pub struct ReplyMirror<
+rule	ipc_reply_mirror	    pub(super) fn 	    pub fn 
+source	ipc_ingestion_waiter	lane_ipc	0	kani,loom,shuttle	kernel/io-manager/src/input/ingestion_waiter.rs	inputd DVM ingestion wake slot
+source	ipc_doorbell_arm	lane_ipc	0	kani,loom,shuttle	kernel/io-manager/src/io/doorbell_arm.rs	network doorbell arm and producer kick handshake
+rule	ipc_doorbell_arm	pub(super) fn	pub fn
+mirror	ipc_doorbell_arm	kernel/io-manager/src/io/dvm_network.rs	super::doorbell_arm::publish_wait_arm(wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET));
+mirror	ipc_doorbell_arm	driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c	static int take_rx_wait_arm(volatile uint8_t *base) {\n    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+mirror	ipc_doorbell_arm	driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c	put32(net->base + TX_WAIT_ARMED, 1U);\n    /* Pair with the RustOS producer's fence after publishing its cursor. */\n    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+proof	ipc-slab-last-slot	loom+shuttle	ipc_slab	ipc_slab_last_slot_goes_to_exactly_one_inserter	two inserters racing for the last slot: exactly one wins, the loser gets its value back, the bitmap counts the winner
+proof	ipc-slab-two-inserters	loom+shuttle	ipc_slab	ipc_slab_concurrent_inserters_never_share_a_slot	two inserters over two slots get distinct handles and both values stay visible
+proof	ipc-slab-aba	loom+shuttle	ipc_slab	ipc_slab_stale_handle_never_aliases_a_reused_slot	racing removers free a slot once (no double free) and a stale handle never reads or removes the reused slot's new occupant
+proof	ipc-slab-drain	loom+shuttle	ipc_slab	ipc_slab_drain_and_remove_deliver_each_value_once	a bulk drain racing a remove delivers every value exactly once and leaves the occupancy bitmap empty
+proof	ipc-reply-visible	loom+shuttle	ipc_reply_mirror	ipc_reply_mirror_publication_is_visible_after_handshake	a reader that observed the insert sees the message id; one that observed the publication never sees the reply pending
+proof	ipc-reply-pending	loom+shuttle	ipc_reply_mirror	ipc_reply_mirror_pending_reply_is_seen_pending	a reply inserted before the reader's handshake is seen pending
+proof	ipc-reply-stale-clear	loom+shuttle	ipc_reply_mirror	ipc_reply_mirror_stale_clear_never_regresses_a_newer_generation	a delayed clear of a retired generation never turns the slot's newer terminal reply back into a pending one (found bug)
+proof	ipc-ingestion-exclusive	loom+shuttle	ipc_ingestion_waiter	ipc_ingestion_slot_claims_are_exclusive	two claimants of the inputd ingestion slot: exactly one wins and the loser never displaces it
+proof	ipc-ingestion-sweep	loom+shuttle	ipc_ingestion_waiter	ipc_ingestion_slot_sweep_wakes_every_claim_once	claims racing a wake sweep: every successful claim is woken exactly once
+proof	ipc-ingestion-reclaim	loom+shuttle	ipc_ingestion_waiter	ipc_ingestion_slot_reclaim_races_the_dead_holders_release	a reclaim of a dead holder racing that holder's release always ends holding the slot
+proof	ipc-doorbell-sc	loom+shuttle	ipc_doorbell_arm	ipc_doorbell_never_leaves_a_sleeping_consumer_unrung	paired SeqCst fences around arm and producer cursor publication; a consumer that missed the record is rung
+proof	ipc-slab-model	exhaustive	ipc_slab	ipc_slab_every_sequence_matches_the_reference_model	every 6-op sequence on a 2-slot slab matches a reference model: unique handles, stale handles dead, full refusal returns the value, bitmap exact
+proof	ipc-slab-codec	exhaustive	ipc_slab	ipc_slab_handle_codec_rejects_every_malformed_handle	in-range handles round-trip; zero index, zero generation and out-of-range index never decode
+proof	ipc-reply-lifecycle	exhaustive	ipc_reply_mirror	ipc_reply_mirror_every_lifecycle_matches_the_contract	every 7-op reply-slot lifecycle incl. delayed stale clears: a handle is pending exactly while it is the live unpublished owner
+proof	ipc-ingestion-table	exhaustive	ipc_ingestion_waiter	ipc_ingestion_slot_follows_its_claim_table	claim/release/take table over holder, liveness and claimant: live holder refuses, dead is reclaimed, only the holder releases, take wakes once
+proof	ipc-slab-handle-codec	kani	ipc_slab	ipc_slab_handle_codec_round_trips	every issuable (slot, generation) handle decodes back to itself
+proof	ipc-slab-generation	kani	ipc_slab	ipc_slab_generation_retire_never_wraps	retire advances a generation by one and retires the last one to dead zero instead of wrapping
+proof	ipc-slab-reuse	kani	ipc_slab	ipc_slab_reused_slot_rejects_the_stale_handle	insert, remove, insert on one slot: the stale handle reads and removes nothing, handles differ
+proof	ipc-reply-clear-own	kani	ipc_reply_mirror	ipc_reply_mirror_clear_touches_only_its_own_handle	clear of another generation's handle leaves a live reply's pending/terminal state unchanged

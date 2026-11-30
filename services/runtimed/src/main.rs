@@ -54,8 +54,11 @@ pub(crate) const UI_SERVER_TASK_WEIGHT_MICROS: u64 =
 // the broker has promised to act on (`spawn::next_idle_delay`), and this
 // ceiling, a liveness backstop that the loop audits - a turn that finds work
 // after a backstop expiry is a lost wake and is reported, not tolerated.
+// timing(park): liveness backstop of the broker's single idle wait; every event ends the park, a work-finding turn after an expiry is reported as a lost wake
 pub(crate) const IDLE_BACKSTOP: Duration = Duration::from_millis(1_000);
+// timing(backoff): base spacing of retries of a failed launch step; grows to MAX_LAUNCH_RETRY_BACKOFF
 pub(crate) const RETRY_BACKOFF: Duration = Duration::from_millis(100);
+// timing(backoff): cap of the exponential launch retry spacing
 pub(crate) const MAX_LAUNCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 // Runtimed also owns the sessiond endpoint. A single session request must not
 // be separated from the next already-queued request by catalog, launch, reap,
@@ -64,8 +67,11 @@ pub(crate) const MAX_LAUNCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const SESSION_REQUEST_DRAIN_BUDGET: usize = IPC_CONTROL_DRAIN_BUDGET;
 // A DVM-volume `EAGAIN` is an explicit readiness transition, not a failed
 // launch. Keep retry traffic below the UI-core and storage-ready paths.
+// timing(backoff): first retry after a DVM volume answered not-ready (EAGAIN); doubles to MAX_LAUNCH_RETRY_BACKOFF; an event path (storaged notifies runtimed's endpoint on readiness) is designed but not built, see docs/ai/polling-p2.md
 pub(crate) const STORAGE_NOT_READY_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+// timing(backoff): spacing of UI bootstrap retries after a failed attempt
 const UI_BOOTSTRAP_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+// timing(expiry): deadline of one service request
 pub(crate) const SERVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_POLICY_LAUNCH_ATTEMPTS_PER_TICK: usize = 1;
 pub(crate) const MAX_EXEC_ARG_COUNT: usize = 32;
@@ -563,6 +569,7 @@ impl LoopPassTiming {
     /// Each report is a few hundred debugcon bytes, one hypervisor exit per
     /// byte. Reporting every slow pass made an overloaded broker slower still,
     /// so consecutive reports are spaced and the gap is counted instead.
+    // timing(pace): spacing of slow-pass diagnostic reports so reporting cannot slow the broker further
     const REPORT_INTERVAL: Duration = Duration::from_millis(250);
 
     fn begin(&mut self) {

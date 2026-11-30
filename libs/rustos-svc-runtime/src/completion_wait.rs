@@ -19,41 +19,19 @@
 //! each wake addressed to the thread that asked for it.
 
 use crate::ipc;
+use crate::slot_pool::{claim_slot, release_slot};
+use crate::wake_audit::WakeAudit;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rustos_user_abi::syscall::{IpcRecvWithSenderArgs, SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED};
 use rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS;
 
 /// Concurrent waiters per process. Beyond it a waiter uses its own delay.
 const SLOTS: usize = 32;
-const ALL: u32 = u32::MAX;
 
 static BUSY: AtomicU32 = AtomicU32::new(0);
 static ENDPOINT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Services already allowed to notify the slot's endpoint (bit per service id).
 static ALLOWED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-
-/// Claims the lowest free slot of `busy`, or `None` when every slot is taken.
-fn claim_slot(busy: &AtomicU32) -> Option<usize> {
-    let mut seen = busy.load(Ordering::Relaxed);
-    loop {
-        let free = !seen & ALL;
-        if free == 0 {
-            return None;
-        }
-        let bit = free & free.wrapping_neg();
-        // ORDERING: Acquire pairs with the Release in `release_slot`, so the
-        // previous holder's endpoint/grant stores are visible to the new one.
-        match busy.compare_exchange_weak(seen, seen | bit, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return Some(bit.trailing_zeros() as usize),
-            Err(now) => seen = now,
-        }
-    }
-}
-
-fn release_slot(busy: &AtomicU32, slot: usize) {
-    // ORDERING: Release publishes this holder's endpoint/grant stores.
-    busy.fetch_and(!(1u32 << slot), Ordering::Release);
-}
 
 /// One borrowed wait endpoint. Dropping it returns the slot to the pool.
 pub struct CompletionWait {
@@ -166,8 +144,8 @@ pub enum WaitEnd {
 pub struct CompletionPacer {
     wait: Option<CompletionWait>,
     notifier_service: u64,
-    /// The last wait ran to the full backstop with nothing notified.
-    backstop_reached: bool,
+    /// Whether the last wait ran to the full backstop with nothing notified.
+    audit: WakeAudit,
 }
 
 /// Lost wakes tolerated before pacers stop trusting the notification.
@@ -180,7 +158,7 @@ impl CompletionPacer {
         Self {
             wait: if trusted { CompletionWait::acquire(notifier_service) } else { None },
             notifier_service,
-            backstop_reached: false,
+            audit: WakeAudit::new(),
         }
     }
 
@@ -199,15 +177,17 @@ impl CompletionPacer {
     pub fn wait_event(&mut self, remaining_ms: u64) {
         let Some(wait) = &self.wait else { return };
         let limit = remaining_ms.min(COMPLETION_WAIT_BACKSTOP_MS);
-        self.backstop_reached =
-            wait.wait_ms(limit) == WaitEnd::Expired && limit == COMPLETION_WAIT_BACKSTOP_MS;
+        self.audit.after_wait(
+            wait.wait_ms(limit) == WaitEnd::Expired,
+            limit,
+            COMPLETION_WAIT_BACKSTOP_MS,
+        );
     }
 
     /// Reports what the read after a wait found. `finished` is whether the
     /// provider's work had already ended.
     pub fn observe(&mut self, finished: bool) {
-        let missed = core::mem::take(&mut self.backstop_reached) && finished;
-        if !missed {
+        if !self.audit.observe(finished) {
             return;
         }
         let total = MISSED_WAKES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -260,7 +240,11 @@ mod tests {
     }
 
     fn pacer(backstop_reached: bool) -> CompletionPacer {
-        CompletionPacer { wait: None, notifier_service: 2, backstop_reached }
+        CompletionPacer {
+            wait: None,
+            notifier_service: 2,
+            audit: { let mut audit = WakeAudit::new(); audit.after_wait(backstop_reached, 1, 1); audit },
+        }
     }
 
     #[test]

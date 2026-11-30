@@ -35,6 +35,7 @@ pub fn failed_open_checkpoint_errno(checkpoint_errno: i32, cancellation: Result<
     }
 }
 
+// timing(backoff): attempt count of the bounded open-billing retry, not a time
 const MAX_RETRIES: usize = 3;
 /// Receipt ACKs are sent only once this many are queued, in one batched call.
 pub const ACK_LOW_WATER: usize = PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES;

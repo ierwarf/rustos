@@ -13,23 +13,13 @@
 //!   `call_storaged_bulk` treats as "no operation end": the call is still bounded
 //!   by its own call limit.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::end_table::{claim, clear, lookup, Slot};
 
 /// Concurrent operations that can carry an end: snapshot workers, the bulk
 /// read workers and the receive thread, with headroom.
 const SLOTS: usize = 16;
 
-struct Slot {
-    tid: AtomicU64,
-    end_ns: AtomicU64,
-}
-
-static TABLE: [Slot; SLOTS] = [const {
-    Slot {
-        tid: AtomicU64::new(0),
-        end_ns: AtomicU64::new(0),
-    }
-}; SLOTS];
+static TABLE: [Slot; SLOTS] = [const { Slot::new() }; SLOTS];
 
 pub(super) struct Guard {
     index: usize,
@@ -39,42 +29,17 @@ pub(super) struct Guard {
 /// at `end_ns` (`CLOCK_MONOTONIC`). `None` when `tid` or `end_ns` is 0, or the
 /// table is full.
 pub(super) fn enter(tid: u64, end_ns: u64) -> Option<Guard> {
-    if tid == 0 || end_ns == 0 {
-        return None;
-    }
-    for (index, slot) in TABLE.iter().enumerate() {
-        // ORDERING: AcqRel makes the claim exclusive; the end below is published
-        // by the Release store and is read only by this same thread.
-        if slot
-            .tid
-            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            slot.end_ns.store(end_ns, Ordering::Release);
-            return Some(Guard { index });
-        }
-    }
-    None
+    claim(&TABLE, tid, end_ns).map(|index| Guard { index })
 }
 
 /// The end recorded for `tid`, or 0 when it serves no operation with one.
 pub(super) fn current(tid: u64) -> u64 {
-    if tid == 0 {
-        return 0;
-    }
-    for slot in &TABLE {
-        if slot.tid.load(Ordering::Acquire) == tid {
-            return slot.end_ns.load(Ordering::Acquire);
-        }
-    }
-    0
+    lookup(&TABLE, tid)
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let slot = &TABLE[self.index];
-        slot.end_ns.store(0, Ordering::Release);
-        slot.tid.store(0, Ordering::Release);
+        clear(&TABLE, self.index);
     }
 }
 

@@ -20,6 +20,10 @@
 //!   change, editing a settled word, dropping an enqueue duty.
 //! - **Evidence:** `ownership::tests` (exhaustive table walk, duty, I2/I3
 //!   regressions); design in `docs/ai/smp/scheduler.md` "Owner transition table".
+//!   The word-level methods (`transition`, `publish_wait_arm`, `commit_wait`,
+//!   `wake_wait_locked`, `return_blocked`, `claim_blocked_wake`) take the word as
+//!   `self` so the `ps2-*` loom/shuttle/Kani proofs in `formal/ring-proofs.d/ps2.tsv`
+//!   run them unchanged; the slot-indexed free functions only select the word.
 
 use crate::multitask::task_table;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -121,6 +125,15 @@ impl RunOwnerState {
         matches!(
             self,
             Self::Local | Self::RemoteQueued | Self::Running | Self::Migrating | Self::DirectHandoff
+        )
+    }
+
+    /// States in which a wake finds the task already owned by a runnable
+    /// custody record, so it has nothing to publish.
+    pub(in crate::multitask::scheduler) const fn wake_already_owned(self) -> bool {
+        matches!(
+            self,
+            Self::Local | Self::RemoteQueued | Self::Running | Self::DirectHandoff
         )
     }
 
@@ -509,6 +522,40 @@ impl Transition {
     }
 }
 
+/// How [`RunOwnerWord::return_blocked`] ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::multitask::scheduler) enum BlockedReturn {
+    /// The owner is terminal; nothing was written.
+    Terminal,
+    /// `Running -> Blocked` was published; `was_runnable` is the run intent the
+    /// CAS replaced (a raced wake raised it after the commit).
+    Blocked { was_runnable: bool },
+    /// Run intent is raised and the caller allows a local return: the caller
+    /// takes the queue path.
+    Local,
+}
+
+/// A queue edit the caller performs for [`RunOwnerWord::claim_blocked_wake`]:
+/// provisional membership before the CAS, rolled back when the CAS is lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::multitask::scheduler) enum QueueEdit {
+    Insert,
+    Remove,
+}
+
+/// How [`RunOwnerWord::claim_blocked_wake`] ended.
+#[must_use = "a claimed wake carries an enqueue duty (I1)"]
+pub(in crate::multitask::scheduler) enum BlockedWake {
+    /// Terminal or dormant, or not blocked: nothing was written.
+    Rejected,
+    /// A runnable custody record already exists.
+    AlreadyOwned { cpu: Option<usize> },
+    /// The task is an inactive pair member; the caller requests the break.
+    Paired { cpu: Option<usize>, generation: u64 },
+    /// `Blocked -> Local` was published; the caller owes the enqueue duty.
+    Claimed(Transition),
+}
+
 /// How [`RunOwnerWord::edit_in_place`] ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum InPlace {
@@ -600,7 +647,16 @@ impl RunOwnerWord {
         }
     }
 
-    fn load(&self) -> RunOwnerSnapshot {
+    /// A word holding exactly `snapshot`: the starting point of a model or a
+    /// proof over an arbitrary owner word, never a production custody grant.
+    #[cfg(test)] // Ring proof fixture.
+    pub(super) fn from_snapshot(snapshot: RunOwnerSnapshot) -> Self {
+        let word = Self::new();
+        word.word.store(snapshot.encode(), Ordering::Relaxed);
+        word
+    }
+
+    pub(in crate::multitask::scheduler) fn load(&self) -> RunOwnerSnapshot {
         // ORDERING: Acquire observes queue/mailbox payload published before an
         // owner transition and every task payload write owned by that state.
         RunOwnerSnapshot::decode(self.word.load(Ordering::Acquire))
@@ -610,6 +666,7 @@ impl RunOwnerWord {
     /// the transition CAS: the resident parker's re-read after it publishes its
     /// cell (the other half of the handshake is `resident::on_owner_transition`).
     fn load_sequenced(&self) -> RunOwnerSnapshot {
+        // ORDERING: SeqCst participates in the resident parker's handshake.
         RunOwnerSnapshot::decode(self.word.load(Ordering::SeqCst))
     }
 
@@ -671,6 +728,185 @@ impl RunOwnerWord {
         }
     }
 
+    /// The custody transition on this word: looks up `(expected.state, event)`
+    /// in [`TRANSITIONS`] (panicking on an impossible pair), CASes the successor
+    /// against the exact `expected` word, runs `settle` for the row (the
+    /// resident-cell hook of the slot-level wrapper) and records the transition.
+    /// On a lost CAS nothing was written and the winner's word is returned.
+    pub(super) fn transition(
+        &self,
+        slot: usize,
+        expected: RunOwnerSnapshot,
+        event: OwnerEvent,
+        cpu: Option<usize>,
+        settle: impl FnOnce(&Row, u64),
+    ) -> Result<Transition, RunOwnerSnapshot> {
+        let row = lookup(expected.state, event).unwrap_or_else(|| {
+            panic!(
+                "scheduler owner event {event:?} from {:?} is not in the owner transition table slot={slot} owner={expected:?}",
+                expected.state
+            )
+        });
+        assert!(
+            row.cpu != CpuRule::Target || cpu.is_some(),
+            "scheduler owner event {event:?} needs a target CPU slot={slot}"
+        );
+        let next = expected.successor(row, cpu);
+        self.cas(expected, next)?;
+        settle(row, expected.generation);
+        self.record(expected, next, event, actor_for(row));
+        let duty = (row.duty != DutyKind::None).then(|| EnqueueDuty {
+            slot,
+            generation: next.generation,
+            cpu: next.cpu.unwrap_or(NO_CPU),
+            kind: row.duty,
+        });
+        Ok(Transition { next, duty })
+    }
+
+    /// The Running CPU's return publication while the task is not runnable (or
+    /// the caller refuses a local return): CASes `Running -> Blocked` against
+    /// the exact observed word and retries when a raced wake changed run intent
+    /// (a wake raises intent in the same word, so the retry sees it and hands
+    /// the task back to the caller's queue path instead of blocking it).
+    /// `before_cas` runs before each attempt with the observed word.
+    pub(super) fn return_blocked(
+        &self,
+        slot: usize,
+        cpu: usize,
+        allow_local: bool,
+        mut before_cas: impl FnMut(&RunOwnerSnapshot),
+        mut settle: impl FnMut(&Row, u64),
+    ) -> BlockedReturn {
+        loop {
+            let observed = self.load();
+            if observed.state.is_terminal() {
+                return BlockedReturn::Terminal;
+            }
+            assert!(
+                observed.state == RunOwnerState::Running && observed.cpu == Some(cpu),
+                "CPU return lacks original Running custody slot={slot} owner={observed:?} cpu={cpu}"
+            );
+            if observed.runnable && allow_local {
+                return BlockedReturn::Local;
+            }
+            before_cas(&observed);
+            if let Ok(blocked) =
+                self.transition(slot, observed, OwnerEvent::ReturnBlocked, None, &mut settle)
+            {
+                let _ = blocked.settled();
+                return BlockedReturn::Blocked {
+                    was_runnable: observed.runnable,
+                };
+            }
+        }
+    }
+
+    /// The wake of a `Blocked` task: CASes `Blocked -> Local` against the exact
+    /// observed word, retrying on a lost race, and reports every other state
+    /// without writing. The caller holds the target queue and performs `queue`
+    /// edits (provisional insert before the CAS, remove when it is lost).
+    pub(super) fn claim_blocked_wake(
+        &self,
+        slot: usize,
+        cpu: usize,
+        mut queue: impl FnMut(QueueEdit),
+        mut settle: impl FnMut(&Row, u64),
+    ) -> BlockedWake {
+        loop {
+            let observed = self.load();
+            if observed.state.is_terminal() || observed.state == RunOwnerState::Dormant {
+                return BlockedWake::Rejected;
+            }
+            if observed.state.wake_already_owned() {
+                return BlockedWake::AlreadyOwned { cpu: observed.cpu };
+            }
+            if observed.state == RunOwnerState::Paired {
+                return BlockedWake::Paired {
+                    cpu: observed.cpu,
+                    generation: observed.generation,
+                };
+            }
+            if observed.state != RunOwnerState::Blocked {
+                return BlockedWake::Rejected;
+            }
+            queue(QueueEdit::Insert);
+            if let Ok(committed) =
+                self.transition(slot, observed, OwnerEvent::WakeLocal, Some(cpu), &mut settle)
+            {
+                return BlockedWake::Claimed(committed);
+            }
+            queue(QueueEdit::Remove);
+        }
+    }
+
+    /// Publishes an uncommitted wait arm and its exact reason kind in one CAS;
+    /// refused unless the task is `Running` with run intent.
+    pub(in crate::multitask::scheduler) fn publish_wait_arm(&self, reason_kind: u8) -> bool {
+        assert!(reason_kind != 0 && reason_kind < (1 << OWNER_WAIT_REASON_BITS) as u8);
+        let outcome = self.edit_in_place(|observed| {
+            (observed.state == RunOwnerState::Running && observed.runnable)
+                .then(|| observed.with_wait(true, reason_kind))
+        });
+        matches!(outcome, InPlace::Applied | InPlace::Unchanged)
+    }
+
+    /// Withdraws an arm and its reason kind in one CAS.
+    pub(in crate::multitask::scheduler) fn clear_wait_arm(&self) {
+        self.edit_in_place(|observed| {
+            (observed.wait_armed || observed.wait_reason_kind != 0)
+                .then(|| observed.with_wait(false, 0))
+        });
+    }
+
+    /// Cancels only an uncommitted Current wait; a raced wake or commit loses
+    /// no metadata and cannot be reported as a successful cancellation.
+    pub(super) fn try_cancel_arm(&self) -> bool {
+        self.edit_in_place(|observed| {
+            (observed.state == RunOwnerState::Running && observed.runnable && observed.wait_armed)
+                .then(|| observed.with_wait(false, 0))
+        }) == InPlace::Applied
+    }
+
+    /// Converts a still-armed wait of the running task into a non-runnable
+    /// continuation, or reports that a wake already cleared the arm.
+    pub(in crate::multitask::scheduler) fn commit_wait(&self) -> WaitCommitOutcome {
+        let mut outcome = WaitCommitOutcome::InvalidOwner;
+        let edit = self.edit_in_place(|observed| {
+            if observed.state != RunOwnerState::Running || !observed.runnable {
+                outcome = WaitCommitOutcome::InvalidOwner;
+                return None;
+            }
+            if !observed.wait_armed {
+                outcome = WaitCommitOutcome::WakeWon;
+                return None;
+            }
+            outcome = WaitCommitOutcome::Committed;
+            Some(
+                observed
+                    .with_runnable(false)
+                    .with_wait(false, observed.wait_reason_kind),
+            )
+        });
+        if edit == InPlace::Settled {
+            return WaitCommitOutcome::InvalidOwner;
+        }
+        outcome
+    }
+
+    /// Clears the wait metadata and, while the task holds run custody, restores
+    /// its run intent in the same CAS that defeats a pending block commit.
+    pub(in crate::multitask::scheduler) fn wake_wait_locked(&self) -> bool {
+        let outcome = self.edit_in_place(|observed| {
+            if observed.state == RunOwnerState::Paired {
+                return None;
+            }
+            let runnable = observed.runnable || observed.state.holds_run_custody();
+            Some(observed.with_runnable(runnable).with_wait(false, 0))
+        });
+        matches!(outcome, InPlace::Applied | InPlace::Unchanged)
+    }
+
     fn record(&self, old: RunOwnerSnapshot, next: RunOwnerSnapshot, event: OwnerEvent, actor: u8) {
         // ORDERING: Relaxed diagnostics. The CAS winner of `next.generation`
         // is the only writer of this entry until the ring wraps, and the line
@@ -680,7 +916,7 @@ impl RunOwnerWord {
     }
 
     fn reset(&self) {
-        // Reset is boot-only, before scheduler publication and AP dispatch.
+        // ORDERING: Release publishes the boot-only reset before AP dispatch.
         self.word.store(
             RunOwnerSnapshot::new(RunOwnerState::Dormant, None, 1).encode(),
             Ordering::Release,
@@ -750,30 +986,36 @@ pub(in crate::multitask::scheduler) fn transition(
     event: OwnerEvent,
     cpu: Option<usize>,
 ) -> Result<Transition, RunOwnerSnapshot> {
-    let row = lookup(expected.state, event).unwrap_or_else(|| {
-        panic!(
-            "scheduler owner event {event:?} from {:?} is not in the owner transition table slot={slot} owner={expected:?}",
-            expected.state
-        )
-    });
-    assert!(
-        row.cpu != CpuRule::Target || cpu.is_some(),
-        "scheduler owner event {event:?} needs a target CPU slot={slot}"
-    );
-    let next = expected.successor(row, cpu);
-    let owner = word(slot);
-    owner.cas(expected, next)?;
+    word(slot).transition(slot, expected, event, cpu, |row, left| settle_resident(slot, row, left))
+}
+
+/// Settles the resident cell of the generation a transition leaves (except
+/// `LaneClaim`, whose caller takes the cell).
+fn settle_resident(slot: usize, row: &Row, left_generation: u64) {
     if row.duty != DutyKind::ResidentTake {
-        super::super::resident::on_owner_transition(slot, expected.generation);
+        super::super::resident::on_owner_transition(slot, left_generation);
     }
-    owner.record(expected, next, event, actor_for(row));
-    let duty = (row.duty != DutyKind::None).then(|| EnqueueDuty {
-        slot,
-        generation: next.generation,
-        cpu: next.cpu.unwrap_or(NO_CPU),
-        kind: row.duty,
-    });
-    Ok(Transition { next, duty })
+}
+
+/// [`RunOwnerWord::return_blocked`] on the slot's word.
+pub(in crate::multitask::scheduler) fn return_blocked(
+    slot: usize,
+    cpu: usize,
+    allow_local: bool,
+    before_cas: impl FnMut(&RunOwnerSnapshot),
+) -> BlockedReturn {
+    word(slot).return_blocked(slot, cpu, allow_local, before_cas, |row, left| {
+        settle_resident(slot, row, left)
+    })
+}
+
+/// [`RunOwnerWord::claim_blocked_wake`] on the slot's word.
+pub(in crate::multitask::scheduler) fn claim_blocked_wake(
+    slot: usize,
+    cpu: usize,
+    queue: impl FnMut(QueueEdit),
+) -> BlockedWake {
+    word(slot).claim_blocked_wake(slot, cpu, queue, |row, left| settle_resident(slot, row, left))
 }
 
 /// The actor CPU worth a CPU-index read. Events whose actor is, by
@@ -858,20 +1100,13 @@ pub(in crate::multitask) enum WaitCommitOutcome {
     InvalidOwner,
 }
 
+#[cfg(test)]
 pub(super) fn publish_wait_arm(slot: usize, reason_kind: u8) -> bool {
-    assert!(reason_kind != 0 && reason_kind < (1 << OWNER_WAIT_REASON_BITS) as u8);
-    let outcome = word(slot).edit_in_place(|observed| {
-        (observed.state == RunOwnerState::Running && observed.runnable)
-            .then(|| observed.with_wait(true, reason_kind))
-    });
-    matches!(outcome, InPlace::Applied | InPlace::Unchanged)
+    word(slot).publish_wait_arm(reason_kind)
 }
 
 pub(super) fn clear_wait_arm(slot: usize) {
-    word(slot).edit_in_place(|observed| {
-        (observed.wait_armed || observed.wait_reason_kind != 0)
-            .then(|| observed.with_wait(false, 0))
-    });
+    word(slot).clear_wait_arm();
 }
 
 pub(super) fn set_wait_armed(slot: usize, armed: bool) {
@@ -884,40 +1119,13 @@ pub(super) fn set_wait_reason(slot: usize, reason_kind: u8) {
 }
 
 pub(in crate::multitask::scheduler) fn commit_wait(slot: usize) -> WaitCommitOutcome {
-    let mut outcome = WaitCommitOutcome::InvalidOwner;
-    let edit = word(slot).edit_in_place(|observed| {
-        if observed.state != RunOwnerState::Running || !observed.runnable {
-            outcome = WaitCommitOutcome::InvalidOwner;
-            return None;
-        }
-        if !observed.wait_armed {
-            outcome = WaitCommitOutcome::WakeWon;
-            return None;
-        }
-        outcome = WaitCommitOutcome::Committed;
-        Some(
-            observed
-                .with_runnable(false)
-                .with_wait(false, observed.wait_reason_kind),
-        )
-    });
-    if edit == InPlace::Settled {
-        return WaitCommitOutcome::InvalidOwner;
-    }
-    outcome
+    word(slot).commit_wait()
 }
 
-/// Clears the wait metadata and, while the task holds run custody, restores
-/// its run intent in the same CAS that defeats a pending block commit. Called
-/// only while the SAME wait-payload epoch leaf is retained.
+/// Called only while the SAME wait-payload epoch leaf is retained.
+#[cfg(test)]
 pub(super) fn wake_wait_locked(slot: usize) {
-    word(slot).edit_in_place(|observed| {
-        if observed.state == RunOwnerState::Paired {
-            return None;
-        }
-        let runnable = observed.runnable || observed.state.holds_run_custody();
-        Some(observed.with_runnable(runnable).with_wait(false, 0))
-    });
+    word(slot).wake_wait_locked();
 }
 
 #[cfg(test)]

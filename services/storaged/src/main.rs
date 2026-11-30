@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 mod block;
 mod read_engine;
+mod read_pump_wake;
 
 use rustos_user_abi::performance::DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS;
 use rustos_user_abi::syscall::{
@@ -27,7 +28,16 @@ use rustos_user_abi::syscall::{
     SYS_RUSTOS_IPC_REPLY,
 };
 
-const RECV_BACKOFF: Duration = Duration::from_millis(50);
+/// First delay before re-checking DVM readiness after a hard failure; doubles
+/// per consecutive failure up to `READINESS_RETRY_CAP_MS`.
+// timing(backoff): failure retry spacing for the readiness supervisor, doubling to a cap; the readiness wait itself is event-driven
+const READINESS_RETRY_INITIAL_MS: u64 = 50;
+// timing(backoff): cap of the readiness retry doubling above
+const READINESS_RETRY_CAP_MS: u64 = 1_000;
+/// Receive-loop retry after an endpoint error: 1 ms doubling to this cap.
+// timing(backoff): cap of the receive-error retry doubling
+const RECV_RETRY_CAP_MS: u64 = 100;
+// timing(park): backstop of the readiness supervisor's event wait; completion and revoke events end it at once
 const DVM_E2E_EVENT_WAIT: Duration = Duration::from_secs(30);
 /// Receive threads serving the storaged endpoint. Bulk reads from several
 /// vfsd lanes are in flight at once; each needs its own reply slot and the
@@ -129,6 +139,7 @@ fn start_service_health_worker() -> Result<(), std::io::Error> {
             loop {
                 let now = rustos_svc_runtime::syscall::monotonic_nanos();
                 let _ = health.poll(now);
+                // timing(heartbeat): the supervisor times this service out when pulses stop, so the pulse is the clock, not a poll of any condition
                 thread::sleep(Duration::from_millis(250));
             }
         })
@@ -140,6 +151,10 @@ fn start_service_health_worker() -> Result<(), std::io::Error> {
 /// the old proof before requests can use it.
 fn supervise_dvm_block_readiness() {
     let mut proven_generation = 0_u64;
+    let mut retry = rustos_svc_runtime::retry_backoff::Backoff::new(
+        READINESS_RETRY_INITIAL_MS,
+        READINESS_RETRY_CAP_MS,
+    );
     loop {
         let deadline = Instant::now() + Duration::from_millis(DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS);
         match block::wait_until_ready(deadline).and_then(|info| {
@@ -161,6 +176,7 @@ fn supervise_dvm_block_readiness() {
                     DVM_E2E_READY_GENERATION.store(generation, Ordering::Release);
                     note_dvm_request_ready();
                     proven_generation = generation;
+                    retry.reset();
                     debug_line(dvm_block_e2e_marker(generation).as_str());
                     let _ = rustos_svc_runtime::ipc::product_milestone(
                         PRODUCT_MILESTONE_STORAGE_READY,
@@ -171,15 +187,23 @@ fn supervise_dvm_block_readiness() {
             }
             Err(errno) => {
                 invalidate_dvm_readiness(&DVM_E2E_READY_GENERATION, &mut proven_generation);
-                log_dvm_readiness_failure(errno);
-                thread::sleep(RECV_BACKOFF);
+                back_off_readiness_error(errno, &mut retry);
                 continue;
             }
         }
-        // This is an atomic check-arm-recheck sleep. Completion/revoke wakes
-        // revalidate the generation without a timer polling loop.
-        let _ = block::wait_for_transport_event(Instant::now() + DVM_E2E_EVENT_WAIT);
+        // This check-arm-recheck sleep still shares a level with completions.
+        // A generation-only predicate would avoid those unrelated returns.
+        match block::wait_for_transport_event(Instant::now() + DVM_E2E_EVENT_WAIT) {
+            Ok(()) | Err(libc::ETIMEDOUT) => retry.reset(),
+            Err(errno) => back_off_readiness_error(errno, &mut retry),
+        }
     }
+}
+
+fn back_off_readiness_error(errno: i32, retry: &mut rustos_svc_runtime::retry_backoff::Backoff) {
+    log_dvm_readiness_failure(errno);
+    // timing(backoff): only a failed startup/barrier or rejected park enters this path
+    thread::sleep(Duration::from_millis(retry.next_delay_ms()));
 }
 
 fn invalidate_dvm_readiness(published: &AtomicU64, proven_generation: &mut u64) {
@@ -312,6 +336,8 @@ fn serve(endpoint: u64) {
     let mut recv_words = vec![0_u64; IPC_MAX_INLINE_BYTES.div_ceil(size_of::<u64>())];
     let mut cached_info: Option<(u64, block::BlockInfo)> = None;
     let mut pending_bulk_reply: Option<(u64, usize)> = None;
+    let mut receive_backoff =
+        rustos_svc_runtime::retry_backoff::Backoff::new(1, RECV_RETRY_CAP_MS);
     loop {
         let mut reply_cap = 0_u64;
         let mut sender_pid = 0_u64;
@@ -353,9 +379,11 @@ fn serve(endpoint: u64) {
                 // fall straight into a plain receive without sleeping.
                 continue;
             }
-            thread::sleep(RECV_BACKOFF);
+            // timing(backoff): fresh receive after an endpoint error; doubles from 1 ms to a 100 ms cap so a dead endpoint cannot become a 1 kHz poll
+            thread::sleep(Duration::from_millis(receive_backoff.next_delay_ms()));
             continue;
         }
+        receive_backoff.reset();
         let received = received as usize;
         // Both request shapes begin with the protocol header, whose `op` selects
         // the shape. A bulk write is header + exactly `payload_len` bytes.

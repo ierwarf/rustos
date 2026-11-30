@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use app::{
     start_console_refresh_worker, start_launcher_program_loader, AppState, VisualUpdate,
-    CONSOLE_POLL_SLEEP, CURSOR_BLINK_INTERVAL, CURSOR_MOTION_SETTLE_INTERVAL, RUNTIME_POLL_SLEEP,
+    CURSOR_BLINK_INTERVAL, CURSOR_MOTION_SETTLE_INTERVAL,
 };
 use diagnostics::{install_panic_hook, log_frame_sample, log_slow_console_refresh, log_slow_runtime_refresh, log_slow_present, log_boot_stage, phase_result, log_pointer_moved_once, log_cursor_pipeline_sample, log_wayland_callback_only};
 use loop_timing::{log_slow_loop_iteration, LoopPhaseTimings};
@@ -78,6 +78,10 @@ const WAYLAND_BACKLOG_SERVICE_INTERVAL: Duration = Duration::from_millis(4);
 // can miss adjacent permits and violate the 50 ms latency contract.
 const WAYLAND_FRAME_CALLBACK_INTERVAL: Duration = Duration::from_millis(15);
 const PARTIAL_RENDER_BUDGET: Duration = Duration::from_millis(8);
+/// Longest an idle main loop parks when no timer is nearer. Events wake it; this
+/// only bounds how long the watchdog and periodic reports can go unfed.
+// timing(heartbeat): idle backstop that keeps the phase watchdog fed.
+const UI_IDLE_BACKSTOP: Duration = Duration::from_millis(250);
 const DISPLAY_BACKPRESSURE_RETRY_DELAY: Duration = Duration::from_millis(1);
 const SLOW_LOOP_THRESHOLD: Duration = Duration::from_millis(50);
 /// Input consumption to accepted display submission. GPU scanout completion
@@ -195,6 +199,7 @@ impl UiLoopWatchdog {
         let loop_seq = Arc::clone(&watchdog.loop_seq);
         let thread_started = boot_started;
         let _ = spawn_ui_thread(UiThreadRole::Watchdog, "uiserver-watchdog", move || loop {
+            // timing(heartbeat): UI phase watchdog sampling cadence.
             thread::sleep(UI_WATCHDOG_CHECK_INTERVAL);
             let phase_id = phase.load(Ordering::Acquire);
             let now_ms = elapsed_ms_since(thread_started);
@@ -530,6 +535,7 @@ fn run() -> Result<(), i32> {
     // coalesces events until the render loop begins draining it.
     boot_line("uiserver: input reader spawn begin");
     let input_events = input_loop::start_input_reader(std::mem::take(&mut state.input_fds))?;
+    input_loop::publish_main_loop_waker(input_events.wake_sender());
     boot_line("uiserver: input reader spawn done");
     // Admit the protocol owner before optional background loaders and GPU
     // activation. Thread creation crosses procd and may require a scheduler
@@ -617,8 +623,6 @@ fn run() -> Result<(), i32> {
     log_boot_stage(boot_started, "post_present_init");
     let launcher_programs = start_launcher_program_loader();
     let console_refreshes = start_console_refresh_worker(input_events.wake_sender());
-    let mut next_runtime_poll = Instant::now();
-    let mut next_console_poll = Instant::now() + CONSOLE_POLL_SLEEP;
     let mut next_cursor_blink = Instant::now() + CURSOR_BLINK_INTERVAL;
     let mut next_cursor_motion_settle = Instant::now() + CURSOR_MOTION_SETTLE_INTERVAL;
     let mut next_loop_summary = Instant::now() + UI_HEARTBEAT_INTERVAL;
@@ -858,9 +862,11 @@ fn run() -> Result<(), i32> {
         phase_timings.wayland = wayland_started.elapsed();
 
         let runtime_phase_started = Instant::now();
-        let now = runtime_phase_started;
         watchdog.enter(UI_PHASE_RUNTIME);
-        if now >= next_runtime_poll {
+        {
+            // The runtime sync worker publishes, then wakes this loop; the
+            // refresh is a try_lock plus a generation compare, so it runs on
+            // every turn instead of on a timer.
             let refresh_started = Instant::now();
             let runtime_changed = phase_result(
                 "runtime-refresh",
@@ -873,7 +879,6 @@ fn run() -> Result<(), i32> {
             if refresh_elapsed >= SLOW_RUNTIME_REFRESH_THRESHOLD {
                 log_slow_runtime_refresh(&state, refresh_elapsed, runtime_changed, apply_changed);
             }
-            next_runtime_poll = now + RUNTIME_POLL_SLEEP;
             pending_update.absorb(apply_update);
         }
         note_present_step(PRESENT_STEP_NONE);
@@ -881,7 +886,6 @@ fn run() -> Result<(), i32> {
         phase_timings.runtime = runtime_phase_started.elapsed();
 
         let console_phase_started = Instant::now();
-        let now = console_phase_started;
         watchdog.enter(UI_PHASE_CONSOLE);
         // Drain on arrival, not on the interval: the refresh worker publishes a
         // readiness edge, and gating on the poll would hold its output past it.
@@ -891,7 +895,7 @@ fn run() -> Result<(), i32> {
             "console-refresh",
             app::drain_console_refreshes(&mut state, &console_refreshes, &mut console_update),
         )?;
-        if drained || now >= next_console_poll {
+        if drained {
             let changed = !console_update.is_empty();
             pending_update.absorb(console_update);
             let refresh_elapsed = refresh_started.elapsed();
@@ -899,7 +903,6 @@ fn run() -> Result<(), i32> {
             if refresh_elapsed >= SLOW_CONSOLE_REFRESH_THRESHOLD {
                 log_slow_console_refresh(&state, refresh_elapsed);
             }
-            next_console_poll = now + CONSOLE_POLL_SLEEP;
         }
         note_present_step(PRESENT_STEP_NONE);
         watchdog.leave();
@@ -1182,10 +1185,27 @@ fn run() -> Result<(), i32> {
         let backpressure_wait =
             backpressured && !input.backlog_remaining && !callback_permit_ready;
         if backpressure_wait || idle_wait {
-            let mut sleep_deadline = next_runtime_poll
-                .min(next_console_poll)
-                .min(next_cursor_blink)
-                .min(now + RUNTIME_POLL_SLEEP);
+            // Every producer wakes this loop after publishing (input, Wayland,
+            // console refresh, runtime sync, asset/launcher/background/GPU
+            // workers, startup failure), so the deadlines below are real
+            // timers, not polls of those sources: the cursor blink, the
+            // loop summary, the clock minute, the GPU provider's own
+            // probe/retirement timers and the startup expiry guard.
+            // timing(heartbeat): the idle backstop keeps the phase watchdog
+            // (3 s) fed and bounds profile/summary emission; it is the
+            // fallback, not the primary wake.
+            let mut sleep_deadline = next_cursor_blink
+                .min(next_loop_summary)
+                .min(now + UI_IDLE_BACKSTOP);
+            if let Some(clock) = state.clock_deadline() {
+                sleep_deadline = sleep_deadline.min(clock);
+            }
+            if let Some(gpu) = state.gpu_poll_deadline(now) {
+                sleep_deadline = sleep_deadline.min(gpu);
+            }
+            if let Some(expiry) = startup.next_expiry() {
+                sleep_deadline = sleep_deadline.min(expiry);
+            }
             // Before the display has presented, the callback pulse cannot fire
             // (the tick withholds callbacks), and its deadline stays in the
             // past: sleeping on it would turn the wait for the first present
@@ -1304,6 +1324,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
             loop {
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=heartbeat.poll(now);
+                // timing(heartbeat): supervisor liveness pulse independent of UI work.
                 thread::sleep(Duration::from_millis(250));
             }
         }).map(|_|())

@@ -1,0 +1,9 @@
+# lane_p1 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	p1_child_signals	lane_p1	3	kani,loom,shuttle	services/initd/src/child_signals.rs	initd child supervision: exit and spawn epoch words (park/wake handshake)
+rule	p1_child_signals	    exits: AtomicU32,	    pub(crate) exits: AtomicU32,
+rule	p1_child_signals	    spawns: AtomicU32,	    pub(crate) spawns: AtomicU32,
+proof	p1-child-signals-exit-wake	loom+shuttle	p1_child_signals	child_exit_is_never_slept_through	a supervisor that read the exit epoch, found nothing and parked is woken by a reaper that published then bumped; the record is visible once the new epoch is seen
+proof	p1-child-signals-spawn-wake	loom+shuttle	p1_child_signals	child_spawn_is_never_slept_through	a reaper that read the spawn epoch, saw no child and parked is woken by a spawn announced after the child exists
+proof	p1-child-signals-park-decision	kani	p1_child_signals	child_signals_park_exactly_when_the_epoch_is_unchanged	for every epoch a publish changes it by one (wrapping), a wait with the pre-publish snapshot never parks and a wait with the current snapshot parks on exactly that value
+proof	p1-child-signals-word-isolation	kani	p1_child_signals	child_signals_exit_and_spawn_words_do_not_alias	announcing a spawn never moves the exit epoch and publishing an exit never moves the spawn epoch
+proof	p1-child-signals-wrap	exhaustive	p1_child_signals	child_signals_decisions_hold_across_epoch_wraparound	for starts around u32::MAX and up to 4 bumps the park decision equals "no bump since the snapshot", including the wrapped values

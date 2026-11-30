@@ -628,6 +628,10 @@ mod warm_worker {
                     Err(library_warm::WarmError::Host(errno)) => last_host_error = errno,
                 }
             }
+            // timing(backoff): vfsd has not published its endpoint (or the warm
+            // pass failed on a host error); retry every RETRY_MS, at most
+            // MAX_ATTEMPTS times. A service-endpoint wait that accepts any owner
+            // would replace the not-yet-published case (docs/ai/polling-p1.md).
             rustos_svc_runtime::syscall::sleep_millis(RETRY_MS);
         }
         if !settled {
@@ -703,11 +707,16 @@ mod warm_worker {
                 }
             }
             if custody.objects() == 0 {
-                // Nothing held to reclaim; stop polling until service teardown.
+                // Nothing held to reclaim; stop sampling until service teardown.
+                // timing(terminal): this thread has no further work; it parks for
+                // the life of the process.
                 loop {
                     rustos_svc_runtime::syscall::sleep_millis(60_000);
                 }
             }
+            // timing(hardware): reclaim is driven by the kernel's free-page counters,
+            // which publish no low-watermark notification; sampled every
+            // RECLAIM_POLL_MS only while the custodian holds objects.
             rustos_svc_runtime::syscall::sleep_millis(RECLAIM_POLL_MS);
         }
     }

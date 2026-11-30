@@ -108,12 +108,12 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
         &mut sender_pid,
         &mut sender_tid,
     );
+    let mut receive_backoff = rustos_svc_runtime::retry_backoff::Backoff::new(1, 100);
     loop {
         rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_LINUX_SYSCALLD);
         if received < 0 {
-            // Brief back-off before a fresh receive after an endpoint error.
-            // timing(backoff): fresh receive after an endpoint error; must not spin
-            errno::sleep_millis(1);
+            // timing(backoff): fresh receive after an endpoint error; doubles from 1 ms to a 100 ms cap so a dead endpoint cannot become a 1 kHz poll
+            errno::sleep_millis(receive_backoff.next_delay_ms());
             received = recv_syscall_request(
                 endpoint,
                 &mut request,
@@ -123,6 +123,7 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
             );
             continue;
         }
+        receive_backoff.reset();
 
         // Apply every queued exit/exec before interpreting the next request. This
         // local broker drain is bounded and cannot wait on another service,

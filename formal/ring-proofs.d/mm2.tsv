@@ -1,0 +1,53 @@
+# lane_mm2 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	mm2_free_word_index	lane_mm2	0	kani	kernel/mm/src/memory/phys/free_word_index.rs	central free-frame word index and the multi-order free-run summary over the used bitmap
+rule	mm2_free_word_index	fn run_order_mask(free_w: u64, free_next: u64) -> u8 {	pub(crate) fn run_order_mask(free_w: u64, free_next: u64) -> u8 {
+rule	mm2_free_word_index	fn all_free_order_mask(af_w: u64, af_next: u64) -> u8 {	pub(crate) fn all_free_order_mask(af_w: u64, af_next: u64) -> u8 {
+rule	mm2_free_word_index	fn all_free_starts_in_word(af_w: u64, af_next: u64, order: usize) -> u64 {	pub(crate) fn all_free_starts_in_word(af_w: u64, af_next: u64, order: usize) -> u64 {
+rule	mm2_free_word_index	const ALL_FREE_THRESHOLDS: [usize; 5]	pub(crate) const ALL_FREE_THRESHOLDS: [usize; 5]
+rule	mm2_free_word_index	const MAX_LEVELS: usize = 4;	pub(crate) const MAX_LEVELS: usize = 4;
+rule	mm2_free_word_index	pub(super) 	pub(crate) 
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	struct BitmapView {\n    ptr: *const AtomicU64,\n    words: usize,\n}
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	fn from_raw(ptr: *mut u64, words: usize) -> Self {\n        Self {\n            ptr: ptr.cast_const().cast::<AtomicU64>(),\n            words,\n        }\n    }
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	self.word(index).load(Ordering::Relaxed)
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	self.word(index).store(value, Ordering::Relaxed);
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	const PAGE_SIZE: u64 = 4096;\nconst BITS_PER_WORD: usize = 64;
+mirror	mm2_free_word_index	kernel/mm/src/memory/kernel_vm.rs	pub const DIRECT_MAP_PHYS_LIMIT: u64 = 512 * 1024 * 1024 * 1024;
+source	mm2_frame_source	lane_mm2	0	kani,loom,shuttle	kernel/mm/src/memory/frame_source/table.rs	frame-source slot table: packed generation/reference word, pins, retirement and the cold ready stack
+rule	mm2_frame_source	pub const MAX_FRAME_SOURCES: usize = 81_920;	pub const MAX_FRAME_SOURCES: usize = 4;
+rule	mm2_frame_source	pub(super) const fn new() -> Self {	pub(super) fn new() -> Self {
+rule	mm2_frame_source	slots: [const { Slot::new() }; N],	slots: core::array::from_fn(|_| Slot::new()),
+rule	mm2_frame_source	pub(super) 	pub(crate) 
+source	mm2_heap_tracker	lane_mm2	0	kani	kernel/mm/src/memory/heap/tracker.rs	heap allocation provenance table: sharded open-addressed live spans with backward-shift deletion and a freed quarantine
+rule	mm2_heap_tracker	pub(super) const ACTIVE_ALLOCATION_SLOTS: usize = 128;	pub(super) const ACTIVE_ALLOCATION_SLOTS: usize = 4;
+rule	mm2_heap_tracker	pub(super) const FREED_QUARANTINE_SLOTS: usize = 64;	pub(super) const FREED_QUARANTINE_SLOTS: usize = 2;
+rule	mm2_heap_tracker	#[cfg_attr(not(rustos_debug_print_enabled), allow(dead_code))]	#[allow(dead_code)]
+rule	mm2_heap_tracker	pub(super) 	pub(crate) 
+source	mm2_pager_geometry	lane_mm2	0	kani	kernel/compat/src/pager/geometry.rs	anonymous-pager block geometry (2 MiB / folio start) and the frame-shortage retry window
+rule	mm2_pager_geometry	pub(super) 	pub(crate) 
+mirror	mm2_pager_geometry	kernel/mm/src/memory/address_space/huge.rs	pub const ANON_HUGE_BYTES: u64 = 2 * 1024 * 1024;
+mirror	mm2_pager_geometry	kernel/mm/src/memory/address_space/pager_fault_mapping.rs	pub const ANON_FOLIO_BYTES: u64 = phys::ANON_FOLIO_PAGES as u64 * PAGE_4KIB_U64;
+mirror	mm2_pager_geometry	kernel/mm/src/memory/phys.rs	pub(crate) const ANON_FOLIO_PAGES: usize = 16;
+proof	mm2-free-index-transitions	exhaustive	mm2_free_word_index	free_run_index_agrees_with_its_bitmap_on_every_single_word_transition	every palette state of a 3-word used bitmap and every single-word change: all 7 run orders and the all-free thresholds answer exactly like a scan of the bitmap
+proof	mm2-free-index-summary-words	exhaustive	mm2_free_word_index	free_run_index_agrees_with_its_bitmap_across_summary_word_boundaries	a 140-word bitmap with free stretches straddling the 64-word summary boundaries stays equal to a scan of the bitmap after every one of 900 seeded word changes
+proof	mm2-heap-tracker-model	exhaustive	mm2_heap_tracker	heap_tracker_agrees_with_a_map_and_a_bounded_quarantine_on_every_short_history	all histories of depth 6 over six wrap-around clustered pointers in a 4-slot table match a map plus quarantine ring: no probe chain lost by backward-shift deletion, no tombstone, exact violation class
+proof	mm2-source-model	exhaustive	mm2_frame_source	frame_source_table_agrees_with_its_sequential_model_on_every_short_history	all histories of depth 6 over publish/pin/retire/drop/reclaim match a model: refs, generation and state per slot, authority refusals, reclaim set and LIFO order
+proof	mm2-source-pin-retire	loom+shuttle	mm2_frame_source	source_pin_never_outlives_retirement_and_slot_queues_once	a pin racing retirement reads the published source, none is admitted after retirement, the slot is queued and released exactly once
+proof	mm2-source-reclaim-reuse	loom+shuttle	mm2_frame_source	source_reclaim_races_retire_and_never_crosses_generations	retire, pin and a cold reclaimer race, then the slot is republished: one release, next generation, old token stays stale
+proof	mm2-source-retire-race	loom+shuttle	mm2_frame_source	source_racing_retirements_close_the_owner_reference_once	two retirers and a pinner: the owner reference is released once and the slot queued once
+proof	mm2-source-publish-race	loom+shuttle	mm2_frame_source	source_publishers_race_for_one_slot_and_supply_once	two publishers on one slot: exactly one wins, the supplier runs once, the loser allocates nothing
+proof	mm2-source-failed-supply	loom+shuttle	mm2_frame_source	source_failed_supply_returns_the_slot_under_a_fresh_generation	a failed supply frees the slot with its generation burned; the burned token never pins and is never reissued
+proof	mm2-free-run-starts	kani	mm2_free_word_index	free_run_starts_are_exactly_the_all_ones_windows	exact_run_starts_in_word sets bit i exactly when bits [i, i+k) of the 128-bit window are all set, for every k in 1..=64 and every pair of words
+proof	mm2-free-run-mask	kani	mm2_free_word_index	free_run_order_mask_matches_the_exact_run_test	bit k of run_order_mask is set exactly when a run of at least 2^k free frames starts in the word (no order lost or invented), for every pair of words
+proof	mm2-all-free-runs	kani	mm2_free_word_index	all_free_thresholds_select_exactly_the_consecutive_runs	the 1/2/4/7/16-word all-free start sets and masks equal the consecutive-bit definition, and the threshold selector never rounds up
+proof	mm2-source-codec	kani	mm2_frame_source	source_token_and_word_codecs_are_exact	a token decodes only to its canonical (index, generation) and back; the packed word keeps generation, references and state apart through every pin/release step
+proof	mm2-source-pin-saturation	kani	mm2_frame_source	source_pin_refuses_at_saturation	a pin on a live slot admits only below the reference maximum (adding exactly one) and refuses with RefOverflow or Stale otherwise leaving the word untouched
+proof	mm2-heap-hash	kani	mm2_heap_tracker	heap_tracker_hash_stays_in_range	for every possible hash value the shard index is below the shard count and the home slot below the table size
+proof	mm2-pager-huge	kani	mm2_pager_geometry	anon_huge_start_stays_inside_one_authorizing_vma	the aligned 2 MiB block for an eligible first-touch write is selected iff one committed private anonymous W-not-X VMA covers it without wrap
+proof	mm2-pager-folio	kani	mm2_pager_geometry	anon_folio_start_stays_inside_one_authorizing_vma	a page-aligned write under the 16-page policy gets the aligned non-wrapping folio iff one committed private anonymous writable VMA of at least 2 MiB covers it
+proof	mm2-pager-shortage	kani	mm2_pager_geometry	shortage_window_never_retries_past_its_grace	a frame-shortage retry is granted only strictly inside the grace measured from the episode start; a fault within the gap never extends the episode
+proof	mm2-source-reclaimers	loom+shuttle	mm2_frame_source	source_concurrent_reclaimers_release_each_slot_once	two reclaimers over two retired sources: the reclaim lock admits one at a time and every source is released exactly once, none lost with the backlog
+proof	mm2-source-owner-sweep	loom+shuttle	mm2_frame_source	source_owner_retirement_is_exact_under_races	a provider-exit sweep racing a pin retires exactly that owner's source and never another service's
+proof	mm2-grant-exact-binding	exhaustive	mm_grant_registry	grant_refuses_each_mismatching_binding_field_without_consuming_the_grant	each authority field is checked independently and a refused mismatch cannot consume the correctly bound grant
+proof	mm2-grant-publish-race	loom+shuttle	mm_grant_registry	grant_racing_publishers_preserve_each_others_payload	two racing publishers obtain distinct live slots and retain their exact binding and frame
+proof	mm2-pool-publish-census	loom+shuttle	mm_grant_registry	fault_pool_publishes_census_before_a_republished_frame_is_claimable	ready publication orders the census increment before a racing successful reserve can decrement it
+proof	mm2-source-publication	loom+shuttle	mm2_frame_source	source_live_word_publishes_payload_to_a_racing_pin	a relaxed token announcement supplies no visibility; an admitted pin acquires the published immutable source payload from LIVE

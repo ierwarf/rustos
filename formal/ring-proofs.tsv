@@ -1,0 +1,73 @@
+# Ring 3 / Ring 0 proof registry: Kani + loom + shuttle on the real source.
+#
+# `source` rows name production files the proof crate (`ring-proof-kernel/`)
+# compiles unmodified apart from the mechanical retargeting below; `rule` rows
+# are the only edits and must each match at least once, so a refactor that
+# invalidates a proof bound fails the build instead of silently proving a
+# different program; `proof` rows name one harness each. `check-ring-proofs.py`
+# closes the loop: every harness in the crate is registered and every
+# registered harness exists.
+#
+# source <id> <group> <ring> <variants> <path> <what the file is>
+#   group: root (crate::ring::<id>) | ipc (crate::ipc::<id>, `super::` items provided by the crate)
+#   variants: comma list of kani|loom|shuttle. kani builds the file verbatim
+#     (plus rules); loom and shuttle also swap core::sync::atomic and
+#     core::hint for the tool's types and drop `const` from `fn`.
+# rule   <id> <from> <to>      exact text, replaced everywhere in the file
+# proof  <id> <tool> <source> <harness fn> <invariant>
+#
+source	storage_gate	root	3	kani,loom,shuttle	services/vfsd/src/storage_gate.rs	vfsd storage-owner futex mutex
+source	slot_pool	root	3	kani,loom,shuttle	libs/rustos-svc-runtime/src/slot_pool.rs	completion-wait slot bitmap
+source	class_limit	root	3	kani,loom,shuttle	libs/rustos-svc-runtime/src/class_limit.rs	per-class execution limit
+source	snapshot_signal	root	3	kani,loom,shuttle	services/vfsd/src/snapshot_signal.rs	snapshot worker admission and wake word
+source	snapshot_sessions	root	3	kani	services/vfsd/src/snapshot_sessions.rs	snapshot lease table and idle wait
+source	endpoint_priority	ipc	0	kani	kernel/ipc-runtime/src/ipc/endpoint_priority.rs	endpoint lanes, waiter reservation protocol
+source	charge	mm	0	kani	kernel/mm/src/memory/charge.rs	kernel-mm resident-page charge groups
+source	kmem_charge	mm	0	kani	kernel/mm/src/memory/kmem_charge.rs	hierarchical kernel-object byte charge
+source	bulk_plan	root	3	kani,loom,shuttle	services/vfsd/src/bulk_plan.rs	vfsd parallel read lane sizing and chunk claim cursor
+source	locks	root	3	kani	services/vfsd/src/locks.rs	vfsd POSIX/OFD/flock record lock table
+source	transport_lifecycle	root	0	kani,loom,shuttle	kernel/io-manager/src/transport_lifecycle.rs	cross-domain transport claim/revoke epoch word
+rule	charge	pub const CHARGE_GROUPS: usize = 64;	pub const CHARGE_GROUPS: usize = 4;
+rule	storage_gate	pub const SPINS_BEFORE_PARK: u32 = 4_096;	pub const SPINS_BEFORE_PARK: u32 = 2;
+# mirror <id> <file> <text>: text the crate copies by hand (a constant or a
+# type a registered file reaches through `super::`); the build fails if the
+# production file stops containing it.
+mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_PENDING_MESSAGES: usize = 64;
+mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_TRANSFER_HANDLES: usize = 16;
+mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_WAITERS: usize = 64;
+mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_INLINE_MESSAGE_BYTES: usize = rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES;
+mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	enum EndpointOwner {\n    Task(u64),\n    Process(u64),\n}
+proof	gate-owner	kani	storage_gate	gate_steps_keep_one_owner_and_wake_only_when_contended	try_lock succeeds exactly when free; unlock asks for a wake exactly after a waiter marked the word contended
+proof	gate-deadline	kani	storage_gate	gate_never_parks_past_its_limit_and_reports_a_stuck_holder	a stuck holder is reported Overheld; every park timeout is positive and within the limit
+proof	slot-lowest-free	kani	slot_pool	slot_claim_is_lowest_free_and_release_restores	claim returns the lowest free slot and sets exactly its bit; release restores the bitmap
+proof	slot-unique	kani	slot_pool	slot_claims_are_unique_and_bounded_by_the_pool	32 claims return 32 distinct slots and the 33rd is refused
+proof	class-limit-counts	kani	class_limit	class_limit_counts_live_permits_and_never_overshoots	in_flight equals live permits, never exceeds the limit; every refusal counted
+proof	admission-cycle	kani	snapshot_signal	admission_slot_follows_its_four_state_cycle	reserve/publish/claim/release succeed exactly in their state and a failed call changes nothing
+proof	signal-stale-park	kani	snapshot_signal	signal_publication_after_observation_always_changes_the_parked_word	a publication after the observation changes the word so a stale park is refused; a found job never parks
+proof	idle-wait-bounds	kani	snapshot_sessions	idle_wait_is_floored_backstopped_and_exact_in_between	idle wait is at least 1 ms, at most the backstop, and exact to the next lease between them
+proof	sessions-payload-custody	kani	snapshot_sessions	snapshot_sessions_never_lose_or_duplicate_a_payload	a finished payload is returned at once or delivered exactly once to the owner
+proof	sessions-owner-lease	kani	snapshot_sessions	snapshot_sessions_reject_foreign_owner_and_lease	a foreign owner or lease never reads a session
+proof	endpoint-priority	exhaustive	endpoint_priority	priority_lanes_never_starve_the_ordinary_lane_and_stay_fifo	at most two System deliveries precede an Ordinary one while it waits; each lane is FIFO
+proof	endpoint-reservation	exhaustive	endpoint_priority	waiter_reservations_are_exclusive_and_settle_exactly	a receiver is claimed by one sender at a time; settle ends exactly that claim; a wrong token touches nothing
+proof	kmem-all-or-nothing	kani	kmem_charge	kmem_charge_is_all_or_nothing_and_refund_restores	a refused charge leaves every ancestor untouched; an accepted one is restored exactly by the refund
+proof	kmem-forced	kani	kmem_charge	kmem_forced_charge_round_trips_through_uncharge	a forced charge ignores limits and its uncharge restores every ancestor
+proof	gate-mutex	loom+shuttle	storage_gate	storage_gate_is_a_mutex_without_lost_wakes	three lockers never overlap and no waiter is left parked after the last release
+proof	slot-last-claimant	loom+shuttle	slot_pool	slot_pool_hands_the_last_slot_to_exactly_one_claimant	two racing claimants of the last slot: exactly one wins
+proof	slot-publication	loom+shuttle	slot_pool	slot_pool_never_shares_a_slot_and_publishes_the_previous_holders_stores	a slot is never shared and the previous holder's stores are visible to the next
+proof	class-limit-race	loom+shuttle	class_limit	class_limit_admits_one_at_a_time_and_counts_every_refusal	a limit-1 class admits one execution at a time; admitted plus refused equals attempts
+proof	snapshot-handoff	loom+shuttle	snapshot_signal	snapshot_handoff_never_strands_a_published_job	a published job is never slept on, its payload is visible to the worker, the slot is reusable
+proof	endpoint-claim-leak	loom+shuttle	endpoint_priority	two_senders_and_a_re_registering_receiver_never_leak_a_claim	no interleaving of two senders and a re-registering receiver leaves a claim behind
+proof	endpoint-claim-token	loom+shuttle	endpoint_priority	token_addressed_settles_never_leak_a_claim_either	token-addressed settles never leave a claim behind
+mirror	transport_lifecycle	kernel/io-manager/src/transport_lifecycle.rs	.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+mirror	transport_lifecycle	kernel/io-manager/src/transport_lifecycle.rs	if self.state_epoch.load(Ordering::SeqCst) != expected {
+mirror	transport_lifecycle	kernel/io-manager/src/transport_lifecycle.rs	.compare_exchange_weak(current, draining, Ordering::SeqCst, Ordering::SeqCst)
+mirror	transport_lifecycle	kernel/io-manager/src/transport_lifecycle.rs	if self.in_flight.load(Ordering::SeqCst) != 0 {
+proof	bulk-chunk-spans	exhaustive	bulk_plan	bulk_chunk_spans_tile_every_small_read_exactly	chunk arithmetic never overflows; spans are non-empty, inside the read and the last ends exactly at len
+proof	bulk-cursor-order	kani	bulk_plan	chunk_cursor_claims_in_order_once_and_keeps_the_first_error	a cursor hands out each chunk once in order, flags only the last completion, keeps the first error
+proof	lock-range-exact	kani	locks	lock_range_resolution_is_exact_and_never_wraps	resolve_range is an exact inclusive range or a refusal for a truly unrepresentable one
+proof	transport-state-machine	kani	transport_lifecycle	transport_word_admits_claims_only_while_active_and_drains_only_when_idle	claims need the exact active epoch; a drain finishes exactly when idle; a revoked epoch admits nothing
+proof	page-charge	kani	charge	page_charge_is_all_or_nothing_and_never_exceeds_a_limit	a refused page charge leaves every ancestor untouched; uncharge restores them
+proof	bulk-lanes-race	loom+shuttle	bulk_plan	bulk_lanes_claim_each_chunk_once_and_the_last_completion_sees_all_bytes	every chunk is claimed once, one completion is last and sees all bytes, the first error wins
+proof	transport-activation-race	loom+shuttle	transport_lifecycle	transport_activation_commit_cannot_resurrect_a_drained_word	a drained word is never resurrected by a late activation commit
+proof	transport-claim-drain-sb	shuttle	transport_lifecycle	transport_drain_finishes_only_after_every_claim_left	a drain never finishes under a live claim (store-buffering; needs SeqCst, loom cannot model it)
+proof	locks-oracle	exhaustive	locks	lock_table_matches_a_byte_coverage_oracle_for_every_short_operation_sequence	the lock table equals a byte-coverage model over every 3-operation sequence of two owners

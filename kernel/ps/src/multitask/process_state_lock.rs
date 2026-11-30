@@ -12,6 +12,8 @@ use core::ops::{Deref, DerefMut};
 use core::panic::Location;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use super::process_state_word::LockWord;
+
 use spin::Mutex as RawSpinMutex;
 use x86_64::instructions::interrupts;
 
@@ -20,8 +22,6 @@ use nucleus_core::util::lockdep::{self, LockClass};
 /// Guard owner token of a shipping fast-path acquisition (no recorded owner).
 #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
 const FAST_OWNER: usize = 0;
-const UNLOCKED: usize = 0;
-const LOCKED: usize = 1;
 const PRE_BLOCK_SPINS: usize = 256;
 const IRQ_OFF_SPIN_LIMIT: usize = 100_000;
 use crate::multitask::irq_pool::{SlabPool, SlabQueue};
@@ -33,10 +33,8 @@ pub(in crate::multitask) fn preallocate_pool(min_free: usize) {
 }
 
 pub(super) struct ProcessStateLock<T: ?Sized> {
-    state: AtomicUsize,
-    /// Tasks inside `block_until_woken_or_acquired`; lets an uncontended unlock
-    /// skip the waiter queue entirely.
-    waiting: AtomicUsize,
+    /// Lock word and the count of tasks inside `block_until_woken_or_acquired`.
+    word: LockWord,
     owner: AtomicUsize,
     owner_acquire_file_ptr: AtomicUsize,
     owner_acquire_file_len: AtomicUsize,
@@ -50,11 +48,11 @@ pub(super) struct ProcessStateGuard<'a, T: ?Sized> {
     owner: usize,
 }
 
-struct WaitingGuard<'a>(&'a AtomicUsize);
+struct WaitingGuard<'a>(&'a LockWord);
 
 impl Drop for WaitingGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.waiter_leave();
     }
 }
 
@@ -93,8 +91,7 @@ unsafe impl<T: ?Sized + Send> Sync for ProcessStateLock<T> {}
 impl<T> ProcessStateLock<T> {
     pub(super) const fn new(value: T) -> Self {
         Self {
-            state: AtomicUsize::new(UNLOCKED),
-            waiting: AtomicUsize::new(0),
+            word: LockWord::new(),
             owner: AtomicUsize::new(0),
             owner_acquire_file_ptr: AtomicUsize::new(0),
             owner_acquire_file_len: AtomicUsize::new(0),
@@ -130,11 +127,7 @@ impl<T: ?Sized> ProcessStateLock<T> {
         // recursion proof, context assertions and the sleepable-class registry
         // are validation and live in host, test and phase-profile builds.
         #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
-        if self
-            .state
-            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.word.try_acquire() {
             return ProcessStateGuard { lock: self, owner: FAST_OWNER };
         }
         let owner = current_owner_token();
@@ -179,9 +172,8 @@ impl<T: ?Sized> ProcessStateLock<T> {
     pub(super) fn try_lock(&self) -> Option<ProcessStateGuard<'_, T>> {
         #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
         return self
-            .state
-            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
+            .word
+            .try_acquire()
             .then_some(ProcessStateGuard { lock: self, owner: FAST_OWNER });
         #[allow(unreachable_code)]
         let acquire_site = Location::caller();
@@ -210,11 +202,7 @@ impl<T: ?Sized> ProcessStateLock<T> {
                 lockdep::work_budget::LOCK_ACQUIRE_MAX_EXTRA_CPU_IDENTITY_DERIVATIONS,
             );
             assert_process_state_wait_context(cpu, acquire_site);
-            if self
-                .state
-                .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
+            if !self.word.try_acquire() {
                 return false;
             }
             lockdep::record_sleepable_acquire_on(cpu, owner as u64, LockClass::ProcessState as u8);
@@ -231,9 +219,9 @@ impl<T: ?Sized> ProcessStateLock<T> {
         let Some(task_id) = super::current_task_id() else {
             return false;
         };
-        // SeqCst pairs with the unlock swap; see `unlock`.
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        let _waiting = WaitingGuard(&self.waiting);
+        // Registered before the queue push; pairs with the release in `unlock`.
+        self.word.waiter_enter();
+        let _waiting = WaitingGuard(&self.word);
         let mut acquired = false;
         let mut waiter_published = false;
 
@@ -279,23 +267,23 @@ impl<T: ?Sized> ProcessStateLock<T> {
     fn unlock(&self, owner: usize) {
         #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
         if owner == FAST_OWNER {
-            // The swap is a full barrier: either a blocker's CAS sees UNLOCKED
-            // or this load sees its `waiting` increment (published before it).
-            self.state.swap(UNLOCKED, Ordering::AcqRel);
-            if self.waiting.load(Ordering::Acquire) != 0 {
+            // Either a blocker's CAS sees UNLOCKED or this release sees its
+            // `waiting` increment (see `process_state_word.rs`).
+            if self.word.release() {
                 wake_first_live_waiter(&self.waiters);
             }
             return;
         }
+        // ORDERING: Acquire observes diagnostic ownership from record_owner.
         assert_eq!(
             self.owner.load(Ordering::Acquire),
             owner,
             "ProcessStateLock released by foreign task"
         );
         self.clear_owner();
-        self.state.swap(UNLOCKED, Ordering::AcqRel);
+        let wake_waiter = self.word.release();
         lockdep::release_sleepable_lock(owner as u64, LockClass::ProcessState as u8);
-        if self.waiting.load(Ordering::Acquire) != 0 {
+        if wake_waiter {
             wake_first_live_waiter(&self.waiters);
         }
     }
@@ -323,6 +311,7 @@ impl<T: ?Sized> ProcessStateLock<T> {
     }
 
     fn assert_not_recursive(&self, owner: usize, acquire_site: &'static Location<'static>) {
+        // ORDERING: Acquire observes the owner and its acquisition-site data.
         if self.owner.load(Ordering::Acquire) != owner {
             return;
         }

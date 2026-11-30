@@ -172,3 +172,31 @@ fn a_late_commit_never_removes_the_entry_the_receiver_registered_again() {
         assert_eq!(waiters(endpoint), [(99, 0)], "the fresh entry survives the late commit");
     });
 }
+
+#[test]
+fn a_late_reservation_cannot_settle_a_reused_endpoint_slot() {
+    use super::super::{ENDPOINTS, KernelEndpointHandle};
+
+    with_isolated_ipc_test(|| {
+        let endpoint = super::super::create_endpoint().expect("create endpoint");
+        super::super::add_endpoint_receiver_waiter(endpoint, 99).expect("add waiter");
+        let (_reply, reservation) =
+            super::super::enqueue_endpoint_call(endpoint, 1, b"late").expect("enqueue call");
+        let identity = endpoint.identity().unwrap();
+        let claims = waiters(endpoint);
+        assert_eq!(claims.len(), 1);
+        assert_ne!(claims[0].1, 0);
+        // Re-use the same contents on purpose: only the generation, not the
+        // task or claim token, distinguishes this successor from the old slot.
+        let object = ENDPOINTS.remove(endpoint.raw()).expect("retire endpoint slot");
+        let successor = ENDPOINTS
+            .insert_with_hint(object, identity.slot() - 1)
+            .ok()
+            .map(KernelEndpointHandle::from_raw)
+            .expect("reuse endpoint slot");
+        assert_eq!(successor.identity().unwrap().slot(), identity.slot());
+        assert_ne!(successor.identity().unwrap().generation(), identity.generation());
+        reservation.unwrap().commit();
+        assert_eq!(waiters(successor), claims);
+    });
+}

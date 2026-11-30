@@ -2,7 +2,9 @@
 //! are the source of truth. BAR0 is never mapped into a user process.
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::sync::atomic::AtomicU32;
+
+use super::super::doorbell_arm::take_arm_after_producer_publish;
 
 const POSITION: usize = 8;
 const DOORBELL: usize = 12;
@@ -52,23 +54,4 @@ impl Doorbell {
             }
         }
     }
-}
-
-fn take_arm_after_producer_publish(arm: &AtomicU32) -> bool {
-    // Closes the store/load race with the consumer's SeqCst arm/recheck.
-    // Do not issue a locked RMW to the aperture while the consumer is active.
-    fence(Ordering::SeqCst);
-    arm.load(Ordering::Acquire) == 1 && arm.swap(0, Ordering::AcqRel) == 1
-}
-
-#[cfg(test)]
-#[test]
-fn doorbell_consumes_one_arm_only_and_never_trusts_invalid_values() {
-    let arm = AtomicU32::new(0);
-    assert!(!take_arm_after_producer_publish(&arm));
-    arm.store(2, Ordering::Release);
-    assert!(!take_arm_after_producer_publish(&arm));
-    arm.store(1, Ordering::SeqCst);
-    assert!(take_arm_after_producer_publish(&arm));
-    assert!(!take_arm_after_producer_publish(&arm));
 }

@@ -11,45 +11,9 @@
 //! - **Failure:** A lost or spurious kick costs at most the existing one-tick nap.
 //! - **Forbidden:** No cleanup work, allocation or blocking in the kick.
 //! - **Evidence:** `core_lifecycle` thread join / fork+wait latency and fork reuse.
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
-struct KickSlot {
-    task: AtomicU64,
-    kicked: AtomicBool,
-}
-
-impl KickSlot {
-    const fn new() -> Self {
-        Self {
-            task: AtomicU64::new(0),
-            kicked: AtomicBool::new(false),
-        }
-    }
-
-    fn register(&self, id: u64) {
-        // ORDERING: Release publishes the identity before any kick can read it.
-        self.task.store(id, Ordering::Release);
-    }
-
-    fn arm_and_target(&self) -> Option<u64> {
-        // ORDERING: Release publishes the producer's work before the flag; the
-        // consumer clears the flag (Acquire) before it scans for that work.
-        if self.kicked.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        // ORDERING: Acquire pairs with the registration store.
-        let id = self.task.load(Ordering::Acquire);
-        (id != 0).then_some(id)
-    }
-
-    fn is_kicked(&self) -> bool {
-        self.kicked.load(Ordering::Acquire)
-    }
-
-    fn take_kick(&self) -> bool {
-        self.kicked.swap(false, Ordering::AcqRel)
-    }
-}
+use super::kick_slot::KickSlot;
 
 static HOUSEKEEPING: KickSlot = KickSlot::new();
 static SERVICE_CLEANUP: KickSlot = KickSlot::new();
@@ -173,4 +137,3 @@ mod tests {
         assert!(!exec_body.contains("SERVICE_CLEANUP"));
     }
 }
-

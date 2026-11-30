@@ -161,6 +161,8 @@ fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedC
     let deferred_reschedule_pending = super::reschedule_observation::request_pending(logical_index)
         || super::scheduler::pending_reply::present()
         || (interrupted_user_frame && super::scheduler::pair::break_requested(logical_index));
+    // ORDERING: Acquire pairs with the Release store that raised the flag, so a
+    // tick that sees the request also sees the work published before it.
     let user_return_reschedule_pending =
         user_return_reschedule_flag(logical_index).load(Ordering::Acquire) != 0;
     // An IRQ-off anonymous fault only raises this lock-free low-water bit.  A
@@ -458,6 +460,9 @@ fn record_first_ap_work_dispatch(logical_index: usize) {
     else {
         return;
     };
+    // ORDERING: AcqRel on a once-latch: exactly one winner records the
+    // milestone and nothing else is published through the flag (Relaxed would
+    // also be sound).
     if witness.to_idle
         || AP_FIRST_WORK_DISPATCH_RECORDED[logical_index]
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -630,6 +635,9 @@ fn consume_syscall_tail_reschedule(
     let user_return = if user_return.load(Ordering::Relaxed) == 0 {
         0
     } else {
+        // ORDERING: AcqRel claims the request exactly once; Acquire pairs with
+        // the raiser's Release store, so the work it published before raising
+        // the flag is visible to the reschedule this claim triggers.
         user_return.swap(0, Ordering::AcqRel)
     };
     deferred_claimed || user_return != 0
@@ -1135,6 +1143,8 @@ fn record_first_cpu_event(
     name: &'static str,
     logical_index: usize,
 ) {
+    // ORDERING: AcqRel on a once-latch: exactly one winner records the
+    // milestone and nothing else is published through the flag.
     if recorded[logical_index]
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -1534,6 +1544,7 @@ mod tests {
         assert!(consume_syscall_tail_reschedule(true, &handoff));
         assert!(!consume_syscall_tail_reschedule(false, &handoff));
 
+        // ORDERING: single-threaded test of the syscall-tail flag; the orderings mirror the production accesses.
         handoff.store(1, Ordering::Release);
         assert!(consume_syscall_tail_reschedule(true, &handoff));
         assert_eq!(handoff.load(Ordering::Acquire), 0);
@@ -1586,26 +1597,31 @@ mod diag_switch {
         if pid == 0 || tid == 0 {
             return -22;
         }
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         REQ_STATE.store(0, Ordering::Release);
         CALLER_TID.store(0, Ordering::Release);
         STOP_FLAG.store(false, Ordering::Release);
         SERVER_TID.store(tid, Ordering::Release);
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         SERVER_PID.store(pid, Ordering::Release);
 
         loop {
             if STOP_FLAG.load(Ordering::Acquire) {
                 break;
             }
+            // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
             if REQ_STATE.load(Ordering::Acquire) == 1 {
                 let cid = CALLER_TID.load(Ordering::Acquire);
                 let w0 = WORD0.load(Ordering::Relaxed);
                 let w1 = WORD1.load(Ordering::Relaxed);
                 WORD0.store(w0, Ordering::Relaxed);
                 WORD1.store(w1, Ordering::Relaxed);
+                // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
                 REQ_STATE.store(2, Ordering::Release);
 
                 if cid != 0 && super::super::arm_block_current_task_on_endpoint(DIAG_SWITCH_ENDPOINT) {
                     let ctx_slot = CALLER_CTX_SLOT.load(Ordering::Acquire);
+                    // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
                     let ctx_gen = CALLER_CTX_GEN.load(Ordering::Acquire);
                     interrupts::without_interrupts(|| {
                         // SAFETY: masked CurrentWait on current CPU; fallback wakes caller before schedule.
@@ -1618,6 +1634,7 @@ mod diag_switch {
                                 ctx_slot,
                                 ctx_gen,
                             );
+                            // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
                             if !STOP_FLAG.load(Ordering::Acquire)
                                 && REQ_STATE.load(Ordering::Acquire) == 2
                             {
@@ -1636,10 +1653,12 @@ mod diag_switch {
             let _ = super::commit_block_current_task_and_yield();
         }
 
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         let cid = CALLER_TID.swap(0, Ordering::AcqRel);
         if cid != 0 {
             let _ = super::super::scheduler::wake_publication::wake_task(cid);
         }
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         SERVER_PID.store(0, Ordering::Release);
         SERVER_TID.store(0, Ordering::Release);
         STOP_FLAG.store(false, Ordering::Release);
@@ -1651,6 +1670,7 @@ mod diag_switch {
         let Some((pid, tid)) = super::super::current::current_user_log_ids() else {
             return (-1, 0, 0);
         };
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         let s_pid = SERVER_PID.load(Ordering::Acquire);
         let s_tid = SERVER_TID.load(Ordering::Acquire);
         if pid == 0 || s_pid == 0 || s_tid == 0 || pid != s_pid || tid == s_tid {
@@ -1663,11 +1683,13 @@ mod diag_switch {
             return (-22, 0, 0);
         };
 
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         CALLER_CTX_SLOT.store(c_ident.slot(), Ordering::Release);
         CALLER_CTX_GEN.store(c_ident.generation(), Ordering::Release);
         CALLER_TID.store(tid, Ordering::Release);
         WORD0.store(w0, Ordering::Relaxed);
         WORD1.store(w1, Ordering::Relaxed);
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         REQ_STATE.store(1, Ordering::Release);
 
         if !super::super::arm_block_current_task_on_reply(DIAG_SWITCH_REPLY) {
@@ -1686,10 +1708,12 @@ mod diag_switch {
         ) {
             let _ = super::super::cancel_block_current_task();
             let _ = super::super::scheduler::wake_publication::wake_task(s_tid);
+            // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
             while REQ_STATE.load(Ordering::Acquire) == 1 && !STOP_FLAG.load(Ordering::Acquire) {
                 if !super::super::arm_block_current_task_on_reply(DIAG_SWITCH_REPLY) {
                     break;
                 }
+                // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
                 if REQ_STATE.load(Ordering::Acquire) != 1 || STOP_FLAG.load(Ordering::Acquire) {
                     let _ = super::super::cancel_block_current_task();
                     break;
@@ -1698,12 +1722,14 @@ mod diag_switch {
             }
         }
 
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         if REQ_STATE.load(Ordering::Acquire) != 2 {
             REQ_STATE.store(0, Ordering::Release);
             return (-4, 0, 0);
         }
         let out0 = WORD0.load(Ordering::Relaxed);
         let out1 = WORD1.load(Ordering::Relaxed);
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         REQ_STATE.store(0, Ordering::Release);
         (16, out0, out1)
     }
@@ -1712,10 +1738,12 @@ mod diag_switch {
         let Some((pid, _)) = super::super::current::current_user_log_ids() else {
             return -1;
         };
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         if pid == 0 || pid != SERVER_PID.load(Ordering::Acquire) {
             return -1;
         }
         STOP_FLAG.store(true, Ordering::Release);
+        // ORDERING: diagnostic ping-pong handshake: a Release store publishes the request/reply words written before it and the peer's Acquire load reads them.
         let s_tid = SERVER_TID.load(Ordering::Acquire);
         if s_tid != 0 {
             let _ = super::super::scheduler::wake_publication::wake_task(s_tid);

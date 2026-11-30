@@ -54,19 +54,13 @@ const MIN_HEAP_SIZE: usize = 64 * 1024 * 1024;
 /// the initial pool.
 const INITIAL_BOOT_HEAP_BYTES: usize = 256 * 1024 * 1024;
 const MIN_GROW_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-/// Independent tracker shards; a pointer always hashes to the same shard.
-const TRACKER_SHARD_BITS: u32 = 4;
-const TRACKER_SHARDS: usize = 1 << TRACKER_SHARD_BITS;
-/// Live-allocation slots per shard (65,536 across the heap in production).
+mod tracker;
 #[cfg(test)]
-const ACTIVE_ALLOCATION_SLOTS: usize = 128;
-#[cfg(not(test))]
-const ACTIVE_ALLOCATION_SLOTS: usize = 65_536 / TRACKER_SHARDS;
-/// Recently-freed quarantine entries per shard (8,192 across the heap).
+use tracker::home_slot;
+use tracker::{AllocationTracker, TRACKER_SHARDS, TrackerOccupancy, tracker_shard};
 #[cfg(test)]
-const FREED_QUARANTINE_SLOTS: usize = 64;
-#[cfg(not(test))]
-const FREED_QUARANTINE_SLOTS: usize = 8_192 / TRACKER_SHARDS;
+use tracker::ACTIVE_ALLOCATION_SLOTS;
+pub(crate) use tracker::HeapViolationKind;
 
 /// Smallest and largest block served from a CPU cache. Larger requests, and
 /// any request whose alignment exceeds its class, go straight to the buddy.
@@ -98,253 +92,6 @@ static HEAP_GROW_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(not(test))]
 static HEAP_CORE: HeapCore<BuddyBackend> = HeapCore::new(BuddyBackend);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HeapViolationKind {
-    DoubleFree,
-    InvalidFree,
-    LayoutMismatch,
-}
-
-#[derive(Clone, Copy)]
-struct ActiveAllocEntry {
-    ptr: usize,
-    size: usize,
-    align: usize,
-    state: ActiveAllocState,
-}
-
-impl ActiveAllocEntry {
-    const EMPTY: Self = Self {
-        ptr: 0,
-        size: 0,
-        align: 0,
-        state: ActiveAllocState::Empty,
-    };
-}
-
-#[derive(Clone, Copy)]
-struct FreedAllocEntry {
-    ptr: usize,
-    size: usize,
-    align: usize,
-}
-
-impl FreedAllocEntry {
-    const EMPTY: Self = Self {
-        ptr: 0,
-        size: 0,
-        align: 0,
-    };
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-enum ActiveAllocState {
-    Empty = 0,
-    Occupied = 1,
-}
-
-/// `log2(ACTIVE_ALLOCATION_SLOTS)`; each shard's table size is a power of two.
-const ACTIVE_ALLOCATION_INDEX_BITS: u32 = ACTIVE_ALLOCATION_SLOTS.trailing_zeros();
-const _: () = assert!(ACTIVE_ALLOCATION_SLOTS.is_power_of_two());
-
-struct AllocationTracker {
-    active: [ActiveAllocEntry; ACTIVE_ALLOCATION_SLOTS],
-    freed: [FreedAllocEntry; FREED_QUARANTINE_SLOTS],
-    freed_cursor: usize,
-    active_count: usize,
-    peak_active_count: usize,
-    double_free_count: usize,
-    invalid_free_count: usize,
-    layout_mismatch_count: usize,
-    tracker_overflow_count: usize,
-}
-
-impl AllocationTracker {
-    const fn new() -> Self {
-        Self {
-            active: [ActiveAllocEntry::EMPTY; ACTIVE_ALLOCATION_SLOTS],
-            freed: [FreedAllocEntry::EMPTY; FREED_QUARANTINE_SLOTS],
-            freed_cursor: 0,
-            active_count: 0,
-            peak_active_count: 0,
-            double_free_count: 0,
-            invalid_free_count: 0,
-            layout_mismatch_count: 0,
-            tracker_overflow_count: 0,
-        }
-    }
-
-    fn record_alloc(&mut self, ptr: usize, layout: Layout) -> bool {
-        self.insert_active(ptr, layout.size(), layout.align())
-    }
-
-    fn begin_dealloc(&mut self, ptr: usize, layout: Layout) -> Result<(), HeapViolationKind> {
-        let Some(slot) = self.find_active_slot(ptr) else {
-            if self.is_recently_freed(ptr) {
-                self.double_free_count = self.double_free_count.saturating_add(1);
-                return Err(HeapViolationKind::DoubleFree);
-            }
-
-            self.invalid_free_count = self.invalid_free_count.saturating_add(1);
-            return Err(HeapViolationKind::InvalidFree);
-        };
-
-        let entry = self.active[slot];
-        if entry.size != layout.size() || entry.align != layout.align() {
-            self.layout_mismatch_count = self.layout_mismatch_count.saturating_add(1);
-            return Err(HeapViolationKind::LayoutMismatch);
-        }
-
-        self.active_count = self.active_count.saturating_sub(1);
-        self.close_deletion_hole(slot);
-        self.record_freed(ptr, entry.size, entry.align);
-        Ok(())
-    }
-
-    fn insert_active(&mut self, ptr: usize, size: usize, align: usize) -> bool {
-        let mut slot = home_slot(ptr);
-        for _ in 0..ACTIVE_ALLOCATION_SLOTS {
-            match self.active[slot].state {
-                ActiveAllocState::Empty => {
-                    self.insert_new_active(slot, ptr, size, align);
-                    return true;
-                }
-                ActiveAllocState::Occupied if self.active[slot].ptr == ptr => {
-                    self.active[slot].size = size;
-                    self.active[slot].align = align;
-                    return true;
-                }
-                ActiveAllocState::Occupied => {}
-            }
-            slot = (slot + 1) & (ACTIVE_ALLOCATION_SLOTS - 1);
-        }
-        self.tracker_overflow_count = self.tracker_overflow_count.saturating_add(1);
-        false
-    }
-
-    /// Backward-shift deletion for linear probing. Removal leaves no
-    /// tombstone, so probe chains stay as short as the live load allows.
-    /// Tombstones were never reclaimed: over a long run they consumed every
-    /// empty slot and turned each allocation into a full-table scan with
-    /// interrupts disabled under the global tracker lock.
-    fn close_deletion_hole(&mut self, mut hole: usize) {
-        self.active[hole] = ActiveAllocEntry::EMPTY;
-        let mut scan = (hole + 1) & (ACTIVE_ALLOCATION_SLOTS - 1);
-        while self.active[scan].state == ActiveAllocState::Occupied {
-            let home = home_slot(self.active[scan].ptr);
-            let scan_distance = scan.wrapping_sub(home) & (ACTIVE_ALLOCATION_SLOTS - 1);
-            let hole_distance = hole.wrapping_sub(home) & (ACTIVE_ALLOCATION_SLOTS - 1);
-            if hole_distance < scan_distance {
-                self.active[hole] = self.active[scan];
-                self.active[scan] = ActiveAllocEntry::EMPTY;
-                hole = scan;
-            }
-            scan = (scan + 1) & (ACTIVE_ALLOCATION_SLOTS - 1);
-        }
-    }
-
-    fn insert_new_active(&mut self, slot: usize, ptr: usize, size: usize, align: usize) {
-        self.active[slot] = ActiveAllocEntry {
-            ptr,
-            size,
-            align,
-            state: ActiveAllocState::Occupied,
-        };
-        self.active_count = self.active_count.saturating_add(1);
-        self.peak_active_count = self.peak_active_count.max(self.active_count);
-    }
-
-    fn find_active_slot(&self, ptr: usize) -> Option<usize> {
-        let mut slot = home_slot(ptr);
-        for _ in 0..ACTIVE_ALLOCATION_SLOTS {
-            match self.active[slot].state {
-                ActiveAllocState::Empty => return None,
-                ActiveAllocState::Occupied if self.active[slot].ptr == ptr => return Some(slot),
-                ActiveAllocState::Occupied => {}
-            }
-            slot = (slot + 1) & (ACTIVE_ALLOCATION_SLOTS - 1);
-        }
-        None
-    }
-
-    fn is_recently_freed(&self, ptr: usize) -> bool {
-        self.freed.iter().any(|entry| entry.ptr == ptr)
-    }
-
-    fn recent_freed_layout(&self, ptr: usize) -> Option<(usize, usize)> {
-        self.freed
-            .iter()
-            .find(|entry| entry.ptr == ptr)
-            .map(|entry| (entry.size, entry.align))
-    }
-
-    fn record_freed(&mut self, ptr: usize, size: usize, align: usize) {
-        let slot = self.freed_cursor % FREED_QUARANTINE_SLOTS;
-        self.freed[slot] = FreedAllocEntry { ptr, size, align };
-        self.freed_cursor = self.freed_cursor.wrapping_add(1);
-    }
-
-    fn expected_layout(&self, ptr: usize) -> Option<(usize, usize)> {
-        self.find_active_slot(ptr)
-            .map(|slot| {
-                let entry = self.active[slot];
-                (entry.size, entry.align)
-            })
-            .or_else(|| self.recent_freed_layout(ptr))
-    }
-
-    fn occupancy(&self) -> TrackerOccupancy {
-        let mut occupied = 0usize;
-        let mut empty = 0usize;
-        for entry in &self.active {
-            match entry.state {
-                ActiveAllocState::Occupied => occupied += 1,
-                ActiveAllocState::Empty => empty += 1,
-            }
-        }
-        TrackerOccupancy {
-            active_count: self.active_count,
-            peak_active_count: self.peak_active_count,
-            occupied_slots: occupied,
-            empty_slots: empty,
-            overflow_count: self.tracker_overflow_count,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-// DIAGNOSTIC: Occupancy fields feed debug-only allocator telemetry.
-#[cfg_attr(not(rustos_debug_print_enabled), allow(dead_code))]
-struct TrackerOccupancy {
-    active_count: usize,
-    peak_active_count: usize,
-    occupied_slots: usize,
-    empty_slots: usize,
-    overflow_count: usize,
-}
-
-/// Fibonacci hashing of the 16-byte allocation granule. The product's top
-/// [`TRACKER_SHARD_BITS`] bits pick the shard and the next
-/// `ACTIVE_ALLOCATION_INDEX_BITS` bits are the home slot inside it, so shard
-/// and slot are independent. The previous form masked the LOW bits of a product
-/// taken over `ptr.rotate_right(17)`; those depend only on pointer bits
-/// 17..33, so every allocation inside one 128 KiB window shared a single home
-/// slot.
-#[inline]
-const fn pointer_hash(ptr: usize) -> u64 {
-    ((ptr >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
-#[inline]
-const fn home_slot(ptr: usize) -> usize {
-    ((pointer_hash(ptr) << TRACKER_SHARD_BITS) >> (64 - ACTIVE_ALLOCATION_INDEX_BITS)) as usize
-}
-
-#[inline]
-const fn tracker_shard(ptr: usize) -> usize {
-    (pointer_hash(ptr) >> (64 - TRACKER_SHARD_BITS)) as usize
-}
 
 pub struct KernelAllocator;
 
@@ -962,6 +709,19 @@ mod tests {
             tracker.begin_dealloc(0x1000, layout),
             Err(HeapViolationKind::DoubleFree)
         );
+    }
+
+    #[test]
+    fn quarantine_reports_the_newest_layout_of_a_twice_freed_pointer() {
+        let mut tracker = AllocationTracker::new();
+        let first = Layout::from_size_align(32, 8).unwrap();
+        let second = Layout::from_size_align(64, 16).unwrap();
+        assert!(tracker.record_alloc(0x5000, first));
+        assert_eq!(tracker.begin_dealloc(0x5000, first), Ok(()));
+        assert!(tracker.record_alloc(0x5000, second));
+        assert_eq!(tracker.begin_dealloc(0x5000, second), Ok(()));
+        assert_eq!(tracker.recent_freed_layout(0x5000), Some((64, 16)));
+        assert_eq!(tracker.expected_layout(0x5000), Some((64, 16)));
     }
 
     #[test]

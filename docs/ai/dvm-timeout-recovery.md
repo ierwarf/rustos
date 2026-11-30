@@ -84,6 +84,15 @@ than restoring drivers outside this recovery protocol.
 
 ## GPU
 
+RustOS's GUI transport revocation first closes epoch admission. The serialized
+reset owns slot cleanup only after drain completion; it retains a pending
+request while admitted claims still hold the epoch. A claim that sampled the
+old epoch but has not passed its recheck is speculative and cannot act on its
+slot after the drain or veto activation of a strictly newer epoch. Framebuffer
+replacement requests this same drain without taking the reset lock under the
+framebuffer backend lock. This is kernel-side claim/custody evidence, not a
+proof of device or DMA quiescence.
+
 The cold/steady submission budget starts before source acquisition and covers
 upload and render together; present has a separate 100 ms phase cap, bounded by
 the original operation deadline. Prime uses one deadline across its existing

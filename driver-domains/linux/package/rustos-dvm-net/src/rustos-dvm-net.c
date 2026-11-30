@@ -81,15 +81,18 @@ static uint32_t le32(const volatile uint8_t *p) { return __atomic_load_n((const 
 static uint64_t le64(const volatile uint8_t *p) { uint64_t v = 0; unsigned int i; for (i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8U * i); return v; }
 static void put32(volatile uint8_t *p, uint32_t v) { __atomic_store_n((volatile uint32_t *)p, v, __ATOMIC_RELEASE); }
 
-/* Pairs with RustOS's arm-and-recheck. Publish the producer first, then
- * consume the request for a nudge. An entire RX batch needs at most one kick. */
+/* Publish the producer cursor first, then fence before consuming the arm.
+ * Pair with the RustOS consumer's fence. One RX batch needs at most one kick. */
 static int take_rx_wait_arm(volatile uint8_t *base) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return __atomic_exchange_n((volatile uint32_t *)(base + RX_WAIT_ARMED), 0U,
-                               __ATOMIC_SEQ_CST) == 1U;
+                               __ATOMIC_ACQ_REL) == 1U;
 }
 
 static unsigned int arm_tx_wait(const struct shared_net *net) {
-    __atomic_store_n((volatile uint32_t *)(net->base + TX_WAIT_ARMED), 1U, __ATOMIC_SEQ_CST);
+    put32(net->base + TX_WAIT_ARMED, 1U);
+    /* Pair with the RustOS producer's fence after publishing its cursor. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     uint32_t pending = le32(net->base + TX_HEAD) - net->tx_tail;
     return pending <= SLOT_COUNT ? pending : 0;
 }

@@ -1,0 +1,57 @@
+# lane_ps2 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	ps2_ownership	lane_ps2	0	kani,loom,shuttle	kernel/ps/src/multitask/scheduler/runqueue/ownership.rs	packed run-owner word: wait arm/commit/wake edits, blocked return and blocked wake CAS loops
+source	ps2_wait_protocol	lane_ps2	0	kani,loom,shuttle	kernel/ps/src/multitask/scheduler/runqueue/wait/protocol.rs	per-slot wait epoch leaf with the arm, cancel and wake sequences
+rule	ps2_ownership	const fn row(	const  fn row(
+rule	ps2_ownership	use crate::multitask::task_table;	use super::task_table;
+rule	ps2_ownership	pub(in crate::multitask) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	ps2_ownership	pub(in crate::multitask::scheduler)	pub(crate)
+rule	ps2_ownership	pub(in crate::multitask)	pub(crate)
+rule	ps2_ownership	pub(super)	pub(crate)
+rule	ps2_ownership	#[cfg(test)] // Ring proof fixture.	#[cfg(any(test, kani))]
+rule	ps2_ownership	ring: [const { AtomicU64::new(0) }; FLIGHT_DEPTH],	ring: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	ps2_ownership	const _: () = assert!(core::mem::size_of::<RunOwnerWord>() == 64);	
+rule	ps2_ownership	super::super::resident::on_owner_transition(slot, left_generation);	let _ = (slot, left_generation);
+rule	ps2_ownership	u8::try_from(nucleus_core::util::lockdep::current_cpu_index()).unwrap_or(ACTOR_IS_TARGET - 1)	0
+rule	ps2_wait_protocol	use super::super::ownership::RunOwnerWord;	use super::ps2_ownership::RunOwnerWord;
+rule	ps2_wait_protocol	use crate::multitask::irq_leaf::IrqLeaf;	
+rule	ps2_wait_protocol	use nucleus_core::util::lockdep::LockClass;	
+rule	ps2_wait_protocol	IrqLeaf<State, { LockClass::TaskWaitEpoch as u8 }>;	super::Leaf<State>;
+rule	ps2_wait_protocol	    IrqLeaf::new(State::new())	    super::Leaf::new(State::new())
+rule	ps2_wait_protocol	pub(in crate::multitask) const fn new_wait_epoch_leaf()	pub(crate) fn new_wait_epoch_leaf()
+rule	ps2_wait_protocol	pub(in crate::multitask)	pub(crate)
+rule	ps2_wait_protocol	pub(super)	pub(crate)
+mirror	ps2-mirror-wait-blocked	kernel/ps/src/multitask/scheduler/runqueue.rs	owner.state == RunOwnerState::Blocked || (!owner.runnable && owner.state.holds_run_custody())
+mirror	ps2-mirror-cancel	kernel/ps/src/multitask/scheduler/current_wait.rs	if !runqueue::wait::try_cancel_arm(self.slot) {
+mirror	ps2-mirror-arm	kernel/ps/src/multitask/scheduler/current_wait.rs	        if runqueue::wait::blocked(self.slot) {\n            return false;\n        }
+source	ps2_irq_pool_cell	lane_ps2	0	loom	kernel/ps/src/multitask/irq_pool.rs	irq_pool with a loom-tracked payload cell (race check of the node payload)
+rule	ps2_irq_pool_cell	pub(in crate::multitask)	pub(crate)
+rule	ps2_irq_pool_cell	const SLAB_DIR_CHUNKS: usize = 1024;	const SLAB_DIR_CHUNKS: usize = 2;
+rule	ps2_irq_pool_cell	const SLAB_DIR_CHUNK_LEN: usize = 64;	const SLAB_DIR_CHUNK_LEN: usize = 2;
+rule	ps2_irq_pool_cell	    fn pop_free(&self)	    pub(crate) fn pop_free(&self)
+rule	ps2_irq_pool_cell	    fn push_free(&self	    pub(crate) fn push_free(&self
+rule	ps2_irq_pool_cell	    fn alloc_node(&self)	    pub(crate) fn alloc_node(&self)
+rule	ps2_irq_pool_cell	use super::slot_dir::AtomicDir;	use crate::lane_ps::lv::ps_slot_dir::AtomicDir;
+rule	ps2_irq_pool_cell	use core::cell::UnsafeCell;	use loom::cell::UnsafeCell;
+rule	ps2_irq_pool_cell	f(unsafe { &*self.dir[id as usize].node.get() })	self.dir[id as usize].node.with(|ptr| f(unsafe { &*ptr }))
+rule	ps2_irq_pool_cell	f(unsafe { &mut *self.dir[id as usize].node.get() })	self.dir[id as usize].node.with_mut(|ptr| f(unsafe { &mut *ptr }))
+proof	ps2-wait-wake-vs-commit	loom+shuttle	ps2_ownership	wait_wake_never_strands_a_committed_waiter	arm, publish, commit and return against a waker that saw the waiter: the task is never left Blocked, armed or without intent
+proof	ps2-wait-wake-vs-rehome	loom+shuttle	ps2_ownership	wait_wake_never_strands_a_rehomed_waiter	the same for a return that cannot stay local: the outgoing CPU republish and the waker claim the Blocked task exactly once
+proof	ps2-wait-cancel-vs-wake	loom+shuttle	ps2_wait_protocol	wait_cancel_and_wake_exactly_one_effect	a cancel and a wake of one arm leave the task running with intent, no claim, and the wait word reusable
+proof	ps2-wait-two-wakers	loom+shuttle	ps2_ownership	wait_two_wakers_claim_exactly_once	wake and timeout of one wait: exactly one claims the blocked task, the loser is a no-op
+proof	ps2-wait-wake-after-exit	loom+shuttle	ps2_ownership	wait_wake_after_exit_never_resurrects_the_task	a wake racing the terminal Withdraw ends Retiring in every order; a wake after the exit is refused without a write
+proof	ps2-state-lock-real-wake	shuttle	ps2_ownership	state_lock_blocker_survives_the_real_scheduler_wake	ProcessStateLock blocker and unlock over the real lock word and real arm/commit/wake: no stranded blocker
+proof	ps2-state-lock-two-blockers	shuttle	ps2_ownership	state_lock_two_blockers_survive_the_real_scheduler_wake	two blockers and the owner over the real wait protocol: every blocker acquires and the word ends free
+proof	ps2-vfork-take-generation	shuttle	ps_vfork_table	vfork_take_does_not_consume_a_reused_slots_completion	a taker rechecking DONE must retain the generation whose identities it matched
+proof	ps2-vfork-real-wake	shuttle	ps2_ownership	vfork_parent_survives_the_real_scheduler_wake	vfork parent take/arm/take/commit against the child completion over the real wait protocol
+proof	ps2-irq-pool-payload-race	loom	ps2_irq_pool_cell	slab_pool_payload_accesses_are_ordered_by_the_freelist_handoff	pool node payload accesses of two queues are ordered by the tagged freelist handoff, checked on a loom-tracked cell; the plain cell is covered by ps-irq-pool-queues
+proof	ps2-owner-codec	exhaustive	ps2_ownership	owner_word_encoding_round_trips_every_field_combination	the packed owner word is a bijection on state, cpu, intent, reason kind, arm bit and generation
+proof	ps2-owner-wait-ops	exhaustive	ps2_ownership	owner_word_wait_operations_match_the_specification_for_every_word	arm, cancel, commit and wake sequences of three from every word equal the abstract specification and never change custody
+proof	ps2-wake-claim-table	exhaustive	ps2_ownership	blocked_wake_claims_only_a_blocked_task_and_advances_the_generation	a wake claims only Blocked (to Local at generation+1, wait cleared) and answers every other state without a write
+proof	ps2-wait-interleavings	exhaustive	ps2_wait_protocol	wait_commit_return_and_wake_never_strand_the_task_in_any_interleaving	all six interleavings of commit/return with clear/claim, local and rehomed: never Blocked, armed or without intent
+proof	ps2-wait-arm-refusals	exhaustive	ps2_wait_protocol	wait_arm_refusals_leave_the_word_and_the_reason_payload_untouched	pending typed wake, exhausted epoch and non-running owner refuse the arm and keep the payload
+proof	ps2-return-blocked	exhaustive	ps2_ownership	return_blocked_publishes_the_next_generation_and_keeps_the_wait_kind	ReturnBlocked keeps the wait kind at generation+1; a raised intent takes the local path; a terminal owner is refused
+proof	ps2-owner-codec-kani	kani	ps2_ownership	owner_word_decode_then_encode_is_the_identity	every defined raw owner word decodes and re-encodes to the same bits
+proof	ps2-owner-commit-kani	kani	ps2_ownership	owner_word_commit_wait_commits_exactly_an_armed_running_word	commit_wait on any word commits exactly an armed runnable Running word and writes nothing otherwise
+proof	ps2-owner-wake-kani	kani	ps2_ownership	owner_word_wake_clears_the_wait_and_restores_intent	wake_wait_locked on any word clears the wait, restores intent where the state holds custody, never changes custody
+proof	ps2-owner-order-kani	kani	ps2_ownership	owner_word_commit_and_wake_are_ordered_by_the_arm_bit	a wake between commit and return raises intent (local return), a wake after the return finds Blocked, a wake before the commit makes it refuse
+proof	ps2-owner-cancel-kani	kani	ps2_ownership	owner_word_cancel_consumes_only_a_live_current_arm	cancel consumes a still-armed Current wait exactly once without modifying a committed or woken owner

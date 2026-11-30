@@ -491,6 +491,8 @@ impl WaylandCompositor {
                                 "uiserver: Wayland readiness transient wait failure: {err}"
                             ));
                         }
+                        // timing(backoff): transient epoll_wait failure; bounded by
+                        // WAYLAND_READINESS_TRANSIENT_FAILURE_LIMIT, then the service exits.
                         thread::sleep(WAYLAND_READINESS_RETRY_DELAY);
                         continue;
                     }

@@ -1,0 +1,43 @@
+# lane_ipc2 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	ipc2_virtual_table	lane_ipc2	0	kani,loom,shuttle	kernel/ipc-runtime/src/ipc/virtual_slot_table.rs	objectless register rendezvous slots: slot lock, occupancy bitmap, token generations
+rule	ipc2_virtual_table	use nucleus_core::util::cache_padded::CachePadded;	use super::CachePadded;
+rule	ipc2_virtual_table	use nucleus_core::util::lockdep::{LockClass, MAX_TRACKED_CPUS, TrackedSpinLock, current_cpu_index};	use super::{LockClass, MAX_TRACKED_CPUS, TrackedSpinLock, current_cpu_index};
+rule	ipc2_virtual_table	pub const VIRTUAL_SLOT_COUNT: usize = 256;	pub const VIRTUAL_SLOT_COUNT: usize = 64;
+rule	ipc2_virtual_table	const fn new_slot() -> SlotLock {	fn new_slot() -> SlotLock {
+rule	ipc2_virtual_table	slots: [const { new_slot() }; VIRTUAL_SLOT_COUNT],	slots: core::array::from_fn(|_| new_slot()),
+rule	ipc2_virtual_table	occupied: [const { AtomicU64::new(0) }; BITMAP_WORDS],	occupied: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	ipc2_virtual_table	hints: [const { CachePadded::new(AtomicUsize::new(0)) }; MAX_TRACKED_CPUS],	hints: core::array::from_fn(|_| CachePadded::new(AtomicUsize::new(0))),
+rule	ipc2_virtual_table	    pub const fn new() -> Self {	    pub fn new() -> Self {
+rule	ipc2_virtual_table	    const fn new() -> Self {	    pub fn new() -> Self {
+rule	ipc2_virtual_table	    const fn token(&self	    pub const fn token(&self
+rule	ipc2_virtual_table	    fn retire_generation(&mut self)	    pub fn retire_generation(&mut self)
+rule	ipc2_virtual_table	fn decode_token(raw: u64)	pub fn decode_token(raw: u64)
+rule	ipc2_virtual_table	struct VirtualSlotData {	pub struct VirtualSlotData {
+rule	ipc2_virtual_table	    occupied: bool,	    pub occupied: bool,
+rule	ipc2_virtual_table	    generation: u64,	    pub generation: u64,
+rule	ipc2_virtual_table	    slots: [SlotLock; VIRTUAL_SLOT_COUNT],	    pub slots: [SlotLock; VIRTUAL_SLOT_COUNT],
+rule	ipc2_virtual_table	    occupied: [AtomicU64; BITMAP_WORDS],	    pub occupied: [AtomicU64; BITMAP_WORDS],
+rule	ipc2_virtual_table	const MAX_VIRTUAL_GENERATION: u64	pub const MAX_VIRTUAL_GENERATION: u64
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub enum IpcError {\n    InvalidHandle,\n    PermissionDenied,\n    PeerClosed,\n    BufferTooSmall,\n    InvalidArgument,\n    NoMemory,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	enum EndpointOwner {\n    Task(u64),\n    Process(u64),\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub struct FastEndpointRollback {\n    pub receiver_task_id: u64,\n    pub scheduling_context: Option<ReplySchedulingContextCustody>,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub struct FastReplyCompletion {\n    pub completion: ReplyCompletion,\n    pub terminal_error: Option<IpcError>,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub struct ReplyCompletion {\n    pub caller_task_id: u64,\n    pub scheduling_context: Option<ReplySchedulingContextCustody>,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub enum CancelledCallDisposition {\n    /// Reclaimed from the endpoint queue before any receiver took it.\n    Queued,\n    /// Already delivered; the receiver is still working on it.\n    InFlight,\n}
+source	ipc2_wake_generation	lane_ipc2	0	kani,loom,shuttle	kernel/io-manager/src/input/wake_generation.rs	inputd consumer-wake generation claim, monotonic raise and armed fence
+rule	ipc2_wake_generation	pub(super) fn 	pub fn 
+proof	ipc2-vr-reserve-distinct	loom+shuttle	ipc2_virtual_table	ipc2_vr_concurrent_reserves_get_distinct_slots	two reservers on the shared placement cursor get distinct tokens and slots, both calls visible, the bitmap matches the slots
+proof	ipc2-vr-last-slot	loom+shuttle	ipc2_virtual_table	ipc2_vr_last_slot_goes_to_exactly_one_reserver	two reservers for the last free slot: exactly one gets a token, the loser keeps its custody and falls back
+proof	ipc2-vr-complete-cancel	loom+shuttle	ipc2_virtual_table	ipc2_vr_complete_vs_cancel_returns_custody_once	receiver completion racing the caller's cancellation hands the scheduling-context custody to exactly one side
+proof	ipc2-vr-stale-token	loom+shuttle	ipc2_virtual_table	ipc2_vr_stale_token_never_aliases_a_reused_slot	after the taker frees the slot and another task reserves it, the old token is dead (cancel and take fail) and the new call keeps its custody
+proof	ipc2-vr-fail-complete	loom+shuttle	ipc2_virtual_table	ipc2_vr_fail_endpoints_vs_complete_owns_the_terminal_state_once	endpoint failure racing the reply: one side owns the terminal state, custody moves once, the caller sees the matching result
+proof	ipc2-vr-teardown-scan	loom+shuttle	ipc2_virtual_table	ipc2_vr_teardown_scan_races_take_and_reuse	task-teardown bitmap scan racing the response take and a reuse by another task retires the dying task's call once and never another task's
+proof	ipc2-vr-cancel-take	loom+shuttle	ipc2_virtual_table	ipc2_vr_cancel_vs_take_request_reports_the_true_disposition	a cancel never reports Queued for a request the receiver already took, and InFlight only when the receiver took it
+proof	ipc2-vr-model	exhaustive	ipc2_virtual_table	ipc2_vr_every_sequence_matches_the_reference_model	every 6-op sequence on the virtual table matches a per-call model: no token reissued, retired tokens dead, errors by state, custody once, bitmap = live calls
+proof	ipc2-vr-saturation	exhaustive	ipc2_virtual_table	ipc2_vr_saturation_reuse_and_generation_retirement	full table falls back with custody kept, a freed slot returns under generation+1, a last-generation slot retires for good
+proof	ipc2-vr-token-codec	kani	ipc2_virtual_table	ipc2_vr_token_codec_is_exact_and_disjoint_from_slab_handles	every issuable token is virtual with zero low 16 bits and decodes exactly; any value with nonzero low 16 bits (a slab handle shape) is not virtual
+proof	ipc2-vr-generation	kani	ipc2_virtual_table	ipc2_vr_generation_retire_never_reissues_a_token	retire advances by one and from the last generation goes to the dead zero, which forms no token
+proof	ipc2-wake-unique-raise	loom+shuttle	ipc2_wake_generation	ipc2_wake_claims_are_unique_and_the_shared_word_only_rises	two armers claim distinct generations and publish out of order; the shared word ends at the larger and never reads lower than an earlier read
+proof	ipc2-wake-kani	kani	ipc2_wake_generation	ipc2_wake_raise_is_max_and_claim_never_wraps	raise ends at max(word, value) without writing a larger word; a claim is counter+1 and refused (counter intact) at u64::MAX
+proof	ipc2-rx-waiter-successor	loom+shuttle	ipc_ingestion_waiter	ipc2_rx_waiter_late_release_never_clears_the_successor	a dead receive waiter's late release racing the successor's claim leaves the successor holding; the interrupt peek sees only 0 or either id and the successor once its claim is published
+proof	ipc2-vr-take-cancel	loom+shuttle	ipc2_virtual_table	ipc2_vr_take_vs_cancel_retires_once	a response taker and a canceller of one delivered call retire it exactly once between them

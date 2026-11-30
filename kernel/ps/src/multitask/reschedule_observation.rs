@@ -1,5 +1,12 @@
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+#[cfg(test)]
+use super::request_word::PENDING_BIT;
+pub(super) use super::request_word::RequestPublication;
+use super::request_word::RequestWord;
+#[cfg(test)]
+use super::request_word::request_sequence;
+
 const CPU_CAPACITY: usize = nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,7 +25,7 @@ struct RescheduleObservation {
     /// Bit 0 is the durable pending edge and bits 1..63 are the monotonic
     /// request sequence. Publishing and claiming therefore cannot reproduce
     /// the old `load(goal) -> clear(bit)` lost-generation window.
-    request_word: AtomicU64,
+    request_word: RequestWord,
     notify_seq: AtomicU64,
     consume_seq: AtomicU64,
     last_route: AtomicU8,
@@ -28,7 +35,7 @@ impl RescheduleObservation {
     const fn new() -> Self {
         Self {
             lifecycle_gen: AtomicU64::new(0),
-            request_word: AtomicU64::new(0),
+            request_word: RequestWord::new(),
             notify_seq: AtomicU64::new(0),
             consume_seq: AtomicU64::new(0),
             last_route: AtomicU8::new(0),
@@ -52,32 +59,23 @@ impl RescheduleObservation {
             );
             return;
         }
-        match self.lifecycle_gen.compare_exchange(
-            0,
+        settle_admission(
+            self.lifecycle_gen.compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire),
             generation,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {}
-            Err(current) => assert_eq!(
-                current, generation,
-                "reschedule observation crossed a CPU lifecycle generation"
-            ),
-        }
+        );
     }
 }
 
-const PENDING_BIT: u64 = 1;
-const MAX_REQUEST_SEQUENCE: u64 = u64::MAX >> 1;
-
-const fn request_sequence(word: u64) -> u64 {
-    word >> 1
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct RequestPublication {
-    pub(super) sequence: u64,
-    pub(super) newly_pending: bool,
+/// Outcome of the one-time admission CAS: either this caller installed the
+/// generation, or a racing caller already did and it must be the same one.
+fn settle_admission(cas: Result<u64, u64>, generation: u64) {
+    match cas {
+        Ok(_) => {}
+        Err(current) => assert_eq!(
+            current, generation,
+            "reschedule observation crossed a CPU lifecycle generation"
+        ),
+    }
 }
 
 static RESCHEDULE_OBSERVATIONS: [RescheduleObservation; CPU_CAPACITY] =
@@ -92,67 +90,30 @@ fn observation(cpu: usize) -> &'static RescheduleObservation {
 pub(super) fn publish_request(cpu: usize, generation: u64) -> RequestPublication {
     let observation = observation(cpu);
     observation.admit_generation(generation);
-    let mut current = observation.request_word.load(Ordering::Acquire);
-    loop {
-        let sequence = request_sequence(current)
-            .checked_add(1)
-            .filter(|sequence| *sequence <= MAX_REQUEST_SEQUENCE)
-            .expect("reschedule request sequence exhausted");
-        let next = (sequence << 1) | PENDING_BIT;
-        match observation.request_word.compare_exchange_weak(
-            current,
-            next,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                return RequestPublication {
-                    sequence,
-                    newly_pending: current & PENDING_BIT == 0,
-                };
-            }
-            Err(observed) => current = observed,
-        }
-    }
+    observation.request_word.publish()
 }
 
 #[cfg(not(test))]
 pub(super) fn request_sequence_snapshot(cpu: usize) -> u64 {
-    request_sequence(observation(cpu).request_word.load(Ordering::Acquire))
+    observation(cpu).request_word.sequence()
 }
 
 pub(super) fn request_pending(cpu: usize) -> bool {
-    observation(cpu).request_word.load(Ordering::Acquire) & PENDING_BIT != 0
+    observation(cpu).request_word.pending()
 }
 
 /// Claim the exact sequence represented by the pending edge. A publisher that
 /// races after this CAS necessarily observes pending=0 and creates a new edge;
 /// a publisher that races before it is included in the returned sequence.
 pub(super) fn claim_pending(cpu: usize) -> Option<u64> {
-    let observation = observation(cpu);
-    let mut current = observation.request_word.load(Ordering::Acquire);
-    loop {
-        if current & PENDING_BIT == 0 {
-            return None;
-        }
-        let claimed = current & !PENDING_BIT;
-        match observation.request_word.compare_exchange_weak(
-            current,
-            claimed,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Some(request_sequence(current)),
-            Err(observed) => current = observed,
-        }
-    }
+    observation(cpu).request_word.claim()
 }
 
 pub(super) fn record_notification(cpu: usize, generation: u64, sequence: u64) {
     let observation = observation(cpu);
     observation.admit_generation(generation);
     assert!(
-        sequence <= request_sequence(observation.request_word.load(Ordering::Acquire)),
+        sequence <= observation.request_word.sequence(),
         "reschedule notification exceeds published request sequence"
     );
     observation.notify_seq.fetch_max(sequence, Ordering::AcqRel);
@@ -163,7 +124,7 @@ pub(super) fn record_consumption(cpu: usize, goal: u64, route: RescheduleRoute) 
         return;
     }
     let observation = observation(cpu);
-    let request = request_sequence(observation.request_word.load(Ordering::Acquire));
+    let request = observation.request_word.sequence();
     assert!(
         goal <= request,
         "reschedule consumer exceeded its request goal"
@@ -210,7 +171,7 @@ const fn route_name(route: RescheduleRoute) -> &'static str {
 #[cfg(test)]
 pub(super) fn snapshot(cpu: usize) -> (u64, u64, bool, u64, u64, u8) {
     let observation = observation(cpu);
-    let request_word = observation.request_word.load(Ordering::Acquire);
+    let request_word = observation.request_word.load();
     (
         observation.lifecycle_gen.load(Ordering::Acquire),
         request_sequence(request_word),
@@ -233,7 +194,7 @@ mod tests {
         let refused = std::panic::catch_unwind(|| observation.admit_generation(18));
         assert!(refused.is_err());
         assert_eq!(observation.lifecycle_gen.load(Ordering::Acquire), 17);
-        assert_eq!(observation.request_word.load(Ordering::Acquire), 0);
+        assert_eq!(observation.request_word.load(), 0);
     }
 
     #[test]
@@ -251,6 +212,14 @@ mod tests {
             }
         });
         assert_eq!(observation.lifecycle_gen.load(Ordering::Acquire), 23);
+    }
+
+    #[test]
+    fn a_lost_admission_race_accepts_only_the_same_generation() {
+        settle_admission(Ok(0), 9);
+        settle_admission(Err(9), 9);
+        let crossed = std::panic::catch_unwind(|| settle_admission(Err(8), 9));
+        assert!(crossed.is_err(), "a racing caller from another generation must be refused");
     }
 
     #[test]

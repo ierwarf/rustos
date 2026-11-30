@@ -115,6 +115,7 @@ use vfsd::{
 mod block;
 mod bulk_lanes;
 mod bulk_read_worker;
+mod futex_park;
 mod devmgrd;
 mod early_system;
 mod snapshot_cache;
@@ -122,6 +123,7 @@ mod snapshot_worker;
 mod snapshot_output;
 mod shared_frames;
 use snapshot_output::{ExecutableSnapshotOpen, SnapshotWriter};
+mod end_table;
 mod operation_end;
 mod storage_owner;
 mod util;
@@ -423,11 +425,12 @@ fn serve(endpoint: u64, mut state: VfsState) {
         &mut sender_pid,
         &mut sender_tid,
     );
+    let mut receive_backoff = rustos_svc_runtime::retry_backoff::Backoff::new(1, 100);
     loop {
         rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_VFSD);
         if received < 0 {
-            // timing(backoff): fresh receive after an endpoint error; must not spin
-            rustos_svc_runtime::syscall::sleep_millis(1);
+            // timing(backoff): fresh receive after an endpoint error; doubles from 1 ms to a 100 ms cap so a dead endpoint cannot become a 1 kHz poll
+            rustos_svc_runtime::syscall::sleep_millis(receive_backoff.next_delay_ms());
             received = receive_request(
                 endpoint,
                 &mut request,
@@ -437,6 +440,7 @@ fn serve(endpoint: u64, mut state: VfsState) {
             );
             continue;
         }
+        receive_backoff.reset();
 
         state.drain_lifecycle_events(&mut lifecycle_drain_failures);
         let served = {

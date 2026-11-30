@@ -353,6 +353,7 @@ pub(crate) fn start_desktop_background_loader(
             {
                 return;
             }
+            crate::input_loop::wake_main_loop();
             crate::sys::debug_line("uiserver: first desktop seed queued");
             // Once the first-frame seed has been handed off, the higher-quality
             // bilinear pass is background work, not boot authority.
@@ -363,6 +364,7 @@ pub(crate) fn start_desktop_background_loader(
                 height,
                 pixels,
             });
+            crate::input_loop::wake_main_loop();
         },
     )
     .unwrap_or_else(|_| std::process::exit(134));

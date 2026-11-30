@@ -90,6 +90,10 @@ fn reconcile_mutation(
             Ok(_) => return MutationCompletion::Unknown(libc::ESTALE),
             Err(err) => return MutationCompletion::Unknown(err),
         };
+        // timing(backoff): reconcile the original transaction at 200 ms until it
+        // is decided or its budget ends. Missing primitive: a runtimed
+        // transaction query that parks (long-poll with `wait_ms`, as the
+        // running-set watch does); that wire lives in runtime-control/runtimed.
         sleep(delay);
         if let Err(err) = remaining() {
             return MutationCompletion::Unknown(err);
@@ -142,6 +146,8 @@ fn launch_until_budget_admits(
                 if refused < BUDGET_RETRY_ATTEMPTS =>
             {
                 refused += 1;
+                // timing(backoff): runtimed publishes no budget-release edge to a
+                // refused client; a click re-asks once a second, at most 90 times.
                 sleep(BUDGET_RETRY_INTERVAL);
             }
             other => return Ok(other),

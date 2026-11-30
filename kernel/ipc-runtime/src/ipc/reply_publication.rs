@@ -1,28 +1,19 @@
 //! Lock-free reply metadata used only to choose the authoritative lock order.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
+use super::reply_mirror::ReplyMirror;
 use super::{MAX_REPLY_OBJECTS, REPLIES, ReplyObject, slab};
 
-/// Advisory message-id mirror indexed by the reply slot. A stale reply handle
-/// may observe a later generation's value, so consumers must still validate
-/// the full handle and message id under `REPLIES`; this mirror only removes the
-/// redundant first reply-slot acquisition needed to choose lock order.
-static REPLY_MESSAGE_IDS: [AtomicU64; MAX_REPLY_OBJECTS] =
-    [const { AtomicU64::new(0) }; MAX_REPLY_OBJECTS];
-/// Exact reply-slot handle owner & publication state mirrors.
-///
-/// Clearing `REPLY_READY_HANDLES[slot]` before publishing `REPLY_OWNER_HANDLES[slot]`
-/// (inside `insert_reply_object`, before the request enters the endpoint queue)
-/// and setting `REPLY_READY_HANDLES[slot] = reply_id` (under `Release`) before
-/// dropping locks in reply/error/cancel lets `take_endpoint_response_for_wait`
-/// observe known-pending live replies in ~10 cycles without double-slab locks.
-/// Any stale handle or published/terminal reply misses this fast check cleanly
-/// and takes the authoritative `ENDPOINT_MESSAGES` -> `REPLIES` lock path.
-static REPLY_OWNER_HANDLES: [AtomicU64; MAX_REPLY_OBJECTS] =
-    [const { AtomicU64::new(0) }; MAX_REPLY_OBJECTS];
-static REPLY_READY_HANDLES: [AtomicU64; MAX_REPLY_OBJECTS] =
-    [const { AtomicU64::new(0) }; MAX_REPLY_OBJECTS];
+/// Exact reply-slot handle owner and publication state mirrors, indexed by the
+/// reply slot. `insert_reply_object` clears the ready word and publishes the
+/// owner handle before the request enters the endpoint queue; reply, error and
+/// cancel set the ready word (`Release`) before dropping locks, so
+/// `take_endpoint_response_for_wait` observes known-pending live replies in
+/// ~10 cycles without double-slab locks. Any stale handle or published/terminal
+/// reply misses this fast check cleanly and takes the authoritative
+/// `ENDPOINT_MESSAGES` -> `REPLIES` lock path. The mirror is advisory: a stale
+/// handle may observe a later generation's message id, so consumers still
+/// validate the full handle and message id under `REPLIES`.
+static REPLY_MIRROR: ReplyMirror<MAX_REPLY_OBJECTS> = ReplyMirror::new();
 
 pub(super) fn insert_reply_object(reply_object: ReplyObject) -> Result<u64, ReplyObject> {
     let message_id = reply_object.message_id;
@@ -39,9 +30,7 @@ pub(super) fn insert_reply_object(reply_object: ReplyObject) -> Result<u64, Repl
         None => REPLIES.insert(reply_object)?,
     };
     if let Some(index) = slab::slot_index::<MAX_REPLY_OBJECTS>(reply_id) {
-        REPLY_READY_HANDLES[index].store(0, Ordering::Release);
-        REPLY_OWNER_HANDLES[index].store(reply_id, Ordering::Release);
-        REPLY_MESSAGE_IDS[index].store(message_id, Ordering::Release);
+        REPLY_MIRROR.insert(index, reply_id, message_id);
     }
     Ok(reply_id)
 }
@@ -53,9 +42,7 @@ pub(super) fn insert_fast_reply_object(
 ) -> Option<u64> {
     let reply_id = REPLIES.insert_with_hint_built(caller_task_id, build)?;
     if let Some(index) = slab::slot_index::<MAX_REPLY_OBJECTS>(reply_id) {
-        REPLY_READY_HANDLES[index].store(0, Ordering::Release);
-        REPLY_OWNER_HANDLES[index].store(reply_id, Ordering::Release);
-        REPLY_MESSAGE_IDS[index].store(0, Ordering::Release);
+        REPLY_MIRROR.insert(index, reply_id, 0);
     }
     Some(reply_id)
 }
@@ -63,21 +50,14 @@ pub(super) fn insert_fast_reply_object(
 #[inline]
 pub(super) fn note_reply_published(reply_id: u64) {
     if let Some(index) = slab::slot_index::<MAX_REPLY_OBJECTS>(reply_id) {
-        REPLY_READY_HANDLES[index].store(reply_id, Ordering::Release);
+        REPLY_MIRROR.note_published(index, reply_id);
     }
 }
 
 #[inline]
 pub(super) fn clear_reply_publication(reply_id: u64) {
     if let Some(index) = slab::slot_index::<MAX_REPLY_OBJECTS>(reply_id) {
-        let _ = REPLY_OWNER_HANDLES[index].compare_exchange(
-            reply_id,
-            0,
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
-        REPLY_READY_HANDLES[index].store(reply_id, Ordering::Release);
-        let _ = REPLY_MESSAGE_IDS[index];
+        REPLY_MIRROR.clear(index, reply_id);
     }
 }
 
@@ -86,14 +66,11 @@ pub(super) fn reply_is_known_pending(reply_id: u64) -> bool {
     let Some(index) = slab::slot_index::<MAX_REPLY_OBJECTS>(reply_id) else {
         return false;
     };
-    REPLY_MESSAGE_IDS[index].load(Ordering::Acquire) != 0
-        && REPLY_OWNER_HANDLES[index].load(Ordering::Acquire) == reply_id
-        && REPLY_READY_HANDLES[index].load(Ordering::Acquire) != reply_id
+    REPLY_MIRROR.is_known_pending(index, reply_id)
 }
 
 #[inline]
 pub(super) fn published_reply_message_id(reply_id: u64) -> Option<u64> {
     let index = slab::slot_index::<MAX_REPLY_OBJECTS>(reply_id)?;
-    let message_id = REPLY_MESSAGE_IDS[index].load(Ordering::Acquire);
-    (message_id != 0).then_some(message_id)
+    REPLY_MIRROR.published_message_id(index)
 }

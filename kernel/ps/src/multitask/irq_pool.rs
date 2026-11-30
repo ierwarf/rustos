@@ -11,12 +11,16 @@
 //!   returns empty blocks to the freelist with a monotonically tagged CAS.
 //! - **Concurrency:** The freelist uses a 64-bit `(tag_generation << 32) | id`
 //!   `AcqRel` CAS so concurrent pop/push across CPUs and IRQs cannot suffer ABA.
+//!   Chain links are atomics outside the payload cell: `pop_free` reads the head's
+//!   link while the pop winner rewrites the payload, which must not be a data race.
 //! - **Failure:** Allocation failure in normal context or reserve exhaustion
 //!   under IRQ returns `None`/`false` cleanly without corrupting chain links.
 //! - **Forbidden:** Calling the global allocator while interrupts are disabled,
 //!   holding a spin lock across `dir.ensure`, or freeing slab chunks once
 //!   published.
-//! - **Evidence:** Unit tests below and scheduler queue stress tests.
+//! - **Evidence:** Unit tests below, scheduler queue stress tests, and the
+//!   `ps-irq-pool-*` proofs plus the scoped `ps2-irq-pool-payload-race`
+//!   loom check, in `formal/ring-proofs.d/`.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -30,7 +34,6 @@ const SLAB_DIR_CHUNK_LEN: usize = 64;
 const MAX_SLAB_NODES: usize = SLAB_DIR_CHUNKS * SLAB_DIR_CHUNK_LEN;
 
 struct SlabNode<T: Copy> {
-    next: u32,
     head: u8,
     len: u8,
     items: [Option<T>; SLAB_BLOCK_CAP],
@@ -39,7 +42,6 @@ struct SlabNode<T: Copy> {
 impl<T: Copy> SlabNode<T> {
     const fn empty() -> Self {
         Self {
-            next: NO_NODE,
             head: 0,
             len: 0,
             items: [None; SLAB_BLOCK_CAP],
@@ -47,17 +49,35 @@ impl<T: Copy> SlabNode<T> {
     }
 
     fn reset(&mut self) {
-        self.next = NO_NODE;
         self.head = 0;
         self.len = 0;
         self.items.fill(None);
     }
 }
 
-struct SlabCell<T: Copy>(UnsafeCell<SlabNode<T>>);
+/// One pool node. `link` (the next node of a chain or of the freelist) is an
+/// atomic outside the `UnsafeCell` payload: `pop_free` reads the head's link
+/// while the thread that just popped that node resets and refills the payload,
+/// so a plain `next` field inside the payload was a data race (and an aliasing
+/// violation with the payload's `&mut`). The tagged head CAS still decides
+/// whether the stale link that was read is used.
+struct SlabCell<T: Copy> {
+    link: AtomicU32,
+    node: UnsafeCell<SlabNode<T>>,
+}
 
-// SAFETY: A node is exclusively owned by either the freelist (`free_head` CAS)
-// or the single queue currently holding its `u32` ID.
+impl<T: Copy> SlabCell<T> {
+    const fn empty() -> Self {
+        Self {
+            link: AtomicU32::new(NO_NODE),
+            node: UnsafeCell::new(SlabNode::empty()),
+        }
+    }
+}
+
+// SAFETY: A node payload is exclusively owned by either the freelist
+// (`free_head` CAS) or the single queue currently holding its `u32` ID; the
+// link is atomic.
 unsafe impl<T: Copy> Sync for SlabCell<T> {}
 
 pub(in crate::multitask) struct SlabPool<T: Copy> {
@@ -114,10 +134,7 @@ impl<T: Copy> SlabPool<T> {
             })
             .ok()?;
         let index = usize::try_from(id).ok()?;
-        if !self
-            .dir
-            .ensure(index, || SlabCell(UnsafeCell::new(SlabNode::empty())))
-        {
+        if !self.dir.ensure(index, SlabCell::empty) {
             return None;
         }
         Some(id)
@@ -145,11 +162,11 @@ impl<T: Copy> SlabPool<T> {
                 return None;
             }
             let tag = (packed >> 32) as u32;
-            // SAFETY: `id` is a published slot in `self.dir`, and only the CAS
-            // winner mutates `node.next` below. Another popping thread that races
-            // might read a stale `next`, in which case our CAS observes the bumped
-            // `tag` and retries.
-            let next = unsafe { (*self.dir[id as usize].0.get()).next };
+            // ORDERING: Relaxed is enough: the Acquire head load above orders
+            // this read after the push that published `id`. A racing pop that
+            // wins first may make `next` stale, in which case our CAS observes
+            // the bumped `tag` and retries.
+            let next = self.dir[id as usize].link.load(Ordering::Relaxed);
             let next_packed = (u64::from(tag.wrapping_add(1)) << 32) | u64::from(next);
             // ORDERING: AcqRel pops the head node and prevents ABA via `tag`.
             if self
@@ -159,9 +176,8 @@ impl<T: Copy> SlabPool<T> {
             {
                 self.free_count.fetch_sub(1, Ordering::Relaxed);
                 // SAFETY: exclusive ownership just won via `free_head` CAS.
-                unsafe {
-                    (*self.dir[id as usize].0.get()).reset();
-                }
+                unsafe { self.with_node_mut(id, SlabNode::reset) };
+                self.set_link(id, NO_NODE);
                 return Some(id);
             }
         }
@@ -175,11 +191,8 @@ impl<T: Copy> SlabPool<T> {
             let head = packed as u32;
             let tag = (packed >> 32) as u32;
             // SAFETY: caller owns `id` exclusively prior to publishing it back on `free_head`.
-            unsafe {
-                let node = &mut *self.dir[id as usize].0.get();
-                node.reset();
-                node.next = head;
-            }
+            unsafe { self.with_node_mut(id, SlabNode::reset) };
+            self.set_link(id, head);
             let next_packed = (u64::from(tag.wrapping_add(1)) << 32) | u64::from(id);
             // ORDERING: Release publishes reset node state before making `id` visible.
             if self
@@ -203,16 +216,31 @@ impl<T: Copy> SlabPool<T> {
         None
     }
 
+    /// The chain link of `id`. Only the owner of `id` (its queue, or the pop
+    /// winner) writes it; `pop_free` may read it concurrently.
     #[inline]
-    unsafe fn node(&self, id: u32) -> &SlabNode<T> {
-        // SAFETY: caller owns the queue containing `id`.
-        unsafe { &*self.dir[id as usize].0.get() }
+    fn link(&self, id: u32) -> u32 {
+        // ORDERING: Relaxed; the owner's accesses are ordered by the queue's own
+        // exclusive access, and the freelist hand-off by the `free_head` CAS.
+        self.dir[id as usize].link.load(Ordering::Relaxed)
     }
 
     #[inline]
-    unsafe fn node_mut(&self, id: u32) -> &mut SlabNode<T> {
-        // SAFETY: caller holds exclusive mutable access to the queue containing `id`.
-        unsafe { &mut *self.dir[id as usize].0.get() }
+    fn set_link(&self, id: u32, next: u32) {
+        // ORDERING: Relaxed; published to poppers by the `free_head` Release CAS.
+        self.dir[id as usize].link.store(next, Ordering::Relaxed);
+    }
+
+    #[inline]
+    unsafe fn with_node<R>(&self, id: u32, f: impl FnOnce(&SlabNode<T>) -> R) -> R {
+        // SAFETY: caller owns the queue containing `id`.
+        f(unsafe { &*self.dir[id as usize].node.get() })
+    }
+
+    #[inline]
+    unsafe fn with_node_mut<R>(&self, id: u32, f: impl FnOnce(&mut SlabNode<T>) -> R) -> R {
+        // SAFETY: caller owns `id` exclusively, including during `f`.
+        f(unsafe { &mut *self.dir[id as usize].node.get() })
     }
 }
 
@@ -248,11 +276,16 @@ impl<T: Copy> SlabQueue<T> {
         let mut cursor = self.head_node;
         while cursor != NO_NODE {
             // SAFETY: shared reference to `self` grants shared access to nodes.
-            let node = unsafe { pool.node(cursor) };
-            if node.len != 0 {
-                return node.items[usize::from(node.head)];
+            let item = unsafe {
+                pool.with_node(cursor, |node| {
+                    (node.len != 0)
+                        .then(|| node.items[usize::from(node.head)])
+                })
+            };
+            if let Some(item) = item {
+                return item;
             }
-            cursor = node.next;
+            cursor = pool.link(cursor);
         }
         None
     }
@@ -264,11 +297,18 @@ impl<T: Copy> SlabQueue<T> {
     pub(in crate::multitask) fn push_back(&mut self, pool: &SlabPool<T>, item: T) -> bool {
         if self.tail_node != NO_NODE {
             // SAFETY: `tail_node` belongs exclusively to `&mut self`.
-            let tail = unsafe { pool.node_mut(self.tail_node) };
-            let end = usize::from(tail.head) + usize::from(tail.len);
-            if end < SLAB_BLOCK_CAP {
-                tail.items[end] = Some(item);
-                tail.len += 1;
+            let appended = unsafe {
+                pool.with_node_mut(self.tail_node, |tail| {
+                    let end = usize::from(tail.head) + usize::from(tail.len);
+                    if end >= SLAB_BLOCK_CAP {
+                        return false;
+                    }
+                    tail.items[end] = Some(item);
+                    tail.len += 1;
+                    true
+                })
+            };
+            if appended {
                 self.len += 1;
                 return true;
             }
@@ -278,16 +318,16 @@ impl<T: Copy> SlabQueue<T> {
         };
         // SAFETY: `new_id` was freshly allocated exclusively for `self`.
         unsafe {
-            let node = pool.node_mut(new_id);
-            node.items[0] = Some(item);
-            node.head = 0;
-            node.len = 1;
-            node.next = NO_NODE;
-            if self.tail_node != NO_NODE {
-                pool.node_mut(self.tail_node).next = new_id;
-            } else {
-                self.head_node = new_id;
-            }
+            pool.with_node_mut(new_id, |node| {
+                node.items[0] = Some(item);
+                node.head = 0;
+                node.len = 1;
+            });
+        }
+        if self.tail_node != NO_NODE {
+            pool.set_link(self.tail_node, new_id);
+        } else {
+            self.head_node = new_id;
         }
         self.tail_node = new_id;
         self.len += 1;
@@ -299,16 +339,17 @@ impl<T: Copy> SlabQueue<T> {
             let node_id = self.head_node;
             // SAFETY: `head_node` belongs exclusively to `&mut self`.
             let (item, empty, next) = unsafe {
-                let node = pool.node_mut(node_id);
-                if node.len == 0 {
-                    (None, true, node.next)
-                } else {
-                    let idx = usize::from(node.head);
-                    let item = node.items[idx].take();
-                    node.head = (idx + 1) as u8;
-                    node.len -= 1;
-                    (item, node.len == 0, node.next)
-                }
+                pool.with_node_mut(node_id, |node| {
+                    if node.len == 0 {
+                        (None, true, pool.link(node_id))
+                    } else {
+                        let idx = usize::from(node.head);
+                        let item = node.items[idx].take();
+                        node.head = (idx + 1) as u8;
+                        node.len -= 1;
+                        (item, node.len == 0, pool.link(node_id))
+                    }
+                })
             };
             if empty {
                 self.head_node = next;
@@ -331,71 +372,80 @@ impl<T: Copy> SlabQueue<T> {
         self.tail_node = NO_NODE;
         self.len = 0;
         while cursor != NO_NODE {
-            // SAFETY: every node in this chain is exclusively owned by `self`.
-            let next = unsafe { pool.node(cursor).next };
+            let next = pool.link(cursor);
             pool.push_free(cursor);
             cursor = next;
         }
     }
 
-    pub(in crate::multitask) fn any<'a>(
+    pub(in crate::multitask) fn any(
         &self,
-        pool: &'a SlabPool<T>,
+        pool: &SlabPool<T>,
         mut pred: impl FnMut(&T) -> bool,
     ) -> bool {
         let mut cursor = self.head_node;
         while cursor != NO_NODE {
             // SAFETY: shared reference to `self` grants shared access to nodes.
-            let node = unsafe { pool.node(cursor) };
-            let start = usize::from(node.head);
-            let end = start + usize::from(node.len);
-            for slot in &node.items[start..end] {
-                if let Some(val) = slot
-                    && pred(val)
-                {
-                    return true;
-                }
+            let found = unsafe {
+                pool.with_node(cursor, |node| {
+                    let start = usize::from(node.head);
+                    let end = start + usize::from(node.len);
+                    node.items[start..end].iter().flatten().any(&mut pred)
+                })
+            };
+            if found {
+                return true;
             }
-            cursor = node.next;
+            cursor = pool.link(cursor);
         }
         false
     }
 
-    pub(in crate::multitask) fn find_mut<'a>(
+    pub(in crate::multitask) fn update_first(
         &mut self,
-        pool: &'a SlabPool<T>,
+        pool: &SlabPool<T>,
         mut pred: impl FnMut(&T) -> bool,
-    ) -> Option<&'a mut T> {
+        update: impl FnOnce(&mut T),
+    ) -> bool {
         let mut cursor = self.head_node;
+        let mut update = Some(update);
         while cursor != NO_NODE {
             // SAFETY: mutable borrow of `self` grants exclusive access to nodes.
-            let node = unsafe { pool.node_mut(cursor) };
-            let start = usize::from(node.head);
-            let end = start + usize::from(node.len);
-            let next = node.next;
-            for idx in start..end {
-                if node.items[idx].as_ref().is_some_and(&mut pred) {
-                    return node.items[idx].as_mut();
-                }
+            let found = unsafe {
+                pool.with_node_mut(cursor, |node| {
+                    let start = usize::from(node.head);
+                    let end = start + usize::from(node.len);
+                    if let Some(item) = node.items[start..end]
+                        .iter_mut()
+                        .flatten()
+                        .find(|item| pred(item))
+                    {
+                        update.take().expect("first match owns update")(item);
+                        return true;
+                    }
+                    false
+                })
+            };
+            if found {
+                return true;
             }
-            cursor = next;
+            cursor = pool.link(cursor);
         }
-        None
+        false
     }
 
     pub(in crate::multitask) fn for_each(&self, pool: &SlabPool<T>, mut f: impl FnMut(&T)) {
         let mut cursor = self.head_node;
         while cursor != NO_NODE {
             // SAFETY: shared reference to `self` grants shared access to nodes.
-            let node = unsafe { pool.node(cursor) };
-            let start = usize::from(node.head);
-            let end = start + usize::from(node.len);
-            for slot in &node.items[start..end] {
-                if let Some(val) = slot {
-                    f(val);
-                }
-            }
-            cursor = node.next;
+            unsafe {
+                pool.with_node(cursor, |node| {
+                    let start = usize::from(node.head);
+                    let end = start + usize::from(node.len);
+                    node.items[start..end].iter().flatten().for_each(&mut f);
+                })
+            };
+            cursor = pool.link(cursor);
         }
     }
 
@@ -411,33 +461,31 @@ impl<T: Copy> SlabQueue<T> {
         while cursor != NO_NODE {
             // SAFETY: mutable borrow of `self` grants exclusive access to nodes.
             let (found, next, became_empty) = unsafe {
-                let node = pool.node_mut(cursor);
-                let start = usize::from(node.head);
-                let end = start + usize::from(node.len);
-                let mut found = None;
-                for idx in start..end {
-                    if let Some(item) = node.items[idx].as_mut()
-                        && pred(item)
-                    {
-                        let taken = node.items[idx].take();
-                        for shift in idx + 1..end {
-                            node.items[shift - 1] = node.items[shift].take();
+                pool.with_node_mut(cursor, |node| {
+                    let start = usize::from(node.head);
+                    let end = start + usize::from(node.len);
+                    let mut found = None;
+                    for idx in start..end {
+                        if let Some(item) = node.items[idx].as_mut()
+                            && pred(item)
+                        {
+                            let taken = node.items[idx].take();
+                            for shift in idx + 1..end {
+                                node.items[shift - 1] = node.items[shift].take();
+                            }
+                            node.len -= 1;
+                            found = taken;
+                            break;
                         }
-                        node.len -= 1;
-                        found = taken;
-                        break;
                     }
-                }
-                (found, node.next, node.len == 0)
+                    (found, pool.link(cursor), node.len == 0)
+                })
             };
             if became_empty {
                 if prev == NO_NODE {
                     self.head_node = next;
                 } else {
-                    // SAFETY: `prev` is a live node in `self`.
-                    unsafe {
-                        pool.node_mut(prev).next = next;
-                    }
+                    pool.set_link(prev, next);
                 }
                 if self.tail_node == cursor {
                     self.tail_node = prev;
@@ -456,30 +504,35 @@ impl<T: Copy> SlabQueue<T> {
         None
     }
 
-    pub(in crate::multitask) fn retain(&mut self, pool: &SlabPool<T>, mut keep: impl FnMut(&mut T) -> bool) -> usize {
+    pub(in crate::multitask) fn retain(
+        &mut self,
+        pool: &SlabPool<T>,
+        mut keep: impl FnMut(&mut T) -> bool,
+    ) -> usize {
         let mut removed = 0usize;
         let mut prev = NO_NODE;
         let mut cursor = self.head_node;
         while cursor != NO_NODE {
             // SAFETY: mutable borrow of `self` grants exclusive access to nodes.
             let (next, became_empty, node_removed) = unsafe {
-                let node = pool.node_mut(cursor);
-                let start = usize::from(node.head);
-                let end = start + usize::from(node.len);
-                let mut write = start;
-                let mut dropped = 0usize;
-                for read in start..end {
-                    if let Some(mut item) = node.items[read].take() {
-                        if keep(&mut item) {
-                            node.items[write] = Some(item);
-                            write += 1;
-                        } else {
-                            dropped += 1;
+                pool.with_node_mut(cursor, |node| {
+                    let start = usize::from(node.head);
+                    let end = start + usize::from(node.len);
+                    let mut write = start;
+                    let mut dropped = 0usize;
+                    for read in start..end {
+                        if let Some(mut item) = node.items[read].take() {
+                            if keep(&mut item) {
+                                node.items[write] = Some(item);
+                                write += 1;
+                            } else {
+                                dropped += 1;
+                            }
                         }
                     }
-                }
-                node.len = (write - start) as u8;
-                (node.next, node.len == 0, dropped)
+                    node.len = (write - start) as u8;
+                    (pool.link(cursor), node.len == 0, dropped)
+                })
             };
             removed += node_removed;
             self.len -= node_removed;
@@ -487,10 +540,7 @@ impl<T: Copy> SlabQueue<T> {
                 if prev == NO_NODE {
                     self.head_node = next;
                 } else {
-                    // SAFETY: `prev` is a live node in `self`.
-                    unsafe {
-                        pool.node_mut(prev).next = next;
-                    }
+                    pool.set_link(prev, next);
                 }
                 if self.tail_node == cursor {
                     self.tail_node = prev;

@@ -9,6 +9,7 @@ members = [
     "libs/driver-domain-host",
     "libs/rustos-app-dmabuf",
     "libs/rustos-image-admission",
+    "libs/rustos-kani-stubs",
     "libs/rustos-library-cache-policy",
     "libs/rustos-release-verifier",
     "libs/rustos-scheduler-frame-gate",

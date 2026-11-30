@@ -81,6 +81,7 @@ mod inet_datagram;
 
 mod commercial_protocol;
 mod provider_accounting;
+mod refund_wake;
 mod blocking;
 use blocking::*;
 mod deadline;
@@ -93,6 +94,8 @@ mod inet_tcp;
 use inet_tcp::*;
 mod local_poll;
 use local_poll::*;
+mod serialized_pass;
+use serialized_pass::*;
 mod packet_provider;
 use packet_provider::*;
 mod poll;
@@ -113,6 +116,8 @@ mod netlink;
 use commercial_protocol::{dispatch_commercial_request, validate_commercial_request};
 
 const RECV_BACKOFF: Duration = Duration::from_millis(1);
+// timing(backoff): cap of the failed-receive backoff.
+const RECV_BACKOFF_CAP: Duration = Duration::from_millis(100);
 static REPLY_FAILURE_DIAGNOSTICS: rustos_svc_runtime::ipc::ReplyFailureDiagnostics =
     rustos_svc_runtime::ipc::ReplyFailureDiagnostics::new();
 /// Replies the kernel rejected with `EINVAL`: a well-formed netd response (its

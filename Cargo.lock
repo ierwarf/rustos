@@ -1175,6 +1175,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustos-kani-stubs"
+version = "0.1.0"
+
+[[package]]
 name = "rustos-library-cache-policy"
 version = "0.1.0"
 dependencies = [
@@ -1392,7 +1396,6 @@ name = "storage-fat"
 version = "0.1.0"
 dependencies = [
  "fatfs",
- "spin 0.10.0",
  "storage-core",
 ]
 

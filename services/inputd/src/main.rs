@@ -1241,6 +1241,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
             loop {
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=heartbeat.poll(now);
+                // timing(heartbeat): watchdog liveness proof at a fixed cadence independent of input traffic
                 thread::sleep(Duration::from_millis(250));
             }
         }).map(|_|())
@@ -1355,6 +1356,9 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                             // records or resetting the decoder here would lose
                             // the sole authenticated SESSION_START and silently
                             // discard all subsequent input from the live epoch.
+                            // timing(backoff): exponential (retry_backoff_for_attempt) and bounded by the
+                            // absolute session-sync deadline; netd admission has no completion notification
+                            // to this worker, and the batch must stay private until admitted.
                             thread::sleep(Duration::from_nanos(backoff_ns));
                         }
                     }
@@ -1403,6 +1407,7 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                     // every committed record to close the stale-cursor wake
                     // race, but this worker does not depend on a later record
                     // arriving to finish an already-admitted batch.
+                    // timing(pace): a bounded one-batch yield, not a wait on a condition.
                     thread::yield_now();
                 }
             }
@@ -1426,7 +1431,10 @@ fn ingest_batch_needs_immediate_retry(drained: usize) -> bool {
 /// Total time the worker keeps retrying a transient wait-broker refusal before
 /// giving the failure to the supervisor by exiting.
 const DVM_WAIT_TRANSIENT_BUDGET_NS: u64 = 30_000_000_000;
+// timing(backoff): first pause of the DVM arm-wait backoff.
 const DVM_WAIT_TRANSIENT_BACKOFF: Duration = Duration::from_millis(10);
+// timing(backoff): cap of the exponential arm-wait backoff.
+const DVM_WAIT_TRANSIENT_BACKOFF_CAP: Duration = Duration::from_millis(250);
 
 /// `ENODEV`: the DVM aperture is not admitted yet (the worker can start before
 /// the driver domain publishes it). `EBUSY`: a waiter or sleep slot is still
@@ -1508,7 +1516,16 @@ fn wait_for_dvm_ingress(armed_logged: &mut bool) -> Result<(), i32> {
                         "inputd: DVM ingress arm state=waiting errno={errno}"
                     ));
                 }
-                thread::sleep(DVM_WAIT_TRANSIENT_BACKOFF);
+                // timing(hardware): the wait broker has no admission edge for a DVM
+                // aperture that the driver domain has not published yet (missing
+                // primitive: a broker wait that parks until the aperture is
+                // admitted). Exponential, capped, and bounded by the 30 s budget.
+                let shift = tracker.transient_retries.saturating_sub(1).min(5) as u32;
+                let pause = DVM_WAIT_TRANSIENT_BACKOFF
+                    .saturating_mul(1_u32 << shift)
+                    .min(DVM_WAIT_TRANSIENT_BACKOFF_CAP);
+                // timing(backoff): exponential arm-wait pause computed above.
+                thread::sleep(pause);
             }
             Some(DvmArmStep::GiveUp { waited_ns }) => {
                 debug_line(&format!(

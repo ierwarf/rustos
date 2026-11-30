@@ -118,6 +118,7 @@ pub fn idle_wait_ns(next_lease_end: Option<u64>, now: u64) -> u64 {
     const BACKSTOP_NS: u64 = rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS * 1_000_000;
     // The kernel rejects a zero timeout, and a lease due this instant must not
     // turn the wait into a spin.
+    // timing(expiry): minimum kernel futex timeout (the kernel rejects zero); not a poll interval
     const FLOOR_NS: u64 = 1_000_000;
     next_lease_end
         .map_or(BACKSTOP_NS, |end| end.saturating_sub(now).min(BACKSTOP_NS))

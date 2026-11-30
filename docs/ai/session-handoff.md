@@ -6,6 +6,68 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Claude round-two recovery (2026-11-30, branch `formal/ring-proof-lanes`)
+
+Recovered the interrupted round from Claude session `b193099a-b8b2-4470-b895-4b8b3cdfa4e7`.
+The original checkout was dirty and remains uncommitted. The ps2 and p2 lanes
+completed in isolated worktrees. MM2 timed out during hand-back; its ten
+saved files and evidence were reviewed and integrated without rerunning the
+worker. Formal source and mutation anchors now follow the extracted real
+scheduler, heap and wait code.
+See [ring proofs](ring-proofs.md) for coverage and [supervisors](polling-p1.md),
+[storage/runtime](polling-p2.md) and [UI/network/input](polling-p3.md) for retained
+producer gaps. The timeout ratchet dropped from 211 to 113 untagged source
+sites; that is not a tally of remaining polls.
+
+New integration fixes include pre-CAS frame binding for both blocked-return
+paths, stale vfork completion isolation, a last-chunk futex race, an
+already-retired GPU epoch's speculative claim count, and preserving a pending
+GPU drain until admitted claims release. Both Linux relay directions now pair
+SeqCst fences with the RustOS network arm/recheck model. The IPC saturation witness rejected
+same-generation retirement in an isolated copy with a fresh Cargo target.
+Services' host tests cover ordinary and boundary paths; KVM and the full PR
+seal must be checked on the integrated tree, not inferred from lane logs.
+
+## Ring proof lane: Kani + loom + shuttle (2026-11-30, branch `formal/ring-proof-lanes`)
+
+New lane `ring-proofs` (`formal/ring-proofs.tsv`, `formal/ring-proof-kernel/`,
+`formal/run-ring-proofs.sh`, contract `docs/ai/ring-proofs.md`), wired into
+`verify-all.sh`; about 100 s locally. It runs the real production files (copied
+by `build.rs` with registered exact-text rules), not mirrors: Ring 3 `Gate`,
+slot pool, `ClassLimit`, snapshot admission/signal, snapshot sessions; Ring 0
+`EndpointObject` (lanes, receiver claim), `kmem_charge`. 17 Kani harnesses, 10
+loom+shuttle tests (+1 shuttle-only), 4 exhaustive tests; 11 sources incl. vfsd
+`bulk_plan`/`locks`, kernel `transport_lifecycle`/`charge`; mutations (dropped wake, `>=`->`>`,
+burst bound, claim filter) are caught. To make files provable I extracted
+`slot_pool.rs`, `class_limit.rs` (svc-runtime) and `snapshot_signal.rs` (vfsd)
+from `completion_wait.rs`, `admission.rs` and vfsd `lib.rs`; behavior unchanged,
+tests moved with the code, source-conformance and mutation rows repointed.
+Findings: five production defects fixed (details in ring-proofs.md): `transport_lifecycle.rs` claim-vs-drain,
+netd `run_serialized_passes` and `ProcessStateLock` store-buffering (Acquire/Release -> SeqCst, loom found them), `reply_publication` stale clear
+(generation race, shuttle/loom/exhaustive), `irq_pool` `pop_free` data race (code reading). Four parallel lanes (ps, mm, ipc, r3, registry parts in
+`formal/ring-proofs.d/`) then extended the lane to 36 sources / 116 proofs (34 Kani, 56 loom+shuttle, 26 exhaustive). Tool defects found: Kani
+0.67 `compare_exchange` returns `Ok` when the word differs (stubbed in
+`libs/rustos-kani-stubs`); CBMC cannot take the real `VecDeque` endpoint queues
+(>9 GB, killed), so those use exhaustive enumeration. Not done: the kernel
+crates themselves are not `cargo kani` targets (x86_64/kernel-hal do not build
+on Kani's toolchain); `CompletionPacer`, loaderd, storaged read engine, `slow_lane`,
+kernel `phys/*`, VMA races, `dvm_ring`/`dvm_network` have no proof yet; the lane has
+no result cache. PR gate: `formal/verify-all.sh --profile pr` passed and sealed
+(2026-11-30, 225 s, final tree). Getting there: the lanes' code moves left stale
+formal anchors (triangle, SMP source contracts, performance contract, mutation
+rows, system flows, witness test paths `frame_capability::registry::tests::`);
+all repointed, `formal-contracts.generated.md` regenerated. The PR profile then
+ran two mutants that had no killing witness, both pre-existing gaps exposed by
+touching the source: `reschedule-generation-match` (CAS-loss arm only reachable
+in a race; now `settle_admission` + `a_lost_admission_race_accepts_only_the_same_generation`)
+and `ipc-fast-frame-rollback-restores-front` (withdrawn-receiver branch; new
+`fast_call_rollback_restores_exact_front_waiter_and_custody_after_withdrawal`).
+Not run: KVM smoke, `cargo xtask check`; the netd and `ProcessStateLock`
+store-buffering fixes have no x86 reproduction. The mutation lane copies the
+tree to `/tmp` (tmpfs, 16 GB): it fails with "Disk quota exceeded" when
+`/tmp` holds other build output; `cargo xtask clean --stale 7 --scratch`
+reclaimed 48 GB of `target/`+`build/` residue.
+
 ## Ring 3 Phase 3 remaining paths (2026-11-30)
 
 Converted: vfsd storage owner (1 ms sleep loop -> futex `storage_gate::Gate`),

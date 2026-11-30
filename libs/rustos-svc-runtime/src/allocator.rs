@@ -37,8 +37,10 @@ use core::mem::{align_of, size_of};
 #[cfg(feature = "global-allocator")]
 use core::ptr;
 #[cfg(feature = "global-allocator")]
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "global-allocator")]
+use crate::alloc_lock::{AllocLock, CONTENDED};
 #[cfg(feature = "global-allocator")]
 use crate::syscall;
 use crate::BootstrapHeap;
@@ -290,21 +292,16 @@ impl AllocatorState {
 #[cfg(feature = "global-allocator")]
 struct ReclaimingAllocator {
     state: UnsafeCell<AllocatorState>,
-    /// `UNLOCKED`, `LOCKED`, or `CONTENDED` (locked with at least one sleeper).
-    locked: AtomicU32,
+    /// Three-state futex mutex over `state`.
+    lock: AllocLock,
     initialized: AtomicBool,
 }
 
-#[cfg(feature = "global-allocator")]
-const UNLOCKED: u32 = 0;
-#[cfg(feature = "global-allocator")]
-const LOCKED: u32 = 1;
-#[cfg(feature = "global-allocator")]
-const CONTENDED: u32 = 2;
 /// Spins before sleeping. Only useful when the holder runs on another CPU; on
 /// one CPU the holder cannot make progress while its waiter spins, so the
 /// bound is small and the wait then blocks instead of burning the budget.
 #[cfg(feature = "global-allocator")]
+// timing(park): spin count (not a time) before the allocator lock parks on its futex
 const LOCK_SPINS: u32 = 64;
 
 #[cfg(feature = "global-allocator")]
@@ -315,7 +312,7 @@ impl ReclaimingAllocator {
     const fn new() -> Self {
         Self {
             state: UnsafeCell::new(AllocatorState::EMPTY),
-            locked: AtomicU32::new(UNLOCKED),
+            lock: AllocLock::new(),
             initialized: AtomicBool::new(false),
         }
     }
@@ -323,68 +320,32 @@ impl ReclaimingAllocator {
     /// # Safety
     /// The caller must pair this with exactly one `unlock` and must not touch
     /// the returned state after it.
-    #[inline]
-    unsafe fn lock(&self) -> *mut AllocatorState {
-        // ORDERING: Acquire on success makes the previous holder's writes to
-        // the free list visible; the failure path publishes nothing.
-        if self
-            .locked
-            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            self.lock_contended();
-        }
-        self.state.get()
-    }
-
+    ///
     /// A pure spin lock is unsound for a service heap: the holder can be
     /// descheduled (or wait on a page fault) inside its critical section, and
     /// every waiter then burns the process's whole scheduling budget while the
     /// holder is starved. On one CPU that livelocked `uiserver` for good (both
     /// the UI thread and a worker spinning in `alloc`/`dealloc`, the holder
     /// never dispatched). Waiters therefore sleep on a futex after a short
-    /// spin and the unlock wakes one of them.
-    ///
-    /// # Safety
-    /// Same contract as `lock`.
-    #[cold]
-    unsafe fn lock_contended(&self) {
-        for _ in 0..LOCK_SPINS {
-            // ORDERING: the Relaxed load is only a hint; the acquiring
-            // compare-exchange below is what takes the lock.
-            if self.locked.load(Ordering::Relaxed) == UNLOCKED
-                && self
-                    .locked
-                    // ORDERING: Acquire on success, as in `lock`: the previous holder's free-list
-                    // writes become visible; the Relaxed failure path publishes and reads nothing.
-                    .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
-                return;
-            }
-            core::hint::spin_loop();
-        }
-        // Mark the lock contended before sleeping so the holder's unlock wakes
-        // us; the swap also takes the lock if it was released meanwhile.
-        // ORDERING: Acquire when the swap observes UNLOCKED, for the same
-        // reason as the fast path.
-        while self.locked.swap(CONTENDED, Ordering::Acquire) != UNLOCKED {
-            // SAFETY: `locked` is a live process-private `AtomicU32`; the
+    /// spin and the unlock wakes one of them (`alloc_lock`).
+    #[inline]
+    unsafe fn lock(&self) -> *mut AllocatorState {
+        self.lock.lock(LOCK_SPINS, |word| {
+            // SAFETY: `word` is the live process-private lock `AtomicU32`; the
             // kernel only reads it, and spurious wakeups re-run the swap.
-            unsafe { syscall::futex_wait_private(self.locked.as_ptr(), CONTENDED) };
-        }
+            unsafe { syscall::futex_wait_private(word.as_ptr(), CONTENDED) };
+        });
+        self.state.get()
     }
 
     /// # Safety
     /// The caller must hold the lock taken by `lock`.
     #[inline]
     unsafe fn unlock(&self) {
-        // ORDERING: Release publishes the critical section's free-list writes
-        // to the next acquirer; CONTENDED means someone may be asleep.
-        if self.locked.swap(UNLOCKED, Ordering::Release) == CONTENDED {
-            // SAFETY: as in `lock_contended`; a wake with no waiter is a no-op.
-            unsafe { syscall::futex_wake_private(self.locked.as_ptr(), 1) };
-        }
+        self.lock.unlock(|word| {
+            // SAFETY: as in `lock`; a wake with no waiter is a no-op.
+            unsafe { syscall::futex_wake_private(word.as_ptr(), 1) };
+        });
     }
 
     unsafe fn initialize(&self, base: usize, len: usize) -> bool {
@@ -530,6 +491,7 @@ mod tests {
     use std::alloc::System;
 
     use super::*;
+    use crate::alloc_lock::UNLOCKED;
 
     #[repr(align(4096))]
     struct TestHeap([u8; 32 * 1024]);
@@ -851,7 +813,7 @@ mod tests {
             allocator.allocate_with_growth(layout, |chunk| {
                 // ORDERING: test-only check that the growth callback runs outside the allocator
                 // lock; Acquire pairs with the Release in `unlock`.
-                assert_eq!(allocator.locked.load(Ordering::Acquire), UNLOCKED);
+                assert_eq!(allocator.lock.word().load(Ordering::Acquire), UNLOCKED);
                 assert!(chunk >= layout.size() + HEADER_BYTES);
                 Some(backing as usize)
             })
@@ -909,7 +871,7 @@ mod tests {
         assert_eq!(failures.load(AtomicOrdering::Relaxed), 0);
         // ORDERING: test-only check after all threads joined; Acquire pairs with the
         // Release in `unlock`, so the lock is observed released.
-        assert_eq!(allocator.locked.load(Ordering::Acquire), UNLOCKED);
+        assert_eq!(allocator.lock.word().load(Ordering::Acquire), UNLOCKED);
     }
 
     #[test]

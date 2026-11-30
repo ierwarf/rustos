@@ -219,6 +219,7 @@ extern "C" fn heartbeat_thread_entry() -> ! {
     loop {
         let _ = beat.poll(crate::syscall::monotonic_nanos());
         crate::admission::report_changes(report_occupancy);
+        // timing(heartbeat): the supervisor times the service out when pulses stop, so the pulse is the clock, not a poll of any condition; occupancy reporting rides the same tick
         crate::syscall::sleep_millis(250);
     }
 }

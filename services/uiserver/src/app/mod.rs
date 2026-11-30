@@ -32,7 +32,6 @@ pub(crate) const INPUT_EVENT_BATCH: usize = 256;
 pub(crate) const MAX_INPUT_READ_BATCHES_PER_TICK: usize = 8;
 pub(crate) const MAX_RUNNING_PROGRAMS: usize = 8;
 pub(crate) const INPUT_PROCESS_BUDGET: Duration = Duration::from_millis(8);
-pub(crate) const RUNTIME_POLL_SLEEP: Duration = Duration::from_millis(16);
 pub(crate) const CONSOLE_POLL_SLEEP: Duration = Duration::from_millis(16);
 pub(crate) const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const CURSOR_MOTION_SETTLE_INTERVAL: Duration = Duration::from_micros(8_333);

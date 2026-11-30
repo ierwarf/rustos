@@ -1,7 +1,7 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,24 @@ pub(crate) struct InputReader {
 /// generation is the scheduler-independent notification token. The main loop
 /// samples it around a bounded compositor deadline; repeated publications may
 /// coalesce but can never erase an input or Wayland edge.
+/// The main loop's wake edge for producers that have no reference to the input
+/// reader (asset, GPU, runtime and startup workers). Published once by the main
+/// thread before its loop starts; a producer that finishes earlier is observed
+/// by the loop's first non-blocking receive instead.
+static MAIN_LOOP_WAKER: OnceLock<UiWakeSender> = OnceLock::new();
+
+pub(crate) fn publish_main_loop_waker(sender: UiWakeSender) {
+    let _ = MAIN_LOOP_WAKER.set(sender);
+}
+
+/// Wake the main loop after publishing state it must observe (publish first,
+/// then wake; a leftover wake costs one extra loop turn, never a missed one).
+pub(crate) fn wake_main_loop() {
+    if let Some(sender) = MAIN_LOOP_WAKER.get() {
+        sender.signal();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct UiWakeSender {
     generation: Arc<AtomicU64>,
@@ -294,6 +312,8 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
         let mut events = [InputEvent::default(); INPUT_EVENT_BATCH];
         let mut readiness = [libc::epoll_event { events: 0, u64: 0 }; 8];
         let mut first_read = true;
+        // timing(backoff): first pause after a failed read.
+        let mut read_backoff = Duration::from_millis(2);
         loop {
             reader_stats
                 .wait_started_ms
@@ -351,7 +371,11 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
             reader_stats.read_active.store(false, Ordering::Release);
             reader_stats.completed_reads.fetch_add(1, Ordering::Relaxed);
             let read_count = match result {
-                Ok(count) => count,
+                Ok(count) => {
+                    // timing(backoff): reset after a successful read.
+                    read_backoff = Duration::from_millis(2);
+                    count
+                }
                 Err(errno) => {
                     let failures = reader_stats
                         .errors
@@ -364,7 +388,11 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
                             "uiserver: input reader failed errno={errno} failures={failures}"
                         ));
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    // timing(backoff): exponential (2 ms doubling to 250 ms) after a failed
+                    // read of a level-triggered readiness edge; reset by the next success.
+                    thread::sleep(read_backoff);
+                    // timing(backoff): cap of the read-failure backoff.
+                    read_backoff = (read_backoff * 2).min(Duration::from_millis(250));
                     continue;
                 }
             };
@@ -422,6 +450,7 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
     let watchdog_stats = Arc::clone(&stats);
     spawn_ui_thread(UiThreadRole::Watchdog, "uiserver-input-watchdog", move || {
             loop {
+                // timing(heartbeat): watchdog sampling cadence for the reader's progress counters
                 thread::sleep(INPUT_READER_WATCHDOG_INTERVAL);
                 let snapshot = watchdog_stats.snapshot();
                 // An input reader blocked in epoll_wait is healthy: provider

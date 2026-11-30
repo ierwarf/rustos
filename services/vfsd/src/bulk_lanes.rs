@@ -43,7 +43,7 @@
 use core::cell::UnsafeCell;
 use core::mem::size_of;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
@@ -51,9 +51,11 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
 };
 use vfsd::bulk_plan::{chunk_bytes, chunk_count, chunk_span, is_parallel_read, ChunkCursor};
+use vfsd::pool_start::PoolStart;
 use vfsd::snapshot_pipeline::{StageHost, StageToken};
 
 use super::block::{call_storaged_bulk, storage_request};
+use super::futex_park::{futex_wait, futex_wake, PARK_BACKSTOP_NS};
 
 /// Helper threads; the caller is one more lane.
 const HELPER_LANES: usize = 3;
@@ -61,14 +63,18 @@ const HELPER_LANES: usize = 3;
 const JOB_SLOTS: usize = 4;
 const THREAD_STACK_BYTES: usize = 128 * 1024;
 const RESPONSE_WORDS: usize = size_of::<StoragedBulkReadResponse>().div_ceil(size_of::<u64>());
+// timing(park): idle helper futex park; a publish bumps WORK and wakes it, so the bound only covers a lost wake
 const HELPER_IDLE_WAIT_NS: i64 = 100_000_000;
 /// Short bounded spin before parking so helpers stay hot across back-to-back
 /// 4 MiB snapshot windows (~15-30 us gap) without futex sleep/wake churn.
+// timing(park): spin count (not a time) that keeps helpers hot across back-to-back windows before they park
 const HELPER_SPIN_BEFORE_PARK: u32 = 512;
 /// Short spin while waiting for a just-completed helper to drop its pin.
+// timing(park): spin count (not a time) while a just-completed helper drops its pin before the caller parks
 const RETIRE_SPIN_BEFORE_PARK: u32 = 128;
 /// Backstop for every park: a lost wake costs this much latency, never progress.
-const PARK_NS: i64 = 1_000_000;
+// timing(park): futex backstop for every lane park (the shared vfsd backstop); a wake ends it at once
+const PARK_NS: i64 = PARK_BACKSTOP_NS;
 
 /// Pipeline stage stacks: two stages per snapshot, two snapshots at a time.
 const STAGE_THREADS: usize = 4;
@@ -92,64 +98,11 @@ static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
 static mut STAGE_STACKS: [ThreadStack; STAGE_THREADS] =
     [const { ThreadStack([0; THREAD_STACK_BYTES]) }; STAGE_THREADS];
 
-/// A lazily started, never-stopped set of static-stack threads.
-///
-/// The threads are process-lifetime by design: their stacks are static memory,
-/// they park on a futex when idle, and no job or buffer is ever owned by them
-/// beyond one claimed task or chunk. There is therefore nothing to tear down.
-struct ThreadPool {
-    state: AtomicU8,
-    started: AtomicUsize,
-}
-
-impl ThreadPool {
-    const NEW: u8 = 0;
-    const STARTING: u8 = 1;
-    const READY: u8 = 2;
-
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(Self::NEW),
-            started: AtomicUsize::new(0),
-        }
-    }
-
-    /// Starts up to `wanted` threads once and returns how many are running;
-    /// 0 means the pool is unavailable. A partial pool is still correct.
-    fn ensure(&self, wanted: usize, spawn: impl Fn(usize) -> Result<(), i64>) -> usize {
-        loop {
-            match self.state.load(Ordering::Acquire) {
-                Self::READY => return self.started.load(Ordering::Acquire),
-                Self::NEW => {
-                    if self
-                        .state
-                        .compare_exchange(
-                            Self::NEW,
-                            Self::STARTING,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    let started = (0..wanted).take_while(|index| spawn(*index).is_ok()).count();
-                    self.started.store(started, Ordering::Release);
-                    // A pool that started nothing stays "ready" with zero
-                    // threads: it is not retried on every read.
-                    self.state.store(Self::READY, Ordering::Release);
-                    return started;
-                }
-                // Another thread is spawning; the wait is bounded by a few
-                // clone calls.
-                // timing(backoff): another thread is mid-spawn of the pool; bounded by a few clone calls and only at first use
-                _ => rustos_svc_runtime::syscall::sleep_millis(1),
-            }
-        }
-    }
-}
-
-static LANE_POOL: ThreadPool = ThreadPool::new();
+/// The lane pool: lazily started, never stopped. Its threads are process-
+/// lifetime by design: their stacks are static memory, they park on a futex
+/// when idle, and no job or buffer is owned by them beyond one claimed chunk,
+/// so there is nothing to tear down.
+static LANE_POOL: PoolStart = PoolStart::new();
 
 /// One read: the caller's buffer split into storaged-call-sized chunks.
 struct LaneJob {
@@ -307,20 +260,11 @@ pub(super) fn read_parallel(
     futex_wake(&WORK, HELPER_LANES);
     let mut caller_request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
     run_lane(&job, &mut caller_request, caller_response);
-    wait_finished(&job);
+    job.cursor
+        .wait_until_finished(|word, expected| futex_wait(word, expected, PARK_NS));
     slot.retire();
     let error = job.cursor.error();
     Some(if error == 0 { Ok(()) } else { Err(error) })
-}
-
-fn wait_finished(job: &LaneJob) {
-    loop {
-        if job.cursor.finished() {
-            return;
-        }
-        let done = job.cursor.done_word().load(Ordering::Acquire);
-        futex_wait(job.cursor.done_word(), done, PARK_NS);
-    }
 }
 
 /// Claims and reads chunks of `job` until none are left.
@@ -335,9 +279,7 @@ fn run_lane(job: &LaneJob, request: &mut CommercialMaxProtocolRequest, response:
             // A claimed chunk is always completed, but not read after an error.
             Ok(())
         };
-        if job.cursor.complete(result) {
-            futex_wake(job.cursor.done_word(), 1);
-        }
+        job.cursor.complete_and_wake(result, |word| futex_wake(word, 1));
     }
 }
 
@@ -361,14 +303,17 @@ fn read_chunk(
 fn ensure_helpers() -> bool {
     LANE_POOL.ensure(HELPER_LANES, |index| {
         // SAFETY: computes one static stack's one-past-the-end address without
-        // dereferencing it; `ThreadPool::ensure` spawns each index once.
+        // dereferencing it; `PoolStart::ensure` spawns each index once.
         let stack_top = unsafe {
             core::ptr::addr_of_mut!(LANE_STACKS[index])
                 .cast::<u8>()
                 .add(THREAD_STACK_BYTES) as u64
         };
         super::snapshot_worker::spawn_thread_on_stack(stack_top, lane_entry)
-    }) != 0
+    },
+    |word, expected| futex_wait(word, expected, PARK_NS),
+    |word| futex_wake(word, usize::MAX >> 33),
+    ) != 0
 }
 
 extern "C" fn lane_entry() -> ! {
@@ -599,35 +544,6 @@ extern "C" fn stage_entry() -> ! {
         futex_wake(&slot.state, 1);
     }
     exit_releasing_stack(&STAGE_STACK_STATE[index])
-}
-
-const FUTEX_WAIT_PRIVATE: u64 = 128;
-
-/// Sleeps on `word` while it still equals `expected`, for at most `timeout_ns`
-/// (relative). Spurious wakes, `EAGAIN` and timeouts all return; every caller
-/// re-checks its condition, and the timeout bounds a lost wake to latency.
-fn futex_wait(word: &AtomicU32, expected: u32, timeout_ns: i64) {
-    let timeout = [timeout_ns / 1_000_000_000, timeout_ns % 1_000_000_000];
-    // SAFETY: `word` is a live aligned `u32`, `timeout` is a live
-    // `{tv_sec, tv_nsec}` pair for the duration of the call, and FUTEX_WAIT only
-    // reads both.
-    unsafe {
-        rustos_svc_runtime::syscall::syscall4(
-            rustos_svc_runtime::syscall::SYS_FUTEX,
-            word.as_ptr() as u64,
-            FUTEX_WAIT_PRIVATE,
-            u64::from(expected),
-            timeout.as_ptr() as u64,
-        );
-    }
-}
-
-/// Wakes up to `count` waiters of `word`.
-fn futex_wake(word: &AtomicU32, count: usize) {
-    // SAFETY: `word` is a live aligned `u32`; FUTEX_WAKE never writes it.
-    unsafe {
-        rustos_svc_runtime::syscall::futex_wake_private(word.as_ptr(), count as u32);
-    }
 }
 
 #[cfg(test)]

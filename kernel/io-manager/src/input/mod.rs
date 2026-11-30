@@ -2,6 +2,8 @@
 // ring0 transfers only fixed generation-stamped records from the host-owned
 // MSI-X ring. inputd owns framing, sequence, lifecycle, and event policy.
 pub(crate) mod dvm_ring;
+pub(crate) mod ingestion_waiter;
+mod wake_generation;
 pub(crate) mod wait_queue;
 
 pub fn init() {

@@ -7,12 +7,11 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use spin::Mutex;
 
 use storage_core::file_io::{FileReadMap, RangeError, ReadAt};
 use storage_core::fs::{CasePolicy, FsCreateAttrs, FsError, FsTimestamp, FsVolume};
 use storage_core::{detect_partitions, BlockDevice, BlockSlice, IoResult};
-use storage_fat::{FatError, FatVolume};
+use storage_fat::{FatError, FatVolume, FnPark, ParkMutex};
 
 use crate::tmpfs::{
     SharedFramesFactory, TmpFs, TmpFsConfig, DEV_SHM_MAX_INODES, DEV_SHM_QUOTA_BYTES, RUN_MAX_INODES,
@@ -97,8 +96,12 @@ pub struct OpenNodeState {
 
 /// Shareable `BlockDevice` wrapper so GPT-partitioned disks can expose multiple
 /// `BlockSlice`s over one underlying transport.
+/// One device shared by the FAT volumes mounted from its partitions. The lock
+/// is held across the device's IPC round trip, so a contended waiter parks
+/// (`park`) and the release wakes it; it must never spin.
 pub struct SharedBlockDevice<D: BlockDevice> {
-    inner: Arc<Mutex<D>>,
+    inner: Arc<ParkMutex<D, FnPark>>,
+    park: FnPark,
     logical_block_size: usize,
     block_count: u64,
 }
@@ -107,6 +110,7 @@ impl<D: BlockDevice> Clone for SharedBlockDevice<D> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            park: self.park,
             logical_block_size: self.logical_block_size,
             block_count: self.block_count,
         }
@@ -114,14 +118,20 @@ impl<D: BlockDevice> Clone for SharedBlockDevice<D> {
 }
 
 impl<D: BlockDevice> SharedBlockDevice<D> {
-    pub fn new(device: D) -> Self {
+    pub fn new(device: D, park: FnPark) -> Self {
         let logical_block_size = device.logical_block_size();
         let block_count = device.block_count();
         Self {
-            inner: Arc::new(Mutex::new(device)),
+            inner: Arc::new(ParkMutex::new(device, park)),
+            park,
             logical_block_size,
             block_count,
         }
+    }
+
+    /// How contended waiters of this device (and of the volumes over it) park.
+    pub fn park(&self) -> FnPark {
+        self.park
     }
 }
 
@@ -384,8 +394,8 @@ impl MountTable {
         mut shared_dev: SharedBlockDevice<D>,
         device_read_only: bool,
         storage_epoch: u64,
-        wait: fn(),
     ) -> Result<DataMountStatus, i32> {
+        let park = shared_dev.park();
         let total_blocks = shared_dev.block_count();
         let partitions = detect_partitions(&mut shared_dev).map_err(map_storage_error)?;
         let table = self;
@@ -394,7 +404,7 @@ impl MountTable {
             let slice =
                 BlockSlice::new(shared_dev, 0, total_blocks).map_err(map_storage_error)?;
             let vol = Arc::new(
-                FatVolume::new_with_wait_and_mode(slice, wait, device_read_only)
+                FatVolume::new_with_park_and_mode(slice, park, device_read_only)
                     .map_err(map_fat_err_to_errno)?,
             );
             table.mount("/", vol.clone(), Some(vol), storage_epoch);
@@ -403,7 +413,7 @@ impl MountTable {
             let slice = BlockSlice::new(shared_dev, p0.start_lba, p0.block_count)
                 .map_err(map_storage_error)?;
             let vol = Arc::new(
-                FatVolume::new_with_wait_and_mode(slice, wait, device_read_only)
+                FatVolume::new_with_park_and_mode(slice, park, device_read_only)
                     .map_err(map_fat_err_to_errno)?,
             );
             table.mount("/", vol.clone(), Some(vol), storage_epoch);
@@ -413,7 +423,7 @@ impl MountTable {
                 .map_err(map_storage_error)?;
             // Force read-only on partition 0 when a second partition exists for /data.
             let vol0 = Arc::new(
-                FatVolume::new_with_wait_and_mode(slice0, wait, true)
+                FatVolume::new_with_park_and_mode(slice0, park, true)
                     .map_err(map_fat_err_to_errno)?,
             );
             table.mount("/", vol0.clone(), Some(vol0), storage_epoch);
@@ -421,7 +431,7 @@ impl MountTable {
             let p1 = partitions[1];
             let volume = BlockSlice::new(shared_dev, p1.start_lba, p1.block_count)
                 .map_err(map_storage_error)
-                .and_then(|slice| FatVolume::new_with_wait_and_mode(slice, wait, device_read_only)
+                .and_then(|slice| FatVolume::new_with_park_and_mode(slice, park, device_read_only)
                     .map_err(map_fat_err_to_errno));
             data = match volume {
                 Ok(volume) => {
@@ -610,10 +620,10 @@ mod tests {
 
     #[test]
     fn mount_table_longest_prefix_and_submount_listing() {
-        let d1 = SharedBlockDevice::new(format_fat_mem_disk(4096));
-        let d2 = SharedBlockDevice::new(format_fat_mem_disk(4096));
-        let v1 = Arc::new(FatVolume::new_with_wait_and_mode(d1, || {}, true).unwrap());
-        let v2 = Arc::new(FatVolume::new_with_wait_and_mode(d2, || {}, false).unwrap());
+        let d1 = SharedBlockDevice::new(format_fat_mem_disk(4096), FnPark::SPIN);
+        let d2 = SharedBlockDevice::new(format_fat_mem_disk(4096), FnPark::SPIN);
+        let v1 = Arc::new(FatVolume::new_with_park_and_mode(d1, FnPark::SPIN, true).unwrap());
+        let v2 = Arc::new(FatVolume::new_with_park_and_mode(d2, FnPark::SPIN, false).unwrap());
 
         let mut table = MountTable::new();
         let id1 = table.mount("/", v1.clone(), Some(v1), 1);
@@ -646,7 +656,7 @@ mod tests {
         let data_boot_sector = (2048 + 4096) * 512;
         disk.as_bytes_mut()[data_boot_sector..data_boot_sector + 512].fill(0);
         let mut table = MountTable::new();
-        let status = table.mount_fat_disk_into(SharedBlockDevice::new(disk), false, 9, || {}).unwrap();
+        let status = table.mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9).unwrap();
         let DataMountStatus::Unavailable(errno) = status else { panic!("unexpected outcome: {status:?}"); };
         assert!(table.has_root());
         assert!(!table.submount_names_at("/").contains(&"data"));
@@ -658,9 +668,9 @@ mod tests {
     #[test]
     fn multi_partition_disk_mounts_root_ro_and_data_rw() {
         let disk = build_mbr_two_partition_disk(4096, 4096);
-        let shared = SharedBlockDevice::new(disk);
+        let shared = SharedBlockDevice::new(disk, FnPark::SPIN);
         let mut table = MountTable::new();
-        table.mount_fat_disk_into(shared, false, 9, || {}).unwrap();
+        table.mount_fat_disk_into(shared, false, 9).unwrap();
 
         let (root_m, _) = table.resolve("/").unwrap();
         assert!(root_m.volume.is_immutable());
@@ -884,7 +894,7 @@ mod tests {
         let dev = format_fat_mem_disk(2048);
         let mut table = tmpfs_table();
         table
-            .mount_fat_disk_into(SharedBlockDevice::new(dev), true, 7, || {})
+            .mount_fat_disk_into(SharedBlockDevice::new(dev, FnPark::SPIN), true, 7)
             .unwrap();
         assert!(table.has_root());
         let infos = table.mount_infos();

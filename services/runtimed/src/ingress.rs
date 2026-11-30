@@ -44,6 +44,7 @@ const LISTENER_TOKEN: u64 = 0;
 const ACCEPT_BATCH: usize = 16;
 const EVENT_BATCH: usize = 16;
 /// Pause after a failed accept or wait, so a persistent fault cannot spin.
+// timing(backoff): spacing after a failed accept or epoll wait so a persistent fault cannot spin
 const FAULT_BACKOFF: Duration = Duration::from_millis(100);
 
 struct Incoming {
@@ -185,6 +186,7 @@ impl Ingress {
                         "ingress wait failed: errno={}",
                         crate::util::io_errno(err)
                     );
+                    // timing(backoff): the wait is epoll-driven; this only spaces retries after a failed wait syscall so a persistent fault cannot spin
                     std::thread::sleep(FAULT_BACKOFF);
                     continue;
                 }
@@ -258,6 +260,7 @@ impl Ingress {
                         "accept failed: errno={}",
                         crate::util::io_errno(err)
                     );
+                    // timing(backoff): spaces retries after a failed accept so a persistent fault cannot spin; readiness itself is epoll-driven
                     std::thread::sleep(FAULT_BACKOFF);
                     return;
                 }

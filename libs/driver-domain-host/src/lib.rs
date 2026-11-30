@@ -2930,6 +2930,10 @@ impl InputRingSink {
                     INPUT_RING_CREDIT_TIMEOUT.as_millis()
                 );
             }
+            // timing(hardware): the consumer cursor lives in the shared ring and RustOS
+            // rings no doorbell when it advances; 1 ms re-read bounded by the
+            // credit deadline. Needs a consumer-advance doorbell (RustOS ring0
+            // input receiver) before this can park.
             std::thread::sleep(Duration::from_millis(1).min(deadline.saturating_duration_since(Instant::now())));
         };
         let offset = usize::try_from(DvmInputRingHeader::record_offset(header.producer))
@@ -3091,6 +3095,9 @@ impl RustosInputSink for InputRingSink {
             }
             // Back off toward 10 ms: a policy consumer that is minutes away is
             // not worth a thousand wakeups per second of a loaded host.
+            // timing(hardware): arming is published into the shared ring header
+            // with no doorbell toward L0; boot admission only, bounded by the
+            // setup deadline, never on the data plane.
             std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
             poll = (poll * 2).min(Duration::from_millis(10));
         }

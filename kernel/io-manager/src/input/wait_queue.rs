@@ -3,9 +3,9 @@
 // decodes, coalesces, or interprets DVM input records; inputd owns those
 // policies and their lifecycle.
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
+
+use super::ingestion_waiter::IngestionWaiter;
 #[cfg(all(rustos_boot_image, not(test)))]
 use x86_64::instructions::interrupts;
 
@@ -13,7 +13,7 @@ static INPUT_WAITERS: TrackedSpinLock<Vec<u64>, { LockClass::InputWaiter as u8 }
     TrackedSpinLock::new(Vec::new());
 // The capability-gated inputd ingestion worker must never compete with
 // untrusted application waiters for a finite shared slot.
-static INPUTD_INGESTION_WAITER: AtomicU64 = AtomicU64::new(0);
+static INPUTD_INGESTION_WAITER: IngestionWaiter = IngestionWaiter::new();
 
 #[cfg(test)]
 pub(crate) static INPUT_WAIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -44,39 +44,17 @@ pub(crate) fn disarm_input_waiter(task_id: u64) -> bool {
 /// Reserve the one DVM-ingestion wake slot for inputd. A dead predecessor is
 /// reclaimed; a live different task is a split-brain service violation.
 pub(crate) fn arm_inputd_ingestion_waiter(task_id: u64) -> bool {
-    if task_id == 0 {
-        return false;
-    }
-    loop {
-        let current = INPUTD_INGESTION_WAITER.load(Ordering::Acquire);
-        if current == task_id {
-            return true;
-        }
-        if current != 0 && crate::multitask::is_user_task_alive(current) {
-            return false;
-        }
-        if INPUTD_INGESTION_WAITER
-            .compare_exchange(current, task_id, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
-        }
-    }
+    INPUTD_INGESTION_WAITER.arm(task_id, crate::multitask::is_user_task_alive)
 }
 
 pub(crate) fn disarm_inputd_ingestion_waiter(task_id: u64) -> bool {
-    if task_id != 0 {
-        return INPUTD_INGESTION_WAITER
-            .compare_exchange(task_id, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
-    }
-    false
+    INPUTD_INGESTION_WAITER.disarm(task_id)
 }
 
 /// Wake-only leaf used by MSI-X and transport revoke. No shared bytes are
 /// inspected and no device policy runs in interrupt context.
 pub(crate) fn wake_input_waiters() {
-    let inputd_waiter = INPUTD_INGESTION_WAITER.swap(0, Ordering::AcqRel);
+    let inputd_waiter = INPUTD_INGESTION_WAITER.take();
     loop {
         let mut batch = [0_u64; 64];
         let count = with_input_waiters(|waiters| {

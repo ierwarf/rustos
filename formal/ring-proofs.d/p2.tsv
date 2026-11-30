@@ -1,0 +1,34 @@
+# lane_p2 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	p2_park_mutex	lane_p2	3	kani,loom,shuttle	libs/storage-fat/src/park_mutex.rs	FAT device/filesystem lock: contended waiters park, release wakes one
+rule	p2_park_mutex	const SPINS_BEFORE_PARK: u32 = 64;	const SPINS_BEFORE_PARK: u32 = 1;
+source	p2_pool_start	lane_p2	3	kani,loom,shuttle	services/vfsd/src/pool_start.rs	vfsd lane pool once-only start with parked late callers
+source	p2_class_limit	lane_p2	3	kani,loom,shuttle	libs/rustos-svc-runtime/src/class_limit.rs	per-class execution limit (dependency of slow_lane)
+source	p2_slow_lane	lane_p2	3	loom,shuttle	services/syscalld/src/slow_lane.rs	syscalld bounded SLOW executor lane admission and job hand-off
+rule	p2_slow_lane	use rustos_svc_runtime::admission::{ClassLimit, Permit};	use super::p2_class_limit::{ClassLimit, Permit};
+rule	p2_slow_lane	state: [const { AtomicU32::new(SLOT_FREE) }; SLOTS],	state: core::array::from_fn(|_| AtomicU32::new(SLOT_FREE)),
+source	p2_wake_audit	lane_p2	3	kani,loom,shuttle	libs/rustos-svc-runtime/src/wake_audit.rs	completion-wake lost-wake detection decision
+source	p2_drain_ack	lane_p2	3	kani,loom,shuttle	libs/rustos-svc-runtime/src/drain_ack.rs	lifecycle drain acknowledgement rule
+source	p2_retry_backoff	lane_p2	3	kani	libs/rustos-svc-runtime/src/retry_backoff.rs	failure-retry exponential delay
+proof	p2-park-mutex-exclusion	loom+shuttle	p2_park_mutex	park_mutex_is_a_mutex_with_publication_and_no_lost_wake	three contenders: never two holders, a holder sees the previous holder's plain write, no parked waiter stranded after the last unlock
+proof	p2-pool-start-once	loom+shuttle	p2_pool_start	pool_start_spawns_once_and_late_callers_park_without_a_lost_wake	racing callers spawn each thread exactly once, all return the started count, no parked caller is stranded
+proof	p2-pool-start-partial	loom+shuttle	p2_pool_start	pool_start_partial_failure_is_published_and_never_retried	a spawn failure stops the start, both callers see the same partial count, and no later call spawns again
+proof	p2-slow-lane-admit	loom+shuttle	p2_slow_lane	slow_lane_admits_at_most_its_slots_and_every_refusal_is_counted	a one-slot lane admits one execution at a time; admitted plus refused equals attempts; capacity is restored exactly
+proof	p2-slow-lane-handoff	loom+shuttle	p2_slow_lane	slow_lane_job_is_taken_once_and_a_slot_is_reused_only_after_release	a launched job is taken exactly once with its own payload; a second admission can only land after the first executor released the slot
+proof	p2-drain-no-lost-event	loom+shuttle	p2_drain_ack	drain_never_skips_a_turn_while_an_event_is_queued	a drainer racing a producer applies every event once in order; a skipped turn implies an empty queue
+proof	p2-completion-wake-order	shuttle	p2_wake_audit	publish_then_notify_never_strands_the_waiter_or_reports_a_false_miss	provider publishes then notifies a latched bit: the waiter always finishes, a stale latch costs one extra read, and no wake is reported lost
+proof	p2-completion-wake-order-negative	shuttle	p2_wake_audit	notify_before_publish_can_strand_the_waiter	negative control: notifying before publishing is detected as a deadlock, which is why the provider must publish first
+proof	p2-wake-audit-model	exhaustive	p2_wake_audit	wake_audit_matches_its_contract_for_every_wait_and_read_sequence	every sequence of wait outcomes and reads reports a miss exactly after a full-backstop expiry followed by finished work, once per wait
+proof	p2-drain-ack-model	exhaustive	p2_drain_ack	drain_ack_never_skips_with_queued_events_for_every_interleaving	every producer/drain interleaving up to eleven steps: a skipped turn leaves only an event whose sequence bump is still pending, and no event is applied twice or reordered
+proof	p2-backoff-sequence	exhaustive	p2_retry_backoff	backoff_delays_double_to_the_cap_for_every_bound_pair	for every initial and cap up to 40 the delays are the doubling sequence clamped to the cap and reset restores the initial delay
+proof	p2-backoff-kani	kani	p2_retry_backoff	backoff_delay_is_positive_nondecreasing_and_capped	for any bounds every delay is at least 1 ms, never decreases, never exceeds the cap and reset restores the first delay
+proof	p2-wake-audit-kani	kani	p2_wake_audit	wake_audit_reports_only_a_full_backstop_expiry_followed_by_finished_work	a miss needs expired and limit equal to the backstop and finished work; a second observe never reports again
+proof	p2-drain-ack-kani	kani	p2_drain_ack	drain_ack_acknowledges_only_a_short_batch_with_a_sample	only a batch shorter than the capacity acknowledges, never without a sample, begin clears, current requires an equal sample
+proof	p2-park-mutex-kani	kani	p2_park_mutex	park_mutex_uncontended_lock_never_parks_or_wakes	an uncontended lock/unlock cycle never calls park or wake, preserves the data and leaves the lock free
+proof	p2-class-limit-exclusion	loom+shuttle	p2_class_limit	class_limit_excludes_competing_permits_and_counts_refusals	ClassLimit alone excludes double permits, counts refusals exactly, and restores capacity after drop
+proof	p2-class-limit-transitions	exhaustive	p2_class_limit	class_limit_matches_a_bounded_permit_count	bounded claim and drop sequences match occupancy, saturation, high water and refusal totals
+proof	p2-bulk-last-chunk-wake	loom+shuttle	bulk_plan	bulk_plan_last_chunk_wakes_the_job_owner	last completion either wakes a parked waiter or defeats a stale compare, and publishes all completed bytes
+proof	p2-bulk-chunk-transitions	exhaustive	bulk_plan	bulk_plan_waits_only_on_an_incomplete_sample	all small chunk counts use exactly their pending completion sample and never park after the final completion
+proof	p2-pool-start-transitions	exhaustive	p2_pool_start	pool_start_keeps_the_first_start_outcome_for_every_spawn_failure_position	for every small pool size and spawn failure position, all later callers observe exactly the published initial count and never respawn
+source	p2_read_pump_wake	lane_p2	3	kani,loom,shuttle	services/storaged/src/read_pump_wake.rs	storaged submit publication and completion pump idle wait
+proof	p2-read-pump-idle-wake	loom+shuttle	p2_read_pump_wake	read_pump_wake_never_sleeps_through_a_submission	one submit races with an idle pump; the predicate or condvar wake observes its published in-flight count
+proof	p2-read-pump-count	exhaustive	p2_read_pump_wake	read_pump_wake_publishes_each_submission_once	for small initial counts each submission adds exactly one and the waiter ignores spurious wakes

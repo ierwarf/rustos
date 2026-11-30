@@ -267,6 +267,7 @@ pub(crate) fn start_asset_loader() -> Receiver<AssetLoad> {
                 )),
             };
             let _ = sender.send(report);
+            crate::input_loop::wake_main_loop();
         },
     );
     if spawned.is_err() {
@@ -288,7 +289,12 @@ fn retry_transient<T>(
     loop {
         match attempt() {
             Ok(value) => return Ok(value),
-            Err(LoadError::Io(_)) if started.elapsed() < budget => std::thread::sleep(interval),
+            Err(LoadError::Io(_)) if started.elapsed() < budget => {
+                // timing(backoff): the boot volume is published late and has no
+                // availability edge for a plain file read; retry within the
+                // Assets dependency's own budget on a worker thread.
+                std::thread::sleep(interval)
+            }
             Err(error) => return Err(error.message().to_string()),
         }
     }

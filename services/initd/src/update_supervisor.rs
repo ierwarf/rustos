@@ -21,6 +21,9 @@ use rustos_user_abi::syscall::{
 };
 use super::{call_rootd_supervisor_with_payload, boot_line};
 
+// timing(reconcile): rootd publishes no update-state change event toward initd, so
+// the staged-update transaction is re-read every 250 ms (rotating over the
+// children); same rootd change watch as the lease reconciliation in `main`.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// `UPDATE_INSPECT` is a read-only, idempotent policy query repeated every
 /// `POLL_INTERVAL`; a missed reply is retried on the next turn. It therefore
@@ -126,6 +129,11 @@ impl UpdateReconciler {
     /// rollback, so the block only applies when the image could have changed.
     pub(super) fn blocks_auto_launch(&self, service: u64) -> bool {
         !IMAGE_VOLUME_IS_IMMUTABLE && self.blocked.contains_key(&service)
+    }
+
+    /// When the next `poll` has work, if one is scheduled.
+    pub(super) fn next_due(&self) -> Option<Instant> {
+        self.next_poll
     }
 
     pub(super) fn poll(&mut self, now: Instant, parent_deadline: Option<Instant>) {

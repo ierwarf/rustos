@@ -13,10 +13,10 @@
 use super::*;
 
 pub(super) fn try_install_serialized() -> bool {
-    // ORDERING: Acquire pairs with the Release store of INSTALLED below and with the Release stores in
-    // revoke_transport/on_framebuffer_installed (REVOKED); INSTALL_REJECTED is the sticky Release flag of reject_install.
+    // ORDERING: Acquire pairs with the Release store of INSTALLED below; the SeqCst REVOKED load pairs with the SeqCst
+    // stores in revoke_transport/on_framebuffer_installed; INSTALL_REJECTED is the sticky Release flag of reject_install.
     if INSTALLED.load(Ordering::Acquire) {
-        return !TRANSPORT_REVOKED.load(Ordering::Acquire);
+        return !TRANSPORT_REVOKED.load(Ordering::SeqCst);
     }
     // ORDERING: Acquire pairs with the Release store in reject_install; sticky, no other data depends on it.
     if INSTALL_REJECTED.load(Ordering::Acquire) {

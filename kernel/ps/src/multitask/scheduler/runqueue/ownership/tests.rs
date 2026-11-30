@@ -33,6 +33,22 @@ fn force(slot: usize, state: RunOwnerState) -> RunOwnerSnapshot {
 }
 
 #[test]
+fn early_wake_disarms_running_owner_before_wait_commit() {
+    let word = RunOwnerWord::from_snapshot(word_in(RunOwnerState::Running, 7).with_runnable(true));
+    assert!(word.publish_wait_arm(runqueue::wait::REASON_GENERIC));
+    assert!(word.load().wait_armed);
+    assert!(word.wake_wait_locked());
+    // The wake itself must clear the arm; a later Queue transition cannot
+    // rescue a Current task that commits the old wait before returning.
+    assert_eq!(word.commit_wait(), WaitCommitOutcome::WakeWon);
+    let owner = word.load();
+    assert_eq!(owner.state, RunOwnerState::Running);
+    assert!(owner.runnable);
+    assert!(!owner.wait_armed);
+    assert_eq!(owner.wait_reason_kind, 0);
+}
+
+#[test]
 fn every_state_event_pair_has_at_most_one_row_and_rows_follow_the_duty_rule() {
     for state in RunOwnerState::ALL {
         for event in OwnerEvent::ALL {

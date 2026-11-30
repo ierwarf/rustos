@@ -21,6 +21,7 @@ const HELD: u32 = 1;
 const HELD_CONTENDED: u32 = 2;
 
 /// Attempts before a waiter parks; short holds resolve inside this.
+// timing(park): spin count (not a time) before a waiter parks on the gate word
 pub const SPINS_BEFORE_PARK: u32 = 4_096;
 
 /// The holder did not release within the allowed time.

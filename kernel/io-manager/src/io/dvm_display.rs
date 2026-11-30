@@ -1346,18 +1346,16 @@ pub(crate) fn on_framebuffer_installed(framebuffer_addr: u64) {
         GPU_ATLAS_SLOT_BYTES.store(0, Ordering::Release);
         GPU_ATLAS_WIDTH.store(0, Ordering::Release);
         GPU_ATLAS_HEIGHT.store(0, Ordering::Release);
-        // ORDERING: INSTALLED=false then TRANSPORT_REVOKED=true; Release makes the zeroed words visible first.
+        // ORDERING: publish the zeroed words before permanent revoke and
+        // close claims under the same order as a peer-side revoke.
         GPU_ATLAS_STRIDE_BYTES.store(0, Ordering::Release);
+        TRANSPORT_REVOKED.store(true, Ordering::SeqCst);
+        GPU_LIFECYCLE.request_drain();
+        // ORDERING: the reset owner can now finish the drain. This path
+        // holds the backend lock; it must neither take the reset guard nor
+        // inspect an in-flight count as authority to scrub live slots.
+        GPU_EPOCH_RESET_PENDING.store(true, Ordering::Release);
         INSTALLED.store(false, Ordering::Release);
-        TRANSPORT_REVOKED.store(true, Ordering::Release);
-        // `reset_gpu_slots` asserts that no submit/query claim is in flight, and
-        // a concurrent ioctl may legitimately hold one while the provider is
-        // replaced. Skip the reset then instead of panicking: both flags above
-        // already fail every later submit/query, and a reinstall reinitializes
-        // every slot, so no stale slot state can survive.
-        if GPU_LIFECYCLE.in_flight() == 0 {
-            reset_gpu_slots();
-        }
     }
 }
 

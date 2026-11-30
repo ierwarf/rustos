@@ -26,6 +26,7 @@ checks=(
   "validators|python3 formal/check-validators.py"
   "concurrency-triangle|python3 formal/check-concurrency-triangle.py"
   "proof-index|python3 formal/check-proof-index.py"
+  "ring-proof-registry|python3 formal/check-ring-proofs.py"
   "proof-boundaries|python3 formal/check-proof-boundaries.py"
   "native-syscall-numbers|python3 formal/check-native-syscall-numbers.py"
   "rust-source-contracts|python3 formal/check-rust-source-contracts.py"

@@ -30,6 +30,7 @@ const WAYLAND_ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_mi
 /// rejection or a transient accept error, where the level-triggered listener
 /// would otherwise report readiness again immediately and spin the worker.
 fn shed_load_pause() {
+    // timing(backoff): shed-load pause after a queue-full rejection or transient accept error.
     std::thread::sleep(WAYLAND_ACCEPT_BACKOFF);
 }
 

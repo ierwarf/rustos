@@ -47,6 +47,7 @@ pub(super) fn start_service_health_worker()->Result<(),std::io::Error>{
             loop {
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=health.poll(now);
+                // timing(heartbeat): watchdog liveness proof at a fixed cadence independent of socket traffic
                 thread::sleep(Duration::from_millis(250));
             }
         }).map(|_|())
@@ -86,6 +87,15 @@ pub(super) fn inet_readiness_worker_loop() {
     const ACTIVE_TURNS: u8 = 8;
     let mut warm_turns = 0;
     let mut doorbell_supported = true;
+    // timing(expiry): the smoltcp interface owns protocol timers (TCP
+    // retransmit, keepalive, ARP expiry); `poll_delay` is the exact next timer
+    // deadline and the doorbell wait is the event wake for packet arrival.
+    // timing(hardware): a mapped polling transport (EOPNOTSUPP) exposes no
+    // receive edge to user space, so it falls back to the 10 ms
+    // INET_READINESS_POLL_INTERVAL tick; the missing primitive is a receive
+    // doorbell for that transport. The no-socket tick below is the same
+    // primitive gap: one blocking wait cannot also observe a new socket
+    // (condvar) and a received frame (kernel doorbell) at once.
     loop {
         let (use_doorbell, wait_for) = {
             let mut state = lock_net_state();
@@ -134,6 +144,7 @@ pub(super) fn inet_readiness_worker_loop() {
 
 pub(super) fn serve_request_loop(endpoint: u64) {
     let mut request = NetdIpcRequest::default();
+    let mut recv_backoff = RECV_BACKOFF;
     loop {
         service_local_poll_waiters();
         // Admission requires the complete header plus exactly payload_len
@@ -147,6 +158,8 @@ pub(super) fn serve_request_loop(endpoint: u64) {
         // With nothing deferred this loop has exactly one event source and may
         // block on it indefinitely. With a poll deferred it has two, and the
         // second one is a deadline only this loop can honour.
+        // timing(expiry): the bounded receive is the expiry timer of the
+        // earliest deferred poll, not a poll of its condition.
         let idle_budget_ms = next_local_poll_budget_ms();
         let received = match idle_budget_ms {
             None => syscall6(
@@ -190,15 +203,24 @@ pub(super) fn serve_request_loop(endpoint: u64) {
                 // A bounded idle wait already spent its deadline; service its
                 // deferred waiter now rather than adding another backoff.
                 if idle_budget_ms.is_some() && received == -(libc::EAGAIN as i64) {
+                    recv_backoff = RECV_BACKOFF;
                     continue;
                 }
-                thread::sleep(RECV_BACKOFF);
+                // timing(backoff): a failed receive owns no request; back off
+                // exponentially (1 ms doubling to RECV_BACKOFF_CAP) so a dead
+                // endpoint cannot turn the receiver into a spin loop.
+                thread::sleep(recv_backoff);
+                recv_backoff = (recv_backoff * 2).min(RECV_BACKOFF_CAP);
             }
-            ReceiveTurn::Deferred => continue,
+            ReceiveTurn::Deferred => {
+                recv_backoff = RECV_BACKOFF;
+                continue;
+            }
             ReceiveTurn::Replied {
                 status,
                 poll_after_reply,
             } => {
+                recv_backoff = RECV_BACKOFF;
                 if status < 0 {
                     note_reply_failure(-status);
                 }

@@ -92,6 +92,7 @@ fn debug_prefix_with(bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<usize,
             Err(libc::EAGAIN) => {},
             _ => break,
         }
+        // timing(pace): at most 64 bounded yields for a best-effort debug write.
         if written < bytes.len() { std::thread::yield_now(); }
     }
     written
@@ -190,6 +191,8 @@ fn connect_wayland_with_retry() -> Result<Connection, ConnectError> {
                     return Err(err);
                 }
                 last_error = Some(err);
+                // timing(backoff): the compositor socket is published after this client
+                // can start and has no availability edge; bounded by MAX_CONNECT_ATTEMPTS.
                 thread::sleep(Duration::from_millis(CONNECT_RETRY_DELAY_MILLIS));
             }
         }

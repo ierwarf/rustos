@@ -748,10 +748,11 @@ fi
 sessiond_observe_body="$(
     sed -n '/^fn observe_running_programs(/,/^}/p' services/sessiond/src/main.rs
 )"
-if ! grep -Fq 'runtime.watch_running_programs(*observed_digest, idle_watch_wait(retry_after))' \
+if ! grep -Fq 'runtime.watch_running_programs(*observed_digest, watch_wait(pending, retry_after))' \
     <<<"$sessiond_observe_body" \
-    || ! grep -Fq 'if launch_pending {' <<<"$sessiond_observe_body"; then
-    echo 'an idle sessiond must park on the running-set change edge and keep the tight cadence only while a launch is pending' >&2
+    || ! grep -Fq '*observed_digest = digest;' <<<"$sessiond_observe_body" \
+    || grep -Fq 'snapshot_running_programs()' <<<"$sessiond_observe_body"; then
+    echo 'sessiond must park on the running-set change edge with an owned deadline, even while a launch is pending' >&2
     static_failures=$((static_failures + 1))
 fi
 # Rootd has the same lifecycle/control split as runtimed: its bounded drain may
@@ -901,6 +902,7 @@ if ! grep -Fq '!is_io && prefetchable && size == DVM_BLOCK_APERTURE_BYTES' <<<"$
     static_failures=$((static_failures + 1))
 fi
 if ! grep -Fq 'use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};' <<<"$network_ring_atomic_production" \
+    || ! grep -Fq 'publish_wait_arm(wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET))' <<<"$network_ring_atomic_production" \
     || ! grep -Fq ').load(Ordering::Acquire)' <<<"$network_ring_atomic_production" \
     || ! grep -Fq ').store(u32::from_le(value), Ordering::Release)' <<<"$network_ring_atomic_production" \
     || ! grep -Fq 'for index in 0..36' <<<"$network_ring_atomic_production" \
@@ -2133,9 +2135,9 @@ frame-source-lifecycle/FrameSourceLifecycle|kernel-compat|library_cache::tests::
 frame-source-lifecycle/FrameSourceLifecycle|kernel-compat|library_cache::tests::a_new_pager_lease_discards_objects_of_the_old_one
 frame-source-lifecycle/FrameSourceLifecycle|rustos-user-abi|syscall::frame_source::tests::supply_canonicality_is_exact_and_has_no_owner_or_charge_input
 frame-source-lifecycle/FrameSourceLifecycle|rustos-user-abi|syscall::frame_source::tests::retirement_and_epoch_query_carry_no_hidden_supply_authority
-pager-frame-grant-lifecycle/PagerFrameGrantLifecycle|kernel-mm|memory::frame_capability::tests::exact_binding_consumes_frame_grant_once
-pager-frame-grant-lifecycle/PagerFrameGrantLifecycle|kernel-mm|memory::frame_capability::tests::reused_slot_never_accepts_stale_frame_handle
-pager-frame-grant-lifecycle/PagerFrameGrantLifecycle|kernel-mm|memory::frame_capability::tests::rights_are_subset_checked_and_wx_is_never_published
+pager-frame-grant-lifecycle/PagerFrameGrantLifecycle|kernel-mm|memory::frame_capability::registry::tests::exact_binding_consumes_frame_grant_once
+pager-frame-grant-lifecycle/PagerFrameGrantLifecycle|kernel-mm|memory::frame_capability::registry::tests::reused_slot_never_accepts_stale_frame_handle
+pager-frame-grant-lifecycle/PagerFrameGrantLifecycle|kernel-mm|memory::frame_capability::registry::tests::rights_are_subset_checked_and_wx_is_never_published
 pager-fault-slot-lifecycle/PagerFaultSlotLifecycle|kernel-ps|multitask::pager_fault::tests::fault_slot_is_exact_and_consumed_once
 pager-fault-slot-lifecycle/PagerFaultSlotLifecycle|kernel-ps|multitask::scheduler::tests::pager_fault_handoff_requires_exact_waits_and_donates_after_worker_wake
 pager-fault-slot-lifecycle/PagerFaultSlotLifecycle|kernel-ps|multitask::pager_fault::tests::cancellation_wins_over_late_reply_claim
@@ -2854,7 +2856,7 @@ ui-main-loop-wakeup/UiMainLoopWakeup|wayclick|damage_tests::first_frame_marker_i
 ui-input-motion/UiInputMotion|uiserver|input_loop::tests::input_reader_batch_coalesces_relative_motion
 vfio-release-authorization/VfioReleaseAuthorization|rustos-driver-domain-host|tests::release_authorization_binds_artifacts_policy_and_complete_iommu_group
 product-boot/ProductBoot|vfsd|tests::executable_snapshot_marker_binds_source_and_mount_identity
-product-boot/ProductBoot|vfsd|tests::snapshot_worker_admission_is_single_slot_and_exact_owner
+product-boot/ProductBoot|vfsd|snapshot_signal::tests::snapshot_worker_admission_is_single_slot_and_exact_owner
 product-boot/ProductBoot|rootd|tests::core_readiness_budget_is_bounded_and_resets_only_on_readiness|host-test
 product-boot/ProductBoot|kernel-io-manager|input::dvm_ring::tests::policy_consumer_readiness_requires_transport_and_is_idempotent
 product-boot/ProductBoot|uiserver|gpu_runtime::tests::dvm_gpu_admission_waits_without_hiding_behind_software

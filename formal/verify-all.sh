@@ -154,6 +154,8 @@ else
         bash formal/run-implementation-mutations.sh --profile pr
 fi
 run_parallel_lane kani env FORMAL_PROOF_INDEX_ALREADY_PASSED=1 bash formal/run-kani.sh
+# Kani + loom + shuttle on the real Ring 3 / Ring 0 sources (formal/ring-proofs.tsv).
+run_parallel_lane ring-proofs bash formal/run-ring-proofs.sh
 run_parallel_lane verus env FORMAL_PROOF_INDEX_ALREADY_PASSED=1 bash formal/run-verus.sh
 # Reuse the declared-input approximation; nightly re-audits without caching.
 run_parallel_lane concurrency-triangle python3 formal/lane-cache.py run concurrency-triangle -- \

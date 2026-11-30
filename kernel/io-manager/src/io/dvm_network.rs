@@ -24,6 +24,7 @@ use driver_domain_protocol::{
     DVM_NET_SLOT_BYTES, DVM_NET_TX_WAIT_ARMED_OFFSET, DvmNetHeader, validate_dvm_ethernet_frame,
 };
 
+use crate::input::ingestion_waiter::IngestionWaiter;
 use crate::network::{PacketError, PacketTransportStatus};
 use crate::sync::{KernelWaitGuard, KernelWaitLock};
 
@@ -40,7 +41,7 @@ const SLOT_LEN_BYTES: usize = 4;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
-static RX_WAITER: AtomicU64 = AtomicU64::new(0);
+static RX_WAITER: IngestionWaiter = IngestionWaiter::new();
 static RX_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static RX_IRQ_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
 static STATE: KernelWaitLock<
@@ -263,7 +264,7 @@ pub(crate) fn try_install() -> bool {
 fn network_interrupt(_vector: u8) {
     // No locks, packet work, or peer-controlled addresses in IRQ context.
     RX_IRQ_COUNT.fetch_add(1, Ordering::Release);
-    let task = RX_WAITER.load(Ordering::Acquire);
+    let task = RX_WAITER.holder();
     if task != 0 {
         let _ = crate::multitask::wake_task(task);
     }
@@ -331,12 +332,13 @@ impl ReceiveWaiter {
         if state.notification.is_none() {
             return Err(PacketError::Unsupported);
         }
-        let previous = RX_WAITER.load(Ordering::Acquire);
-        if previous != 0 && crate::multitask::is_user_task_alive(previous) {
+        // The slot's compare-exchange claim (a dead predecessor is reclaimed by
+        // exact-value CAS) no longer relies on the STATE lock for exclusivity;
+        // the lock only keeps the aperture base valid for the arm reset.
+        if !RX_WAITER.arm(task, crate::multitask::is_user_task_alive) {
             return Err(PacketError::Busy);
         }
         wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET).store(0, Ordering::Release);
-        RX_WAITER.store(task, Ordering::Release);
         Ok(Self(task))
     }
 }
@@ -344,11 +346,10 @@ impl ReceiveWaiter {
 impl Drop for ReceiveWaiter {
     fn drop(&mut self) {
         let state = STATE.lock();
-        if RX_WAITER.load(Ordering::Acquire) == self.0 {
+        if RX_WAITER.disarm(self.0) {
             if let Some(state) = state.as_ref() {
                 wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET).store(0, Ordering::Release);
             }
-            RX_WAITER.store(0, Ordering::Release);
         }
     }
 }
@@ -375,9 +376,13 @@ pub(crate) fn wait_receive(timeout_ms: u64, authorize: impl Fn() -> bool) -> Res
         let state = STATE.lock();
         let state = state.as_ref().ok_or(PacketError::NoDevice)?;
         if arm {
-            wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET).store(1, Ordering::SeqCst);
+            super::doorbell_arm::publish_wait_arm(wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET));
         }
-        let available = read_u32(state.base, RX_PRODUCER_OFFSET).wrapping_sub(state.rx_consumer);
+        // ORDERING: Acquire observes published records; the arm helper's
+        // fence before this recheck pairs with the relay's fence before it
+        // consumes our arm. This holds even for a Release cursor store.
+        let producer = read_u32(state.base, RX_PRODUCER_OFFSET);
+        let available = producer.wrapping_sub(state.rx_consumer);
         if available > state.header.slot_count {
             return Err(PacketError::Invalid);
         }
@@ -680,7 +685,7 @@ fn read_u32(base: *const u8, offset: usize) -> u32 {
     // load provides the producer/consumer acquire edge without torn bytes.
     // SAFETY: the admitted aperture is page-aligned WB RAM mapped for the kernel
     // lifetime; fixed 4-byte aligned in-aperture offsets make the AtomicU32 view valid.
-    // ORDERING: Acquire is the SPSC consumer edge, pairing with the DVM's Release store.
+    // ORDERING: Acquire pairs with the producer's Release control-word store.
     unsafe { (&*base.add(offset).cast::<AtomicU32>()).load(Ordering::Acquire) }.to_le()
 }
 

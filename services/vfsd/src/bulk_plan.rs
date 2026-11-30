@@ -100,7 +100,7 @@ impl ChunkCursor {
     /// Records one claimed chunk as finished; returns whether it was the last.
     ///
     /// ORDERING: the AcqRel increment publishes this chunk's bytes (written by
-    /// the storaged reply copy) to whoever Acquires `done_word`.
+    /// the storaged reply copy) to whoever acquires the completion word.
     pub fn complete(&self, result: Result<(), i32>) -> bool {
         if let Err(errno) = result {
             let errno = if errno == 0 { EIO } else { errno };
@@ -111,13 +111,32 @@ impl ChunkCursor {
         self.done.fetch_add(1, Ordering::AcqRel) as usize + 1 == self.chunks
     }
 
+    /// Publishes a completion and wakes the owner only for the last chunk.
+    pub fn complete_and_wake(
+        &self,
+        result: Result<(), i32>,
+        wake: impl FnOnce(&AtomicU32),
+    ) {
+        if self.complete(result) {
+            wake(&self.done);
+        }
+    }
+
     pub fn finished(&self) -> bool {
         self.done.load(Ordering::Acquire) as usize >= self.chunks
     }
 
-    /// The completion word, for a futex wait by the job owner.
-    pub fn done_word(&self) -> &AtomicU32 {
-        &self.done
+    /// Waits for the last chunk to publish. Test and park on the same sample:
+    /// taking a second sample could park on the final value after its only wake.
+    pub fn wait_until_finished(&self, mut wait: impl FnMut(&AtomicU32, u32)) {
+        loop {
+            // ORDERING: Acquire observes the chunk writes published by complete.
+            let done = self.done.load(Ordering::Acquire);
+            if done as usize >= self.chunks {
+                return;
+            }
+            wait(&self.done, done);
+        }
     }
 }
 

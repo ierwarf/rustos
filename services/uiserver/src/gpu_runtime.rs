@@ -77,7 +77,8 @@ const GPU_PROVIDER_HEALTH_INTERVAL: Duration = Duration::from_millis(100);
 // and trip a 50 ms limit a few seconds after activation. A dead DVM is
 // reported by the kernel as ENODEV; this only catches a silent stall.
 const GPU_COMPLETION_TIMEOUT: Duration = Duration::from_millis(500);
-const GPU_COMPLETION_POLL: Duration = Duration::from_micros(100);
+// timing(hardware): frame-cadence re-query of an outstanding DVM completion (no completion edge).
+const GPU_COMPLETION_RECHECK: Duration = Duration::from_millis(16);
 const GPU_SLOW_SUBMIT_THRESHOLD: Duration = Duration::from_millis(8);
 const MAX_GPU_SLOW_SUBMIT_LOGS: usize = 24;
 const MAX_RECONSTRUCTION_DAMAGE_NUMERATOR: u64 = 1;
@@ -259,6 +260,40 @@ impl GpuCompositorRuntime {
         }
     }
 
+    /// Earliest instant at which `poll` has work that no event announces: the
+    /// provider health probe, the retirement of an outstanding frame, the first
+    /// frame's readiness deadline and, while recovering, the next probe. The
+    /// initialization worker wakes the loop itself, so a pending initialization
+    /// only needs its overall deadline.
+    pub(crate) fn next_poll_deadline(&self, now: Instant) -> Option<Instant> {
+        match self {
+            Self::SoftwareFallback => None,
+            Self::Waiting {
+                deadline,
+                next_probe,
+                initialization,
+            } => Some(if initialization.is_some() {
+                *deadline
+            } else {
+                (*next_probe).min(*deadline)
+            }),
+            Self::Active(compositor) => {
+                let mut next = compositor.next_health_probe;
+                if !compositor.pending.is_empty() {
+                    // timing(hardware): the DVM display exposes no completion
+                    // edge to uiserver (missing primitive: a completion wake on
+                    // the display fd), so an outstanding frame is re-queried at
+                    // the 16 ms frame cadence.
+                    next = next.min(now + GPU_COMPLETION_RECHECK);
+                }
+                if !compositor.active {
+                    next = next.min(compositor.activation_deadline);
+                }
+                Some(next)
+            }
+        }
+    }
+
     pub(crate) fn new(display_fd: RawFd, display: DisplayInfo) -> Result<Self, i32> {
         let now = Instant::now();
         match gpu_provider_admission(display) {
@@ -419,6 +454,9 @@ fn start_gpu_initialization(
                             "uiserver: GPU provider pending attempt={attempts}"
                         ));
                     }
+                    // timing(backoff): the DVM GPU provider publishes no availability edge
+                    // to uiserver; exponential (gpu_ready_retry_backoff, capped) and bounded
+                    // by GPU_READY_TIMEOUT, on a worker that never blocks the UI loop.
                     thread::sleep(gpu_ready_retry_backoff(attempts));
                 }
                 Ok(None) => break Err(ETIMEDOUT),
@@ -426,6 +464,7 @@ fn start_gpu_initialization(
             }
         };
         let _ = sender.send(result);
+        crate::input_loop::wake_main_loop();
     })
     .map_err(|_| EAGAIN)?;
     Ok(receiver)
@@ -671,7 +710,7 @@ impl GpuCompositor {
     ) -> Result<Option<GpuPresentStats>, i32> {
         let total_started = Instant::now();
         crate::note_present_step(crate::PRESENT_STEP_RETIRE);
-        while self.retire_oldest(false)? {}
+        while self.retire_oldest()? {}
         if !self.active && !self.pending.is_empty() {
             // The activation frame is in flight; submitting another full
             // snapshot would race it. `retire_oldest` above already reports
@@ -1336,7 +1375,7 @@ impl GpuCompositor {
             debug_line("uiserver: first GPU frame readiness timed out");
             return Err(ETIMEDOUT);
         }
-        while self.retire_oldest(false)? {}
+        while self.retire_oldest()? {}
         Ok(())
     }
 
@@ -1357,7 +1396,7 @@ impl GpuCompositor {
         })
     }
 
-    fn retire_oldest(&mut self, blocking: bool) -> Result<bool, i32> {
+    fn retire_oldest(&mut self) -> Result<bool, i32> {
         let Some(frame) = self.pending.first().copied() else {
             return Ok(false);
         };
@@ -1389,11 +1428,8 @@ impl GpuCompositor {
                     }
                     return Ok(true);
                 }
-                Err(EAGAIN) if !blocking && !timed_out => {
-                    return Ok(false);
-                }
                 Err(EAGAIN) if !timed_out => {
-                    thread::sleep(GPU_COMPLETION_POLL);
+                    return Ok(false);
                 }
                 // After activation a silent stall must NOT re-initialise: the
                 // DVM keeps `expected_submit`, the content epoch and the

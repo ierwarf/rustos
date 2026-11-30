@@ -34,26 +34,6 @@ pub(in crate::multitask::scheduler) enum RemoteWakeOutcome {
     Published { cpu: usize, notify: bool },
 }
 
-pub(super) const fn local_wake_owner_is_already_owned(state: RunOwnerState) -> bool {
-    matches!(
-        state,
-        RunOwnerState::Local
-            | RunOwnerState::RemoteQueued
-            | RunOwnerState::Running
-            | RunOwnerState::DirectHandoff
-    )
-}
-
-const fn remote_wake_owner_is_already_owned(state: RunOwnerState) -> bool {
-    matches!(
-        state,
-        RunOwnerState::Local
-            | RunOwnerState::RemoteQueued
-            | RunOwnerState::Running
-            | RunOwnerState::DirectHandoff
-    )
-}
-
 pub(in crate::multitask::scheduler) fn publish_local_wake(
     slot: usize,
     cpu: usize,
@@ -103,7 +83,7 @@ pub(in crate::multitask::scheduler) fn publish_direct_handoff(
         if owner.state.is_terminal() || owner.state == RunOwnerState::Dormant {
             return RemoteWakeOutcome::Rejected;
         }
-        if remote_wake_owner_is_already_owned(owner.state) {
+        if owner.state.wake_already_owned() {
             return RemoteWakeOutcome::AlreadyOwned { cpu: owner.cpu };
         }
         if owner.state == RunOwnerState::Paired {
@@ -214,7 +194,7 @@ pub(in crate::multitask::scheduler) fn publish_remote_wake(
         if owner.state.is_terminal() || owner.state == RunOwnerState::Dormant {
             return RemoteWakeOutcome::Rejected;
         }
-        if remote_wake_owner_is_already_owned(owner.state) {
+        if owner.state.wake_already_owned() {
             return RemoteWakeOutcome::AlreadyOwned { cpu: owner.cpu };
         }
         if owner.state == RunOwnerState::Paired {

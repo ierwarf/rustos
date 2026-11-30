@@ -17,6 +17,7 @@ pub(super) const KVM_SMP_QUALIFICATION_CONTRACT_PATH: &str =
 const KVM_SMP_QUALIFICATION_CONTRACT_MAX_BYTES: usize = 160;
 const MIN_WORK_UNITS: u32 = 1;
 const MAX_WORK_UNITS: u32 = SMP_QUALIFICATION_MAX_WORK_UNITS as u32;
+// timing(expiry): lower bound of the qualification contract's own deadline, not a wait
 const MIN_DEADLINE_MS: u32 = 100;
 const MAX_DEADLINE_MS: u32 = SMP_QUALIFICATION_MAX_DEADLINE_MS;
 const SMPQUAL_PACKAGE_ID: &str = "smpqual";

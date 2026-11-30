@@ -46,6 +46,7 @@ fn conservation_accepts_live_paired_partner_and_flags_orphaned_paired() {
     assert!(!paired.runnable);
 
     let ctrl = &PAIR_CONTROLS[CPU];
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.partner_slot_plus1.store(PARTNER as u64 + 1, Ordering::Release);
     ctrl.partner_owner_gen.store(paired.generation, Ordering::Release);
     ctrl.state
@@ -61,6 +62,7 @@ fn conservation_accepts_live_paired_partner_and_flags_orphaned_paired() {
     );
 
     // Clear descriptor while keeping owner word at Paired: custody gap must fire after threshold.
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.partner_slot_plus1.store(0, Ordering::Release);
     ctrl.partner_owner_gen.store(0, Ordering::Release);
     ctrl.state.store(PHASE_VACANT, Ordering::Release);
@@ -92,6 +94,7 @@ fn paired_custody_guards_wake_wait_and_redirects_wake_affinity_and_retire_to_bre
     let paired = runqueue::pair_claim(PARTNER, blocked, CPU).unwrap();
 
     let ctrl = &PAIR_CONTROLS[CPU];
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.partner_slot_plus1.store(PARTNER as u64 + 1, Ordering::Release);
     ctrl.partner_owner_gen.store(paired.generation, Ordering::Release);
     ctrl.state
@@ -114,6 +117,7 @@ fn paired_custody_guards_wake_wait_and_redirects_wake_affinity_and_retire_to_bre
         runqueue::publish_local_wake as fn(usize, usize, u32) -> RemoteWakeOutcome,
         runqueue::publish_remote_wake,
     ] {
+        // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
         ctrl.state
             .store(PairControl::pack(PHASE_LIVE, 0, 5), Ordering::Release);
         assert!(!break_requested(CPU));
@@ -121,6 +125,7 @@ fn paired_custody_guards_wake_wait_and_redirects_wake_affinity_and_retire_to_bre
             wake_fn(PARTNER, CPU, WEIGHT),
             RemoteWakeOutcome::Rejected
         ));
+        // ORDERING: single-threaded fixture read of the pair control word it just published.
         let word = ctrl.state.load(Ordering::Acquire);
         assert!(break_requested(CPU));
         assert_ne!(word & FLAG_WAKE_PARTNER, 0);
@@ -128,6 +133,7 @@ fn paired_custody_guards_wake_wait_and_redirects_wake_affinity_and_retire_to_bre
     }
 
     // 4. Affinity migration break requests set FLAG_BREAK_REQUESTED without FLAG_WAKE_PARTNER.
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.state
         .store(PairControl::pack(PHASE_LIVE, 0, 5), Ordering::Release);
     request_break_for_affinity(CPU, PARTNER, paired.generation);
@@ -136,6 +142,7 @@ fn paired_custody_guards_wake_wait_and_redirects_wake_affinity_and_retire_to_bre
     assert_eq!(word & FLAG_WAKE_PARTNER, 0);
 
     // 5. Waiting retire_unless_claim_in_flight defers withdrawal via ClaimInFlight and sets FLAG_BREAK_REQUESTED.
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.state
         .store(PairControl::pack(PHASE_LIVE, 0, 5), Ordering::Release);
     assert_eq!(
@@ -151,6 +158,7 @@ fn paired_custody_guards_wake_wait_and_redirects_wake_affinity_and_retire_to_bre
     });
     assert_eq!(dissolved.state, RunOwnerState::Blocked);
     assert_eq!(runqueue::wait::reason_snapshot(PARTNER), (RECEIVE, 0x4455));
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.partner_slot_plus1.store(0, Ordering::Release);
     ctrl.partner_owner_gen.store(0, Ordering::Release);
     ctrl.state.store(PHASE_VACANT, Ordering::Release);
@@ -216,12 +224,15 @@ fn reset_before_publication_clears_all_cpu_pair_descriptors() {
     runqueue::reset_before_publication();
 
     for cpu in 0..MAX_TRACKED_CPUS {
+        // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
         PAIR_CONTROLS[cpu]
             .partner_slot_plus1
             .store(10 + cpu as u64, Ordering::Release);
+        // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
         PAIR_CONTROLS[cpu]
             .partner_owner_gen
             .store(77, Ordering::Release);
+        // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
         PAIR_CONTROLS[cpu]
             .state
             .store(PairControl::pack(PHASE_PREPARING, FLAG_BREAK_REQUESTED, 9), Ordering::Release);
@@ -230,6 +241,7 @@ fn reset_before_publication_clears_all_cpu_pair_descriptors() {
     reset_before_publication();
 
     for cpu in 0..MAX_TRACKED_CPUS {
+        // ORDERING: single-threaded fixture read of the pair control word it just published.
         assert_eq!(current_phase(PAIR_CONTROLS[cpu].state.load(Ordering::Acquire)), PHASE_VACANT);
         assert_eq!(PAIR_CONTROLS[cpu].partner_slot_plus1.load(Ordering::Acquire), 0);
         assert_eq!(PAIR_CONTROLS[cpu].partner_owner_gen.load(Ordering::Acquire), 0);
@@ -251,20 +263,24 @@ fn breaking_phase_refuses_new_break_flags_so_concurrent_wakes_retry_until_dissol
     let paired = runqueue::pair_claim(PARTNER, blocked, CPU).unwrap();
 
     let ctrl = &PAIR_CONTROLS[CPU];
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.partner_slot_plus1.store(PARTNER as u64 + 1, Ordering::Release);
     ctrl.partner_owner_gen.store(paired.generation, Ordering::Release);
     ctrl.state.store(
         PairControl::pack(super::PHASE_BREAKING, FLAG_BREAK_REQUESTED, 3),
+        // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
         Ordering::Release,
     );
 
     assert!(!super::request_break_with_wake(CPU, PARTNER, paired.generation));
+    // ORDERING: single-threaded fixture read of the pair control word it just published.
     assert_eq!(ctrl.state.load(Ordering::Acquire) & FLAG_WAKE_PARTNER, 0);
 
     let dissolved = runqueue::wait::dissolve_paired_to_blocked(PARTNER, 1, 0x1122, || {
         runqueue::pair_break_blocked(PARTNER, paired).unwrap()
     });
     assert_eq!(dissolved.state, RunOwnerState::Blocked);
+    // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.partner_slot_plus1.store(0, Ordering::Release);
     ctrl.partner_owner_gen.store(0, Ordering::Release);
     ctrl.state.store(PHASE_VACANT, Ordering::Release);

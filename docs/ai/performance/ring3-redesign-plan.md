@@ -525,9 +525,28 @@ Examined and deliberately not converted:
   procd, vfsd), the loaderd capacity-busy retry, the pool-spawn wait, and the
   FAT admission retry while the block provider comes up.
 
-Still timer-driven: initd's 10 ms endpoint admission poll, storaged's 1 ms device
-poll and 50 ms receive back-off, the vfsd bulk helper park (1 ms) and idle wait
-(100 ms), and the heartbeat. The untagged count is 211 (was 221).
+### Fourth step: supervisor, storage and UI wait ownership
+
+- initd's child reaper publishes exits to a futex hub instead of 10 ms
+  `wait4(WNOHANG)` polling. Its 100 ms lease and 250 ms update reconciliation
+  still need a rootd change watch. Sessiond's pending launch waits on the
+  running-set digest until the launch deadline; the host ivshmem broker waits
+  on sockets and its shutdown event.
+- Vfsd parks FAT lock contenders and publishes worker-pool readiness. The
+  bulk owner now uses one completion sample for both the terminal test and
+  futex expected value. Storaged's idle read pump parks without a spare tick;
+  device readiness and exact ticket completion still need separate broker
+  predicates. Runtimed cleanup insertion wakes its session broker but exit
+  discovery still needs exact process-lifetime evidence.
+- Netd refund custody and uiserver background completions wake their owners.
+  Watchdog heartbeats, compositor pacing, and bounded failure backoffs remain
+  time-driven. Annotations for missing producer edges do not count as removals.
+
+Detailed retained waits and producer contracts: [supervisors](../polling-p1.md),
+[storage/runtime](../polling-p2.md), and [network/input/UI](../polling-p3.md).
+The refreshed timeout inventory has 113 untagged sites (211 after step three).
+That count is a source ratchet, not a claim that all remaining sites are polls
+or that all unnecessary polling has been eliminated.
 
 ## 7. Risks and open decisions
 

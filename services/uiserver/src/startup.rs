@@ -356,6 +356,20 @@ impl StartupMachine {
         expired
     }
 
+    /// Smallest total budget among dependencies that can still expire.
+    pub(crate) fn next_expiry(&self) -> Option<Duration> {
+        Dependency::ALL
+            .into_iter()
+            .filter(|dep| {
+                matches!(
+                    self.slots[dep.index()].state,
+                    DepState::Pending | DepState::Attempting { .. } | DepState::Backoff { .. }
+                )
+            })
+            .map(|dep| dep.policy().total_budget)
+            .min()
+    }
+
     pub(crate) fn readiness(&self) -> Readiness {
         let mut starting = false;
         let mut degraded = false;
@@ -477,7 +491,20 @@ impl Startup {
         let line = machine.report();
         drop(machine);
         self.publish(&line);
+        if matches!(next, Next::Exhausted { .. }) {
+            // The UI loop learns of a terminal failure from `poll_failure`;
+            // wake it instead of letting it find the failure on a timer.
+            crate::input_loop::wake_main_loop();
+        }
         next
+    }
+
+    /// Earliest instant at which a non-terminal dependency's total budget runs
+    /// out and `poll_failure` must run its lost-edge guard. `None` once every
+    /// dependency is terminal.
+    pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        let machine = self.lock();
+        machine.next_expiry().map(|at| self.epoch + at)
     }
 
     /// Run the expiry guard and return the typed failure, if any. Called from
@@ -534,6 +561,9 @@ impl Startup {
                     };
                 }
                 Err(errno) => match self.fail(dep, errno, retryable(errno)) {
+                    // timing(backoff): the dependency's own RetryPolicy (exponential, capped,
+                    // bounded by its total budget) spaces attempts at an endpoint with no
+                    // availability edge.
                     Next::RetryAfter(delay) => std::thread::sleep(delay),
                     Next::Exhausted { errno } => return Err(errno),
                 },
@@ -675,6 +705,19 @@ mod tests {
         assert!(machine
             .begin_attempt(Dependency::Display, secs(31))
             .is_none());
+    }
+
+    #[test]
+    fn next_expiry_is_the_smallest_budget_of_a_non_terminal_dependency() {
+        let mut machine = StartupMachine::new();
+        let first = machine.next_expiry().expect("pending dependencies can expire");
+        for dep in Dependency::ALL {
+            assert!(dep.policy().total_budget >= first);
+        }
+        for dep in Dependency::ALL {
+            machine.succeed(dep, Duration::ZERO);
+        }
+        assert_eq!(machine.next_expiry(), None, "terminal dependencies never expire");
     }
 
     #[test]

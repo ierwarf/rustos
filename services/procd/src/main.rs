@@ -1020,6 +1020,8 @@ mod pool {
             }
             // Every stack is owned: a retiring executor is between its idle
             // decision and `exit_releasing_stack`, a few instructions.
+            // timing(progress): bounded spin over a handful of instructions in
+            // another executor, not a wait on an external party.
             core::hint::spin_loop();
         }
         false

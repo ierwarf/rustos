@@ -770,6 +770,7 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
 mod tests {
     use super::*;
     use crate::tests::format_disk;
+    use crate::FnPark;
     use alloc::sync::Arc;
     use storage_core::file_io::{RangeError, ReadAt};
     use storage_core::MemBlockDevice;
@@ -1137,7 +1138,7 @@ mod tests {
         assert_eq!(vol.read_at("rw.txt", 0, &mut buf), Ok(4));
         assert_eq!(&buf[..4], b"abcd");
 
-        let ro = FatVolume::new_with_wait_and_mode(format_disk(512, 4096, 0x3333_4445), || {}, true)
+        let ro = FatVolume::new_with_park_and_mode(format_disk(512, 4096, 0x3333_4445), FnPark::SPIN, true)
             .unwrap();
         assert_eq!(ro.write_at("missing.txt", 0, b"x"), Err(FsError::ReadOnly));
         assert_eq!(ro.truncate("missing.txt", 0), Err(FsError::ReadOnly));

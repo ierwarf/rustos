@@ -900,6 +900,8 @@ fn demote_after_ui_bootstrap_reply() {
     }
     debug_line("loaderd: fatal post-ui scheduling demotion failed");
     let _ = syscall1(SYS_EXIT, 134);
+    // timing(terminal): the exit above did not take effect; park this thread
+    // forever rather than continue with a failed security demotion.
     loop {
         core::hint::spin_loop();
     }

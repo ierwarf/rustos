@@ -1,0 +1,35 @@
+# lane_mm registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	mm_lease_table	lane_mm	0	kani,loom,shuttle	kernel/compat/src/user/syscall/linux/mm_request_lease/table.rs	kernel-issued mm request lease table (open, apply, retire, drain, reclaim)
+rule	mm_lease_table	const LEASE_CHUNK_SHIFT: u32 = 6;	const LEASE_CHUNK_SHIFT: u32 = 1;
+rule	mm_lease_table	pub(crate) const MAX_LEASE_CHUNKS: usize = 4096;	pub(crate) const MAX_LEASE_CHUNKS: usize = 2;
+rule	mm_lease_table	pub(crate) const MAX_LEASES_PER_PID: usize = 256;	pub(crate) const MAX_LEASES_PER_PID: usize = 2;
+rule	mm_lease_table	pub(crate) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	mm_lease_table	[const { AtomicPtr::new(ptr::null_mut()) }; MAX_LEASE_CHUNKS]	core::array::from_fn(|_| AtomicPtr::new(ptr::null_mut()))
+proof	mm-lease-open	loom+shuttle	mm_lease_table	lease_open_issues_distinct_slots_and_publishes_identity	two racing openers (incl. chunk publication) get distinct slots/tickets; a live ticket's pid and generations are visible to its acquire
+proof	mm-lease-free-once	loom+shuttle	mm_lease_table	lease_close_and_reclaim_free_the_slot_exactly_once	owner close racing reclaim_dead retires the slot once: ticket dead afterwards, all slots reissuable once, none lost
+proof	mm-lease-apply-close	shuttle	mm_lease_table	lease_apply_never_outlives_close	an admitted effect finishes before close returns and a finished close admits none; appliers balanced
+proof	mm-lease-recycle	shuttle	mm_lease_table	lease_recycled_slot_never_crosses_incarnations	an old ticket on a recycled slot binds the old incarnation exactly or is refused NoRequest
+proof	mm-lease-pid-cap	shuttle	mm_lease_table	lease_pid_cap_never_over_admits_and_never_leaks_a_slot	three same-pid openers against a cap of two admit at most two and a refusal leaks no slot
+source	mm_grant_registry	lane_mm	0	kani,loom,shuttle	kernel/mm/src/memory/frame_capability/registry.rs	pager frame-grant table and wired fault-frame reserve
+rule	mm_grant_registry	pub const MAX_PAGER_FRAME_GRANTS: usize = 128;	pub const MAX_PAGER_FRAME_GRANTS: usize = 2;
+rule	mm_grant_registry	pub const MAX_PREALLOCATED_PAGER_FAULT_FRAMES: usize = 2048;	pub const MAX_PREALLOCATED_PAGER_FAULT_FRAMES: usize = 128;
+rule	mm_grant_registry	pub(crate) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	mm_grant_registry	[const { AtomicU64::new(0) }; MAX_PREALLOCATED_PAGER_FAULT_FRAMES]	core::array::from_fn(|_| AtomicU64::new(0))
+rule	mm_grant_registry	[const { AtomicU64::new(0) }; FAULT_FRAME_POOL_WORDS]	core::array::from_fn(|_| AtomicU64::new(0))
+rule	mm_grant_registry	[const { FrameGrantSlot::empty() }; MAX_PAGER_FRAME_GRANTS]	core::array::from_fn(|_| FrameGrantSlot::empty())
+proof	mm-grant-once	loom+shuttle	mm_grant_registry	grant_claim_is_exactly_once_and_publishers_never_share_a_slot	racing takers of one grant: exactly one claims it with its own frame; racing publisher gets a distinct slot and intact payload
+proof	mm-grant-stale	loom+shuttle	mm_grant_registry	grant_stale_handle_never_claims_a_republished_slot	an old handle on a republished slot never claims the new tenant (even under its binding) and the slot is claimed once
+proof	mm-pool-claim	loom+shuttle	mm_grant_registry	fault_reserve_hands_each_frame_to_exactly_one_claimant	two reservers and a producer: each frame goes to exactly one claimant, none lost or invented, census returns to 0
+proof	mm-pool-fill	loom+shuttle	mm_grant_registry	fault_reserve_never_observes_a_filling_pool	a reserve racing the boot fill sees a cold pool (Pressure) or a complete published frame
+proof	mm-pool-refill	shuttle	mm_grant_registry	fault_refill_request_survives_the_producer_pass	a low-water crossing's wake request is never lost to a concurrent producer pass
+proof	mm-pool-init	shuttle	mm_grant_registry	fault_pool_has_exactly_one_initializer	two racing initializers fill the pool exactly once
+source	mm_execution_refs	lane_mm	0	kani,loom,shuttle	kernel/mm/src/memory/address_space/execution_lifetime/refs.rs	address-space root reference/activation words and retirement queue
+proof	mm-exec-retire	loom+shuttle	mm_execution_refs	exec_pins_race_owner_drop_and_retire_exactly_once	pins racing the owner drop: nothing admitted after seal, the last release retires the node exactly once, fully closed
+proof	mm-exec-activation	loom+shuttle	mm_execution_refs	exec_activation_close_and_grants_never_overlap	activation close succeeds only with no live grant, no grant after a successful close, references balance
+proof	mm-exec-queue	loom+shuttle	mm_execution_refs	exec_queue_reclaims_each_node_exactly_once	producers racing two drain consumers: every node reclaimed exactly once, none double-freed
+proof	mm-lease-model	exhaustive	mm_lease_table	lease_table_agrees_with_its_sequential_model_on_every_short_history	all 10^6 op histories (open/close/apply/end) match the model: slot and ticket uniqueness, both open limits, refusal kinds, applier balance
+proof	mm-grant-model	exhaustive	mm_grant_registry	grant_table_agrees_with_its_sequential_model_on_every_short_history	all 13^5 publish/take histories match the model: W+X and empty rights never publish, one claim per handle under its own binding and rights subset
+proof	mm-exec-words	kani	mm_execution_refs	exec_state_word_never_carries_into_closed_and_admits_only_while_open	acquire admits exactly while open and below saturation, release/seal never disturb CLOSED, for every state word
+proof	mm-exec-activation-words	kani	mm_execution_refs	exec_activation_is_all_or_nothing	a refused grant leaves no residue, an activation close is all-or-nothing, for every pair of words
+proof	mm-grant-codec	kani	mm_grant_registry	grant_handle_codec_is_an_exact_inverse	encode succeeds exactly for representable (index, generation), decode inverts it and accepts nothing non-canonical
+proof	mm-grant-word	kani	mm_grant_registry	grant_slot_word_keeps_generation_and_state_apart	generation and state never alias in the slot word up to the 48-bit generation maximum

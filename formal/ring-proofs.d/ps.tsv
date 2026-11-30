@@ -1,0 +1,58 @@
+# lane_ps registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	ps_slot_dir	lane_ps	0	kani,loom,shuttle	kernel/ps/src/multitask/slot_dir.rs	grow-only chunk directory (AtomicDir)
+source	ps_child_waiter_table	lane_ps	0	kani,loom,shuttle	kernel/ps/src/multitask/child_waiter_table.rs	wait4 parked-parent wake table
+source	ps_kick_slot	lane_ps	0	loom,shuttle	kernel/ps/src/multitask/kick_slot.rs	housekeeping kick flag and wake target
+source	ps_request_word	lane_ps	0	kani,loom,shuttle	kernel/ps/src/multitask/request_word.rs	per-CPU reschedule request pending edge and sequence
+source	ps_vfork_table	lane_ps	0	kani,loom,shuttle	kernel/ps/src/multitask/vfork_table.rs	vfork completion records with generation-tagged state word
+source	ps_task_id	lane_ps	0	kani,loom,shuttle	kernel/ps/src/multitask/task_id.rs	monotonic never-recycled task id counter
+source	ps_irq_pool	lane_ps	0	loom,shuttle	kernel/ps/src/multitask/irq_pool.rs	IRQ-safe slab block pool with tagged lock-free freelist
+rule	ps_child_waiter_table	pub(super) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	ps_child_waiter_table	pub(super)	pub(crate)
+rule	ps_kick_slot	pub(super)	pub(crate)
+rule	ps_request_word	pub(super) struct RequestWord(AtomicU64);	pub(crate) struct RequestWord(pub(crate) AtomicU64);
+rule	ps_request_word	pub(super)	pub(crate)
+rule	ps_vfork_table	pub(super) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	ps_vfork_table	pub(super)	pub(crate)
+rule	ps_irq_pool	pub(in crate::multitask)	pub(crate)
+rule	ps_irq_pool	const SLAB_DIR_CHUNKS: usize = 1024;	const SLAB_DIR_CHUNKS: usize = 2;
+rule	ps_irq_pool	const SLAB_DIR_CHUNK_LEN: usize = 64;	const SLAB_DIR_CHUNK_LEN: usize = 2;
+rule	ps_slot_dir	[const { AtomicPtr::new(ptr::null_mut()) }; D]	core::array::from_fn(|_| AtomicPtr::new(ptr::null_mut()))
+rule	ps_child_waiter_table	[const { Slot::new() }; N]	core::array::from_fn(|_| Slot::new())
+rule	ps_task_id	pub(super) static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(0);	
+rule	ps_task_id	allocate_task_id_from(&NEXT_TASK_ID)	allocate_task_id_from(&AtomicU64::new(0))
+rule	ps_task_id	pub(super)	pub(crate)
+rule	ps_irq_pool	    fn pop_free(&self)	    pub(crate) fn pop_free(&self)
+rule	ps_irq_pool	    fn push_free(&self	    pub(crate) fn push_free(&self
+rule	ps_irq_pool	    fn alloc_node(&self)	    pub(crate) fn alloc_node(&self)
+rule	ps_vfork_table	use super::slot_dir::AtomicDir;	use super::ps_slot_dir::AtomicDir;
+rule	ps_irq_pool	use super::slot_dir::AtomicDir;	use super::ps_slot_dir::AtomicDir;
+
+rule	ps_slot_dir	pub(crate) const fn new() -> Self {	pub(crate) fn new() -> Self {
+
+proof	ps-child-waiter-dekker	loom+shuttle	ps_child_waiter_table	child_waiter_registered_then_recheck_never_misses_a_wake	a waiter that registered and then re-checked without seeing the publication is woken by the producer; fails under loom with the fences removed
+proof	ps-child-waiter-slot-reuse	loom+shuttle	ps_child_waiter_table	child_waiter_slot_reuse_never_wakes_an_unregistered_task	a slot reused with a stale parent only wakes tasks that registered; entries never leak
+proof	ps-child-waiter-capacity	loom+shuttle	ps_child_waiter_table	child_waiter_last_slot_goes_to_exactly_one_registrant	two registrants of the last slot never both hold it; the slot is reusable after unregister
+proof	ps-kick-visibility	loom+shuttle	ps_kick_slot	kick_slot_consumer_that_took_the_kick_sees_every_suppressed_producer	a consumer that cleared the kick sees the work of every producer whose arm was suppressed; others re-armed the flag
+proof	ps-kick-no-lost-wake	loom+shuttle	ps_kick_slot	kick_slot_consumer_is_never_left_asleep_with_work_pending	the nap loop is never parked with a kick pending (a lost wake is a deadlock)
+proof	ps-request-word-race	loom+shuttle	ps_request_word	request_word_claims_cover_every_publication_exactly_once	racing publishers and a claimer: claims increase, each pending edge is claimed once, the final claim covers every publication
+proof	ps-request-word-step	kani	ps_request_word	request_word_publish_then_claim_returns_the_published_sequence	from any word publish gives sequence+1 pending and the claim returns it
+proof	ps-request-word-idle-claim	kani	ps_request_word	request_word_claim_without_an_edge_changes_nothing	claiming a non-pending word returns None and changes nothing
+proof	ps-request-word-wrap	kani	ps_request_word	request_word_refuses_to_wrap_the_sequence	publishing at the maximum sequence panics instead of wrapping into the pending bit
+proof	ps-request-word-model	exhaustive	ps_request_word	request_word_matches_the_abstract_edge_counter_for_every_op_sequence	every publish/claim sequence up to 12 steps equals the abstract edge counter
+proof	ps-vfork-lost-wake	loom+shuttle	ps_vfork_table	vfork_parent_never_sleeps_through_the_completion	arm, re-check, park against a concurrent completion never loses the wake; the record is consumed once
+proof	ps-vfork-stale-completion	loom+shuttle	ps_vfork_table	vfork_late_completion_never_marks_a_reused_slot_done	a delayed completion of a cancelled child cannot mark the reused slot DONE
+proof	ps-vfork-slot-reuse	shuttle	ps_vfork_table	vfork_two_parents_reusing_slots_keep_their_records_apart	two parents and a completer over two reused slots: records are consumed only after their own completion and never mix
+proof	ps-vfork-state-word	kani	ps_vfork_table	vfork_state_word_distinguishes_every_generation_and_tag	the state word is injective in (generation, tag), so a stale CAS never matches
+proof	ps-vfork-state-roundtrip	exhaustive	ps_vfork_table	vfork_state_word_round_trips_generation_and_tag	state word encode/decode round trip and tag masking
+proof	ps-vfork-model	exhaustive	ps_vfork_table	vfork_table_matches_the_abstract_record_set_for_every_op_sequence	every begin/complete/take/cancel sequence up to 5 steps over a full table matches the abstract record set, wakes and orphan sweep included
+proof	ps-vfork-reserved	exhaustive	ps_vfork_table	vfork_table_refuses_reserved_and_zero_identities	zero and reserved identities are refused without allocating
+proof	ps-slot-dir-publish	loom+shuttle	ps_slot_dir	slot_dir_racing_ensure_publishes_one_chunk_and_frees_the_loser	racing ensure publishes one chunk, the loser frees only its own, readers see initialized elements
+proof	ps-slot-dir-index	exhaustive	ps_slot_dir	slot_dir_answers_exactly_for_published_chunks	for every subset of published chunks get/capacity/contiguity answer exactly and the ceiling is enforced
+proof	ps-irq-pool-queues	loom+shuttle	ps_irq_pool	slab_pool_never_hands_one_node_to_two_queues	two queues cycling blocks through one pool never share a node and the freelist ends with every node once
+proof	ps-irq-pool-aba	shuttle	ps_irq_pool	slab_pool_freelist_has_no_aba_under_three_threads	three threads popping and pushing the tagged freelist never own a node twice
+proof	ps-task-id-race	loom+shuttle	ps_task_id	task_id_allocation_is_unique_and_refuses_at_exhaustion	racing allocators get distinct ids and the exhausted counter refuses without wrapping
+proof	ps-task-id-step	kani	ps_task_id	task_id_allocation_advances_by_one_and_refuses_instead_of_wrapping	from any counter value an id is the old value, the counter advances by one, and u64::MAX refuses
+proof	ps-task-id-model	exhaustive	ps_task_id	task_id_counter_issues_in_order_and_never_wraps	ids are issued in order and the counter never wraps near the boundary
+source	ps_process_state_word	lane_ps	0	loom,shuttle	kernel/ps/src/multitask/process_state_word.rs	ProcessStateLock word and waiter count (lost-wake pair)
+rule	ps_process_state_word	pub(super)	pub(crate)
+proof	ps-state-lock-lost-wake	shuttle	ps_process_state_word	state_lock_blocker_is_never_stranded_by_a_racing_unlock	a blocker that registered, published and failed its CAS is woken by a racing release (SeqCst store-buffering pair); the acquire/release version deadlocks under loom

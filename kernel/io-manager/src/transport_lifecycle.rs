@@ -62,13 +62,25 @@ impl TransportLifecycle {
     }
 
     pub(crate) fn activate_begin(&self, epoch: u64) -> Option<ActivationToken<'_>> {
-        if epoch == 0 || epoch > MAX_EPOCH || self.in_flight.load(Ordering::Acquire) != 0 {
+        if epoch == 0 || epoch > MAX_EPOCH {
             return None;
         }
         loop {
+            // ORDERING: acquire the state before classifying any reference
+            // counted after the earlier drain finished.
             let current = self.state_epoch.load(Ordering::Acquire);
             let state = TransportState::from_word(current);
             let current_epoch = unpack_epoch(current);
+            // A Revoked word proves the preceding epoch had no admitted
+            // claims when it retired. A speculative increment delayed past
+            // that proof cannot pass its recheck against a newer epoch.
+            // ORDERING: otherwise retain the in-flight check, in particular
+            // for a reactivation that deliberately retains the same epoch.
+            if !(state == TransportState::Revoked && epoch > current_epoch)
+                && self.in_flight.load(Ordering::Acquire) != 0
+            {
+                return None;
+            }
             if state == TransportState::Active && current_epoch == epoch {
                 return Some(ActivationToken {
                     lifecycle: self,
@@ -80,11 +92,13 @@ impl TransportLifecycle {
                 return None;
             }
             let activating = pack(epoch, TransportState::Activating);
+            // ORDERING: SeqCst: activation is the other side of the
+            // revoke/reset store-buffering pair with `request_drain`.
             match self.state_epoch.compare_exchange_weak(
                 current,
                 activating,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => {
                     return Some(ActivationToken {
@@ -111,12 +125,17 @@ impl TransportLifecycle {
         if self.state_epoch.load(Ordering::Acquire) != expected {
             return None;
         }
+        // ORDERING: store-buffering with `finish_drain`. This side stores
+        // `in_flight` then loads the state; the revoker stores the state then
+        // loads `in_flight`. Acquire/Release alone lets both read the old value
+        // (claim admitted while the drain finishes), so the four accesses are
+        // SeqCst. On x86 this is the same locked instruction and a plain load.
         self.in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 current.checked_add(1)
             })
             .ok()?;
-        if self.state_epoch.load(Ordering::Acquire) != expected {
+        if self.state_epoch.load(Ordering::SeqCst) != expected {
             self.release_claim();
             return None;
         }
@@ -136,15 +155,19 @@ impl TransportLifecycle {
             .checked_add(1)
             .expect("transport lifecycle revoke sequence wrapped");
         loop {
-            let current = self.state_epoch.load(Ordering::Acquire);
+            // ORDERING: SeqCst: the first read of the revoke/reset store-buffering
+            // pair; the revoker's flag store must precede it in the total order
+            // (see `try_claim`).
+            let current = self.state_epoch.load(Ordering::SeqCst);
             let state = TransportState::from_word(current);
             if !matches!(state, TransportState::Active | TransportState::Activating) {
                 break;
             }
             let draining = pack(unpack_epoch(current), TransportState::Draining);
+            // ORDERING: SeqCst pairs with `try_claim`'s re-check (see there).
             if self
                 .state_epoch
-                .compare_exchange_weak(current, draining, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(current, draining, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
                 break;
@@ -160,7 +183,8 @@ impl TransportLifecycle {
         if state != TransportState::Draining {
             return None;
         }
-        if self.in_flight.load(Ordering::Acquire) != 0 {
+        // ORDERING: SeqCst pairs with `try_claim`'s re-check (see there).
+        if self.in_flight.load(Ordering::SeqCst) != 0 {
             return None;
         }
         let epoch = unpack_epoch(current);
@@ -177,6 +201,12 @@ impl TransportLifecycle {
 
     pub(crate) fn epoch(&self) -> u64 {
         unpack_epoch(self.state_epoch.load(Ordering::Acquire))
+    }
+
+    /// A drain reached its terminal state, not merely closed admission.
+    pub(crate) fn is_revoked(&self) -> bool {
+        // ORDERING: acquire the finished drain's state publication.
+        TransportState::from_word(self.state_epoch.load(Ordering::Acquire)) == TransportState::Revoked
     }
 
     pub(crate) fn in_flight(&self) -> u32 {
@@ -204,14 +234,15 @@ impl ActivationToken<'_> {
             return true;
         }
         let epoch = unpack_epoch(self.activating_word);
+        // ORDERING: SeqCst commit, in the same total order as `request_drain`.
         if self
             .lifecycle
             .state_epoch
             .compare_exchange(
                 self.activating_word,
                 pack(epoch, TransportState::Active),
-                Ordering::Release,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             )
             .is_ok()
         {
@@ -287,6 +318,25 @@ mod tests {
         assert_eq!(lifecycle.finish_drain(), None);
         assert!(lifecycle.activate(8));
         assert_eq!(lifecycle.epoch(), 8);
+    }
+
+    #[test]
+    fn retired_epoch_speculation_cannot_block_a_newer_activation() {
+        let lifecycle = TransportLifecycle::detached();
+        assert!(lifecycle.activate(7));
+        lifecycle.request_drain();
+        assert_eq!(lifecycle.finish_drain(), Some(7));
+
+        // A delayed reader saw Active(7) before the drain and has performed
+        // its tentative increment but not yet rechecked the state word.
+        // ORDERING: emulate the SeqCst increment in try_claim.
+        lifecycle.in_flight.fetch_add(1, Ordering::SeqCst);
+        assert!(lifecycle.is_revoked());
+        assert!(!lifecycle.activate(7), "same-epoch reactivation still waits");
+        assert!(lifecycle.activate(8), "speculation cannot use the new epoch");
+        assert!(lifecycle.try_claim(7).is_none());
+        lifecycle.release_claim();
+        assert!(lifecycle.try_claim(8).is_some());
     }
 
     #[test]

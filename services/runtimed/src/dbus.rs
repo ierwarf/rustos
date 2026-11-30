@@ -1626,6 +1626,7 @@ fn run_broker_loop(wake_read: OwnedFd, registry: &'static Mutex<BrokerRegistry>)
             if err.kind() == ErrorKind::Interrupted {
                 continue;
             }
+            // timing(backoff): the wait is `poll(-1)`; this only spaces retries after the syscall itself failed so a persistent fault cannot spin
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }

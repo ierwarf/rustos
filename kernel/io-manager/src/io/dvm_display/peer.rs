@@ -177,9 +177,11 @@ pub(super) fn drain_dvm_control() {
 }
 
 pub(super) fn revoke_transport(reason: &str, sequence: u64) {
-    // ORDERING: Release revocation becomes visible before drain/reset work and
-    // every peer-ready or acknowledgement field is cleared.
-    TRANSPORT_REVOKED.store(true, Ordering::Release);
+    // ORDERING: SeqCst revocation precedes the drain request and the reset
+    // service's reads of it in one total order (store-buffering with the epoch
+    // reset's lifecycle activation and `TRANSPORT_REVOKED` recheck), and is
+    // visible before every peer-ready or acknowledgement field is cleared.
+    TRANSPORT_REVOKED.store(true, Ordering::SeqCst);
     GPU_LIFECYCLE.request_drain();
     GPU_EPOCH_RESET_PENDING.store(true, Ordering::Release);
     // ORDERING: revocation clears submit flags, peer readiness and the expected invitation with Release after the
@@ -216,6 +218,11 @@ fn service_gpu_epoch_reset_locked() -> bool {
             return true;
         }
         let Some(retired_epoch) = GPU_LIFECYCLE.finish_drain() else {
+            // ORDERING: revocation may publish a redundant request after a
+            // previous turn finished the terminal drain. Do not re-arm it.
+            if TRANSPORT_REVOKED.load(Ordering::SeqCst) && GPU_LIFECYCLE.is_revoked() {
+                return true;
+            }
             // ORDERING: claims are still in flight (or lifecycle not yet Draining);
             // restore the pending bit so a later turn retries once quiescent.
             GPU_EPOCH_RESET_PENDING.store(true, Ordering::Release);
@@ -227,29 +234,35 @@ fn service_gpu_epoch_reset_locked() -> bool {
             .and_then(|epoch| u32::try_from(epoch).ok())
             .filter(|epoch| *epoch != 0)
         else {
-            // ORDERING: epoch exhaustion publishes permanent revoke; the pending
-            // reset bit was already claimed above.
-            TRANSPORT_REVOKED.store(true, Ordering::Release);
+            // ORDERING: epoch exhaustion publishes permanent revoke (SeqCst, same
+            // total order as `revoke_transport`); the pending reset bit was
+            // already claimed above.
+            TRANSPORT_REVOKED.store(true, Ordering::SeqCst);
             return false;
         };
         // ORDERING: Release publishes the new epoch before shared invitation and
         // reset-complete publication can make the replacement usable.
         GPU_CONTEXT_EPOCH.store(next_epoch, Ordering::Release);
         write_u32(DVM_GPU_ATLAS_CONTEXT_EPOCH_OFFSET, next_epoch);
-        // ORDERING: Acquire prevents reactivation after a concurrent permanent
-        // revoke publication.
-        if TRANSPORT_REVOKED.load(Ordering::Acquire) {
+        // ORDERING: SeqCst prevents reactivation after a concurrent permanent
+        // revoke publication (store-buffering with `revoke_transport`).
+        if TRANSPORT_REVOKED.load(Ordering::SeqCst) {
             return true;
         }
-        assert!(
-            GPU_LIFECYCLE.activate(u64::from(next_epoch)),
-            "gui-dvm lifecycle failed to activate replacement epoch"
-        );
-        if TRANSPORT_REVOKED.load(Ordering::Acquire) {
+        // A `revoke_transport` drain request landing between activation begin
+        // and commit makes the activation fail closed; that revoke has set the
+        // reset-pending bit, so the next loop turn finishes its drain.
+        if !GPU_LIFECYCLE.activate(u64::from(next_epoch)) {
+            continue;
+        }
+        // ORDERING: SeqCst, second half of the revoke/activate pair.
+        if TRANSPORT_REVOKED.load(Ordering::SeqCst) {
             GPU_LIFECYCLE.request_drain();
-            let _ = GPU_LIFECYCLE.finish_drain();
-            let _ = GPU_EPOCH_RESET_PENDING.swap(false, Ordering::AcqRel);
-            return true;
+            // ORDERING: hand the replacement drain back to the same loop.
+            // A claim can already own this epoch; retain pending until its
+            // release allows finish_drain to retire and scrub the slots.
+            GPU_EPOCH_RESET_PENDING.store(true, Ordering::Release);
+            continue;
         }
         if GPU_EPOCH_RESET_PENDING.load(Ordering::Acquire) {
             GPU_LIFECYCLE.request_drain();
@@ -271,14 +284,13 @@ fn service_gpu_epoch_reset_locked() -> bool {
     }
 }
 
-pub(super) fn reset_gpu_slots() {
-    assert_eq!(
-        GPU_LIFECYCLE.in_flight(),
-        0,
-        "gui-dvm reset attempted with in-flight transport claims"
-    );
+fn reset_gpu_slots() {
+    // Only the serialized reset after the successful drain calls this. The
+    // counter may already include a speculative increment that will fail its
+    // epoch recheck; it is not evidence of a live operation in this state.
+    debug_assert!(GPU_LIFECYCLE.is_revoked());
     for slot in 0..GPU_SLOT_STATE.len() {
-        // ORDERING: runs only with no in-flight claim (asserted above). Capability words are cleared, then the Release FREE
+        // ORDERING: no admitted claim since the drain closed the epoch. Capability words are cleared, then the Release FREE
         // store at the end pairs with the next submitter's AcqRel claim CAS on FREE.
         GPU_SLOT_GENERATION[slot].store(0, Ordering::Release);
         GPU_SLOT_SEQUENCE[slot].store(0, Ordering::Release);
@@ -339,8 +351,8 @@ pub(super) fn signal_gui_dvm(generation: u64) {
 }
 
 pub(super) fn reinvite_newest_ready_slot() {
-    // ORDERING: Acquire loads pair with the Release stores of PEER_READY and TRANSPORT_REVOKED; a ready or revoked transport is not re-invited.
-    if GUI_DVM_PEER_READY.load(Ordering::Acquire) || TRANSPORT_REVOKED.load(Ordering::Acquire) {
+    // ORDERING: the PEER_READY Acquire load pairs with its Release store; the SeqCst TRANSPORT_REVOKED load pairs with the SeqCst revoke store; a ready or revoked transport is not re-invited.
+    if GUI_DVM_PEER_READY.load(Ordering::Acquire) || TRANSPORT_REVOKED.load(Ordering::SeqCst) {
         return;
     }
     let mut newest = 0_u64;

@@ -14,11 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{
-    Arc,
-    mpsc::{self, Receiver, SyncSender, TryRecvError},
-};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,7 +25,40 @@ const IVSHMEM_SHARED_MEMORY_MESSAGE: i64 = -1;
 const IVSHMEM_GUI_VECTOR_COUNT: usize = 2;
 const IVSHMEM_INPUT_VECTOR_COUNT: usize = 1;
 const IVSHMEM_PEER_COUNT: usize = 2;
-const POLL_TIMEOUT_MS: i32 = 100;
+// Give disconnect and shutdown readiness a turn even if accepts stay ready.
+const IVSHMEM_ACCEPT_BUDGET: usize = 16;
+
+/// The number of connected peers, published by the broker thread and awaited
+/// by launch code. A waiter parks on the condvar and is woken by the broker's
+/// publish; the count is read under the same lock the broker publishes under,
+/// so a change cannot land between a waiter's check and its sleep.
+#[derive(Default)]
+struct PeerCount {
+    count: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl PeerCount {
+    fn publish(&self, count: usize) {
+        *self.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = count;
+        self.changed.notify_all();
+    }
+
+    /// Waits until `accept(count)` holds. `Err` carries the last count seen
+    /// when `timeout` elapsed first.
+    fn wait_until(
+        &self,
+        timeout: Duration,
+        accept: impl Fn(usize) -> bool,
+    ) -> std::result::Result<(), usize> {
+        let guard = self.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |count| !accept(*count))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if accept(*guard) { Ok(()) } else { Err(*guard) }
+    }
+}
 
 #[repr(align(8))]
 struct AncillaryBuffer([u8; 32]);
@@ -37,8 +66,9 @@ struct AncillaryBuffer([u8; 32]);
 /// Owns the private server for one fixed, launch-local two-peer topology.
 pub struct IvshmemDoorbellServer {
     socket_path: PathBuf,
-    shutdown: SyncSender<()>,
-    peer_count: Arc<AtomicUsize>,
+    /// Writing it wakes the broker thread out of its `poll` so it returns.
+    shutdown: OwnedFd,
+    peer_count: Arc<PeerCount>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
@@ -84,8 +114,11 @@ impl IvshmemDoorbellServer {
         let shared_memory = shared_memory
             .try_clone()
             .context("duplicate ivshmem shared-memory backing file")?;
-        let (shutdown, shutdown_rx) = mpsc::sync_channel(1);
-        let peer_count = Arc::new(AtomicUsize::new(0));
+        let shutdown = create_eventfd()?;
+        let shutdown_rx = shutdown
+            .try_clone()
+            .context("duplicate ivshmem shutdown eventfd")?;
+        let peer_count = Arc::new(PeerCount::default());
         let worker_peer_count = Arc::clone(&peer_count);
         let socket_path = socket_path.to_path_buf();
         let worker = thread::Builder::new()
@@ -112,22 +145,15 @@ impl IvshmemDoorbellServer {
     /// server protocol carries no client identity, so launch order must be
     /// made observable rather than inferred from scheduler timing.
     pub fn wait_for_peer_count(&self, expected: usize, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| anyhow!("ivshmem peer wait deadline overflow"))?;
-        loop {
-            if self.peer_count.load(Ordering::Acquire) >= expected {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                bail!(
+        self.peer_count
+            .wait_until(timeout, |count| count >= expected)
+            .map_err(|_| {
+                anyhow!(
                     "ivshmem peer {} did not connect within {:?}; refusing GUI-DVM launch",
                     expected,
                     timeout
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+                )
+            })
     }
 
     /// Wait until disconnect processing and any replacement handshake reach
@@ -135,29 +161,30 @@ impl IvshmemDoorbellServer {
     /// assigning a vacant identity; an `>=` check could admit a stale count
     /// while the broker is still reaping the predecessor socket.
     pub fn wait_for_exact_peer_count(&self, expected: usize, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| anyhow!("ivshmem exact peer wait deadline overflow"))?;
-        loop {
-            let observed = self.peer_count.load(Ordering::Acquire);
-            if observed == expected {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                bail!(
+        self.peer_count
+            .wait_until(timeout, |count| count == expected)
+            .map_err(|observed| {
+                anyhow!(
                     "ivshmem exact peer population remained {observed}, expected {expected}, \
                      after {:?}",
                     timeout
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+                )
+            })
     }
 }
 
 impl Drop for IvshmemDoorbellServer {
     fn drop(&mut self) {
-        let _ = self.shutdown.try_send(());
+        let one = 1_u64.to_ne_bytes();
+        loop {
+            // SAFETY: `shutdown` is a live eventfd and `one` is 8 readable bytes.
+            let written = unsafe { libc::write(self.shutdown.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+            // An interrupted write leaves the broker asleep; retry it. An
+            // already saturated eventfd is already readable by the broker.
+            if written >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -178,8 +205,8 @@ struct Peer {
 fn serve(
     listener: UnixListener,
     shared_memory: File,
-    shutdown: Receiver<()>,
-    peer_count: Arc<AtomicUsize>,
+    shutdown: OwnedFd,
+    peer_count: Arc<PeerCount>,
     vector_count: usize,
 ) -> Result<()> {
     // LIFECYCLE: slots are fixed peer identities, not connection order.
@@ -190,9 +217,35 @@ fn serve(
         .map(|_| None)
         .collect::<Vec<Option<Peer>>>();
     loop {
-        match shutdown.try_recv() {
-            Ok(()) | Err(TryRecvError::Disconnected) => return Ok(()),
-            Err(TryRecvError::Empty) => {}
+        // The broker has exactly three event sources: a new connection, a
+        // connected peer hanging up (or sending), and shutdown. It parks in
+        // `poll` on all of them with no timeout; none of them is a timer.
+        let mut fds = Vec::with_capacity(2 + IVSHMEM_PEER_COUNT);
+        fds.push(poll_entry(shutdown.as_raw_fd()));
+        fds.push(poll_entry(listener.as_raw_fd()));
+        let peer_slots = peers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, peer)| {
+                peer.as_ref()
+                    .and_then(|peer| peer.stream.as_ref())
+                    .map(|stream| (index, stream.as_raw_fd()))
+            })
+            .collect::<Vec<_>>();
+        fds.extend(peer_slots.iter().map(|(_, fd)| poll_entry(*fd)));
+        loop {
+            // SAFETY: `fds` is a live, correctly sized array of pollfd entries.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if ready >= 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error).context("poll ivshmem doorbell sources");
+            }
+        }
+        if fds[0].revents != 0 {
+            return Ok(());
         }
         reap_disconnected_peers(&mut peers, &peer_count)?;
         accept_ready_peers(
@@ -202,18 +255,21 @@ fn serve(
             &peer_count,
             vector_count,
         )?;
-        thread::sleep(Duration::from_millis(POLL_TIMEOUT_MS as u64));
     }
+}
+
+fn poll_entry(fd: RawFd) -> libc::pollfd {
+    libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
 }
 
 fn accept_ready_peers(
     listener: &UnixListener,
     shared_memory: &File,
     peers: &mut [Option<Peer>],
-    peer_count: &AtomicUsize,
+    peer_count: &PeerCount,
     vector_count: usize,
 ) -> Result<()> {
-    loop {
+    for _ in 0..IVSHMEM_ACCEPT_BUDGET {
         match listener.accept() {
             Ok((stream, _)) => {
                 let Some(id_index) = peers.iter().position(|peer| {
@@ -232,13 +288,12 @@ fn accept_ready_peers(
                         peer.stream = None;
                     }
                 }
-                peer_count.store(
+                peer_count.publish(
                     peers
                         .iter()
                         .flatten()
                         .filter(|peer| peer.stream.is_some())
                         .count(),
-                    Ordering::Release,
                 );
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -254,6 +309,7 @@ fn accept_ready_peers(
             Err(error) => return Err(error).context("accept ivshmem doorbell client"),
         }
     }
+    Ok(())
 }
 
 fn admit_peer(
@@ -333,7 +389,7 @@ fn admit_peer(
     Ok(())
 }
 
-fn reap_disconnected_peers(peers: &mut [Option<Peer>], peer_count: &AtomicUsize) -> Result<()> {
+fn reap_disconnected_peers(peers: &mut [Option<Peer>], peer_count: &PeerCount) -> Result<()> {
     let mut disconnected = [false; IVSHMEM_PEER_COUNT];
     for index in 0..peers.len() {
         let Some(peer) = peers[index].as_ref() else {
@@ -356,7 +412,7 @@ fn reap_disconnected_peers(peers: &mut [Option<Peer>], peer_count: &AtomicUsize)
             true
         } else if result < 0 {
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::WouldBlock {
+            if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
                 false
             } else if matches!(
                 error.kind(),
@@ -372,6 +428,19 @@ fn reap_disconnected_peers(peers: &mut [Option<Peer>], peer_count: &AtomicUsize)
                 true
             }
         } else {
+            // The protocol has no client-to-broker message. Discard whatever a
+            // peer sent so a readable socket cannot keep `poll` returning.
+            let mut discard = [0_u8; 64];
+            // SAFETY: `discard` is writable for its length; the call never
+            // blocks (MSG_DONTWAIT).
+            let _ = unsafe {
+                libc::recv(
+                    fd,
+                    discard.as_mut_ptr().cast::<libc::c_void>(),
+                    discard.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
             false
         };
         if !is_disconnected {
@@ -392,13 +461,12 @@ fn reap_disconnected_peers(peers: &mut [Option<Peer>], peer_count: &AtomicUsize)
                 .stream = None;
         }
     }
-    peer_count.store(
+    peer_count.publish(
         peers
             .iter()
             .flatten()
             .filter(|peer| peer.stream.is_some())
             .count(),
-        Ordering::Release,
     );
     Ok(())
 }
@@ -495,6 +563,9 @@ impl IvshmemInputProducer {
                             | io::ErrorKind::AddrNotAvailable
                     ) && started.elapsed() < timeout =>
                 {
+                    // timing(backoff): the launch owner has not bound the socket yet and
+                    // the filesystem offers no bind notification; retry every 10 ms
+                    // until the caller's connect deadline.
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => {
@@ -692,8 +763,6 @@ mod tests {
     use std::io::Read;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::Ordering;
-    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{IvshmemDoorbellServer, validate_launch_socket_path};
@@ -787,10 +856,9 @@ mod tests {
 
         drop(first);
         let deadline = Instant::now() + Duration::from_secs(1);
-        while server.peer_count.load(Ordering::Acquire) != 1 {
-            assert!(Instant::now() < deadline, "peer disconnect was not reaped");
-            thread::sleep(Duration::from_millis(10));
-        }
+        server
+            .wait_for_exact_peer_count(1, deadline - Instant::now())
+            .expect("peer disconnect was not reaped");
 
         let mut replacement = UnixStream::connect(&socket).unwrap();
         assert_eq!(peer_id(&mut replacement), 0);

@@ -8,9 +8,13 @@ use runtime_control::{
     MutationOutcome, RuntimeClient, RuntimeRunningProgram, RuntimeTransaction, StartupMode, DEFAULT_APPLICATIONS_DIR,
     DEFAULT_AUTOSTART_DIR, RUNNING_PROGRAMS_DIGEST_UNKNOWN,
 };
-/// Cadence while a launch is in flight. Settling and timeout are both judged
-/// against this loop, so it has to stay tight whenever something is pending.
-const POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// Floor of one watch park. A pending launch's settle and start-timeout
+/// deadlines shorten the park (see `watch_wait`); this floor only keeps an
+/// already-due deadline from turning the loop into a zero-wait spin. It is a
+/// deadline bound, not a polling cadence: the program start/exit edge itself
+/// wakes the watch.
+// timing(park): bound immediate re-arms without delaying a running-set edge.
+const WATCH_WAIT_FLOOR: Duration = Duration::from_millis(8);
 /// Longest an idle session asks runtimed to hold the reply while the running
 /// set is unchanged.
 ///
@@ -175,6 +179,8 @@ fn main() {
         if let Some(mut pending) = pending_rpc.take() {
             let now = Instant::now();
             if now < pending.next_query {
+                // timing(backoff): an in-doubt launch transaction is queried again
+                // after a fixed 200 ms; no runtimed event announces its outcome.
                 thread::sleep(pending.next_query.saturating_duration_since(now));
                 pending_rpc = Some(pending);
                 continue;
@@ -230,7 +236,7 @@ fn main() {
         }
         let observed = observe_running_programs(
             &runtime,
-            pending_launch.is_some(),
+            pending_launch.as_ref(),
             &mut observed_digest,
             &retry_after,
         );
@@ -243,13 +249,10 @@ fn main() {
                     "snapshot running failed: errno={}",
                     err
                 );
-                // A failing runtime channel must not turn into an 8 ms
-                // error-log spin; only a pending launch needs the tight cadence.
-                thread::sleep(if pending_launch.is_some() {
-                    POLL_INTERVAL
-                } else {
-                    RETRY_BACKOFF
-                });
+                // A failing runtime channel must not turn into an error-log
+                // spin, pending launch or not.
+                // timing(backoff): fixed failure backoff of the runtime channel.
+                thread::sleep(RETRY_BACKOFF);
                 continue;
             }
         };
@@ -274,13 +277,13 @@ fn main() {
                     early_exits.remove(pending.desktop_file_id.as_str());
                     pending_launch = None;
                 }
-                thread::sleep(POLL_INTERVAL);
                 continue;
             }
 
             let exited_early = pending.first_seen_running.is_some();
             if !exited_early && pending.requested_at.elapsed() < LAUNCH_START_TIMEOUT {
-                thread::sleep(POLL_INTERVAL);
+                // The next pass parks in the runtimed watch until the program
+                // starts (edge) or the start timeout is due (deadline).
                 continue;
             }
 
@@ -450,57 +453,51 @@ fn main() {
                 }
             }
         }
-
-        // A pending launch owns the tight cadence. An idle session does not
-        // sleep at all: it has already spent this pass parked inside the watch
-        // above, so sleeping here would only add latency to the edge it is
-        // waiting for.
-        if pending_launch.is_some() {
-            thread::sleep(POLL_INTERVAL);
-        }
+        // No sleep: every pass parks inside the runtimed watch at the top, on
+        // the program start/exit edge or the nearest launch deadline.
     }
 }
 
-/// Observe the running set the way this pass needs it.
+/// Observe the running set: park on runtimed's change edge, bounded by the
+/// soonest deadline this loop owns (see `watch_wait`).
 ///
-/// While a launch is in flight the loop is judging settle and timeout deadlines
-/// of its own, so it takes an immediate snapshot and keeps its tight cadence.
-/// With nothing pending it has no deadline of its own to keep and parks on the
-/// change edge instead, bounded by the soonest launch retry so a backed-off
-/// entry is not held past its own deadline.
+/// A pending launch used to take an immediate snapshot every 8 ms to judge its
+/// settle and start-timeout deadlines. The watch carries the same digest across
+/// passes and returns at once when the set already differs, so a start or exit
+/// edge wakes the loop and the deadlines bound the park; nothing is polled.
 fn observe_running_programs(
     runtime: &RuntimeClient,
-    launch_pending: bool,
+    pending: Option<&PendingLaunch>,
     observed_digest: &mut u64,
     retry_after: &BTreeMap<String, Instant>,
 ) -> Result<Vec<runtime_control::RuntimeRunningProgram>, i32> {
-    if launch_pending {
-        // The set is about to change underneath us, so nothing learned here is
-        // worth carrying into the next watch.
-        *observed_digest = RUNNING_PROGRAMS_DIGEST_UNKNOWN;
-        return runtime.snapshot_running_programs();
-    }
-
     let (running, digest) =
-        runtime.watch_running_programs(*observed_digest, idle_watch_wait(retry_after))?;
+        runtime.watch_running_programs(*observed_digest, watch_wait(pending, retry_after))?;
     *observed_digest = digest;
     Ok(running)
 }
 
-fn idle_watch_wait(retry_after: &BTreeMap<String, Instant>) -> Duration {
+/// The longest this pass may park: the soonest of the pending launch's own
+/// deadline (settle once first seen running, start timeout before that) and
+/// every launch retry, never longer than the idle watch and never zero.
+fn watch_wait(pending: Option<&PendingLaunch>, retry_after: &BTreeMap<String, Instant>) -> Duration {
     let now = Instant::now();
+    let launch_deadline = pending.map(|pending| match pending.first_seen_running {
+        Some(first_seen) => first_seen + LAUNCH_SETTLE_DELAY,
+        None => pending.requested_at + LAUNCH_START_TIMEOUT,
+    });
     retry_after
         .values()
+        .copied()
+        // A retry can stay due while a dependency blocks it. An owned launch
+        // deadline may instead have expired since the previous observation;
+        // give it the shortest bounded watch, not another idle interval.
+        .filter(|deadline| *deadline > now)
+        .chain(launch_deadline)
         .map(|deadline| deadline.saturating_duration_since(now))
-        // A deadline already past has had its pass: the launch loop ran before
-        // this call. Letting it contribute zero here would park for no time at
-        // all and spin whenever an entry is retained across a pass that skipped
-        // it - a dep-blocked entry, or a `restart` package something else
-        // started. The floor bounds the same case to the pending cadence.
-        .filter(|remaining| !remaining.is_zero())
         .min()
         .unwrap_or(IDLE_WATCH_WAIT)
-        .clamp(POLL_INTERVAL, IDLE_WATCH_WAIT)
+        .clamp(WATCH_WAIT_FLOOR, IDLE_WATCH_WAIT)
 }
 
 fn load_launch_entries() -> Vec<LaunchEntry> {
@@ -613,8 +610,8 @@ mod tests {
     }
 
     use super::{
-        idle_watch_wait, may_auto_launch, rpc_decision, LaunchEntry, PendingLaunch, PendingRpc,
-        RpcDecision, IDLE_WATCH_WAIT, LAUNCH_SETTLE_DELAY, POLL_INTERVAL,
+        may_auto_launch, rpc_decision, watch_wait, LaunchEntry, PendingLaunch, PendingRpc,
+        RpcDecision, IDLE_WATCH_WAIT, LAUNCH_SETTLE_DELAY, LAUNCH_START_TIMEOUT, WATCH_WAIT_FLOOR,
     };
     use runtime_control::MutationOutcome;
 
@@ -750,13 +747,10 @@ mod tests {
 
     #[test]
     fn an_idle_session_parks_without_slowing_launch_settling() {
-        // Settling is judged by this loop, so the pending cadence has to stay
-        // fast enough to observe the settle delay rather than overshoot it.
-        assert!(POLL_INTERVAL < LAUNCH_SETTLE_DELAY);
-        // And the idle wait has to be a real park, or the round trip it was
+        // The idle wait has to be a real park, or the round trip it was
         // meant to remove is still being paid on a timer.
-        assert!(IDLE_WATCH_WAIT >= POLL_INTERVAL * 8);
-        assert_eq!(idle_watch_wait(&BTreeMap::new()), IDLE_WATCH_WAIT);
+        assert!(IDLE_WATCH_WAIT >= WATCH_WAIT_FLOOR * 8);
+        assert_eq!(watch_wait(None, &BTreeMap::new()), IDLE_WATCH_WAIT);
     }
 
     #[test]
@@ -767,14 +761,35 @@ mod tests {
             String::from("late.desktop"),
             now + Duration::from_millis(120),
         );
-        let wait = idle_watch_wait(&retry_after);
+        let wait = watch_wait(None, &retry_after);
         assert!(wait <= Duration::from_millis(120));
-        assert!(wait >= POLL_INTERVAL);
+        assert!(wait >= WATCH_WAIT_FLOOR);
 
         // An entry whose deadline has already passed had its attempt in the
         // pass that just ran. It must not collapse the next park to nothing.
         let mut stale = BTreeMap::new();
         stale.insert(String::from("stuck.desktop"), now - Duration::from_secs(1));
-        assert_eq!(idle_watch_wait(&stale), IDLE_WATCH_WAIT);
+        assert_eq!(watch_wait(None, &stale), IDLE_WATCH_WAIT);
+    }
+
+    #[test]
+    fn a_pending_launch_parks_until_its_own_deadline_not_on_a_timer() {
+        let mut pending = PendingLaunch {
+            desktop_file_id: "app.desktop".into(),
+            package_id: "app".into(),
+            restart: false,
+            requested_at: Instant::now(),
+            first_seen_running: None,
+        };
+        // Before the program runs: the start timeout bounds the park, and the
+        // runtimed edge (not this wait) is what ends it early.
+        assert_eq!(watch_wait(Some(&pending), &BTreeMap::new()), IDLE_WATCH_WAIT.min(LAUNCH_START_TIMEOUT));
+        // Once seen running: the settle deadline bounds it.
+        pending.first_seen_running = Some(Instant::now());
+        let wait = watch_wait(Some(&pending), &BTreeMap::new());
+        assert!(wait <= LAUNCH_SETTLE_DELAY && wait >= WATCH_WAIT_FLOOR);
+        // Landing just after expiry must not add an entire idle watch.
+        pending.first_seen_running = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(watch_wait(Some(&pending), &BTreeMap::new()), WATCH_WAIT_FLOOR);
     }
 }

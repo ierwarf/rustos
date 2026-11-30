@@ -1383,14 +1383,12 @@ impl VfsStorage {
             })?;
             let storage_epoch = device.generation;
             let device_read_only = device.read_only;
-            let shared_dev = SharedBlockDevice::new(device);
+            let shared_dev = SharedBlockDevice::new(device, crate::futex_park::FAT_LOCK_PARK);
             let data = self.mounts
                 .mount_fat_disk_into(
                     shared_dev,
                     device_read_only,
                     storage_epoch,
-                    // timing(hardware): FAT admission retry while the block provider is still bringing the volume up
-                    || rustos_svc_runtime::syscall::sleep_millis(1),
                 )
                 .inspect_err(|&errno| {
                     debug_line(&format!(

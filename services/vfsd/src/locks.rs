@@ -57,6 +57,7 @@ pub const MAX_LOCKS_TOTAL: usize = 8192;
 /// Remembered blocked `SETLKW` attempts (older ones are evicted).
 pub const MAX_WAITS: usize = 256;
 /// How long a blocked attempt counts as "still waiting" without a retry.
+// timing(expiry): time-to-live of a remembered blocked SETLKW attempt; a time-to-live, not a poll
 pub const WAIT_TTL_NS: u64 = 250_000_000;
 
 pub type FileKey = (u64, u64);
@@ -112,6 +113,7 @@ struct Wait {
 /// conflict asks the kernel again. A holder that vanished without an exit event
 /// is therefore found by the first conflicting request after this interval, and
 /// a busy lock never turns every retry into a broker call.
+// timing(expiry): validity period of a cached proof that a POSIX lock owner is alive; a time-to-live, not a poll
 pub const LIVENESS_RECHECK_NS: u64 = 100_000_000;
 /// Most owners the table remembers an incarnation for (a process table is far
 /// smaller); beyond it an owner is simply verified by liveness alone.

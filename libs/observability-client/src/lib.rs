@@ -71,6 +71,9 @@ pub fn debug_bytes(bytes: &[u8]) {
                 result as i64
             }
         },
+        // timing(hardware): the debug console refused the write (EAGAIN, its
+        // transmit buffer is full) and has no space-available event; yield and
+        // retry, at most 64 times per line, then fall back to stderr.
         std::thread::yield_now,
     );
     if written < bytes.len() {

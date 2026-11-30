@@ -16,12 +16,20 @@ use rustos_svc_runtime::provider_client::{self, Error, ProviderClient, Receipt, 
 use rustos_user_abi::syscall::IPC_SERVICE_NETD;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
+
+use crate::refund_wake::RefundWake;
 use std::thread;
 use std::time::Duration;
 const RETRIES: usize = 3;
 const ACK_BATCH: usize = 8;
 static CLIENT: OnceLock<Result<Mutex<Accounting>, i32>> = OnceLock::new();
 static REFUND_WORKER: OnceLock<()> = OnceLock::new();
+static REFUND_WAKE: RefundWake = RefundWake::new();
+/// Failure backoff of the refund worker: doubles from the first value to the cap.
+// timing(backoff): first pause after a refused refund or ACK.
+const REFUND_BACKOFF_FIRST: Duration = Duration::from_millis(10);
+// timing(backoff): cap of the refund/ACK retry backoff.
+const REFUND_BACKOFF_CAP: Duration = Duration::from_secs(1);
 
 struct Accounting {
     client: ProviderClient,
@@ -100,22 +108,42 @@ fn start_refund_worker() {
     });
 }
 fn refund_worker() {
+    let mut backoff = REFUND_BACKOFF_FIRST;
     loop {
+        let seen = REFUND_WAKE.snapshot();
         // In-flight refunds keep their reserved slot and block token reuse.
         let token = lock()
             .expect("netd accounting lock")
             .refunds
             .front()
             .copied();
+        let mut stuck = false;
         if let Some(token) = token {
             let success = release_if_funded(token).is_ok();
             lock().expect("netd accounting lock").settle(token, success);
             if !success {
                 flush_acks();
-                thread::sleep(Duration::from_millis(10));
+                stuck = true;
             }
-        } else if flush_acks() == 0 {
-            thread::sleep(Duration::from_millis(20));
+        } else if flush_acks() != 0 {
+            backoff = REFUND_BACKOFF_FIRST;
+            continue;
+        } else {
+            // A receipt ACK left queued by a transport failure is retried on
+            // the failure backoff; an empty outbox parks on the wake epoch.
+            stuck = lock().expect("netd accounting lock").client.next_ack().is_some();
+        }
+        if stuck {
+            // timing(backoff): rootd refused or lost a refund/ACK; retry with
+            // exponential growth so a stuck token cannot spin the worker, and
+            // wake early for new custody work.
+            REFUND_WAKE.wait(seen, Some(backoff));
+            backoff = (backoff * 2).min(REFUND_BACKOFF_CAP);
+        } else if token.is_some() {
+            backoff = REFUND_BACKOFF_FIRST;
+        } else {
+            backoff = REFUND_BACKOFF_FIRST;
+            REFUND_WAKE.wait(seen, None);
         }
     }
 }
@@ -123,6 +151,7 @@ fn refund_worker() {
 /// funded and ambiguous charges already own their bounded refund capacity.
 pub(super) fn retire_final(token: u64) -> Result<(), i32> {
     lock()?.retire(token);
+    REFUND_WAKE.signal();
     Ok(())
 }
 
@@ -189,7 +218,11 @@ pub(super) fn charge_before_publish(token: u64, client_pid: u64) -> Result<Recei
     let reply = rpc_retry(req);
     // An error marks the already-reserved cancellation slot atomically with
     // the local result. Existing custody never receives a new charge nonce.
-    lock()?.finish_charge(token, reply)
+    let result = lock()?.finish_charge(token, reply);
+    // A failed charge marked a refund; a funded one may have queued a receipt
+    // ACK. Both are published under the ledger lock released above.
+    REFUND_WAKE.signal();
+    result
 }
 
 fn release_if_funded(token: u64) -> Result<(), i32> {
@@ -283,6 +316,15 @@ fn flush_acks() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refund_backoff_wait_expires_without_new_work() {
+        let wake = RefundWake::new();
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(20);
+        wake.wait(wake.snapshot(), Some(limit));
+        assert!(started.elapsed() >= limit);
+    }
+
     #[test]
     fn refund_custody_is_reserved_before_charge_and_survives_failed_retry() {
         let mut book = Accounting::new(ProviderClient::new(3, 12, 7).unwrap());

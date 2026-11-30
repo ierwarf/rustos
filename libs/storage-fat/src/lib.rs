@@ -9,10 +9,11 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
 
 mod fs_volume;
 mod map_registry;
+mod park_mutex;
+pub use park_mutex::{FnPark, Park, ParkGuard, ParkMutex};
 mod read_map;
 pub use read_map::{FatReadView, FatReadSource};
 use alloc::vec;
@@ -95,19 +96,17 @@ struct SharedDevice<D> {
     maps: map_registry::MapRegistry,
 }
 
-/// The wait strategy belongs to the embedding runtime. A Ring3 filesystem
-/// supplies a sleeping callback because a holder may be blocked in device IPC;
-/// busy spinning at a higher scheduling class would prevent its progress.
+/// The park strategy belongs to the embedding runtime. A Ring3 filesystem
+/// supplies a futex park/wake pair because a holder may be blocked in device
+/// IPC: contended waiters sleep until the release instead of polling, and busy
+/// spinning at a higher scheduling class would prevent the holder's progress.
 struct DeviceCell<D> {
-    inner: Mutex<SharedDevice<D>>,
-    wait: fn(),
+    inner: ParkMutex<SharedDevice<D>, FnPark>,
+    park: FnPark,
 }
 impl<D> DeviceCell<D> {
-    fn lock(&self) -> spin::MutexGuard<'_, SharedDevice<D>> {
-        loop {
-            if let Some(guard) = self.inner.try_lock() { return guard; }
-            (self.wait)();
-        }
+    fn lock(&self) -> ParkGuard<'_, SharedDevice<D>, FnPark> {
+        self.inner.lock()
     }
     fn into_inner(self) -> SharedDevice<D> { self.inner.into_inner() }
 }
@@ -133,10 +132,10 @@ pub struct FatDisk<D: BlockDevice> {
 
 impl<D: BlockDevice> FatDisk<D> {
     pub fn new(dev: D) -> IoResult<Self> {
-        Self::new_with_wait(dev, core::hint::spin_loop)
+        Self::new_with_park(dev, FnPark::SPIN)
     }
 
-    pub fn new_with_wait(dev: D, wait: fn()) -> IoResult<Self> {
+    pub fn new_with_park(dev: D, park: FnPark) -> IoResult<Self> {
         let block_size = dev.logical_block_size();
         let block_count = dev.block_count();
         if !FAT_LOGICAL_BLOCK_SIZES.contains(&block_size) || block_count == 0 {
@@ -148,7 +147,7 @@ impl<D: BlockDevice> FatDisk<D> {
         let identity = NEXT_DEVICE_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
             |next| next.checked_add(1)).map_err(|_| StorageError::InvalidInput)?;
         Ok(Self {
-            dev: Arc::new(DeviceCell { inner: Mutex::new(SharedDevice { device: dev, identity, maps: map_registry::MapRegistry::new() }), wait }),
+            dev: Arc::new(DeviceCell { inner: ParkMutex::new(SharedDevice { device: dev, identity, maps: map_registry::MapRegistry::new() }, park), park }),
             pos: 0,
             block_size,
             bytes_len,
@@ -478,11 +477,10 @@ type InnerDir<'a, D> =
     fatfs::Dir<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>;
 
 pub struct FatVolume<D: BlockDevice> {
-    fs: Mutex<FatFs<D>>,
+    fs: ParkMutex<FatFs<D>, FnPark>,
     /// Size of the underlying device in bytes; no valid file can be larger.
     device_bytes: u64,
     device: Arc<DeviceCell<D>>,
-    wait: fn(),
     read_only: bool,
 }
 
@@ -490,21 +488,21 @@ pub struct FatFile<'a, D: BlockDevice>(InnerFile<'a, D>);
 
 impl<D: BlockDevice> FatVolume<D> {
     pub fn new(device: D) -> Result<Self, FatError> {
-        Self::new_with_wait(device, core::hint::spin_loop)
+        Self::new_with_park(device, FnPark::SPIN)
     }
 
-    /// `wait` must allow a blocked device holder to run and must not re-enter
-    /// this filesystem. Blocking Ring3 devices should sleep/park, not spin.
-    pub fn new_with_wait(device: D, wait: fn()) -> Result<Self, FatError> {
-        Self::new_with_wait_and_mode(device, wait, false)
+    /// `park` must let a blocked device holder run and must not re-enter this
+    /// filesystem. Blocking Ring3 devices park on a futex rather than spin.
+    pub fn new_with_park(device: D, park: FnPark) -> Result<Self, FatError> {
+        Self::new_with_park_and_mode(device, park, false)
     }
 
-    pub fn new_with_wait_and_mode(
+    pub fn new_with_park_and_mode(
         device: D,
-        wait: fn(),
+        park: FnPark,
         read_only: bool,
     ) -> Result<Self, FatError> {
-        let disk = FatDisk::new_with_wait(device, wait).map_err(fatfs::Error::Io)?;
+        let disk = FatDisk::new_with_park(device, park).map_err(fatfs::Error::Io)?;
         Self::from_disk(disk).map(|vol| vol.with_read_only(read_only))
     }
 
@@ -512,13 +510,12 @@ impl<D: BlockDevice> FatVolume<D> {
         disk.writeback_no_barrier = true;
         let device_bytes = disk.bytes_len();
         let device = disk.dev.clone();
-        let wait = device.wait;
+        let park = device.park;
         let fs = fatfs::FileSystem::new(disk, fatfs::FsOptions::new())?;
         Ok(Self {
-            fs: Mutex::new(fs),
+            fs: ParkMutex::new(fs, park),
             device_bytes,
             device,
-            wait,
             read_only: false,
         })
     }
@@ -536,13 +533,8 @@ impl<D: BlockDevice> FatVolume<D> {
         self.read_only
     }
 
-    fn lock_fs(&self) -> spin::MutexGuard<'_, FatFs<D>> {
-        loop {
-            if let Some(guard) = self.fs.try_lock() {
-                return guard;
-            }
-            (self.wait)();
-        }
+    fn lock_fs(&self) -> ParkGuard<'_, FatFs<D>, FnPark> {
+        self.fs.lock()
     }
 
     pub fn from_partition(

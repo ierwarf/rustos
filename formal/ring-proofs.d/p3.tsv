@@ -1,0 +1,5 @@
+# lane_p3 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+source	p3_refund_wake	lane_p3	3	loom,shuttle	services/netd/src/refund_wake.rs	Refund worker condvar epoch
+rule	p3_refund_wake	use std::sync::{Condvar, Mutex};	use super::tool::sync::{Condvar, Mutex};
+rule	p3_refund_wake	pub(super)	pub(crate)
+proof	p3-refund-publication	loom+shuttle	p3_refund_wake	refund_publication_cannot_be_slept_through	Publisher after ledger release wakes the worker even if it has not parked yet

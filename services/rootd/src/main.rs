@@ -135,6 +135,8 @@ const SPAWN_FLAG_LOGICAL_ADMIN: u64 = 1;
 // one of these servers under sustained display/input load.
 const BOOTSTRAP_SPAWN_MAX_ATTEMPTS: u32 = 64;
 const INITD_SPAWN_MAX_ATTEMPTS: u32 = 64;
+// timing(expiry): core-service readiness is a deadline charged by monotonic time; the
+// registry lookup runs at most this often per unready service.
 const CORE_READINESS_POLL_INTERVAL_MS: u32 = 250;
 const CORE_READINESS_POLL_MAX: u32 = 20;
 const MEMORY_CENSUS_INTERVAL_NS: u64 = 20_000_000;
@@ -173,6 +175,9 @@ static INITD_LOADER_RESPONSE: RootdIpcCell<LoaderSpawnResponse> =
 
 const LOADER_WORKER_STACK_BYTES: usize = 64 * 1024;
 /// Wake-loss backstop; ordinary completion notifies the supervisor endpoint.
+// timing(expiry): bounds one receive while a loader job runs; the worker's endpoint
+// notification is the wake. The same pass also drains lifecycle evidence (see the
+// idle-receive note in `main`), so it is not lengthened past 50 ms.
 const LOADER_SUPERVISOR_WAIT_MS: u64 = 50;
 static LOADER_MAILBOX: loader_transaction::Mailbox<LoaderJob> = loader_transaction::Mailbox::new();
 #[cfg(not(test))]
@@ -447,6 +452,8 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
     );
 
     debug_line(b"rootd: initd spawned\n");
+    // timing(progress): one scheduling hint so the freshly activated initd runs
+    // before the first supervision pass; not a wait on any condition.
     yield_now();
     let mut last_pass_ns = rustos_svc_runtime::syscall::monotonic_nanos();
     loop {
@@ -488,6 +495,11 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
         // messages are consumed, this one wait is the idle boundary: a new
         // control message wakes rootd immediately, while the bounded budget
         // gives lifecycle/restart sources their next visit.
+        // timing(hardware): process-exit evidence lives in the kernel lifecycle
+        // queue, which publishes a sequence word but wakes no endpoint, so this
+        // 10 ms receive is the only way rootd sees an exit before its next
+        // deadline. Needs a kernel lifecycle-to-endpoint notification (design in
+        // docs/ai/polling-p1.md); then this wait becomes min(next deadline).
         let _ = serve_rootd_once(
             endpoint,
             &leases,
@@ -568,6 +580,9 @@ fn spawn_tracked_with_attempts(lease: &mut Lease, max_attempts: u32) -> Result<(
                 Ok(()) => retirement_pending = false,
                 Err(11) => {
                     attempt += 1;
+                    // timing(backoff): EBUSY means the retired job still has exiting
+                    // members and no job-drained event exists; bounded by
+                    // BOOTSTRAP_SPAWN_MAX_ATTEMPTS.
                     yield_now();
                     continue;
                 }
@@ -590,6 +605,8 @@ fn spawn_tracked_with_attempts(lease: &mut Lease, max_attempts: u32) -> Result<(
                     Err(11) => retirement_pending = true,
                     Err(errno) => return Err(errno),
                 }
+                // timing(backoff): a refused spawn is retried after one scheduling
+                // turn, at most `max_attempts` times.
                 yield_now();
             }
         }
@@ -639,6 +656,8 @@ fn spawn_initd_via_loaderd(
                     attempts += 1;
                     drain_lifecycle_events(leases, post_init_leases, service_checkpoints);
                     serve_rootd_once(endpoint, leases, post_init_leases, service_checkpoints, false, None);
+                    // timing(backoff): job retirement is still draining (EBUSY, no
+                    // job-drained event); bounded by INITD_SPAWN_MAX_ATTEMPTS.
                     yield_now();
                     continue;
                 }
@@ -704,6 +723,8 @@ fn spawn_initd_via_loaderd(
                     None,
                 );
                 restart_failed_leases(endpoint, leases, post_init_leases, service_checkpoints);
+                // timing(backoff): the loaderd spawn attempt failed; one scheduling
+                // turn between attempts, bounded by INITD_SPAWN_MAX_ATTEMPTS.
                 yield_now();
             }
         }
@@ -2656,6 +2677,9 @@ extern "C" fn pressure_thread_entry() -> ! {
     loop {
         let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
         PRESSURE_GATE.thread_step(now_ns, MEMORY_CENSUS_INTERVAL_NS, run_pressure_pass);
+        // timing(hardware): the kernel exposes memory counters but no
+        // low-watermark notification, so the census is sampled every 20 ms. Needs a
+        // kernel free-pages threshold notification (docs/ai/polling-p1.md).
         rustos_svc_runtime::syscall::sleep_millis(MEMORY_CENSUS_INTERVAL_NS / 1_000_000);
     }
 }
@@ -3359,8 +3383,13 @@ fn bootstrap_idle_boundary(
     yield_now: impl FnOnce(),
 ) {
     if served == 0 {
+        // timing(hardware): same lifecycle-evidence gap as the post-init idle
+        // receive in `main`; service endpoint publication is also only
+        // observable by lookup. Bounded by ROOTD_SUPERVISOR_IDLE_POLL_MS.
         let _ = serve_bounded(rustos_user_abi::performance::ROOTD_SUPERVISOR_IDLE_POLL_MS);
     } else {
+        // timing(progress): the drain hit its budget, more requests may already be
+        // queued; give the senders one turn instead of waiting.
         yield_now();
     }
 }
@@ -3615,6 +3644,7 @@ fn yield_now() {
 
 fn fail_closed(message: &[u8]) -> ! {
     debug_line(message);
+    // timing(terminal): rootd has failed closed; the thread parks forever.
     loop {
         yield_now();
     }

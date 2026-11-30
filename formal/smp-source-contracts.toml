@@ -878,10 +878,16 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/ps/src/multitask/reschedule_observation.rs"
+path = "kernel/ps/src/multitask/request_word.rs"
 tokens = [
     "let next = (sequence << 1) | PENDING_BIT;",
-    "observation.request_word.compare_exchange_weak(",
+    ".compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)",
+]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/reschedule_observation.rs"
+tokens = [
+    "observation.request_word.publish()",
     "pub(super) fn claim_pending(cpu: usize) -> Option<u64>",
     "consume_seq.fetch_max(goal, Ordering::AcqRel)",
 ]
@@ -2280,12 +2286,15 @@ commit_call = "claim_fallback("
 # entry fail rather than quietly recreating the defect.
 
 # The exact return transaction publishes Blocked before affinity rehome.
-# Concurrent terminal stop may legitimately refuse the wake, never resurrect.
+# Terminal stop, migration and already-published custody may win the wake.
 [[audited_fail_stops]]
 name = "affinity-excluded-current-rehome"
 path = "kernel/ps/src/multitask/scheduler/dispatcher.rs"
 establishes = "if matches!(outgoing.publish_queue(local), runqueue::ReturnPublication::Blocked { was_runnable: true }) && !local {"
-fail_stop = "assert!(!matches!(wake, runqueue::RemoteWakeOutcome::Rejected) || runqueue::owner(slot).state.is_terminal(),"
+fail_stop = '''let owner = runqueue::owner(slot).state;
+            assert!(
+                owner.is_terminal() || owner == runqueue::RunOwnerState::Migrating
+                    || owner.wake_already_owned(),'''
 
 # Both legacy post-commit rollback/materialization sites are physically deleted.
 # The original pending wait now joins only AFTER bounded FIFO capacity, with
@@ -2810,16 +2819,25 @@ tokens = [
 # MM execution/root refs are not process-box refs. Zero refs enqueue only;
 # qualified cold drain keeps the inactive-root/shootdown/ledger finalizer.
 [[required_sequences]]
-path = "kernel/mm/src/memory/address_space/execution_lifetime.rs"
+path = "kernel/mm/src/memory/address_space/execution_lifetime/refs.rs"
+tokens = [
+    "fn acquire(", "state & CLOSED != 0", "state & COUNT == COUNT", "state + 1",
+    "fn release(", "state - 1", "state & COUNT == 1", "state & CLOSED != 0",
+]
+[[required_sequences]]
+path = "kernel/mm/src/memory/address_space/execution_lifetime/refs.rs"
 tokens = [
     "fn drain(", "compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)",
-    "let next = unsafe", "assert_eq!(unsafe { (*head).state.load(Ordering::Acquire) }, CLOSED)", "Box::from_raw(head)",
-    "reclaim(node.root, node.reclaim)", "drop(node)",
+    "let next = unsafe", "assert_retired()", "Box::from_raw(head)",
+    "reclaim(&node)", "drop(node)",
+]
+[[required_sequences]]
+path = "kernel/mm/src/memory/address_space/execution_lifetime.rs"
+tokens = [
     "fn retire<T: Send + 'static>", "Box::new(payload)", "payload.get() = Some(payload)", "drop(self.owner)",
-    "fn acquire(", "state & CLOSED != 0", "state & COUNT == COUNT", "state + 1",
-    "fn release(", "state - 1", "state & COUNT == 1", "state & CLOSED != 0", "node.queue.push(root)",
+    "node.queue.push(root)",
     "impl Drop for Owner", "self.seal()", "release(self.root)", "impl Drop for ExecutionPin", "release(self.root)",
-    "fn drain_retired_address_spaces(", "interrupts::are_enabled()", "super::retirement::reclaim_root(root)",
+    "fn drain_retired_address_spaces(", "interrupts::are_enabled()", "super::retirement::reclaim_root(node.root)",
 ]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/process_table.rs"
@@ -2937,14 +2955,21 @@ tokens = [
     "pub struct ActivationPin",
     "release_activation(self.pin.root)",
     "fn try_seal_activation",
-    "compare_exchange(0, CLOSED",
-    "return false",
-    "node.state.fetch_or(CLOSED",
+    "refs.try_seal_activation()",
+    "fn try_activate",
+    "node.refs.try_activate()",
+]
+
+[[required_sequences]]
+path = "kernel/mm/src/memory/address_space/execution_lifetime/refs.rs"
+tokens = [
     "fn try_activate",
     "state & CLOSED != 0",
-    "node.activation.compare_exchange_weak",
-    "match acquire(self.root)",
-    "release_activation(self.root)",
+    "self.activation.compare_exchange_weak(",
+    "fn try_seal_activation",
+    "compare_exchange(0, CLOSED",
+    "return false",
+    "self.state.fetch_or(CLOSED",
 ]
 
 [[required_sequences]]
@@ -3053,7 +3078,7 @@ path = "kernel/ps/src/multitask/scheduler/current_wait.rs"
 tokens = ["struct CurrentWait", "binding: identity::execution::BindingPin", "PhantomData<*mut ()>", "unsafe fn capture(", "cpu_local::current_cpu_task_slot()?", "cpu_leases::owns_current(cpu, slot)", "task_start::read(slot)?.id", "identity::execution::pin_current(cpu, slot, id)", "owner.state != runqueue::RunOwnerState::Running || owner.cpu != Some(cpu)", "fn slot(&self)", "self.binding.slot()", "current_cpu_index(), self.cpu", "cpu_leases::owns_current(self.cpu, slot)", "fn arm(", "CurrentSlot { slot: self.slot() }.arm(reason)", "fn commit(", "CurrentSlot { slot: self.slot() }.commit()", "fn restore_pager(", "self.pager_token.get() != Some(token)", "owner.state.is_terminal()", "return true", "REASON_PAGER_FAULT && id == token", "runqueue::wake_wait(slot)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/current_wait.rs"
-tokens = ["struct CurrentSlot", "unsafe fn capture(", "cpu_local::current_cpu_task_slot()?", "cpu_leases::owns_current(cpu, slot)", "owner.state != runqueue::RunOwnerState::Running || owner.cpu != Some(cpu)", "fn arm(", "runqueue::wait::try_publish_arm(self.slot, kind, id)", "fn cancel(", "runqueue::wait::clear_arm(self.slot)", "fn commit(", "runqueue::wait::commit(self.slot)", "WaitCommitOutcome::InvalidOwner => false"]
+tokens = ["struct CurrentSlot", "unsafe fn capture(", "cpu_local::current_cpu_task_slot()?", "cpu_leases::owns_current(cpu, slot)", "owner.state != runqueue::RunOwnerState::Running || owner.cpu != Some(cpu)", "fn arm(", "runqueue::wait::try_publish_arm(self.slot, kind, id)", "fn cancel(", "runqueue::wait::try_cancel_arm(self.slot)", "runqueue::wait::set_ready_since_ticks(self.slot, 0)", "fn commit(", "runqueue::wait::commit(self.slot)", "WaitCommitOutcome::InvalidOwner => false"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current_identity/execution.rs"
 tokens = ["unsafe fn pin_current(", "cpu_leases::owns_current(cpu, slot)", "retirement_cleanup::with_wake_binding(slot", "super::read_dispatch(slot)?", "published.retired() || published.suspended()", "acquire(slot)"]
@@ -3090,7 +3115,10 @@ regex = 'scheduler_mut\(\)\.(?:arm_block_current_task_with_reason|cancel_block_c
 reason = "Masked Current wait capture replaces original catalog arm/cancel fallback."
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/return_publication.rs"
-tokens = ["fn publish_return_inner(", "RUN_QUEUES[cpu].inner.lock()", "loop {", "let observed = owner(slot)", "observed.state.is_terminal()", "observed.state == RunOwnerState::Running && observed.cpu == Some(cpu)", "let local = observed.runnable && allow_local", "rq.insert(slot, weight)", "transition(slot, observed, OwnerEvent::ReturnBlocked, None)", "if let Ok(committed) = committed {", "bind_local_owner_generation(slot, next.generation)", "if local {", "rq.remove(slot, weight)", "fn publish_blocked_wake_inner(", "RUN_QUEUES[cpu].inner.lock()", "loop {", "let observed = owner(slot)", "local_wake_owner_is_already_owned(observed.state)", "observed.state != RunOwnerState::Blocked", "rq.insert(slot, weight)", "transition(slot, observed, OwnerEvent::WakeLocal, Some(cpu))", "bind_local_owner_generation(slot, next.generation)", "rq.remove(slot, weight)"]
+tokens = ["fn publish_return_inner(", "let bind_blocked = |observed: &RunOwnerSnapshot|", "bind_local_owner_generation(slot, observed.generation + 1)", "return_blocked(slot, cpu, allow_local, |observed|", "bind_blocked(observed)", "before_cas(slot)", "BlockedReturn::Blocked", "RUN_QUEUES[cpu].inner.lock()", "loop {", "let observed = owner(slot)", "observed.state.is_terminal()", "observed.state == RunOwnerState::Running && observed.cpu == Some(cpu)", "let local = observed.runnable && allow_local", "rq.insert(slot, weight)", "transition(slot, observed, OwnerEvent::ReturnLocal, Some(cpu))", "bind_blocked(&observed)", "before_cas(slot)", "transition(slot, observed, OwnerEvent::ReturnBlocked, None)", "if let Ok(committed) = committed {", "committed.into_duty().run_queue_inserted(&rq)", "bind_local_owner_generation(slot, next.generation)", "if local {", "rq.remove(slot, weight)", "fn publish_blocked_wake_inner(", "RUN_QUEUES[cpu].inner.lock()", "claim_blocked_wake(slot, cpu, |edit|", "QueueEdit::Insert", "rq.insert(slot, weight)", "QueueEdit::Remove", "rq.remove(slot, weight)", "BlockedWake::Claimed", "bind_local_owner_generation(slot, next.generation)"]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/runqueue/ownership.rs"
+tokens = ["fn return_blocked(", "loop {", "let observed = self.load()", "observed.state.is_terminal()", "observed.state == RunOwnerState::Running && observed.cpu == Some(cpu)", "if observed.runnable && allow_local", "before_cas(&observed)", "self.transition(slot, observed, OwnerEvent::ReturnBlocked, None", "fn claim_blocked_wake(", "loop {", "let observed = self.load()", "observed.state.wake_already_owned()", "observed.state != RunOwnerState::Blocked", "queue(QueueEdit::Insert)", "self.transition(slot, observed, OwnerEvent::WakeLocal, Some(cpu)", "queue(QueueEdit::Remove)"]
 [[forbidden_patterns]]
 scope = "kernel/ps/src/multitask/scheduler/runqueue/return_publication.rs"
 regex = 'scheduler_(?:mut|ref)|Scheduler::'
@@ -3168,7 +3196,7 @@ path = "kernel/ps/src/multitask/current_identity/execution.rs"
 tokens = ["fn pin_wake(", "retirement_cleanup::with_wake_binding(slot", "with_writer(slot", "writer.lifecycle.retired", "writer.lifecycle.suspended", "writer.exec_intent.is_some()", "pin_binding(slot, writer, id)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/wake_publication.rs"
-tokens = ["fn guarded_owned(", "TaskExecutionOwner::Current(current_cpu)", "cpu_leases::owns_current(current_cpu, slot)", "clear_wait(slot, typed.as_ref())", "runqueue::owner(slot).state == runqueue::RunOwnerState::Blocked", "publish(slot, current_cpu, cpu)", "TaskExecutionOwner::Transition(target)", "clear_wait(slot, typed.as_ref())", "publish(slot, target, cpu)", "if typed.is_none()", "clear_wait(slot, None)", "observed_frame_token(slot, cpu, false)", "pin_for_identity(token, binding.pin.id())", "frame_readers::acquire(&pin, cpu)", "now.frame_epoch != token.frame_epoch", "validate_published_saved_context(", "terminal_quarantine::begin(", "drop(reader)", "drop(pin)", "drop(binding)", "terminal_publication::guarded(stop", "kernel_creation::ready_floor(cpu, Some(system))", "publish(slot, target, cpu)"]
+tokens = ["fn guarded_owned(", "TaskExecutionOwner::Current(current_cpu)", "cpu_leases::owns_current(current_cpu, slot)", "clear_wait(slot, typed.as_ref())", "runqueue::owner(slot).state == runqueue::RunOwnerState::Blocked", "publish(slot, current_cpu, cpu)", "TaskExecutionOwner::Transition(target)", "clear_wait(slot, typed.as_ref())", "request_break_with_wake(pair_cpu, slot, owner.generation)", "publish(slot, target, cpu)", "observed_frame_token(slot, cpu, false)", "pin_for_identity(token, binding.pin.id())", "frame_readers::acquire(&pin, cpu)", "now.frame_epoch != token.frame_epoch", "validate_published_saved_context(", "terminal_quarantine::begin(", "drop(reader)", "drop(pin)", "drop(binding)", "terminal_publication::guarded(stop", "kernel_creation::ready_floor(cpu, Some(system))", "publish(slot, target, cpu)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
 tokens = ["fn quiescent(", "TaskExecutionOwner::Current(cpu)", "cpu_leases::owns_current(cpu, slot)", "execution::banks::owns_current(cpu, slot)", "execution::count(slot) == current_ref", "fn guarded(", "retain_for_finalization(owner)", "if !quiescent(slot)", "terminal::Turn::begin(handle, (slot, id))"]
@@ -3367,7 +3395,10 @@ path = "kernel/ps/src/multitask/scheduler/runqueue/wait/epoch.rs"
 tokens = ["struct TypedWake", "binding: &'a Binding", "fn capture(", "state.pending.is_some()", "super::reason_locked(binding.slot()) != (kind, id)", "owner(binding.slot()).state.is_terminal()", "state.serial.checked_add(1)?", "state.pending = Some(state.serial)", "fn clear(&self)", "self.cleared.get()", "state.pending != Some(self.serial)", "state.serial != self.serial", "super::reason_locked(self.binding.slot()) != (self.kind, self.id)", "owner(self.binding.slot()).state.is_terminal()", "state.advance()", "super::clear_wake_locked(self.binding.slot())", "impl Drop for TypedWake", "state.pending = None"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/wait.rs"
-tokens = ["fn reason(slot:", "epoch::with(slot, |_| reason_locked(slot))", "fn try_publish_arm(", "epoch::with(slot, |state|", "!state.can_arm() || !state.advance()", "task.wait_reason_id.swap(id, Ordering::AcqRel)", "super::publish_wait_arm(slot, kind)", "task.wait_reason_id.store(previous_id, Ordering::Release)", "fn clear_arm(", "epoch::with", "super::clear_wait_arm(slot)", "fn clear_wake_locked(", "super::wake_wait_locked(slot)", "fn clear_wake(", "epoch::with", "clear_wake_locked(slot)"]
+tokens = ["fn reason(slot:", "epoch::with(slot, |_| reason_locked(slot))", "fn try_publish_arm(", "protocol::try_publish_arm(&task.owner, &task.wait_epoch, &task.wait_reason_id, kind, id)", "fn clear_arm(", "protocol::clear_arm(&task.owner, &task.wait_epoch)", "fn try_cancel_arm(", "protocol::try_cancel_arm(&task.owner, &task.wait_epoch)", "fn clear_wake_locked(", "protocol::clear_wake_locked(&task.owner, &task.wait_reason_id, &task.wait_blocked_since)", "fn clear_wake(", "protocol::clear_wake(&task.owner, &task.wait_epoch, &task.wait_reason_id, &task.wait_blocked_since)"]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/runqueue/wait/protocol.rs"
+tokens = ["fn with_epoch", "f(&mut epoch.lock())", "fn try_publish_arm(", "with_epoch(epoch, |state|", "!state.can_arm() || !state.advance()", "reason_id.swap(id, Ordering::AcqRel)", "owner.publish_wait_arm(kind)", "reason_id.store(previous_id, Ordering::Release)", "fn clear_arm(", "with_epoch", "owner.clear_wait_arm()", "fn try_cancel_arm(", "with_epoch", "state.serial.checked_add(1)", "owner.try_cancel_arm()", "state.serial = next", "fn clear_wake_locked(", "owner.wake_wait_locked()", "reason_id.store(0, Ordering::Release)", "fn clear_wake(", "with_epoch", "clear_wake_locked(owner, reason_id, blocked_since)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/wake_publication.rs"
 tokens = ["fn pager_reply_with(", "!typed_scope_valid(scope) || token == 0", "release_reply(token, ipc_donation::DonationNamespace::PagerFault)", "Binding::resolve(task_id)", "retained_wake_matching_sync(", "REASON_PAGER_FAULT, token", "publish_reply_binding(scope, binding)", "drop(binding)", "fn pager_service_with(", "!typed_scope_valid(scope) || process_id == 0", "Binding::capture(slot, id)", "binding.context.process_id != Some(process_id)", "retained_wake_matching(", "REASON_PAGER_SERVICE, 0", "fn retained_wake_matching(", "TypedWake::capture(&binding, kind, id)", "clear_wait(slot, typed.as_ref())", "on_wake(&binding)", "drop(typed)", "Ok(binding)"]

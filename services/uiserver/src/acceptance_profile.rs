@@ -132,6 +132,10 @@ pub(crate) fn start_late_watcher() {
                 }
                 return;
             }
+            // timing(backoff): runtimed publishes the private acceptance contract
+            // file after uiserver starts and there is no file-change edge (missing
+            // primitive: inotify-style notification); the watch is bounded by
+            // WATCH_LIMIT and ends with a logged line.
             thread::sleep(WATCH_INTERVAL);
         }
         diag_line("uiserver: acceptance contract watch ended without a request");

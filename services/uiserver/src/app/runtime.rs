@@ -317,13 +317,17 @@ pub(crate) fn start_console_refresh_worker(wake: UiWakeSender) -> Receiver<Conso
                         // reached anything, so it accounts for nothing.
                         let delivered = match sender.try_send(refresh) {
                             Ok(()) => true,
-                            Err(TrySendError::Full(_)) => {
-                                output_generations.clear();
-                                produced_output = true;
-                                // Keep the graph edge outstanding, but do not spin
-                                // against the broker while the UI queue is full.
-                                thread::sleep(CONSOLE_POLL_SLEEP);
-                                false
+                            Err(TrySendError::Full(refresh)) => {
+                                // Backpressure parks this worker on the queue
+                                // itself: wake the UI loop so it drains, then
+                                // block until it has taken a slot. The collected
+                                // refresh is delivered rather than dropped and
+                                // re-collected, and no timer is involved.
+                                wake.signal();
+                                if sender.send(refresh).is_err() {
+                                    return;
+                                }
+                                true
                             }
                             Err(TrySendError::Disconnected(_)) => return,
                         };
@@ -333,6 +337,8 @@ pub(crate) fn start_console_refresh_worker(wake: UiWakeSender) -> Receiver<Conso
                             // hand, so the subscription may now move past it.
                             observed_graph = announced_graph;
                         } else if consecutive_collect_failures >= MAX_UNPACED_COLLECT_RETRIES {
+                            // timing(backoff): paced after repeated collect failures so a
+                            // failing broker is not spun against.
                             thread::sleep(CONSOLE_POLL_SLEEP);
                         }
                         if refresh_needs_ui_wake(delivered, produced_output, graph_changed) {
@@ -348,6 +354,8 @@ pub(crate) fn start_console_refresh_worker(wake: UiWakeSender) -> Receiver<Conso
                         crate::keytrace::count_failed_collect(errno);
                         report_failed_console_collect(errno, consecutive_collect_failures);
                         if consecutive_collect_failures >= MAX_UNPACED_COLLECT_RETRIES {
+                            // timing(backoff): paced after repeated collect failures so a
+                            // failing broker is not spun against.
                             thread::sleep(CONSOLE_POLL_SLEEP);
                         }
                         // The edge that announced this snapshot was never
@@ -418,6 +426,9 @@ pub(crate) fn start_console_refresh_worker(wake: UiWakeSender) -> Receiver<Conso
                                      polling instead and losing keystroke echo latency"
                                 ));
                             }
+                            // timing(hardware): the console broker refused the graph wait for
+                            // good (logged once above); the 16 ms recovery poll is the declared
+                            // degraded mode, not a primary mechanism.
                             thread::sleep(CONSOLE_POLL_SLEEP);
                             // Preserve the existing recovery poll for a failed
                             // readiness provider, without polling a healthy idle

@@ -422,7 +422,17 @@ fn prologue(outgoing: &mut CurrentReturn<'_>, rsp: usize, voluntary: bool) -> u6
         let target = runqueue_policy::affinity_target_cpu(slot, eligible);
         let wake = if target == cpu { runqueue::publish_local_wake(slot, target, runqueue::weight::value(slot)) }
             else { runqueue::publish_remote_wake(slot, target, runqueue::weight::value(slot)) };
-        assert!(!matches!(wake, runqueue::RemoteWakeOutcome::Rejected) || runqueue::owner(slot).state.is_terminal(), "original Current could not rehome");
+        // A raced waker may already have claimed the task and an affinity move
+        // taken it into `Migrating`; that custody holder publishes it, so the
+        // refusal is only a failure when nobody owns the task.
+        if matches!(wake, runqueue::RemoteWakeOutcome::Rejected) {
+            let owner = runqueue::owner(slot).state;
+            assert!(
+                owner.is_terminal() || owner == runqueue::RunOwnerState::Migrating
+                    || owner.wake_already_owned(),
+                "original Current could not rehome"
+            );
+        }
         #[cfg(not(test))]
         if let runqueue::RemoteWakeOutcome::Published { cpu, notify: true } = wake { crate::multitask::irq::request_target_reschedule(cpu); }
     }

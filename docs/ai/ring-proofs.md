@@ -1,0 +1,140 @@
+# Ring 3 / Ring 0 proof lane (Kani, loom, shuttle)
+
+- **Owner:** `formal/ring-proofs.tsv` (registry), `formal/ring-proof-kernel/`
+  (the proof crate), `formal/check-ring-proofs.py` (closure check) and
+  `formal/run-ring-proofs.sh` (lane, wired into `formal/verify-all.sh` as
+  `ring-proofs`). No production crate depends on any of it.
+- **What it is for:** cheap, local evidence for lock-free and sequential state
+  machines that have no TLA+ model and should not need one (no
+  `models.tsv`/`validators.tsv`/triangle row). It does not replace the
+  concurrency triangle for flows that already have one.
+- **Real source, not a mirror:** `build.rs` copies each `source` row's file,
+  cuts its trailing `#[cfg(test)]`/`#[cfg(kani)]` modules, applies the
+  registered `rule` rows (exact text, build fails when it stops matching) and,
+  for loom/shuttle, swaps `core::sync::atomic`/`core::hint` for the tool's and
+  drops `const` from `fn`. Hand-copied items (`ipc` constants, `EndpointOwner`)
+  are guarded by `mirror` rows. Kani builds the file verbatim.
+- **Adding a proof:** make the state machine a small file that depends only on
+  `core`/`alloc` (extract it, as `slot_pool.rs`, `class_limit.rs`,
+  `snapshot_signal.rs` were extracted), add a `source` row, write the harness in
+  `src/kani_proofs.rs` (needs `kani::cover!`) or in the lane's concurrency or
+  exhaustive modules, then add one `proof` row for the harness. Use `loom` or
+  `shuttle` for a backend-specific test and `loom+shuttle` only for both.
+  `python3 formal/check-ring-proofs.py` is part of formal preflight. The runner
+  also requires each Kani log to report success and at least one reached cover.
+- **Kani 0.67.0 limits that shape the harnesses:**
+  - `compare_exchange` reports `Ok` although the word differs
+    (`libs/rustos-kani-stubs`); harnesses stub it with
+    `#[kani::stub(AtomicU32::compare_exchange, ...)]`. `fetch_update` and
+    `core::hint::spin_loop` are stubbed the same way.
+  - Kani models atomics sequentially, so Kani covers every single-threaded
+    interleaving of the steps; real interleavings and memory ordering are the
+    loom (weak memory, exhaustive) and shuttle (randomized, deep) tests.
+  - `assert_eq!` on non-primitive values and array `==` pull in formatting and
+    `memcmp` unwinding; harnesses use `assert!` and element compares.
+  - `VecDeque` is not tractable: a 4-step harness over the real endpoint object
+    exceeded 9 GB in CBMC and was killed, so the endpoint queue and claim
+    protocol use `exhaustive` tests instead (every operation sequence up to a
+    fixed length, run on the real object, plus the loom/shuttle claim races).
+- **Bounds that differ from production** (stated, not hidden): `Gate`'s spin
+  budget is 2 instead of 4096 (rule row); `kmem_charge` uses 4 groups instead
+  of 64; loom runs with `preemption_bound = 3`; shuttle runs 3000 random
+  schedules.
+- **Mutation evidence:** the endpoint burst bound `2` -> `3` and dropping the
+  `reservation == 0` filter both fail the exhaustive tests.
+- **Gate mutations:** removing the gate's wake (`== HELD_CONTENDED` ->
+  `== 99`) deadlocks both loom and shuttle; `>=` -> `>` in `ClassLimit` fails
+  both. Re-run such a rule row locally when changing a harness.
+- **Not covered:** the kernel crates are not built by `cargo kani` (the
+  `x86_64`/`kernel-hal` dependencies do not compile on Kani's toolchain), so
+  Ring 0 proofs target self-contained files; locking around the endpoint object
+  is modelled as one Mutex, not proved.
+
+## Findings
+
+- **`transport_lifecycle.rs` store-buffering (fixed, 2026-11-30).** `try_claim`
+  stored `in_flight` then re-read the state; `request_drain`/`finish_drain`
+  stored the state then read `in_flight`. With Acquire/Release both sides may
+  read the old value, so `finish_drain` could succeed under a live claim and the
+  owner reset or unmapped shared state. Found by loom
+  (`drain finished under a live claim`). The four accesses are now SeqCst; on
+  x86 that is the same locked instruction and a plain load, and a locked RMW
+  already fenced on the target, so this is a memory-model defect with no
+  hardware evidence. loom 0.7 treats SeqCst as acquire/release and therefore
+  still rejects the fixed code: the test runs under shuttle only
+  (`ring3_sc_concurrency!`), and `mirror` rows keep the four SeqCst sites from
+  being weakened again. A herd7 litmus would be the independent check.
+- **netd `run_serialized_passes` store-buffering (fixed).** The requester
+  stored `requested` then CAS-read `running`; the runner stored `running=false`
+  then re-read `requested`. Acquire/Release lets both miss each other, so a
+  returned request is never re-run and a local-poll waiter sleeps until
+  unrelated traffic or its deadline. loom failed the original
+  (`a returned call's commit was never seen by any pass`). The four accesses
+  are SeqCst; the fixed protocol is a shuttle-only test.
+- **`ProcessStateLock` lost wake (fixed).** The blocker does
+  `waiting.fetch_add`, queue push, `state` CAS; the unlocker does `state.swap`
+  then `waiting.load`. The old comment called the swap a full barrier: true on
+  x86, not in the Rust memory model. loom reported
+  `deadlock; threads = [Blocked, Blocked]` (parked with the lock free). CAS,
+  swap, load and the counter are SeqCst now (`process_state_word.rs`, same
+  x86 instructions); the test is shuttle-only. An `AcqRel` + `fence(SeqCst)`
+  variant was accepted by loom but was not kept (it adds an `mfence` to unlock).
+- **`reply_publication` stale clear (fixed).** `clear_reply_publication` did
+  `CAS(owner, reply_id -> 0)` and then stored `ready = reply_id` even when the
+  CAS failed because a newer generation already owned the slot (the slab
+  retires the slot before the clear runs). Interleaved with that generation's
+  publish, the stale store lands last and makes a terminal reply look pending,
+  so `take_endpoint_response_for_wait` returns `Ok(None)` and the waiter sleeps
+  to its timeout. Needs the clearing vCPU stalled while another reuses the slot
+  and replies. shuttle, loom and the exhaustive lifecycle test all failed it
+  (`stale clear resurrected a terminal reply`). `ReplyMirror::clear` now only
+  CASes the exact owner handle.
+- **`irq_pool` `pop_free` data race (fixed, found by reading, not by a tool).**
+  `pop_free` read the head node's `next` as a plain `u32` while the thread that
+  had just popped that node reset the payload (including `next`). The tagged
+  CAS discarded the stale value, but the read was a data race and aliased the
+  payload's `&mut`. `next` is an `AtomicU32` link outside the `UnsafeCell`.
+  The `ps2-irq-pool-payload-race` variant now checks the whole reference
+  lifetime with loom's tracked `UnsafeCell`, not just pointer creation.
+  Shuttle separately exercises queue custody with the normal cell.
+- **Pattern (four of five findings).** Code written for x86 that relies on a
+  locked RMW being a full barrier, using Acquire/Release in the model. Same
+  shape each time: store A then read B on one side, store B then read A on the
+  other. Grep for it when adding a wait/wake or drain protocol.
+- Lane summary (2026-11-30): `lane_ps` (kernel/ps: child waiter table, kick
+  slot, request word, vfork table, slot dir, irq pool, task id, process state
+  word), `lane_mm` (lease table, grant registry and fault-frame reserve,
+  execution refs), `lane_ipc` (slab, reply mirror, ingestion waiter, doorbell),
+  `lane_r3` (netd serialized pass, vfsd geometry/budget/path/LRU/end table,
+  svc-runtime allocator lock, rootd pressure gate, wire and IDL codecs). Each
+  lane's registry part is `formal/ring-proofs.d/<lane>.tsv`; proofs and shims are
+  `formal/ring-proof-kernel/src/lane_<lane>_*.rs`.
+- Round two (`ps2`, `mm2`, `ipc2`, `sb`, `p1`–`p3`) adds real scheduler
+  arm/cancel/commit/wake and return custody, physical free-run geometry,
+  frame-source and heap ownership, virtual rendezvous and DVM waiter/generation
+  state, and host-modelled Ring 3 wake paths. Scheduler integration proves
+  exactly-once queue insertion, not exactly-once IRQ delivery. The six-step
+  rendezvous oracle does not force reuse; separately, the saturation test
+  fails if retirement stops advancing the generation (isolated source copy,
+  fresh target directory).
+- The store-buffering scanner (`tools/agent/scan-store-buffering.py`) finds
+  candidates, not violations. Round two fixed the input-ring's missing arm
+  fence and GPU epoch activation versus revoke. Network RX and TX now fence
+  both RustOS and Linux relay publish/recheck pairs: a standalone SeqCst arm
+  or recheck is insufficient when its peer publishes the cursor with Release.
+  On GPU replacement the reset must retain pending when an admitted
+  claim prevents drain completion. A speculative increment from a retired
+  epoch cannot make a newer activation fail; slot scrub is owned by the
+  serialized, finished drain rather than an unprotected count snapshot.
+- MM2's isolated mutation evidence is in
+  `formal/ring-proof-kernel/lane_mm2_evidence.md`: 29 of 34 runtime mutants
+  killed, and both Kani arithmetic controls rejected. The five survivors are
+  recorded, not counted as kills or taken as evidence to weaken ordering.
+- Remaining limits: the full DVM broker integration (install/drain/IRQ and
+  block/display hardware) and real VMA/page-table mutation are outside the
+  bounded source models. Endpoint constraints cover queue custody; endpoint
+  handle integration and syscall/IRQ plumbing still rely on native tests and
+  KVM. `docs/ai/polling-p1.md`, `docs/ai/polling-p2.md` and
+  `docs/ai/polling-p3.md` distinguish implemented wakes from missing producers.
+- Kani 0.67 `compare_exchange` and CBMC `VecDeque`/64-bit division limits are in
+  the section above; they produced no production findings.

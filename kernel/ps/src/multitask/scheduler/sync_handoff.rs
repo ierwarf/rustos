@@ -376,24 +376,26 @@ impl SyncHandoffState {
         let record = direct_owner
             .map(|(owner, cpu)| record.bind_direct_owner(owner, cpu))
             .unwrap_or(record);
-        if let Some(slot_ref) = self
-            .records
-            .find_mut(&SYNC_HANDOFF_POOL, |queued| queued.task_id == record.task_id)
-        {
-            let existing = *slot_ref;
-            let supersedes_stale_reply =
-                matches!(record.custody, SyncHandoffCustody::Direct { .. })
-                    && matches!(existing.custody, SyncHandoffCustody::ReplyWake { .. })
-                    && direct_owner.is_some_and(|(owner, target_cpu)| {
-                        owner.state == runqueue::RunOwnerState::DirectHandoff
-                            && owner.runnable
-                            && owner.cpu == Some(target_cpu)
-                            && (existing.slot != record.slot
-                                || !existing.matches_dispatch_owner(owner))
-                    });
-            if record.refreshes(existing) || supersedes_stale_reply {
-                *slot_ref = record;
-            }
+        if self.records.update_first(
+            &SYNC_HANDOFF_POOL,
+            |queued| queued.task_id == record.task_id,
+            |slot_ref| {
+                let existing = *slot_ref;
+                let supersedes_stale_reply =
+                    matches!(record.custody, SyncHandoffCustody::Direct { .. })
+                        && matches!(existing.custody, SyncHandoffCustody::ReplyWake { .. })
+                        && direct_owner.is_some_and(|(owner, target_cpu)| {
+                            owner.state == runqueue::RunOwnerState::DirectHandoff
+                                && owner.runnable
+                                && owner.cpu == Some(target_cpu)
+                                && (existing.slot != record.slot
+                                    || !existing.matches_dispatch_owner(owner))
+                        });
+                if record.refreshes(existing) || supersedes_stale_reply {
+                    *slot_ref = record;
+                }
+            },
+        ) {
             return true;
         }
         if self.records.len() >= self.capacity || !self.records.push_back(&SYNC_HANDOFF_POOL, record) {

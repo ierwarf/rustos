@@ -596,6 +596,7 @@ fn write_debug_bytes_with(
             break;
         }
         if written != bytes.len() {
+            // timing(backoff): the kernel console buffer was full (EAGAIN) and publishes no space notification; at most 64 yields per diagnostic line, then the bytes are counted as abandoned
             yield_now();
         }
     }
