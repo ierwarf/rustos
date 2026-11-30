@@ -328,6 +328,18 @@ pub(super) fn syscall_linux_rustos_job(args_ptr: u64) -> u64 {
         if let Some(pending) = pending.as_mut() {
             pending.commit()?;
         }
+        // The service's single receive loop commits its local grant ledger
+        // before it can serve the next launch request. These are wake hints,
+        // not evidence that a new grant is available.
+        let loader_change = matches!(args.op, JOB_OP_KILL | JOB_OP_DUPLICATE_HANDLE)
+            && (args.op != JOB_OP_KILL || args.remaining == 0)
+            && ipc_ops::process_owns_live_service_endpoint(caller, linux_abi::IPC_SERVICE_LOADERD);
+        let root_change = matches!(args.op, JOB_OP_KILL | JOB_OP_SET_LIMITS)
+            && (args.op != JOB_OP_KILL || args.remaining == 0)
+            && ipc_ops::process_owns_live_service_endpoint(caller, linux_abi::IPC_SERVICE_ROOTD);
+        if loader_change || root_change {
+            ipc_ops::notify_application_capacity_release();
+        }
         Ok(())
     })())
 }

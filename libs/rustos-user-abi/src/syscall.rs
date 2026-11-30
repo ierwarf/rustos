@@ -285,6 +285,8 @@ pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY: u64 = 0x5255_0069;
 /// no data, no reply, no authority to call or to read. Kernel publication and
 /// withdrawal of an allowed service also latch the endpoint; neither is a
 /// verdict and consumers must revalidate the service before using its data.
+/// For LOADERD, actual task/process reclamation and policy Job changes are
+/// additional hints to retry admission; the kernel does not promise a grant.
 pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW: u64 = 0x5255_006a;
 /// Wait for a display control notification newer than arg0, bounded by arg1
 /// milliseconds. Returns an opaque notification epoch, not fence completion.

@@ -127,10 +127,59 @@ fn report_mutation_result(action: &str, result: MutationCompletion) {
     }
 }
 
-/// How long a click keeps asking while other programs hold the application
-/// budget (a session harness such as `ipcbench` holds it for its whole run).
-const BUDGET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Preserve the original 90-second retry window and finite submission count.
+/// Free RAM can also change without a task/Job release, and EAGAIN may be a
+/// personality transport failure, so retain a slow audit of those cases.
+const BUDGET_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
+// timing(park): liveness audit for memory-only changes and ambiguous EAGAIN.
+const BUDGET_AUDIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const BUDGET_RETRY_ATTEMPTS: u32 = 90;
+
+// Endpoints are process-owned and have no individual close syscall. Reuse at
+// most four private latches; never let one launch consume another's wake.
+static BUDGET_LATCHES: Mutex<[(bool, u64); MAX_LAUNCHES_IN_FLIGHT]> =
+    Mutex::new([(false, 0); MAX_LAUNCHES_IN_FLIGHT]);
+
+struct BudgetLatch {
+    index: usize,
+    endpoint: u64,
+}
+
+impl BudgetLatch {
+    fn acquire() -> Option<Self> {
+        if !sys::running_on_rustos() { return None; }
+        let (index, endpoint) = {
+            let mut slots = BUDGET_LATCHES.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = slots.iter().position(|(busy, _)| !*busy)?;
+            slots[index].0 = true;
+            (index, slots[index].1)
+        };
+        let mut latch = Self { index, endpoint };
+        if latch.endpoint == 0 {
+            let endpoint = rustos_svc_runtime::ipc::endpoint_create_with_limits(1, 0);
+            if endpoint <= 0 { return None; }
+            latch.endpoint = endpoint as u64;
+        }
+        // Enrol before the first attempt; a release during that attempt is
+        // already latched. Preserve the endpoint on refusal for later reuse.
+        let status = rustos_svc_runtime::ipc::allow_notify_service(
+            latch.endpoint, rustos_user_abi::syscall::IPC_SERVICE_LOADERD,
+        );
+        (status >= 0).then_some(latch)
+    }
+
+    fn park(&self, duration: std::time::Duration) {
+        let ms = duration.as_nanos().div_ceil(1_000_000).max(1) as u64;
+        rustos_svc_runtime::ipc::park_on_notify(self.endpoint, ms);
+    }
+}
+
+impl Drop for BudgetLatch {
+    fn drop(&mut self) {
+        let mut slots = BUDGET_LATCHES.lock().unwrap_or_else(PoisonError::into_inner);
+        slots[self.index] = (false, self.endpoint);
+    }
+}
 
 /// `EAGAIN` here means loaderd refused the application budget (or its
 /// personality gate) while other programs hold it. Runtimed owns waiting for its
@@ -139,8 +188,9 @@ const BUDGET_RETRY_ATTEMPTS: u32 = 90;
 /// deadline), so neither reaches this loop. Never resubmit an unknown outcome.
 fn launch_until_budget_admits(
     mut attempt: impl FnMut() -> Result<MutationCompletion, i32>,
-    mut sleep: impl FnMut(std::time::Duration),
+    mut park: impl FnMut(std::time::Duration),
 ) -> Result<MutationCompletion, i32> {
+    let deadline = std::time::Instant::now() + BUDGET_RETRY_WINDOW;
     let mut refused = 0;
     loop {
         match attempt()? {
@@ -148,12 +198,14 @@ fn launch_until_budget_admits(
                 if refused < BUDGET_RETRY_ATTEMPTS =>
             {
                 refused += 1;
-                // timing(backoff): budget release is observed by loaderd only on
-                // its next request (`ApplicationJobs::collect` is demand-driven)
-                // because the kernel publishes no process/Job exit edge to
-                // Ring 3 yet, so nothing can wake a parked refusal. Replace with
-                // a runtimed-parked retry once that exit edge exists.
-                sleep(BUDGET_RETRY_INTERVAL);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() { return Ok(MutationCompletion::Rejected(libc::EAGAIN)); }
+                // The hint only ends the park. The next transaction re-observes
+                // capacity and loaderd collects retired Jobs before granting.
+                park(remaining.min(BUDGET_AUDIT_INTERVAL));
+                if std::time::Instant::now() >= deadline {
+                    return Ok(MutationCompletion::Rejected(libc::EAGAIN));
+                }
             }
             other => return Ok(other),
         }
@@ -170,13 +222,19 @@ pub(super) fn launch_program_async(desktop_file_id: String) {
         sys::UiThreadRole::Background,
         "uiserver-program-launch",
         move || {
+            let latch = BudgetLatch::acquire();
             match RuntimeClient::open_default().and_then(|runtime| {
                 launch_until_budget_admits(
                     || {
                         let transaction = runtime.launch_transaction(for_thread.as_str())?;
                         Ok(execute_mutation(&runtime, &transaction))
                     },
-                    std::thread::sleep,
+                    |duration| match latch.as_ref() {
+                        Some(latch) => latch.park(duration),
+                        // timing(backoff): endpoint admission failed, so no
+                        // registered wake source exists for this launch.
+                        None => std::thread::sleep(duration),
+                    },
                 )
             }) {
                 Ok(result) => report_mutation_result("launch", result),
