@@ -21,7 +21,7 @@ pub mod endpoint {
         receive_or_wait_inline_payload,
     };
     pub use crate::ipc::{
-        EndpointNotifyWake, allow_notify_service, is_owned_by_process, notify_endpoint, notify_services,
+        EndpointNotifyWake, allow_notify_service, is_owned_by_process, notify_endpoint, notify_services, notify_service_lifecycle,
         receive_or_wait_notifiable_inline_payload,
     };
 

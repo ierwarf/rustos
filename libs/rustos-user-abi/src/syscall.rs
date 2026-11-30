@@ -282,7 +282,9 @@ pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY: u64 = 0x5255_0069;
 /// grant names the service rather than a pid, so a restarted provider keeps it
 /// and a process that stops owning the service loses it with no revoke call.
 /// It lets a provider end a client's bounded receive early and nothing else:
-/// no data, no reply, no authority to call or to read.
+/// no data, no reply, no authority to call or to read. Kernel publication and
+/// withdrawal of an allowed service also latch the endpoint; neither is a
+/// verdict and consumers must revalidate the service before using its data.
 pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW: u64 = 0x5255_006a;
 /// Wait for a display control notification newer than arg0, bounded by arg1
 /// milliseconds. Returns an opaque notification epoch, not fence completion.

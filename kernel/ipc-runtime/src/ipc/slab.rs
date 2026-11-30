@@ -389,6 +389,24 @@ impl<T, const N: usize, const CLASS: u8> GenerationalSlab<T, N, CLASS> {
         });
     }
 
+    /// Apply under one slot guard, then deliver that slot's result after
+    /// releasing the guard. No allocation or nested scheduler lock is needed.
+    #[track_caller]
+    pub fn visit_mut_then<R>(
+        &self,
+        mut visit: impl FnMut(u64, &mut T) -> Option<R>,
+        mut after: impl FnMut(R),
+    ) {
+        self.for_each_occupied_index_from(0, |index| {
+            let result = self.with_slot(index, |slot| {
+                let handle = slot.handle(index);
+                slot.value.as_mut().and_then(|value| visit(handle, value))
+            });
+            if let Some(result) = result { after(result); }
+            true
+        });
+    }
+
     #[cfg(test)]
     #[track_caller]
     pub fn find_handle(&self, predicate: impl FnMut(&T) -> bool) -> Option<u64> {

@@ -271,15 +271,32 @@ pub fn notify_endpoint(
             if !owner && (object.notify_services & caller_services) == 0 {
                 return Err(IpcError::PermissionDenied);
             }
-            object.notified = true;
-            let mut wake = EndpointNotifyWake { receivers: [0; super::MAX_ENDPOINT_WAITERS], len: 0 };
-            for waiter in object.waiting_receivers.iter().take(super::MAX_ENDPOINT_WAITERS) {
-                wake.receivers[wake.len] = waiter.task_id;
-                wake.len += 1;
-            }
-            Ok(wake)
+            Ok(latch_notification(object))
         })
         .ok_or(IpcError::InvalidHandle)?
+}
+
+fn latch_notification(object: &mut EndpointObject) -> EndpointNotifyWake {
+    object.notified = true;
+    let mut wake = EndpointNotifyWake { receivers: [0; super::MAX_ENDPOINT_WAITERS], len: 0 };
+    for waiter in object.waiting_receivers.iter().take(super::MAX_ENDPOINT_WAITERS) {
+        wake.receivers[wake.len] = waiter.task_id;
+        wake.len += 1;
+    }
+    wake
+}
+
+/// Publication and withdrawal of an opted-in service are also wake hints.
+/// Only kernel lifecycle producers call this. The mask is tested under each
+/// live slot's guard, the latch is set there, and wake delivery runs outside
+/// the guard. Consumers still authenticate the provider and re-enrol.
+pub fn notify_service_lifecycle(service_id: u64, wake: impl FnMut(EndpointNotifyWake)) {
+    if service_id >= 64 { return; }
+    let bit = 1_u64 << service_id;
+    ENDPOINTS.visit_mut_then(
+        |_, object| (object.notify_services & bit != 0).then(|| latch_notification(object)),
+        wake,
+    );
 }
 
 /// Lets the process that owns `service_id` notify `endpoint`. Only the

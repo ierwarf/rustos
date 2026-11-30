@@ -488,6 +488,17 @@ fn notify_service_revocation(service_id: u64) {
         linux_abi::IPC_SERVICE_NETD => kernel_io_manager::api::network::notify_owner_revoked(),
         _ => {}
     }
+    notify_service_lifecycle(service_id);
+}
+
+fn notify_service_lifecycle(service_id: u64) {
+    let mut woke = false;
+    kernel_ipc_runtime::api::endpoint::notify_service_lifecycle(service_id, |wake| {
+        for &task_id in wake.receivers() {
+            woke |= multitask::wake_task(task_id);
+        }
+    });
+    if woke { multitask::request_deferred_reschedule(); }
 }
 
 fn service_exit_requires_input_policy_withdrawal(service_id: u64) -> bool {
@@ -1225,6 +1236,7 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
     );
     record_service_endpoint_milestone("ipc-service-register", service_id, process_id, endpoint);
     wake_registered_service_endpoint_waiters(service_id, process_id);
+    notify_service_lifecycle(service_id);
     if service_id != linux_abi::IPC_SERVICE_ROOTD {
         notify_rootd_supervisor();
     }
