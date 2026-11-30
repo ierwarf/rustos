@@ -32,6 +32,23 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub(crate) const PROTECTED_PIDS_MAX: usize = 64;
 // timing(expiry): after the watchdog pulse expires the inline pressure pass may run.
 pub(crate) const THREAD_STALE_NS: u64 = 1_000_000_000;
+/// Longest the pressure thread parks with nothing engaged. The kernel latches
+/// the thread's endpoint on every free-page threshold edge, so this is only the
+/// liveness beat the supervisor's watchdog reads (`THREAD_STALE_NS`), never the
+/// way a crossing is found.
+// timing(heartbeat): the liveness beat read by the supervisor watchdog; a crossing is
+// found by the kernel's endpoint latch, not by this bound.
+pub(crate) const HEARTBEAT_MS: u64 = 250;
+const _: () = assert!(HEARTBEAT_MS * 2 * 1_000_000 <= THREAD_STALE_NS);
+
+/// How long the pressure thread parks after a pass. While pressure is engaged
+/// (the kernel holds its subscription low, free pages are at or below the
+/// reserve, a kill is still settling, or no subscription exists to wake it) the
+/// governor's state machine needs a pass every `pace_ms`; otherwise only the
+/// kernel edge or the heartbeat ends the wait.
+pub(crate) const fn wait_ms(engaged: bool, subscribed: bool, pace_ms: u64) -> u64 {
+    if engaged || !subscribed { pace_ms } else { HEARTBEAT_MS }
+}
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +63,12 @@ pub(crate) struct PressureGate {
     protected_overflow: AtomicBool,
     realm_handle: AtomicU64,
     realm_job: AtomicU64,
+    /// Written by every pass: whether pressure needs paced follow-up passes.
+    /// True until a pass proves calm, so a census that fails never idles.
+    engaged: AtomicBool,
+    /// The free-page level the kernel subscription is armed at (the reserve
+    /// the first successful census reported); zero until known.
+    threshold_pages: AtomicU64,
     protected: [AtomicU64; PROTECTED_PIDS_MAX],
 }
 
@@ -77,6 +100,8 @@ impl PressureGate {
             protected_overflow: AtomicBool::new(false),
             realm_handle: AtomicU64::new(0),
             realm_job: AtomicU64::new(0),
+            engaged: AtomicBool::new(true),
+            threshold_pages: AtomicU64::new(0),
             protected: [ZERO; PROTECTED_PIDS_MAX],
         }
     }
@@ -144,6 +169,26 @@ impl PressureGate {
         None
     }
 
+    /// Records the outcome of a pass: `None` for a census that failed (cannot
+    /// prove calm, stay engaged), else the reserve and whether to stay paced.
+    pub(crate) fn publish_pass(&self, outcome: Option<(u64, bool)>) {
+        match outcome {
+            Some((reserve_pages, engaged)) => {
+                self.threshold_pages.store(reserve_pages, Ordering::Release);
+                self.engaged.store(engaged, Ordering::Release);
+            }
+            None => self.engaged.store(true, Ordering::Release),
+        }
+    }
+
+    pub(crate) fn engaged(&self) -> bool {
+        self.engaged.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn threshold_pages(&self) -> u64 {
+        self.threshold_pages.load(Ordering::Acquire)
+    }
+
     pub(crate) fn mark_thread_started(&self, now_ns: u64) {
         self.thread_beat_ns.store(now_ns, Ordering::Release);
         self.thread_started.store(true, Ordering::Release);
@@ -165,8 +210,10 @@ impl PressureGate {
 
     /// Runs `pass` if it is due and nobody else is running it. Returns whether
     /// it ran. Never blocks: a busy gate means another context is mid-pass.
-    fn run_due(&self, now_ns: u64, interval_ns: u64, pass: impl FnOnce()) -> bool {
-        if now_ns < self.next_pass_ns.load(Ordering::Acquire) {
+    /// `force` skips the cadence check: the dedicated thread runs on a kernel
+    /// edge, which a recent pass must not swallow.
+    fn run_due(&self, now_ns: u64, interval_ns: u64, force: bool, pass: impl FnOnce()) -> bool {
+        if !force && now_ns < self.next_pass_ns.load(Ordering::Acquire) {
             return false;
         }
         if self
@@ -178,7 +225,7 @@ impl PressureGate {
         }
         // Re-check under the gate: a context that read the stale deadline
         // before another pass finished must not run a second back-to-back pass.
-        if now_ns < self.next_pass_ns.load(Ordering::Acquire) {
+        if !force && now_ns < self.next_pass_ns.load(Ordering::Acquire) {
             self.busy.store(false, Ordering::Release);
             return false;
         }
@@ -189,10 +236,27 @@ impl PressureGate {
         true
     }
 
-    /// The dedicated thread's iteration: always runs when due.
+    /// The dedicated thread's iteration: runs on every wake (kernel edge,
+    /// pace or heartbeat), never gated by the inline fallback's cadence.
     pub(crate) fn thread_step(&self, now_ns: u64, interval_ns: u64, pass: impl FnOnce()) -> bool {
         self.beat(now_ns);
-        self.run_due(now_ns, interval_ns, pass)
+        self.run_due(now_ns, interval_ns, true, pass)
+    }
+
+    /// The next genuine watchdog or inline census deadline. If the worker
+    /// wedges in a running pass, the inline path cannot take its gate; do not
+    /// busy-loop on that pass's past deadline.
+    pub(crate) fn supervisor_due_ns(&self, now_ns: u64, interval_ns: u64) -> u64 {
+        let watchdog_at = self.thread_beat_ns.load(Ordering::Acquire).saturating_add(THREAD_STALE_NS);
+        if self.thread_started() && watchdog_at > now_ns {
+            return watchdog_at;
+        }
+        let next = self.next_pass_ns.load(Ordering::Acquire);
+        if next <= now_ns && self.busy.load(Ordering::Acquire) {
+            now_ns.saturating_add(interval_ns)
+        } else {
+            next
+        }
     }
 
     /// The supervisor loop's / loader worker's fallback: runs only while the
@@ -201,7 +265,7 @@ impl PressureGate {
         if self.thread_is_serving(now_ns) {
             return false;
         }
-        self.run_due(now_ns, interval_ns, pass)
+        self.run_due(now_ns, interval_ns, false, pass)
     }
 }
 
@@ -238,10 +302,45 @@ mod tests {
         let gate = PressureGate::new();
         assert!(gate.thread_step(0, INTERVAL, || {
             // A concurrent context finds the gate busy and skips.
-            assert!(!gate.run_due(u64::MAX / 2, INTERVAL, || panic!("reentered")));
+            assert!(!gate.run_due(u64::MAX / 2, INTERVAL, true, || panic!("reentered")));
         }));
-        assert!(!gate.thread_step(INTERVAL - 1, INTERVAL, || panic!("early")));
-        assert!(gate.thread_step(INTERVAL, INTERVAL, || {}));
+        // The inline fallback stays cadenced.
+        gate.mark_thread_started(0);
+        assert!(!gate.run_due(INTERVAL - 1, INTERVAL, false, || panic!("early")));
+        assert!(gate.run_due(INTERVAL, INTERVAL, false, || {}));
+    }
+
+    /// A kernel edge right after a pass must not be swallowed by the cadence:
+    /// the latch is consumed by the wake, so a skipped pass would be a lost wake.
+    #[test]
+    fn thread_pass_on_an_edge_is_never_gated_by_the_cadence() {
+        let gate = PressureGate::new();
+        assert!(gate.thread_step(0, INTERVAL, || {}));
+        assert!(gate.thread_step(1, INTERVAL, || {}), "edge 1 ns after a pass still runs");
+        let busy = PressureGate::new();
+        assert!(busy.thread_step(0, INTERVAL, || {
+            assert!(!busy.thread_step(1, INTERVAL, || panic!("reentered")));
+        }));
+    }
+
+    #[test]
+    fn idle_parks_for_the_heartbeat_only_when_calm_and_subscribed() {
+        assert_eq!(wait_ms(false, true, 20), HEARTBEAT_MS);
+        assert_eq!(wait_ms(true, true, 20), 20, "episode paced");
+        assert_eq!(wait_ms(false, false, 20), 20, "no subscription, no wake source");
+        assert!(HEARTBEAT_MS * 1_000_000 < THREAD_STALE_NS, "beat outruns the watchdog");
+    }
+
+    #[test]
+    fn a_failed_census_never_idles_the_thread() {
+        let gate = PressureGate::new();
+        assert!(gate.engaged(), "engaged until a pass proves calm");
+        gate.publish_pass(Some((640, false)));
+        assert!(!gate.engaged());
+        assert_eq!(gate.threshold_pages(), 640);
+        gate.publish_pass(None);
+        assert!(gate.engaged());
+        assert_eq!(gate.threshold_pages(), 640, "the reserve is kept for the subscription");
     }
 
     #[test]

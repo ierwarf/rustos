@@ -182,6 +182,8 @@ pub(super) fn revoke_transport(reason: &str, sequence: u64) {
     // reset's lifecycle activation and `TRANSPORT_REVOKED` recheck), and is
     // visible before every peer-ready or acknowledgement field is cleared.
     TRANSPORT_REVOKED.store(true, Ordering::SeqCst);
+    publish_gpu_wake();
+    app_buffer_event::publish();
     GPU_LIFECYCLE.request_drain();
     GPU_EPOCH_RESET_PENDING.store(true, Ordering::Release);
     // ORDERING: revocation clears submit flags, peer readiness and the expected invitation with Release after the

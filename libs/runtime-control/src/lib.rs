@@ -333,13 +333,38 @@ impl RuntimeClient {
 
     /// Query without admitting a new operation, even after its admission deadline.
     pub fn query_transaction(&self, transaction: &RuntimeTransaction) -> MutationOutcome {
+        self.query_transaction_with_wait(transaction, false)
+    }
+
+    /// Wait for this exact transaction's terminal publication. `Pending`
+    /// means the bounded park was healthy and must be re-armed; `Transport`
+    /// is a failure of this attempt, not permission to submit the mutation.
+    pub fn watch_transaction(&self, transaction: &RuntimeTransaction) -> MutationOutcome {
+        self.query_transaction_with_wait(transaction, true)
+    }
+
+    fn query_transaction_with_wait(&self, transaction: &RuntimeTransaction, park: bool) -> MutationOutcome {
         let remaining = match transaction.query_remaining() {
             Ok(remaining) => remaining,
             Err(err) => return MutationOutcome::Unknown(err),
         };
         let mut request = transaction.request;
         request.flags = REQUEST_FLAG_QUERY;
-        self.mutation_exchange(&request, remaining.min(Duration::from_millis(500)))
+        if park {
+            // Leave space for the response near the replay horizon; do not
+            // turn the last transport budget into a busy query loop.
+            let wait_ms = (remaining / 2).as_millis().min(u128::from(RUNTIME_WATCH_MAX_WAIT_MS));
+            if wait_ms == 0 {
+                return MutationOutcome::Unknown(libc::ESTALE);
+            }
+            request.wait_ms = wait_ms as u16;
+        }
+        let transport = if park {
+            watch_io_timeout(Duration::from_millis(u64::from(request.wait_ms)))
+        } else {
+            Duration::from_millis(500)
+        };
+        self.mutation_exchange(&request, remaining.min(transport))
     }
 
     fn mutation_exchange(&self, request: &RuntimeRequest, timeout: Duration) -> MutationOutcome {

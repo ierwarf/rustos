@@ -14,6 +14,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
 /* These bounds are deliberately shared with runtimed's private KVM contract. */
 #define SMPQUAL_MIN_WORK_UNITS 1ULL
@@ -21,7 +22,6 @@
 #define SMPQUAL_MIN_DEADLINE_MS 100ULL
 #define SMPQUAL_MAX_DEADLINE_MS 30000ULL
 
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
 #define SYS_RUSTOS_PRODUCT_MILESTONE 0x52550046UL
 #define PRODUCT_MILESTONE_SMPQUAL_READY 7UL
 #define PRODUCT_MILESTONE_SMPQUAL_START 8UL
@@ -67,8 +67,8 @@ static void debug_line(const char *format, ...) {
     if (length >= sizeof(line)) {
         length = sizeof(line) - 1;
     }
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, line, length);
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, "\n", 1UL);
+    (void)rustos_debug_write(line, length);
+    (void)rustos_debug_write("\n", 1UL);
 }
 
 static bool deadline_expired(const struct timespec *deadline) {

@@ -1,13 +1,13 @@
 use super::{
     packet_provider_state_from_wire, poll_turn_changes_readiness, settle_socket_publication_at,
     start_inet_socket_provider_at, NetdIpcRequest, PacketProviderState, PollIngressSingleResult,
-    PollResult, INET_READINESS_POLL_INTERVAL, NET_BROKER_PACKET_STATUS_ACTIVE,
+    PollResult, PACKET_POLLING_ONLY_CADENCE, NET_BROKER_PACKET_STATUS_ACTIVE,
     NET_BROKER_PACKET_STATUS_AWAITING_AUTHENTICATED_CONTROL, NET_BROKER_PACKET_STATUS_UNAVAILABLE,
 };
 
 #[test]
 fn inet_readiness_poll_is_bounded_without_one_millisecond_churn() {
-    assert_eq!(INET_READINESS_POLL_INTERVAL.as_millis(), 10);
+    assert_eq!(PACKET_POLLING_ONLY_CADENCE.as_millis(), 10);
 }
 
 #[test]
@@ -112,4 +112,17 @@ fn packet_provider_wire_states_are_explicit_and_fail_closed() {
         Ok(PacketProviderState::Active)
     );
     assert_eq!(packet_provider_state_from_wire(99), Err(libc::EPROTO));
+}
+
+#[test]
+fn receive_mode_wire_is_closed_and_unknown_values_are_refused() {
+    use super::packet_provider::{packet_receive_mode_from_wire, PacketReceiveMode};
+    use rustos_user_abi::syscall::{
+        NET_BROKER_PACKET_RX_MODE_DOORBELL, NET_BROKER_PACKET_RX_MODE_POLLING_ONLY,
+    };
+    assert_eq!(packet_receive_mode_from_wire(NET_BROKER_PACKET_RX_MODE_DOORBELL), Ok(PacketReceiveMode::Doorbell));
+    assert_eq!(packet_receive_mode_from_wire(NET_BROKER_PACKET_RX_MODE_POLLING_ONLY), Ok(PacketReceiveMode::PollingOnly));
+    for bad in [0, 3, u64::MAX] {
+        assert_eq!(packet_receive_mode_from_wire(bad), Err(libc::EPROTO));
+    }
 }

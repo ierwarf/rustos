@@ -63,6 +63,28 @@ impl VfsState {
                 response.descriptors[0] =
                     vfs_descriptor("mount-graph", request.header.op, mount_generation, 0);
             }
+            COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH => {
+                // Only the two consumers of the boot-volume edge may enrol; the
+                // sender is already proven to be `subject_pid`. The reply is the
+                // per-mount ready snapshot sampled under the enrolment.
+                let pid = request.header.subject_pid;
+                let admitted = rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_UISERVER, pid)
+                    >= 0
+                    || rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSIOND, pid) >= 0;
+                if !admitted {
+                    response.status = EACCES;
+                    return response;
+                }
+                match volume_watch::enrol(pid, request.arg0) {
+                    Ok(snapshot) => {
+                        response.value0 = snapshot.epoch;
+                        response.value1 = snapshot.flags;
+                        response.payload_len = 8;
+                        response.payload[..8].copy_from_slice(&snapshot.mount_generation.to_le_bytes());
+                    }
+                    Err(errno) => response.status = errno,
+                }
+            }
             COMMERCIAL_MAX_VFSD_OP_PATH_RESOLVE => {
                 let path = commercial_request_path(request);
                 // Canonicalize before routing, as the VFS IPC path does.

@@ -209,25 +209,17 @@ const BLOCKING_RETRY_MAX_DOUBLINGS: u32 = 2;
 // authenticated relay; 250 ms was shorter than a normal cold KVM handshake and
 // turned a healthy transitional aperture into a permanent ENODEV for netprobe.
 const AUTHENTICATED_CONTROL_WAIT: Duration = Duration::from_secs(5);
-const AUTHENTICATED_CONTROL_RETRY: Duration = Duration::from_millis(4);
-/// The DVM packet ring has no interrupt edge exposed to userspace. Keep the
-/// provider-side ingress check bounded and substantially below an interactive
-/// deadline; only an actual smoltcp socket-state transition advances the
-/// public wait-set generation. Each turn processes at most the fixed ingress
-/// budget before yielding, even if a hostile producer keeps refilling the ring.
-// The DVM ring has no userspace eventfd; 10 ms avoids unchanged-readiness wakeup churn.
-const INET_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// Cadence when no socket exists to service.
-///
-/// This worker takes the global net lock every tick to drive TCP timers and
-/// retransmits, which is work only a live socket can need. With no sockets
-/// there is none, yet the tick still acquired the lock a hundred times a
-/// second for the whole life of the session, contending with the request loop
-/// that shares it. The stack exposes no next-deadline hint to sleep against
-/// (smoltcp's `poll_delay` has no equivalent here), so back off on the one
-/// condition that is certain instead, and return to the tight cadence the
-/// moment a socket exists.
-const INET_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Cadence of the declared polling-only receive mode. It applies only when the
+/// kernel reports `NET_BROKER_PACKET_RX_MODE_POLLING_ONLY` (no valid MSI-X
+/// doorbell), and only while an INET stack exists to drain the ring.
+// timing(hardware): a polling-only attachment has no receive interrupt, so the
+// ring cursor is the only RX signal; a doorbell attachment never uses this.
+const PACKET_POLLING_ONLY_CADENCE: Duration = Duration::from_millis(10);
+/// Retry period after a packet wait fails for a reason that no netd or kernel
+/// event reports (ring corruption, transient arm failure, rejected authority).
+// timing(backoff): bounded retry of a failed packet wait; authority loss and
+// activation are event-driven and never use this.
+const PACKET_RELAY_FAILURE_BACKOFF: Duration = Duration::from_millis(100);
 // Drain up to one 64-slot transport ring per worker turn.
 const INET_READINESS_POLL_BUDGET: usize = 64;
 /// Upper bound on how long a timer-only smoltcp socket transition may go
@@ -534,6 +526,18 @@ fn lock_net_state() -> NetStateGuard<'static> {
     }
 }
 
+/// Lock for the INET worker: unlike `lock_net_state`, dropping it never
+/// publishes local work.
+fn lock_net_state_quiet() -> NetStateGuard<'static> {
+    match net_state().lock() {
+        Ok(guard) => NetStateGuard::worker(guard),
+        Err(_) => {
+            eprintln!("netd: state lock poisoned; exiting");
+            std::process::exit(101)
+        }
+    }
+}
+
 fn net_state() -> &'static Mutex<NetState> {
     static STATE: OnceLock<Mutex<NetState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(NetState::new()))
@@ -563,6 +567,37 @@ fn state_waiter_epoch() -> u64 {
         .lock()
         .map(|seq| *seq)
         .unwrap_or(0)
+}
+
+fn packet_authority_signal() -> &'static (Mutex<u64>, Condvar) {
+    static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// Epoch of the broker transport lease (grant/revoke/reset) as published by
+/// netd. Distinct from the state epoch so socket readiness churn never wakes
+/// the packet relay's authority wait.
+fn packet_authority_epoch() -> u64 {
+    packet_authority_signal().0.lock().map(|seq| *seq).unwrap_or(0)
+}
+
+/// Publishes after the broker lease changed and local policy was updated.
+fn notify_packet_authority() {
+    let (lock, cv) = packet_authority_signal();
+    if let Ok(mut seq) = lock.lock() {
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+}
+
+/// Parks until the packet authority epoch differs from `seen_epoch`; no timer.
+/// The caller snapshotted the epoch before the probe that observed the state.
+fn park_until_packet_authority_change(seen_epoch: u64) {
+    let (lock, cv) = packet_authority_signal();
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *guard == seen_epoch {
+        guard = cv.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
 }
 
 fn wait_state_change(seen_epoch: u64, timeout: Duration) -> u64 {
@@ -618,7 +653,7 @@ mod ipv6_and_options_tests;
 #[cfg(test)]
 mod idle_cadence_tests {
     use super::{
-        INET_IDLE_POLL_INTERVAL, INET_READINESS_POLL_INTERVAL, NETD_MAX_IDLE_WAIT_MS,
+        PACKET_RELAY_FAILURE_BACKOFF, PACKET_POLLING_ONLY_CADENCE, NETD_MAX_IDLE_WAIT_MS,
         local_poll_budget_ms_for_deadline,
     };
 
@@ -626,12 +661,12 @@ mod idle_cadence_tests {
     fn an_idle_stack_backs_off_without_relaxing_the_live_socket_cadence() {
         // A live socket keeps the timer/retransmit cadence it had.
         assert_eq!(
-            INET_READINESS_POLL_INTERVAL,
+            PACKET_POLLING_ONLY_CADENCE,
             std::time::Duration::from_millis(10)
         );
         // And the idle cadence has to be a real back-off, or the global net
         // lock is still being taken at the same rate for no work.
-        assert!(INET_IDLE_POLL_INTERVAL >= INET_READINESS_POLL_INTERVAL * 4);
+        assert!(PACKET_RELAY_FAILURE_BACKOFF >= PACKET_POLLING_ONLY_CADENCE * 4);
     }
 
     #[test]

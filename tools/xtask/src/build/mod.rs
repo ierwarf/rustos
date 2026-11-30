@@ -17,9 +17,11 @@ use crate::util::{
 
 mod cargo;
 mod clean;
+mod lifecycle;
 mod nucleus_audit;
 
 pub(crate) use clean::clean;
+pub(crate) use lifecycle::{auto_after as reclaim_after, auto_before as reclaim_before};
 
 use cargo::{apply_owned_target_rustflags, run_cargo_kernel_check, run_cargo_kernel_rustc};
 use nucleus_audit::{
@@ -522,12 +524,12 @@ fn build_efi(config: &Config) -> Result<()> {
     fs::create_dir_all(parent)?;
 
     let temp_dir = create_temp_dir("rustos-grub")?;
-    let grub_cfg = temp_dir.join("grub.cfg");
+    let grub_cfg = temp_dir.path().join("grub.cfg");
     fs::write(
         &grub_cfg,
         "# The standalone EFI image contains these preload modules. Load them before\n# enabling detached-signature enforcement, because Ubuntu GRUB does not ship\n# detached signatures for individual embedded modules.\ninsmod serial\nserial --speed=115200\nterminal_input serial\nterminal_output serial console\ninsmod search\ninsmod search_fs_file\ninsmod multiboot2\nset check_signatures=enforce\n# RustOS owns graphical output after the nucleus starts. Keep GRUB on the\n# firmware text/serial consoles because some OVMF GOP implementations reject\n# gfxterm's automatic mode selection.\nsearch --file --set=root /nucleus.elf\nmultiboot2 ($root)/nucleus.elf\nmodule2 ($root)/system/boot/early-system.img rustos-early-system\nboot\n",
     )?;
-    let grub_cfg_signature = temp_dir.join("grub.cfg.sig");
+    let grub_cfg_signature = temp_dir.path().join("grub.cfg.sig");
     sign_detached(config, &signing, &grub_cfg, &grub_cfg_signature)?;
 
     let mut command = Command::new(&config.grub_mkstandalone);
@@ -552,11 +554,9 @@ fn build_efi(config: &Config) -> Result<()> {
     if let Some(sbat) = config.rustos_grub_sbat.as_ref() {
         command.arg("--sbat").arg(sbat);
     }
-    let result = run_command(&mut command);
-    // The directory only carries the embedded grub.cfg inputs; never leak one
-    // per build.
-    let _ = remove_dir_if_exists(&temp_dir);
-    result
+    // `temp_dir` only carries the embedded grub.cfg inputs and removes itself
+    // when it drops, including on an early `?` return above.
+    run_command(&mut command)
 }
 
 pub(crate) fn build_nucleus(config: &Config) -> Result<()> {
@@ -1195,6 +1195,7 @@ fn build_c_demo_manifest(config: &Config, manifest: &PackageManifest) -> Result<
         &sources,
         &manifest.manifest_path,
         &config.root_dir.join("tools/xtask/src/build/mod.rs"),
+        &config.root_dir.join("apps/common/rustos_debug.h"),
     );
     if output_is_fresh(&output, &inputs)? {
         return Ok(());
@@ -1221,11 +1222,19 @@ fn c_demo_sources(source: PathBuf, package_root: &Path, extra: &[String]) -> Res
     Ok(sources)
 }
 
-fn c_demo_inputs(sources: &[PathBuf], manifest: &Path, build_owner: &Path) -> Vec<PathBuf> {
+/// Every C app includes the shared diagnostic writer, so a header edit must
+/// rebuild them like a source edit.
+fn c_demo_inputs(
+    sources: &[PathBuf],
+    manifest: &Path,
+    build_owner: &Path,
+    shared_header: &Path,
+) -> Vec<PathBuf> {
     sources
         .iter()
         .cloned()
         .chain([manifest.to_path_buf(), build_owner.to_path_buf()])
+        .chain([shared_header.to_path_buf()])
         .collect()
 }
 

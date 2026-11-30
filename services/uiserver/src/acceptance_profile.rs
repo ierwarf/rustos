@@ -1,18 +1,23 @@
 //! Owner: uiserver private acceptance-observability policy.
 //! Boundary: exact xtask registry contract to a local atomic profiler flag.
-//! Lifecycle: initialize from env, watch registry for at most 30 seconds, then stop.
+//! Lifecycle: initialize from env; one watcher waits (at most 30 seconds) for
+//! vfsd's boot-volume ready snapshot, then reads the prewritten registry files
+//! once and stops. The files exist in the private disk before boot, so the only
+//! edge is the volume becoming readable; a fresh read follows that edge.
 //! Concurrency: one demoted watcher publishes with Release; hot paths use Acquire.
-//! Failure: malformed, late, or unreadable contracts leave profiling disabled.
-//! Forbidden: unbounded polling, partial token acceptance, duplicate announcements.
+//! Failure: malformed, absent, or unreadable contracts leave profiling disabled.
+//! Forbidden: timer polling of the registry, partial token acceptance,
+//! duplicate announcements, caching a negative read taken before the volume is
+//! ready.
 //! Evidence: focused parser test plus the AcceptanceProfilePublication model.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use runtime_control::read_bounded_config_snapshot;
 
+use crate::boot_volume::{self, Attempt, ReadFailure};
 use crate::sys::{diag_line, running_on_rustos, spawn_ui_thread, UiThreadRole};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -22,7 +27,7 @@ static INITIALIZED: OnceLock<()> = OnceLock::new();
 
 const CONTRACT_PATH: &str = "/system/registry/system/kvm-acceptance-v1.env";
 const CONTRACT_MAX_BYTES: usize = 256;
-const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+const SELECTOR_PATH: &str = "/system/registry/system/ipcbench-probe-v1.env";
 const WATCH_LIMIT: Duration = Duration::from_secs(30);
 
 pub(crate) fn enabled() -> bool {
@@ -45,12 +50,9 @@ fn exact_input_completion_contract(contents: &str) -> bool {
 }
 
 fn publish_input_completion_selector() {
-    let enabled = read_bounded_config_snapshot(
-        "/system/registry/system/ipcbench-probe-v1.env",
-        CONTRACT_MAX_BYTES,
-    )
-    .ok()
-    .is_some_and(|contents| exact_input_completion_contract(&contents));
+    let enabled = read_bounded_config_snapshot(SELECTOR_PATH, CONTRACT_MAX_BYTES)
+        .ok()
+        .is_some_and(|contents| exact_input_completion_contract(&contents));
     INPUT_COMPLETION.store(enabled, Ordering::Release);
 }
 
@@ -102,49 +104,99 @@ fn parse_contract(contents: &str) -> Option<AcceptanceRequest> {
     })
 }
 
-/// Bootstrap can start uiserver before the private acceptance registry exists.
-/// Watch only during that bounded publication window; render/profile hot paths
-/// remain a single atomic load and never cache an early negative result.
+/// Bootstrap starts uiserver before the boot volume is readable. Nothing is
+/// read until vfsd reports the volume ready; the read then happens once, fresh,
+/// and only a volume replacement under that read earns another. Render/profile
+/// hot paths stay a single atomic load and never see an early negative result.
+///
+/// Must run after uiserver owns its service endpoint: vfsd admits readiness
+/// subscribers by service ownership.
 pub(crate) fn start_late_watcher() {
     if !running_on_rustos() {
         return;
     }
-    if enabled() {
-        // Runtimed may already have admitted the private profile contract and
-        // supplied RUSTOS_UI_PROFILE=1 before this process starts.
-        publish_input_completion_selector();
-        return;
-    }
-    let _ = spawn_ui_thread(UiThreadRole::Background, "ui-acceptance-watch", || {
-        let deadline = Instant::now() + WATCH_LIMIT;
-        while Instant::now() < deadline {
-            let request = read_bounded_config_snapshot(CONTRACT_PATH, CONTRACT_MAX_BYTES)
-                .ok()
-                .and_then(|contents| parse_contract(&contents));
-            if let Some(request) = request.filter(|r| r.ui_profile || r.ui_pixel_probe) {
-                if request.ui_pixel_probe {
-                    crate::pixel_probe::enable();
-                }
-                if request.ui_profile {
-                    publish_input_completion_selector();
-                    ENABLED.store(true, Ordering::Release);
-                    announce_if_enabled();
-                }
+    let profile_from_env = enabled();
+    let spawned = spawn_ui_thread(UiThreadRole::Background, "ui-acceptance-watch", move || {
+        let mut watch = match boot_volume::open() {
+            Ok(watch) => watch,
+            Err(errno) => {
+                diag_line(format!("uiserver: acceptance watch unavailable errno={errno}"));
                 return;
             }
-            // timing(backoff): runtimed publishes the private acceptance contract
-            // file after uiserver starts and there is no file-change edge (missing
-            // primitive: inotify-style notification); the watch is bounded by
-            // WATCH_LIMIT and ends with a logged line.
-            thread::sleep(WATCH_INTERVAL);
+        };
+        match watch_once(&mut watch, profile_from_env) {
+            Ok(Some(request)) => apply(request),
+            // Read, but the file is absent or says nothing for uiserver.
+            Ok(None) => {}
+            Err(reason) => {
+                diag_line(format!("uiserver: acceptance contract watch ended: {reason}"));
+            }
         }
-        diag_line("uiserver: acceptance contract watch ended without a request");
     });
+    if spawned.is_err() {
+        diag_line("uiserver: acceptance watcher thread failed to start");
+    }
+}
+
+fn apply(request: AcceptanceRequest) {
+    if request.ui_pixel_probe {
+        crate::pixel_probe::enable();
+    }
+    if request.ui_profile {
+        publish_input_completion_selector();
+        ENABLED.store(true, Ordering::Release);
+        announce_if_enabled();
+    }
+}
+
+/// One read of what the private registry asks for, after the volume is ready.
+/// With the profile already on from the environment only the benchmark
+/// selector matters, and it is published after the edge instead of before it.
+fn watch_once<S: rustos_svc_runtime::mount_ready::Source>(
+    watch: &mut rustos_svc_runtime::mount_ready::Watch<S>,
+    profile_from_env: bool,
+) -> Result<Option<AcceptanceRequest>, String> {
+    if profile_from_env {
+        boot_volume::read_when_ready(watch, WATCH_LIMIT, || {
+            publish_input_completion_selector();
+            Attempt::Done(())
+        })
+        .map_err(|failure| failure.message().to_string())?;
+        return Ok(None);
+    }
+    boot_volume::read_when_ready(watch, WATCH_LIMIT, || {
+        match read_bounded_config_snapshot(CONTRACT_PATH, CONTRACT_MAX_BYTES) {
+            Ok(contents) => Attempt::Done(
+                parse_contract(&contents).filter(|r| r.ui_profile || r.ui_pixel_probe),
+            ),
+            Err(error) => Attempt::Unreadable(format!("cannot read {CONTRACT_PATH}: {error}")),
+        }
+    })
+    // An absent contract on a ready volume is the ordinary non-acceptance boot.
+    .or_else(|failure| match failure {
+        ReadFailure::Unreadable(_) => Ok(None),
+        other => Err(other),
+    })
+    .map_err(|failure| failure.message().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{exact_input_completion_contract, parse_contract, AcceptanceRequest};
+
+    #[test]
+    fn the_acceptance_watch_has_no_timer_and_reads_only_after_the_ready_edge() {
+        let source = include_str!("acceptance_profile.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        for forbidden in ["thread::sleep", "WATCH_INTERVAL", "sleep_millis"] {
+            assert!(!production.contains(forbidden), "{forbidden} reintroduces the registry poll");
+        }
+        // Both registry reads sit inside a `read_when_ready` attempt, never at
+        // watcher start where an early negative would be cached.
+        let start = production.split("pub(crate) fn start_late_watcher").nth(1).unwrap();
+        assert!(!start.split("fn apply").next().unwrap().contains("publish_input_completion_selector()"));
+        assert!(production.matches("read_when_ready").count() >= 2);
+    }
 
     #[test]
     fn input_completion_requires_the_exact_private_benchmark_selector() {

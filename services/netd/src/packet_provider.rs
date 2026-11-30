@@ -21,18 +21,20 @@ pub(super) fn packet_provider_state_from_wire(value: u64) -> Result<PacketProvid
     }
 }
 
-pub(super) fn await_authenticated_packet_provider_with<ProviderState, Now, LifecycleRemaining, Sleep>(
+pub(super) fn await_authenticated_packet_provider_with<ProviderState, Now, LifecycleRemaining, Snapshot, Wait>(
     request: &NetdIpcRequest,
     mut provider_state: ProviderState,
     mut now_ns: Now,
     mut lifecycle_remaining: LifecycleRemaining,
-    mut sleep: Sleep,
+    mut snapshot: Snapshot,
+    mut wait: Wait,
 ) -> Result<(), i32>
 where
     ProviderState: FnMut() -> Result<PacketProviderState, i32>,
     Now: FnMut() -> u64,
     LifecycleRemaining: FnMut() -> Option<Duration>,
-    Sleep: FnMut(Duration),
+    Snapshot: FnMut() -> u64,
+    Wait: FnMut(u64, Duration),
 {
     let mut logged_wait = false;
     loop {
@@ -48,6 +50,9 @@ where
             return Err(libc::ENODEV);
         }
 
+        // Snapshot before querying: an authenticated transition racing the
+        // query must remain visible when the waiter enrolls.
+        let seen = snapshot();
         match provider_state()? {
             PacketProviderState::Active => {
                 // A status result is not a publication permit by itself: the
@@ -77,22 +82,15 @@ where
             }
         }
 
-        // The sleep is bounded simultaneously by the request's exact
-        // monotonic end, the four-millisecond retry cadence, and the parent's
-        // fresh five-second provider-lifecycle timer.
-        let request_wait = capped_request_wait_at(request, now_ns(), AUTHENTICATED_CONTROL_RETRY)?;
+        // Both the original request and lifecycle deadline bound enrollment.
+        let request_wait = capped_request_wait_at(request, now_ns(), AUTHENTICATED_CONTROL_WAIT)?;
         let lifecycle_left = lifecycle_remaining()
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| {
                 debug_line("netd: authenticated DVM network control timed out");
                 libc::ENODEV
             })?;
-        // timing(hardware): the broker exposes no notification for the DVM
-        // authenticated-control transition (missing primitive: a broker
-        // status-change wait). The retry is bounded by the request deadline
-        // and the 5 s lifecycle timer and only runs while a socket-create
-        // request is parked on a transitional provider.
-        sleep(request_wait.min(lifecycle_left));
+        wait(seen, request_wait.min(lifecycle_left));
     }
 }
 
@@ -103,16 +101,38 @@ pub(super) fn await_authenticated_packet_provider(request: &NetdIpcRequest) -> R
         packet_provider_state,
         rustos_svc_runtime::syscall::monotonic_nanos,
         || deadline.checked_duration_since(StdInstant::now()),
-        thread::sleep,
+        state_waiter_epoch,
+        |seen, duration| { wait_state_change(seen, duration); },
     )
 }
 
-pub(super) fn packet_wait_rx(duration: Duration) -> Result<(), i32> {
-    call_packet_broker(
-        rustos_user_abi::syscall::NET_BROKER_OP_PACKET_WAIT_RX,
-        duration.as_millis() as u64,
+/// How the kernel declares the attached transport signals receive progress.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PacketReceiveMode {
+    Doorbell,
+    PollingOnly,
+}
+
+pub(super) fn packet_receive_mode_from_wire(value: u64) -> Result<PacketReceiveMode, i32> {
+    match value {
+        rustos_user_abi::syscall::NET_BROKER_PACKET_RX_MODE_DOORBELL => Ok(PacketReceiveMode::Doorbell),
+        rustos_user_abi::syscall::NET_BROKER_PACKET_RX_MODE_POLLING_ONLY => Ok(PacketReceiveMode::PollingOnly),
+        // An unknown declaration is refused, never defaulted to either mode.
+        _ => Err(libc::EPROTO),
+    }
+}
+
+pub(super) fn packet_receive_mode() -> Result<PacketReceiveMode, i32> {
+    packet_receive_mode_from_wire(call_packet_broker(
+        rustos_user_abi::syscall::NET_BROKER_OP_PACKET_RX_MODE,
         0,
-    ).map(|_| ())
+        0,
+    )?)
+}
+
+/// Parks in the kernel until RX progress or a lease change; there is no timer.
+pub(super) fn packet_wait_rx() -> Result<(), i32> {
+    call_packet_broker(rustos_user_abi::syscall::NET_BROKER_OP_PACKET_WAIT_RX, 0, 0).map(|_| ())
 }
 
 pub(super) fn packet_tx(frame: &[u8]) -> Result<usize, i32> {

@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::app::{ConsoleWindow, DesktopSurfaceCache};
+use crate::boot_volume::{self, Attempt};
 use crate::glyph_atlas::{build_atlas, GlyphAtlas};
 use crate::startup::Dependency;
 use crate::sys::{spawn_ui_thread, UiThreadRole};
@@ -33,19 +34,12 @@ pub(crate) struct UiAssets {
 /// Why a load failed, which decides whether trying again can help.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum LoadError {
-    /// A file could not be read. uiserver starts before the storage stack has
-    /// published the boot volume, so this is expected for a while after boot.
+    /// A file could not be read. The loader reads only after vfsd reports the
+    /// boot volume ready, so this is authoritative unless the volume was
+    /// replaced under the read (`boot_volume::read_when_ready` handles that).
     Io(String),
     /// The files were read but are not a valid asset set; retrying cannot help.
     Invalid(String),
-}
-
-impl LoadError {
-    fn message(&self) -> &str {
-        match self {
-            LoadError::Io(message) | LoadError::Invalid(message) => message,
-        }
-    }
 }
 
 /// What the loader thread reports to the main loop.
@@ -182,16 +176,11 @@ pub(crate) fn apply_scale(
     ASSETS.apply_scale(scale, desktop, consoles, wayland)
 }
 
-/// The wait between attempts and the total budget are the `Assets`
-/// dependency's owned policy (`crate::startup::Dependency::policy`), so the
-/// published readiness record and this loop can never disagree about when the
-/// loader gives up.
-fn retry_budget() -> Duration {
+/// The total wait for the boot volume is the `Assets` dependency's owned
+/// budget (`crate::startup::Dependency::policy`), so the published readiness
+/// record and this loader can never disagree about when the loader gives up.
+fn ready_budget() -> Duration {
     Dependency::Assets.policy().total_budget
-}
-
-fn retry_interval() -> Duration {
-    Dependency::Assets.policy().initial_backoff
 }
 
 /// The active set; bundled geometry and pixels are available without storage.
@@ -236,17 +225,7 @@ pub(crate) fn start_asset_loader() -> Receiver<AssetLoad> {
             let mut waited = false;
             let startup = crate::startup::global();
             startup.begin(Dependency::Assets);
-            let outcome = retry_transient(retry_budget(), retry_interval(), || {
-                UiAssets::load(&path).inspect_err(|error| {
-                    // One line for the whole wait, not one per attempt.
-                    if !std::mem::replace(&mut waited, true) {
-                        crate::sys::diag_line(format!(
-                            "uiserver: ui assets not readable yet, retrying: {}",
-                            error.message()
-                        ));
-                    }
-                })
-            });
+            let outcome = load_after_volume_ready(&path, &mut waited);
             let elapsed_ms = started.elapsed().as_millis();
             match &outcome {
                 Ok(_) => startup.succeed(Dependency::Assets),
@@ -278,26 +257,28 @@ pub(crate) fn start_asset_loader() -> Receiver<AssetLoad> {
     receiver
 }
 
-/// Run `attempt` until it succeeds, fails for a reason retrying cannot fix, or
-/// `budget` has passed, waiting `interval` between tries.
-fn retry_transient<T>(
-    budget: Duration,
-    interval: Duration,
-    mut attempt: impl FnMut() -> Result<T, LoadError>,
-) -> Result<T, String> {
-    let started = Instant::now();
-    loop {
-        match attempt() {
-            Ok(value) => return Ok(value),
-            Err(LoadError::Io(_)) if started.elapsed() < budget => {
-                // timing(backoff): the boot volume is published late and has no
-                // availability edge for a plain file read; retry within the
-                // Assets dependency's own budget on a worker thread.
-                std::thread::sleep(interval)
-            }
-            Err(error) => return Err(error.message().to_string()),
-        }
+/// Load the assets once vfsd reports the boot volume ready, and again only if
+/// the volume was replaced under a failed read. On a host with no RustOS boot
+/// volume there is no readiness edge to wait for: read once.
+fn load_after_volume_ready(path: &Path, waited: &mut bool) -> Result<UiAssets, String> {
+    let attempt = || match UiAssets::load(path) {
+        Ok(loaded) => Attempt::Done(loaded),
+        Err(LoadError::Io(message)) => Attempt::Unreadable(message),
+        Err(LoadError::Invalid(message)) => Attempt::Terminal(message),
+    };
+    if !crate::sys::running_on_rustos() {
+        return match attempt() {
+            Attempt::Done(loaded) => Ok(loaded),
+            Attempt::Terminal(message) | Attempt::Unreadable(message) => Err(message),
+        };
     }
+    let mut watch = boot_volume::open()
+        .map_err(|errno| format!("boot-volume readiness unavailable errno={errno}"))?;
+    if !std::mem::replace(waited, true) {
+        crate::sys::diag_line("uiserver: ui assets wait for the boot volume".to_string());
+    }
+    boot_volume::read_when_ready(&mut watch, ready_budget(), attempt)
+        .map_err(|failure| failure.message().to_string())
 }
 
 fn read_error(path: &Path, what: &str, err: &std::io::Error) -> LoadError {
@@ -561,6 +542,15 @@ mod tests {
     }
 
     #[test]
+    fn the_asset_loader_has_no_sleep_between_reads() {
+        let production = include_str!("ui_assets.rs").split("#[cfg(test)]").next().unwrap();
+        for forbidden in ["thread::sleep", "retry_transient", "retry_interval"] {
+            assert!(!production.contains(forbidden), "{forbidden} reintroduces the read retry timer");
+        }
+        assert!(production.contains("read_when_ready"));
+    }
+
+    #[test]
     fn a_font_file_that_is_not_a_font_is_invalid_not_retryable() {
         let dir = scratch_bundle(
             "badfont",
@@ -588,40 +578,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn transient_errors_are_retried_until_the_volume_appears() {
-        let mut attempts = 0;
-        let result = retry_transient(Duration::from_secs(5), Duration::ZERO, || {
-            attempts += 1;
-            if attempts < 4 {
-                Err(LoadError::Io("No such device".into()))
-            } else {
-                Ok(attempts)
-            }
-        });
-        assert_eq!(result, Ok(4));
-    }
-
-    #[test]
-    fn invalid_assets_are_not_retried() {
-        let mut attempts = 0;
-        let result: Result<(), String> =
-            retry_transient(Duration::from_secs(5), Duration::ZERO, || {
-                attempts += 1;
-                Err(LoadError::Invalid("bad".into()))
-            });
-        assert_eq!(result, Err("bad".to_string()));
-        assert_eq!(attempts, 1);
-    }
-
-    #[test]
-    fn retrying_stops_when_the_budget_is_spent() {
-        let mut attempts = 0;
-        let result: Result<(), String> = retry_transient(Duration::ZERO, Duration::ZERO, || {
-            attempts += 1;
-            Err(LoadError::Io("still not there".into()))
-        });
-        assert_eq!(result, Err("still not there".to_string()));
-        assert_eq!(attempts, 1, "an exhausted budget makes one attempt");
-    }
 }

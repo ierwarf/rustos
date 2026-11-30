@@ -93,6 +93,12 @@ pub(crate) fn install(endpoint: u64) {
     let _ = INSTALLED.set(Wake::bound(endpoint));
 }
 
+/// The endpoint the loop parks on, or zero when none is bound. Exit watches
+/// name it as the endpoint the kernel notifies.
+pub(crate) fn bound_endpoint() -> u64 {
+    INSTALLED.get().map_or(0, |wake| wake.inner.endpoint)
+}
+
 /// The installed handle, or a detached one when `main` has not bound an
 /// endpoint (host tests, and a broker that failed to publish its endpoint).
 pub(crate) fn handle() -> Wake {

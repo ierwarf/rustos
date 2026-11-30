@@ -125,6 +125,11 @@ impl HealthBook {
         }
     }
 
+    pub(crate) fn next_expiry_ns(&self) -> Option<u64> {
+        self.entries.iter().filter(|entry| entry.service != 0 && !entry.timed_out)
+            .map(|entry| entry.deadline_ns.saturating_add(1)).min()
+    }
+
     /// Return only newly-expired witnesses. Unregistered services remain
     /// supervised through their existing job exit/lease machinery.
     pub(crate) fn expire(

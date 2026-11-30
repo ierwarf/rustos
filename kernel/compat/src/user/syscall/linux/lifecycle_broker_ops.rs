@@ -7,7 +7,8 @@ use rustos_user_abi::syscall::{ServiceCapability,
     LIFECYCLE_BROKER_MODE_DRAIN, LIFECYCLE_BROKER_MODE_MAP_NOTIFY, LIFECYCLE_BROKER_MODE_PROBE_PIDS,
     LIFECYCLE_DRAIN_BROKER_ABI_VERSION, LIFECYCLE_DRAIN_MAX_EVENTS, LifecycleDrainBrokerArgs,
     LifecyclePidProbeWire,
-    ROOTD_MEMORY_BROKER_ABI_VERSION, ROOTD_MEMORY_CENSUS_MAX_ENTRIES,
+    ROOTD_MEMORY_BROKER_ABI_VERSION, ROOTD_MEMORY_BROKER_FLAG_SUBSCRIBE_PRESSURE,
+    ROOTD_MEMORY_BROKER_REPLY_PRESSURE_LOW, ROOTD_MEMORY_CENSUS_MAX_ENTRIES,
     ROOTD_TERMINATE_BROKER_ABI_VERSION, RootdMemoryCensusEntry, RustosRootdMemoryBrokerArgs,
     RustosRootdTerminateBrokerArgs,
 };
@@ -317,6 +318,18 @@ fn rootd_memory_args_are_valid(args: &RustosRootdMemoryBrokerArgs) -> bool {
         && args.flags == 0
         && args.reserved1 == 0
         && args.entry_count == 0
+        && args.notify_endpoint == 0
+        && args.threshold_pages == 0
+}
+
+fn rootd_pressure_subscribe_args_are_valid(args: &RustosRootdMemoryBrokerArgs) -> bool {
+    args.abi_version == ROOTD_MEMORY_BROKER_ABI_VERSION
+        && args.reserved0 == 0
+        && args.flags == ROOTD_MEMORY_BROKER_FLAG_SUBSCRIBE_PRESSURE
+        && args.reserved1 == 0
+        && args.entry_count == 0
+        && args.notify_endpoint != 0
+        && args.threshold_pages != 0
 }
 
 /// The injected-failure boundary of the census call: when active, `rootd`
@@ -375,10 +388,24 @@ pub(super) fn syscall_linux_rustos_rootd_memory_broker(args_ptr: u64) -> u64 {
             nucleus_core::util::fault_injection::should_fail("rootd.memory.census"),
         )?;
         let args: RustosRootdMemoryBrokerArgs = read_user_struct(args_ptr)?;
-        if !rootd_memory_args_are_valid(&args) {
+        let subscribe = rootd_pressure_subscribe_args_are_valid(&args);
+        if !subscribe && !rootd_memory_args_are_valid(&args) {
             return Err(LINUX_EINVAL);
         }
+        if subscribe {
+            // The caller (rootd) must own the endpoint it asks to have
+            // notified; the install latches the first wake.
+            crate::memory_pressure::subscribe(
+                crate::memory_pressure::Subscriber::Rootd,
+                current_user_pid()?,
+                args.notify_endpoint,
+                args.threshold_pages,
+            )?;
+        }
         let page_bytes = rustos_user_abi::pager::PAGER_PAGE_BYTES;
+        // `low` is read before the counters: a crossing after this read leaves
+        // the endpoint latched, so the consumer's next receive returns.
+        let low = crate::memory_pressure::is_low(crate::memory_pressure::Subscriber::Rootd);
         let stats = MemoryPressureStats {
             usable_pages: crate::memory::phys::usable_bytes() / page_bytes,
             free_pages: crate::memory::phys::free_bytes() / page_bytes,
@@ -386,8 +413,11 @@ pub(super) fn syscall_linux_rustos_rootd_memory_broker(args_ptr: u64) -> u64 {
             watermark_denials: crate::memory::phys::user_watermark_denials(),
         };
         let mut census = [multitask::MemoryCensusEntry::default(); ROOTD_MEMORY_CENSUS_MAX_ENTRIES];
-        let count = multitask::memory_census(&mut census);
-        let reply = build_memory_reply(&stats, &census[..count]);
+        let count = if subscribe { 0 } else { multitask::memory_census(&mut census) };
+        let mut reply = build_memory_reply(&stats, &census[..count]);
+        if low {
+            reply.flags |= ROOTD_MEMORY_BROKER_REPLY_PRESSURE_LOW;
+        }
         write_user_struct(args_ptr, &reply)
     })())
 }
@@ -523,8 +553,34 @@ mod tests {
                 entry_count: 1,
                 ..valid
             },
+            RustosRootdMemoryBrokerArgs { notify_endpoint: 3, ..valid },
+            RustosRootdMemoryBrokerArgs { threshold_pages: 3, ..valid },
         ] {
             assert!(!rootd_memory_args_are_valid(&bad));
+        }
+    }
+
+    #[test]
+    fn pressure_subscription_names_an_endpoint_and_threshold_and_nothing_else() {
+        use super::{rootd_pressure_subscribe_args_are_valid, ROOTD_MEMORY_BROKER_FLAG_SUBSCRIBE_PRESSURE};
+        let valid = RustosRootdMemoryBrokerArgs {
+            abi_version: ROOTD_MEMORY_BROKER_ABI_VERSION,
+            flags: ROOTD_MEMORY_BROKER_FLAG_SUBSCRIBE_PRESSURE,
+            notify_endpoint: 5,
+            threshold_pages: 64,
+            ..RustosRootdMemoryBrokerArgs::default()
+        };
+        assert!(rootd_pressure_subscribe_args_are_valid(&valid));
+        assert!(!rootd_memory_args_are_valid(&valid), "a subscription is never a census");
+        for bad in [
+            RustosRootdMemoryBrokerArgs { notify_endpoint: 0, ..valid },
+            RustosRootdMemoryBrokerArgs { threshold_pages: 0, ..valid },
+            RustosRootdMemoryBrokerArgs { flags: 0, ..valid },
+            RustosRootdMemoryBrokerArgs { flags: 3, ..valid },
+            RustosRootdMemoryBrokerArgs { entry_count: 1, ..valid },
+            RustosRootdMemoryBrokerArgs { abi_version: 2, ..valid },
+        ] {
+            assert!(!rootd_pressure_subscribe_args_are_valid(&bad));
         }
     }
 

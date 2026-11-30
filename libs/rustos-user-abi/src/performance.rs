@@ -41,12 +41,6 @@ pub const IPC_STATE_MUTATION_HARD_LIMIT_MS: u64 = scaled_ms(5_000);
 /// endpoint admission ceiling must retain at least two such bursts so a busy
 /// control owner cannot turn bounded draining into starvation.
 pub const IPC_CONTROL_DRAIN_BUDGET: usize = 32;
-/// Maximum steady-state delay before rootd rechecks lifecycle and control
-/// work. Rootd has no multi-source wait object yet, so its supervisor uses the
-/// capability-gated timer broker between bounded nonblocking drains. Keeping
-/// this at or below the readiness rail prevents an idle root supervisor from
-/// remaining runnable while still bounding admission latency.
-pub const ROOTD_SUPERVISOR_IDLE_POLL_MS: u64 = 10;
 /// Uptime after which a supervised service counts as healthy again and its
 /// crash/restart intensity is forgiven. Shared by rootd (core-service restart
 /// budget) and initd (post-init launch failure budget) so both supervisors
@@ -205,10 +199,6 @@ const _: () = assert!(UI_BOOT_GPU_ACTIVATION_BUDGET_MS < BOOT_TO_UI_HARD_LIMIT_M
 const _: () = assert!(IPC_READINESS_QUERY_HARD_LIMIT_MS < IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS);
 const _: () = assert!(IPC_CONTROL_DRAIN_BUDGET > 0);
 const _: () = assert!(SERVICE_HEALTHY_FORGIVENESS_MS > 0);
-const _: () = assert!(
-    ROOTD_SUPERVISOR_IDLE_POLL_MS > 0
-        && ROOTD_SUPERVISOR_IDLE_POLL_MS <= IPC_READINESS_QUERY_HARD_LIMIT_MS
-);
 const _: () = assert!(IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS < IPC_BOOT_CONTROL_HARD_LIMIT_MS);
 const _: () = assert!(IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS < IPC_STATE_MUTATION_HARD_LIMIT_MS);
 const _: () = assert!(EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS < IPC_STATE_MUTATION_HARD_LIMIT_MS);

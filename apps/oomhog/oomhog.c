@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
 // Memory-pressure workload for the KVM OOM end-to-end proof.
 //
@@ -29,7 +30,6 @@
 // if it reaches the survival deadline the governor failed and the marker below
 // says so.
 
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
 #define CONTRACT_PATH "/system/registry/system/oomhog-v1.env"
 #define CONTRACT_BODY "contract=rustos-oomhog-v1\n"
 #define WORKERS 4
@@ -45,9 +45,9 @@ static volatile uint64_t touched_pages;
 static void debug_line(const char *message) {
     size_t len = strlen(message);
     if (len != 0) {
-        (void)syscall(SYS_RUSTOS_DEBUG_PRINT, message, len);
+        (void)rustos_debug_write(message, len);
     }
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, "\n", 1UL);
+    (void)rustos_debug_write("\n", 1UL);
 }
 
 static void debug_counter(const char *prefix, uint64_t a, uint64_t b) {

@@ -180,6 +180,22 @@ pub fn library_pressure() -> Result<rustos_user_abi::syscall::LibraryPressureWir
     Ok(wire)
 }
 
+/// Arm the pager's memory-pressure subscription: the kernel latches `endpoint`
+/// (owned by the caller) when free pages fall to `threshold_pages` and again
+/// once they rise past the hysteresis band. Re-read [`library_pressure`] on
+/// every wake. Idempotent: a repeat replaces the earlier registration.
+pub fn library_pressure_subscribe(endpoint: u64, threshold_pages: u64) -> Result<(), i64> {
+    use rustos_user_abi::syscall::*;
+    library_control(RustosLibraryObjectArgs {
+        abi_version: LIBRARY_OBJECT_ABI_VERSION,
+        op: LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE,
+        object: endpoint,
+        page_index: threshold_pages,
+        ..Default::default()
+    })
+    .map(|_| ())
+}
+
 /// Withdraw the object from new bindings; existing private views stay valid.
 pub fn library_retire(object: u64) -> Result<(), i64> {
     use rustos_user_abi::syscall::*;

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 mod block;
 mod read_engine;
 mod read_pump_wake;
+mod readiness_subscription;
 
 use rustos_user_abi::performance::DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS;
 use rustos_user_abi::syscall::{
@@ -21,7 +22,8 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK,
-    COMMERCIAL_MAX_STORAGED_OP_PARTITION_SCAN, COMMERCIAL_MAX_STORAGED_OP_ROOT_VOLUME_SELECT,
+    COMMERCIAL_MAX_STORAGED_OP_PARTITION_SCAN, COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH,
+    COMMERCIAL_MAX_STORAGED_OP_ROOT_VOLUME_SELECT,
     COMMERCIAL_MAX_STORAGED_OP_VOLUME_METADATA, IPC_MAX_INLINE_BYTES, IPC_SERVICE_STORAGED,
     IPC_SERVICE_VFSD, PRODUCT_MILESTONE_STORAGE_READY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
     STORAGE_FLAG_READONLY, STORAGE_TRANSPORT_DVM_BLOCK, SYS_RUSTOS_IPC_RECV_WITH_SENDER,
@@ -164,7 +166,11 @@ fn supervise_dvm_block_readiness() {
             invalidate_dvm_readiness(&DVM_E2E_READY_GENERATION, &mut proven_generation);
             block::clear_quarantine_for_new_generation(info.generation);
             block::flush_before(info.generation, deadline)?;
-            Ok(info)
+            let confirmed = block::info()?;
+            if confirmed.generation != info.generation {
+                return Err(libc::ESTALE);
+            }
+            Ok(confirmed)
         }) {
             Ok(info) => {
                 let generation = info.generation;
@@ -174,6 +180,8 @@ fn supervise_dvm_block_readiness() {
                     }
                     PROVEN_BLOCK_INFO_SEQ.fetch_add(1, Ordering::Release);
                     DVM_E2E_READY_GENERATION.store(generation, Ordering::Release);
+                    // The proof is fully visible; only now tell the subscriber.
+                    readiness_subscription::publish_proven_generation(generation);
                     note_dvm_request_ready();
                     proven_generation = generation;
                     retry.reset();
@@ -191,9 +199,8 @@ fn supervise_dvm_block_readiness() {
                 continue;
             }
         }
-        // This check-arm-recheck sleep still shares a level with completions.
-        // A generation-only predicate would avoid those unrelated returns.
-        match block::wait_for_transport_event(Instant::now() + DVM_E2E_EVENT_WAIT) {
+        // Completion IRQs may wake the kernel, but cannot satisfy this epoch predicate.
+        match block::wait_for_readiness_change(proven_generation, Instant::now() + DVM_E2E_EVENT_WAIT) {
             Ok(()) | Err(libc::ETIMEDOUT) => retry.reset(),
             Err(errno) => back_off_readiness_error(errno, &mut retry),
         }
@@ -214,6 +221,8 @@ fn invalidate_dvm_readiness(published: &AtomicU64, proven_generation: &mut u64) 
     }
     // Recovery of the same generation must run the barrier and republish it.
     *proven_generation = 0;
+    // The old proof is gone before the subscriber is told.
+    readiness_subscription::revoke_proven_generation();
 }
 
 fn dvm_e2e_ready_for_current_generation() -> Result<block::BlockInfo, i32> {
@@ -572,6 +581,10 @@ fn reply_commercial_request(
     if request.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK {
         return reply_bulk_read(reply_cap, request, bulk_slot, cached_info);
     }
+    if request.header.op == COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH {
+        reply_readiness_watch(reply_cap, request);
+        return None;
+    }
     let mut response = CommercialMaxProtocolResponse {
         header: request.header,
         ..CommercialMaxProtocolResponse::default()
@@ -609,6 +622,41 @@ fn reply_commercial_request(
         let _ = writeln!(std::io::stderr(), "storaged: reply failed errno={}", -reply);
     }
     None
+}
+
+/// Enrol vfsd's notify endpoint and return the proof sampled with the
+/// enrolment. Valid while storage is unready: the watch exists to learn when it
+/// becomes ready. The sender was already authenticated as vfsd's exact owner.
+fn reply_readiness_watch(reply_cap: u64, request: &CommercialMaxProtocolRequest) {
+    let mut response = CommercialMaxProtocolResponse {
+        header: request.header,
+        ..CommercialMaxProtocolResponse::default()
+    };
+    response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
+    let shaped = request.has_valid_envelope()
+        && request.header.protocol == COMMERCIAL_MAX_PROTOCOL_STORAGED
+        && request.path_len == 0
+        && request.payload_len == 0
+        && request.arg0 != 0
+        && request.arg1 == 0
+        && request.arg2 == 0
+        && request.arg3 == 0;
+    if shaped {
+        let proof = readiness_subscription::enrol(request.arg0);
+        response.value0 = proof.generation;
+        response.value1 = proof.sequence;
+    } else {
+        response.status = libc::EINVAL;
+    }
+    let reply = syscall3(
+        SYS_RUSTOS_IPC_REPLY,
+        reply_cap,
+        (&response as *const CommercialMaxProtocolResponse) as u64,
+        size_of::<CommercialMaxProtocolResponse>() as u64,
+    );
+    if reply < 0 {
+        let _ = writeln!(std::io::stderr(), "storaged: readiness watch reply failed errno={}", -reply);
+    }
 }
 
 /// The instant a read for a requester that stops waiting at `end_ns` must

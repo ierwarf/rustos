@@ -610,49 +610,36 @@ fn keyboard_action_to_inputd(action: KeyAction) -> u16 {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     #[test]
-    fn wait_broker_retries_only_boot_transient_errnos() {
-        assert!(super::dvm_wait_errno_is_transient(libc::ENODEV));
-        assert!(super::dvm_wait_errno_is_transient(libc::EBUSY));
-        assert!(!super::dvm_wait_errno_is_transient(libc::EPERM));
-        assert!(!super::dvm_wait_errno_is_transient(libc::EINVAL));
+    fn wait_broker_errnos_never_become_a_retry_loop() {
+        use super::{dvm_wait_outcome, DvmWaitOutcome};
+        assert_eq!(dvm_wait_outcome(libc::EINTR), DvmWaitOutcome::Continue);
+        assert_eq!(dvm_wait_outcome(libc::ETIMEDOUT), DvmWaitOutcome::Expired);
+        // ENODEV (sticky refusal) and EBUSY no longer mean "sleep and retry".
+        for errno in [libc::ENODEV, libc::EBUSY, libc::EPERM, libc::EINVAL] {
+            assert_eq!(dvm_wait_outcome(errno), DvmWaitOutcome::Refused);
+        }
     }
 
     #[test]
-    fn arm_tracker_logs_the_first_refusal_and_gives_up_at_its_budget() {
-        use super::{DvmArmStep, DvmArmTracker, DVM_WAIT_TRANSIENT_BUDGET_NS};
-        let mut tracker = DvmArmTracker::default();
+    fn admission_budget_runs_from_the_first_wait_and_expires_at_zero() {
+        use super::{dvm_admission_remaining_ns, DVM_ADMISSION_TIMEOUT_NS};
+        assert_eq!(dvm_admission_remaining_ns(1_000, 1_000), DVM_ADMISSION_TIMEOUT_NS);
         assert_eq!(
-            tracker.refused(libc::ENODEV, 1_000),
-            Some(DvmArmStep::Retry { first: true })
+            dvm_admission_remaining_ns(1_000, 1_000 + DVM_ADMISSION_TIMEOUT_NS - 1),
+            1
         );
-        assert_eq!(
-            tracker.refused(libc::EBUSY, 2_000),
-            Some(DvmArmStep::Retry { first: false })
-        );
-        assert_eq!(
-            tracker.refused(libc::ENODEV, 1_000 + DVM_WAIT_TRANSIENT_BUDGET_NS - 1),
-            Some(DvmArmStep::Retry { first: false }),
-            "the budget runs from the first refusal"
-        );
-        assert_eq!(
-            tracker.refused(libc::ENODEV, 1_000 + DVM_WAIT_TRANSIENT_BUDGET_NS),
-            Some(DvmArmStep::GiveUp {
-                waited_ns: DVM_WAIT_TRANSIENT_BUDGET_NS
-            })
-        );
-        assert_eq!(tracker.transient_retries, 4);
-        assert_eq!(
-            tracker.armed_after_ns(5_000),
-            Some(4_000),
-            "admission reports how long the arm was refused"
-        );
+        assert_eq!(dvm_admission_remaining_ns(1_000, 1_000 + DVM_ADMISSION_TIMEOUT_NS), 0);
+        assert_eq!(dvm_admission_remaining_ns(5_000, 1_000), DVM_ADMISSION_TIMEOUT_NS);
     }
 
     #[test]
-    fn arm_tracker_treats_permanent_errors_as_immediate_failure() {
-        let mut tracker = super::DvmArmTracker::default();
-        assert_eq!(tracker.refused(libc::EPERM, 10), None);
-        assert_eq!(tracker.armed_after_ns(20), None);
+    fn wait_loop_has_no_sleep_or_backoff_between_broker_calls() {
+        let source = include_str!("main.rs");
+        let start = source.rfind("fn wait_for_dvm_ingress").unwrap();
+        let end = source[start..].find("fn log_dvm_ingress_observations").unwrap();
+        let body = &source[start..start + end];
+        assert!(!body.contains("thread::sleep"));
+        assert!(!body.contains("BACKOFF"));
     }
 
     use super::{
@@ -1428,114 +1415,82 @@ fn ingest_batch_needs_immediate_retry(drained: usize) -> bool {
     drained == INPUTD_INGEST_MAX_EVENTS
 }
 
-/// Total time the worker keeps retrying a transient wait-broker refusal before
-/// giving the failure to the supervisor by exiting.
-const DVM_WAIT_TRANSIENT_BUDGET_NS: u64 = 30_000_000_000;
-// timing(backoff): first pause of the DVM arm-wait backoff.
-const DVM_WAIT_TRANSIENT_BACKOFF: Duration = Duration::from_millis(10);
-// timing(backoff): cap of the exponential arm-wait backoff.
-const DVM_WAIT_TRANSIENT_BACKOFF_CAP: Duration = Duration::from_millis(250);
+/// Startup expiry for DVM aperture admission, measured from the first wait
+/// call. The kernel parks the worker on its admission-readiness epoch (woken by
+/// aperture install, revoke quiescence, withdraw and driver-domain doorbells),
+/// so this is a deadline handed to the broker, not a retry interval.
+// timing(expiry): startup expiry of the DVM aperture admission wait; the
+// broker parks on its admission epoch and no retry or backoff timer exists.
+const DVM_ADMISSION_TIMEOUT_NS: u64 = 30_000_000_000;
 
-/// `ENODEV`: the DVM aperture is not admitted yet (the worker can start before
-/// the driver domain publishes it). `EBUSY`: a waiter or sleep slot is still
-/// held, e.g. by a previous worker incarnation that is being torn down. Both
-/// leave the ring unconsumed, so waiting and retrying stays fail-closed.
-fn dvm_wait_errno_is_transient(errno: i32) -> bool {
-    matches!(errno, libc::ENODEV | libc::EBUSY)
+/// How the wait broker's refusal is handled. A signal-style interruption keeps
+/// waiting for the remaining budget; the broker's `ETIMEDOUT` expiry and every
+/// other errno (sticky `ENODEV` refusal, `EPERM`, ...) end the worker so the
+/// supervisor sees the failure.
+#[derive(Debug, PartialEq, Eq)]
+enum DvmWaitOutcome {
+    Continue,
+    Expired,
+    Refused,
+}
+
+fn dvm_wait_outcome(errno: i32) -> DvmWaitOutcome {
+    match errno {
+        libc::EINTR => DvmWaitOutcome::Continue,
+        libc::ETIMEDOUT => DvmWaitOutcome::Expired,
+        _ => DvmWaitOutcome::Refused,
+    }
+}
+
+/// Remaining admission budget; zero means the startup deadline has passed.
+fn dvm_admission_remaining_ns(started_ns: u64, now_ns: u64) -> u64 {
+    DVM_ADMISSION_TIMEOUT_NS.saturating_sub(now_ns.saturating_sub(started_ns))
 }
 
 /// The inputd half of the input-ring arm handshake. RustOS sets
 /// `POLICY_CONSUMER_READY` inside the first successful wait-broker call, so
 /// this worker *is* the arm request; the L0 relay polls the flag (see
-/// `InputArmWatch` in `rustos-driver-domain-host`). Each state change is
-/// logged once, so a boot that never arms names the half that was missing
-/// instead of ending in a silent deadline on either side.
-#[derive(Debug, Default)]
-struct DvmArmTracker {
-    transient_since_ns: Option<u64>,
-    transient_retries: u64,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum DvmArmStep {
-    /// Log the first refusal, then keep retrying quietly.
-    Retry { first: bool },
-    GiveUp { waited_ns: u64 },
-}
-
-impl DvmArmTracker {
-    fn refused(&mut self, errno: i32, now_ns: u64) -> Option<DvmArmStep> {
-        if !dvm_wait_errno_is_transient(errno) {
-            return None;
-        }
-        let first = self.transient_since_ns.is_none();
-        let since = *self.transient_since_ns.get_or_insert(now_ns);
-        self.transient_retries = self.transient_retries.saturating_add(1);
-        let waited_ns = now_ns.saturating_sub(since);
-        Some(if waited_ns >= DVM_WAIT_TRANSIENT_BUDGET_NS {
-            DvmArmStep::GiveUp { waited_ns }
-        } else {
-            DvmArmStep::Retry { first }
-        })
-    }
-
-    /// Time spent refused before the broker finally admitted this consumer.
-    fn armed_after_ns(&self, now_ns: u64) -> Option<u64> {
-        self.transient_since_ns
-            .map(|since| now_ns.saturating_sub(since))
-    }
-}
-
+/// `InputArmWatch` in `rustos-driver-domain-host`). The outcome is logged once,
+/// so a boot that never arms names the half that was missing instead of ending
+/// in a silent deadline on either side.
 fn wait_for_dvm_ingress(armed_logged: &mut bool) -> Result<(), i32> {
-    let mut tracker = DvmArmTracker::default();
+    let started_ns = dvm_session_sync::monotonic_nanos();
     loop {
-        let result = syscall0(SYS_RUSTOS_INPUT_WAIT_BROKER);
+        let now_ns = dvm_session_sync::monotonic_nanos();
+        let remaining_ns = dvm_admission_remaining_ns(started_ns, now_ns);
+        if remaining_ns == 0 {
+            debug_line(&format!(
+                "inputd: DVM ingress arm state=failed errno={} waited_ms={}",
+                libc::ETIMEDOUT,
+                now_ns.saturating_sub(started_ns) / 1_000_000
+            ));
+            return Err(libc::ETIMEDOUT);
+        }
+        let result = syscall1(SYS_RUSTOS_INPUT_WAIT_BROKER, remaining_ns);
         if result >= 0 {
             if !*armed_logged {
                 *armed_logged = true;
-                let waited_ms = tracker
-                    .armed_after_ns(dvm_session_sync::monotonic_nanos())
-                    .map_or(0, |ns| ns / 1_000_000);
+                let waited_ms = dvm_session_sync::monotonic_nanos().saturating_sub(started_ns)
+                    / 1_000_000;
                 debug_line(&format!(
-                    "inputd: DVM ingress arm state=armed retries={} waited_ms={waited_ms}",
-                    tracker.transient_retries
+                    "inputd: DVM ingress arm state=armed waited_ms={waited_ms}"
                 ));
             }
             return Ok(());
         }
-        // A signal-style interruption is not loss of the ingress authority;
-        // exiting here would drop the keyboard for the whole system.
         let errno = last_errno();
-        if errno == libc::EINTR {
-            continue;
-        }
-        match tracker.refused(errno, dvm_session_sync::monotonic_nanos()) {
-            Some(DvmArmStep::Retry { first }) => {
-                if first {
-                    debug_line(&format!(
-                        "inputd: DVM ingress arm state=waiting errno={errno}"
-                    ));
-                }
-                // timing(hardware): the wait broker has no admission edge for a DVM
-                // aperture that the driver domain has not published yet (missing
-                // primitive: a broker wait that parks until the aperture is
-                // admitted). Exponential, capped, and bounded by the 30 s budget.
-                let shift = tracker.transient_retries.saturating_sub(1).min(5) as u32;
-                let pause = DVM_WAIT_TRANSIENT_BACKOFF
-                    .saturating_mul(1_u32 << shift)
-                    .min(DVM_WAIT_TRANSIENT_BACKOFF_CAP);
-                // timing(backoff): exponential arm-wait pause computed above.
-                thread::sleep(pause);
-            }
-            Some(DvmArmStep::GiveUp { waited_ns }) => {
+        match dvm_wait_outcome(errno) {
+            // A signal-style interruption is not loss of the ingress authority;
+            // exiting here would drop the keyboard for the whole system.
+            DvmWaitOutcome::Continue => {}
+            DvmWaitOutcome::Expired => {
                 debug_line(&format!(
-                    "inputd: DVM ingress arm state=failed errno={errno} retries={} waited_ms={}",
-                    tracker.transient_retries,
-                    waited_ns / 1_000_000
+                    "inputd: DVM ingress arm state=failed errno={errno} waited_ms={}",
+                    dvm_session_sync::monotonic_nanos().saturating_sub(started_ns) / 1_000_000
                 ));
                 return Err(errno);
             }
-            None => {
+            DvmWaitOutcome::Refused => {
                 debug_line(&format!(
                     "inputd: DVM ingress arm state=failed errno={errno} permanent=true"
                 ));

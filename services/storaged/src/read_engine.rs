@@ -975,6 +975,22 @@ impl Engine {
         );
     }
 
+    /// Snapshot all in-flight identities and their earliest actual expiry under
+    /// the same lock that publishes submissions. The broker never collects.
+    pub(crate) fn wait_snapshot(&self) -> (Vec<DvmBlockTicketWire>, Option<Instant>) {
+        let inner = self.lock();
+        let mut tickets = Vec::with_capacity(inner.in_flight);
+        let mut deadline: Option<Instant> = None;
+        for window in inner.windows.values() {
+            if let State::InFlight { ticket, .. } = &window.state {
+                tickets.push(*ticket);
+                let expiry = window.submitted + COMPLETION_TIMEOUT;
+                deadline = Some(deadline.map_or(expiry, |old| old.min(expiry)));
+            }
+        }
+        (tickets, deadline)
+    }
+
     /// Collects every completed in-flight window and wakes its readers.
     #[cfg(test)]
     pub(crate) fn pump_once<T: Transport + ?Sized>(
@@ -1020,7 +1036,7 @@ impl Engine {
                 else {
                     continue;
                 };
-                if now.saturating_duration_since(window.submitted) > COMPLETION_TIMEOUT {
+                if now.saturating_duration_since(window.submitted) >= COMPLETION_TIMEOUT {
                     scratch.expired.push((*index, *ticket));
                 } else if let Some(buf) = buf.take() {
                     scratch.batch.push(Collection {
@@ -1871,6 +1887,32 @@ mod tests {
         let submitted = fake.submitted();
         let unique: BTreeSet<_> = submitted.iter().collect();
         assert_eq!(unique.len(), submitted.len(), "each window fetched once");
+    }
+
+    #[test]
+    fn wait_snapshot_includes_new_work_and_earliest_actual_expiry() {
+        let engine = Engine::new();
+        let fake = Fake::default();
+        let geo = geometry(4 * WINDOW_BLOCKS);
+        let older = Instant::now() - Duration::from_secs(1);
+        {
+            let mut inner = engine.lock();
+            inner.bind(geo);
+            engine.submit(&mut inner, &fake, 0, false).unwrap();
+            inner.windows.get_mut(&0).unwrap().submitted = older;
+        }
+        let (first, deadline) = engine.wait_snapshot();
+        assert_eq!(first.len(), 1);
+        assert_eq!(deadline, Some(older + COMPLETION_TIMEOUT));
+        {
+            let mut inner = engine.lock();
+            engine.submit(&mut inner, &fake, 1, false).unwrap();
+        }
+        let (second, deadline) = engine.wait_snapshot();
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0], first[0]);
+        assert_ne!(second[0], second[1]);
+        assert_eq!(deadline, Some(older + COMPLETION_TIMEOUT));
     }
 
     #[test]

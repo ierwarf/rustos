@@ -31,7 +31,8 @@ fn c_assembly_sources_are_closed_and_freshness_includes_every_unit() {
     let output = root.path().join("probe.elf");
     let manifest = root.path().join("RUSTOS.package.toml");
     let owner = root.path().join("build-owner.rs");
-    for path in [&c, &asm, &output, &manifest, &owner] {
+    let header = root.path().join("rustos_debug.h");
+    for path in [&c, &asm, &output, &manifest, &owner, &header] {
         fs::write(path, b"input").unwrap();
     }
     let sources = super::c_demo_sources(c.clone(), root.path(), &["registers.S".into()]).unwrap();
@@ -41,6 +42,7 @@ fn c_assembly_sources_are_closed_and_freshness_includes_every_unit() {
         (&c, 0),
         (&manifest, 0),
         (&owner, 0),
+        (&header, 0),
         (&output, 1),
         (&asm, 2),
     ] {
@@ -53,10 +55,10 @@ fn c_assembly_sources_are_closed_and_freshness_includes_every_unit() {
             .unwrap();
     }
     assert!(super::output_is_fresh(&output, &[c]).unwrap());
-    let inputs = super::c_demo_inputs(&sources, &manifest, &owner);
+    let inputs = super::c_demo_inputs(&sources, &manifest, &owner, &header);
     assert_eq!(
         inputs,
-        vec![sources[0].clone(), asm.clone(), manifest, owner.clone()]
+        vec![sources[0].clone(), asm.clone(), manifest, owner.clone(), header.clone()]
     );
     assert!(
         !super::output_is_fresh(&output, &inputs).unwrap(),
@@ -76,6 +78,21 @@ fn c_assembly_sources_are_closed_and_freshness_includes_every_unit() {
     assert!(
         !super::output_is_fresh(&output, &inputs).unwrap(),
         "compiler flag owner change must rebuild ELF"
+    );
+    std::fs::File::open(&owner)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(epoch))
+        .unwrap();
+    assert!(super::output_is_fresh(&output, &inputs).unwrap());
+    std::fs::File::open(&header)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new().set_modified(epoch + std::time::Duration::from_secs(3)),
+        )
+        .unwrap();
+    assert!(
+        !super::output_is_fresh(&output, &inputs).unwrap(),
+        "shared diagnostic header change must rebuild every C app"
     );
     for alias in ["", "/outside.S", "../outside.S", "./registers.S", "probe.c"] {
         assert!(super::c_demo_sources(sources[0].clone(), root.path(), &[alias.into()]).is_err());
@@ -236,4 +253,45 @@ fn canonical_forward_dll_name_adds_missing_suffix() {
         canonical_forward_dll_name("vcruntime140.dll"),
         "vcruntime140.dll"
     );
+}
+
+#[test]
+fn c_apps_write_diagnostics_through_the_retrying_shared_writer() {
+    // The kernel debug sink refuses bytes when full (EAGAIN or a short count)
+    // and never acknowledges them, and KVM acceptance markers are read from it.
+    // A raw `syscall(SYS_RUSTOS_DEBUG_PRINT, ...)` that ignores the result drops
+    // the marker intermittently, so every C app must use `rustos_debug_write`.
+    let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
+    let header = fs::read_to_string(apps.join("common/rustos_debug.h")).unwrap();
+    assert!(header.contains("EAGAIN") && header.contains("nanosleep"));
+    let mut checked = 0;
+    for app in fs::read_dir(&apps).unwrap() {
+        let app = app.unwrap().path();
+        if !app.is_dir() || app.file_name().is_some_and(|name| name == "common" || name == "windows") {
+            continue;
+        }
+        for entry in fs::read_dir(&app).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "c") {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap();
+            if !source.contains("rustos_debug_write") && !source.contains("SYS_RUSTOS_DEBUG_PRINT") {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                !source.contains("syscall(SYS_RUSTOS_DEBUG_PRINT"),
+                "{} writes diagnostics with a raw lossy syscall",
+                path.display()
+            );
+            assert!(
+                !source.contains("SYS_RUSTOS_DEBUG_PRINT"),
+                "{} defines its own debug syscall instead of the shared writer",
+                path.display()
+            );
+            assert!(source.contains("../common/rustos_debug.h"), "{}", path.display());
+        }
+    }
+    assert!(checked >= 9, "expected the converted C apps, found {checked}");
 }

@@ -757,11 +757,11 @@ if ! grep -Fq 'runtime.watch_running_programs(*observed_digest, watch_wait(pendi
 fi
 # Rootd has the same lifecycle/control split as runtimed: its bounded drain may
 # not block, but the post-init idle turn must wake on a control message or the
-# shared supervisor budget. Keeping the old timer-only helper here would put a
-# full interval in front of every restart-policy caller.
+# nearest owned deadline; process exits publish a latched endpoint wake.
 rootd_source="$(cat services/rootd/src/main.rs)"
 if ! grep -Fq 'SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED' <<<"$rootd_source" \
-    || ! grep -Fq 'ROOTD_SUPERVISOR_IDLE_POLL_MS' <<<"$rootd_source" \
+    || ! grep -Fq 'let due_ns = supervisor_due_ns(' <<<"$rootd_source" \
+    || ! grep -Fq 'Some(idle_ms)' <<<"$rootd_source" \
     || grep -Eq '^fn supervisor_idle\(\)' <<<"$rootd_source"; then
     echo 'rootd post-init supervision must use bounded message-or-timeout receive, not timer-only supervisor idle' >&2
     static_failures=$((static_failures + 1))

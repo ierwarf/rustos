@@ -74,6 +74,9 @@ pub const RUNTIME_WATCH_MAX_WAIT_MS: u16 = 2_000;
 /// which degrades a watcher to the polling client it replaced rather than
 /// letting an unbounded number of peers pin file descriptors.
 pub const MAX_RUNTIME_WATCHERS: usize = 8;
+/// Exact mutation queries have their own bounded reply-custody pool. A full
+/// pool explicitly refuses enrollment rather than reporting a pending result.
+pub const MAX_RUNTIME_TRANSACTION_WATCHERS: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,8 +85,9 @@ pub struct RuntimeRequest {
     pub op: u16,
     pub target_kind: u16,
     /// Requested park budget in milliseconds, and zero for every op that does
-    /// not park. Servers clamp it to [`RUNTIME_WATCH_MAX_WAIT_MS`]; a caller
-    /// asking for longer is bounded, not rejected.
+    /// not park. A `REQUEST_FLAG_QUERY` mutation may park on that exact
+    /// transaction's terminal outcome; submission must always send zero.
+    /// Servers clamp watches to [`RUNTIME_WATCH_MAX_WAIT_MS`].
     pub wait_ms: u16,
     pub text_len: u32,
     /// Explicit pad: `target_value` is 8-aligned, so without this field four

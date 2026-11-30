@@ -50,6 +50,9 @@ impl<T, const N: usize> LaunchLeases<T, N> {
         let i = self.index(id, owner, end_ns)?;
         Ok(self.slots[i].take().unwrap())
     }
+    pub fn oldest_expiry(&self) -> Option<u64> {
+        self.slots.iter().flatten().map(|entry| entry.end_ns).min()
+    }
     pub fn expire_one(&mut self, now: u64) -> Option<Entry<T>> {
         let i = self.slots.iter().position(|e| e.as_ref().is_some_and(|e| e.end_ns <= now))?;
         self.slots[i].take()
@@ -83,6 +86,7 @@ mod tests {
         let id = leases.insert((1, 2), 50, 7).unwrap();
         let other = leases.insert((1, 2), 60, 8).unwrap();
         assert_eq!(leases.in_use(), 2);
+        assert_eq!(leases.oldest_expiry(), Some(50));
         let mut entry = leases.take(id, (1, 2), 50).unwrap();
         entry.value = 70;
         assert!(leases.restore(entry).is_ok());

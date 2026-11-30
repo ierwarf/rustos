@@ -88,7 +88,7 @@ pub use self::current::{
     user_target_abi_if_alive,
     live_user_process_identity_by_pid, live_user_process_identity_with_exact_exec_path,
     mark_user_process_exiting_once, next_retired_task_cleanup, retirement_work_pending,
-    note_process_exit_status, pager_vma_regions_for_process, parent_process_id_of,
+    note_process_exit_status, pager_vma_regions_for_process, parent_process_id_of, process_generation_by_pid,
     publish_inherited_pager_vma_for_process,
     publish_pager_vma_for_process, queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
     release_ipc_priority, reserve_ipc_call_donation,

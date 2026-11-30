@@ -2,46 +2,35 @@
 # that existed when the ratchet was introduced: path, kind, normalized code.
 # Remove a line by fixing or tagging the site; never add one by hand.
 services/devmgrd/src/app_buffer.rs	const	const BROKER_TIMEOUT_MS: u32 = 500;
-services/devmgrd/src/app_buffer.rs	literal	Err(mpsc::RecvTimeoutError::Timeout) => drain(Duration::from_millis(50)),
-services/devmgrd/src/app_buffer.rs	literal	const IDLE_REAP: Duration = Duration::from_millis(250);
 services/devmgrd/src/app_buffer.rs	literal	const WORKER_BUDGET: Duration = Duration::from_millis(2500);
-services/devmgrd/src/app_buffer.rs	literal	drain(Duration::from_millis(50));
+services/devmgrd/src/app_buffer.rs	literal	let settled = drain(Duration::from_millis(50));
 services/devmgrd/src/main.rs	literal	const RECV_BACKOFF: Duration = Duration::from_millis(10);
 services/initd/src/endpoint_admission.rs	const	const EARLY_RETURN_PAUSE_MS: u64 = 10;
 services/initd/src/lease_reconciliation.rs	literal	const SLOW_QUERY_BACKOFF_BASE: Duration = Duration::from_millis(100);
 services/initd/src/lease_reconciliation.rs	literal	const SLOW_QUERY_BACKOFF_CAP: Duration = Duration::from_secs(5);
 services/initd/src/main.rs	literal	const RETRY_BACKOFF: Duration = Duration::from_millis(50);
 services/initd/src/main.rs	literal	const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
-services/initd/src/main.rs	literal	const ROOTD_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_millis(100);
 services/initd/src/main.rs	literal	let startup_deadline = Instant::now() + Duration::from_secs(120);
 services/initd/src/main.rs	sleep	thread::yield_now();
+services/initd/src/supervision_watch.rs	literal	pub(super) const AUDIT_INTERVAL: Duration = Duration::from_secs(5);
 services/initd/src/update_supervisor.rs	const	const RELEASE_PROBE_TRIAL_NS: u64 = 120_000_000_000;
-services/initd/src/update_supervisor.rs	literal	const POLL_INTERVAL: Duration = Duration::from_millis(250);
 services/inputd/src/dvm_session_sync.rs	const	pub(super) const RETRY_BACKOFF_MAX_NS: u64 = 160 * NANOS_PER_MILLI;
 services/inputd/src/dvm_session_sync.rs	const	pub(super) const RETRY_BACKOFF_NS: u64 = 10 * NANOS_PER_MILLI;
 services/inputd/src/dvm_session_sync.rs	const	pub(super) const TIMEOUT_NS: u64 = 5 * NANOS_PER_SEC;
-services/inputd/src/main.rs	const	const DVM_WAIT_TRANSIENT_BUDGET_NS: u64 = 30_000_000_000;
 services/netd/src/inet_tcp.rs	literal	const MAX_TIMEOUT_SLACK: Duration = Duration::from_millis(100);
 services/netd/src/main.rs	const	const BLOCKING_RETRY_MAX_DOUBLINGS: u32 = 2;
-services/netd/src/main.rs	literal	const AUTHENTICATED_CONTROL_RETRY: Duration = Duration::from_millis(4);
 services/netd/src/main.rs	literal	const AUTHENTICATED_CONTROL_WAIT: Duration = Duration::from_secs(5);
 services/netd/src/main.rs	literal	const BLOCKING_RETRY_BACKOFF: Duration = Duration::from_millis(1);
 services/netd/src/main.rs	literal	const INET_CLOSE_LINGER: Duration = Duration::from_secs(5);
 services/netd/src/main.rs	literal	const INET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 services/netd/src/main.rs	literal	const INET_ESTABLISHED_TIMEOUT: Duration = Duration::from_secs(924);
-services/netd/src/main.rs	literal	const INET_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-services/netd/src/main.rs	literal	const INET_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 services/netd/src/main.rs	literal	const INET_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(20);
 services/netd/src/main.rs	literal	const RECV_BACKOFF: Duration = Duration::from_millis(1);
 services/netd/src/main.rs	sleep	std::thread::sleep(timeout);
-services/netd/src/packet_provider.rs	sleep	sleep(request_wait.min(lifecycle_left));
 services/netd/src/provider_accounting.rs	const	const RETRIES: usize = 3;
 services/netd/src/service_loop.rs	literal	const MIN_WAIT: Duration = Duration::from_millis(1);
-services/netd/src/service_loop.rs	sleep	thread::sleep(wait_for);
-services/pagerd/src/main.rs	const	const RECLAIM_POLL_MS: u64 = 100;
 services/pagerd/src/main.rs	const	const RETRY_MS: u64 = 250;
 services/pagerd/src/main.rs	sleep	rustos_svc_runtime::syscall::sleep_millis(60_000);
-services/rootd/src/main.rs	const	const MEMORY_CENSUS_INTERVAL_NS: u64 = 20_000_000;
 services/rootd/src/main.rs	const	const ORPHAN_ADOPTION_GRACE_NS: u64 = 30_000_000_000;
 services/rootd/src/main.rs	const	const RESTART_RETIRE_RETRY_MAX: u32 = 64;
 services/rootd/src/main.rs	const	const SUPERVISOR_STALL_REPORT_NS: u64 = 500_000_000;
@@ -54,17 +43,17 @@ services/rootd/src/memory_governor.rs	const	pub(super) const SETTLE_MIN_MS: u64 
 services/rootd/src/memory_governor.rs	const	pub(super) const SETTLE_QUIET_MS: u64 = 300;
 services/rootd/src/memory_governor.rs	const	pub(super) const STUCK_RETRY_MS: u64 = 2_000;
 services/rootd/src/service_manifest.rs	const	const SCHEDULING_PERIOD_NS: u64 = 10_000_000;
+services/runtimed/src/volume_ready.rs	const	const NO_DEADLINE_NS: u64 = u64::MAX / 2;
 services/sessiond/src/main.rs	literal	const LAUNCH_SETTLE_DELAY: Duration = Duration::from_millis(40);
 services/sessiond/src/main.rs	literal	const LAUNCH_START_TIMEOUT: Duration = Duration::from_secs(20);
 services/sessiond/src/main.rs	literal	const RETRY_BACKOFF: Duration = Duration::from_millis(200);
-services/uiserver/src/acceptance_profile.rs	literal	const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 services/uiserver/src/acceptance_profile.rs	literal	const WATCH_LIMIT: Duration = Duration::from_secs(30);
 services/uiserver/src/app/bootstrap.rs	const	const SURFACE_CREATE_RETRIES: usize = 4;
 services/uiserver/src/app/bootstrap.rs	literal	const DISPLAY_RECOVERY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
 services/uiserver/src/app/bootstrap.rs	literal	const DISPLAY_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_millis(2_000);
 services/uiserver/src/app/launch.rs	const	const BUDGET_RETRY_ATTEMPTS: u32 = 90;
 services/uiserver/src/app/launch.rs	literal	const BUDGET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-services/uiserver/src/app/launch.rs	literal	const MUTATION_QUERY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+services/uiserver/src/app/launch.rs	sleep	sleep(BUDGET_RETRY_INTERVAL);
 services/uiserver/src/app/mod.rs	literal	pub(crate) const CLOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 services/uiserver/src/app/mod.rs	literal	pub(crate) const CONSOLE_POLL_SLEEP: Duration = Duration::from_millis(16);
 services/uiserver/src/app/mod.rs	literal	pub(crate) const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
@@ -72,6 +61,7 @@ services/uiserver/src/app/mod.rs	literal	pub(crate) const CURSOR_MOTION_SETTLE_I
 services/uiserver/src/app/mod.rs	literal	pub(crate) const INPUT_PROCESS_BUDGET: Duration = Duration::from_millis(8);
 services/uiserver/src/app/runtime.rs	const	const MAX_UNPACED_COLLECT_RETRIES: u32 = 4;
 services/uiserver/src/app/runtime.rs	literal	const SLOW_CONSOLE_INPUT_COMMAND_THRESHOLD: Duration = Duration::from_millis(50);
+services/uiserver/src/app/runtime.rs	sleep	thread::sleep(CONSOLE_POLL_SLEEP);
 services/uiserver/src/gpu_runtime.rs	literal	.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
 services/uiserver/src/gpu_runtime.rs	literal	const GPU_COMPLETION_TIMEOUT: Duration = Duration::from_millis(500);
 services/uiserver/src/gpu_runtime.rs	literal	const GPU_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);

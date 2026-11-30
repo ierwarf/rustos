@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
 // Process-lifecycle stress for the KVM panic investigation.
 //
@@ -25,7 +26,6 @@
 // this runs only when `cargo xtask kvm-smoke --proc-stress` has written the
 // private contract below; without it the program exits at once, silently.
 
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
 #define CONTRACT_PATH "/system/registry/system/procstress-v1.env"
 #define CONTRACT_BODY "contract=rustos-procstress-v1\n"
 #define START_DELAY_S 3
@@ -46,9 +46,9 @@ static char *shared;
 static void debug_line(const char *message) {
     size_t len = strlen(message);
     if (len != 0) {
-        (void)syscall(SYS_RUSTOS_DEBUG_PRINT, message, len);
+        (void)rustos_debug_write(message, len);
     }
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, "\n", 1UL);
+    (void)rustos_debug_write("\n", 1UL);
 }
 
 static void debug_counters(const char *prefix, uint64_t a, uint64_t b, uint64_t c) {

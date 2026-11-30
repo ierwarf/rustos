@@ -22,24 +22,15 @@ use std::time::{Duration, Instant};
 use crate::read_engine::{Engine, Geometry, PumpScratch, Transport, COMPLETION_TIMEOUT};
 use rustos_user_abi::syscall::{
     DvmBlockInfoWire, DvmBlockTicketWire, RustosBlockBrokerArgs, BLOCK_BROKER_ABI_VERSION,
-    BLOCK_BROKER_FLAG_FUA, BLOCK_BROKER_INFO_FLAG_READ_ONLY, BLOCK_BROKER_OP_DVM_CANCEL,
+    BLOCK_BROKER_FLAG_FUA, BLOCK_BROKER_FLAG_WATCH_NEW_READS, BLOCK_BROKER_INFO_FLAG_READ_ONLY, BLOCK_BROKER_OP_DVM_CANCEL,
     BLOCK_BROKER_OP_DVM_COLLECT, BLOCK_BROKER_OP_DVM_INFO, BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH,
-    BLOCK_BROKER_OP_DVM_SUBMIT_READ, BLOCK_BROKER_OP_DVM_SUBMIT_WRITE, BLOCK_BROKER_OP_DVM_WAIT,
-    BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS,
+    BLOCK_BROKER_OP_DVM_SUBMIT_READ, BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
+    BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS, BLOCK_BROKER_OP_DVM_WAIT_TICKET,
+    BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET, BLOCK_BROKER_OP_DVM_WAIT_READY, BLOCK_BROKER_WAIT_TICKET_SET_MAX,
     SYS_RUSTOS_BLOCK_BROKER,
 };
 
 const WAIT_SLICE_MILLIS: u64 = 1_000;
-/// Safety backstop when a bounded pump pass stopped early after collecting a
-/// ready prefix. The kernel keeps `DVM_WAIT` immediately ready while any
-/// completion is uncollected (`completion_or_fault_pending`), so every
-/// completion already ends the wait by itself; this slice only bounds a
-/// completion that wake missed. It is a backstop, not a cadence: a sweep it
-/// triggers that finds work is counted and reported once
-/// (`MISSED_COMPLETION_WAKES`), the way `CompletionPacer` accounts lost wakes.
-const TRUNCATED_WAIT_SLICE_MILLIS: u64 = 100;
-/// Backstop sweeps that found a completion the transport never signalled.
-static MISSED_COMPLETION_WAKES: AtomicU64 = AtomicU64::new(0);
 // Windowed read cache, in-flight tracking and stream read-ahead live in
 // `read_engine`; this module is its DVM transport and the write/flush policy.
 static ENGINE: Engine = Engine::new();
@@ -110,7 +101,7 @@ pub(super) fn wait_until_ready(deadline: Instant) -> Result<BlockInfo, i32> {
     loop {
         match info_once() {
             Ok(info) => return Ok(info),
-            Err(libc::EAGAIN) => match wait_for_transport_event(deadline) {
+            Err(libc::EAGAIN) => match wait_for_readiness_change(0, deadline) {
                 Ok(()) => {}
                 // A startup budget can exceed the kernel's per-wait cap.
                 Err(libc::ETIMEDOUT) if Instant::now() < deadline => {}
@@ -154,17 +145,13 @@ fn info_once() -> Result<BlockInfo, i32> {
     })
 }
 
-/// Uses the kernel's check-arm-recheck waiter, up to the caller's deadline
-/// or the kernel's per-wait cap. Report expiry to the caller rather than
-/// hiding it as an event: the read pump and readiness watcher have different
-/// policies and neither should inherit the per-ticket collect interval.
-pub(super) fn wait_for_transport_event(deadline: Instant) -> Result<(), i32> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let timeout_ms = wait_timeout_ms(remaining, BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS)
+pub(super) fn wait_for_readiness_change(expected_generation: u64, deadline: Instant) -> Result<(), i32> {
+    let timeout_ms = wait_timeout_ms(deadline.saturating_duration_since(Instant::now()), BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS)
         .ok_or(libc::ETIMEDOUT)?;
     let wait = RustosBlockBrokerArgs {
         abi_version: BLOCK_BROKER_ABI_VERSION,
-        op: BLOCK_BROKER_OP_DVM_WAIT,
+        op: BLOCK_BROKER_OP_DVM_WAIT_READY,
+        expected_generation,
         timeout_ms,
         ..RustosBlockBrokerArgs::default()
     };
@@ -172,6 +159,24 @@ pub(super) fn wait_for_transport_event(deadline: Instant) -> Result<(), i32> {
         Ok(_) | Err(libc::EINTR) => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn wait_for_ticket_set(tickets: &[DvmBlockTicketWire], deadline: Instant) -> Result<(), i32> {
+    if tickets.is_empty() || tickets.len() > BLOCK_BROKER_WAIT_TICKET_SET_MAX {
+        return Err(libc::EINVAL);
+    }
+    let timeout_ms = wait_timeout_ms(deadline.saturating_duration_since(Instant::now()), BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS)
+        .ok_or(libc::ETIMEDOUT)?;
+    let wait = RustosBlockBrokerArgs {
+        abi_version: BLOCK_BROKER_ABI_VERSION,
+        op: BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET,
+        flags: BLOCK_BROKER_FLAG_WATCH_NEW_READS,
+        buffer_ptr: tickets.as_ptr() as u64,
+        buffer_len: tickets.len() as u64,
+        timeout_ms,
+        ..RustosBlockBrokerArgs::default()
+    };
+    syscall_block(&wait).map(|_| ())
 }
 
 fn wait_timeout_ms(remaining: Duration, max_ms: u64) -> Option<u64> {
@@ -285,17 +290,11 @@ pub(super) fn run_read_pump() -> ! {
     let mut idle_wakes = 0_u32;
     let mut retry = rustos_svc_runtime::retry_backoff::Backoff::new(1, 100);
     let mut force_full_sweep = false;
-    // The sweep now running was triggered by the backstop expiring, not by a
-    // transport event.
-    let mut backstop_sweep = false;
     let mut scratch = PumpScratch::default();
     loop {
         let allow_early_stop = !force_full_sweep;
         force_full_sweep = false;
         let status = ENGINE.pump_once_bounded(&DvmTransport, &mut scratch, allow_early_stop);
-        if core::mem::take(&mut backstop_sweep) && status.progressed != 0 {
-            note_missed_completion_wake();
-        }
         if status.progressed != 0 {
             idle_wakes = 0;
             retry.reset();
@@ -315,18 +314,16 @@ pub(super) fn run_read_pump() -> ! {
             force_full_sweep = true;
             continue;
         }
-        let slice_ms = if status.truncated {
-            TRUNCATED_WAIT_SLICE_MILLIS
-        } else {
-            WAIT_SLICE_MILLIS
-        };
-        let woke = wait_for_transport_event(Instant::now() + Duration::from_millis(slice_ms));
+        let (tickets, expiry) = ENGINE.wait_snapshot();
+        if tickets.is_empty() {
+            continue;
+        }
+        debug_assert!(tickets.len() <= BLOCK_BROKER_WAIT_TICKET_SET_MAX);
+        let woke = wait_for_ticket_set(&tickets, expiry.unwrap());
+        // The set includes the unpolled tail. A newer live read makes an
+        // older snapshot runnable independently of its completion.
         if status.truncated && woke == Err(libc::ETIMEDOUT) {
-            // No new IRQ arrived during the short safety window after an
-            // early-stopped pass; force one full sweep to catch any
-            // out-of-order completion that was drained earlier.
             force_full_sweep = true;
-            backstop_sweep = true;
             continue;
         }
         // A transport in a terminal state reports an event forever; do not spin.
@@ -341,17 +338,6 @@ pub(super) fn run_read_pump() -> ! {
         } else if woke == Err(libc::ETIMEDOUT) {
             retry.reset();
         }
-    }
-}
-
-/// Counts a completion the transport's wake did not deliver and says so once.
-fn note_missed_completion_wake() {
-    // ORDERING: Relaxed - an evidence counter; the sweep that found the work
-    // already collected it.
-    if MISSED_COMPLETION_WAKES.fetch_add(1, Ordering::Relaxed) == 0 {
-        super::debug_line(
-            "storaged: read pump backstop collected a completion the transport did not signal",
-        );
     }
 }
 
@@ -543,7 +529,8 @@ fn wait_and_collect_before(
         };
         let wait = RustosBlockBrokerArgs {
             abi_version: BLOCK_BROKER_ABI_VERSION,
-            op: BLOCK_BROKER_OP_DVM_WAIT,
+            op: BLOCK_BROKER_OP_DVM_WAIT_TICKET,
+            ticket,
             timeout_ms,
             ..RustosBlockBrokerArgs::default()
         };

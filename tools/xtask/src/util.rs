@@ -110,8 +110,16 @@ pub(crate) fn contained_regular_file(root: &Path, path: &Path) -> Result<PathBuf
     let root = fs::canonicalize(root)?;
     let target = fs::canonicalize(path)
         .with_context(|| format!("unresolvable image alias {}", path.display()))?;
-    anyhow::ensure!(target.starts_with(&root), "image alias escapes source root: {}", path.display());
-    anyhow::ensure!(target.is_file(), "image alias is not a regular file: {}", path.display());
+    anyhow::ensure!(
+        target.starts_with(&root),
+        "image alias escapes source root: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        target.is_file(),
+        "image alias is not a regular file: {}",
+        path.display()
+    );
     Ok(target)
 }
 
@@ -237,8 +245,12 @@ pub(crate) fn resolve_command_path(command: &OsStr) -> Option<PathBuf> {
     command_in_path_os(command)
 }
 
-pub(crate) fn create_temp_dir(prefix: &str) -> Result<PathBuf> {
-    Ok(tempfile::Builder::new().prefix(prefix).tempdir()?.keep())
+/// A scratch directory its creator owns: removed when dropped, on every exit
+/// path including `?`. Nothing in xtask should `keep()` one; a directory that
+/// has to outlive the command belongs under `build/`, where `clean --auto`
+/// gives it a lifetime.
+pub(crate) fn create_temp_dir(prefix: &str) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new().prefix(prefix).tempdir()?)
 }
 
 pub(crate) fn run_command(command: &mut Command) -> Result<()> {
@@ -278,13 +290,22 @@ mod sync_directory_tests {
 
         sync_directory(&src, &dst).unwrap();
         assert_eq!(fs::read_to_string(dst.join("ui.conf")).unwrap(), "a");
-        assert_eq!(fs::read_to_string(dst.join("fonts/one.ttf")).unwrap(), "one");
+        assert_eq!(
+            fs::read_to_string(dst.join("fonts/one.ttf")).unwrap(),
+            "one"
+        );
 
         // An unchanged file is left alone: its modification time must not move.
-        let before = fs::metadata(dst.join("fonts/one.ttf")).unwrap().modified().unwrap();
+        let before = fs::metadata(dst.join("fonts/one.ttf"))
+            .unwrap()
+            .modified()
+            .unwrap();
         std::thread::sleep(Duration::from_millis(20));
         sync_directory(&src, &dst).unwrap();
-        let after = fs::metadata(dst.join("fonts/one.ttf")).unwrap().modified().unwrap();
+        let after = fs::metadata(dst.join("fonts/one.ttf"))
+            .unwrap()
+            .modified()
+            .unwrap();
         assert_eq!(before, after);
 
         // Changed contents are rewritten; deleted sources disappear with their directory.

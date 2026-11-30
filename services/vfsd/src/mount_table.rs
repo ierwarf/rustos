@@ -306,6 +306,25 @@ impl MountTable {
         self.entries.clear();
     }
 
+    /// Drop every mount backed by the storage provider (`storage_epoch != 0`),
+    /// keeping the memory filesystems, and forget the `/data` verdict. Returns
+    /// the removed mount ids so the caller can purge what it cached under them.
+    pub fn remove_volume_backed(&mut self) -> Vec<u64> {
+        let removed = self
+            .entries
+            .iter()
+            .filter(|entry| entry.storage_epoch != 0)
+            .map(|entry| entry.id)
+            .collect();
+        self.entries.retain(|entry| entry.storage_epoch == 0);
+        self.data_mount = DataMountStatus::NotConfigured;
+        removed
+    }
+
+    pub fn data_status(&self) -> DataMountStatus {
+        self.data_mount
+    }
+
     pub fn mount(
         &mut self,
         mount_point: &str,
@@ -663,6 +682,25 @@ mod tests {
         assert_eq!(table.data_mount_error("/data"), Some(errno));
         assert_eq!(table.data_mount_error("/data/home"), Some(errno));
         assert_eq!(table.data_mount_error("/database"), None);
+    }
+
+    #[test]
+    fn removing_volume_mounts_keeps_memory_filesystems_and_forgets_data() {
+        let disk = build_mbr_two_partition_disk(4096, 4096);
+        let mut table = MountTable::new();
+        table.mount_tmpfs_defaults(zero_clock, None).unwrap();
+        let memory_mounts = table.mount_infos().len();
+        table
+            .mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9)
+            .unwrap();
+        assert!(table.has_root());
+        assert_eq!(table.data_status(), DataMountStatus::Mounted);
+        let removed = table.remove_volume_backed();
+        assert_eq!(removed.len(), 2, "root and /data");
+        assert!(!table.has_root());
+        assert_eq!(table.data_status(), DataMountStatus::NotConfigured);
+        assert_eq!(table.mount_infos().len(), memory_mounts, "tmpfs mounts survive a provider replacement");
+        assert!(table.remove_volume_backed().is_empty(), "idempotent");
     }
 
     #[test]

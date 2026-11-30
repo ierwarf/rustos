@@ -40,14 +40,14 @@ const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
 const SYS_GETTID: usize = 186;
 const SYS_OPENAT: usize = 257;
-const SYS_RUSTOS_IPC_CALL: usize = syscall_abi::SYS_RUSTOS_IPC_CALL as usize;
 const SYS_RUSTOS_IPC_RECV_WITH_SENDER: usize =
     syscall_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER as usize;
 const SYS_RUSTOS_IPC_REPLY: usize = syscall_abi::SYS_RUSTOS_IPC_REPLY as usize;
 const SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT: usize =
     syscall_abi::SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT as usize;
-const SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT: usize =
-    syscall_abi::SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT as usize;
+const SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT: usize =
+    syscall_abi::SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT as usize;
+const SYS_RUSTOS_IPC_CALL_BOUNDED: usize = syscall_abi::SYS_RUSTOS_IPC_CALL_BOUNDED as usize;
 const SYS_RUSTOS_SCHED_DEMOTE_SELF: usize = syscall_abi::SYS_RUSTOS_SCHED_DEMOTE_SELF as usize;
 
 const AT_FDCWD: isize = -100;
@@ -174,38 +174,52 @@ pub(crate) fn publish_input_pointer_surface(display: DisplayInfo) -> Result<(), 
         generation: display.generation,
         ..syscall_abi::InputdPointerSurfaceRequest::default()
     };
-    let mut last_errno = ENOENT;
-    for _ in 0..10 {
-        let endpoint = unsafe {
-            syscall1(
-                SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
-                syscall_abi::IPC_SERVICE_INPUTD as usize,
-            )
+    use std::time::{Duration, Instant};
+
+    // timing(expiry): cap the optional startup handshake even if inputd is absent.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let remaining_ms = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        remaining.as_nanos().div_ceil(1_000_000) as u64
+    };
+    let mut last_errno = libc::ETIMEDOUT;
+    loop {
+        let timeout_ms = remaining_ms();
+        if timeout_ms == 0 {
+            return Err(last_errno);
+        }
+        let wait = syscall_abi::RustosIpcWaitServiceEndpointArgs {
+            abi_version: syscall_abi::IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION,
+            flags: syscall_abi::IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER,
+            service_id: syscall_abi::IPC_SERVICE_INPUTD,
+            timeout_ms,
+            ..Default::default()
         };
+        let endpoint = unsafe { syscall1(SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT, (&wait as *const _) as usize) };
         if is_syscall_error(endpoint) {
-            last_errno = errno_from_result(endpoint);
-            // timing(backoff): inputd may not have registered yet at startup. The
-            // endpoint-wait syscall admits only the supervisor, so a bounded
-            // 10 x 10 ms re-lookup is the whole startup window.
-            thread::sleep(std::time::Duration::from_millis(10));
-            continue;
+            return Err(errno_from_result(endpoint));
+        }
+        let timeout_ms = remaining_ms();
+        if timeout_ms == 0 {
+            return Err(libc::ETIMEDOUT);
         }
         let mut response = syscall_abi::InputdIpcResponse::default();
         let call = unsafe {
             syscall6(
-                SYS_RUSTOS_IPC_CALL,
+                SYS_RUSTOS_IPC_CALL_BOUNDED,
                 endpoint as usize,
                 (&request as *const syscall_abi::InputdPointerSurfaceRequest) as usize,
                 size_of::<syscall_abi::InputdPointerSurfaceRequest>(),
                 (&mut response as *mut syscall_abi::InputdIpcResponse) as usize,
                 size_of::<syscall_abi::InputdIpcResponse>(),
-                0,
+                timeout_ms as usize,
             )
         };
         if is_syscall_error(call) {
             last_errno = errno_from_result(call);
-            // timing(backoff): same bounded startup window as the lookup above.
-            thread::sleep(std::time::Duration::from_millis(10));
+            // timing(backoff): only after a failed call, e.g. inputd's endpoint
+            // was retired between grant and send. The next wait re-resolves it.
+            thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
             continue;
         }
         if call as usize != size_of::<syscall_abi::InputdIpcResponse>()
@@ -220,7 +234,6 @@ pub(crate) fn publish_input_pointer_surface(display: DisplayInfo) -> Result<(), 
         }
         return Ok(());
     }
-    Err(last_errno)
 }
 
 pub(crate) fn mark_display_policy_ready() {

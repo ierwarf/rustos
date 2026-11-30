@@ -3,7 +3,7 @@
 use super::{
     AtlasDamageEpoch, DvmGpuAtlasDamage, GPU_COMPLETION_TIMEOUT, GPU_FIRST_FRAME_TIMEOUT,
     GPU_FRAME_INTERVAL, GPU_INITIALIZATION_RETAINS_BOOT_CLASS, GPU_PROVIDER_HEALTH_INTERVAL,
-    GpuCompositorRuntime, GpuProviderAdmission, Rect, completion_wait_origin,
+    GpuCompositorRuntime, GpuProviderAdmission, Rect, completion_query_deadline, completion_wait_origin, GPU_STALL_REQUERY,
     copy_atlas_damage_to_slot, diff_and_commit_incremental_rebuild, difference_bounds,
     difference_damage_into, gpu_completion_timed_out, gpu_provider_admission,
     gpu_ready_retry_backoff, next_frame_deadline, reconstruction_damage_within_budget,
@@ -704,4 +704,16 @@ fn incremental_diff_on_3008x2944_atlas_matches_full_diff_for_localized_change() 
 
     assert_eq!(inc_damage, full_damage);
     assert_eq!(atlas, scratch);
+}
+
+#[test]
+fn stalled_completion_requery_is_throttled_and_healthy_frame_has_no_cadence_timer() {
+    let origin = Instant::now();
+    // A healthy outstanding frame is only bounded by the stall deadline.
+    assert_eq!(completion_query_deadline(origin, None), origin + GPU_COMPLETION_TIMEOUT);
+    // After the deadline elapsed the next query is pushed out, never in the past.
+    let now = origin + GPU_COMPLETION_TIMEOUT + Duration::from_millis(3);
+    let next = completion_query_deadline(origin, Some(now + GPU_STALL_REQUERY));
+    assert!(next > now && next - now >= GPU_STALL_REQUERY);
+    assert!(GPU_COMPLETION_TIMEOUT > GPU_FRAME_INTERVAL);
 }

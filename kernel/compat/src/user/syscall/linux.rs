@@ -3,6 +3,7 @@ mod broker_ops;
 mod debug_ops;
 mod dispatch_ext;
 mod file_lock_ops;
+mod gpu_control_wait;
 pub(super) mod error_ops;
 mod int_args;
 mod process_termination;
@@ -32,6 +33,7 @@ mod runtime_maintenance;
 mod scheduler_ops;
 pub(super) mod service_ops;
 mod smp_qualification_ops;
+mod proc_exit_watch;
 mod support;
 mod syscalld_ops;
 
@@ -59,6 +61,7 @@ use process_ext_ops::*;
 use scheduler_ops::*;
 use service_ops::*;
 use smp_qualification_ops::*;
+use proc_exit_watch::syscall_linux_rustos_proc_exit_watch;
 use support::*;
 pub(crate) use syscalld_ops::call_syscalld_raw;
 use syscalld_ops::*;
@@ -249,6 +252,7 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
             syscall_linux_vfs_unlinkat(linux_abi::AT_FDCWD as u64, rdi, 0)
         }
         linux_abi::SYS_RUSTOS_DEBUG_PRINT => syscall_linux_rustos_debug_print(rdi, rsi),
+        rustos_user_abi::syscall::SYS_RUSTOS_DISPLAY_GPU_WAIT => gpu_control_wait::wait(rdi, rsi),
         linux_abi::SYS_RUSTOS_PRODUCT_MILESTONE => {
             syscall_linux_rustos_product_milestone(rdi, rsi, rdx)
         }
@@ -264,6 +268,7 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
         linux_abi::SYS_RUSTOS_SMP_QUALIFICATION_BIND => {
             syscall_linux_rustos_smp_qualification_bind(rdi)
         }
+        linux_abi::SYS_RUSTOS_PROC_EXIT_WATCH => syscall_linux_rustos_proc_exit_watch(rdi),
         linux_abi::SYS_RUSTOS_SPAWN_EXEC => syscall_linux_loader_spawn_exec(rdi),
         SYS_RUSTOS_SCHED_DEMOTE_SELF => syscall_linux_rustos_sched_demote_self(),
         linux_abi::SYS_RUSTOS_PROC_PREPARE_BROKER => {

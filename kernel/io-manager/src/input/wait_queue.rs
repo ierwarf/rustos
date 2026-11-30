@@ -18,9 +18,9 @@ static INPUTD_INGESTION_WAITER: IngestionWaiter = IngestionWaiter::new();
 #[cfg(test)]
 pub(crate) static INPUT_WAIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// Test-only: no production caller registers an ordinary (non-inputd) waiter any
-// more; only the retire-time `disarm_input_waiter` and the wake sweep remain.
-#[cfg(test)]
+/// Register an unbounded-capacity waiter for the next input wake sweep. The
+/// capability-gated inputd admission wait uses it so a not-yet-admitted worker
+/// does not need the single ingestion slot (which a live predecessor may hold).
 pub(crate) fn arm_input_waiter(task_id: u64) -> bool {
     if task_id == 0 {
         return false;

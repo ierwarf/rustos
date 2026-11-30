@@ -79,17 +79,27 @@
      successful `SYS_RUSTOS_INPUT_WAIT_BROKER` call of a capability-checked
      inputd, i.e. the inputd ingestion worker's first wait **is** the arm
      request and the kernel flag is its acknowledgement.
-  inputd retries a transient refusal (`ENODEV` aperture not admitted yet,
-  `EBUSY` predecessor still tearing down) for 30 s from the *first* refusal and
-  logs each state change once: `inputd: DVM ingress arm state=waiting
-  errno=<e>`, `state=armed retries=<n> waited_ms=<ms>` or `state=failed
-  errno=<e> [retries=<n> waited_ms=<ms> | permanent=true]` (a failed arm exits
-  inputd so the supervisor sees it). The L0 relay (`InputArmWatch` in
-  `rustos-driver-domain-host`) polls the header with 1 ms to 10 ms backoff for
-  the caller's timeout (30 s in the KVM harness) and, on expiry, reports which
-  half was missing, whether the policy consumer was *ever* seen and then lost
-  (`policy_consumer_losses`: inputd exited and the kernel withdrew the lease),
-  and the observed generation, flags and cursors. Flags from another ring
+  `SYS_RUSTOS_INPUT_WAIT_BROKER(admission_timeout_ns)` parks a not-yet-admitted
+  worker on the kernel's admission-readiness epoch (snapshot, register,
+  recheck; woken by aperture install, revoke quiescence, withdraw, a sticky
+  rejection and a doorbell while no aperture is installed) instead of returning
+  a retryable errno. `ETIMEDOUT` is the 30 s startup expiry, `ENODEV` a sticky
+  aperture refusal, including an ivshmem-less bus (discovery finding zero
+  candidates rejects immediately; a present device with an unpublished header
+  stays retryable until the expiry). inputd logs `inputd: DVM ingress arm state=armed
+  waited_ms=<ms>` or `state=failed errno=<e> [waited_ms=<ms> |
+  permanent=true]` (a failed arm exits inputd so the supervisor sees it).
+  Revocation also rings the L0 peer after clearing the ready flags, so a relay
+  parked in a credit wait observes it at once. The L0 relay (`InputArmWatch` in
+  `rustos-driver-domain-host`) probes the kernel MSI-X vector every 10 ms
+  during bounded startup until a reverse eventfd edge proves QEMU installed
+  peer 1. Broker admission alone is not that proof: early BAR0 writes may be
+  dropped. The kernel acknowledges probes and signals fixed peer 1/vector 0
+  after readiness changes and consumer cursor advancement. After proof the
+  relay waits on that eventfd and broker liveness, rechecking the shared
+  predicate after every wake; full-ring credit waits retain their 50 ms
+  deadline. Startup expiry reports the missing admission and reverse proof,
+  policy consumer losses, and observed generation, flags and cursors. Flags from another ring
   generation never arm a relay. A withdrawn consumer is re-admitted only by a
   replacement inputd, so a supervisor that tears down the input service during
   boot (see the `initd` fail-closed endpoint barrier in the design note) shows up

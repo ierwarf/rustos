@@ -147,10 +147,15 @@ impl<'a> ReceiveOutputs<'a> {
 }
 
 pub(super) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender(args_ptr: u64) -> u64 {
-    linux_result(receive(args_ptr).map(|len| len as u64))
+    linux_result(receive(args_ptr, None).map(|len| len as u64))
 }
 
-fn receive(args_ptr: u64) -> Result<usize, i64> {
+pub(super) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender_bounded(args_ptr: u64, timeout_ms: u64) -> u64 {
+    if !bounded_ipc_call_timeout_is_valid(timeout_ms) { return linux_result(Err(LINUX_EINVAL)); }
+    linux_result(receive(args_ptr, Some(service_ipc_deadline_tick_after(timeout_ms))).map(|len| len as u64))
+}
+
+fn receive(args_ptr: u64, deadline: Option<u64>) -> Result<usize, i64> {
     let retained = usermem::current_user_address_space().map_err(address_space_error_to_linux_errno)?;
     let args: rustos_user_abi::syscall::IpcRecvWithHandlesAndSenderArgs =
         read_retained_user_struct_as(&retained, args_ptr)?;
@@ -173,7 +178,7 @@ fn receive(args_ptr: u64) -> Result<usize, i64> {
         Some(handles),
     );
     recv_with_sender_blocking_prepared_inner::<{ kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES }>(
-        endpoint, task, capacity, None, None, ReceiveDestination::UserWithHandles(outputs),
+        endpoint, task, capacity, deadline, None, ReceiveDestination::UserWithHandles(outputs),
     ).map(|(len, _)| len).map_err(|(errno, _)| errno)
 }
 
@@ -185,6 +190,8 @@ mod tests {
     fn authenticated_handle_receive_is_classified_and_keeps_deferred_reply_custody() {
         use rustos_user_abi::syscall::*;
         assert!(is_linux_rustos_ipc_syscall(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER));
+        assert!(is_linux_rustos_ipc_syscall(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED));
+        assert!(consumes_deferred_fast_reply(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED));
         assert!(is_linux_rustos_ipc_syscall(SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER));
         assert!(consumes_deferred_fast_reply(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER));
         assert!(!consumes_deferred_fast_reply(SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER));

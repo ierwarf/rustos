@@ -542,8 +542,9 @@ fn send_i64_with_fd(fd: RawFd, value: i64, attached_fd: Option<RawFd>) -> Result
 /// backing memory descriptor nor an ivshmem peer identifier: it may only write
 /// the eventfd which the broker bound to RustOS peer 0 before this connection.
 pub struct IvshmemInputProducer {
-    _stream: UnixStream,
+    stream: UnixStream,
     rustos_event: OwnedFd,
+    receive_event: OwnedFd,
 }
 
 impl IvshmemInputProducer {
@@ -603,13 +604,73 @@ impl IvshmemInputProducer {
         if own_id != 1 || own_event.is_none() {
             bail!("input ivshmem broker did not complete the fixed peer handshake");
         }
-        // This peer never receives input work, so its local eventfd is not an
-        // authority to signal RustOS. Drop it immediately.
-        drop(own_event);
-        Ok(Self {
-            _stream: stream,
+        let producer = Self {
+            stream,
             rustos_event: rustos_event.expect("checked eventfd"),
-        })
+            receive_event: own_event.expect("checked eventfd"),
+        };
+        // The broker retains eventfds across connections. A stale edge from a
+        // previous producer is not proof that the current QEMU knows peer 1.
+        producer.drain_reverse_event()?;
+        Ok(producer)
+    }
+
+    fn drain_reverse_event(&self) -> Result<()> {
+        loop {
+            let mut value = 0_u64;
+            // SAFETY: the broker eventfd is nonblocking and value is writable.
+            let n = unsafe { libc::read(self.receive_event.as_raw_fd(), (&mut value as *mut u64).cast(), size_of::<u64>()) };
+            if n == size_of::<u64>() as isize { return Ok(()); }
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted { continue; }
+                if error.kind() == io::ErrorKind::WouldBlock { return Ok(()); }
+                return Err(error).context("drain stale input reverse doorbell");
+            }
+            bail!("short input reverse doorbell read");
+        }
+    }
+
+    /// Wait for peer 0 to ring this peer's fixed receive vector. A wake is a
+    /// hint: callers must revalidate the shared generation and state. The
+    /// deadline bounds failure even if the peer cannot deliver a doorbell.
+    pub fn wait_for_rustos(&self, deadline: Instant) -> Result<bool> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let millis = remaining.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+            let mut fds = [poll_entry(self.receive_event.as_raw_fd()), poll_entry(self.stream.as_raw_fd())];
+            // SAFETY: both descriptors and the pollfd array remain live for the call.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted { continue; }
+                return Err(error).context("poll input reverse doorbell");
+            }
+            if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                bail!("input ivshmem broker disconnected");
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                bail!("unexpected input ivshmem broker message");
+            }
+            if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                bail!("input reverse doorbell became unusable");
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                let mut value = 0_u64;
+                // SAFETY: eventfd reads exactly one writable u64.
+                let read = unsafe { libc::read(self.receive_event.as_raw_fd(), (&mut value as *mut u64).cast(), size_of::<u64>()) };
+                if read == size_of::<u64>() as isize { return Ok(true); }
+                if read < 0 {
+                    let error = io::Error::last_os_error();
+                    if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) { continue; }
+                    return Err(error).context("read input reverse doorbell");
+                }
+                bail!("short input reverse doorbell read");
+            }
+        }
     }
 
     /// Notify the one RustOS receive vector after the producer has committed
@@ -761,11 +822,12 @@ fn validate_shared_memory(file: &File) -> Result<()> {
 mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    use super::{IvshmemDoorbellServer, validate_launch_socket_path};
+    use super::{IvshmemDoorbellServer, IvshmemInputProducer, recv_i64_with_fd, validate_launch_socket_path};
 
     fn peer_id(stream: &mut UnixStream) -> i64 {
         stream
@@ -828,6 +890,125 @@ mod tests {
         server
             .wait_for_peer_count(1, Duration::from_secs(1))
             .unwrap();
+    }
+
+    #[test]
+    fn input_broker_announces_the_reverse_eventfd_to_peer_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let backing = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.path().join("input.bin"))
+            .unwrap();
+        backing.set_len(4096).unwrap();
+        let socket = directory.path().join("doorbell.sock");
+        let _server = IvshmemDoorbellServer::start_input(&socket, &backing).unwrap();
+        let rustos = UnixStream::connect(&socket).unwrap();
+        rustos.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        for (expected, has_fd) in [(0, false), (0, false), (-1, true), (0, true)] {
+            let (value, fd) = recv_i64_with_fd(rustos.as_raw_fd()).unwrap();
+            assert_eq!((value, fd.is_some()), (expected, has_fd));
+        }
+        let host = UnixStream::connect(&socket).unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut host_event = None;
+        for (expected, has_fd) in [(0, false), (1, false), (-1, true), (0, true), (1, true)] {
+            let (value, fd) = recv_i64_with_fd(host.as_raw_fd()).unwrap();
+            assert_eq!((value, fd.is_some()), (expected, has_fd));
+            if value == 1 && has_fd {
+                host_event = fd;
+            }
+        }
+        let (peer, reverse_event) = recv_i64_with_fd(rustos.as_raw_fd()).unwrap();
+        assert_eq!(peer, 1);
+        let reverse_event = reverse_event.unwrap();
+        let host_event = host_event.unwrap();
+        let one = 1_u64.to_ne_bytes();
+        // This models the broker's eventfd edge, not QEMU's MMIO delivery.
+        assert_eq!(unsafe { libc::write(reverse_event.as_raw_fd(), one.as_ptr().cast(), one.len()) }, 8);
+        let mut received = [0_u8; 8];
+        assert_eq!(unsafe { libc::read(host_event.as_raw_fd(), received.as_mut_ptr().cast(), received.len()) }, 8);
+        assert_eq!(u64::from_ne_bytes(received), 1);
+    }
+
+    #[test]
+    fn input_producer_waits_on_its_reverse_eventfd() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let backing = OpenOptions::new().read(true).write(true).create_new(true)
+            .mode(0o600).open(directory.path().join("input.bin")).unwrap();
+        backing.set_len(4096).unwrap();
+        let socket = directory.path().join("doorbell.sock");
+        let server = IvshmemDoorbellServer::start_input(&socket, &backing).unwrap();
+        let rustos = UnixStream::connect(&socket).unwrap();
+        rustos.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        for _ in 0..4 { recv_i64_with_fd(rustos.as_raw_fd()).unwrap(); }
+        let producer = IvshmemInputProducer::connect(&socket, Duration::from_secs(1)).unwrap();
+        let (peer, event) = recv_i64_with_fd(rustos.as_raw_fd()).unwrap();
+        assert_eq!(peer, 1);
+        assert!(!producer.wait_for_rustos(Instant::now() + Duration::from_millis(10)).unwrap());
+        let value = 1_u64.to_ne_bytes();
+        assert_eq!(unsafe { libc::write(event.unwrap().as_raw_fd(), value.as_ptr().cast(), value.len()) }, 8);
+        assert!(producer.wait_for_rustos(Instant::now() + Duration::from_secs(1)).unwrap());
+        drop(server);
+        assert!(producer.wait_for_rustos(Instant::now() + Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn input_arm_retries_until_reverse_peer_is_proven() {
+        use std::io::Write;
+        use crate::{DvmInputRingHeader, InputRingSink, RustosInputSink};
+        use driver_domain_protocol::{DVM_INPUT_RING_APERTURE_BYTES, DVM_INPUT_RING_FLAG_RUSTOS_READY, DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY};
+
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("input.bin");
+        let mut backing = OpenOptions::new().read(true).write(true).create_new(true)
+            .mode(0o600).open(&path).unwrap();
+        backing.set_len(DVM_INPUT_RING_APERTURE_BYTES).unwrap();
+        let mut header = DvmInputRingHeader::new(DVM_INPUT_RING_APERTURE_BYTES, 9);
+        header.flags |= DVM_INPUT_RING_FLAG_RUSTOS_READY | DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY;
+        header.producer = u64::from(driver_domain_protocol::DVM_INPUT_RING_SLOT_COUNT)
+            - u64::from(driver_domain_protocol::LINUX_EVDEV_KEY_MAX) - 2;
+        backing.write_all(&header.encode()).unwrap();
+        let socket = directory.path().join("doorbell.sock");
+        let _server = IvshmemDoorbellServer::start_input(&socket, &backing).unwrap();
+        let rustos = UnixStream::connect(&socket).unwrap();
+        rustos.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut rustos_event = None;
+        for _ in 0..4 {
+            let (id, fd) = recv_i64_with_fd(rustos.as_raw_fd()).unwrap();
+            if id == 0 && fd.is_some() { rustos_event = fd; }
+        }
+        let mut sink = InputRingSink::connect(&socket, &path, Duration::from_secs(1)).unwrap();
+        let (_, reverse) = recv_i64_with_fd(rustos.as_raw_fd()).unwrap();
+        let reverse = reverse.unwrap();
+        let worker = std::thread::spawn(move || {
+            // Simulate QEMU learning the peer only after several dropped probes.
+            std::thread::sleep(Duration::from_millis(35));
+            let mut count = 0_u64;
+            assert_eq!(unsafe { libc::read(rustos_event.unwrap().as_raw_fd(), (&mut count as *mut u64).cast(), 8) }, 8);
+            assert!(count >= 2, "startup must retry unacknowledged probes");
+            let one = 1_u64;
+            assert_eq!(unsafe { libc::write(reverse.as_raw_fd(), (&one as *const u64).cast(), 8) }, 8);
+            reverse
+        });
+        sink.wait_for_receiver_ready(Instant::now() + Duration::from_secs(1)).unwrap();
+        let reverse = worker.join().unwrap();
+        let mapped = sink.mapped as usize;
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            // SAFETY: the sink stays alive until join; this is the consumer's
+            // aligned atomic word in the shared mapping.
+            crate::store_shared_u64(mapped as *mut u8, crate::DVM_INPUT_RING_CONSUMER_OFFSET, 1);
+            let one = 1_u64;
+            assert_eq!(unsafe { libc::write(reverse.as_raw_fd(), (&one as *const u64).cast(), 8) }, 8);
+        });
+        sink.send_input_frame(&crate::RustosInputFrame::session_start(1).unwrap()).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

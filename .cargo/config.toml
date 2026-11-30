@@ -38,5 +38,6 @@ host-test = "test -p rootd -p loaderd -p procd --features rootd/host-test,procd/
 no-embed-metadata = true
 # Let Cargo age out unused registry sources and caches under CARGO_HOME on its
 # own. This governs the Cargo home cache, not `target/` -- the target tree is
-# what `cargo xtask clean --stale` is for.
+# what `cargo xtask clean --stale` and the automatic reclaim pass
+# (`build/lifecycle.rs`, run when artifact-producing xtask commands end) are for.
 gc = true

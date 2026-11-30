@@ -2930,11 +2930,9 @@ impl InputRingSink {
                     INPUT_RING_CREDIT_TIMEOUT.as_millis()
                 );
             }
-            // timing(hardware): the consumer cursor lives in the shared ring and RustOS
-            // rings no doorbell when it advances; 1 ms re-read bounded by the
-            // credit deadline. Needs a consumer-advance doorbell (RustOS ring0
-            // input receiver) before this can park.
-            std::thread::sleep(Duration::from_millis(1).min(deadline.saturating_duration_since(Instant::now())));
+            if !self.producer.wait_for_rustos(deadline)? {
+                bail!("fixed input-ring credit deadline expired");
+            }
         };
         let offset = usize::try_from(DvmInputRingHeader::record_offset(header.producer))
             .context("input-ring record offset does not fit usize")?;
@@ -3080,26 +3078,29 @@ impl RustosInputSink for InputRingSink {
     fn wait_for_receiver_ready(&mut self, deadline: Instant) -> Result<()> {
         let started = Instant::now();
         let mut watch = InputArmWatch::default();
-        let mut poll = Duration::from_millis(1);
+        // A broker handshake only queues QEMU's peer announcement; it does not
+        // prove QEMU has installed peer 1. Probe until a reverse edge proves it.
+        // Recovery is confined to setup and to the caller's original deadline.
+        let mut peer_proven = false;
         loop {
             let header = self.header()?;
             let phase = watch.observe(&header, self.generation);
             if Instant::now() >= deadline {
-                bail!(
-                    "{}",
-                    watch.failure(phase, &header, self.generation, started.elapsed())
-                );
+                bail!("{}; reverse_peer_proven={peer_proven}",
+                    watch.failure(phase, &header, self.generation, started.elapsed()));
             }
-            if phase == InputArmPhase::Armed {
+            if peer_proven && phase == InputArmPhase::Armed {
                 return Ok(());
             }
-            // Back off toward 10 ms: a policy consumer that is minutes away is
-            // not worth a thousand wakeups per second of a loaded host.
-            // timing(hardware): arming is published into the shared ring header
-            // with no doorbell toward L0; boot admission only, bounded by the
-            // setup deadline, never on the data plane.
-            std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
-            poll = (poll * 2).min(Duration::from_millis(10));
+            let wait_until = if peer_proven {
+                deadline
+            } else {
+                self.producer.notify_rustos()?;
+                deadline.min(Instant::now() + Duration::from_millis(10))
+            };
+            if self.producer.wait_for_rustos(wait_until)? {
+                peer_proven = true;
+            }
         }
     }
 

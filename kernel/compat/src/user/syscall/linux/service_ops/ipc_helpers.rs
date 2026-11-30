@@ -469,7 +469,7 @@ pub fn new_procd_request(op: u16) -> alloc::boxed::Box<ProcdIpcRequest> {
 
 /// One procd call. A `NotAccepted` refusal (procd's SLOW queue full, or the
 /// caller's parent still mid-fork) is retried inside the call's one absolute
-/// deadline; see `procd_call`. SLOW operations use detachable reply authority.
+/// deadline; see `procd_call`. All procd policy operations use detachable reply authority.
 pub fn call_procd(request: &ProcdIpcRequest) -> Result<alloc::boxed::Box<ProcdIpcResponse>, i64> {
     let start_ticks = crate::arch::rtc::ticks();
     let response = procd_call::call_procd_impl(request)?;

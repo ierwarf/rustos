@@ -9,6 +9,8 @@ use super::{
 };
 
 pub const SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER: u64 = 0x5255_0058;
+/// Same output transaction, with a bounded receive timeout in milliseconds.
+pub const SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED: u64 = 0x5255_006b;
 pub const SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER: u64 = 0x5255_0059;
 
 /// All output ranges are validated before a message is dequeued. Descriptors
@@ -119,6 +121,8 @@ mod tests {
         assert_eq!(size_of::<super::super::IpcRecvWithHandlesArgs>(), 56);
         assert_eq!(size_of::<IpcReplyRecvWithSenderArgs>(), 88);
         assert_eq!(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER, 0x5255_0058);
+        assert_eq!(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED, 0x5255_006b);
+        assert_ne!(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED, super::super::SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW);
         assert_eq!(SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER, 0x5255_0059);
     }
 

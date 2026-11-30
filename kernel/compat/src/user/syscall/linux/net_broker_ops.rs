@@ -2,9 +2,8 @@ use super::*;
 
 use rustos_user_abi::syscall::{
     NET_BROKER_OP_PACKET_LEASE_GRANT, NET_BROKER_OP_PACKET_LEASE_RESET,
-    NET_BROKER_OP_PACKET_LEASE_REVOKE, NET_BROKER_OP_PACKET_RX, NET_BROKER_OP_PACKET_STATUS,
+    NET_BROKER_OP_PACKET_LEASE_REVOKE, NET_BROKER_OP_PACKET_RX, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
     NET_BROKER_OP_PACKET_TX, NET_BROKER_OP_PACKET_WAIT_RX, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
-    NET_BROKER_PACKET_WAIT_MAX_MS,
     NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
     ServiceCapability, net_broker_socket_publication_shape_valid,
 };
@@ -27,6 +26,7 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
         NET_BROKER_OP_PACKET_TX => broker_packet_tx(args),
         NET_BROKER_OP_PACKET_RX => broker_packet_rx(args),
         NET_BROKER_OP_PACKET_WAIT_RX => broker_packet_wait_rx(args),
+        NET_BROKER_OP_PACKET_RX_MODE => broker_packet_rx_mode(args),
         NET_BROKER_OP_PACKET_LEASE_GRANT => broker_packet_lease(args, true),
         NET_BROKER_OP_PACKET_LEASE_REVOKE => broker_packet_lease(args, false),
         NET_BROKER_OP_PACKET_LEASE_RESET => broker_packet_lease_reset(args),
@@ -175,13 +175,20 @@ fn broker_packet_tx(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
 }
 
 fn broker_packet_wait_rx(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
-    if !(1..=NET_BROKER_PACKET_WAIT_MAX_MS).contains(&args.arg0)
-        || [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] != [0; 5]
-    {
+    if [args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] != [0; 6] {
         return Err(LINUX_EINVAL);
     }
-    kernel_io_manager::api::network::wait_receive(args.arg0, packet_authority()?)
+    kernel_io_manager::api::network::wait_receive(packet_authority()?)
         .map(|()| 0)
+        .map_err(packet_error_to_linux_errno)
+}
+
+fn broker_packet_rx_mode(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
+    if [args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] != [0; 6] {
+        return Err(LINUX_EINVAL);
+    }
+    kernel_io_manager::api::network::receive_mode(packet_authority()?)
+        .map(|mode| mode as u64)
         .map_err(packet_error_to_linux_errno)
 }
 

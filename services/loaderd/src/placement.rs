@@ -71,7 +71,7 @@ mod tests {
         // Source witness; the binary is typechecked by the signed build lane.
         let source = include_str!("main.rs");
         assert!(source.contains("ipc::recv_with_handles_and_sender(&args)"));
-        assert!(source.contains("ipc::reply_recv_with_handles_and_sender(&args)"));
+        assert!(source.contains("ipc::recv_with_handles_and_sender_bounded(&args, ms)"));
         let request = source.split_once("fn handle_request(").unwrap().1;
         assert!(request.find("request.requester_is_exact_sender(sender_pid)").unwrap()
             < request.find("loaderd::placement::job_handle(request.op, descriptors)").unwrap());

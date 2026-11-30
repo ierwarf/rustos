@@ -60,7 +60,8 @@ impl LaunchGate {
 
 static LAUNCH_GATE: LaunchGate = LaunchGate::new();
 
-const MUTATION_QUERY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+// timing(backoff): retry a failed RPC attempt, never a healthy parked query.
+const MUTATION_TRANSPORT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 
 #[derive(Debug, Eq, PartialEq)]
 enum MutationCompletion {
@@ -85,18 +86,18 @@ fn reconcile_mutation(
             MutationOutcome::Unknown(err) => return MutationCompletion::Unknown(err),
             MutationOutcome::Pending | MutationOutcome::Transport(_) => {}
         }
-        let delay = match remaining() {
-            Ok(remaining) if !remaining.is_zero() => remaining.min(MUTATION_QUERY_BACKOFF),
+        let budget = match remaining() {
+            Ok(budget) if !budget.is_zero() => budget,
             Ok(_) => return MutationCompletion::Unknown(libc::ESTALE),
             Err(err) => return MutationCompletion::Unknown(err),
         };
-        // timing(backoff): reconcile the original transaction at 200 ms until it
-        // is decided or its budget ends. Missing primitive: a runtimed
-        // transaction query that parks (long-poll with `wait_ms`, as the
-        // running-set watch does); that wire lives in runtime-control/runtimed.
-        sleep(delay);
-        if let Err(err) = remaining() {
-            return MutationCompletion::Unknown(err);
+        if matches!(outcome, MutationOutcome::Transport(_)) {
+            // timing(backoff): only a failed transport/enrollment can pause
+            // client-side. Successful short lease expiry re-arms the watch.
+            sleep(budget.min(MUTATION_TRANSPORT_BACKOFF));
+            if let Err(err) = remaining() {
+                return MutationCompletion::Unknown(err);
+            }
         }
         outcome = query();
     }
@@ -108,7 +109,7 @@ fn execute_mutation(
 ) -> MutationCompletion {
     reconcile_mutation(
         runtime.submit_transaction(transaction),
-        || runtime.query_transaction(transaction),
+        || runtime.watch_transaction(transaction),
         || transaction.query_remaining(),
         std::thread::sleep,
     )
@@ -131,10 +132,11 @@ fn report_mutation_result(action: &str, result: MutationCompletion) {
 const BUDGET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const BUDGET_RETRY_ATTEMPTS: u32 = 90;
 
-/// `EAGAIN` (application budget held) and `EBUSY` (a runtimed class limit or
-/// an executing launch) are definite refusals, `NotAccepted`: nothing was
-/// created, so a fresh transaction is safe. Every other outcome, `Unknown`
-/// included, is final here and is never resubmitted.
+/// `EAGAIN` here means loaderd refused the application budget (or its
+/// personality gate) while other programs hold it. Runtimed owns waiting for its
+/// local worker slot and for a missing runtime dependency (a full bounded queue
+/// is a terminal `EBUSY`, an absent dependency ends at the transaction
+/// deadline), so neither reaches this loop. Never resubmit an unknown outcome.
 fn launch_until_budget_admits(
     mut attempt: impl FnMut() -> Result<MutationCompletion, i32>,
     mut sleep: impl FnMut(std::time::Duration),
@@ -142,12 +144,15 @@ fn launch_until_budget_admits(
     let mut refused = 0;
     loop {
         match attempt()? {
-            MutationCompletion::Rejected(libc::EAGAIN | libc::EBUSY)
+            MutationCompletion::Rejected(libc::EAGAIN)
                 if refused < BUDGET_RETRY_ATTEMPTS =>
             {
                 refused += 1;
-                // timing(backoff): runtimed publishes no budget-release edge to a
-                // refused client; a click re-asks once a second, at most 90 times.
+                // timing(backoff): budget release is observed by loaderd only on
+                // its next request (`ApplicationJobs::collect` is demand-driven)
+                // because the kernel publishes no process/Job exit edge to
+                // Ring 3 yet, so nothing can wake a parked refusal. Replace with
+                // a runtimed-parked retry once that exit edge exists.
                 sleep(BUDGET_RETRY_INTERVAL);
             }
             other => return Ok(other),
@@ -289,8 +294,10 @@ mod tests {
 
     fn assert_one_identity(requests: &[RuntimeRequest]) {
         assert_eq!(requests[0].flags, 0);
+        assert_eq!(requests[0].wait_ms, 0);
         for request in &requests[1..] {
             assert_eq!(request.flags, REQUEST_FLAG_QUERY);
+            assert!(request.wait_ms > 0, "a reconciliation query must park");
             assert_eq!(request.transaction_id_hi, requests[0].transaction_id_hi);
             assert_eq!(request.transaction_id_lo, requests[0].transaction_id_lo);
             assert_eq!(
@@ -342,6 +349,7 @@ mod tests {
     #[test]
     fn transport_loss_only_queries_original_intent_until_commit() {
         let mut queries = 0;
+        let mut sleeps = 0;
         let outcome = reconcile_mutation(
             MutationOutcome::Transport(libc::EPIPE),
             || {
@@ -353,10 +361,11 @@ mod tests {
                 }
             },
             || Ok(Duration::from_secs(1)),
-            |_| {},
+            |_| sleeps += 1,
         );
         assert_eq!(outcome, MutationCompletion::Committed);
         assert_eq!(queries, 3);
+        assert_eq!(sleeps, 1, "healthy pending replies must not poll on a timer");
     }
 
     #[test]
@@ -409,16 +418,16 @@ mod tests {
     fn a_budget_refusal_is_retried_but_unknown_and_other_rejections_are_not() {
         let mut results = vec![
             Ok(MutationCompletion::Rejected(libc::EAGAIN)),
-            Ok(MutationCompletion::Rejected(libc::EBUSY)),
             Ok(MutationCompletion::Committed),
         ]
         .into_iter();
         let mut sleeps = 0;
         let outcome = launch_until_budget_admits(|| results.next().unwrap(), |_| sleeps += 1);
         assert_eq!(outcome, Ok(MutationCompletion::Committed));
-        assert_eq!(sleeps, 2);
+        assert_eq!(sleeps, 1);
 
         for terminal in [
+            MutationCompletion::Rejected(libc::EBUSY),
             MutationCompletion::Unknown(libc::EOWNERDEAD),
             MutationCompletion::Rejected(libc::EINVAL),
         ] {

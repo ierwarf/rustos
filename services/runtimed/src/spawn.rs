@@ -47,6 +47,8 @@ use super::{
 };
 use super::{BrokerState, LaunchEntry, RunningProcess};
 
+#[path = "exit_watch.rs"]
+mod exit_watch;
 #[path = "scheduling_context.rs"]
 mod scheduling_context;
 #[path = "session_accounting.rs"]
@@ -89,6 +91,8 @@ pub(crate) struct InFlightLaunch {
     /// failure path whether there is a record to drop.
     pub(crate) recorded_pid: Option<i32>,
     pub(crate) rpc_transaction: Option<crate::runtime_transactions::TransactionKey>,
+    /// The boot-volume snapshot epoch this launch was dispatched under.
+    volume_epoch: u64,
     dependency_lifetime: DependencyLifetime,
 }
 
@@ -127,9 +131,13 @@ pub(super) fn launch_calls() -> crate::launch_worker::LaunchCalls {
             report_rootd_service_lease(IPC_SERVICE_UISERVER, entry.exec.as_str(), pid, deadline)
         },
         bind_and_activate: |pid, contract, deadline| {
-            bind_then_activate_spawned_process(pid, contract, bind_smp_qualification, |pid| {
-                activate_spawned_process_with_deadline(pid, deadline)
-            })
+            bind_then_activate_spawned_process(
+                pid,
+                contract,
+                exit_watch::enroll,
+                bind_smp_qualification,
+                |pid| activate_spawned_process_with_deadline(pid, deadline),
+            )
             .map_err(|(stage, errno)| (stage.cleanup_stage(), errno))
         },
         await_endpoint: |pid, deadline| {
@@ -207,6 +215,7 @@ fn begin_tracked_launch_inner(
         logical_admin: entry.logical_admin,
         recorded_pid: None,
         rpc_transaction,
+        volume_epoch: super::volume_ready::epoch(),
         // Automatic restart custody stays with sessiond for RPC requests.
         // Dependency lifetime is separate: service executables must remain
         // running, while a committed one-shot can satisfy a later dependency.
@@ -476,10 +485,11 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
                     in_flight.desktop_file_id,
                     in_flight.exec
                 );
-                super::socket::schedule_launch_retry(
+                super::socket::schedule_launch_retry_after_dispatch(
                     state,
                     in_flight.desktop_file_id.as_str(),
                     errno,
+                    Some(in_flight.volume_epoch),
                 );
             }
         }
@@ -601,6 +611,7 @@ pub(super) fn spawn_tracked_process(
     if let Err((stage, err)) = bind_then_activate_spawned_process(
         pid,
         qualification_contract,
+        exit_watch::enroll,
         bind_smp_qualification,
         activate_spawned_process,
     ) {
@@ -628,6 +639,7 @@ pub(super) fn spawn_tracked_process(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PreActivationStage {
+    ExitWatchEnroll,
     SmpQualificationBind,
     LoaderActivate,
 }
@@ -635,22 +647,28 @@ enum PreActivationStage {
 impl PreActivationStage {
     const fn cleanup_stage(self) -> &'static str {
         match self {
+            Self::ExitWatchEnroll => "exit-watch-enroll",
             Self::SmpQualificationBind => "smp-qualification-bind",
             Self::LoaderActivate => "loader-activate",
         }
     }
 }
 
-fn bind_then_activate_spawned_process<Bind, Activate>(
+/// Exit evidence is enrolled first, while the child is still suspended: a child
+/// whose exit the broker could never learn is not allowed to become runnable.
+fn bind_then_activate_spawned_process<Enroll, Bind, Activate>(
     pid: i32,
     qualification_contract: Option<KvmSmpQualificationContract>,
+    mut enroll: Enroll,
     mut bind: Bind,
     mut activate: Activate,
 ) -> Result<(), (PreActivationStage, i32)>
 where
+    Enroll: FnMut(i32) -> Result<(), i32>,
     Bind: FnMut(i32, KvmSmpQualificationContract) -> Result<(), i32>,
     Activate: FnMut(i32) -> Result<(), i32>,
 {
+    enroll(pid).map_err(|errno| (PreActivationStage::ExitWatchEnroll, errno))?;
     if let Some(contract) = qualification_contract {
         bind(pid, contract).map_err(|errno| (PreActivationStage::SmpQualificationBind, errno))?;
     }
@@ -889,6 +907,8 @@ fn record_unretired_pid(pid: i32) {
 }
 
 fn retire_failed_spawn_or_abort(pid: i32, stage: &str) {
+    // The broker retires this child itself, so no exit record is owed to it.
+    exit_watch::cancel(pid);
     if let Err(errno) = cleanup_failed_spawn(pid, terminate_pid) {
         // A refused kill must not take the whole service down (DoS); the pid
         // is not in `running`, so keep retrying it until it is gone.
@@ -923,123 +943,12 @@ fn retry_deferred_cleanup() {
     }
 }
 
-/// How soon after one reap round trip the next may start. Child exits are
-/// visited at about this granularity, the same order as the idle interval the
-/// loop used to observe them at.
-// timing(pace): the one remaining timer-driven discovery in runtimed. A
-// loader-spawned program is an independent root, not a `wait4` child, and no
-// kernel or service notifies runtimed of its exit; see `reap_probe_deadline` for
-// the exit-notification design that removes it.
-const REAP_INTERVAL: Duration = Duration::from_millis(20);
-
-/// Snapshot of PIDs currently tracked in `BrokerState::running` for the reaper
-/// worker. Processes spawned via `loaderd` are independent roots (`parent == None`)
-/// so the kernel can reclaim their slots immediately on exit without blocking on
-/// `runtimed`; the reaper therefore checks tracked PIDs with a signal-0 liveness
-/// probe in addition to `wait4`.
-static TRACKED_RUNNING_PIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-
-fn sync_tracked_running_pids(state: &BrokerState) {
-    let mut tracked = TRACKED_RUNNING_PIDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    tracked.clear();
-    tracked.extend(state.running.keys().copied());
-}
-
-fn snapshot_tracked_running_pids() -> Vec<i32> {
-    TRACKED_RUNNING_PIDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
-/// Reap every child that has already exited and report `(pid, status)` for
-/// each. Runs only on the reaper thread; it
-/// is the only place the procd ownership round trip of `wait4` happens.
-pub(super) fn collect_exited_children() -> Vec<(i32, i32)> {
-    retry_deferred_cleanup();
-    let mut exited = Vec::new();
-    loop {
-        let mut status = 0_i32;
-        // SAFETY: raw `wait4(-1, WNOHANG)`; `status` is a live local i32 the kernel may
-        // write, the rusage pointer is null (not requested), and WNOHANG keeps the
-        // call nonblocking. Only children of this process can be reaped.
-        let pid = unsafe {
-            libc::syscall(
-                libc::SYS_wait4 as libc::c_long,
-                -1_i32,
-                &mut status as *mut i32,
-                libc::WNOHANG,
-                std::ptr::null_mut::<libc::rusage>(),
-            ) as i32
-        };
-        if pid > 0 {
-            exited.push((pid, status));
-            continue;
-        }
-        break;
-    }
-    for pid in snapshot_tracked_running_pids() {
-        if pid <= 0 || exited.iter().any(|(existing, _)| *existing == pid) {
-            continue;
-        }
-        // Probe the process, not the leader thread: other threads may still
-        // run after the leader exits. tgkill(pid, pid, 0) would falsely
-        // report ESRCH and release their session/Job accounting.
-        // SAFETY: kill(positive_pid, 0) performs only an existence check.
-        let rc = unsafe { libc::syscall(libc::SYS_kill as libc::c_long, pid, 0) as i32 };
-        if rc < 0 && last_errno() == libc::ESRCH {
-            // The process is gone, but a faulting child's wait status is
-            // published by deferred kernel cleanup AFTER its task retires, so
-            // the sweep above may have missed it. Never invent status 0
-            // ("exited 0") for a child that still has a status coming.
-            let mut status = 0_i32;
-            // SAFETY: raw `wait4(pid, WNOHANG)`; `status` is a live local i32, the rusage
-            // pointer is null, and the call is nonblocking and limited to our own child.
-            let waited = unsafe {
-                libc::syscall(
-                    libc::SYS_wait4 as libc::c_long,
-                    pid,
-                    &mut status as *mut i32,
-                    libc::WNOHANG,
-                    std::ptr::null_mut::<libc::rusage>(),
-                ) as i32
-            };
-            let errno = if waited < 0 { last_errno() } else { 0 };
-            if let Some(entry) = vanished_pid_report(pid, waited, status, errno) {
-                exited.push(entry);
-            }
-        }
-    }
-    exited
-}
-
-/// Decide what to report for a tracked pid whose thread no longer exists after
-/// a targeted `wait4(pid, WNOHANG)`. `waited > 0` is the real status; `0` means
-/// the child's terminal status is not published yet (retry next pass, do not
-/// report); only `ECHILD` (not our child) falls back to an unknown status 0.
-/// `wait4` cannot report a process runtimed is not the parent of (loader-spawned
-/// apps are not wait children): the status exists but is not obtainable here.
-const WAIT_STATUS_UNAVAILABLE: i32 = i32::MIN;
-
-fn vanished_pid_report(pid: i32, waited: i32, status: i32, errno: i32) -> Option<(i32, i32)> {
-    if waited > 0 {
-        Some((waited, status))
-    } else if waited == 0 {
-        None
-    } else if errno == libc::ECHILD {
-        Some((pid, WAIT_STATUS_UNAVAILABLE))
-    } else {
-        None
-    }
-}
+/// Spacing between retries of a deferred cleanup.
+// timing(backoff): retry spacing of a cleanup provider call that already failed (a refused child kill or a session refund); it never discovers a process exit, which arrives as a published kernel record (`exit_watch`)
+const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Human-readable decoding of a Linux wait status for the reap log.
 fn wait_status_summary(status: i32) -> String {
-    if status == WAIT_STATUS_UNAVAILABLE {
-        return String::from("status unavailable (not a wait4 child)");
-    }
     let signal = status & 0x7f;
     if signal == 0 {
         format!("exit({})", (status >> 8) & 0xff)
@@ -1053,7 +962,7 @@ fn wait_status_summary(status: i32) -> String {
 
 #[cfg(test)]
 mod wait_status_tests {
-    use super::{vanished_pid_report, wait_status_summary};
+    use super::wait_status_summary;
 
     #[test]
     fn signalled_status_is_not_reported_as_exit_zero() {
@@ -1061,70 +970,70 @@ mod wait_status_tests {
         assert_eq!(wait_status_summary(0x8b), "signal(11 core)");
         assert_eq!(wait_status_summary(0x2a00), "exit(42)");
         assert_eq!(wait_status_summary(0), "exit(0)");
-        assert_eq!(wait_status_summary(super::WAIT_STATUS_UNAVAILABLE), "status unavailable (not a wait4 child)");
-    }
-
-    #[test]
-    fn vanished_pid_never_invents_a_clean_exit_while_status_is_pending() {
-        assert_eq!(vanished_pid_report(111, 111, 0x0b, 0), Some((111, 0x0b)));
-        assert_eq!(vanished_pid_report(111, 0, 0, 0), None);
-        assert_eq!(vanished_pid_report(111, -1, 0, libc::ECHILD), Some((111, super::WAIT_STATUS_UNAVAILABLE)));
-        assert_eq!(vanished_pid_report(111, -1, 0, libc::EINTR), None);
     }
 }
 
-pub(super) fn reap_children(state: &mut BrokerState) -> bool {
-    // Deferred cleanup talks to rootd/procd. The reaper owns those waits;
-    // this receiver only publishes work and consumes completed results.
+/// Whether a failed provider call still owes its retry: a refused child kill
+/// or a session refund.
+fn cleanup_pending() -> bool {
     // ORDERING: Acquire pairs with Release stores in `record_unretired_pid`/`retry_deferred_cleanup`.
-    let cleanup_pending =
-        HAS_UNRETIRED_PIDS.load(Ordering::Acquire) || session_accounting::has_deferred();
-    // A child is activated only after the loop records it in `running`, so an
-    // empty owner set proves that there is nothing this process may reap.
-    if state.running.is_empty()
-        && !cleanup_pending
-        && !state.child_reaper.as_ref().is_some_and(|r| r.busy())
-    {
-        return false;
+    HAS_UNRETIRED_PIDS.load(Ordering::Acquire) || session_accounting::has_deferred()
+}
+
+/// Run one deferred-cleanup retry on the worker. The retry talks to
+/// rootd/procd, so it never runs on the receiver; the worker's completion wakes
+/// the loop.
+pub(super) fn run_deferred_cleanup() {
+    retry_deferred_cleanup();
+}
+
+/// Ask the cleanup worker for a retry, no more often than
+/// `CLEANUP_RETRY_INTERVAL`, and only while a cleanup is owed.
+fn drive_cleanup_worker(state: &mut BrokerState) {
+    let pending = cleanup_pending();
+    let busy = state.cleanup_worker.as_ref().is_some_and(|worker| worker.busy());
+    if !pending && !busy {
+        return;
     }
-    // The wait itself never runs on this loop: collect what the reaper has
-    // already found, and ask it again no more often than `REAP_INTERVAL`.
-    let exited = match state.child_reaper.as_ref() {
-        Some(reaper) => {
-            let answer = reaper.poll();
-            if reaper.disconnected() {
-                // The old result channel is permanently closed. Treating
-                // Disconnected like an empty poll used to leave outstanding
-                // stuck and skip every future wait4, leaking exited clients
-                // and the Job/session charges bound to their PIDs. Start a
-                // fresh reaper; failed thread creation is retried without
-                // doing its blocking provider calls on this receiver.
-                debug_line("runtimed: child reaper worker disconnected; recreating");
-                state.child_reaper =
-                    super::offload::Offload::start("runtimed-reap", collect_exited_children);
-                state.reap_due = state.child_reaper.is_none()
+    let due = state.cleanup_due.is_none_or(|due| Instant::now() >= due);
+    match state.cleanup_worker.as_ref() {
+        Some(worker) => {
+            let _ = worker.poll();
+            if worker.disconnected() {
+                // The old result channel is permanently closed: a request sent
+                // to it is never answered, so a refused kill or a session
+                // refund would wait forever. Start a fresh worker; failed
+                // thread creation is retried without doing the provider calls
+                // on this receiver.
+                debug_line("runtimed: cleanup worker disconnected; recreating");
+                state.cleanup_worker =
+                    super::offload::Offload::start("runtimed-cleanup", run_deferred_cleanup);
+                state.cleanup_due = state.cleanup_worker.is_none()
                     .then(|| Instant::now() + LAUNCH_WORKER_RETRY_BACKOFF);
-            } else {
-                let due = state.reap_due.is_none_or(|due| Instant::now() >= due);
-                if due && !reaper.busy() && (!state.running.is_empty() || cleanup_pending) {
-                    sync_tracked_running_pids(state);
-                    if reaper.request() {
-                        state.reap_due = Some(Instant::now() + REAP_INTERVAL);
-                    }
-                }
+            } else if due && !worker.busy() && pending && worker.request() {
+                state.cleanup_due = Some(Instant::now() + CLEANUP_RETRY_INTERVAL);
             }
-            answer.unwrap_or_default()
         }
         None => {
-            if state.reap_due.is_none_or(|due| Instant::now() >= due) {
-                state.child_reaper =
-                    super::offload::Offload::start("runtimed-reap", collect_exited_children);
-                state.reap_due = state.child_reaper.is_none()
+            if due {
+                state.cleanup_worker =
+                    super::offload::Offload::start("runtimed-cleanup", run_deferred_cleanup);
+                state.cleanup_due = state.cleanup_worker.is_none()
                     .then(|| Instant::now() + LAUNCH_WORKER_RETRY_BACKOFF);
             }
-            Vec::new()
         }
-    };
+    }
+}
+
+/// Retire every launched program the kernel has published a terminal status
+/// for. The status is the kernel's own wait status, taken from a watch that
+/// was enrolled against the child's exact process generation before it was
+/// activated (`exit_watch`); the kernel notified this loop's endpoint after
+/// publishing it, so this turn runs because an exit happened, not because time
+/// passed.
+pub(super) fn reap_children(state: &mut BrokerState) -> bool {
+    drive_cleanup_worker(state);
+    let exited = exit_watch::take();
     let mut reaped_any = false;
     for (pid, status) in exited {
         reaped_any = true;
@@ -1161,7 +1070,7 @@ pub(super) fn reap_children(state: &mut BrokerState) -> bool {
 /// the park itself - see `wake` - so this is not a polling interval and nothing
 /// may be discovered through it. It is the soonest **deadline the broker has
 /// promised to act on**: a retry backoff, a parked reply it owes by a time, the
-/// next child-exit probe. Anything with a due time that is not folded in here
+/// next deferred-cleanup retry. Anything with a due time that is not folded in here
 /// gets serviced late by however long the park happens to be - which is how a
 /// parked console read could outlive its budget while the broker slept.
 ///
@@ -1219,7 +1128,7 @@ pub(super) fn next_idle_delay(
             .then_some(state.terminate_worker_retry_at)
             .flatten(),
         super::kvm_launch_desktop::retry_deadline(state),
-        reap_probe_deadline(state),
+        cleanup_retry_deadline(state),
     ]
     .into_iter()
     .flatten()
@@ -1234,30 +1143,18 @@ pub(super) fn next_idle_delay(
         .min(IDLE_BACKSTOP)
 }
 
-/// Whether the broker must keep looking for exits: it has a child to watch, or
-/// a failed spawn or session refund still owes its retry.
-fn reap_probe_active(state: &BrokerState) -> bool {
-    // ORDERING: Acquire pairs with Release stores in `record_unretired_pid`/`retry_deferred_cleanup`.
-    !state.running.is_empty()
-        || HAS_UNRETIRED_PIDS.load(Ordering::Acquire)
-        || session_accounting::has_deferred()
-}
-
-/// The next time a child-exit probe is owed.
+/// The next time a deferred-cleanup retry is owed.
 ///
-/// # Why this one is a cadence
-/// Loader-spawned programs are independent roots, not `wait4` children, and the
-/// kernel publishes no exit notification runtimed can wait on, so an exit is
-/// only discoverable by probing. This is the single remaining timer-driven
-/// *discovery* in the broker. The probe's completion does wake the loop (the
-/// reaper is an `Offload`); only the decision to ask again is paced by
-/// `REAP_INTERVAL`. A process-exit notification (follow-up) removes it.
-fn reap_probe_deadline(state: &BrokerState) -> Option<Instant> {
-    if state.child_reaper.as_ref().is_some_and(|reaper| reaper.busy()) {
+/// This is a failure backoff, not a discovery cadence: it is armed only while a
+/// provider call that already failed (a refused kill or a session refund) still
+/// owes its retry. Child exits are not discovered here at all; the kernel
+/// publishes them and notifies the loop (`exit_watch`).
+fn cleanup_retry_deadline(state: &BrokerState) -> Option<Instant> {
+    if state.cleanup_worker.as_ref().is_some_and(|worker| worker.busy()) {
         // The answer will wake the loop; nothing to time.
         return None;
     }
-    reap_probe_active(state).then_some(state.reap_due).flatten()
+    cleanup_pending().then_some(state.cleanup_due).flatten()
 }
 
 pub(super) fn spawn_exec(

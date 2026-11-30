@@ -215,7 +215,11 @@ broken invariant and goes to the pager rendezvous, where pagerd denies
 
 Retention policy (pagerd, `services/pagerd/src/library_custody.rs`): the kernel
 exposes `LIBRARY_OBJECT_OP_PRESSURE` (free/min/denials/reserved) and does only
-cold reclaim at retire. pagerd's custodian polls every 100 ms; when free pages
+cold reclaim at retire. pagerd's custodian subscribes (`LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE`:
+`object` is its own endpoint, `page_index` the high-water threshold) and parks on the
+kernel's edge latch; `LibraryPressureWire.pressure_low` reports the latch, and while the
+cache is short or the latch is low with objects held it re-reads every 100 ms. Idle
+re-reads are a 30 s backstop. When free pages
 fall to 32x the minimum (~490 MiB; a hog drains the 8x margin in under one
 second, measured) it retires the coldest objects (highest manifest rank,
 larger first) until the shortfall is covered, logging

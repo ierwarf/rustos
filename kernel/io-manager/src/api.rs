@@ -172,6 +172,18 @@ pub mod block {
         crate::io::dvm_block::finish(unmap_dvm_ticket(ticket)).map_err(map_dvm_error)
     }
 
+    pub fn dvm_newer_read_pending(generation: u64, last: u64) -> bool {
+        crate::io::dvm_block::newer_read_pending(generation, last)
+    }
+
+    pub fn dvm_ticket_pending(ticket: DvmBlockTicket) -> Result<bool, DvmBlockError> {
+        crate::io::dvm_block::ticket_pending(unmap_dvm_ticket(ticket)).map_err(map_dvm_error)
+    }
+
+    pub fn dvm_readiness_changed(expected: u64) -> Result<bool, DvmBlockError> {
+        crate::io::dvm_block::readiness_changed(expected).map_err(map_dvm_error)
+    }
+
     pub fn dvm_completion_or_fault_pending() -> bool {
         crate::io::dvm_block::completion_or_fault_pending()
     }
@@ -278,7 +290,7 @@ pub mod console {
 }
 
 pub mod network {
-    pub use crate::network::{PACKET_MTU, PacketError, PacketTransportStatus};
+    pub use crate::network::{PACKET_MTU, PacketError, PacketReceiveMode, PacketTransportStatus};
     pub use crate::io::dvm_network::DvmTransportPublicationGuard;
 
     /// Acquire in sleepable context before the registry mutation spinlock.
@@ -301,8 +313,13 @@ pub mod network {
         crate::network::receive_frame(out, authorize)
     }
 
-    pub fn wait_receive(timeout_ms: u64, authorize: impl Fn() -> bool) -> Result<(), PacketError> {
-        crate::io::dvm_network::wait_receive(timeout_ms, authorize)
+    pub fn receive_mode(authorize: impl FnOnce() -> bool) -> Result<PacketReceiveMode, PacketError> {
+        crate::network::receive_mode(authorize)
+    }
+
+    /// Parks until RX progress or a lease change; there is no timer.
+    pub fn wait_receive(authorize: impl Fn() -> bool) -> Result<(), PacketError> {
+        crate::io::dvm_network::wait_receive(authorize)
     }
 
     pub fn grant_dvm_transport_lease(generation: u32, authorize: impl FnOnce() -> bool) -> bool {
@@ -332,6 +349,20 @@ pub mod input {
 
         pub fn arm_consumer_wake() -> bool {
             crate::input::dvm_ring::arm_consumer_wake()
+        }
+
+        /// Admission-readiness epoch; snapshot before inspecting admission state.
+        pub fn admission_epoch() -> u64 {
+            crate::input::dvm_ring::admission_epoch()
+        }
+
+        /// The aperture was refused for a sticky reason; no event can admit it.
+        pub fn install_refused() -> bool {
+            crate::input::dvm_ring::install_refused()
+        }
+
+        pub fn arm_input_waiter(task_id: u64) -> bool {
+            crate::input::wait_queue::arm_input_waiter(task_id)
         }
 
         pub fn disarm_input_waiter(task_id: u64) -> bool {
@@ -518,6 +549,12 @@ pub mod vfs {
 
 /// Fixed GUI-DVM app-buffer transport. Callers must hold the authenticated
 /// service publication lease and retain the allocation capability.
+pub mod gpu_control {
+    pub fn epoch() -> u64 { crate::io::dvm_display::gpu_wake_epoch() }
+    pub fn arm(tid: u64) -> bool { crate::io::dvm_display::arm_gpu_wake(tid) }
+    pub fn disarm(tid: u64) { crate::io::dvm_display::disarm_gpu_wake(tid); }
+}
+
 pub mod app_buffer {
     pub use crate::io::dvm_display::AppBufferTransportError;
     /// Verified physical address of `[offset, offset+len)` in the app aperture.
@@ -535,6 +572,15 @@ pub mod app_buffer {
         -> Result<u64, AppBufferTransportError>
     {
         crate::io::dvm_display::begin_app_buffer(capability, record, revoke)
+    }
+    pub fn pending(sequence: u64) -> Result<bool, AppBufferTransportError> {
+        crate::io::dvm_display::app_buffer_pending(sequence)
+    }
+    pub fn arm_waiter(task: u64) -> bool {
+        crate::io::dvm_display::arm_app_buffer_waiter(task)
+    }
+    pub fn disarm_waiter(task: u64) {
+        crate::io::dvm_display::disarm_app_buffer_waiter(task)
     }
     pub fn take(sequence: u64)
         -> Result<Option<kernel_ps::api::handles::BufferCapability>, AppBufferTransportError>

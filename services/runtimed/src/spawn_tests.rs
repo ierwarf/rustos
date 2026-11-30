@@ -32,7 +32,7 @@
     }
 
     #[test]
-    fn the_broker_loop_never_performs_the_wait4_policy_round_trip() {
+    fn child_exit_is_a_published_kernel_record_never_a_probe() {
         let source = include_str!("spawn.rs");
         let reap = source
             .split_once("pub(super) fn reap_children(")
@@ -41,19 +41,80 @@
             .split_once("/// How long the broker may park")
             .expect("reap boundary")
             .0;
-        assert!(
-            !reap.contains("SYS_wait4"),
-            "the wait4 round trip belongs to the reaper, not the broker loop"
-        );
-        assert!(!reap.contains("collect_exited_children()"),
-            "worker absence must not turn into inline reaping");
+        assert!(reap.contains("exit_watch::take()"), "exits come from the kernel's published records");
+        // `terminate_pid` legitimately sends SIGKILL; a signal-0 existence probe
+        // or a wait4 sweep is what may not come back.
+        for forbidden in ["SYS_wait4", "tgkill", "collect_exited_children", "pid, 0)", "WNOHANG"] {
+            assert!(
+                !source.contains(forbidden),
+                "{forbidden}: no pid probe or wait4 sweep may rediscover an exit"
+            );
+        }
         assert!(!reap.contains("retry_deferred_cleanup()"),
-            "deferred rootd/procd calls also belong to the worker");
-        let empty_guard = reap
-            .find("if state.running.is_empty()")
-            .expect("empty owner-set guard");
-        let request = reap.find("reaper.request()").expect("reap request");
-        assert!(empty_guard < request, "an empty owner set without cleanup must not ask the reaper");
+            "deferred rootd/procd calls belong to the cleanup worker, not the receiver");
+        assert!(!reap.contains("reap_due") && !reap.contains("REAP_INTERVAL"),
+            "no timer paces exit discovery");
+    }
+
+    #[test]
+    fn the_only_retry_clock_left_is_armed_by_a_cleanup_that_already_failed() {
+        let source = include_str!("spawn.rs");
+        let drive = source
+            .split_once("fn drive_cleanup_worker(")
+            .expect("cleanup driver")
+            .1
+            .split_once("/// Retire every launched program")
+            .expect("cleanup driver boundary")
+            .0;
+        let guard = drive.find("if !pending && !busy").expect("idle guard");
+        let request = drive.find("worker.request()").expect("cleanup request");
+        assert!(guard < request, "an idle broker with no owed cleanup never asks the worker");
+        assert!(drive.contains("&& pending &&"), "a retry is requested only while a cleanup is owed");
+        let deadline = source
+            .split_once("fn cleanup_retry_deadline(")
+            .expect("retry deadline")
+            .1
+            .split_once("pub(super) fn spawn_exec(")
+            .expect("retry deadline boundary")
+            .0;
+        assert!(deadline.contains("cleanup_pending()"), "the deadline is armed only by an owed cleanup");
+        assert!(!deadline.contains("running"), "live children never arm a timer");
+    }
+
+    #[test]
+    fn a_child_is_enrolled_for_exit_evidence_before_it_can_run() {
+        let calls = RefCell::new(Vec::new());
+        bind_then_activate_spawned_process(
+            44,
+            None,
+            |pid| {
+                assert_eq!(pid, 44);
+                calls.borrow_mut().push("enroll");
+                Ok(())
+            },
+            |_, _| unreachable!("no private contract"),
+            |_| {
+                calls.borrow_mut().push("activate");
+                Ok(())
+            },
+        )
+        .expect("enroll then activate");
+        assert_eq!(&*calls.borrow(), &["enroll", "activate"]);
+
+        let activations = RefCell::new(0_u32);
+        let failure = bind_then_activate_spawned_process(
+            45,
+            Some(QUALIFICATION),
+            |_| Err(libc::EAGAIN),
+            |_, _| unreachable!("a refused watch stops before the bind"),
+            |_| {
+                *activations.borrow_mut() += 1;
+                Ok(())
+            },
+        )
+        .expect_err("an unwatchable child must not run");
+        assert_eq!(failure, (super::PreActivationStage::ExitWatchEnroll, libc::EAGAIN));
+        assert_eq!(*activations.borrow(), 0);
     }
 
     #[test]
@@ -65,12 +126,6 @@
         let custody = record.find("state.charged_sessions.insert(token)").unwrap();
         let acknowledged = record.find("RecordAck::Recorded").unwrap();
         assert!(custody < acknowledged, "rootd may see admission only after cancellation custody exists");
-    }
-
-    #[test]
-    fn exited_children_are_collected_once_and_an_empty_wait_reports_nothing() {
-        // On a native host no child of this test process has exited.
-        assert!(super::collect_exited_children().is_empty());
     }
 
     /// The broker loop must not perform the launch's storage reads.
@@ -153,6 +208,7 @@
         bind_then_activate_spawned_process(
             41,
             Some(QUALIFICATION),
+            |_| Ok(()),
             |pid, contract| {
                 assert_eq!((pid, contract), (41, QUALIFICATION));
                 calls.borrow_mut().push("bind");
@@ -174,6 +230,7 @@
         let failure = bind_then_activate_spawned_process(
             42,
             Some(QUALIFICATION),
+            |_| Ok(()),
             |_, _| Err(libc::EPERM),
             |_| {
                 *activation_count.borrow_mut() += 1;
@@ -192,6 +249,7 @@
         bind_then_activate_spawned_process(
             43,
             None,
+            |_| Ok(()),
             |_, _| {
                 *bind_count.borrow_mut() += 1;
                 Ok(())

@@ -37,6 +37,7 @@ const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
 const IVSHMEM_DEVICE_ID: u16 = 0x1110;
 const IVSHMEM_REGISTERS_BAR: usize = 0;
 const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
+const IVSHMEM_DOORBELL_OFFSET: usize = 12;
 const INPUT_RING_MSIX_VECTOR_COUNT: u16 = 1;
 const MSIX_ENTRY_BYTES: usize = 16;
 const MSIX_ENTRY_ADDRESS_LOW_OFFSET: usize = 0;
@@ -110,7 +111,16 @@ static ATTACH_ATTEMPTS: AtomicU8 = AtomicU8::new(0);
 /// exact-looking ivshmem function is not allowed to inherit that authority.
 static MSIX_ARMED: AtomicBool = AtomicBool::new(false);
 static ARMED_RESOURCE_START: AtomicU64 = AtomicU64::new(0);
+static REVERSE_DOORBELL: AtomicUsize = AtomicUsize::new(0);
 static IRQ_PENDING: AtomicBool = AtomicBool::new(false);
+/// Admission-readiness epoch: the durable predicate behind inputd's wait for
+/// the DVM aperture to be admitted. Every event that can change the answer of
+/// `mark_policy_consumer_ready` (install commit, sticky rejection, lifecycle
+/// quiescence after revoke or withdraw, a doorbell while no aperture is
+/// installed) increments it AFTER publishing its state and BEFORE the waiter
+/// sweep, so a waiter that snapshots it before inspecting state and rechecks it
+/// after registering cannot sleep through the change.
+static ADMISSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SHARED_ADDR: AtomicUsize = AtomicUsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CONSUMER: AtomicU64 = AtomicU64::new(0);
@@ -162,6 +172,7 @@ const INSTALL_REJECTION_HANDLER_REGISTRATION: u8 = 10;
 const INSTALL_REJECTION_MESSAGE: u8 = 11;
 const INSTALL_REJECTION_TABLE_MAPPING: u8 = 12;
 const INSTALL_REJECTION_DEVICE_CLAIM: u8 = 13;
+const INSTALL_REJECTION_NO_DEVICE: u8 = 14;
 
 const DISCOVERY_REJECTION_NONE: u8 = 0;
 const DISCOVERY_REJECTION_NO_IVSHMEM: u8 = 1;
@@ -296,6 +307,36 @@ pub(crate) fn init() {
     let _ = try_install();
 }
 
+/// Snapshot of the admission-readiness epoch. A waiter takes this BEFORE it
+/// inspects admission state and parks only while it is unchanged.
+pub(crate) fn admission_epoch() -> u64 {
+    // ORDERING: Acquire pairs with the Release increment in
+    // publish_admission_change, so the state published before the bump is
+    // visible to the waiter's recheck once it observes the new epoch.
+    ADMISSION_EPOCH.load(Ordering::Acquire)
+}
+
+/// True once the aperture was refused for a reason that no later event can
+/// repair (sticky per boot). The wait broker fails closed instead of parking.
+pub(crate) fn install_refused() -> bool {
+    // ORDERING: Acquire pairs with the Release store in reject_install.
+    INSTALL_REJECTED.load(Ordering::Acquire)
+}
+
+/// Publish an admission-state change: bump the epoch, then wake every waiter.
+/// Callers publish their state first and hold no lock here; this is the only
+/// producer edge of the admission wait and is safe from the MSI-X leaf (it
+/// takes no sleeping lock and allocates nothing).
+fn publish_admission_change() {
+    // ORDERING: Release increment publishes the state written by the caller
+    // before any waiter can observe the new epoch.
+    ADMISSION_EPOCH.fetch_add(1, Ordering::Release);
+    // ORDERING: SeqCst fence closes the store(epoch) -> load(waiter slot)
+    // half of the Dekker pair with the waiter's register -> load(epoch).
+    fence(Ordering::SeqCst);
+    super::wait_queue::wake_input_waiters();
+}
+
 fn try_install() -> bool {
     // ORDERING: Acquire pairs with the Release store of INSTALLED (install) and INSTALL_REJECTED (reject_install).
     if INSTALLED.load(Ordering::Acquire) {
@@ -333,6 +374,10 @@ fn try_install_serialized() -> bool {
         return false;
     }
     let Some(ring) = find_input_ring() else {
+        // PCI enumeration is complete before inputd runs, so a bus with no ivshmem device can never gain one; fail closed now instead of leaving the admission waiter to its expiry. A present device with an unpublished header stays retryable.
+        if no_ivshmem_device_discovered() {
+            reject_install(INSTALL_REJECTION_NO_DEVICE);
+        }
         return false;
     };
     // ORDERING: Acquire pairs with the Release stores of MSIX_ARMED and ARMED_RESOURCE_START below (written by a previous install under INSTALLING).
@@ -402,6 +447,8 @@ fn try_install_serialized() -> bool {
     }
     // ORDERING: Release publishes INSTALLED after the lifecycle activation committed and every word above was stored.
     INSTALLED.store(true, Ordering::Release);
+    signal_input_producer();
+    publish_admission_change();
     crate::debug::info!(
         input,
         "DVM input ring ready: fixed {}-slot MSI-X ingress",
@@ -485,6 +532,7 @@ pub(crate) fn mark_policy_consumer_ready() -> bool {
         revoke("policy-ready-transport-not-ready");
         return false;
     }
+    signal_input_producer();
     // ORDERING: AcqRel publishes the exact policy-consumer admission after
     // the retired cursor is visible to the L0 producer.
     crate::debug::record_milestone(
@@ -507,11 +555,11 @@ pub(crate) fn mark_policy_consumer_ready() -> bool {
 pub(crate) fn withdraw_policy_consumer() {
     // ORDERING: Acquire pairs with the Release store of INSTALLED.
     if !INSTALLED.load(Ordering::Acquire) {
-        super::wait_queue::wake_input_waiters();
+        publish_admission_change();
         return;
     }
     let Some(mapping) = claim_installed_mapping() else {
-        super::wait_queue::wake_input_waiters();
+        publish_admission_change();
         return;
     };
     let mapped = mapping.mapped();
@@ -521,6 +569,7 @@ pub(crate) fn withdraw_policy_consumer() {
     .expect("fixed input-ring policy withdrawal is unconditional");
     // ORDERING: AcqRel withdraws policy readiness before the lifecycle drain
     // publishes its reset barrier and wakes the former policy consumer.
+    signal_input_producer();
     let generation = mapping.generation();
     crate::debug::record_milestone(
         crate::debug::LogCategory::Input,
@@ -533,7 +582,7 @@ pub(crate) fn withdraw_policy_consumer() {
     // shared-ready withdrawal before any quiescent finisher resets cursors.
     WITHDRAW_PENDING.store(true, Ordering::Release);
     RESET_PENDING_GENERATION.store(generation.max(1), Ordering::Release);
-    super::wait_queue::wake_input_waiters();
+    publish_admission_change();
     drop(mapping);
     wait_for_lifecycle_quiescence("policy-consumer-withdraw");
     crate::debug::warn!(
@@ -678,6 +727,9 @@ pub(crate) fn service_pending(dest: &mut [InputDvmRecordWire]) -> usize {
     // the readiness and next-turn paths (the shared consumer word was stored above with the same Release).
     CONSUMER.store(consumer, Ordering::Release);
     RECORDS_COPIED.fetch_add(written as u64, Ordering::Relaxed);
+    if consumer != header.consumer {
+        signal_input_producer();
+    }
     if header.producer > consumer {
         // The turn is bounded to `MAX_RECORDS_PER_BROKER_TURN` and left records
         // behind. Re-arm on the backlog rather than on the producer's next
@@ -834,12 +886,31 @@ fn report_mapping_claim_failure() {
     );
 }
 
+fn signal_input_producer() {
+    let doorbell = REVERSE_DOORBELL.load(Ordering::Acquire);
+    if doorbell == 0 { return; }
+    // Publish shared state before notifying the fixed peer 1, vector 0.
+    fence(Ordering::SeqCst);
+    // SAFETY: permanent uncached BAR0 mapping covers the doorbell register.
+    unsafe { ((doorbell as *mut u8).add(IVSHMEM_DOORBELL_OFFSET).cast::<u32>())
+        .write_volatile((1_u32 << 16).to_le()) };
+}
+
 fn input_ring_interrupt(_vector: u8) {
+    // A host setup probe is acknowledged even with an empty ring.
+    signal_input_producer();
     // ORDERING: Release sets the interrupt-pending hint; readers Acquire it in has_pending_records and swap it in service_pending.
     IRQ_PENDING.store(true, Ordering::Release);
     // This is a wake-only leaf. It does not inspect shared bytes, consume a
     // record, allocate, or execute input policy in interrupt context.
-    super::wait_queue::wake_input_waiters();
+    // ORDERING: Acquire pairs with the Release store of INSTALLED.
+    if INSTALLED.load(Ordering::Acquire) {
+        super::wait_queue::wake_input_waiters();
+    } else {
+        // A doorbell while no aperture is installed is the driver domain
+        // announcing a (re)published aperture: the admission edge.
+        publish_admission_change();
+    }
 }
 
 /// Numeric identity of each revoke reason, in the order they appear above.
@@ -929,7 +1000,7 @@ fn revoke(reason: &str) {
     REVOKE_PENDING.store(true, Ordering::Release);
     let generation = GENERATION.load(Ordering::Acquire).max(1);
     RESET_PENDING_GENERATION.store(generation, Ordering::Release);
-    super::wait_queue::wake_input_waiters();
+    publish_admission_change();
     crate::debug::warn!(
         input,
         "dvm-input-ring: transport drain requested reason={}",
@@ -995,6 +1066,9 @@ fn finish_pending_lifecycle_locked() {
             // is reactivated so wait_for_lifecycle_quiescence never returns with
             // INPUT_LIFECYCLE still Revoked.
             WITHDRAW_PENDING.store(false, Ordering::Release);
+            // The retired generation is admissible again: a replacement
+            // inputd parked on admission must re-run its claim.
+            publish_admission_change();
             return;
         }
         // ORDERING: Release hands malformed withdrawal or failed reactivation to
@@ -1019,6 +1093,11 @@ fn finish_pending_lifecycle_locked() {
         });
         // ORDERING: AcqRel withdraws both RustOS-owned ready bits before this
         // mapping can be released and L0 observes a terminal revocation.
+        // The flags are published; ring the fixed peer so an L0 relay parked on
+        // its reverse eventfd (credit wait) sees the revocation now instead of
+        // at its credit deadline. The permanent BAR0 doorbell mapping is
+        // independent of the released aperture mapping.
+        signal_input_producer();
     }
     release_mapping(mapped);
     IRQ_PENDING.store(false, Ordering::Release);
@@ -1033,7 +1112,7 @@ fn finish_pending_lifecycle_locked() {
     REVOKE_COUNT.fetch_add(1, Ordering::Relaxed);
     INSTALLED.store(false, Ordering::Release);
     REVOKE_PENDING.store(false, Ordering::Release);
-    super::wait_queue::wake_input_waiters();
+    publish_admission_change();
     crate::debug::warn!(input, "dvm-input-ring: transport revoked after quiescence");
 }
 
@@ -1079,10 +1158,18 @@ pub(crate) fn debug_snapshot() -> InputTransportDebugSnapshot {
     }
 }
 
+fn no_ivshmem_device_discovered() -> bool {
+    // ORDERING: Acquire pairs with the Release stores of the discovery diagnostics in find_input_ring, written by the same installer under INSTALLING.
+    DISCOVERY_IVSHMEM_CANDIDATES.load(Ordering::Acquire) == 0
+        && DISCOVERY_REJECTION.load(Ordering::Acquire) == DISCOVERY_REJECTION_NO_IVSHMEM
+}
+
 fn reject_install(reason: u8) {
     // ORDERING: Release stores publish the rejection reason before the sticky rejected flag; readers Acquire the flag, then the reason.
     INSTALL_REJECTION.store(reason, Ordering::Release);
     INSTALL_REJECTED.store(true, Ordering::Release);
+    // A parked admission waiter must observe the sticky refusal and fail closed.
+    publish_admission_change();
     crate::debug::warn!(
         input,
         "dvm-input-ring: transport rejected reason={}",
@@ -1141,6 +1228,7 @@ fn install_rejection_name(reason: u8) -> &'static str {
         INSTALL_REJECTION_MESSAGE => "msi-message-unavailable",
         INSTALL_REJECTION_TABLE_MAPPING => "msix-table-map-failed",
         INSTALL_REJECTION_DEVICE_CLAIM => "device-already-claimed",
+        INSTALL_REJECTION_NO_DEVICE => "no-ivshmem-device",
         _ => "unknown-install-rejection",
     }
 }
@@ -1193,7 +1281,7 @@ fn find_input_ring() -> Option<MappedInputRing> {
         exact_aperture_candidates = exact_aperture_candidates.saturating_add(1);
         // ORDERING: Release store of the aperture start for the diagnostic report and later recovery identity check.
         DISCOVERY_EXACT_APERTURE_START.store(resource.start, Ordering::Release);
-        if registers.is_io || registers.size < size_of::<u32>() as u64 {
+        if registers.is_io || registers.size < (IVSHMEM_DOORBELL_OFFSET + size_of::<u32>()) as u64 {
             last_rejection = DISCOVERY_REJECTION_REGISTER_GEOMETRY;
             exact_aperture_rejection = last_rejection;
             return false;
@@ -1393,6 +1481,8 @@ fn report_invalid_header(mapped: *const u8, bytes: &[u8]) {
 }
 
 fn arm_input_ring_interrupt(device: crate::arch::pci::PciDevice) -> Result<(), u8> {
+    let registers = device.resource(IVSHMEM_REGISTERS_BAR).ok_or(INSTALL_REJECTION_DEVICE_CLAIM)?;
+    let register_len = usize::try_from(registers.size).map_err(|_| INSTALL_REJECTION_DEVICE_CLAIM)?;
     // Claim the function before the first configuration write; this transport
     // owns its ivshmem function outright for the rest of the boot.
     let attach = crate::arch::pci::attach(device, crate::arch::pci::PciAttachMode::Exclusive)
@@ -1441,6 +1531,13 @@ fn arm_input_ring_interrupt(device: crate::arch::pci::PciDevice) -> Result<(), u
     }
     // ORDERING: SeqCst fence completes the unmask before MSI-X is enabled in PCI config space.
     fence(Ordering::SeqCst);
+    let doorbell = crate::driver::mmio::map_uncached(registers.start, register_len).cast::<u8>();
+    if doorbell.is_null() {
+        crate::driver::mmio::unmap(table.cast());
+        return Err(INSTALL_REJECTION_TABLE_MAPPING);
+    }
+    // Permanent mapping accompanies the permanent device and vector leases.
+    REVERSE_DOORBELL.store(doorbell as usize, Ordering::Release);
     capability.set_enabled(&attach, true);
     capability.set_function_masked(&attach, false);
     crate::driver::mmio::unmap(table.cast());
@@ -1622,6 +1719,90 @@ fn read_immutable_u64(base: *const u8, offset: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_change_advances_epoch_and_drains_registered_waiters() {
+        let _serial = super::super::wait_queue::INPUT_WAIT_TEST_LOCK.lock().unwrap();
+        let task = u64::MAX - 733;
+        let before = admission_epoch();
+        // Check-arm-recheck: snapshot, register, then a publication must be
+        // visible to the recheck AND must sweep the registration.
+        assert!(super::super::wait_queue::arm_input_waiter(task));
+        publish_admission_change();
+        assert_ne!(admission_epoch(), before);
+        assert!(
+            !super::super::wait_queue::disarm_input_waiter(task),
+            "the publication wake sweep must have consumed the registration"
+        );
+    }
+
+    #[test]
+    fn doorbell_without_installed_aperture_is_an_admission_edge() {
+        let _serial = super::super::wait_queue::INPUT_WAIT_TEST_LOCK.lock().unwrap();
+        assert!(!INSTALLED.load(Ordering::Acquire));
+        let before = admission_epoch();
+        input_ring_interrupt(0);
+        assert_ne!(admission_epoch(), before);
+        IRQ_PENDING.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn doorbell_with_installed_aperture_only_wakes_the_ring_waiter() {
+        let _serial = super::super::wait_queue::INPUT_WAIT_TEST_LOCK.lock().unwrap();
+        INSTALLED.store(true, Ordering::Release);
+        let before = admission_epoch();
+        input_ring_interrupt(0);
+        let after = admission_epoch();
+        INSTALLED.store(false, Ordering::Release);
+        IRQ_PENDING.store(false, Ordering::Release);
+        assert_eq!(after, before, "record doorbells must not look like admission changes");
+    }
+
+    #[test]
+    fn sticky_rejection_publishes_so_a_parked_waiter_can_fail_closed() {
+        let _serial = super::super::wait_queue::INPUT_WAIT_TEST_LOCK.lock().unwrap();
+        let before = admission_epoch();
+        assert!(!install_refused());
+        reject_install(INSTALL_REJECTION_ATTACH_BUDGET);
+        let observed = (admission_epoch(), install_refused());
+        INSTALL_REJECTED.store(false, Ordering::Release);
+        INSTALL_REJECTION.store(INSTALL_REJECTION_NONE, Ordering::Release);
+        assert_ne!(observed.0, before);
+        assert!(observed.1);
+    }
+
+    #[test]
+    fn only_an_empty_ivshmem_bus_is_a_permanent_no_device_rejection() {
+        let _serial = super::super::wait_queue::INPUT_WAIT_TEST_LOCK.lock().unwrap();
+        let saved = (
+            DISCOVERY_IVSHMEM_CANDIDATES.load(Ordering::Acquire),
+            DISCOVERY_REJECTION.load(Ordering::Acquire),
+        );
+        DISCOVERY_IVSHMEM_CANDIDATES.store(0, Ordering::Release);
+        DISCOVERY_REJECTION.store(DISCOVERY_REJECTION_NO_IVSHMEM, Ordering::Release);
+        let empty_bus = no_ivshmem_device_discovered();
+        // A present device whose header is not published yet must stay retryable.
+        DISCOVERY_IVSHMEM_CANDIDATES.store(1, Ordering::Release);
+        DISCOVERY_REJECTION.store(DISCOVERY_REJECTION_HEADER, Ordering::Release);
+        let unpublished_header = no_ivshmem_device_discovered();
+        DISCOVERY_IVSHMEM_CANDIDATES.store(saved.0, Ordering::Release);
+        DISCOVERY_REJECTION.store(saved.1, Ordering::Release);
+        assert!(empty_bus);
+        assert!(!unpublished_header);
+        assert_eq!(install_rejection_name(INSTALL_REJECTION_NO_DEVICE), "no-ivshmem-device");
+    }
+
+    #[test]
+    fn every_admission_state_change_publishes_the_epoch() {
+        // Source guard: the install commit, revoke quiescence, withdraw
+        // request/reactivation, rejection and the not-installed doorbell are
+        // the producer edges; a bare wake sweep without the epoch would be a
+        // lost wake for a waiter that snapshotted before the change.
+        let production = include_str!("dvm_ring.rs");
+        let production = production.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(!production.contains("super::wait_queue::wake_input_waiters();\n    crate::debug::warn!(input, \"dvm-input-ring: transport revoked"));
+        assert!(production.matches("publish_admission_change();").count() >= 8);
+    }
 
     #[test]
     fn concurrent_broker_callers_have_exactly_one_drain_owner() {
@@ -1810,7 +1991,13 @@ mod tests {
         // Withdraw retires consumer to producer=5 and reactivates generation 9.
         INPUT_LIFECYCLE.request_drain();
         WITHDRAW_PENDING.store(true, Ordering::Release);
+        let epoch_before_withdraw = admission_epoch();
         finish_pending_lifecycle();
+        assert_ne!(
+            admission_epoch(),
+            epoch_before_withdraw,
+            "withdraw quiescence must publish an admission change for a parked replacement"
+        );
         assert!(!WITHDRAW_PENDING.load(Ordering::Acquire));
         assert!(!REVOKE_PENDING.load(Ordering::Acquire));
         assert_eq!(CONSUMER.load(Ordering::Acquire), 5);
@@ -1825,7 +2012,16 @@ mod tests {
         }
         INPUT_LIFECYCLE.request_drain();
         WITHDRAW_PENDING.store(true, Ordering::Release);
+        let mut doorbell_registers = [0_u32; 8];
+        let saved_doorbell = REVERSE_DOORBELL
+            .swap(doorbell_registers.as_mut_ptr() as usize, Ordering::AcqRel);
         finish_pending_lifecycle();
+        REVERSE_DOORBELL.store(saved_doorbell, Ordering::Release);
+        assert_eq!(
+            u32::from_le(doorbell_registers[IVSHMEM_DOORBELL_OFFSET / 4]),
+            1_u32 << 16,
+            "revocation must ring the L0 peer after clearing the ready flags"
+        );
         assert!(!WITHDRAW_PENDING.load(Ordering::Acquire));
         assert!(!REVOKE_PENDING.load(Ordering::Acquire));
         assert!(!INSTALLED.load(Ordering::Acquire));

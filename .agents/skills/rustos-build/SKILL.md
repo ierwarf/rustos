@@ -41,6 +41,19 @@ stable and before `verify-dvm` or KVM. A cold/toolchain/config change may use
 `cargo xtask build-dvm`. An interrupted build resumes the same target; do not
 run `clean` or `distclean` as recovery.
 
+Disk lifetime: every `build/` and `target/` entry has a class (see
+`tools/xtask/src/build/lifecycle.rs`). Evidence (`build/formal`,
+`build/verify`, `build/ring3-evidence`) and products (`build/image`,
+`build/artifacts`, `build/runtime-libs`, ...) are never reclaimed. Everything
+else is reclaimed automatically when an artifact-producing xtask command ends:
+`target/<lane>` directories, incremental sessions beyond the newest three per
+crate, `build/kvm` disk images, `build/net-speed-bench/*`, and any other
+top-level `build/` name, once idle past the TTL (2-3 days) and then oldest-first
+past the budget or the free-space floor. Anything a running process holds open
+is kept. Put ad-hoc lanes in `target/<name>` or `build/<name>` rather than
+elsewhere so the pass can see them, and use `cargo xtask clean --auto
+--dry-run` to preview. Do not rely on a lane surviving past its TTL.
+
 ## Evidence
 
 Treat command output, hook output, artifact verification, and the selected

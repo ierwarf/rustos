@@ -196,7 +196,7 @@ pub(super) struct ServiceRouteSpec {
 /// One source of truth for named post-init and cross-service lookup routes.
 /// These offers are checked during bootstrap and evaluated without allocation
 /// at lookup time. Bootstrap dependency offers remain in dependency_mask.
-pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 17] = [
+pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 19] = [
     ServiceRouteSpec {
         subject: INITD_LEASE_ID,
         target: IPC_SERVICE_NETD,
@@ -262,6 +262,17 @@ pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 17] = [
     ServiceRouteSpec {
         subject: IPC_SERVICE_UISERVER,
         target: IPC_SERVICE_INPUTD,
+    },
+    // Boot-volume readiness: the two consumers that used to retry file reads
+    // enrol a notify-only endpoint with vfsd (`COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH`).
+    // vfsd admits only the live owner of exactly these two services.
+    ServiceRouteSpec {
+        subject: IPC_SERVICE_UISERVER,
+        target: IPC_SERVICE_VFSD,
+    },
+    ServiceRouteSpec {
+        subject: IPC_SERVICE_SESSIOND,
+        target: IPC_SERVICE_VFSD,
     },
     ServiceRouteSpec {
         subject: IPC_SERVICE_DEVMGRD,

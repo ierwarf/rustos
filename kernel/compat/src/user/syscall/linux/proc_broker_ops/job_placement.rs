@@ -93,6 +93,8 @@ mod tests {
         let loader = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../services/loaderd/src/main.rs"));
         assert!(loader.contains("ipc::recv_with_handles_and_sender(&args)"));
         assert!(loader.contains("ipc::reply_recv_with_handles_and_sender(&args)"));
+        assert!(loader.contains("ipc::recv_with_handles_and_sender_bounded(&args, ms)"));
+        assert!(loader.contains("image_work.oldest_expiry().is_none() && parked.oldest_expiry().is_none()"));
         assert!(loader.contains("request.requester_is_exact_sender(sender_pid)"));
         assert!(loader.contains("job_handle: job_handle.unwrap_or(0)"));
         let serve = loader.split_once("fn serve(endpoint: u64)").unwrap().1;

@@ -301,7 +301,7 @@ CPU while a root is retired.  Ring0 reads all counters lock-free through the
 process's `ExecutionPin::root_phys` under the process-table lock.
 
 *Signal and census.*  `SYS_RUSTOS_ROOTD_MEMORY_BROKER` (root-supervisor
-capability only, ABI v2) returns in one copy-out: usable, free and min-free
+capability only, ABI v3; a subscribe flag arms the free-page edge latch described in `docs/ai/abi/core.md`) returns in one copy-out: usable, free and min-free
 pages, the watermark denial count, and the up-to-32 live, non-exiting
 processes with the largest `private_pages` (ABI v2: `private_pages`,
 `shared_pages`, `retained_pages` per entry).  The bound makes the output fixed

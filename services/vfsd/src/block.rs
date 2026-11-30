@@ -338,6 +338,21 @@ pub(super) fn current_tid() -> u64 {
     if raw > 0 { raw as u64 } else { 0 }
 }
 
+/// Enrol `endpoint` (a notify-only latch storaged may signal) for readiness
+/// changes and return storaged's `(proven generation, availability sequence)`.
+/// Valid while storaged is not ready; `EAGAIN`/`ENODEV` mean storaged itself has
+/// not published its endpoint.
+pub(super) fn readiness_watch(endpoint: u64) -> Result<(u64, u64), i32> {
+    use rustos_user_abi::syscall::COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH;
+    let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH);
+    request.arg0 = endpoint;
+    let response = call_storaged(&request)?;
+    if response.status != 0 {
+        return Err(response.status);
+    }
+    Ok((response.value0, response.value1))
+}
+
 pub(super) fn storage_request(operation: u16) -> CommercialMaxProtocolRequest {
     let mut request = CommercialMaxProtocolRequest::default();
     request.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;

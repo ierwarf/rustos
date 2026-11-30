@@ -36,7 +36,7 @@ mod vfs;
 pub use transfer_registry::*;
 
 pub use display_surface::DisplaySurfaceHandle;
-pub use device_buffer::{app_buffer_pool, BufferCapability, BufferError, BufferIdentity, BufferMappingHold, BufferOwner, BufferPool, BufferRights};
+pub use device_buffer::{app_buffer_pool, TEARDOWN_EPOCH_MASK, arm_teardown_waiter, disarm_teardown_waiter, teardown_epoch, BufferCapability, BufferError, BufferIdentity, BufferMappingHold, BufferOwner, BufferPool, BufferRights};
 pub use table::{HandleEntry, HandleTable, TransferredHandleEntry};
 pub use vfs::{
     FileHandleSeekError, FileHandleSeekWhence, VfsDirectoryEntry, VfsDirectoryEntryKind,

@@ -101,6 +101,7 @@ pub(crate) mod vfs {
 pub(crate) mod user;
 
 pub(crate) mod oom_watchdog;
+pub(crate) mod memory_pressure;
 
 /// Normal-time pager dispatch and reply adoption.
 ///

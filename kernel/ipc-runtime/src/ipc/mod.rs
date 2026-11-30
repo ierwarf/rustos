@@ -37,7 +37,7 @@ pub use endpoint_priority::EndpointCallPriority;
 use endpoint_priority::EndpointObject;
 pub use endpoint_receive::{
     EndpointNotifyWake, EndpointReceive, EndpointReceivePayload, allow_notify_service,
-    notify_endpoint, notify_services, published_request_retains_custody, receive_or_wait, receive_or_wait_inline,
+    notify_endpoint, notify_services, is_owned_by_process, published_request_retains_custody, receive_or_wait, receive_or_wait_inline,
     receive_or_wait_inline_payload, receive_or_wait_notifiable_inline_payload,
     received_request_custody_conditions, received_request_retains_custody,
 };

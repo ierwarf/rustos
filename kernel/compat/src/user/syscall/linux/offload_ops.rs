@@ -399,7 +399,16 @@ pub(crate) fn record_process_exit(pid: u64, parent_pid: u64, exit_status: i32) {
             consumer.overflowed().store(true, Ordering::Release);
         }
         notify_lifecycle_consumer(consumer);
+        drop(events);
+        if consumer == LifecycleConsumer::RootSupervisor {
+            // Publish evidence before ringing the latched supervisor endpoint,
+            // and never take the IPC registry lock under the queue lock.
+            super::ipc_ops::notify_rootd_supervisor();
+        }
     }
+    // The creator of a watched start-suspended child learns the exact terminal
+    // status only after every policy service has its own queue entry.
+    super::proc_exit_watch::publish_process_exit(pid, exit_status);
 }
 
 /// Publish a non-last thread's exit to procd so it can free that thread's

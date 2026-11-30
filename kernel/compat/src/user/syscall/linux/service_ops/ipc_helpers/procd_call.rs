@@ -3,8 +3,8 @@
 //!
 //! - **Owner:** compat owns the caller side; procd owns admission and answers
 //!   `PROCD_STATUS_NOT_ACCEPTED` when it refuses before any side effect
-//!   (`OperationPhase::NotAccepted`): its SLOW queue is full, or the caller's
-//!   parent is mid-fork and the child's signal policy is not inherited yet.
+//!   (`OperationPhase::NotAccepted`) when its bounded admission queue is full.
+//!   Fork-inheritance waits retain the original detachable reply capability.
 //! - **Boundary:** a refusal is never an application-visible result. It is
 //!   retried with the same request until the call's one absolute deadline
 //!   ends; only then does the call fail closed with `EAGAIN`, the errno the
@@ -19,7 +19,7 @@
 use super::*;
 use rustos_user_abi::deadline::{AbsoluteDeadline, DeadlineExpired, NANOS_PER_MILLI};
 use rustos_user_abi::syscall::{
-    procd_op_is_slow, PROCD_NOT_ACCEPTED_INHERIT_PENDING,
+    PROCD_NOT_ACCEPTED_INHERIT_PENDING,
 };
 
 /// Refusals retried back to back (after a scheduler yield) before backing off.
@@ -27,16 +27,10 @@ const IMMEDIATE_RETRIES: u32 = 2;
 /// Backoff doubles from 1 ms up to this cap.
 const BACKOFF_CAP_MS: u64 = 8;
 
-/// SLOW operations are executed by procd executor threads, which reply from a
-/// thread other than the receiver, so they cannot use a rendezvous frame pinned
-/// to the receiving task. SHORT operations are answered on the receive thread
-/// and keep the rendezvous transport.
-pub(super) const fn procd_reply_authority(op: u16) -> ipc_ops::ReplyAuthority {
-    if procd_op_is_slow(op) {
-        ipc_ops::ReplyAuthority::Detachable
-    } else {
-        ipc_ops::ReplyAuthority::ReceiveThread
-    }
+/// Every policy request can be parked behind fork inheritance and answered by
+/// the fork owner, so none may use a receive-thread rendezvous frame.
+pub(super) const fn procd_reply_authority(_op: u16) -> ipc_ops::ReplyAuthority {
+    ipc_ops::ReplyAuthority::Detachable
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +114,7 @@ pub(super) fn call_procd_impl(
         crate::arch::rtc::monotonic_nanos,
         |budget_ms| {
             attempt_request.budget_ms = budget_ms as u32;
+            attempt_request.deadline_ns = deadline.end_ns();
             let response: alloc::boxed::Box<ProcdIpcResponse> =
                 call_fixed_service_rpc_boxed_with_authority(
                     IPC_SERVICE_PROCD,
@@ -163,7 +158,7 @@ mod tests {
     const MS: u64 = NANOS_PER_MILLI;
 
     #[test]
-    fn slow_procd_operations_are_detachable_and_never_rendezvous() {
+    fn procd_operations_are_detachable_and_never_rendezvous() {
         for op in [PROCD_OP_FORK, PROCD_OP_EXECVE, PROCD_OP_EXECVEAT] {
             let authority = procd_reply_authority(op);
             assert_eq!(authority, ipc_ops::ReplyAuthority::Detachable);
@@ -172,8 +167,8 @@ mod tests {
         for op in [PROCD_OP_RT_SIGACTION, PROCD_OP_TGKILL, PROCD_OP_WAIT4, PROCD_OP_SELECT_SIGNAL]
         {
             let authority = procd_reply_authority(op);
-            assert_eq!(authority, ipc_ops::ReplyAuthority::ReceiveThread);
-            assert!(authority.admits_rendezvous());
+            assert_eq!(authority, ipc_ops::ReplyAuthority::Detachable);
+            assert!(!authority.admits_rendezvous());
         }
         // The default for a call site that did not choose keeps today's
         // audited allow-list behaviour.

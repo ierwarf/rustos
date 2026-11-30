@@ -211,6 +211,12 @@ pub(super) fn reconcile_kvm_smp_qualification_into_state(state: &mut BrokerState
         return false;
     }
 
+    // vfsd says the boot volume is not mounted: reading would only fail. Its
+    // ready edge wakes the broker, so this pass neither reads nor sets a timer.
+    if super::volume_ready::confirmed_not_ready() {
+        return false;
+    }
+
     // The contract lives on a DVM volume, so reading it is a storage round
     // trip - measured at 104 ms, which the broker loop paid in full while every
     // console caller waited for the pass to end. Ask the worker and come back
@@ -265,6 +271,16 @@ fn request_qualification_contract(
 }
 
 fn defer_qualification_catalog_retry(state: &mut BrokerState, errno: i32) -> bool {
+    if errno == libc::EAGAIN && super::volume_ready::confirmed_not_ready() {
+        // The volume went away under the read: wait for its ready edge, which
+        // is not a failure to back off from.
+        state.qualification_catalog_retry_after = None;
+        if state.qualification_catalog_last_error != Some(errno) {
+            debug_line("runtimed: qualification catalog waits for the boot volume");
+            state.qualification_catalog_last_error = Some(errno);
+        }
+        return false;
+    }
     state.qualification_catalog_failures = state.qualification_catalog_failures.saturating_add(1);
     state.qualification_catalog_retry_after = Some(
         Instant::now() + qualification_catalog_retry_backoff(state.qualification_catalog_failures),

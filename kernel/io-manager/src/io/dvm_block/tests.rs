@@ -80,6 +80,30 @@ fn test_state() -> (alloc::vec::Vec<u64>, alloc::vec::Vec<u32>, DvmBlockState) {
 }
 
 #[test]
+fn readiness_predicate_ignores_completion_and_reports_ready_and_revoke() {
+    let (_aperture, _registers, mut state) = test_state();
+    assert_eq!(readiness_changed_for_state(&mut state, 0), Ok(true));
+    assert_eq!(readiness_changed_for_state(&mut state, 7), Ok(false));
+    // A completion interrupt is only a wake hint, not a readiness change.
+    // SAFETY: test_state supplies an aligned, live aperture.
+    unsafe { AtomicU64::from_ptr(state.base.add(COMPLETION_PRODUCER_OFFSET).cast()).store(1, Ordering::Release) };
+    assert_eq!(readiness_changed_for_state(&mut state, 7), Ok(false));
+    state.revoke(DvmBlockRevokeReason::TestManual);
+    assert_eq!(readiness_changed_for_state(&mut state, 7), Ok(true));
+}
+
+#[test]
+fn readiness_predicate_waits_for_signed_installed_peer() {
+    let (_aperture, _registers, mut state) = test_state();
+    state.ready_observed = false;
+    fetch_and_u32(state.base, FLAGS_OFFSET, !DVM_BLOCK_FLAG_DVM_READY, Ordering::AcqRel);
+    assert_eq!(readiness_changed_for_state(&mut state, 0), Ok(false));
+    // SAFETY: test_state supplies an aligned, live aperture.
+    unsafe { AtomicU32::from_ptr(state.base.add(FLAGS_OFFSET).cast()).fetch_or(DVM_BLOCK_FLAG_DVM_READY, Ordering::AcqRel) };
+    assert_eq!(readiness_changed_for_state(&mut state, 0), Ok(true));
+}
+
+#[test]
 fn revoked_transport_accepts_only_a_signed_newer_epoch() {
     let (mut aperture, _registers, mut state) = test_state();
     let key = SigningKey::from_bytes(&[0x42; 32]);
@@ -660,10 +684,16 @@ fn drained_uncollected_completion_keeps_wait_ready_until_finished() {
     // until `t0` is collected and finished.
     assert_eq!(state.poll_ready(t1, 4096), Ok(DvmBlockPoll::Pending));
     assert!(state.completion_or_fault_pending());
+    assert_eq!(state.ticket_pending(t0), Ok(false));
+    assert_eq!(state.ticket_pending(t1), Ok(true));
+    assert_eq!(state.ticket_pending(DvmBlockTicket { request_id: t0.request_id + 100, ..t0 }), Err(DvmBlockError::Revoked));
 
     let mut buf = vec![0_u8; 4096];
     assert_eq!(state.poll(t0, &mut buf), Ok(DvmBlockPoll::Completed(4096)));
     assert!(buf.iter().all(|&b| b == 0x5a));
     state.finish(t0).expect("finish first read");
+    assert_eq!(state.ticket_pending(t0), Err(DvmBlockError::Revoked));
     assert!(!state.completion_or_fault_pending());
+    state.cancel(t1).expect("cancel second read");
+    assert_eq!(state.ticket_pending(t1), Err(DvmBlockError::Cancelled));
 }

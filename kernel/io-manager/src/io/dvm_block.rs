@@ -620,6 +620,23 @@ impl DvmBlockState {
         }
     }
 
+    // Observe without consuming the collect right, including completions drained
+    // by a different waiter. All three ticket fields protect against slot reuse.
+    fn ticket_pending(&mut self, ticket: DvmBlockTicket) -> Result<bool, DvmBlockError> {
+        if ticket.generation != self.geometry.generation || ticket.data_slot >= DVM_BLOCK_QUEUE_DEPTH {
+            return Err(DvmBlockError::Revoked);
+        }
+        self.drain_completions()?;
+        let pending = self.pending[ticket.data_slot as usize].ok_or(DvmBlockError::Revoked)?;
+        if pending.request.request_id != ticket.request_id {
+            return Err(DvmBlockError::Revoked);
+        }
+        if pending.cancelled {
+            return Err(DvmBlockError::Cancelled);
+        }
+        Ok(pending.completion.is_none())
+    }
+
     fn poll_ready(
         &mut self,
         ticket: DvmBlockTicket,
@@ -1142,11 +1159,17 @@ pub(crate) fn submit_read(expected_generation: u64, sector: u64, data_len: u32) 
     if !try_install() {
         return Err(DvmBlockError::Unavailable);
     }
-    STATE
+    let result = STATE
         .lock()
         .as_mut()
         .ok_or(DvmBlockError::Unavailable)?
-        .submit(expected_generation, DvmBlockOperation::Read, sector, &[], data_len, false)
+        .submit(expected_generation, DvmBlockOperation::Read, sector, &[], data_len, false);
+    if result.is_ok() {
+        // Pending read custody is now visible. A pump awaiting an older set
+        // needs to re-snapshot even if this request's completion IRQ is late.
+        wake_waiters();
+    }
+    result
 }
 
 pub(crate) fn info() -> Result<DvmBlockInfo, DvmBlockError> {
@@ -1164,6 +1187,26 @@ pub(crate) fn info() -> Result<DvmBlockInfo, DvmBlockError> {
         features: header.features,
         read_only: header.flags & driver_domain_protocol::DVM_BLOCK_FLAG_READ_ONLY != 0,
     })
+}
+
+/// Compare only transport readiness, never completion cursors. An absent or
+/// unsigned aperture has no IRQ producer and must not be parked on.
+pub(crate) fn readiness_changed(expected: u64) -> Result<bool, DvmBlockError> {
+    if !try_install() {
+        return if expected == 0 { Err(DvmBlockError::Unavailable) } else { Ok(true) };
+    }
+    let mut guard = STATE.lock();
+    let state = guard.as_mut().ok_or(DvmBlockError::Unavailable)?;
+    readiness_changed_for_state(state, expected)
+}
+
+fn readiness_changed_for_state(state: &mut DvmBlockState, expected: u64) -> Result<bool, DvmBlockError> {
+    match state.current_header() {
+        Ok(header) => Ok(header.generation != expected),
+        Err(DvmBlockError::Busy) => Ok(expected != 0),
+        Err(DvmBlockError::Revoked) if expected != 0 => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn submit_write(
@@ -1214,19 +1257,40 @@ pub(crate) fn poll(ticket: DvmBlockTicket, out: &mut [u8]) -> Result<DvmBlockPol
 }
 
 pub(crate) fn cancel(ticket: DvmBlockTicket) -> Result<(), DvmBlockError> {
-    STATE
+    let result = STATE
         .lock()
         .as_mut()
         .ok_or(DvmBlockError::Unavailable)?
-        .cancel(ticket)
+        .cancel(ticket);
+    if result.is_ok() {
+        wake_waiters();
+    }
+    result
+}
+
+pub(crate) fn newer_read_pending(generation: u64, last: u64) -> bool {
+    STATE.lock().as_ref().is_some_and(|state| {
+        state.geometry.generation == generation && state.pending.iter().flatten().any(|entry| {
+            !entry.cancelled && entry.request.operation == DvmBlockOperation::Read
+                && entry.request.request_id > last
+        })
+    })
+}
+
+pub(crate) fn ticket_pending(ticket: DvmBlockTicket) -> Result<bool, DvmBlockError> {
+    STATE.lock().as_mut().ok_or(DvmBlockError::Unavailable)?.ticket_pending(ticket)
 }
 
 pub(crate) fn finish(ticket: DvmBlockTicket) -> Result<(), DvmBlockError> {
-    STATE
+    let result = STATE
         .lock()
         .as_mut()
         .ok_or(DvmBlockError::Unavailable)?
-        .finish(ticket)
+        .finish(ticket);
+    if result.is_ok() {
+        wake_waiters();
+    }
+    result
 }
 
 pub(crate) fn completion_or_fault_pending() -> bool {

@@ -78,10 +78,9 @@ pub(super) fn validate_runtime_request(request: &RuntimeRequest) -> Result<(), i
     {
         return Err(libc::EINVAL);
     }
-    // `wait_ms` is meaningful only where the server may park the reply. Every
-    // other op must still send zero, so the field cannot quietly acquire a
-    // second meaning on a path that never reads it.
-    if request.op != OP_WATCH_RUNNING_PROGRAMS && request.wait_ms != 0 {
+    // A parked transaction query cannot create or renew a mutation.
+    let parked_query = is_mutation && request.flags == runtime_control::protocol::REQUEST_FLAG_QUERY;
+    if !parked_query && request.op != OP_WATCH_RUNNING_PROGRAMS && request.wait_ms != 0 {
         return Err(libc::EINVAL);
     }
     let text_len = usize::try_from(request.text_len).map_err(|_| libc::EINVAL)?;

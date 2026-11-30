@@ -796,7 +796,7 @@ mod tests {
         assert!(spawn.contains("&request.application_request"));
         let main = include_str!("main.rs");
         let serve = main.split_once("fn serve(").unwrap().1;
-        assert!(serve.contains("if handled.application_job.is_none()"));
+        assert!(serve.contains("handled.application_job.is_none()"));
         let failure = serve.split_once("if reply < 0 {").unwrap().1;
         assert!(failure.contains("applications.abort(handle"));
         let request = main.split_once("fn handle_request(").unwrap().1;

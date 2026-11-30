@@ -242,6 +242,22 @@ pub fn begin(
     Ok(sequence)
 }
 
+/// Observe the exact mailbox transaction without consuming its response.
+pub fn pending(sequence: u64) -> Result<bool, AppBufferTransportError> {
+    service_gpu_epoch_reset();
+    if INSTALLED.load(Ordering::Acquire) { drain_dvm_control(); }
+    let mailbox = MAILBOX.lock();
+    let pending = mailbox.pending.as_ref().ok_or(AppBufferTransportError::Stale)?;
+    if pending.sequence != sequence { return Err(AppBufferTransportError::Stale); }
+    if TRANSPORT_REVOKED.load(Ordering::Acquire) || !GUI_DVM_PEER_READY.load(Ordering::Acquire) {
+        return Err(AppBufferTransportError::Unavailable);
+    }
+    if GPU_CONTEXT_EPOCH.load(Ordering::Acquire) != pending.context_epoch {
+        return Err(AppBufferTransportError::Stale);
+    }
+    Ok(read_u64(DVM_APP_BUFFER_RESPONSE_SEQUENCE_OFFSET) != sequence)
+}
+
 /// A missing, stale or failed response never manufactures provider retirement.
 /// The retained capability cannot disappear while a response is outstanding.
 pub fn take(sequence: u64) -> Result<Option<BufferCapability>, AppBufferTransportError> {

@@ -305,6 +305,16 @@ pub fn allow_notify_service(
 }
 
 /// The services whose owner may notify `endpoint`; zero for a dead handle.
+/// Whether `endpoint` is a live endpoint owned by exactly `process_id`. A stale
+/// or recycled handle is false (the slot generation is part of the handle).
+pub fn is_owned_by_process(endpoint: KernelEndpointHandle, process_id: u64) -> bool {
+    ENDPOINTS
+        .with(endpoint.raw(), |object| {
+            object.owner == Some(EndpointOwner::Process(process_id))
+        })
+        .unwrap_or(false)
+}
+
 pub fn notify_services(endpoint: KernelEndpointHandle) -> u64 {
     ENDPOINTS
         .with(endpoint.raw(), |object| object.notify_services)

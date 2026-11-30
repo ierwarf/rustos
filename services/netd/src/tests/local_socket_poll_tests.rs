@@ -333,7 +333,8 @@ fn expired_authenticated_provider_request_issues_no_status_query_or_publication_
             },
             || 100,
             || Some(AUTHENTICATED_CONTROL_WAIT),
-            |_| sleeps.set(sleeps.get() + 1),
+            || 0,
+            |_, _| sleeps.set(sleeps.get() + 1),
         ),
         Err(libc::ETIMEDOUT)
     );
@@ -368,7 +369,8 @@ fn provider_activation_crossing_the_request_end_is_not_a_publication_permit() {
                 }
             },
             || Some(AUTHENTICATED_CONTROL_WAIT),
-            |_| sleeps.set(sleeps.get() + 1),
+            || 0,
+            |_, _| sleeps.set(sleeps.get() + 1),
         ),
         Err(libc::ETIMEDOUT)
     );
@@ -399,7 +401,8 @@ fn authenticated_provider_sleep_uses_the_same_request_end() {
             },
             || 1_000_000,
             || Some(AUTHENTICATED_CONTROL_WAIT),
-            |duration| sleep_for.set(duration),
+            || 0,
+            |_, duration| sleep_for.set(duration),
         ),
         Ok(())
     );
@@ -487,4 +490,32 @@ fn poll_batch_rejects_malformed_payloads() {
     let mut reserved = poll_batch_request(&[(5, 1)]);
     reserved.payload[12] = 1;
     assert_eq!(handle_poll_batch(&reserved, &mut response), libc::EINVAL);
+}
+
+#[test]
+fn authenticated_provider_transition_between_snapshot_and_wait_is_latched() {
+    let request = NetdIpcRequest { deadline_ns: 10_000, ..NetdIpcRequest::default() };
+    let epoch = std::cell::Cell::new(0_u64);
+    let queries = std::cell::Cell::new(0_u8);
+    let waited = std::cell::Cell::new(false);
+    assert_eq!(await_authenticated_packet_provider_with(
+        &request,
+        || {
+            let turn = queries.get();
+            queries.set(turn + 1);
+            if turn == 0 {
+                // Publication races with enrollment, after the snapshot.
+                epoch.set(1);
+                Ok(PacketProviderState::AwaitingAuthenticatedControl)
+            } else {
+                Ok(PacketProviderState::Active)
+            }
+        },
+        || 1,
+        || Some(AUTHENTICATED_CONTROL_WAIT),
+        || epoch.get(),
+        |seen, _| { assert_ne!(seen, epoch.get()); waited.set(true); },
+    ), Ok(()));
+    assert!(waited.get());
+    assert_eq!(queries.get(), 2);
 }

@@ -856,6 +856,10 @@ pub fn is_user_process_exiting(process_id: u64) -> bool {
     process_table::is_process_exiting(process_id).unwrap_or(true)
 }
 
+pub fn process_generation_by_pid(process_id: u64) -> Option<u32> {
+    process_table::process_generation_by_pid(process_id)
+}
+
 pub fn parent_process_id_of(process_id: u64) -> Option<u64> {
     process_table::parent_process_id_of(process_id)
 }

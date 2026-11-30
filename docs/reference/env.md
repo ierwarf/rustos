@@ -26,6 +26,10 @@
 | `RUSTOS_GRUB_SBAT` | empty | Optional SBAT metadata file passed to `grub-mkstandalone`. |
 | `RUSTOS_GRUB_MODULES` | secure boot module set | Optional GRUB module list override. |
 | `BUILD_DIR` | `build` | Build output root. |
+| `RUSTOS_AUTO_RECLAIM` | enabled | `0` turns off the reclaim pass that artifact-producing xtask commands run when they finish. |
+| `RUSTOS_RECLAIM_TTL_DAYS` | `2` (lanes `3`) | Idle days before a lane target, incremental session, KVM image or unregistered `build/` entry is reclaimed. |
+| `RUSTOS_RECLAIM_BUDGET_GB` | `40` | Ceiling for reclaimable bytes left after the age pass; oldest work idle over a day goes first. |
+| `RUSTOS_RECLAIM_FREE_FLOOR_GB` | `30` | Free space the reclaim pass restores when the disk falls below it. |
 | `IMAGE_DIR` | `build/image` | Staged image root. |
 | `OVMF_PATH` | `vendor/firmware/ovmf/OVMF.fd` | Firmware image. |
 | `RUSTOS_UI_BOOT_TRACE` | disabled | Enable uiserver local boot trace. |
@@ -63,6 +67,10 @@ changes the host hypervisor configuration; dry-run does not admit devices.
 | `RUSTOS_GRUB_SBAT` | empty | `grub-mkstandalone`에 넘길 optional SBAT metadata file |
 | `RUSTOS_GRUB_MODULES` | secure boot module set | optional GRUB module list override |
 | `BUILD_DIR` | `build` | build output root |
+| `RUSTOS_AUTO_RECLAIM` | enabled | `0` turns off the reclaim pass that artifact-producing xtask commands run when they finish. |
+| `RUSTOS_RECLAIM_TTL_DAYS` | `2` (lanes `3`) | Idle days before a lane target, incremental session, KVM image or unregistered `build/` entry is reclaimed. |
+| `RUSTOS_RECLAIM_BUDGET_GB` | `40` | Ceiling for reclaimable bytes left after the age pass; oldest work idle over a day goes first. |
+| `RUSTOS_RECLAIM_FREE_FLOOR_GB` | `30` | Free space the reclaim pass restores when the disk falls below it. |
 | `IMAGE_DIR` | `build/image` | staged image root |
 | `OVMF_PATH` | `vendor/firmware/ovmf/OVMF.fd` | firmware image |
 | `RUSTOS_UI_BOOT_TRACE` | disabled | uiserver local boot trace 활성화 |

@@ -15,13 +15,13 @@
 //!   [`SLOW_EXECUTORS`] bounds running ones; a SLOW request that finds the
 //!   queue full is answered at once with `NotAccepted` (no side effect).
 //! - **Forbidden:** parking a receiver on another request's precondition
-//!   (`NotAccepted` + caller retry instead), replying twice to one capability,
+//!   (bounded detached requests wait for the fork owner instead), replying twice to one capability,
 //!   and growing a class without a named limit.
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rustos_svc_runtime::admission::{ClassLimit, Permit};
 use rustos_user_abi::syscall::{
-    procd_op_is_slow, PROCD_NOT_ACCEPTED_INHERIT_PENDING, PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL,
+    procd_op_is_slow, PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL,
 };
 use spin::Mutex;
 
@@ -113,17 +113,6 @@ impl<J, const N: usize> SlowQueue<J, N> {
     }
 }
 
-/// The fork-inheritance gate: a request whose parent is mid-fork must not run
-/// before the child's policy is inherited, but must never park a receiver.
-pub fn inherit_gate(parent_is_forking: bool) -> Result<(), u16> {
-    if parent_is_forking {
-        STATS.inherit_pending.fetch_add(1, Ordering::Relaxed);
-        Err(PROCD_NOT_ACCEPTED_INHERIT_PENDING)
-    } else {
-        Ok(())
-    }
-}
-
 /// Records and names the refusal of a SLOW request at a full queue.
 pub fn slow_queue_full() -> u16 {
     STATS.refused_slow.fetch_add(1, Ordering::Relaxed);
@@ -135,7 +124,7 @@ pub fn slow_queue_full() -> u16 {
 pub struct Stats {
     /// SLOW requests refused because the queue was full.
     pub refused_slow: AtomicU64,
-    /// Requests refused because their parent was mid-fork.
+    /// Requests parked because their parent was mid-fork.
     pub inherit_pending: AtomicU64,
     /// Jobs dropped because the caller's budget ended before an executor
     /// started them.
@@ -230,22 +219,16 @@ mod tests {
     }
 
     #[test]
-    fn a_full_slow_queue_does_not_affect_short_classification_or_the_gate() {
+    fn a_full_slow_queue_does_not_affect_short_classification() {
         let queue = leaked_queue();
         while queue.try_push(0).is_ok() {}
         // SHORT requests never touch the queue.
         for op in SHORT_OPS {
             assert_eq!(classify(op), WorkClass::Short);
         }
-        assert_eq!(inherit_gate(false), Ok(()));
         let before = STATS.refused_slow.load(Ordering::Relaxed);
         assert_eq!(slow_queue_full(), PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL);
         assert_eq!(STATS.refused_slow.load(Ordering::Relaxed), before + 1);
     }
 
-    #[test]
-    fn child_before_inheritance_is_refused_then_admitted_when_inheritance_completes() {
-        assert_eq!(inherit_gate(true), Err(PROCD_NOT_ACCEPTED_INHERIT_PENDING));
-        assert_eq!(inherit_gate(false), Ok(()));
-    }
 }

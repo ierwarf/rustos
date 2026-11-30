@@ -111,6 +111,55 @@ pub fn lookup_service_endpoint(service_id: u64) -> i64 {
     unsafe { syscall1(SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, service_id) }
 }
 
+/// Block in the kernel until some process publishes `service_id`, then return
+/// its endpoint (granted to the caller), or `-ETIMEDOUT` after `timeout_ms`.
+/// Registration ends the wait; nothing here polls the registry.
+#[inline]
+pub fn wait_any_service_endpoint(service_id: u64, timeout_ms: u64) -> i64 {
+    let args = rustos_user_abi::syscall::RustosIpcWaitServiceEndpointArgs {
+        abi_version: rustos_user_abi::syscall::IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION,
+        flags: rustos_user_abi::syscall::IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER,
+        service_id,
+        expected_pid: 0,
+        timeout_ms,
+        ..rustos_user_abi::syscall::RustosIpcWaitServiceEndpointArgs::default()
+    };
+    unsafe {
+        syscall1(
+            rustos_user_abi::syscall::SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT,
+            (&args as *const rustos_user_abi::syscall::RustosIpcWaitServiceEndpointArgs) as u64,
+        )
+    }
+}
+
+/// Park on a notify-only endpoint until it is notified or `timeout_ms` passes.
+/// The kernel reports both as `EAGAIN` and the latch is consumed either way, so
+/// the result is not interpreted: the caller re-reads the state it waits on.
+#[inline]
+pub fn park_on_notify(endpoint: u64, timeout_ms: u64) {
+    let mut unused = 0_u8;
+    let mut reply_cap = 0_u64;
+    let mut sender_pid = 0_u64;
+    let mut sender_tid = 0_u64;
+    let args = rustos_user_abi::syscall::IpcRecvWithSenderArgs {
+        endpoint,
+        request_capacity: 1,
+        request_ptr: (&mut unused as *mut u8) as u64,
+        reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
+        sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
+        sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
+    };
+    // SAFETY: the argument block and its outputs are private locals that
+    // outlive the bounded receive.
+    let _ = unsafe {
+        syscall2(
+            rustos_user_abi::syscall::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
+            (&args as *const rustos_user_abi::syscall::IpcRecvWithSenderArgs) as u64,
+            timeout_ms,
+        )
+    };
+}
+
 /// Prove that a kernel-stamped sender PID currently owns `service_id`.
 ///
 /// This is the only accepted shortcut for a delegated service-to-service
@@ -251,6 +300,14 @@ pub unsafe fn recv_with_sender(
 // SAFETY: callers own the live output buffers described by this raw ABI block.
 pub unsafe fn recv_with_handles_and_sender(args: &IpcRecvWithHandlesAndSenderArgs) -> i64 {
     syscall1(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER, args as *const _ as u64)
+}
+
+/// Bounded form of the authenticated handle receive. Expiry returns -EAGAIN.
+///
+/// # Safety
+/// The same output lifetime and disjointness requirements as `recv_with_handles_and_sender` apply.
+pub unsafe fn recv_with_handles_and_sender_bounded(args: &IpcRecvWithHandlesAndSenderArgs, timeout_ms: u64) -> i64 {
+    syscall2(rustos_user_abi::syscall::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED, args as *const _ as u64, timeout_ms)
 }
 
 /// Commit a byte reply, then receive bytes, descriptors and stamped sender.
@@ -573,11 +630,27 @@ pub fn debug_bytes(bytes: &[u8]) {
                 remaining.len() as u64,
             )
         },
-        || unsafe {
-            syscall0(crate::syscall::SYS_SCHED_YIELD);
+        {
+            // The sink drains at serial speed, so a bare yield returns before
+            // any space exists and the line (often an acceptance marker) is
+            // lost. Yield a few times for the common short stall, then sleep.
+            let mut attempts = 0_u32;
+            move || {
+                attempts += 1;
+                if attempts <= DEBUG_YIELD_ATTEMPTS {
+                    unsafe {
+                        syscall0(crate::syscall::SYS_SCHED_YIELD);
+                    }
+                } else {
+                    crate::syscall::sleep_millis(1);
+                }
+            }
         },
     );
 }
+
+/// Yields before a refused diagnostic write starts sleeping 1 ms per retry.
+const DEBUG_YIELD_ATTEMPTS: u32 = 4;
 
 fn write_debug_bytes_with(
     bytes: &[u8],
@@ -596,7 +669,7 @@ fn write_debug_bytes_with(
             break;
         }
         if written != bytes.len() {
-            // timing(backoff): the kernel console buffer was full (EAGAIN) and publishes no space notification; at most 64 yields per diagnostic line, then the bytes are counted as abandoned
+            // timing(backoff): the kernel console buffer was full (EAGAIN) and publishes no space notification; at most 64 retries per diagnostic line (4 yields, then 1 ms sleeps, about 60 ms), then the bytes are counted as abandoned
             yield_now();
         }
     }

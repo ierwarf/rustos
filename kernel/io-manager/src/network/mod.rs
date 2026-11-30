@@ -12,6 +12,16 @@ pub enum PacketTransportStatus {
     Active = rustos_user_abi::syscall::NET_BROKER_PACKET_STATUS_ACTIVE,
 }
 
+/// How the attached transport signals receive progress.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum PacketReceiveMode {
+    /// Valid single-vector MSI-X and doorbell registers: `wait_receive` parks.
+    Doorbell = rustos_user_abi::syscall::NET_BROKER_PACKET_RX_MODE_DOORBELL,
+    /// Mapped ring without a receive interrupt: the consumer must poll the ring.
+    PollingOnly = rustos_user_abi::syscall::NET_BROKER_PACKET_RX_MODE_POLLING_ONLY,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketError {
     Unsupported,
@@ -25,6 +35,10 @@ pub enum PacketError {
 
 pub fn transport_status(authorize: impl FnOnce() -> bool) -> Result<PacketTransportStatus, PacketError> {
     crate::io::dvm_network::transport_status(authorize)
+}
+
+pub fn receive_mode(authorize: impl FnOnce() -> bool) -> Result<PacketReceiveMode, PacketError> {
+    crate::io::dvm_network::receive_mode(authorize)
 }
 
 pub fn transmit_frame(frame: &[u8], authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {

@@ -98,7 +98,6 @@ mod tests {
         }
         assert_eq!(performance::UI_FRAME_MAX_SYNCHRONOUS_POLICY_IPC, 0);
         assert_eq!(performance::IPC_CONTROL_DRAIN_BUDGET, 32);
-        assert_eq!(performance::ROOTD_SUPERVISOR_IDLE_POLL_MS, 10);
         assert_eq!(performance::SERVICE_LOOKUP_MAX_IPC_WITH_EXACT_GRANT, 0);
         assert_eq!(
             performance::SERVICE_ENDPOINT_STABLE_LOOKUP_MAX_LOCK_ACQUISITIONS,
@@ -167,7 +166,7 @@ mod tests {
         assert_eq!(syscall::JOB_ABI_VERSION, 4);
         assert_eq!(syscall::JOB_BOOTSTRAP_ROOT_FD, 3);
         assert_eq!(size_of::<syscall::RootdMemoryCensusEntry>(), 48);
-        assert_eq!(size_of::<syscall::RustosRootdMemoryBrokerArgs>(), 48 + 32 * 48);
+        assert_eq!(size_of::<syscall::RustosRootdMemoryBrokerArgs>(), 64 + 32 * 48);
         assert_eq!(
             syscall::SYS_RUSTOS_SCHEDULING_CONTEXT_GRANT_BROKER,
             0x5255_004d
@@ -246,6 +245,7 @@ mod tests {
         assert_eq!(syscall::BLOCK_BROKER_ABI_VERSION, 4);
         assert_eq!(syscall::BLOCK_BROKER_OP_DVM_INFO, 1);
         assert_eq!(syscall::BLOCK_BROKER_OP_DVM_WAIT, 7);
+        assert_eq!(syscall::BLOCK_BROKER_OP_DVM_WAIT_TICKET, 8);
         assert_eq!(size_of::<syscall::RustosBlockBrokerArgs>(), 96);
         assert_eq!(size_of::<syscall::EarlySystemBrokerArgs>(), 144);
         assert_eq!(syscall::INPUTD_IPC_OP_DRAIN_INGEST, 4);
@@ -292,6 +292,8 @@ mod tests {
         assert_eq!(syscall::COMMERCIAL_MAX_LOADERD_OP_AUXV_PLAN, 7);
         assert_eq!(syscall::COMMERCIAL_MAX_SYSCALLD_OP_COLD_SYSCALL_OFFLOAD, 7);
         assert_eq!(syscall::COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY, 6);
+        assert_eq!(syscall::COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH, 7);
+        assert_eq!(syscall::COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH, 14);
         assert_eq!(syscall::COMMERCIAL_MAX_DEVMGRD_OP_DEVICE_OPEN, 2);
         assert_eq!(syscall::COMMERCIAL_MAX_INPUTD_OP_INPUT_READER, 2);
         assert_eq!(syscall::COMMERCIAL_MAX_NETD_OP_PACKET_LEASE, 5);

@@ -21,12 +21,12 @@ use rustos_user_abi::syscall::{
 };
 use super::{call_rootd_supervisor_with_payload, boot_line};
 
-// timing(reconcile): rootd publishes no update-state change event toward initd, so
-// the staged-update transaction is re-read every 250 ms (rotating over the
-// children); same rootd change watch as the lease reconciliation in `main`.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+// timing(backoff): retry spacing after a failed `UPDATE_INSPECT` or SEAL. A change of update state is NOT discovered by this timer: rootd's supervision watch (`supervision_watch.rs`) snapshots every service's update inspection, notifies initd's latched endpoint on any difference, and `drive` then runs with `changed`; the audit below is only a liveness bound.
+const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+// timing(hardware): the KVM release-stage probe waits for a bundle file that the harness places on a late-mounting volume; the volume publishes no mount event
+const RELEASE_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 /// `UPDATE_INSPECT` is a read-only, idempotent policy query repeated every
-/// `POLL_INTERVAL`; a missed reply is retried on the next turn. It therefore
+/// `RETRY_INTERVAL` after a failure; a missed reply is retried on the next turn. It therefore
 /// spends the interactive-control class, never more (an owner may be shorter
 /// than a class limit, not longer).
 const UPDATE_CALL_TIMEOUT_MS: u64 = rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
@@ -97,8 +97,8 @@ impl UpdateSnapshot {
 
 #[derive(Default)]
 pub(super) struct UpdateReconciler {
-    cursor: usize,
-    next_poll: Option<Instant>,
+    next_audit_or_retry: Option<Instant>,
+    next_probe: Option<Instant>,
     snapshots: BTreeMap<u64, UpdateSnapshot>,
     /// Once rollback is demanded, launch remains blocked across transient
     /// query failures and even a rootd restart until a reconciled, signed
@@ -131,26 +131,36 @@ impl UpdateReconciler {
         !IMAGE_VOLUME_IS_IMMUTABLE && self.blocked.contains_key(&service)
     }
 
-    /// When the next `poll` has work, if one is scheduled.
+    /// Owned release-probe/failure retry, or the subscription audit.
     pub(super) fn next_due(&self) -> Option<Instant> {
-        self.next_poll
+        self.next_audit_or_retry.into_iter().chain(self.next_probe).min()
     }
 
-    pub(super) fn poll(&mut self, now: Instant, parent_deadline: Option<Instant>) {
-        if self.next_poll.is_some_and(|due| now < due) {
+    pub(super) fn drive(&mut self, now: Instant, changed: bool, parent_deadline: Option<Instant>) {
+        if option_env!("RUSTOS_INITD_RELEASE_PROBE") == Some("1")
+            && !self.probe_done && self.next_probe.is_none_or(|due| now >= due)
+        {
+            self.release_probe(parent_deadline);
+            self.next_probe = (!self.probe_done && (self.probe_result.is_some()
+                || self.probe_polls < RELEASE_PROBE_MAX_POLLS)).then_some(now + RELEASE_PROBE_INTERVAL);
+        }
+        if !changed && self.next_audit_or_retry.is_some_and(|due| now < due) {
             return;
         }
-        self.next_poll = Some(now + POLL_INTERVAL);
-        let children = service_catalog::SERVICES
-            .iter()
-            .filter(|node| node.parent_id == IPC_SERVICE_INITD)
-            .collect::<Vec<_>>();
-        if children.is_empty() {
-            return;
+        let mut retry = false;
+        for service in service_catalog::SERVICES.iter()
+            .filter(|node| node.parent_id == IPC_SERVICE_INITD).map(|node| node.id)
+        {
+            retry |= !self.reconcile(service, parent_deadline);
         }
-        self.release_probe(parent_deadline);
-        let service = children[self.cursor % children.len()].id;
-        self.cursor = self.cursor.wrapping_add(1);
+        self.next_audit_or_retry = Some(Instant::now() + if retry {
+            RETRY_INTERVAL
+        } else {
+            super::supervision_watch::AUDIT_INTERVAL
+        });
+    }
+
+    fn reconcile(&mut self, service: u64, parent_deadline: Option<Instant>) -> bool {
         match self.fetch(service, parent_deadline) {
             Ok(snapshot) => {
                 if snapshot.phase == UpdatePhase::RollbackRequired {
@@ -161,6 +171,7 @@ impl UpdateReconciler {
                         ));
                     }
                 }
+                let mut sealed = true;
                 if snapshot.phase == UpdatePhase::RolledBack {
                     // Rootd saw three pulses from a fresh restored incarnation.
                     // Retire the transaction by naming it exactly; only a
@@ -171,7 +182,8 @@ impl UpdateReconciler {
                         digest: snapshot.digest,
                         trial_deadline_ns: snapshot.deadline_ns,
                     };
-                    if super::update_control::seal_rolled_back(approval, parent_deadline).is_ok() {
+                    sealed = super::update_control::seal_rolled_back(approval, parent_deadline).is_ok();
+                    if sealed {
                         self.blocked.remove(&service);
                         boot_line(&format!(
                             "initd: update rollback COMPLETE service={} epoch={} (restored incarnation healthy)",
@@ -182,6 +194,7 @@ impl UpdateReconciler {
                 // Never remove a sticky rollback block on EMPTY, since the
                 // image custody is an external side effect we cannot prove.
                 self.snapshots.insert(service, snapshot);
+                sealed
             }
             Err(errno) => {
                 // Don't infer service health, upgrade completion or restored
@@ -192,6 +205,7 @@ impl UpdateReconciler {
                         service, errno
                     ));
                 }
+                false
             }
         }
     }
@@ -286,6 +300,26 @@ impl UpdateReconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_state_is_reread_on_a_watch_change_not_on_a_timer() {
+        let now = Instant::now();
+        let audit = now + super::super::supervision_watch::AUDIT_INTERVAL;
+        let mut reconciler = UpdateReconciler::default();
+        reconciler.next_audit_or_retry = Some(audit);
+        // Quiet watch, audit not due: even a long idle stretch reads nothing
+        // and re-arms nothing.
+        for tick in [1_u64, 250, 1_000, 4_999] {
+            reconciler.drive(now + Duration::from_millis(tick), false, None);
+            assert_eq!(reconciler.next_audit_or_retry, Some(audit));
+        }
+        assert_eq!(reconciler.next_due(), Some(audit));
+        // The reconcile cadence is gone: nothing but retry and the probe keep
+        // a 250 ms interval, and neither is a discovery timer.
+        let source = include_str!("update_supervisor.rs");
+        assert!(!source.contains(concat!("timing(", "reconcile)")));
+        assert!(!source.contains(concat!("const POLL_", "INTERVAL")));
+    }
 
     #[test]
     fn pending_probe_does_not_block_or_submit_another_and_unknown_is_retained() {

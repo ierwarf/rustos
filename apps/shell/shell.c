@@ -5,28 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
+#include "../common/rustos_debug.h"
 
 static void debug_line(const char *message) {
     size_t len = strlen(message);
     if (len != 0) {
-        long ignored;
-        __asm__ volatile(
-            "syscall"
-            : "=a"(ignored)
-            : "a"(SYS_RUSTOS_DEBUG_PRINT), "D"(message), "S"(len)
-            : "rcx", "r11", "memory");
+        (void)rustos_debug_write(message, len);
     }
-    {
-        static const char newline = '\n';
-        long ignored;
-        __asm__ volatile(
-            "syscall"
-            : "=a"(ignored)
-            : "a"(SYS_RUSTOS_DEBUG_PRINT), "D"(&newline), "S"(1UL)
-            : "rcx", "r11", "memory");
-    }
+    (void)rustos_debug_write("\n", 1UL);
 }
 
 static void print_prompt(void) {

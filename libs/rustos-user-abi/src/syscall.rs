@@ -14,6 +14,7 @@ mod file_lock;
 mod library_object;
 mod scheduling_context;
 pub mod smp_qualification;
+pub mod proc_exit_watch;
 mod vfs_executable_snapshot;
 mod vfs_shared_backing;
 pub use activation_batch::*;
@@ -32,6 +33,7 @@ pub use file_lock::*;
 pub use library_object::*;
 pub use scheduling_context::*;
 pub use smp_qualification::*;
+pub use proc_exit_watch::*;
 pub use vfs_executable_snapshot::*;
 pub use vfs_shared_backing::*;
 pub const SYS_RUSTOS_DEBUG_PRINT: u64 = 0x5255_0001;
@@ -129,6 +131,17 @@ pub const APP_BUFFER_BROKER_BEGIN: u32 = 1;
 pub const APP_BUFFER_BROKER_TAKE: u32 = 2;
 pub const APP_BUFFER_BROKER_CANCEL: u32 = 3;
 pub const APP_BUFFER_BROKER_REAP: u32 = 4;
+/// Non-consuming bounded wait for an exact BEGIN sequence or its retirement.
+pub const APP_BUFFER_BROKER_WAIT: u32 = 5;
+/// Non-consuming bounded wait (`timeout_ms` 1..=2500, `sequence` 0) for the
+/// provider response of the retirement REAP/CANCEL left in custody.
+pub const APP_BUFFER_BROKER_WAIT_RETIRE: u32 = 6;
+/// Returns the kernel teardown epoch (non-negative); takes no other field.
+pub const APP_BUFFER_BROKER_TEARDOWN_EPOCH: u32 = 7;
+/// Parks until the teardown epoch differs from `sequence` (an epoch value from
+/// `TEARDOWN_EPOCH`). `timeout_ms` 0 is unbounded, otherwise 1..=2500 and a
+/// timeout reports `ETIMEDOUT`. One waiter at a time (`EBUSY` otherwise).
+pub const APP_BUFFER_BROKER_WAIT_TEARDOWN: u32 = 8;
 /// `st_rdev` of a genuine app DMA-BUF handle (major 0x5250, minor 0x44).
 pub const APP_BUFFER_STAT_RDEV: u64 = (0x5250 << 8) | 0x44;
 pub const APP_BUFFER_IPC_VERSION: u32 = 1;
@@ -271,6 +284,9 @@ pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY: u64 = 0x5255_0069;
 /// It lets a provider end a client's bounded receive early and nothing else:
 /// no data, no reply, no authority to call or to read.
 pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW: u64 = 0x5255_006a;
+/// Wait for a display control notification newer than arg0, bounded by arg1
+/// milliseconds. Returns an opaque notification epoch, not fence completion.
+pub const SYS_RUSTOS_DISPLAY_GPU_WAIT: u64 = 0x5255_006e;
 /// Flushes the `ipc-call-phase-*`/`usermem-phase-*` diagnostics immediately
 /// instead of waiting for their ordinary once-per-second housekeeping drain.
 /// Diagnostics only: nothing reads these counters to make a decision, and
@@ -1405,10 +1421,17 @@ pub const NET_BROKER_OP_PACKET_RX: u16 = 0x8003;
 pub const NET_BROKER_OP_PACKET_LEASE_GRANT: u16 = 0x8004;
 pub const NET_BROKER_OP_PACKET_LEASE_REVOKE: u16 = 0x8005;
 pub const NET_BROKER_OP_PACKET_LEASE_RESET: u16 = 0x8006;
-/// Wait for RX progress or the timer (arg0: milliseconds, arg1..5: zero).
-/// This is a hint only; it does not consume a frame.
+/// Park until RX progress, a doorbell, or a lease change (all arguments zero;
+/// no timer). A hint only: it does not consume a frame. A polling-only
+/// attachment returns `EOPNOTSUPP`; query `NET_BROKER_OP_PACKET_RX_MODE` first.
 pub const NET_BROKER_OP_PACKET_WAIT_RX: u16 = 0x8007;
-pub const NET_BROKER_PACKET_WAIT_MAX_MS: u64 = 20;
+/// Declare how the attachment signals receive progress (all arguments zero).
+/// Returns `NET_BROKER_PACKET_RX_MODE_*`; `NoDevice` while no aperture exists.
+pub const NET_BROKER_OP_PACKET_RX_MODE: u16 = 0x8008;
+/// Valid single-vector MSI-X and doorbell relay: `PACKET_WAIT_RX` is event-driven.
+pub const NET_BROKER_PACKET_RX_MODE_DOORBELL: u64 = 1;
+/// No receive interrupt: only a declared bounded polling cadence can drain RX.
+pub const NET_BROKER_PACKET_RX_MODE_POLLING_ONLY: u64 = 2;
 /// Prepare initial socket descriptors attached to the current netd reply.
 /// This is deliberately a prepare operation: it never installs an fd into the
 /// target process before that caller accepts the exact reply capability.
@@ -1470,8 +1493,19 @@ pub const BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH: u16 = 4;
 pub const BLOCK_BROKER_OP_DVM_COLLECT: u16 = 5;
 pub const BLOCK_BROKER_OP_DVM_CANCEL: u16 = 6;
 pub const BLOCK_BROKER_OP_DVM_WAIT: u16 = 7;
+/// Wait for an exact ticket without collecting it. Uses the existing wait timeout.
+pub const BLOCK_BROKER_OP_DVM_WAIT_TICKET: u16 = 8;
+/// Wait until any copied ticket is complete or invalid, without collecting.
+/// `buffer_ptr` points to `buffer_len` ticket records (1..=64).
+pub const BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET: u16 = 9;
+/// Wait for the ready generation to differ from expected_generation (zero means unready).
+pub const BLOCK_BROKER_OP_DVM_WAIT_READY: u16 = 10;
+pub const BLOCK_BROKER_WAIT_TICKET_SET_MAX: usize = 64;
 pub const BLOCK_BROKER_FLAG_FUA: u32 = 1 << 0;
-pub const BLOCK_BROKER_KNOWN_FLAGS: u32 = BLOCK_BROKER_FLAG_FUA;
+/// For WAIT_TICKET_SET: also return on a newer live read in the same
+/// generation so the pump can collect it into a fresh snapshot.
+pub const BLOCK_BROKER_FLAG_WATCH_NEW_READS: u32 = 1 << 1;
+pub const BLOCK_BROKER_KNOWN_FLAGS: u32 = BLOCK_BROKER_FLAG_FUA | BLOCK_BROKER_FLAG_WATCH_NEW_READS;
 pub const BLOCK_BROKER_INFO_FLAG_READ_ONLY: u32 = 1 << 0;
 pub const BLOCK_BROKER_MAX_IO_BYTES: usize = 64 * 1024;
 pub const EARLY_SYSTEM_BROKER_ABI_VERSION: u16 = 1;
@@ -1535,8 +1569,12 @@ pub const LOADER_SPAWN_MAX_ENV_COUNT: usize = 64;
 pub const LOADER_SPAWN_FLAG_IMMEDIATE_HANDOFF: u32 = 1 << 1;
 pub const LOADER_SPAWN_FLAG_DEFER_START: u32 = 1 << 2;
 pub const IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION: u16 = 1;
+/// Wait for an authorized service publication without pinning a starting PID.
+/// Requires `expected_pid == 0`; the resulting call grant is still tied to the
+/// exact live publication epoch.
+pub const IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER: u32 = 1;
 pub const IPC_WAIT_SERVICE_ENDPOINT_MAX_TIMEOUT_MS: u64 = crate::timeouts::scaled_ms(30_000);
-pub const PROCD_IPC_ABI_VERSION: u16 = 4;
+pub const PROCD_IPC_ABI_VERSION: u16 = 5;
 pub const PROCD_OP_EXECVE: u16 = 1;
 pub const PROCD_OP_EXECVEAT: u16 = 2;
 pub const PROCD_OP_FORK: u16 = 3;
@@ -1635,7 +1673,23 @@ pub struct LifecyclePidProbeWire {
 /// process broker operation.
 pub const ROOTD_TERMINATE_BROKER_ABI_VERSION: u16 = 1;
 /// Root-supervisor memory census, versioned independently of termination.
-pub const ROOTD_MEMORY_BROKER_ABI_VERSION: u16 = 2;
+pub const ROOTD_MEMORY_BROKER_ABI_VERSION: u16 = 3;
+/// Request flag: instead of a census, install (or replace) the caller's
+/// memory-pressure subscription. `notify_endpoint` names an endpoint the caller
+/// owns and `threshold_pages` the free-page level whose crossing is reported;
+/// the reply carries the counters with an empty census.
+pub const ROOTD_MEMORY_BROKER_FLAG_SUBSCRIBE_PRESSURE: u32 = 1 << 0;
+/// Reply flag: the kernel currently holds the caller's subscription latched
+/// below its threshold (it leaves that state only above the hysteresis band).
+pub const ROOTD_MEMORY_BROKER_REPLY_PRESSURE_LOW: u32 = 1 << 1;
+/// Free pages at which a subscription latched below `threshold_pages` is
+/// released: the threshold plus a hysteresis band of a quarter of it (at least
+/// 64 pages), so a counter hovering on the threshold reports one crossing, not a
+/// storm. Kernel and consumers share this definition.
+pub const fn memory_pressure_release_pages(threshold_pages: u64) -> u64 {
+    let band = threshold_pages / 4;
+    threshold_pages.saturating_add(if band < 64 { 64 } else { band })
+}
 /// Fixed size of the census: the live processes with the largest resident sets.
 pub const ROOTD_MEMORY_CENSUS_MAX_ENTRIES: usize = 32;
 /// Job broker wire version, independent of every other broker.
@@ -1875,6 +1929,8 @@ pub const COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK: u16 = 28;
 /// that receipt and the provider must keep it queued. An ACK is compaction
 /// only: it never charges, refunds, or moves the nonce watermark.
 pub const COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH: u16 = 31;
+/// Exact live initd registers an endpoint it has granted rootd permission to notify.
+pub const COMMERCIAL_MAX_ROOTD_OP_SUPERVISION_WATCH: u16 = 32;
 /// Upper bound on frames per `PROVIDER_RECEIPT_ACK_BATCH` (the 4 KiB request
 /// payload would hold 23; 16 keeps the retired mask and latency bounded).
 pub const PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES: usize = 16;
@@ -1948,6 +2004,16 @@ pub const COMMERCIAL_MAX_VFSD_OP_FD_TABLE_PLAN: u16 = 3;
 pub const COMMERCIAL_MAX_VFSD_OP_DIRECTORY_CURSOR: u16 = 4;
 pub const COMMERCIAL_MAX_VFSD_OP_FILE_CURSOR: u16 = 5;
 pub const COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY: u16 = 6;
+/// Enrol the caller's notify-only endpoint (`arg0`) for boot-volume readiness
+/// changes and return the current per-mount ready snapshot: `value0` is the
+/// monotonic ready epoch, `value1` the `VFS_MOUNT_READY_*` bits, and the first
+/// eight payload bytes (`payload_len == 8`) the mount generation the bits were
+/// validated against. Idempotent: enrolling again re-reads the snapshot.
+pub const COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH: u16 = 7;
+/// The boot volume is mounted at `/` against the current storaged generation.
+pub const VFS_MOUNT_READY_ROOT: u64 = 1;
+/// The optional second partition is mounted at `/data`.
+pub const VFS_MOUNT_READY_DATA: u64 = 2;
 pub const COMMERCIAL_MAX_DEVMGRD_OP_DEVICE_REGISTRY: u16 = 1;
 pub const COMMERCIAL_MAX_DEVMGRD_OP_DEVICE_OPEN: u16 = 2;
 pub const COMMERCIAL_MAX_DEVMGRD_OP_IOCTL_AUTHORIZE: u16 = 3;
@@ -1972,6 +2038,12 @@ pub const COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE: u16 = 10;
 pub const COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH: u16 = 11;
 pub const COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK: u16 = 12;
 pub const COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK: u16 = 13;
+/// vfsd-only. Enrol the caller's notify-only endpoint (`arg0`) for DVM block
+/// readiness changes and return the current proof: `value0` is the proven
+/// generation (0 while unproven or revoked) and `value1` the availability
+/// sequence, which advances on every publish and revoke so a same-generation
+/// recovery is distinguishable from no change. Valid while unready.
+pub const COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH: u16 = 14;
 pub const COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA: u64 = 1 << 0;
 /// Fixed bytes preceding `StoragedBulkReadResponse::payload`.
 pub const STORAGED_BULK_READ_RESPONSE_HEADER_BYTES: usize = 80;
@@ -4169,6 +4241,10 @@ pub struct RustosRootdMemoryBrokerArgs {
     pub watermark_denials: u64,
     pub entry_count: u32,
     pub reserved1: u32,
+    /// `SUBSCRIBE_PRESSURE` input: endpoint the caller owns; zero otherwise.
+    pub notify_endpoint: u64,
+    /// `SUBSCRIBE_PRESSURE` input: free-page threshold; zero otherwise.
+    pub threshold_pages: u64,
     pub entries: [RootdMemoryCensusEntry; ROOTD_MEMORY_CENSUS_MAX_ENTRIES],
 }
 
@@ -4402,6 +4478,9 @@ pub struct ProcdIpcRequest {
     /// `0` means the full `IPC_BOOT_CONTROL_HARD_LIMIT_MS`. Procd's nested
     /// calls (loaderd) spend at most this, never a fresh constant.
     pub budget_ms: u32,
+    /// Absolute kernel monotonic cutoff. Receive/queue/fork deferral cannot
+    /// renew it; `budget_ms` only further restricts the remaining time.
+    pub deadline_ns: u64,
     pub registers: RustosUserRegisters,
     pub path: [u8; PROCD_PATH_CAPACITY],
     pub argv_bytes: [u8; PROCD_ARG_BYTES],
@@ -4432,6 +4511,7 @@ impl Default for ProcdIpcRequest {
             argv_count: 0,
             env_count: 0,
             budget_ms: 0,
+            deadline_ns: 0,
             registers: RustosUserRegisters::default(),
             path: [0; PROCD_PATH_CAPACITY],
             argv_bytes: [0; PROCD_ARG_BYTES],
@@ -4731,7 +4811,7 @@ crate::user_wire!(RustosJobSessionArgs { abi_version: u16, op: u16, flags: u32, 
 crate::user_wire!(RustosJobKmemArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, process_object_max_bytes: u64, usage_process_object_bytes: u64, object_size_bytes: u64, job: u64, reserved: u64 });
 crate::user_wire!(RustosJobMemoryQosArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, high_pages: u64, min_pages: u64, effective_high_pages: u64, usage_pages: u64, high_crossings: u64, reserved: u64 });
 crate::user_wire!(RustosCheckpointJournalArgs { abi_version: u16, op: u16, flags: u32, cursor: u64, next_cursor: u64, service_id: u64, record_kind: u16, done: u16, reserved: u32, record: ServiceCheckpointRecordWire });
-crate::user_wire!(RustosRootdMemoryBrokerArgs { abi_version: u16, reserved0: u16, flags: u32, usable_pages: u64, free_pages: u64, min_free_pages: u64, watermark_denials: u64, entry_count: u32, reserved1: u32, entries: [RootdMemoryCensusEntry; ROOTD_MEMORY_CENSUS_MAX_ENTRIES] });
+crate::user_wire!(RustosRootdMemoryBrokerArgs { abi_version: u16, reserved0: u16, flags: u32, usable_pages: u64, free_pages: u64, min_free_pages: u64, watermark_denials: u64, entry_count: u32, reserved1: u32, notify_endpoint: u64, threshold_pages: u64, entries: [RootdMemoryCensusEntry; ROOTD_MEMORY_CENSUS_MAX_ENTRIES] });
 crate::user_wire!(LifecyclePidProbeWire { pid: u64, incarnation: u64 });
 crate::user_wire!(ProcFactsBrokerArgs { abi_version: u16, op: u16, flags: u32, pid: u64, tid: u64, out_ptr: u64, out_capacity: u32, reserved0: u32, out_len_ptr: u64 });
 crate::user_wire!(LifecycleEventWire { event: u16, reserved0: u16, exit_status: i32, pid: u64, parent_pid: u64, tid: u64 });

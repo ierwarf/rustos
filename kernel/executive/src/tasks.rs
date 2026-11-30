@@ -71,6 +71,10 @@ pub(super) fn nucleus_pager_fault_refill_task(_id: u64) {
         // faults are refused frames; it rate-limits itself to one look per
         // 100 ms and does nothing unless the refusals persist.
         work += kernel_compat::api::oom::service(&mut oom_watchdog);
+        // Free-page threshold edges for rootd and pagerd. This task already
+        // runs outside the allocator and IRQ contexts every tick, so the
+        // endpoint notification is safe here; it latches only on a crossing.
+        work += kernel_compat::api::pressure::service();
         // One periodic census from the one task that already wakes on fault
         // pressure. The individual fault counters each report on their own
         // first occurrence and then at a stride, which cannot distinguish "the

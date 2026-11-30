@@ -25,8 +25,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::runtime_transactions::Outcome;
-use runtime_control::protocol::{MAX_TRANSACTION_LIFETIME_NS, REQUEST_FLAG_QUERY};
+use crate::runtime_transactions::{Outcome, TransactionKey};
+use runtime_control::protocol::{MAX_RUNTIME_TRANSACTION_WATCHERS, MAX_TRANSACTION_LIFETIME_NS, REQUEST_FLAG_QUERY};
 use runtime_control::RuntimeRunningProgram;
 use rustos_user_abi::syscall::IPC_SERVICE_UISERVER;
 
@@ -73,8 +73,52 @@ struct RuntimeWatchClient {
     deadline: Instant,
 }
 
+struct TransactionWatch {
+    stream: UnixStream,
+    key: TransactionKey,
+    op: u16,
+    deadline: Instant,
+}
+
+const MAX_QUEUED_RPC_LAUNCHES: usize = 16;
+
+/// Broker-owned launch awaiting the local launch worker slot or a runtime
+/// dependency. No image has been started. The original transaction and peer
+/// remain the authority.
+///
+/// `runtime_deps` is the catalog's dependency list at admission. The entry is
+/// runnable only while every dependency is running or has launched once; that
+/// predicate is re-read on each broker turn, and a dependency only changes in
+/// a turn the launch worker's finish (or the reaper) already produced, so no
+/// timer re-asks for it. A dependency that never appears ends at `deadline`.
+struct QueuedRpcLaunch {
+    request: RuntimeRequest,
+    peer: RuntimePeerCredentials,
+    key: TransactionKey,
+    deadline: Instant,
+    runtime_deps: Vec<String>,
+}
+
+impl QueuedRpcLaunch {
+    fn dependencies_satisfied(&self, running: &std::collections::BTreeSet<String>, state: &BrokerState) -> bool {
+        super::catalog::runtime_deps_satisfied(&self.runtime_deps, running, &state.launched_once)
+    }
+}
+
+/// Dependency list of the catalog entry a launch request names. Unknown or
+/// unsupported targets are final refusals here, exactly as at launch start.
+fn rpc_launch_runtime_deps(state: &BrokerState, request: &RuntimeRequest) -> Result<Vec<String>, i32> {
+    if request.target_kind != LAUNCH_TARGET_NEW_SESSION {
+        return Err(libc::EOPNOTSUPP);
+    }
+    let target = super::util::request_path(request)?;
+    Ok(super::catalog::resolve_program_request(state, target)?.runtime_deps)
+}
+
 pub(super) struct RuntimeConnections {
     watchers: VecDeque<RuntimeWatchClient>,
+    transactions: VecDeque<TransactionWatch>,
+    launch_queue: VecDeque<QueuedRpcLaunch>,
     /// Scratch only: rebuilt from live state before each watched pass. Keeping
     /// capacity must never turn an old snapshot into a readiness observation.
     watch_programs: Vec<RuntimeRunningProgram>,
@@ -103,6 +147,8 @@ impl RuntimeConnections {
     fn from_receiver(ready: Receiver<PendingRuntimeClient>) -> Self {
         Self {
             watchers: VecDeque::with_capacity(MAX_RUNTIME_WATCHERS),
+            transactions: VecDeque::with_capacity(MAX_RUNTIME_TRANSACTION_WATCHERS),
+            launch_queue: VecDeque::with_capacity(MAX_QUEUED_RPC_LAUNCHES),
             watch_programs: Vec::new(),
             ready,
             ingress_stop_reported: false,
@@ -246,12 +292,14 @@ pub(super) fn service_listener(
     let RuntimeConnections {
         ready,
         watchers,
+        transactions,
+        launch_queue,
         ingress_stop_reported,
         ..
     } = connections;
     drain_budgeted(budget, || match ready.try_recv() {
         Ok(client) => {
-            serve_ready_client(client, state, watchers);
+            serve_ready_client(client, state, watchers, transactions, launch_queue);
             true
         }
         Err(TryRecvError::Empty) => false,
@@ -272,12 +320,14 @@ pub(super) fn service_listener(
 }
 
 /// Dispatch one complete request. The client's class permit is released when
-/// it drops at the end of this call (a parked watch keeps only its stream, and
-/// is bounded separately by `MAX_RUNTIME_WATCHERS`).
+/// it drops at the end of this call. Each kind of parked watch keeps only its
+/// stream and its immutable watch target, in a separately bounded pool.
 fn serve_ready_client(
     mut client: PendingRuntimeClient,
     state: &mut BrokerState,
     watchers: &mut VecDeque<RuntimeWatchClient>,
+    transactions: &mut VecDeque<TransactionWatch>,
+    launch_queue: &mut VecDeque<QueuedRpcLaunch>,
 ) {
     if Instant::now() >= client.deadline {
         write_runtime_error(&mut client.stream, libc::ETIMEDOUT);
@@ -307,7 +357,19 @@ fn serve_ready_client(
         client.request.op,
         OP_REQUEST_LAUNCH_PATH | OP_REQUEST_TERMINATE
     ) {
-        service_mutation(&mut client, state, now_ns);
+        if let Some(key) = service_mutation(&mut client, state, now_ns, launch_queue) {
+            if transactions.len() >= MAX_RUNTIME_TRANSACTION_WATCHERS {
+                write_runtime_error(&mut client.stream, libc::EBUSY);
+            } else {
+                let park = Duration::from_millis(u64::from(client.request.wait_ms.min(RUNTIME_WATCH_MAX_WAIT_MS)));
+                transactions.push_back(TransactionWatch {
+                    stream: client.stream,
+                    key,
+                    op: client.request.op,
+                    deadline: (Instant::now() + park).min(client.deadline),
+                });
+            }
+        }
         return;
     }
     if client.request.op == OP_WATCH_RUNNING_PROGRAMS {
@@ -361,13 +423,13 @@ fn begin_running_program_watch(
 impl RuntimeConnections {
     /// The soonest a parked watch must be re-armed, for the idle budget.
     ///
-    /// Runtimed's visiting interval is currently far shorter than any watch
-    /// budget, so this never shortens the wait today. It is folded in anyway
-    /// because the rule is that a service holding a reply capability owes its
-    /// deadline to its own idle wait - a broker that later earns a longer idle
-    /// interval must not silently start sleeping through these.
+    /// Held reply leases are included in the broker's idle deadline even if
+    /// no launch, terminate or running-set change arrives.
     pub(super) fn earliest_watch_deadline(&self) -> Option<Instant> {
-        self.watchers.iter().map(|watcher| watcher.deadline).min()
+        self.watchers.iter().map(|watcher| watcher.deadline)
+            .chain(self.transactions.iter().map(|watcher| watcher.deadline))
+            .chain(self.launch_queue.iter().map(|launch| launch.deadline))
+            .min()
     }
 }
 
@@ -403,6 +465,25 @@ pub(super) fn service_running_program_watchers(
         // The watcher owns exactly one terminal frame. A partial failed
         // write is terminal for this socket; never append an error frame.
         let _ = write_running_programs(&mut watcher.stream, OP_WATCH_RUNNING_PROGRAMS, programs);
+    }
+    answered
+}
+
+/// The broker owns both enrollment and worker-outcome publication. Launch
+/// and termination worker mailboxes wake the broker before this phase; an
+/// already-terminal result never parks and no transition crosses admission.
+pub(super) fn service_transaction_watchers(connections: &mut RuntimeConnections, state: &BrokerState) -> bool {
+    let now = Instant::now();
+    let mut answered = false;
+    for _ in 0..connections.transactions.len() {
+        let Some(mut watch) = connections.transactions.pop_front() else { break };
+        let outcome = state.runtime_transactions.outcome(watch.key).unwrap_or(Outcome::Unknown);
+        if matches!(outcome, Outcome::Queued | Outcome::Admitted) && now < watch.deadline {
+            connections.transactions.push_back(watch);
+            continue;
+        }
+        answered = true;
+        write_mutation_outcome(&mut watch.stream, watch.op, outcome);
     }
     answered
 }
@@ -632,7 +713,12 @@ fn write_running_programs(
 
 /// Record admission before invoking any side-effect, and retain the result even
 /// when sending a reply fails or the client disconnects.
-fn service_mutation(client: &mut PendingRuntimeClient, state: &mut BrokerState, now_ns: u64) {
+fn service_mutation(
+    client: &mut PendingRuntimeClient,
+    state: &mut BrokerState,
+    now_ns: u64,
+    launch_queue: &mut VecDeque<QueuedRpcLaunch>,
+) -> Option<TransactionKey> {
     let request = client.request;
     let query = request.flags == REQUEST_FLAG_QUERY;
     let admission = state
@@ -642,9 +728,12 @@ fn service_mutation(client: &mut PendingRuntimeClient, state: &mut BrokerState, 
         Ok(value) => value,
         Err(err) => {
             write_runtime_error(&mut client.stream, err);
-            return;
+            return None;
         }
     };
+    if query && request.wait_ms != 0 && matches!(outcome, Outcome::Queued | Outcome::Admitted) {
+        return Some(key);
+    }
     if fresh {
         let anchor = Instant::now();
         let result = runtime_control::monotonic_nanos().and_then(|now| {
@@ -660,20 +749,27 @@ fn service_mutation(client: &mut PendingRuntimeClient, state: &mut BrokerState, 
                 return Err(libc::ETIMEDOUT);
             }
             if request.op == OP_REQUEST_LAUNCH_PATH {
-                let remaining_ns = u64::try_from(
-                    transaction_deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_nanos(),
-                )
-                .map_err(|_| libc::EOVERFLOW)?;
-                let effective_ns = now.checked_add(remaining_ns).ok_or(libc::EOVERFLOW)?;
-                begin_rpc_launch(
-                    state,
-                    request,
-                    key,
-                    transaction_deadline,
-                    effective_ns.min(request.transaction_deadline_ns),
-                )
+                let launch = QueuedRpcLaunch {
+                    request, peer: client.peer, key, deadline: transaction_deadline,
+                    runtime_deps: rpc_launch_runtime_deps(state, &request)?,
+                };
+                // A launch whose dependency is absent waits for it instead of
+                // refusing with EAGAIN for the client to re-ask on a timer. A
+                // queued launch that can run now also keeps its place ahead of
+                // a later submission.
+                let running = super::catalog::running_packages(state);
+                let blocked = !launch.dependencies_satisfied(&running, state);
+                let queued_runnable = launch_queue
+                    .iter()
+                    .any(|queued| queued.dependencies_satisfied(&running, state));
+                if blocked || state.launch_in_flight.is_some() || queued_runnable {
+                    if launch_queue.len() >= MAX_QUEUED_RPC_LAUNCHES {
+                        return Err(libc::EBUSY);
+                    }
+                    launch_queue.push_back(launch);
+                    return Ok(());
+                }
+                start_queued_rpc_launch(state, launch)
             } else {
                 // Admission only: the kills run on the terminate worker and
                 // `terminate_worker::service` finishes this record.
@@ -695,6 +791,58 @@ fn service_mutation(client: &mut PendingRuntimeClient, state: &mut BrokerState, 
             state.runtime_transactions.finish(key, outcome);
         }
     }
+    if Instant::now() < client.deadline {
+        write_mutation_outcome(&mut client.stream, request.op, outcome);
+    }
+    None
+}
+
+fn start_queued_rpc_launch(state: &mut BrokerState, launch: QueuedRpcLaunch) -> Result<(), i32> {
+    if Instant::now() >= launch.deadline
+        || runtime_control::monotonic_nanos()? >= launch.request.transaction_deadline_ns
+    {
+        return Err(libc::ETIMEDOUT);
+    }
+    begin_rpc_launch(
+        state, launch.request, launch.key, launch.deadline, launch.request.transaction_deadline_ns,
+    )
+}
+
+/// Launch worker publication makes the slot runnable. The only time-based
+/// visit needed by queued requests themselves is their original deadline.
+pub(super) fn service_queued_rpc_launches(connections: &mut RuntimeConnections, state: &mut BrokerState) -> bool {
+    let now = Instant::now();
+    let queue = &mut connections.launch_queue;
+    let before = queue.len();
+    queue.retain(|launch| {
+        if now >= launch.deadline {
+            state.runtime_transactions.finish(launch.key, Outcome::Finished(Err(libc::ETIMEDOUT)));
+            false
+        } else {
+            true
+        }
+    });
+    let mut progress = before != queue.len();
+    let running = super::catalog::running_packages(state);
+    for _ in 0..super::classes::SOCKET_REQUEST_BUDGET {
+        if state.launch_in_flight.is_some() || state.launch_worker.is_none() { break; }
+        // FIFO among runnable entries; one waiting for a dependency never
+        // holds back the others.
+        let Some(index) = queue.iter().position(|launch| launch.dependencies_satisfied(&running, state)) else { break };
+        let Some(launch) = queue.remove(index) else { break };
+        let key = launch.key;
+        let result = authorize_runtime_request(&launch.request, launch.peer, state)
+            .and_then(|()| start_queued_rpc_launch(state, launch));
+        if let Err(err) = result {
+            let outcome = if err == libc::EOWNERDEAD { Outcome::Unknown } else { Outcome::Finished(Err(err)) };
+            state.runtime_transactions.finish(key, outcome);
+        }
+        progress = true;
+    }
+    progress
+}
+
+fn write_mutation_outcome(stream: &mut UnixStream, op: u16, outcome: Outcome) {
     let status = match outcome {
         Outcome::Queued => -libc::EINPROGRESS,
         Outcome::Admitted => -libc::EALREADY,
@@ -702,17 +850,10 @@ fn service_mutation(client: &mut PendingRuntimeClient, state: &mut BrokerState, 
         Outcome::Finished(Err(err)) => -err,
         Outcome::Unknown => -libc::EOWNERDEAD,
     };
-    if Instant::now() < client.deadline {
-        let _ = super::util::write_response(
-            &mut client.stream,
-            RuntimeResponse {
-                version: PROTOCOL_VERSION,
-                op: request.op,
-                status,
-                count: 0,
-            },
-        );
-    }
+    let _ = super::util::write_response(
+        stream,
+        RuntimeResponse { version: PROTOCOL_VERSION, op, status, count: 0 },
+    );
 }
 
 fn begin_rpc_launch(
@@ -830,6 +971,9 @@ pub(super) fn ensure_policy_launches(state: &mut BrokerState) -> bool {
             {
                 continue;
             }
+            if volume_wait_holds(&mut state.volume_waiting, entry.desktop_file_id.as_str()) {
+                continue;
+            }
             let already_satisfied = if entry.restart {
                 running_packages.contains(entry.package_id.as_str())
             } else {
@@ -943,6 +1087,20 @@ fn launch_may_precede_ui_ready(entry: &LaunchEntry) -> bool {
         )
 }
 
+/// Whether `id` is still waiting for the boot volume. The wait ends when vfsd
+/// publishes a ready verdict (the entry is released) and never by time.
+fn volume_wait_holds(waiting: &mut std::collections::BTreeSet<String>, id: &str) -> bool {
+    if !waiting.contains(id) {
+        return false;
+    }
+    if super::volume_ready::root_ready() || !super::volume_ready::feed_live() {
+        // Ready, or the feed that parked it is gone: never strand the launch.
+        waiting.remove(id);
+        return false;
+    }
+    true
+}
+
 fn launch_retry_backoff(errno: i32, consecutive_failures: u32) -> std::time::Duration {
     let base = if errno == libc::EAGAIN {
         STORAGE_NOT_READY_RETRY_BACKOFF
@@ -955,6 +1113,37 @@ fn launch_retry_backoff(errno: i32, consecutive_failures: u32) -> std::time::Dur
 }
 
 pub(super) fn schedule_launch_retry(state: &mut BrokerState, desktop_file_id: &str, errno: i32) {
+    schedule_launch_retry_after_dispatch(state, desktop_file_id, errno, None);
+}
+
+/// A failed launch's retry. `dispatch_epoch` is the boot-volume snapshot epoch
+/// the launch was dispatched under, when the caller has one.
+///
+/// An `EAGAIN` is ambiguous on its own (loaderd also uses it for application
+/// budget). vfsd's ready snapshot disambiguates it: while the volume is
+/// confirmed not ready the launch waits for the ready edge with no timer; if
+/// the volume became ready since dispatch the refusal is already stale and the
+/// launch is eligible at once; only an `EAGAIN` the snapshot does not explain
+/// keeps the exponential failure backoff.
+pub(super) fn schedule_launch_retry_after_dispatch(
+    state: &mut BrokerState,
+    desktop_file_id: &str,
+    errno: i32,
+    dispatch_epoch: Option<u64>,
+) {
+    if errno == libc::EAGAIN {
+        if super::volume_ready::confirmed_not_ready() {
+            state.retry_after.remove(desktop_file_id);
+            state.volume_waiting.insert(desktop_file_id.to_string());
+            return;
+        }
+        if super::volume_ready::root_ready()
+            && dispatch_epoch.is_some_and(|epoch| epoch != super::volume_ready::epoch())
+        {
+            state.retry_after.remove(desktop_file_id);
+            return;
+        }
+    }
     let consecutive_failures = state
         .launch_failure_counts
         .entry(desktop_file_id.to_string())
@@ -995,6 +1184,74 @@ mod tests {
         PROTOCOL_VERSION, READY_COMPONENT_UI_SERVER, RETRY_BACKOFF, SERVICE_REQUEST_TIMEOUT,
         STORAGE_NOT_READY_RETRY_BACKOFF, UI_SERVER_EXEC_PATH,
     };
+
+    mod volume_edge {
+        use super::super::{schedule_launch_retry_after_dispatch, volume_wait_holds};
+        use crate::volume_ready::set_for_test;
+        use crate::BrokerState;
+        use rustos_svc_runtime::mount_ready::Snapshot;
+        use rustos_user_abi::syscall::VFS_MOUNT_READY_ROOT;
+
+        const ID: &str = "chrome.desktop";
+
+        fn state() -> BrokerState {
+            BrokerState::default()
+        }
+
+        #[test]
+        fn eagain_while_vfsd_says_not_mounted_waits_for_the_ready_edge_with_no_timer() {
+            set_for_test(Some(Snapshot::new(5, 0, 1)));
+            let mut state = state();
+            schedule_launch_retry_after_dispatch(&mut state, ID, libc::EAGAIN, Some(5));
+            assert!(!state.retry_after.contains_key(ID), "a timer would be the poll we removed");
+            assert!(state.volume_waiting.contains(ID));
+            assert!(volume_wait_holds(&mut state.volume_waiting, ID), "still not ready");
+            set_for_test(Some(Snapshot::new(6, VFS_MOUNT_READY_ROOT, 2)));
+            assert!(!volume_wait_holds(&mut state.volume_waiting, ID), "the edge releases it");
+            assert!(state.volume_waiting.is_empty());
+            set_for_test(None);
+        }
+
+        #[test]
+        fn eagain_on_a_ready_volume_is_capacity_and_keeps_the_failure_backoff() {
+            set_for_test(Some(Snapshot::new(5, VFS_MOUNT_READY_ROOT, 1)));
+            let mut state = state();
+            schedule_launch_retry_after_dispatch(&mut state, ID, libc::EAGAIN, Some(5));
+            assert!(state.retry_after.contains_key(ID));
+            assert!(state.volume_waiting.is_empty());
+            set_for_test(None);
+        }
+
+        #[test]
+        fn a_refusal_that_predates_the_ready_verdict_is_eligible_at_once() {
+            set_for_test(Some(Snapshot::new(7, VFS_MOUNT_READY_ROOT, 2)));
+            let mut state = state();
+            schedule_launch_retry_after_dispatch(&mut state, ID, libc::EAGAIN, Some(6));
+            assert!(state.retry_after.is_empty() && state.volume_waiting.is_empty());
+            set_for_test(None);
+        }
+
+        #[test]
+        fn other_errors_and_a_dead_feed_keep_their_timers() {
+            set_for_test(Some(Snapshot::new(5, 0, 1)));
+            let mut state = state();
+            schedule_launch_retry_after_dispatch(&mut state, ID, libc::EIO, Some(5));
+            assert!(state.retry_after.contains_key(ID), "only EAGAIN is explained by the volume");
+            set_for_test(None);
+            let mut state = self::state();
+            schedule_launch_retry_after_dispatch(&mut state, ID, libc::EAGAIN, Some(0));
+            assert!(state.retry_after.contains_key(ID), "no verdict is not a not-ready verdict");
+        }
+
+        #[test]
+        fn losing_the_feed_never_strands_a_waiting_launch() {
+            set_for_test(Some(Snapshot::new(5, 0, 1)));
+            let mut state = state();
+            schedule_launch_retry_after_dispatch(&mut state, ID, libc::EAGAIN, Some(5));
+            set_for_test(None);
+            assert!(!volume_wait_holds(&mut state.volume_waiting, ID));
+        }
+    }
 
     #[test]
     fn a_running_program_response_coalesces_header_and_payload_into_one_write() {
@@ -1052,7 +1309,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(1),
             permit: None,
         };
-        super::service_mutation(&mut client, &mut state, now);
+        super::service_mutation(&mut client, &mut state, now, &mut VecDeque::new());
         let (_, outcome, fresh) = state
             .runtime_transactions
             .admit(42, request, now + 1, true)
@@ -1126,7 +1383,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             permit: None,
         };
-        super::service_mutation(&mut client, &mut state, now);
+        super::service_mutation(&mut client, &mut state, now, &mut VecDeque::new());
         drop(client);
         let mut reply = peer;
         assert_eq!(read_ack(&mut reply).status, -libc::EINPROGRESS);
@@ -1142,6 +1399,127 @@ mod tests {
             "background launch job must inherit the transaction budget rather than the 5s socket attempt deadline (observed delta={}ns)",
             observed.saturating_sub(now),
         );
+    }
+
+    fn test_program(package: &str, deps: Vec<String>) -> crate::ProgramMetadata {
+        crate::ProgramMetadata {
+            package_id: package.to_owned(),
+            desktop_file_id: format!("{package}.desktop"),
+            display_name: package.to_owned(),
+            exec: format!("/apps/{package}/{package}"),
+            startup: runtime_control::StartupMode::None,
+            weight_micros: DEFAULT_USER_TASK_WEIGHT_MICROS,
+            logical_admin: false,
+            console_hosted: false,
+            args: Vec::new(),
+            env: Vec::new(),
+            runtime_deps: deps,
+            application_request: runtime_control::ApplicationRequest::NONE,
+        }
+    }
+
+    #[test]
+    fn a_launch_missing_its_dependency_waits_and_resumes_when_the_dependency_appears() {
+        use super::Outcome;
+        let (_, mut connections) = test_connections();
+        let mut state = BrokerState {
+            launch_worker: crate::launch_worker::start(crate::launch_worker::LaunchCalls {
+                spawn: |_, _, _| Err(libc::ENOENT),
+                charge_session: |_, _, _| Ok(()),
+                report_lease: |_, _, _| Ok(()),
+                bind_and_activate: |_, _, _| Ok(()),
+                await_endpoint: |_, _| Ok(()),
+                retire: |_, _| {},
+            }),
+            ..BrokerState::default()
+        };
+        state.programs.insert(
+            String::from("app.desktop"),
+            test_program("app", vec![String::from("base")]),
+        );
+        let now = runtime_control::monotonic_nanos().unwrap();
+        let mut request = RuntimeRequest {
+            version: PROTOCOL_VERSION,
+            op: OP_REQUEST_LAUNCH_PATH,
+            target_kind: crate::LAUNCH_TARGET_NEW_SESSION,
+            transaction_id_hi: now,
+            transaction_id_lo: 7,
+            transaction_deadline_ns: now + 60_000_000_000,
+            deadline_ns: now + 5_000_000_000,
+            ..RuntimeRequest::default()
+        };
+        request.text_len = b"app.desktop".len() as u32;
+        request.text[..b"app.desktop".len()].copy_from_slice(b"app.desktop");
+        let (mut remote, stream) = UnixStream::pair().unwrap();
+        let mut client = PendingRuntimeClient {
+            stream,
+            peer: RuntimePeerCredentials { pid: 42 },
+            request,
+            bytes_read: 0,
+            deadline: Instant::now() + Duration::from_secs(5),
+            permit: None,
+        };
+        let key = super::service_mutation(&mut client, &mut state, now, &mut connections.launch_queue);
+        assert_eq!(key, None);
+        let key = connections.launch_queue.front().unwrap().key;
+        // Not an EAGAIN refusal the client must re-ask: the transaction is
+        // queued and keeps its identity.
+        assert_eq!(read_ack(&mut remote).status, -libc::EINPROGRESS);
+        assert_eq!(connections.launch_queue.len(), 1);
+        for _ in 0..3 {
+            assert!(!super::service_queued_rpc_launches(&mut connections, &mut state));
+            assert_eq!(connections.launch_queue.len(), 1);
+            assert_eq!(state.runtime_transactions.outcome(key), Some(Outcome::Queued));
+        }
+        // The dependency's own launch finishing is the producer edge. Host
+        // tests cannot authenticate the peer through the service registry, so
+        // the resumed entry is finished by authorization; the point is that it
+        // is only attempted once the dependency exists, and never as EAGAIN.
+        state.launched_once.insert(String::from("base"));
+        assert!(super::service_queued_rpc_launches(&mut connections, &mut state));
+        assert!(connections.launch_queue.is_empty());
+        let outcome = state.runtime_transactions.outcome(key);
+        assert!(matches!(outcome, Some(Outcome::Finished(Err(err))) if err != libc::EAGAIN), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_launch_waiting_for_a_dependency_never_outlives_its_transaction_deadline() {
+        use super::Outcome;
+        let (_, mut connections) = test_connections();
+        let mut state = BrokerState::default();
+        state.programs.insert(
+            String::from("app.desktop"),
+            test_program("app", vec![String::from("base")]),
+        );
+        let now = runtime_control::monotonic_nanos().unwrap();
+        let mut request = RuntimeRequest {
+            version: PROTOCOL_VERSION,
+            op: OP_REQUEST_LAUNCH_PATH,
+            target_kind: crate::LAUNCH_TARGET_NEW_SESSION,
+            transaction_id_hi: now,
+            transaction_id_lo: 8,
+            transaction_deadline_ns: now + 60_000_000_000,
+            deadline_ns: now + 5_000_000_000,
+            ..RuntimeRequest::default()
+        };
+        request.text_len = b"app.desktop".len() as u32;
+        request.text[..b"app.desktop".len()].copy_from_slice(b"app.desktop");
+        let (_remote, stream) = UnixStream::pair().unwrap();
+        let mut client = PendingRuntimeClient {
+            stream,
+            peer: RuntimePeerCredentials { pid: 42 },
+            request,
+            bytes_read: 0,
+            deadline: Instant::now() + Duration::from_secs(5),
+            permit: None,
+        };
+        super::service_mutation(&mut client, &mut state, now, &mut connections.launch_queue);
+        let queued = connections.launch_queue.front_mut().unwrap();
+        let key = queued.key;
+        queued.deadline = Instant::now();
+        assert!(connections.earliest_watch_deadline().is_some());
+        assert!(super::service_queued_rpc_launches(&mut connections, &mut state));
+        assert_eq!(state.runtime_transactions.outcome(key), Some(Outcome::Finished(Err(libc::ETIMEDOUT))));
     }
 
     #[test]
@@ -1520,6 +1898,91 @@ mod tests {
         peer.read_exact(crate::util::as_bytes_mut(&mut response))
             .expect("reply frame");
         response.status
+    }
+
+    #[test]
+    fn exact_watch_ignores_other_transactions_and_replies_on_terminal_publication() {
+        use super::{Outcome, REQUEST_FLAG_QUERY, TransactionWatch};
+        let (_, mut connections) = test_connections();
+        let mut state = BrokerState::default();
+        let now = runtime_control::monotonic_nanos().unwrap() + 1;
+        let mut request = RuntimeRequest {
+            op: OP_REQUEST_TERMINATE,
+            transaction_id_hi: now,
+            transaction_id_lo: 1,
+            transaction_deadline_ns: now + 1_000_000_000,
+            ..RuntimeRequest::default()
+        };
+        let (key, _, true) = state.runtime_transactions.admit(7, request, now, false).unwrap() else {
+            panic!("fresh request expected");
+        };
+        let other = RuntimeRequest { transaction_id_lo: 2, ..request };
+        let (other_key, _, _) = state.runtime_transactions.admit(7, other, now, false).unwrap();
+        request.flags = REQUEST_FLAG_QUERY;
+        request.wait_ms = 500;
+        assert_eq!(state.runtime_transactions.admit(7, request, now, true), Ok((key, Outcome::Queued, false)));
+        assert_eq!(state.runtime_transactions.admit(8, request, now, true), Err(libc::ENOENT));
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        connections.transactions.push_back(TransactionWatch { stream, key, op: request.op, deadline });
+        assert_eq!(connections.earliest_watch_deadline(), Some(deadline));
+        state.runtime_transactions.finish(other_key, Outcome::Finished(Ok(())));
+        assert!(!super::service_transaction_watchers(&mut connections, &state));
+        state.runtime_transactions.finish(key, Outcome::Admitted);
+        assert!(!super::service_transaction_watchers(&mut connections, &state));
+        state.runtime_transactions.finish(key, Outcome::Finished(Err(libc::EPERM)));
+        assert!(super::service_transaction_watchers(&mut connections, &state));
+        let response = read_ack(&mut peer);
+        assert_eq!(response.op, request.op);
+        assert_eq!(response.status, -libc::EPERM);
+        assert_eq!(connections.earliest_watch_deadline(), None);
+    }
+
+    #[test]
+    fn local_launch_contention_keeps_the_same_transaction_until_its_deadline() {
+        use super::{Outcome, QueuedRpcLaunch};
+        let (_, mut connections) = test_connections();
+        let mut state = BrokerState::default();
+        let now = runtime_control::monotonic_nanos().unwrap() + 1;
+        let request = RuntimeRequest {
+            op: OP_REQUEST_LAUNCH_PATH,
+            transaction_id_hi: now,
+            transaction_id_lo: 1,
+            transaction_deadline_ns: now + 10_000_000_000,
+            ..RuntimeRequest::default()
+        };
+        let (first, _, _) = state.runtime_transactions.admit(42, request, now, false).unwrap();
+        let peer = RuntimePeerCredentials { pid: 42 };
+        connections.launch_queue.push_back(QueuedRpcLaunch {
+            request, peer, key: first, deadline: Instant::now(), runtime_deps: Vec::new(),
+        });
+        state.programs.insert(String::from("chrome.desktop"), test_program("chrome", Vec::new()));
+        let mut request = request;
+        request.target_kind = crate::LAUNCH_TARGET_NEW_SESSION;
+        request.text_len = b"chrome.desktop".len() as u32;
+        request.text[..b"chrome.desktop".len()].copy_from_slice(b"chrome.desktop");
+        let second = RuntimeRequest { transaction_id_lo: 2, ..request };
+        let (mut remote, stream) = UnixStream::pair().unwrap();
+        let mut client = PendingRuntimeClient {
+            stream, peer, request: second, bytes_read: 0,
+            deadline: Instant::now() + Duration::from_secs(1), permit: None,
+        };
+        // Neither the initial submit nor a replay can overtake the first
+        // queued launch or turn an exact pending identity into new work.
+        for _ in 0..2 {
+            super::service_mutation(&mut client, &mut state, now, &mut connections.launch_queue);
+            assert_eq!(read_ack(&mut remote).status, -libc::EINPROGRESS);
+            assert_eq!(connections.launch_queue.len(), 2);
+        }
+        let queued = connections.launch_queue.back_mut().unwrap();
+        let second_key = queued.key;
+        queued.deadline = Instant::now();
+        assert!(super::service_queued_rpc_launches(&mut connections, &mut state));
+        assert_eq!(state.runtime_transactions.outcome(first), Some(Outcome::Finished(Err(libc::ETIMEDOUT))));
+        assert_eq!(state.runtime_transactions.outcome(second_key), Some(Outcome::Finished(Err(libc::ETIMEDOUT))));
+        assert!(connections.launch_queue.is_empty());
+        assert!(state.launch_in_flight.is_none());
     }
 
     #[test]

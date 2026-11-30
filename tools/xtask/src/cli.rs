@@ -51,6 +51,19 @@ enum XtaskCommand {
         /// never touched; it totals under 10M against their 14G.
         #[arg(long)]
         scratch: bool,
+        /// Apply the artifact lifetime policy now, without the throttle.
+        ///
+        /// Every build, KVM, bench and verify command already runs this pass
+        /// when it finishes: stale lane targets, incremental sessions, KVM disk
+        /// images and unregistered `build/` scratch are removed after their
+        /// TTL, then oldest-first until the reclaimable total fits the budget
+        /// and the disk keeps its free-space floor. Evidence and products are
+        /// never touched, nor anything a running process holds open. Tune with
+        /// `RUSTOS_RECLAIM_TTL_DAYS`, `RUSTOS_RECLAIM_BUDGET_GB` and
+        /// `RUSTOS_RECLAIM_FREE_FLOOR_GB`; `RUSTOS_AUTO_RECLAIM=0` turns the
+        /// automatic pass off.
+        #[arg(long)]
+        auto: bool,
         /// Report what each tier would reclaim and delete nothing.
         #[arg(long = "dry-run")]
         dry_run: bool,
@@ -298,14 +311,24 @@ pub(crate) fn run() -> Result<()> {
 
     let config = Config::from_env()?;
 
-    match cli.command {
+    // Commands that write build output reclaim expired output when they end,
+    // pass or fail: a failed KVM run leaves the largest images behind.
+    let produces_artifacts = !matches!(
+        cli.command,
+        Some(XtaskCommand::Clean { .. } | XtaskCommand::Config { .. })
+    );
+    if produces_artifacts {
+        build::reclaim_before(&config);
+    }
+    let result = match cli.command {
         Some(XtaskCommand::Build { timings }) => build::build(&config, timings),
         Some(XtaskCommand::Check { timings }) => build::check(&config, timings),
         Some(XtaskCommand::Clean {
             stale,
             scratch,
+            auto,
             dry_run,
-        }) => build::clean(&config, stale, scratch, dry_run),
+        }) => build::clean(&config, stale, scratch, auto, dry_run),
         Some(XtaskCommand::DevPlan) => unreachable!("dev-plan returned before loading config"),
         Some(XtaskCommand::Timeouts { .. }) => {
             unreachable!("timeouts returned before loading config")
@@ -386,5 +409,9 @@ pub(crate) fn run() -> Result<()> {
             ConfigCommand::Show => config_mod::show(&config),
         },
         None => unreachable!("missing command returned before loading config"),
+    };
+    if produces_artifacts {
+        build::reclaim_after(&config);
     }
+    result
 }

@@ -287,9 +287,9 @@ threads, marks the process exiting, revokes its endpoints, clears loader
 broker state, records one fixed SIGKILL lifecycle exit, and signals its parent.
 It is teardown substrate, not a generic kill syscall or a kernel restart
 policy table.
-`SYS_RUSTOS_ROOTD_MEMORY_BROKER` (ABI v2, also root-supervisor-only) is its
-read-only counterpart for memory pressure: one in-place struct
-(`48 + 32 * 48` bytes) returns usable, free and kernel-reserve pages, the
+`SYS_RUSTOS_ROOTD_MEMORY_BROKER` (ABI v3, also root-supervisor-only) is its
+counterpart for memory pressure: one in-place struct
+(`64 + 32 * 48` bytes) returns usable, free and kernel-reserve pages, the
 monotonic watermark-denial count, and up to 32 live processes ordered by
 `private_pages` (data leaves only this process maps, which a kill frees).
 Each 48-byte `RootdMemoryCensusEntry` is `process_id`, `parent_process_id`,
@@ -298,6 +298,15 @@ aliases another process still maps, file-backed private COW),
 `retained_pages` (immutable executable-snapshot backing) and `job`. Only
 `private_pages` is a victim score. v1 (one `resident_pages` field of 32 bytes)
 was withdrawn because it charged shared and retained pages that no kill frees.
+`flags = ROOTD_MEMORY_BROKER_FLAG_SUBSCRIBE_PRESSURE` instead installs (replacing
+any earlier one) rootd's free-page subscription: `notify_endpoint` must be an
+endpoint rootd owns (proven by the first latch) and `threshold_pages` is nonzero;
+the reply carries the counters and no census. A normal-context kernel task latches
+the endpoint when free pages fall to the threshold and again once they reach
+`memory_pressure_release_pages(threshold)` (threshold plus a quarter, at least 64
+pages). Every reply sets `ROOTD_MEMORY_BROKER_REPLY_PRESSURE_LOW` in `flags` while
+the kernel's latch is low; it is read before the counters so a later edge leaves the
+endpoint latched. The kernel never wakes from allocator or IRQ context.
 Ring0 neither retains pressure state nor chooses a victim; rootd's
 `memory_governor` does, then terminates through the call above.
 `SYS_RUSTOS_JOB` (`0x5255_0057`, ABI v4) operates the kernel job tree
@@ -354,11 +363,15 @@ Rootd's supervisor loop must never wait without receiving, because service
 endpoint registration synchronously depends on rootd capability replies and
 every core service's heartbeat is a 250 ms bounded call to rootd. Between
 nonblocking drain turns it either yields (the drain hit its budget) or blocks in
-one bounded receive (`SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED`,
-`ROOTD_SUPERVISOR_IDLE_POLL_MS`) that the next control message ends at once.
-This holds for the pre-init core-readiness loop as well as post-init: readiness
+one bounded receive (`SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED`) whose timeout is
+the nearest deadline rootd owns (`bootstrap_idle_ms` before initd,
+`supervisor_due_ns` after). Control messages, queued lifecycle exits and core
+service endpoint registration end it at once through the endpoint's latched
+notification (`notify_rootd_supervisor`, published after the evidence). This
+holds for the pre-init core-readiness loop as well as post-init: readiness
 is re-checked after every such boundary, and the readiness budget is charged by
-monotonic time (`supervise_core_readiness`), never by sleeping out a window.
+monotonic time (`supervise_core_readiness`), never by sleeping out a window or
+by a fixed idle slice.
 No service may hold a local policy/state lock across service discovery or a
 synchronous cross-service call. Early-boot maintenance paths additionally
 skip discovery when their drained work set is empty. A new bootstrap

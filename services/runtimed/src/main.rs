@@ -35,6 +35,7 @@ mod spawn;
 mod terminate_worker;
 mod turn;
 mod util;
+mod volume_ready;
 mod wake;
 
 pub(crate) const DEFAULT_USER_TASK_WEIGHT_MICROS: u64 = 100;
@@ -65,9 +66,12 @@ pub(crate) const MAX_LAUNCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 // and AF_UNIX control work. The bound preserves those owners' progress while
 // draining the synchronous session dependency burst that feeds the UI loop.
 const SESSION_REQUEST_DRAIN_BUDGET: usize = IPC_CONTROL_DRAIN_BUDGET;
-// A DVM-volume `EAGAIN` is an explicit readiness transition, not a failed
-// launch. Keep retry traffic below the UI-core and storage-ready paths.
-// timing(backoff): first retry after a DVM volume answered not-ready (EAGAIN); doubles to MAX_LAUNCH_RETRY_BACKOFF; an event path (storaged notifies runtimed's endpoint on readiness) is designed but not built, see docs/ai/polling-p2.md
+// An `EAGAIN` while vfsd's ready snapshot says the boot volume is NOT mounted
+// is an explicit readiness transition, not a failed launch: the launch waits
+// for vfsd's ready edge (`volume_ready`) with no timer. Only an `EAGAIN` on a
+// ready volume (application budget, personality gate) or while the readiness
+// feed is not live keeps this capacity/failure backoff.
+// timing(backoff): first retry after an EAGAIN that the boot-volume snapshot does not explain (capacity, or readiness feed not live); doubles to MAX_LAUNCH_RETRY_BACKOFF; volume-not-ready EAGAIN waits for vfsd's ready edge instead
 pub(crate) const STORAGE_NOT_READY_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 // timing(backoff): spacing of UI bootstrap retries after a failed attempt
 const UI_BOOTSTRAP_RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -160,6 +164,9 @@ pub(crate) struct BrokerState {
     pub(crate) charged_sessions: BTreeSet<u64>,
     pub(crate) launched_once: BTreeSet<String>,
     pub(crate) retry_after: BTreeMap<String, Instant>,
+    /// Launches refused with `EAGAIN` while vfsd confirmed the boot volume not
+    /// ready. They carry no timer: the ready edge (`volume_ready`) releases them.
+    pub(crate) volume_waiting: BTreeSet<String>,
     pub(crate) launch_failure_counts: BTreeMap<String, u32>,
     pub(crate) permanent_launch_failures: BTreeMap<String, i32>,
     pub(crate) launch_entries: Vec<LaunchEntry>,
@@ -196,17 +203,16 @@ pub(crate) struct BrokerState {
     /// The signed launch catalog read. Also storage, also measured on the loop
     /// - 70 ms at its worst - and the last one that ran there.
     pub(crate) launch_catalog_load: Option<offload::Offload<catalog::LaunchCatalogLoad>>,
-    /// Child exits, collected off the loop. A WNOHANG `wait4` still performs a
-    /// procd ownership round trip, and one pass of that round trip has been seen
-    /// to consume its whole five-second control budget under SMP service
-    /// pressure: for that long the loop answered no console caller and sent no
-    /// health pulse, so rootd timed the whole service out. Deferred child kills
-    /// and session refunds share this worker. If it is absent, creation is
-    /// retried with backoff; those provider calls never run on the receiver.
-    pub(crate) child_reaper: Option<offload::Offload<Vec<(i32, i32)>>>,
-    /// Earliest time the next reap request may be made, so an idle broker does
-    /// not ask procd back to back.
-    pub(crate) reap_due: Option<Instant>,
+    /// Deferred cleanup retries (a refused child kill, a session refund),
+    /// run off the loop: they call rootd/procd and one pass has been seen to
+    /// consume a whole five-second control budget under SMP service pressure,
+    /// during which the loop answered no console caller and sent no health
+    /// pulse. Child exits are not read here; the kernel publishes them
+    /// (`spawn::exit_watch`). If this worker is absent, creation is retried
+    /// with backoff; those provider calls never run on the receiver.
+    pub(crate) cleanup_worker: Option<offload::Offload<()>>,
+    /// Earliest time the next cleanup retry may be requested.
+    pub(crate) cleanup_due: Option<Instant>,
     /// The private KVM-only `--launch-desktop` request; settles to `Done` at
     /// once when its contract file is absent (every ordinary boot).
     pub(crate) kvm_launch_desktop: kvm_launch_desktop::LaunchDesktopRequest,
@@ -224,6 +230,7 @@ impl Default for BrokerState {
             charged_sessions: BTreeSet::new(),
             launched_once: BTreeSet::new(),
             retry_after: BTreeMap::new(),
+            volume_waiting: BTreeSet::new(),
             launch_failure_counts: BTreeMap::new(),
             permanent_launch_failures: BTreeMap::new(),
             launch_entries: Vec::new(),
@@ -251,8 +258,8 @@ impl Default for BrokerState {
                 "runtimed-qualification",
                 kvm_smp_qualification::load_kvm_smp_qualification_contract,
             ),
-            child_reaper: offload::Offload::start("runtimed-reap", spawn::collect_exited_children),
-            reap_due: None,
+            cleanup_worker: offload::Offload::start("runtimed-cleanup", spawn::run_deferred_cleanup),
+            cleanup_due: None,
             kvm_launch_desktop: kvm_launch_desktop::LaunchDesktopRequest::default(),
         }
     }
@@ -286,12 +293,13 @@ struct Broker {
 /// its own and reports whether it left work (`turn::Served::more`), so the
 /// three event sources - IPC, sockets, worker completions - are each visited
 /// every turn and none can hold the others for the length of its backlog.
-const PHASES: [turn::Phase<Broker>; 12] = [
+const PHASES: [turn::Phase<Broker>; 13] = [
     turn::Phase { name: "drain", run: phase_drain },
     turn::Phase { name: "console-waiters", run: phase_console_waiters },
     turn::Phase { name: "reap", run: phase_reap },
     turn::Phase { name: "launch-worker", run: phase_launch_worker },
     turn::Phase { name: "terminate-worker", run: phase_terminate_worker },
+    turn::Phase { name: "queued-launches", run: phase_queued_launches },
     turn::Phase { name: "watchers", run: phase_watchers },
     turn::Phase { name: "ui-bootstrap", run: phase_ui_bootstrap },
     turn::Phase { name: "catalog", run: phase_catalog },
@@ -338,12 +346,18 @@ fn phase_terminate_worker(broker: &mut Broker) -> turn::Served {
     terminate_worker::service(&mut broker.state)
 }
 
+fn phase_queued_launches(broker: &mut Broker) -> turn::Served {
+    socket::service_queued_rpc_launches(&mut broker.connections, &mut broker.state).into()
+}
+
 /// Publish the running set to anyone parked on a change before the turn does
 /// anything else with it. A launch later in this turn sets `did_work`, which
 /// sends the loop straight back here, so a watcher never waits out an idle wait
 /// for an edge this turn produced.
 fn phase_watchers(broker: &mut Broker) -> turn::Served {
-    socket::service_running_program_watchers(&mut broker.connections, &broker.state).into()
+    let transactions = socket::service_transaction_watchers(&mut broker.connections, &broker.state);
+    let programs = socket::service_running_program_watchers(&mut broker.connections, &broker.state);
+    (transactions | programs).into()
 }
 
 fn phase_ui_bootstrap(broker: &mut Broker) -> turn::Served {
@@ -424,6 +438,9 @@ fn main() {
     // would publish results the parked loop is never told about.
     if let Some(endpoint) = session_endpoint {
         wake::install(endpoint);
+        // vfsd admits readiness subscribers by session-endpoint ownership, so
+        // the feed starts only now. Its verdict changes wake the broker.
+        volume_ready::start(wake::handle());
     }
 
     let state = BrokerState::default();

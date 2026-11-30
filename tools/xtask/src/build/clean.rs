@@ -19,7 +19,7 @@ use crate::util::{remove_dir_if_exists, remove_file_if_exists, run_command};
 /// them; what is listed here is compiler and tool working state that happens
 /// to sit in the same tree and outweighs the evidence by three orders of
 /// magnitude.
-const FORMAL_SCRATCH: &[&str] = &[
+pub(super) const FORMAL_SCRATCH: &[&str] = &[
     "build/formal/abi-differential/wine-prefix",
     "build/formal/shuttle/target",
     "formal/loom-proof-kernel/target",
@@ -29,7 +29,7 @@ const FORMAL_SCRATCH: &[&str] = &[
 
 /// The mutation lane shards one cargo target tree per worker, so their names
 /// are only known by prefix.
-const FORMAL_MUTATION_SHARD_DIR: &str = "build/formal/implementation-mutations";
+pub(super) const FORMAL_MUTATION_SHARD_DIR: &str = "build/formal/implementation-mutations";
 
 fn path_size(path: &Path) -> Result<u64> {
     let metadata = match fs::symlink_metadata(path) {
@@ -70,7 +70,7 @@ fn reclaim(path: &Path, dry_run: bool) -> Result<u64> {
     Ok(size)
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(super) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -88,7 +88,7 @@ fn human_bytes(bytes: u64) -> String {
 /// Collect the `incremental` and `deps` directories anywhere under the target
 /// tree. Profiles sit at the top level for the host target and one level
 /// deeper under an explicit target triple, so neither depth can be assumed.
-fn artifact_dirs(root: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn artifact_dirs(root: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
     if !root.is_dir() {
         return Ok(());
     }
@@ -289,17 +289,23 @@ pub(crate) fn clean(
     config: &Config,
     stale: Option<u32>,
     scratch: bool,
+    auto: bool,
     dry_run: bool,
 ) -> Result<()> {
     // No tier selected keeps the original meaning of a bare `clean`: wipe
     // everything. Selecting any tier means the caller asked for that tier and
     // nothing else, so the full wipe must not also run.
-    if stale.is_none() && !scratch {
+    if stale.is_none() && !scratch && !auto {
         clean_all(config, dry_run)?;
         return Ok(());
     }
 
     let mut reclaimed = 0;
+    if auto {
+        // The same pass every build/KVM/bench command runs on its own, made
+        // visible: it applies the lifetime policy and the disk budget.
+        reclaimed += super::lifecycle::run_explicit(config, dry_run)?;
+    }
     if let Some(days) = stale {
         reclaimed += clean_stale(config, days, dry_run)?;
     }

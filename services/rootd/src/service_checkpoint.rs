@@ -43,6 +43,7 @@ pub(crate) struct ServiceCheckpointStore {
     pub(crate) providers: ProviderBilling,
     pub(crate) health: HealthBook,
     pub(crate) updates: UpdateBook,
+    pub(super) supervision_watch: super::supervision_watch::Watch,
     pub(crate) activation: super::activation_owner::ActivationOwner,
     pub(crate) personality: super::personality_policy::PersonalityPolicy,
 }
@@ -85,6 +86,7 @@ impl ServiceCheckpointStore {
             providers: ProviderBilling::new(),
             health: HealthBook::new(),
             updates: UpdateBook::new(),
+            supervision_watch: super::supervision_watch::Watch::new(),
             activation: super::activation_owner::ActivationOwner::new(),
             personality: super::personality_policy::PersonalityPolicy::new(),
         }

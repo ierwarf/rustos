@@ -312,6 +312,10 @@ wiped it while the transport stayed installed), so the query returns
 is still pending, and answering it for a wiped slot would make the caller wait
 forever for a completion that cannot arrive. `uiserver` treats `ENODEV` as
 provider loss and re-primes a fresh GPU context before new admission.
+A pending query may re-ring its idempotent invitation after one second of
+elapsed RTC time since the previous doorbell; query frequency does not set the
+interval. This recovery still requires a query and is not an autonomous
+completion wait or a bounded recovery guarantee when the caller is idle.
 These ownership rules follow the consumer-owned dequeue/queue/acquire/release
 shape documented by [Android BufferQueue](https://source.android.com/docs/core/graphics/arch-bq-gralloc),
 the shared-buffer constraint/lifetime split used by [Fuchsia Flatland](https://fuchsia.dev/fuchsia-src/concepts/ui/scenic/life_of_a_flatland_image),
@@ -419,11 +423,19 @@ or writes notification words. Header-page words at offsets 64 (TX) and
 consumer arms and rechecks its cursor before parking. The producer publishes
 its cursor before taking the arm and sending a fixed peer/vector nudge. Linux
 can read interrupt counts and send that fixed kick through UIO, not map BAR0.
-`NET_BROKER_OP_PACKET_WAIT_RX` takes a 1–20 ms timeout and zeroes the other
-arguments. Only the current netd owner may wait; the kernel revalidates the
-lease and uses a single bounded waiter. Polling-only attachments return
-`EOPNOTSUPP` once their active transport is identified. An IRQ, timeout, or
-cursor check never consumes a frame, and an IRQ does not grant packet authority.
+`NET_BROKER_OP_PACKET_RX_MODE` (all arguments zero) declares the attachment:
+`NET_BROKER_PACKET_RX_MODE_DOORBELL` (valid single-vector MSI-X and doorbell
+registers) or `..._POLLING_ONLY` (no receive interrupt); any other wire value
+is refused by netd as `EPROTO`, and a missing aperture is `NoDevice`.
+`NET_BROKER_OP_PACKET_WAIT_RX` takes all-zero arguments and has no timer: it
+parks until the RX ring is non-empty, the doorbell fires, or the transport
+lease changes (revoke wakes it; the lease revision is rechecked after
+scheduler arming). Only the current netd owner may wait; the kernel uses a
+single waiter. A polling-only attachment returns `EOPNOTSUPP`; netd never
+calls the wait after a polling-only declaration, and an `EOPNOTSUPP` after a
+doorbell declaration is a contradiction that netd fails closed on with a
+bounded retry. An IRQ or cursor check never consumes a frame, and an IRQ does
+not grant packet authority.
 `DISPLAY_INFO_FLAG_DVM_SCANOUT` is a one-way provenance bit propagated from
 the DVM framebuffer registration. It can only downgrade trust: it never
 attests the display. `COMMERCIAL_MAX_UISERVER_OP_TRUSTED_UI_STATUS` reports

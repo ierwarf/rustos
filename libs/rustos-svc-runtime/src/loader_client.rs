@@ -1,5 +1,6 @@
 //! Synchronous caller view over loaderd's bounded asynchronous image staging.
-//! Each wire call remains short; polling never renews the absolute work lease.
+//! BEGIN may remain parked at loaderd for local capacity under the original
+//! deadline; polling never renews the absolute work lease.
 use core::mem::size_of;
 use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
 use rustos_user_abi::performance::{EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS, IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS};
@@ -144,7 +145,8 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
             // even for a minimal backoff. The next RPC rechecks the deadline.
             let delay_ms = (remaining / NANOS_PER_MILLI).min(backoff_ms);
             if delay_ms == 0 { return Err(110); }
-            // timing(backoff): loaderd answered busy (no staging capacity); retry cadence, not a completion wait
+            // timing(backoff): a delivered no-effect refusal (queue saturation or
+            // downstream admission) permits retry; an uncertain ACK never does.
             crate::syscall::sleep_millis(delay_ms);
             Ok(())
         },

@@ -860,6 +860,18 @@ pub fn detach_task(handle: ProcessHandle) -> Option<()> {
     Some(())
 }
 
+/// Process-table generation of the slot that holds `process_id`, live or
+/// already exiting. Retirement publishers use it to bind a terminal record to
+/// the exact incarnation that ended: the slot is retained until the process is
+/// reaped, which is after every lifecycle publication, so a reused PID cannot
+/// answer for an earlier generation.
+pub fn process_generation_by_pid(process_id: u64) -> Option<u32> {
+    let table = PROCESS_TABLE.lock();
+    let index = table.find_pid_slot(process_id, |_| true)?;
+    table.slots[index].object.as_deref()?;
+    Some(table.slots[index].generation)
+}
+
 pub fn parent_process_id_of(process_id: u64) -> Option<u64> {
     let table = PROCESS_TABLE.lock();
     let index = table.find_pid_slot(process_id, |_| true)?;

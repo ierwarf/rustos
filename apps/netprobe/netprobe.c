@@ -13,22 +13,22 @@
 #include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
 
 static void debug_line(const char *message) {
     char record[256];
     size_t len = strlen(message);
     if (len >= sizeof(record)) {
         static const char overflow[] = "netprobe: diagnostic record too long\n";
-        (void)syscall(SYS_RUSTOS_DEBUG_PRINT, overflow, sizeof(overflow) - 1);
+        (void)rustos_debug_write(overflow, sizeof(overflow) - 1);
         return;
     }
     memcpy(record, message, len);
     record[len] = '\n';
     // One bounded syscall record prevents another service's line from being
     // interleaved between a proof message and its separate terminator.
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, record, len + 1);
+    (void)rustos_debug_write(record, len + 1);
 }
 
 static void log_line(const char *message) {

@@ -4,6 +4,24 @@
 
 ## Process Loader Surface (`loaderd` + `procd`)
 
+Procd policy calls use detachable reply authority, including SHORT calls. The
+v5 procd wire carries the kernel's absolute monotonic cutoff; its relative
+budget can only shorten that cutoff. A child request observed during its
+parent's fork is retained with its original reply capability and deadline in
+a 32-entry bounded queue. The last
+fork owner resumes it after inheritance, without blocking the receiver; expired
+requests are refused without effects. Saturation is a no-effect refusal and may
+still cause the compat bounded retry. The normal no-contention SHORT path still
+executes on the receiver. Loaderd parks up to 16 authenticated BEGIN requests with the original reply
+capability, transferred placement descriptor, sender and absolute deadline while
+its local two-slot image table is full. A release or the actual earliest lease
+expiry resumes admission; an expired request has no effect. Saturation and
+VFS snapshot refusals remain no-effect busy replies and use the existing retry
+path. Transport errors or ambiguous acknowledgements never replay BEGIN. The
+authenticated handle receive has a bounded variant that preserves the same
+atomic descriptor copyout and returns EAGAIN on idle timeout.
+
+
 Exact positioned reads used by loader admission advance through short positive
 `pread64` results. A zero read before filling the destination is a truncated
 image (`ENOEXEC`); an overflowing file offset is rejected. Header and section
@@ -92,6 +110,27 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   exactly against `SYS_RUSTOS_TASK_CAPACITY` or refuses (`EINVAL` structural,
   `EAGAIN` transient, naming the limit in its debug line); see
   [Application Job request and grant](../../architecture/job-model.md#application-job-request-and-grant).
+- `SYS_RUSTOS_PROC_EXIT_WATCH` (`0x5255_0074`, `RustosProcExitWatchArgs` v1;
+  ops ENROLL/TAKE/CANCEL) gives the creator of a start-suspended child exact
+  exit evidence without `wait4` parenthood. ENROLL requires that the caller
+  still holds the one-shot deferred-activation authority for this exact target
+  generation (the check and the registry insert share the activation registry
+  leaf, so activation either consumed the authority first and ENROLL fails, or
+  the watch exists before the child can run) and owns the notification
+  endpoint; it returns the target's process generation. Both retirement paths
+  (`finish_linux_process_termination`, `finalize_terminated_process`) reach
+  `record_process_exit`, which, after queueing the policy-service lifecycle
+  events, stores `(pid, generation, wait status)` for the exact generation
+  under the watch registry lock, drops it, and only then notifies the
+  watcher's endpoint (`notify_endpoint`, latched). TAKE copies up to 16
+  records and removes exactly the copied ones after a successful copy-out;
+  CANCEL withdraws a watch the creator retired itself; the watcher's own
+  retirement drops its watches after its deferred-activation records are
+  removed. Table capacity is 128 (EAGAIN), a second watch of one pid is EEXIST.
+  runtimed enrolls before `bind`/activation in both launch paths and refuses
+  to activate an unwatched child; a record whose generation differs from its
+  ledger entry (reused pid) is dropped. A refused notify leaves the record in
+  place and falls back only to the broker's audited liveness backstop.
 - Loader request ABI v6 adds `completion_endpoint`: on a begin request, an
   endpoint the requester owns and opened to vfsd with
   `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`. loaderd forwards it to vfsd's snapshot
@@ -262,9 +301,15 @@ take the record exactly once and close its descriptors (`cancel_owner`,
 `expire_one` are idempotent); `StageStats` (`begun`, `refused_full`,
 `interpreter_stages`, `committed`, `undone`, `high_water`) is sampled into the
 BUSY log. Not converted: PE import/DLL snapshots, `probe_image`/`stage_release_file`
-and the rootd personality gate still wait inside the turn that needs them; the
-loader client polls every 5 ms because no wake primitive links a vfsd job to its
-poller.
+and the rootd personality gate still wait inside the turn that needs them. Pending
+vfsd jobs notify the client's completion pacer, with a 250 ms backstop and a
+5 ms fallback when notification is unavailable or has missed repeatedly.
+Admission is separate: a BUSY begin still retries with 5–50 ms backoff. BUSY
+can come from either the loaderd lease table or the vfsd snapshot begin, and
+neither refusal registers an availability waiter. Loaderd reaps expired leases
+only on a later receive, so an event-only replacement also needs expiry-driven
+reaping, bounded waiter registration and vfsd admission notifications; the
+existing per-job completion endpoint does not supply that contract.
 
 VALIDATE_IMAGE is a separate trusted rootd/sessiond operation: it stages and
 validates the actual sealed object (including bounded full-content readback),

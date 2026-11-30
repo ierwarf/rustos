@@ -10,10 +10,8 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
-#ifndef SYS_RUSTOS_DEBUG_PRINT
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
-#endif
 
 #define SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT 0x5255000fUL
 #define SYS_RUSTOS_PROC_PREPARE_BROKER 0x52550026UL
@@ -29,9 +27,9 @@ struct proc_prepare_args {
 static void debug_write(const char *message) {
     size_t len = strlen(message);
     if (len != 0) {
-        (void)syscall(SYS_RUSTOS_DEBUG_PRINT, message, len);
+        (void)rustos_debug_write(message, len);
     }
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, "\n", 1UL);
+    (void)rustos_debug_write("\n", 1UL);
 }
 
 static void log_status(const char *name, long rc, int err) {

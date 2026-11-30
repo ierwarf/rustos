@@ -8,6 +8,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, MutexGuard};
 
@@ -91,11 +92,79 @@ impl Allocation {
     }
 }
 
+/// Teardown epoch: bumped after every capability or mapping reference to an
+/// app buffer has been released. Reclaim needs custody references to reach 1,
+/// so this is the producer edge for a reaper that has nothing else to observe.
+/// The value is only a hint; the pool remains the authority.
+static TEARDOWN_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Task parked on the epoch (one consumer: the devmgrd teardown watcher).
+static TEARDOWN_WAITER: AtomicU64 = AtomicU64::new(0);
+/// Epoch values are handed to userspace as non-negative syscall results.
+pub const TEARDOWN_EPOCH_MASK: u64 = u64::MAX >> 2;
+
+pub fn teardown_epoch() -> u64 {
+    // ORDERING: SeqCst pairs with the SeqCst waiter registration in `arm_teardown_waiter` (store-buffering: the
+    // consumer registers then rechecks this epoch; the producer bumps it then reads the registration).
+    TEARDOWN_EPOCH.load(Ordering::SeqCst) & TEARDOWN_EPOCH_MASK
+}
+
+/// Registers `task` to be woken by the next teardown. The caller must recheck
+/// `teardown_epoch` after this returns true and before parking. Fails when
+/// another live task is already registered.
+pub fn arm_teardown_waiter(task: u64) -> bool {
+    arm_waiter_slot(&TEARDOWN_WAITER, task, crate::multitask::is_user_task_alive)
+}
+
+pub fn disarm_teardown_waiter(task: u64) {
+    let _ = TEARDOWN_WAITER.compare_exchange(task, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+fn arm_waiter_slot(slot: &AtomicU64, task: u64, alive: impl Fn(u64) -> bool) -> bool {
+    if task == 0 {
+        return false;
+    }
+    let current = slot.load(Ordering::SeqCst);
+    if current == task || (current != 0 && alive(current)) {
+        return current == task;
+    }
+    slot.compare_exchange(current, task, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
+/// Called only after the released reference is gone (the Arc decrement has
+/// happened), so a woken consumer that rechecks custody sees the new counts.
+fn publish_teardown() {
+    publish_teardown_with(&TEARDOWN_EPOCH, &TEARDOWN_WAITER, |task| {
+        let _ = crate::multitask::wake_task(task);
+    });
+}
+
+fn publish_teardown_with(epoch: &AtomicU64, waiter: &AtomicU64, wake: impl FnOnce(u64)) {
+    // ORDERING: SeqCst epoch bump then SeqCst waiter read; see `teardown_epoch`. The wake runs outside every lock
+    // of this module and `wake_task` defers itself under disabled preemption.
+    epoch.fetch_add(1, Ordering::SeqCst);
+    if waiter.load(Ordering::SeqCst) != 0 {
+        let task = waiter.swap(0, Ordering::SeqCst);
+        if task != 0 {
+            wake(task);
+        }
+    }
+}
+
 /// An attenuable capability, not a physical-address-bearing userspace token.
+/// `allocation` is released explicitly in `Drop` so the teardown epoch is
+/// published after the reference count has already dropped.
 #[derive(Clone, Debug)]
 pub struct BufferCapability {
-    allocation: Arc<Allocation>,
+    allocation: ManuallyDrop<Arc<Allocation>>,
     rights: BufferRights,
+}
+
+impl Drop for BufferCapability {
+    fn drop(&mut self) {
+        // SAFETY: `allocation` is dropped exactly once, here, and never used again.
+        unsafe { ManuallyDrop::drop(&mut self.allocation) };
+        publish_teardown();
+    }
 }
 
 impl BufferCapability {
@@ -170,7 +239,7 @@ impl BufferCapability {
             return Err(BufferError::Stale);
         }
         Ok(Self {
-            allocation: Arc::clone(&self.allocation),
+            allocation: ManuallyDrop::new(Arc::clone(&self.allocation)),
             rights,
         })
     }
@@ -215,7 +284,7 @@ impl BufferCapability {
                 }
             })?;
         Ok(BufferMappingHold {
-            allocation: Arc::clone(&self.allocation),
+            allocation: ManuallyDrop::new(Arc::clone(&self.allocation)),
         })
     }
 }
@@ -228,7 +297,7 @@ impl BufferCapability {
 /// the range then stays quarantined and is never reused.
 #[derive(Debug)]
 pub struct BufferMappingHold {
-    allocation: Arc<Allocation>,
+    allocation: ManuallyDrop<Arc<Allocation>>,
 }
 
 impl BufferMappingHold {
@@ -245,6 +314,9 @@ impl Drop for BufferMappingHold {
     fn drop(&mut self) {
         let previous = self.allocation.mappings.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous & MAP_COUNT != 0);
+        // SAFETY: dropped exactly once, here; the mapping count was released first.
+        unsafe { ManuallyDrop::drop(&mut self.allocation) };
+        publish_teardown();
     }
 }
 
@@ -335,7 +407,10 @@ impl BufferPool {
             },
         );
         self.next_id = next;
-        Ok(BufferCapability { allocation, rights })
+        Ok(BufferCapability {
+            allocation: ManuallyDrop::new(allocation),
+            rights,
+        })
     }
 
     /// Only the trusted provider may use the offset to export a matching range.
@@ -453,6 +528,40 @@ mod tests {
     }
     fn pool() -> BufferPool {
         BufferPool::new(3 * PAGE_SIZE)
+    }
+
+    #[test]
+    fn capability_and_mapping_drops_publish_after_the_reference_is_gone() {
+        let mut p = pool();
+        let a = p.allocate(owner(), PAGE_SIZE, BufferRights::ALL).unwrap();
+        let c = a.attenuate(BufferRights::ALL).unwrap();
+        let hold = a.admit_mapping(0, PAGE_SIZE, false).unwrap();
+        assert_eq!(a.custody_references(), 4);
+        let before = TEARDOWN_EPOCH.load(Ordering::SeqCst);
+        drop(c);
+        assert!(TEARDOWN_EPOCH.load(Ordering::SeqCst) > before);
+        let before = TEARDOWN_EPOCH.load(Ordering::SeqCst);
+        drop(hold);
+        assert!(TEARDOWN_EPOCH.load(Ordering::SeqCst) > before);
+        assert_eq!(a.custody_references(), 2);
+        assert_eq!(teardown_epoch(), TEARDOWN_EPOCH.load(Ordering::SeqCst) & TEARDOWN_EPOCH_MASK);
+    }
+
+    #[test]
+    fn teardown_publish_wakes_an_armed_waiter_once_and_skips_an_unarmed_one() {
+        let (epoch, waiter) = (AtomicU64::new(5), AtomicU64::new(0));
+        publish_teardown_with(&epoch, &waiter, |_| panic!("nobody armed"));
+        assert_eq!(epoch.load(Ordering::SeqCst), 6);
+        assert!(arm_waiter_slot(&waiter, 9, |_| true));
+        assert!(arm_waiter_slot(&waiter, 9, |_| true), "re-arming the same task is idempotent");
+        assert!(!arm_waiter_slot(&waiter, 10, |_| true), "a live waiter is not displaced");
+        assert!(arm_waiter_slot(&waiter, 10, |t| t != 9), "a dead waiter is reclaimed");
+        let mut woken = alloc::vec::Vec::new();
+        publish_teardown_with(&epoch, &waiter, |t| woken.push(t));
+        publish_teardown_with(&epoch, &waiter, |t| woken.push(t));
+        assert_eq!(woken, [10]);
+        assert_eq!(epoch.load(Ordering::SeqCst), 8);
+        assert!(!arm_waiter_slot(&waiter, 0, |_| true));
     }
 
     #[test]

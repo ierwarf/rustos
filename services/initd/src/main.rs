@@ -59,6 +59,7 @@ use rustos_user_abi::syscall::{
 mod activation;
 mod lease_reconciliation;
 mod update_supervisor;
+mod supervision_watch;
 mod scheduling_context;
 
 use scheduling_context::request_scheduling_context_authority;
@@ -88,10 +89,7 @@ static CHILD_HUB: child_events::ChildHub = child_events::ChildHub::new();
 /// First relaunch delay; doubles per recent failure up to `RETRY_BACKOFF_MAX`.
 const RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
-// timing(reconcile): initd re-reads rootd's lease table every 100 ms because rootd
-// publishes no lease-change event toward initd (design: rootd change watch in
-// docs/ai/polling-p1.md). Child exits do not wait for this: `CHILD_HUB` wakes the
-// supervisor on the exit itself.
+#[cfg(test)]
 const ROOTD_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_millis(100);
 // timing(park): bound immediate turns while a due deadline cannot make progress.
 const SUPERVISOR_WAIT_FLOOR: Duration = Duration::from_millis(2);
@@ -272,6 +270,9 @@ fn main() {
     let mut running = BTreeMap::<i32, RunningService>::new();
     let mut launched_once_packages = BTreeSet::new();
     let mut retry_state = BTreeMap::<String, RetryState>::new();
+    if let Err(errno) = supervision_watch::start() {
+        boot_line(&format!("initd: supervisor subscription unavailable errno={errno}; audit fallback"));
+    }
     let mut rootd_lease_recovery = lease_reconciliation::RootdLeaseReconciler::default();
     let mut update_recovery = update_supervisor::UpdateReconciler::default();
     let mut defer_secondary_services_until = None::<Instant>;
@@ -298,10 +299,11 @@ fn main() {
             fail_closed_after_children_cleanup(&pids, &format!("initd: fatal startup timeout v=1 phase=admission exec={} package={} errno={}", entry.exec, entry.package_id, libc::ETIMEDOUT));
         }
         let parent_deadline = (!startup_complete).then_some(startup_deadline);
-        update_recovery.poll(Instant::now(), parent_deadline);
-
+        let watch_changed = supervision_watch::take_change();
         let now = Instant::now();
-        if now >= next_rootd_lease_reconciliation {
+        update_recovery.drive(now, watch_changed, parent_deadline);
+
+        if watch_changed || now >= next_rootd_lease_reconciliation {
             if initial_lease_reconciliation {
                 boot_line("initd: initial lease reconciliation begin");
             }
@@ -322,7 +324,9 @@ fn main() {
                 boot_line("initd: initial lease reconciliation done");
                 initial_lease_reconciliation = false;
             }
-            next_rootd_lease_reconciliation = now + ROOTD_LEASE_RECONCILIATION_INTERVAL;
+            let now = Instant::now();
+            next_rootd_lease_reconciliation = rootd_lease_recovery.next_retry(now)
+                .unwrap_or(now + supervision_watch::AUDIT_INTERVAL);
         }
 
         // Spawn, withdrawal and endpoint admission update these sets in the
@@ -1167,8 +1171,8 @@ fn supervisor_wait(
         .chain(retry_at.filter(|due| *due > now))
         .map(|due| due.saturating_duration_since(now))
         .min()
-        .unwrap_or(ROOTD_LEASE_RECONCILIATION_INTERVAL)
-        .clamp(SUPERVISOR_WAIT_FLOOR, ROOTD_LEASE_RECONCILIATION_INTERVAL)
+        .unwrap_or(supervision_watch::AUDIT_INTERVAL)
+        .max(SUPERVISOR_WAIT_FLOOR)
 }
 
 fn record_launch_failure(

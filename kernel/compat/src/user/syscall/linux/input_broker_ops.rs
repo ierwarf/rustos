@@ -166,18 +166,71 @@ pub(super) fn syscall_linux_rustos_input_ingest_broker(args_ptr: u64) -> u64 {
     })())
 }
 
+/// Longest admission wait a caller may request (ns). Bounds the startup
+/// deadline the broker accepts; it is an expiry clock, not a retry interval.
+const INPUT_ADMISSION_TIMEOUT_MAX_NS: u64 = 300_000_000_000;
+
+/// Outcome of one admission attempt of the ingestion worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmissionStep {
+    /// Admitted: park on the ring (watchdog-bounded) for raw records.
+    Admitted,
+    /// Not admitted: park on the admission epoch until it changes or expires.
+    Park,
+}
+
+/// Decide the park mode after one admission attempt. Pure so the protocol is
+/// unit-tested: a refusal must never fall back to the ring watchdog, and an
+/// admitted worker must never wait on the admission epoch.
+fn admission_step(slot_held: bool, policy_ready: bool, wake_armed: bool) -> AdmissionStep {
+    if slot_held && policy_ready && wake_armed {
+        AdmissionStep::Admitted
+    } else {
+        AdmissionStep::Park
+    }
+}
+
+/// True when a waiter that snapshotted `snapshot` before inspecting state must
+/// not park: the epoch moved while it registered (lost-wake window closed).
+fn admission_epoch_moved(snapshot: u64, current: u64) -> bool {
+    snapshot != current
+}
+
+fn admission_deadline_tick(timeout_ns: u64) -> u64 {
+    let ticks_per_second = crate::arch::rtc::ticks_per_second().max(1);
+    let ticks = (u128::from(timeout_ns) * u128::from(ticks_per_second)).div_ceil(1_000_000_000);
+    crate::arch::rtc::ticks().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX).max(1))
+}
+
 /// Sleep the inputd-owned ingestion worker until either a decoded ingress
 /// record or a raw DVM ring record is available. The MSI-X leaf only wakes the
 /// waiter; this capability-gated task-context turn remains the sole consumer
 /// and therefore cannot move input policy back into ring0.
-pub(super) fn syscall_linux_rustos_input_wait_broker() -> u64 {
+///
+/// `admission_timeout_ns` is the startup expiry for aperture admission. While
+/// the aperture is not admitted the worker parks on the transport's admission
+/// epoch (snapshot, register, recheck) and is woken by install, revoke
+/// quiescence, withdraw and a doorbell; only the expiry clock or a sticky
+/// refusal ends the wait with an error. An admitted worker waits on ring
+/// records with the independent watchdog below.
+pub(super) fn syscall_linux_rustos_input_wait_broker(admission_timeout_ns: u64) -> u64 {
     if !ipc_ops::current_process_has_service_capability(ServiceCapability::InputPolicy) {
         return linux_errno(LINUX_EPERM);
     }
+    if admission_timeout_ns == 0 || admission_timeout_ns > INPUT_ADMISSION_TIMEOUT_MAX_NS {
+        return linux_errno(LINUX_EINVAL);
+    }
+    let admission_deadline = admission_deadline_tick(admission_timeout_ns);
 
     loop {
+        // Snapshot BEFORE inspecting any admission state.
+        let epoch = kernel_io_manager::api::input::transport::admission_epoch();
         if kernel_io_manager::api::input::transport::has_pending_records() {
             return 0;
+        }
+        if kernel_io_manager::api::input::transport::install_refused() {
+            // Sticky per boot: no event can admit this aperture. Fail closed.
+            return linux_errno(LINUX_ENODEV);
         }
         let Some(task_id) = multitask::current_task_id() else {
             return linux_errno(LINUX_EINVAL);
@@ -189,26 +242,60 @@ pub(super) fn syscall_linux_rustos_input_wait_broker() -> u64 {
             multitask::cond_resched();
             continue;
         }
-        if !kernel_io_manager::api::input::transport::arm_inputd_ingestion_waiter(task_id) {
-            let _ = multitask::cancel_block_current_task();
-            return linux_errno(LINUX_EBUSY);
-        }
+        let slot_held = kernel_io_manager::api::input::transport::arm_inputd_ingestion_waiter(task_id);
         // This capability check plus the successfully armed single waiter is
         // the input-ring consumer admission point. Publishing readiness from
         // an application's poll path creates a boot cycle: L0 waits for the
         // flag before producing, while no app is required to poll during
-        // bootstrap. Fail closed if the DVM aperture cannot be admitted.
-        if !kernel_io_manager::api::input::mark_dvm_policy_consumer_ready() {
-            kernel_io_manager::api::input::transport::disarm_inputd_ingestion_waiter(task_id);
-            let _ = multitask::cancel_block_current_task();
-            return linux_errno(LINUX_ENODEV);
+        // bootstrap. A refusal parks on the admission epoch instead of
+        // returning, so the caller never has to retry.
+        let policy_ready = slot_held
+            && kernel_io_manager::api::input::mark_dvm_policy_consumer_ready();
+        let wake_armed =
+            policy_ready && kernel_io_manager::api::input::transport::arm_consumer_wake();
+        let admitted = admission_step(slot_held, policy_ready, wake_armed) == AdmissionStep::Admitted;
+
+        if !admitted {
+            if slot_held {
+                kernel_io_manager::api::input::transport::disarm_inputd_ingestion_waiter(task_id);
+            }
+            if crate::arch::rtc::ticks() >= admission_deadline {
+                let _ = multitask::cancel_block_current_task();
+                return linux_errno(LINUX_ETIMEDOUT);
+            }
+            // The generic waiter list has no single-holder limit, so a live
+            // predecessor holding the ingestion slot cannot strand this
+            // worker; its teardown publishes an epoch change.
+            if !kernel_io_manager::api::input::transport::arm_input_waiter(task_id) {
+                let _ = multitask::cancel_block_current_task();
+                return linux_errno(LINUX_EINVAL);
+            }
+            // Recheck after registration: any change published since the
+            // snapshot either woke this registration or is visible here.
+            if admission_epoch_moved(
+                epoch,
+                kernel_io_manager::api::input::transport::admission_epoch(),
+            ) || kernel_io_manager::api::input::transport::has_pending_records()
+            {
+                kernel_io_manager::api::input::transport::disarm_input_waiter(task_id);
+                let _ = multitask::cancel_block_current_task();
+                continue;
+            }
+            if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, admission_deadline) {
+                kernel_io_manager::api::input::transport::disarm_input_waiter(task_id);
+                let _ = multitask::cancel_block_current_task();
+                return linux_errno(LINUX_EBUSY);
+            }
+            let committed = multitask::commit_block_current_task_and_yield();
+            kernel_io_manager::api::input::transport::disarm_input_waiter(task_id);
+            crate::arch::rtc::disarm_sleep_waiter(task_id);
+            if committed.is_none() {
+                return linux_errno(LINUX_EINVAL);
+            }
+            continue;
         }
-        if !kernel_io_manager::api::input::transport::arm_consumer_wake() {
-            kernel_io_manager::api::input::transport::disarm_inputd_ingestion_waiter(task_id);
-            let _ = multitask::cancel_block_current_task();
-            return linux_errno(LINUX_ENODEV);
-        }
-        // Close the interrupt→wait registration race. A producer that commits
+
+        // Close the interrupt->wait registration race. A producer that commits
         // after the first check must either wake this task or be observed here.
         if kernel_io_manager::api::input::transport::has_pending_records() {
             kernel_io_manager::api::input::transport::disarm_inputd_ingestion_waiter(task_id);
@@ -275,6 +362,25 @@ mod tests {
         assert!(!input_broker_abi_is_current(
             INPUTD_IPC_ABI_VERSION.saturating_sub(1)
         ));
+    }
+
+    #[test]
+    fn refused_admission_parks_on_the_epoch_and_never_on_the_ring_watchdog() {
+        assert_eq!(admission_step(true, true, true), AdmissionStep::Admitted);
+        // Each refusal point (slot held by a live predecessor, install not
+        // admitted, wake generation not armable) must park, not return an
+        // errno the caller would retry on a timer.
+        assert_eq!(admission_step(false, false, false), AdmissionStep::Park);
+        assert_eq!(admission_step(true, false, false), AdmissionStep::Park);
+        assert_eq!(admission_step(true, true, false), AdmissionStep::Park);
+    }
+
+    #[test]
+    fn epoch_change_between_snapshot_and_registration_blocks_the_park() {
+        // A publication after the snapshot but before registration is the
+        // lost-wake window: the recheck must see it and refuse to sleep.
+        assert!(admission_epoch_moved(7, 8));
+        assert!(!admission_epoch_moved(8, 8));
     }
 
     #[test]

@@ -106,8 +106,12 @@ rg -Fq 'bootstrap_idle_boundary(' "$rootd" \
     echo "rootd lost its tested progress-aware bootstrap idle boundary" >&2
     exit 1
 }
-rg -Fq 'ROOTD_SUPERVISOR_IDLE_POLL_MS: u64 = 10' "$performance" || {
-    echo "rootd steady-state supervisor poll bound drifted" >&2
+if rg -Fq 'ROOTD_SUPERVISOR_IDLE_POLL_MS' "$rootd" "$performance"; then
+    echo "rootd bootstrap supervisor regressed to a fixed idle poll slice" >&2
+    exit 1
+fi
+rg -Fq 'fn bootstrap_idle_ms(' "$rootd" || {
+    echo "rootd bootstrap idle wait lost its owned-deadline computation" >&2
     exit 1
 }
 rootd_source="$(cat "$rootd")"
@@ -115,7 +119,8 @@ grep -Fq 'SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED' <<<"$rootd_source" || {
     echo "rootd steady-state supervisor stopped using the bounded IPC receive" >&2
     exit 1
 }
-grep -Fq 'Some(rustos_user_abi::performance::ROOTD_SUPERVISOR_IDLE_POLL_MS)' <<<"$rootd_source" || {
+grep -Fq 'Some(idle_ms)' <<<"$rootd_source" \
+    && grep -Fq 'let due_ns = supervisor_due_ns(' <<<"$rootd_source" || {
     echo "rootd steady-state supervisor lost its bounded message-or-timeout deadline" >&2
     exit 1
 }
@@ -135,7 +140,7 @@ rg -Fq 'drain_session_request_burst(broker.session_endpoint, &mut broker.state)'
 }
 rg -Fq 'const ROOTD_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_millis(100);' services/initd/src/main.rs \
     && rg -Fq 'pub(crate) const IDLE_BACKSTOP: Duration = Duration::from_millis(1_000);' "$runtimed_main" \
-    && rg -Fq 'const INET_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(10);' services/netd/src/main.rs || {
+    && rg -Fq 'const PACKET_POLLING_ONLY_CADENCE: Duration = Duration::from_millis(10);' services/netd/src/main.rs || {
         echo "steady-state Ring3 pollers regained sub-10ms scheduler churn" >&2
         exit 1
     }

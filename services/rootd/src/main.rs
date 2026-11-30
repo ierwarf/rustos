@@ -39,6 +39,8 @@ mod service_policy;
 mod service_health;
 mod activation_owner;
 mod service_updates;
+mod supervision_watch;
+use rustos_user_abi::syscall::COMMERCIAL_MAX_ROOTD_OP_SUPERVISION_WATCH;
 mod update_journal;
 mod loader_realm;
 mod loader_transaction;
@@ -139,6 +141,9 @@ const INITD_SPAWN_MAX_ATTEMPTS: u32 = 64;
 // registry lookup runs at most this often per unready service.
 const CORE_READINESS_POLL_INTERVAL_MS: u32 = 250;
 const CORE_READINESS_POLL_MAX: u32 = 20;
+// timing(pace): the governor's settle/backoff windows and the inline fallback run
+// on this cadence while pressure is engaged; an idle system waits on the kernel's
+// free-page edge (`pressure_gate::wait_ms`).
 const MEMORY_CENSUS_INTERVAL_NS: u64 = 20_000_000;
 const PRESSURE_THREAD_STACK_BYTES: usize = 32 * 1024;
 
@@ -375,8 +380,14 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
         );
         supervise_core_readiness(&mut leases, &mut next_core_readiness_poll_ns);
         if !service_dependencies_ready(INITD_LEASE_INDEX) {
+            let idle_ms = bootstrap_idle_ms(
+                &leases,
+                next_core_readiness_poll_ns,
+                rustos_svc_runtime::syscall::monotonic_nanos(),
+            );
             bootstrap_idle_boundary(
                 served,
+                idle_ms,
                 |timeout_ms| {
                     serve_rootd_once(
                         endpoint,
@@ -456,6 +467,7 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
     // before the first supervision pass; not a wait on any condition.
     yield_now();
     let mut last_pass_ns = rustos_svc_runtime::syscall::monotonic_nanos();
+    let mut loader_realm_retry_ns = 0;
     loop {
         // Memory-pressure policy is owned by a dedicated thread that shares no
         // blocking dependency with this loop (loaderd/initd IPC, restarts,
@@ -488,27 +500,71 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
         supervise_service_health(&leases, &post_init_leases, &mut service_checkpoints);
         supervise_update_deadlines(&mut service_checkpoints);
         supervise_orphaned_post_init(&mut post_init_leases, census_now_ns);
-        let _ = loader_realm::configure_ready(
-            endpoint, &mut leases, &mut post_init_leases, &mut service_checkpoints,
+        if loader_realm_pending(&leases)
+            && rustos_svc_runtime::syscall::monotonic_nanos() >= loader_realm_retry_ns
+            && loader_realm::configure_ready(
+                endpoint, &mut leases, &mut post_init_leases, &mut service_checkpoints,
+            ).is_err()
+        {
+            // timing(backoff): only a failed realm configuration owns this retry.
+            loader_realm_retry_ns = rustos_svc_runtime::syscall::monotonic_nanos()
+                .saturating_add(u64::from(CORE_READINESS_POLL_INTERVAL_MS) * 1_000_000);
+        }
+        service_checkpoints.supervision_watch.publish(&leases, &post_init_leases, &service_checkpoints.updates);
+        // Control IPC or the kernel's latched lifecycle publication wakes the
+        // endpoint. The receive budget covers only work with an owned due time.
+        let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
+        let due_ns = supervisor_due_ns(
+            &leases, &post_init_leases, &service_checkpoints, next_core_readiness_poll_ns,
+            loader_realm_retry_ns, PRESSURE_GATE.supervisor_due_ns(now_ns, MEMORY_CENSUS_INTERVAL_NS),
         );
-        // The drain above is deliberately nonblocking. Once all ready
-        // messages are consumed, this one wait is the idle boundary: a new
-        // control message wakes rootd immediately, while the bounded budget
-        // gives lifecycle/restart sources their next visit.
-        // timing(hardware): process-exit evidence lives in the kernel lifecycle
-        // queue, which publishes a sequence word but wakes no endpoint, so this
-        // 10 ms receive is the only way rootd sees an exit before its next
-        // deadline. Needs a kernel lifecycle-to-endpoint notification (design in
-        // docs/ai/polling-p1.md); then this wait becomes min(next deadline).
+        let idle_ms = due_ns.saturating_sub(now_ns).div_ceil(1_000_000).max(1);
         let _ = serve_rootd_once(
             endpoint,
             &leases,
             &mut post_init_leases,
             &mut service_checkpoints,
             false,
-            Some(rustos_user_abi::performance::ROOTD_SUPERVISOR_IDLE_POLL_MS),
+            Some(idle_ms),
         );
     }
+}
+
+fn loader_realm_pending(leases: &[Lease]) -> bool {
+    leases.iter().any(|lease| lease.service_id == IPC_SERVICE_LOADERD
+        && lease.pid != 0 && lease.state == ROOTD_LEASE_STATE_RUNNING
+        && !lease.application_realm_configured)
+}
+
+fn supervisor_due_ns(
+    leases: &[Lease],
+    post_init_leases: &[PostInitLease],
+    checkpoints: &ServiceCheckpointStore,
+    core_readiness_ns: u64,
+    loader_realm_retry_ns: u64,
+    pressure_due_ns: u64,
+) -> u64 {
+    let lease_due = leases.iter().filter_map(|lease| match lease.state {
+        ROOTD_LEASE_STATE_EXITED => Some(0),
+        ROOTD_LEASE_STATE_RESTART_PENDING => Some(lease.restart_not_before_ns),
+        ROOTD_LEASE_STATE_RUNNING if lease.restart_budget < RESTART_BUDGET_MAX => {
+            Some(if lease.healthy_since_ns == 0 { 0 } else {
+                lease.healthy_since_ns.saturating_add(
+                    rustos_user_abi::performance::SERVICE_HEALTHY_FORGIVENESS_MS * 1_000_000,
+                )
+            })
+        }
+        _ => None,
+    });
+    let orphan_due = post_init_leases.iter().filter(|lease| {
+        lease.state == ROOTD_LEASE_STATE_RUNNING && lease.orphan_deadline_ns != 0
+    }).map(|lease| lease.orphan_deadline_ns);
+    lease_due.chain(orphan_due)
+        .chain(checkpoints.health.next_expiry_ns())
+        .chain(checkpoints.updates.next_expiry_ns())
+        .chain(loader_realm_pending(leases).then_some(loader_realm_retry_ns))
+        .chain([core_readiness_ns, pressure_due_ns])
+        .min().unwrap_or(pressure_due_ns)
 }
 
 fn lease(spec: BootstrapServiceSpec) -> Lease {
@@ -1225,6 +1281,7 @@ fn serve_rootd_once(
             tid: sender_tid,
         },
     );
+    service_checkpoints.supervision_watch.publish(leases, post_init_leases, &service_checkpoints.updates);
     true
 }
 
@@ -1329,7 +1386,8 @@ fn validate_commercial_max_request(
             | COMMERCIAL_MAX_ROOTD_OP_DEPENDENCY_GRAPH => {
                 validate_empty_request_body(request, false)
             }
-            COMMERCIAL_MAX_ROOTD_OP_CORE_SERVICE_LEASE | COMMERCIAL_MAX_ROOTD_OP_RESTART_POLICY => {
+            COMMERCIAL_MAX_ROOTD_OP_CORE_SERVICE_LEASE | COMMERCIAL_MAX_ROOTD_OP_RESTART_POLICY
+            | COMMERCIAL_MAX_ROOTD_OP_SUPERVISION_WATCH => {
                 validate_empty_request_body(request, true)
             }
             COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL
@@ -1435,6 +1493,24 @@ fn fill_commercial_max_response(
         return fill_capability_response(request, leases, response);
     }
     match request.header.op {
+        COMMERCIAL_MAX_ROOTD_OP_SUPERVISION_WATCH => {
+            if request.arg0 == 0
+                || !leases.iter().any(|l| l.service_id == INITD_LEASE_ID && l.pid == sender.pid
+                    && l.state == ROOTD_LEASE_STATE_RUNNING)
+                || rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_INITD, sender.pid) < 0
+            {
+                return Err(13);
+            }
+            // Verifies delegated notify authority and latches an initial
+            // reconciliation even before the receiver enrolls with the kernel.
+            if rustos_svc_runtime::ipc::notify_endpoint(request.arg0) < 0 {
+                return Err(13);
+            }
+            service_checkpoints.supervision_watch.install(
+                sender.pid, request.arg0, leases, post_init_leases, &service_checkpoints.updates,
+            );
+            Ok(())
+        }
         COMMERCIAL_MAX_ROOTD_OP_BOOTSTRAP_MANIFEST => {
             fill_manifest_descriptors(leases, response);
             response.payload_len = write_manifest_payload(leases, &mut response.payload) as u32;
@@ -2437,6 +2513,8 @@ fn supervise_memory_pressure(
     );
     let mut line = [0_u8; 96];
     if status < 0 {
+        // Blind: calm cannot be proven, so the thread stays on its pace.
+        PRESSURE_GATE.publish_pass(None);
         if governor.first_report() {
             let len = memory_governor::format_line(
                 &mut line,
@@ -2564,7 +2642,18 @@ fn supervise_memory_pressure(
             debug_line(&line[..len]);
         }
     }
+    // Engaged while the kernel holds the subscription low, free pages are at
+    // or below the reserve, a kill is still settling, or the (env-gated) limit
+    // probe is stepping through its own states. Read after the verdict so a
+    // kill issued this pass keeps the next passes paced.
+    let engaged = census.flags & rustos_user_abi::syscall::ROOTD_MEMORY_BROKER_REPLY_PRESSURE_LOW != 0
+        || census.free_pages <= census.min_free_pages
+        || governor.episode_open()
+        || option_env!("RUSTOS_ROOTD_APP_LIMIT_PROBE") == Some("1");
+    PRESSURE_GATE.publish_pass(Some((census.min_free_pages, engaged)));
 }
+
+
 
 /// Publishes the protected-pid snapshot, makes sure the dedicated pressure
 /// thread exists, and runs the pass inline only while that thread is not
@@ -2674,14 +2763,71 @@ fn ensure_pressure_thread(_now_ns: u64) {}
 
 #[cfg(not(test))]
 extern "C" fn pressure_thread_entry() -> ! {
+    let wake = rustos_svc_runtime::notify_wait::NotifyWait::create().ok();
+    if wake.is_none() {
+        debug_line(b"rootd: pressure wake endpoint unavailable, pacing census\n");
+    }
+    let mut subscribed = false;
     loop {
         let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
-        PRESSURE_GATE.thread_step(now_ns, MEMORY_CENSUS_INTERVAL_NS, run_pressure_pass);
-        // timing(hardware): the kernel exposes memory counters but no
-        // low-watermark notification, so the census is sampled every 20 ms. Needs a
-        // kernel free-pages threshold notification (docs/ai/polling-p1.md).
-        rustos_svc_runtime::syscall::sleep_millis(MEMORY_CENSUS_INTERVAL_NS / 1_000_000);
+        // A skipped pass (the inline fallback holds the gate) proves nothing.
+        let ran = PRESSURE_GATE.thread_step(now_ns, MEMORY_CENSUS_INTERVAL_NS, run_pressure_pass);
+        // Armed after the first census reports the reserve. The kernel seeds its
+        // low state from the live counters and latches this endpoint at once, so
+        // the receive below returns and the next pass samples; every later
+        // threshold edge (down, or up past the hysteresis band) latches it again.
+        if let (false, Some(wake), threshold @ 1..) =
+            (subscribed, wake.as_ref(), PRESSURE_GATE.threshold_pages())
+        {
+            subscribed = subscribe_pressure(wake.endpoint(), threshold);
+        }
+        let wait_ms = pressure_gate::wait_ms(
+            !ran || PRESSURE_GATE.engaged(),
+            subscribed,
+            MEMORY_CENSUS_INTERVAL_NS / 1_000_000,
+        );
+        match wake.as_ref() {
+            // timing(heartbeat): the kernel latches this endpoint on every free-page
+            // edge, so an unengaged wait ends on the edge; the bound is the liveness
+            // beat the supervisor watchdog reads. timing(pace): while pressure is
+            // engaged the governor's settle windows need a pass every census interval.
+            Some(wake) => wake.wait(wait_ms),
+            // timing(backoff): no endpoint could be created; the census keeps its pace.
+            None => rustos_svc_runtime::syscall::sleep_millis(wait_ms),
+        }
     }
+}
+
+/// Registers `endpoint` with the kernel memory broker for free-page edges at
+/// `threshold_pages`. Failure is reported once and leaves the thread paced.
+#[cfg(not(test))]
+fn subscribe_pressure(endpoint: u64, threshold_pages: u64) -> bool {
+    static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let mut request = RustosRootdMemoryBrokerArgs {
+        abi_version: ROOTD_MEMORY_BROKER_ABI_VERSION,
+        flags: rustos_user_abi::syscall::ROOTD_MEMORY_BROKER_FLAG_SUBSCRIBE_PRESSURE,
+        notify_endpoint: endpoint,
+        threshold_pages,
+        ..RustosRootdMemoryBrokerArgs::default()
+    };
+    let status = syscall1(
+        SYS_RUSTOS_ROOTD_MEMORY_BROKER,
+        (&mut request as *mut RustosRootdMemoryBrokerArgs) as u64,
+    );
+    if status >= 0 {
+        debug_line(b"rootd: memory pressure subscription armed\n");
+        return true;
+    }
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        let mut line = [0_u8; 96];
+        let len = memory_governor::format_line(
+            &mut line,
+            b"rootd: memory pressure subscription rejected errno:",
+            &[(-status) as u64],
+        );
+        debug_line(&line[..len]);
+    }
+    false
 }
 
 /// A supervisor pass normally takes about the 10 ms idle poll. Anything past
@@ -3161,8 +3307,7 @@ fn restart_failed_leases(
     service_checkpoints: &mut ServiceCheckpointStore,
 ) {
     // Backoff is a per-lease deadline, never a blocking wait: the caller's
-    // idle receive (ROOTD_SUPERVISOR_IDLE_POLL_MS) is the only sleep, so rootd
-    // keeps serving IPC while a crash-looping service waits out its delay.
+    // receive includes it in the minimum deadline and keeps serving IPC.
     let mut now_ns = None;
     for index in 0..leases.len() {
         let lease = &mut leases[index];
@@ -3364,34 +3509,53 @@ fn cleanup_failed_initial_activation(
 
 /// The idle boundary of the bootstrap readiness loop, the same shape as the
 /// post-init supervisor's: after a nonblocking drain found nothing, wait for the
-/// next control message for at most one idle poll, and serve it if it arrives.
+/// next control message for at most `idle_ms`, and serve it if it arrives.
+///
+/// `idle_ms` is the nearest deadline rootd itself owns in this phase
+/// (`bootstrap_idle_ms`); every event it must react to ends the wait early
+/// through the endpoint's latched notification: a control message, a lifecycle
+/// exit queued for rootd, and a core service's endpoint registration
+/// (`notify_rootd_supervisor`). Nothing is discovered by the wait elapsing.
 ///
 /// Rootd's supervisor endpoint stays live while it waits for the core services.
 /// Their heartbeat threads (`rustos_svc_runtime::heartbeat`, 250 ms call limit)
-/// and readiness reports start calling it during this phase. The earlier wait
-/// slept the whole 250 ms readiness window (the since-deleted rootd timer broker in
-/// 10 ms slices) without receiving, so every call made in that window expired as
-/// `ipc-service-reply-timeout` before rootd looked at its endpoint again.
-/// Readiness is re-checked by the caller after every boundary (at most one idle
-/// poll apart, as before), and the readiness budget is charged by monotonic time
-/// in `supervise_core_readiness`, not by the number of boundaries, so serving
+/// and readiness reports start calling it during this phase, so the wait is
+/// always a receive, never a sleep. Readiness is re-checked by the caller after
+/// every boundary and the readiness budget is charged by monotonic time in
+/// `supervise_core_readiness`, not by the number of boundaries, so serving
 /// traffic early cannot shorten or extend a service's readiness deadline. A
 /// drain that hit its budget yields instead: more requests may already be queued.
 fn bootstrap_idle_boundary(
     served: usize,
+    idle_ms: u64,
     serve_bounded: impl FnOnce(u64) -> bool,
     yield_now: impl FnOnce(),
 ) {
     if served == 0 {
-        // timing(hardware): same lifecycle-evidence gap as the post-init idle
-        // receive in `main`; service endpoint publication is also only
-        // observable by lookup. Bounded by ROOTD_SUPERVISOR_IDLE_POLL_MS.
-        let _ = serve_bounded(rustos_user_abi::performance::ROOTD_SUPERVISOR_IDLE_POLL_MS);
+        // timing(expiry): the receive ends at the nearest owned deadline (core readiness charge or restart backoff); control messages, lifecycle exits and service registration end it early through the latched endpoint notification
+        let _ = serve_bounded(idle_ms);
     } else {
         // timing(progress): the drain hit its budget, more requests may already be
         // queued; give the senders one turn instead of waiting.
         yield_now();
     }
+}
+
+/// Milliseconds until rootd's own next bootstrap-phase deadline: the core
+/// readiness charge or the earliest restart backoff. At least one, because the
+/// bounded receive has a one-millisecond floor.
+fn bootstrap_idle_ms(leases: &[Lease], core_readiness_ns: u64, now_ns: u64) -> u64 {
+    let restart_due = leases
+        .iter()
+        .filter(|lease| lease.state == ROOTD_LEASE_STATE_RESTART_PENDING)
+        .map(|lease| lease.restart_not_before_ns);
+    restart_due
+        .chain([core_readiness_ns])
+        .min()
+        .unwrap_or(core_readiness_ns)
+        .saturating_sub(now_ns)
+        .div_ceil(1_000_000)
+        .max(1)
 }
 
 fn restart_lease(
@@ -4180,14 +4344,43 @@ mod tests {
     fn post_init_supervisor_uses_bounded_message_or_timeout_receive() {
         let source = include_str!("main.rs");
         assert!(source.contains("SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED"));
-        assert!(source.lines().any(|line| {
-            line.trim() == "Some(rustos_user_abi::performance::ROOTD_SUPERVISOR_IDLE_POLL_MS),"
-        }));
+        assert!(source.lines().any(|line| line.trim() == "Some(idle_ms),"));
         assert!(
             !source
                 .lines()
                 .any(|line| line.trim() == "fn supervisor_idle()")
         );
+    }
+
+    /// The pressure thread parks on the kernel's free-page edge. A fixed
+    /// sleep between census passes must not come back.
+    #[test]
+    fn pressure_thread_waits_on_the_kernel_edge_not_a_fixed_sleep() {
+        let source = include_str!("main.rs");
+        let start = source.find("extern \"C\" fn pressure_thread_entry()").unwrap();
+        let end = start + source[start..].find("fn subscribe_pressure").unwrap();
+        let body = &source[start..end];
+        assert!(body.contains("wake.wait(wait_ms)"));
+        assert!(body.contains("pressure_gate::wait_ms"));
+        assert!(body.contains("subscribe_pressure(wake.endpoint(), threshold)"));
+        // The only sleep is the no-endpoint degraded branch, which is tagged.
+        assert_eq!(body.matches("sleep_millis").count(), 1);
+        assert!(body.contains("timing(backoff): no endpoint could be created"));
+    }
+
+    #[test]
+    fn post_init_supervisor_picks_the_earliest_owned_deadline() {
+        let mut leases = [lease(BOOTSTRAP_MANIFEST[0])];
+        leases[0].state = ROOTD_LEASE_STATE_RESTART_PENDING;
+        leases[0].restart_not_before_ns = 83;
+        let mut checkpoints = ServiceCheckpointStore::new();
+        assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, 90, 0, 120), 83);
+        leases[0].restart_not_before_ns = u64::MAX;
+        assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, 90, 0, 120), 90);
+        let expires = checkpoints.health.report(IPC_SERVICE_SESSIOND, 44, 1, 10).unwrap();
+        assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, u64::MAX, 0, u64::MAX), expires + 1);
+        leases[0].state = ROOTD_LEASE_STATE_EXITED;
+        assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, 90, 0, 120), 0);
     }
 
     #[test]
@@ -5084,18 +5277,15 @@ mod tests {
     /// a wait that does not receive for a whole readiness window expires all of
     /// them (the 0.64 s `ipc-service-reply-timeout` burst of the 4-vCPU boots).
     #[test]
-    fn bootstrap_readiness_wait_serves_the_supervisor_endpoint_within_one_idle_poll() {
-        let idle = rustos_user_abi::performance::ROOTD_SUPERVISOR_IDLE_POLL_MS;
-        assert!(idle < rustos_svc_runtime::heartbeat::CALL_LIMIT_MS,
-            "a queued heartbeat must be received well inside its call limit");
+    fn bootstrap_readiness_wait_serves_the_supervisor_endpoint_until_its_owned_deadline() {
         // Nothing drained: the boundary is one bounded receive, never a sleep.
         let mut received = None;
-        bootstrap_idle_boundary(0, |timeout| { received = Some(timeout); true },
+        bootstrap_idle_boundary(0, 37, |timeout| { received = Some(timeout); true },
             || panic!("an idle boundary must not merely yield"));
-        assert_eq!(received, Some(idle));
+        assert_eq!(received, Some(37));
         // A drain that served requests yields; more may already be queued.
         let mut yielded = false;
-        bootstrap_idle_boundary(3, |_| panic!("a busy drain must not block"), || yielded = true);
+        bootstrap_idle_boundary(3, 37, |_| panic!("a busy drain must not block"), || yielded = true);
         assert!(yielded);
         // The loop itself: no non-serving timer wait remains before initd.
         let source = include_str!("main.rs");
@@ -5105,8 +5295,28 @@ mod tests {
             .and_then(|rest| rest.split("jobs::selfcheck(").next())
             .expect("bootstrap readiness loop");
         assert!(bootstrap.contains("bootstrap_idle_boundary("));
+        assert!(bootstrap.contains("bootstrap_idle_ms("));
         assert!(!bootstrap.contains("wait_for_restart_backoff"));
         assert!(!bootstrap.contains("SYS_RUSTOS_ROOTD_WAIT_BROKER"));
+        assert!(!source.contains(concat!("ROOTD_SUPERVISOR_IDLE_", "POLL_MS")),
+            "a fixed idle slice would turn the bootstrap wait back into a poll");
+    }
+
+    #[test]
+    fn bootstrap_idle_wait_is_the_nearest_owned_deadline_not_a_fixed_slice() {
+        let mut pending = lease(BOOTSTRAP_MANIFEST[0]);
+        pending.state = ROOTD_LEASE_STATE_RESTART_PENDING;
+        pending.restart_not_before_ns = 5_000_000_000 + 120_000_000;
+        let running = lease(BOOTSTRAP_MANIFEST[1]);
+        let now = 5_000_000_000;
+        // Readiness charge due first.
+        assert_eq!(bootstrap_idle_ms(&[pending, running], now + 250_000_000, now), 120 - 0);
+        assert_eq!(bootstrap_idle_ms(&[pending], now + 50_000_000, now), 50);
+        // Only a pending restart owns a backoff deadline; a running lease does not.
+        assert_eq!(bootstrap_idle_ms(&[running], now + 250_000_000, now), 250);
+        // An already-due deadline still receives for the one-millisecond floor.
+        assert_eq!(bootstrap_idle_ms(&[running], now, now + 9), 1);
+        assert_eq!(bootstrap_idle_ms(&[running], now + 400_000, now), 1);
     }
 
     #[test]
@@ -5114,10 +5324,6 @@ mod tests {
         assert_eq!(
             u64::from(CORE_READINESS_POLL_INTERVAL_MS) * u64::from(CORE_READINESS_POLL_MAX),
             5_000
-        );
-        assert!(
-            rustos_user_abi::performance::ROOTD_SUPERVISOR_IDLE_POLL_MS
-                <= rustos_user_abi::performance::IPC_READINESS_QUERY_HARD_LIMIT_MS
         );
     }
 

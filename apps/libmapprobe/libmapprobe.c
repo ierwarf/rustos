@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
 // Runtime proof of the shared library cache (docs/ai/pager/library-cache.md).
 //
@@ -29,7 +30,6 @@
 //     original frame with original bytes;
 //   - munmap and exit return the leaf and frame counts.
 
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
 #define SYS_RUSTOS_LIBRARY_MAP_PROBE 0x52550065UL
 #define CONTRACT_PATH "/system/registry/system/libmapprobe-v1.env"
 #define CONTRACT_BODY "contract=rustos-libmapprobe-v1\n"
@@ -54,9 +54,9 @@ struct stats {
 static void debug_line(const char *message) {
     size_t len = strlen(message);
     if (len != 0) {
-        (void)syscall(SYS_RUSTOS_DEBUG_PRINT, message, len);
+        (void)rustos_debug_write(message, len);
     }
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, "\n", 1UL);
+    (void)rustos_debug_write("\n", 1UL);
 }
 
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

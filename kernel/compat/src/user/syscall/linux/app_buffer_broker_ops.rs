@@ -24,9 +24,12 @@ use super::*;
 use alloc::vec::Vec;
 use driver_domain_protocol::DvmAppBuffer;
 use kernel_io_manager::api::app_buffer as transport;
-use kernel_ps::api::handles::{app_buffer_pool, BufferCapability, BufferOwner, BufferRights};
+use kernel_ps::api::handles::{app_buffer_pool, arm_teardown_waiter, disarm_teardown_waiter, teardown_epoch, TEARDOWN_EPOCH_MASK,
+    BufferCapability, BufferOwner, BufferRights};
+
 use rustos_user_abi::syscall::{RustosAppBufferBrokerArgs, APP_BUFFER_BROKER_BEGIN,
-    APP_BUFFER_BROKER_TAKE, APP_BUFFER_BROKER_CANCEL, APP_BUFFER_BROKER_REAP};
+    APP_BUFFER_BROKER_TAKE, APP_BUFFER_BROKER_CANCEL, APP_BUFFER_BROKER_REAP, APP_BUFFER_BROKER_WAIT,
+    APP_BUFFER_BROKER_WAIT_RETIRE, APP_BUFFER_BROKER_TEARDOWN_EPOCH, APP_BUFFER_BROKER_WAIT_TEARDOWN};
 use spin::Mutex;
 
 struct Active { capability: BufferCapability, record: DvmAppBuffer }
@@ -38,6 +41,8 @@ struct Pending {
     process_generation: u32,
     mm_generation: u32,
     epoch: u64,
+    /// Original client request, distinct from subsequent provider revoke sequences.
+    request_sequence: Option<u64>,
     sequence: u64,
     deadline: u64,
     reservation: u64,
@@ -130,22 +135,26 @@ fn begin(args: &RustosAppBufferBrokerArgs, owner: u64, epoch: u64) -> Result<u64
     };
     state.pending = Some(Pending { active: Active { capability: cap, record }, owner,
         process_generation, mm_generation, epoch,
-        sequence, deadline, reservation, fd, cancelled: false, retiring: false });
+        request_sequence: Some(sequence), sequence, deadline, reservation, fd, cancelled: false, retiring: false });
     Ok(sequence)
 }
+fn request_matches(requested: Option<u64>, original: Option<u64>) -> bool {
+    requested.is_none() || requested == original
+}
+
 fn progress(owner: u64, epoch: u64, requested: Option<u64>, cancel: bool) -> Result<u64, i64> {
     let mut state = STATE.lock();
     let Some(mut pending) = state.pending.take() else { return Err(LINUX_EAGAIN); };
+    if !request_matches(requested, pending.request_sequence) {
+        state.pending = Some(pending);
+        return Err(LINUX_ESTALE);
+    }
     if pending.sequence == 0 {
         // A previous retire attempt could not publish; retry it before anything else.
         match transport::begin(&pending.active.capability, pending.active.record, true) {
             Ok(seq) => { pending.sequence = seq; pending.retiring = true; }
             Err(err) => { state.pending = Some(pending); return Err(terr(err)); }
         }
-    }
-    if requested.is_some_and(|seq| seq != pending.sequence && !pending.retiring) {
-        state.pending = Some(pending);
-        return Err(LINUX_ESTALE);
     }
     if cancel || owner != pending.owner || epoch != pending.epoch || crate::arch::rtc::ticks() >= pending.deadline {
         if !pending.cancelled { cancel_slot(&pending); }
@@ -241,7 +250,7 @@ fn reap(owner: u64, epoch: u64) -> Result<u64, i64> {
     let active = state.active.swap_remove(index);
     match transport::begin(&active.capability, active.record, true) {
         Ok(sequence) => {
-            state.pending = Some(Pending { active, owner, process_generation: 1, mm_generation: 1, epoch, sequence, deadline: u64::MAX,
+            state.pending = Some(Pending { active, owner, process_generation: 1, mm_generation: 1, epoch, request_sequence: None, sequence, deadline: u64::MAX,
                 reservation: 0, fd: 0, cancelled: true, retiring: true });
             // Report EAGAIN so callers keep polling until the retirement is
             // acknowledged and scrubbed back into the free pool.
@@ -250,6 +259,134 @@ fn reap(owner: u64, epoch: u64) -> Result<u64, i64> {
         Err(err) => { state.active.push(active); Err(terr(err)) }
     }
 }
+/// Which producer edges can end a park.
+#[derive(Clone, Copy)]
+struct Wake { mailbox: bool, teardown: bool }
+
+/// Shared check-arm-recheck park. `ready` returns `(done, limit)`: `limit` is
+/// the tick at which the caller must look again (already folded with
+/// `deadline`), or `None` for no clock. Never takes a response or advances
+/// custody; `ready` is re-run after every registration.
+fn park_until(
+    deadline: Option<u64>,
+    wake: Wake,
+    ready: impl Fn() -> Result<(bool, Option<u64>), i64>,
+) -> Result<u64, i64> {
+    loop {
+        let (done, _) = ready()?;
+        if done {
+            if deadline.is_some_and(|d| crate::arch::rtc::ticks() >= d) { return Err(LINUX_ETIMEDOUT); }
+            return Ok(0);
+        }
+        let task = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
+        if !multitask::arm_block_current_task() {
+            if multitask::current_task_id() != Some(task) { return Err(LINUX_EINVAL); }
+            multitask::cond_resched();
+            continue;
+        }
+        let disarm = || {
+            if wake.mailbox { transport::disarm_waiter(task); }
+            if wake.teardown { disarm_teardown_waiter(task); }
+        };
+        if (wake.mailbox && !transport::arm_waiter(task)) || (wake.teardown && !arm_teardown_waiter(task)) {
+            disarm();
+            let _ = multitask::cancel_block_current_task();
+            return Err(LINUX_EBUSY);
+        }
+        let checked = ready();
+        let sleep_until = match checked {
+            Ok((false, next)) => next,
+            other => {
+                disarm();
+                let _ = multitask::cancel_block_current_task();
+                other?;
+                continue;
+            }
+        };
+        if let Some(until) = sleep_until {
+            if !crate::arch::rtc::arm_sleep_waiter_until_tick(task, until) {
+                disarm();
+                let _ = multitask::cancel_block_current_task();
+                return Err(LINUX_EBUSY);
+            }
+        }
+        let blocked = multitask::commit_block_current_task_and_yield();
+        disarm();
+        if sleep_until.is_some() { crate::arch::rtc::disarm_sleep_waiter(task); }
+        if blocked.is_none() { return Err(LINUX_EINVAL); }
+    }
+}
+
+fn deadline_after(timeout_ms: u32) -> u64 {
+    let ticks = crate::arch::rtc::ticks_per_second().max(1);
+    crate::arch::rtc::ticks().saturating_add(u64::from(timeout_ms).saturating_mul(ticks).div_ceil(1000).max(1))
+}
+
+fn no_geometry(args: &RustosAppBufferBrokerArgs) -> bool {
+    args.width == 0 && args.height == 0 && args.stride == 0 && args.format == 0
+}
+
+// WAIT never takes a response or advances custody. Recheck the exact original
+// identity after arming, including when retirement has a different sequence.
+fn wait(owner: u64, epoch: u64, args: &RustosAppBufferBrokerArgs) -> Result<u64, i64> {
+    if args.sequence == 0 || !(1..=2500).contains(&args.timeout_ms) || !no_geometry(args) {
+        return Err(LINUX_EINVAL);
+    }
+    let deadline = deadline_after(args.timeout_ms);
+    park_until(Some(deadline), Wake { mailbox: true, teardown: false }, || {
+        if live_owner()? != (owner, epoch) { return Err(LINUX_EPERM); }
+        let state = STATE.lock();
+        let p = state.pending.as_ref().ok_or(LINUX_ESTALE)?;
+        if p.owner != owner || p.epoch != epoch || p.request_sequence != Some(args.sequence) {
+            return Err(LINUX_ESTALE);
+        }
+        let limit = if p.cancelled { deadline } else { deadline.min(p.deadline) };
+        if p.sequence == 0 || crate::arch::rtc::ticks() >= limit { return Ok((true, Some(limit))); }
+        Ok((!transport::pending(p.sequence).map_err(terr)?, Some(limit)))
+    })
+}
+
+/// Waits for the provider response of the retirement that REAP/CANCEL left in
+/// custody (any origin). Done when nothing is pending, a retire still has to be
+/// (re)published, or the response is present: the caller then re-drives REAP,
+/// which alone consumes it. An unavailable provider is not an error here:
+/// recovery publishes through the same display interrupt, and the caller's
+/// bound limits the park.
+fn wait_retire(owner: u64, epoch: u64, args: &RustosAppBufferBrokerArgs) -> Result<u64, i64> {
+    if args.sequence != 0 || !(1..=2500).contains(&args.timeout_ms) || !no_geometry(args) {
+        return Err(LINUX_EINVAL);
+    }
+    let deadline = deadline_after(args.timeout_ms);
+    park_until(Some(deadline), Wake { mailbox: true, teardown: false }, || {
+        if live_owner()? != (owner, epoch) { return Err(LINUX_EPERM); }
+        let state = STATE.lock();
+        let Some(p) = state.pending.as_ref() else { return Ok((true, Some(deadline))); };
+        let limit = if p.cancelled { deadline } else { deadline.min(p.deadline) };
+        if p.owner != owner || p.epoch != epoch || p.sequence == 0 || crate::arch::rtc::ticks() >= limit {
+            return Ok((true, Some(limit)));
+        }
+        match transport::pending(p.sequence) {
+            Ok(waiting) => Ok((!waiting, Some(limit))),
+            Err(transport::AppBufferTransportError::Unavailable) => Ok((false, Some(limit))),
+            Err(err) => Err(terr(err)),
+        }
+    })
+}
+
+/// Parks until a capability, descriptor or mapping reference to any app buffer
+/// is released (the only edge that lets a range become reclaimable besides the
+/// provider response `wait_retire` covers). `token` is an epoch the caller read
+/// before inspecting custody, so a release in between ends the park at once.
+fn wait_teardown(owner: u64, epoch: u64, args: &RustosAppBufferBrokerArgs) -> Result<u64, i64> {
+    if args.timeout_ms > 2500 || !no_geometry(args) { return Err(LINUX_EINVAL); }
+    let token = args.sequence & TEARDOWN_EPOCH_MASK;
+    let deadline = (args.timeout_ms != 0).then(|| deadline_after(args.timeout_ms));
+    park_until(deadline, Wake { mailbox: false, teardown: true }, || {
+        if live_owner()? != (owner, epoch) { return Err(LINUX_EPERM); }
+        Ok((teardown_epoch() != token, deadline))
+    })
+}
+
 pub(super) fn syscall_linux_rustos_app_buffer_broker(ptr: u64) -> u64 {
     linux_result((|| {
         let args: RustosAppBufferBrokerArgs = read_user_struct(ptr)?;
@@ -259,6 +396,10 @@ pub(super) fn syscall_linux_rustos_app_buffer_broker(ptr: u64) -> u64 {
             APP_BUFFER_BROKER_TAKE => progress(owner, epoch, Some(args.sequence), false),
             APP_BUFFER_BROKER_CANCEL => progress(owner, epoch, Some(args.sequence), true),
             APP_BUFFER_BROKER_REAP => reap(owner, epoch),
+            APP_BUFFER_BROKER_WAIT => wait(owner, epoch, &args),
+            APP_BUFFER_BROKER_WAIT_RETIRE => wait_retire(owner, epoch, &args),
+            APP_BUFFER_BROKER_TEARDOWN_EPOCH => Ok(teardown_epoch()),
+            APP_BUFFER_BROKER_WAIT_TEARDOWN => wait_teardown(owner, epoch, &args),
             _ => Err(LINUX_EINVAL),
         }
     })())
@@ -402,6 +543,15 @@ mod tests {
         assert!(!client_quota_admits(QUOTA - 4096, 4097));
         assert!(!client_quota_admits(u64::MAX, 1));
         assert!(!client_quota_admits(1, u64::MAX));
+    }
+
+    #[test]
+    fn retirement_only_accepts_the_original_client_request() {
+        assert!(request_matches(Some(41), Some(41)));
+        assert!(!request_matches(Some(42), Some(41)));
+        assert!(!request_matches(Some(0), None));
+        assert!(request_matches(None, Some(41)));
+        assert!(request_matches(None, None));
     }
 
     #[test]

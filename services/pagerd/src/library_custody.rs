@@ -30,12 +30,23 @@ pub struct Pressure {
     pub free_pages: u64,
     pub min_free_pages: u64,
     pub watermark_denials: u64,
+    /// The kernel holds the pager's pressure subscription latched below its
+    /// threshold; it clears only above the hysteresis band, so a dip back under
+    /// the threshold inside the band raises no new edge.
+    pub kernel_low: bool,
 }
 
 impl Pressure {
     /// Free pages that end the pressure episode.
     pub const fn high_water(self) -> u64 {
         self.min_free_pages.saturating_mul(HIGH_WATER_RESERVE_MULTIPLE)
+    }
+
+    /// Whether a later kernel edge will report the next change: false only when
+    /// the cache is calm and the kernel's latch is released, so waiting for the
+    /// edge cannot miss a dip. Any other state needs a paced re-read.
+    pub const fn engaged(self) -> bool {
+        self.kernel_low || self.shortfall() != 0
     }
 
     /// Pages the cache should try to give back; zero when there is no
@@ -217,7 +228,7 @@ mod tests {
     }
 
     fn pressure(free: u64, min: u64) -> Pressure {
-        Pressure { free_pages: free, min_free_pages: min, watermark_denials: 0 }
+        Pressure { free_pages: free, min_free_pages: min, watermark_denials: 0, kernel_low: false }
     }
 
     fn plan(custody: &Custody, shortfall: u64) -> (Vec<u64>, u64) {
@@ -233,6 +244,15 @@ mod tests {
         assert_eq!(pressure(0, 0).shortfall(), 0, "a zero reserve is a missing sample, not pressure");
         let held = custody(&[(1, 10, 0)]);
         assert_eq!(plan(&held, 0), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn engaged_until_both_the_shortfall_and_the_kernel_latch_are_gone() {
+        assert!(!pressure(10_000, 100).engaged());
+        assert!(pressure(500, 100).engaged(), "below the high water");
+        let released_late = Pressure { kernel_low: true, ..pressure(10_000, 100) };
+        assert!(released_late.engaged(), "inside the hysteresis band the latch is still low");
+        assert!(!pressure(0, 0).engaged(), "a missing sample is not pressure");
     }
 
     #[test]

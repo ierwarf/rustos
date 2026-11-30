@@ -426,9 +426,12 @@ pub(crate) fn start_console_refresh_worker(wake: UiWakeSender) -> Receiver<Conso
                                      polling instead and losing keystroke echo latency"
                                 ));
                             }
-                            // timing(hardware): the console broker refused the graph wait for
-                            // good (logged once above); the 16 ms recovery poll is the declared
-                            // degraded mode, not a primary mechanism.
+                            // timing(hardware): a refusal means this caller lacks the handle or
+                            // authority of the console graph rail (or the broker has not registered
+                            // it yet), so no producer edge can be connected from this side: the
+                            // broker publishes the graph generation only to a wait it accepts. The
+                            // 16 ms recovery poll is the declared degraded mode, not a primary
+                            // mechanism; the startup race is covered by the retryable budget above.
                             thread::sleep(CONSOLE_POLL_SLEEP);
                             // Preserve the existing recovery poll for a failed
                             // readiness provider, without polling a healthy idle

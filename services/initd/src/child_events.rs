@@ -92,6 +92,11 @@ impl ChildHub {
         self.signals.announce_spawn(futex_wake);
     }
 
+    /// Ends the supervisor park after rootd-watch state is published.
+    pub(super) fn note_supervisor_change(&self) {
+        self.signals.publish_exit(futex_wake);
+    }
+
     /// The supervisor's pass boundary. Returns the epoch to hand to
     /// [`ChildHub::wait_for_exit`] and every exit published so far. The epoch
     /// is read first, so an exit published after it ends the next wait.

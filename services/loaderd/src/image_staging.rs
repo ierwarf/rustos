@@ -51,10 +51,10 @@ fn response(op: u16, status: i32) -> LoaderSpawnResponse {
 }
 impl ImageStaging {
     pub(super) const fn new() -> Self { Self { leases: LaunchLeases::new(), stats: StageStats::new() } }
+    pub(super) fn oldest_expiry(&self) -> Option<u64> { self.leases.oldest_expiry() }
+    pub(super) fn full(&self) -> bool { self.leases.check_available() == Err(LeaseError::Full) }
     pub(super) fn reap(&mut self) {
-        // Without client traffic, vfsd independently expires all large frame
-        // payloads. This actor lazily reclaims its two tiny request/loan records
-        // before admitting another request; it never caches a completed fd.
+        // The receive deadline is the oldest lease, so idle records retire on time.
         while let Some(expired) = self.leases.expire_one(rustos_svc_runtime::syscall::monotonic_nanos()) {
             self.stats.note_undone();
             drop(expired);

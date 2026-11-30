@@ -4,8 +4,23 @@ use driver_domain_protocol::{DvmDisplayDamage, DvmGuiSurfacePoolHeader};
 
 use super::{
     DvmPresentOutcome, SnapshotCopyPlan, contiguous_snapshot_copy_len, damage_bounds,
-    header_fits_resource, snapshot_copy_plan, try_publish_full,
+    gpu_redoorbell_due, gpu_wake_epoch, header_fits_resource, publish_gpu_wake, snapshot_copy_plan, try_publish_full,
 };
+
+#[test]
+fn gpu_redoorbell_uses_elapsed_time_not_query_count() {
+    assert!(!gpu_redoorbell_due(109, 100, 10));
+    assert!(gpu_redoorbell_due(110, 100, 10));
+    assert!(!gpu_redoorbell_due(99, 100, 10));
+    assert!(gpu_redoorbell_due(101, 100, 0));
+}
+
+#[test]
+fn gpu_wake_publication_advances_the_epoch_a_waiter_snapshotted() {
+    let observed = gpu_wake_epoch();
+    publish_gpu_wake();
+    assert_ne!(gpu_wake_epoch(), observed, "a completion edge after the snapshot must be visible to the recheck");
+}
 
 #[test]
 fn pool_header_must_cover_all_three_slots() {

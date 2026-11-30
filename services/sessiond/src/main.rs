@@ -45,12 +45,12 @@ struct LaunchEntry {
 struct PendingRpc {
     entry: LaunchEntry,
     transaction: RuntimeTransaction,
-    next_query: Instant,
+    transport_retry_at: Option<Instant>,
 }
 
 impl PendingRpc {
-    fn query(&self, runtime: &RuntimeClient) -> RpcDecision {
-        rpc_decision(runtime.query_transaction(&self.transaction))
+    fn watch(&self, runtime: &RuntimeClient) -> MutationOutcome {
+        runtime.watch_transaction(&self.transaction)
     }
 }
 
@@ -177,15 +177,13 @@ fn main() {
 
     loop {
         if let Some(mut pending) = pending_rpc.take() {
-            let now = Instant::now();
-            if now < pending.next_query {
-                // timing(backoff): an in-doubt launch transaction is queried again
-                // after a fixed 200 ms; no runtimed event announces its outcome.
-                thread::sleep(pending.next_query.saturating_duration_since(now));
-                pending_rpc = Some(pending);
-                continue;
+            if let Some(retry_at) = pending.transport_retry_at {
+                // timing(backoff): only failed transport or watch admission
+                // sleeps here; a healthy pending outcome is held by runtimed.
+                thread::sleep(retry_at.saturating_duration_since(Instant::now()));
             }
-            match pending.query(&runtime) {
+            let outcome = pending.watch(&runtime);
+            match rpc_decision(outcome) {
                 RpcDecision::Committed => {
                     if !pending.entry.restart {
                         *launch_attempts
@@ -219,7 +217,8 @@ fn main() {
                     );
                 }
                 RpcDecision::Query => {
-                    pending.next_query = Instant::now() + RETRY_BACKOFF;
+                    pending.transport_retry_at = matches!(outcome, MutationOutcome::Transport(_))
+                        .then(|| Instant::now() + RETRY_BACKOFF);
                     pending_rpc = Some(pending);
                 }
                 RpcDecision::Unknown(err) => {
@@ -398,7 +397,8 @@ fn main() {
                     continue;
                 }
             };
-            match rpc_decision(runtime.submit_transaction(&transaction)) {
+            let outcome = runtime.submit_transaction(&transaction);
+            match rpc_decision(outcome) {
                 RpcDecision::Committed => {
                     if !entry.restart {
                         *launch_attempts.entry(entry.package_id.clone()).or_insert(0) += 1;
@@ -438,7 +438,8 @@ fn main() {
                     pending_rpc = Some(PendingRpc {
                         entry: entry.clone(),
                         transaction,
-                        next_query: Instant::now() + RETRY_BACKOFF,
+                        transport_retry_at: matches!(outcome, MutationOutcome::Transport(_))
+                            .then(|| Instant::now() + RETRY_BACKOFF),
                     });
                     break;
                 }
@@ -697,11 +698,11 @@ mod tests {
         let pending = PendingRpc {
             transaction: client.launch_transaction(&entry.desktop_file_id).unwrap(),
             entry: entry.clone(),
-            next_query: Instant::now(),
+            transport_retry_at: None,
         };
-        assert_eq!(pending.query(&client), RpcDecision::Query);
-        assert_eq!(pending.query(&client), RpcDecision::Query);
-        assert_eq!(pending.query(&client), RpcDecision::Unknown(116));
+        assert_eq!(rpc_decision(pending.watch(&client)), RpcDecision::Query);
+        assert_eq!(rpc_decision(pending.watch(&client)), RpcDecision::Query);
+        assert_eq!(rpc_decision(pending.watch(&client)), RpcDecision::Unknown(116));
         let mut abandoned = std::collections::BTreeSet::new();
         abandoned.insert(pending.entry.package_id);
         assert!(!may_auto_launch(&entry, &abandoned));

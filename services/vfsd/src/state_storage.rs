@@ -1399,8 +1399,29 @@ impl VfsStorage {
                 debug_line(&format!("vfsd: /data volume unavailable stage=fat-admission errno={errno}"));
             }
             self.dvm_storage_epoch = storage_epoch;
+            // The mount is admitted against exactly this provider generation;
+            // tell the readiness board (signalled after the gate is released
+            // by the watcher, or by `note_lazy_mount` for a request-driven
+            // mount).
+            volume_watch::note_lazy_mount(self);
         }
         Ok(())
+    }
+
+    /// Drop every volume-backed mount: the storage provider was replaced,
+    /// revoked or recovered, so nothing admitted against the old proof may
+    /// serve another request. Open handles on the removed mounts fail closed
+    /// (`ESTALE`: the mount id no longer resolves) and every cache and shared
+    /// mapping keyed to the old generation is purged by the generation bump.
+    /// Memory filesystems are untouched.
+    fn invalidate_volume_mounts(&mut self) {
+        let had_volume = self.dvm_storage_epoch != 0 || self.mounts.has_root();
+        let removed = self.mounts.remove_volume_backed();
+        self.dvm_storage_epoch = 0;
+        if had_volume || !removed.is_empty() {
+            self.mount_generation = self.mount_generation.wrapping_add(1).max(1);
+            self.invalidate_caches_if_remounted();
+        }
     }
 
     #[allow(clippy::type_complexity)]

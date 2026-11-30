@@ -423,9 +423,12 @@ mod tests {
                 IPC_SERVICE_NETD => target == IPC_SERVICE_VFSD,
                 IPC_SERVICE_SESSIOND => matches!(
                     target,
-                    IPC_SERVICE_LOADERD | IPC_SERVICE_DEVMGRD | IPC_SERVICE_UISERVER
+                    IPC_SERVICE_LOADERD
+                        | IPC_SERVICE_DEVMGRD
+                        | IPC_SERVICE_UISERVER
+                        | IPC_SERVICE_VFSD
                 ),
-                IPC_SERVICE_UISERVER => target == IPC_SERVICE_INPUTD,
+                IPC_SERVICE_UISERVER => matches!(target, IPC_SERVICE_INPUTD | IPC_SERVICE_VFSD),
                 IPC_SERVICE_DEVMGRD => {
                     matches!(target, IPC_SERVICE_SESSIOND | IPC_SERVICE_UISERVER)
                 }

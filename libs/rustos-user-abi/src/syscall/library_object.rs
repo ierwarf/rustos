@@ -55,6 +55,13 @@ pub const LIBRARY_OBJECT_OP_RETIRE: u16 = 4;
 /// `LibraryPressureWire` at `payload_ptr`. Read-only; it names no object and
 /// lets the pager (which owns what to retire) see why to retire something.
 pub const LIBRARY_OBJECT_OP_PRESSURE: u16 = 5;
+/// PRESSURE_SUBSCRIBE installs (or replaces) the pager's memory-pressure
+/// subscription: `object` is an endpoint the caller owns and `page_index` the
+/// free-page threshold whose crossing (down, then up past the hysteresis band
+/// `memory_pressure_release_pages`) latches a notification on that endpoint.
+/// The kernel never wakes from allocator context: a normal-context task
+/// observes the counters and notifies. Re-read PRESSURE on notify.
+pub const LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE: u16 = 6;
 
 /// vfsd reports this for files that live on the read-only DVM volume mount.
 pub const VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME: u64 = 1 << 0;
@@ -217,6 +224,9 @@ impl RustosLibraryObjectArgs {
                     && self.payload_ptr != 0
                     && self.payload_len == core::mem::size_of::<LibraryPressureWire>() as u64
             }
+            LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE => {
+                self.object != 0 && self.page_index != 0 && no_identity && no_payload
+            }
             _ => false,
         }
     }
@@ -242,12 +252,16 @@ pub struct LibraryPressureWire {
     pub watermark_denials: u64,
     /// Pages currently reserved by registry objects.
     pub reserved_pages: u64,
+    /// Nonzero while the kernel holds the pager's subscription latched below
+    /// its threshold (it clears only above the hysteresis band).
+    pub pressure_low: u64,
 }
 crate::user_wire!(LibraryPressureWire {
     free_pages: u64,
     min_free_pages: u64,
     watermark_denials: u64,
-    reserved_pages: u64
+    reserved_pages: u64,
+    pressure_low: u64
 });
 
 /// `MM_BROKER_OP_BIND_LIBRARY` result. `bound` is nonzero only when the open
@@ -361,6 +375,34 @@ mod tests {
     }
 
     #[test]
+    fn pressure_subscribe_names_an_endpoint_and_a_threshold_only() {
+        let request = RustosLibraryObjectArgs {
+            abi_version: LIBRARY_OBJECT_ABI_VERSION,
+            op: LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE,
+            object: 7,
+            page_index: 3200,
+            ..Default::default()
+        };
+        assert!(request.is_canonical());
+        for bad in [
+            RustosLibraryObjectArgs { object: 0, ..request },
+            RustosLibraryObjectArgs { page_index: 0, ..request },
+            RustosLibraryObjectArgs { payload_ptr: 0x1000, ..request },
+            RustosLibraryObjectArgs { identity: identity(), ..request },
+        ] {
+            assert!(!bad.is_canonical());
+        }
+    }
+
+    #[test]
+    fn pressure_release_band_is_a_quarter_with_a_floor() {
+        use crate::syscall::memory_pressure_release_pages;
+        assert_eq!(memory_pressure_release_pages(1000), 1250);
+        assert_eq!(memory_pressure_release_pages(10), 74);
+        assert_eq!(memory_pressure_release_pages(u64::MAX), u64::MAX);
+    }
+
+    #[test]
     fn pressure_request_is_read_only_and_exactly_sized() {
         let request = RustosLibraryObjectArgs {
             abi_version: LIBRARY_OBJECT_ABI_VERSION,
@@ -370,7 +412,7 @@ mod tests {
             ..Default::default()
         };
         assert!(request.is_canonical());
-        assert_eq!(core::mem::size_of::<LibraryPressureWire>(), 32);
+        assert_eq!(core::mem::size_of::<LibraryPressureWire>(), 40);
         for bad in [
             RustosLibraryObjectArgs { payload_ptr: 0, ..request },
             RustosLibraryObjectArgs { payload_len: 31, ..request },

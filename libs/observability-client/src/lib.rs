@@ -72,9 +72,21 @@ pub fn debug_bytes(bytes: &[u8]) {
             }
         },
         // timing(hardware): the debug console refused the write (EAGAIN, its
-        // transmit buffer is full) and has no space-available event; yield and
-        // retry, at most 64 times per line, then fall back to stderr.
-        std::thread::yield_now,
+        // transmit buffer is full) and has no space-available event; retry, at most
+        // 64 times per line (about 60 ms), then fall back to stderr.
+        {
+            // timing(backoff): the sink drains at serial speed, so a bare yield
+            // returns before space exists; 4 yields, then 1 ms sleeps.
+            let mut attempts = 0_u32;
+            move || {
+                attempts += 1;
+                if attempts <= 4 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        },
     );
     if written < bytes.len() {
         // A short write already emitted its prefix; never duplicate it in the

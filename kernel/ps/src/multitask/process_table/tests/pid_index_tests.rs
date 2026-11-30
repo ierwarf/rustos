@@ -8,7 +8,7 @@ use super::{
 };
 use crate::multitask::process_table::{
     live_process_identity_by_pid, mark_process_exiting_once, note_process_exit_status, parent_process_id_of,
-    retain_process_by_pid, thread_count_by_pid,
+    process_generation_by_pid, retain_process_by_pid, thread_count_by_pid,
 };
 
 /// Every occupied slot is on exactly its own chain, and every chain entry is an
@@ -57,6 +57,24 @@ fn pid_lookups_hit_publish_and_miss_after_reap() {
     assert!(thread_count_by_pid(91_001).is_none());
     assert!(live_process_identity_by_pid(91_001).is_none());
     assert!(retain_process_by_pid(91_001).is_none());
+}
+
+#[test]
+fn exit_generation_names_the_exiting_incarnation_until_it_is_reaped() {
+    let _isolation = isolate_process_table();
+    let handle = create_process(93_001, new_state()).expect("process");
+    let live = live_process_identity_by_pid(93_001).expect("live");
+    assert_eq!(process_generation_by_pid(93_001), Some(live.process_generation()));
+    assert_eq!(mark_process_exiting_once(93_001), Some(true));
+    assert!(live_process_identity_by_pid(93_001).is_none(), "an exiting process is not live");
+    assert_eq!(
+        process_generation_by_pid(93_001),
+        Some(handle.generation()),
+        "the exit publisher still resolves the exact incarnation"
+    );
+    detach_task(handle).expect("retire");
+    assert_eq!(reap_exited_processes(), 1);
+    assert_eq!(process_generation_by_pid(93_001), None);
 }
 
 #[test]

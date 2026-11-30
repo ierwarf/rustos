@@ -70,74 +70,209 @@ pub(super) fn serve(endpoint: u64) {
     serve_request_loop(endpoint);
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PacketRelayMode { Starting, Doorbell, Polling }
+
+struct PacketRelay {
+    pending: bool,
+    mode: PacketRelayMode,
+}
+
+impl PacketRelay {
+    fn acknowledge(&mut self, observed: bool) -> bool {
+        if observed {
+            self.pending = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn packet_relay() -> &'static (Mutex<PacketRelay>, Condvar) {
+    static RELAY: OnceLock<(Mutex<PacketRelay>, Condvar)> = OnceLock::new();
+    RELAY.get_or_init(|| (Mutex::new(PacketRelay { pending: false, mode: PacketRelayMode::Starting }), Condvar::new()))
+}
+
 pub(super) fn start_inet_readiness_worker() {
-    if let Err(error) = thread::Builder::new()
-        .name("netd-inet-readiness".to_owned())
-        .spawn(inet_readiness_worker_loop)
-    {
-        debug_line(&format!(
-            "netd: INET readiness worker unavailable error={error}"
-        ));
-        std::process::exit(134);
+    for (name, entry) in [
+        ("netd-packet-wait", packet_relay_loop as fn()),
+        ("netd-inet-readiness", inet_readiness_worker_loop as fn()),
+    ] {
+        if let Err(error) = thread::Builder::new().name(name.to_owned()).spawn(entry) {
+            debug_line(&format!("netd: {name} worker unavailable error={error}"));
+            std::process::exit(134);
+        }
+    }
+}
+
+/// Result of one relay turn; every variant names the event that ends it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RelayOutcome {
+    /// The ring is non-empty or the doorbell fired: wake the INET worker.
+    Ready,
+    /// The kernel declared a polling-only attachment. The worker owns the
+    /// bounded polling cadence; the relay waits for an authority change.
+    PollingOnly,
+    /// No lease (or a revoked one): only a netd-published lease transition
+    /// can change that, so wait on the authority epoch.
+    AwaitAuthority,
+    /// A failure no event reports: retry after `PACKET_RELAY_FAILURE_BACKOFF`.
+    Backoff,
+}
+
+fn classify_relay_failure(errno: i32) -> RelayOutcome {
+    match errno {
+        libc::ENODEV | libc::ESTALE => RelayOutcome::AwaitAuthority,
+        _ => RelayOutcome::Backoff,
+    }
+}
+
+/// One declare-then-wait step. `declared` caches the kernel's mode declaration
+/// until a failure or authority change invalidates it. A wait that reports
+/// `EOPNOTSUPP` after a doorbell declaration is a kernel/relay contradiction
+/// and fails closed as a backoff, never as silent polling.
+fn relay_turn(
+    declared: &mut bool,
+    probe: impl FnOnce() -> Result<packet_provider::PacketReceiveMode, i32>,
+    publish_mode: impl FnOnce(PacketRelayMode),
+    wait: impl FnOnce() -> Result<(), i32>,
+) -> RelayOutcome {
+    if !*declared {
+        match probe() {
+            Ok(packet_provider::PacketReceiveMode::PollingOnly) => {
+                publish_mode(PacketRelayMode::Polling);
+                return RelayOutcome::PollingOnly;
+            }
+            Ok(packet_provider::PacketReceiveMode::Doorbell) => {
+                *declared = true;
+                publish_mode(PacketRelayMode::Doorbell);
+            }
+            Err(errno) => return classify_relay_failure(errno),
+        }
+    }
+    match wait() {
+        Ok(()) => RelayOutcome::Ready,
+        Err(errno) => {
+            *declared = false;
+            classify_relay_failure(errno)
+        }
+    }
+}
+
+fn packet_relay_loop() {
+    let (lock, cv) = packet_relay();
+    let mut declared = false;
+    loop {
+        let mut relay = lock.lock().unwrap();
+        while relay.pending {
+            relay = cv.wait(relay).unwrap();
+        }
+        drop(relay);
+        // Snapshot before probing: a lease transition racing the probe or the
+        // wait must remain visible when the authority wait enrolls.
+        let seen = packet_authority_epoch();
+        let outcome = relay_turn(
+            &mut declared,
+            packet_provider::packet_receive_mode,
+            |mode| {
+                let mut relay = lock.lock().unwrap();
+                if relay.mode != mode {
+                    relay.mode = mode;
+                    drop(relay);
+                    notify_inet_worker();
+                }
+            },
+            packet_provider::packet_wait_rx,
+        );
+        let mut relay = lock.lock().unwrap();
+        match outcome {
+            RelayOutcome::Ready => {
+                relay.pending = true;
+                drop(relay);
+                notify_inet_worker();
+            }
+            RelayOutcome::PollingOnly | RelayOutcome::AwaitAuthority => {
+                if outcome == RelayOutcome::AwaitAuthority {
+                    relay.mode = PacketRelayMode::Starting;
+                }
+                drop(relay);
+                declared = false;
+                notify_inet_worker();
+                park_until_packet_authority_change(seen);
+            }
+            RelayOutcome::Backoff => {
+                relay.mode = PacketRelayMode::Starting;
+                drop(relay);
+                notify_inet_worker();
+                let (lock, cv) = packet_relay();
+                // timing(backoff): bounded retry of a failed packet wait (see
+                // PACKET_RELAY_FAILURE_BACKOFF); authority loss is event-driven.
+                let _ = cv.wait_timeout(lock.lock().unwrap(), PACKET_RELAY_FAILURE_BACKOFF);
+            }
+        }
+    }
+}
+
+fn readiness_wait(
+    progress: bool,
+    timer: Option<Duration>,
+    mode: PacketRelayMode,
+    consumer_ready: bool,
+) -> Option<Duration> {
+    const MIN_WAIT: Duration = Duration::from_millis(1);
+    if progress {
+        Some(MIN_WAIT)
+    } else if mode == PacketRelayMode::Polling && consumer_ready {
+        // Declared polling-only attachment with a stack to drain the ring.
+        Some(timer.unwrap_or(PACKET_POLLING_ONLY_CADENCE).min(PACKET_POLLING_ONLY_CADENCE).max(MIN_WAIT))
+    } else {
+        timer.map(|d| d.max(MIN_WAIT))
     }
 }
 
 pub(super) fn inet_readiness_worker_loop() {
-    const MIN_WAIT: Duration = Duration::from_millis(1);
-    const ACTIVE_TURNS: u8 = 8;
-    let mut warm_turns = 0;
-    let mut doorbell_supported = true;
-    // timing(expiry): the smoltcp interface owns protocol timers (TCP
-    // retransmit, keepalive, ARP expiry); `poll_delay` is the exact next timer
-    // deadline and the doorbell wait is the event wake for packet arrival.
-    // timing(hardware): a mapped polling transport (EOPNOTSUPP) exposes no
-    // receive edge to user space, so it falls back to the 10 ms
-    // INET_READINESS_POLL_INTERVAL tick; the missing primitive is a receive
-    // doorbell for that transport. The no-socket tick below is the same
-    // primitive gap: one blocking wait cannot also observe a new socket
-    // (condvar) and a received frame (kernel doorbell) at once.
     loop {
-        let (use_doorbell, wait_for) = {
-            let mut state = lock_net_state();
-            let (progress, poll_delay) = state.inet.as_mut().map_or((false, None), |stack| {
+        // Snapshot both signals before polling: a concurrent state mutation or
+        // packet publication must not be lost between the poll and enrollment.
+        let seen = *inet_worker_wake_signal().0.lock().unwrap();
+        let pending = packet_relay().0.lock().unwrap().pending;
+        let (progress, timer, consumer_ready) = {
+            let mut state = lock_net_state_quiet();
+            let (progress, timer) = state.inet.as_mut().map_or((false, None), |stack| {
                 let progress = stack.poll_budget(INET_READINESS_POLL_BUDGET);
-                let delay = stack.iface.poll_delay(smol_now(), &stack.sockets)
+                // Timer-only smoltcp transitions need observation even when
+                // poll_egress reports no packet or readiness change.
+                inet_tcp::observe_tcp_states(&stack.sockets);
+                stack.readiness_dirty = true;
+                let protocol = stack.iface.poll_delay(smol_now(), &stack.sockets)
                     .map(|d| Duration::from_millis(d.total_millis()));
-                (progress, delay)
+                let closing = stack.closing.iter().map(|(_, deadline)| *deadline).min();
+                let deadline = closing.map(|d| d.saturating_duration_since(StdInstant::now()));
+                (progress, protocol.into_iter().chain(deadline).min())
             });
-            if state.inet_sockets.is_empty() {
-                warm_turns = 0;
-                (false, INET_IDLE_POLL_INTERVAL)
-            } else {
-                if progress {
-                    warm_turns = ACTIVE_TURNS;
-                }
-                if warm_turns != 0 {
-                    // Batch a live burst rather than interrupting for each fragment.
-                    warm_turns -= 1;
-                    (false, MIN_WAIT)
-                } else {
-                    (true, poll_delay.unwrap_or(INET_READINESS_POLL_INTERVAL)
-                        .clamp(MIN_WAIT, INET_READINESS_POLL_INTERVAL))
-                }
-            }
+            (progress, timer, state.inet.is_some())
         };
-        // Do not hold NetState while parked. The broker double-checks the
-        // ring and revalidates lease/owner around every scheduler wait.
-        if use_doorbell && doorbell_supported {
-            match packet_provider::packet_wait_rx(wait_for) {
-                Ok(()) => continue,
-                // Only a mapped, boot-lifetime polling transport reports this.
-                // Authority/lease failures must not permanently disable retry.
-                Err(libc::EOPNOTSUPP) => doorbell_supported = false,
-                Err(_) => {}
-            }
+        let (lock, cv) = packet_relay();
+        let mut relay = lock.lock().unwrap();
+        // Only acknowledge the publication observed before this poll. The
+        // relay rechecks the level-ready ring after every acknowledgement.
+        // Without a stack there is no consumer; retaining the latch avoids
+        // repeatedly re-arming against the same frame until first socket use.
+        if relay.acknowledge(pending && consumer_ready) {
+            cv.notify_one();
         }
+        let mode = relay.mode;
+        drop(relay);
+        let timeout = readiness_wait(progress, timer, mode, consumer_ready);
         let (lock, cv) = inet_worker_wake_signal();
-        if let Ok(guard) = lock.lock() {
-            let _ = cv.wait_timeout(guard, wait_for);
-        } else {
-            thread::sleep(wait_for);
+        let guard = lock.lock().unwrap();
+        if *guard == seen {
+            if let Some(timeout) = timeout {
+                drop(cv.wait_timeout(guard, timeout).unwrap());
+            } else {
+                drop(cv.wait(guard).unwrap());
+            }
         }
     }
 }
@@ -284,4 +419,117 @@ pub(super) fn reply_netd_response(reply_cap: u64, response: &NetdIpcResponse) ->
         (response as *const NetdIpcResponse) as u64,
         response_len as u64,
     )
+}
+
+#[cfg(test)]
+mod packet_relay_tests {
+    use super::*;
+
+    #[test]
+    fn acknowledgement_only_rearms_a_publication_observed_before_polling() {
+        let mut relay = PacketRelay { pending: true, mode: PacketRelayMode::Doorbell };
+        assert!(!relay.acknowledge(false));
+        assert!(relay.pending);
+        assert!(relay.acknowledge(true));
+        assert!(!relay.pending);
+    }
+
+    #[test]
+    fn doorbell_wait_has_no_periodic_tick_and_respects_protocol_timer() {
+        assert_eq!(readiness_wait(false, None, PacketRelayMode::Doorbell, true), None);
+        assert_eq!(readiness_wait(false, None, PacketRelayMode::Starting, true), None);
+        let timer = Duration::from_secs(3);
+        assert_eq!(readiness_wait(false, Some(timer), PacketRelayMode::Doorbell, true), Some(timer));
+        assert_eq!(readiness_wait(true, None, PacketRelayMode::Doorbell, true), Some(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn declared_polling_only_mode_has_a_named_bounded_cadence_and_only_with_a_stack() {
+        assert_eq!(readiness_wait(false, None, PacketRelayMode::Polling, true), Some(PACKET_POLLING_ONLY_CADENCE));
+        let long = Duration::from_secs(3);
+        assert_eq!(readiness_wait(false, Some(long), PacketRelayMode::Polling, true), Some(PACKET_POLLING_ONLY_CADENCE));
+        let short = Duration::from_millis(3);
+        assert_eq!(readiness_wait(false, Some(short), PacketRelayMode::Polling, true), Some(short));
+        // No stack means no ring consumer: polling would be pure churn.
+        assert_eq!(readiness_wait(false, None, PacketRelayMode::Polling, false), None);
+    }
+
+    use packet_provider::PacketReceiveMode as Mode;
+
+    #[test]
+    fn polling_only_declaration_never_waits_on_the_doorbell() {
+        let mut declared = false;
+        let mut published = None;
+        let outcome = relay_turn(&mut declared, || Ok(Mode::PollingOnly), |m| published = Some(m),
+            || panic!("a polling-only attachment must not enter the doorbell wait"));
+        assert_eq!(outcome, RelayOutcome::PollingOnly);
+        assert_eq!(published, Some(PacketRelayMode::Polling));
+        assert!(!declared);
+    }
+
+    #[test]
+    fn doorbell_declaration_is_cached_until_a_failure_and_wake_is_never_dropped() {
+        let mut declared = false;
+        let probes = std::cell::Cell::new(0);
+        let probe = || { probes.set(probes.get() + 1); Ok(Mode::Doorbell) };
+        assert_eq!(relay_turn(&mut declared, probe, |_| {}, || Ok(())), RelayOutcome::Ready);
+        assert_eq!(relay_turn(&mut declared, probe, |_| {}, || Ok(())), RelayOutcome::Ready);
+        assert_eq!(probes.get(), 1);
+        assert_eq!(relay_turn(&mut declared, probe, |_| {}, || Err(libc::ESTALE)), RelayOutcome::AwaitAuthority);
+        assert!(!declared, "a lease change forces a fresh declaration");
+        assert_eq!(relay_turn(&mut declared, probe, |_| {}, || Ok(())), RelayOutcome::Ready);
+        assert_eq!(probes.get(), 2);
+    }
+
+    #[test]
+    fn authority_loss_is_event_driven_and_other_failures_back_off() {
+        assert_eq!(classify_relay_failure(libc::ENODEV), RelayOutcome::AwaitAuthority);
+        assert_eq!(classify_relay_failure(libc::ESTALE), RelayOutcome::AwaitAuthority);
+        for errno in [libc::EAGAIN, libc::EINVAL, libc::EPROTO, libc::EPERM] {
+            assert_eq!(classify_relay_failure(errno), RelayOutcome::Backoff);
+        }
+        let mut declared = false;
+        assert_eq!(relay_turn(&mut declared, || Err(libc::ENODEV), |_| {}, || panic!("no lease")),
+            RelayOutcome::AwaitAuthority);
+    }
+
+    #[test]
+    fn unsupported_wait_after_a_doorbell_declaration_fails_closed() {
+        let mut declared = false;
+        let outcome = relay_turn(&mut declared, || Ok(Mode::Doorbell), |_| {}, || Err(libc::EOPNOTSUPP));
+        assert_eq!(outcome, RelayOutcome::Backoff);
+        assert!(!declared);
+    }
+
+    #[test]
+    fn authority_epoch_snapshot_before_probe_prevents_a_lost_wake() {
+        let seen = packet_authority_epoch();
+        notify_packet_authority(); // transition lands between probe and park
+        // Must return immediately: the epoch moved after the snapshot.
+        park_until_packet_authority_change(seen);
+        let seen = packet_authority_epoch();
+        let waiter = std::thread::spawn(move || park_until_packet_authority_change(seen));
+        std::thread::sleep(Duration::from_millis(20));
+        notify_packet_authority();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn local_work_publication_wakes_the_worker_but_the_worker_guard_and_readers_do_not() {
+        let epoch = || *inet_worker_wake_signal().0.lock().unwrap();
+        let before = epoch();
+        drop(lock_net_state());
+        assert_eq!(epoch(), before, "a read-only guard publishes no local work");
+        {
+            let mut state = lock_net_state();
+            let _ = &mut *state;
+        }
+        assert_ne!(epoch(), before, "a mutating request must wake the worker");
+        let before = epoch();
+        {
+            let mut state = lock_net_state_quiet();
+            let _ = &mut *state;
+        }
+        assert_eq!(epoch(), before, "the worker must not wake itself");
+    }
 }

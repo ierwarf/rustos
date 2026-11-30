@@ -10,9 +10,26 @@ Contract references: `docs/ai/service-concurrency-contract.md`,
 | Site | Before | Now |
 | --- | --- | --- |
 | initd supervisor idle turn (`services/initd/src/main.rs`) | `thread::sleep(10 ms)` every pass | `ChildHub::wait_for_exit(epoch, supervisor_wait(..))`: parks on a futex epoch word until a child exit is published or the nearest deadline it owns (startup deadline, 100 ms lease reconciliation, update poll, retry backoffs, secondary-service defer) |
+| rootd post-init supervisor | 10 ms receive slices to look for process exits | The kernel queues lifecycle evidence, releases the queue lock, then notifies the live rootd endpoint. The receive deadline is the minimum of restart, health, update, orphan, readiness, pressure watchdog/census fallback, and realm retry due times. Bootstrap keeps its separate readiness cadence. |
 | initd child reaping | `wait4(WNOHANG)` on every 10 ms pass | `initd-reaper` thread blocks in `wait4(-1, 0)`, publishes `(pid, status)` then bumps the exit epoch; parks on the spawn epoch while no child exists (`child_events.rs`, `child_signals.rs`) |
 | sessiond pending launch (`services/sessiond/src/main.rs`) | full `snapshot_running_programs` round trip + `sleep(8 ms)` per pass while a launch was pending | the runtimed change watch carries the digest across passes; the wait is bounded by the launch's own deadline (`watch_wait`: settle once seen running, start timeout before that) |
 | driver-domain-host ivshmem broker (`ivshmem.rs`) | nonblocking accept/peek + `sleep(100 ms)` loop; `wait_for_peer_count` slept 10 ms slices | `poll(listener, shutdown eventfd, peer sockets)` with no timeout; peer count published under a mutex/condvar that the waiters park on; shutdown writes an eventfd |
+| rootd pressure thread (`services/rootd/src/main.rs`) | `sleep(20 ms)` census loop | parks on a private endpoint that the kernel latches on every free-page edge at the reserve (`SYS_RUSTOS_ROOTD_MEMORY_BROKER` with `FLAG_SUBSCRIBE_PRESSURE`). Idle waits end on the edge or the 250 ms watchdog beat; while pressure is engaged (kernel latch low, free at/below the reserve, a kill settling, the env-gated limit probe, a failed census or no subscription) it keeps the 20 ms pace the governor's settle windows need |
+| pagerd library custodian (`services/pagerd/src/main.rs`) | `library_pressure` read every 100 ms | subscribes with `LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE` at its 32x-reserve high water and parks on the latched endpoint with a 30 s re-read backstop; objects remaining while still short are retired at a 100 ms pace |
+
+Memory-pressure edge (`kernel/compat/src/memory_pressure.rs`, vocabulary from Linux PSI
+triggers and kswapd watermark wakeups): the allocator publishes nothing new and wakes
+nothing. The normal-context fault-frame producer task, which already runs every tick
+and reads the aggregated free mirrors, applies each subscription's state machine
+(latch low at `free <= threshold`, release at `memory_pressure_release_pages`, a
+quarter-threshold band of at least 64 pages, so a counter hovering on the threshold
+reports one edge), publishes the state under a leaf lock, drops it, then latches the
+subscriber endpoint through the IPC runtime. Consumers read the counters (the reply
+carries the kernel's `low` flag, read before the counters) and only then receive, so an
+edge after the read leaves the latch set. Re-subscription replaces the registration
+(restart/provider replacement); a stale endpoint or dead owner fails the notify closed
+and is counted. Rootd with no endpoint or a rejected subscription logs once and stays on
+the 20 ms pace; it never idles without a wake source.
 
 Protocol notes (lost-wake rules): the producer publishes data first, then bumps the
 epoch and wakes; the sleeper reads the epoch before it looks at the data and parks only
@@ -25,60 +42,69 @@ costs one spurious pass. Wrapping `u32` epochs are safe because a sleeper cannot
 
 Kinds used: `expiry`, `backoff`, `heartbeat`, `hardware`, `progress` (bounded spin or
 single yield over a few instructions, not a wait on another party), `terminal` (fail-closed
-park), and one proposed kind, `reconcile`, which stands for "re-read because the peer has
-no change event" and should disappear once the rootd change watch below exists.
+park). The proposed `reconcile` kind is retired: initd's update re-read is driven by the
+rootd change watch below, and its remaining 250 ms intervals are a failure retry (`backoff`)
+and the KVM release-probe wait for a late-mounting volume (`hardware`).
 
 ## Needs a kernel primitive (not implemented: lives in owned directories)
 
-1. **Lifecycle exit evidence to an endpoint** (rootd idle receive, `ROOTD_SUPERVISOR_IDLE_POLL_MS = 10`,
-   post-init loop and bootstrap readiness loop). The kernel lifecycle queue publishes a
-   sequence word (`DrainCursor` notify mapping) but wakes nothing, so rootd bounds its
-   endpoint receive to 10 ms to see an exit. Design: extend `LIFECYCLE_BROKER_MODE_MAP_NOTIFY`
-   (or a new mode) so a consumer may register one endpoint; where the exit event is
-   enqueued (kernel/ps lifecycle publish) call the existing latched endpoint notify for each
-   registered consumer after the enqueue. rootd then receives on its supervisor endpoint with
-   a timeout of `min(next deadline)` (restart backoff, readiness 250 ms, update deadlines,
-   health) and the 10 ms tick disappears. Same primitive serves procd's lifecycle drain.
-   Cheaper experiment first: log whether `wait4(-1)` in a rootd helper thread sees the
-   rootd-spawned core services (if they are rootd's children the initd reaper pattern
-   applies directly); not tried because it needs a KVM run.
-2. **Kernel memory-pressure notification** (rootd pressure thread samples census every
-   20 ms; pagerd custodian reads `library_pressure` every 100 ms). Design: a latched
-   endpoint notification raised when free pages cross `min_free_pages` upward or
-   downward, registered through the existing rootd memory broker; consumers re-read the
-   counters on notify and keep a long backstop.
-3. **App-buffer broker completion** (devmgrd `TAKE` 1 ms, `REAP` 2 ms, idle reap 250 ms): the
-   kernel retires and scrubs asynchronously with no completion signal. Design: broker
-   `BEGIN` takes a notify endpoint, completion/retire notifies it.
-4. **Any-owner service-endpoint wait** (pagerd waiting for vfsd every 250 ms):
-   `SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT` rejects `expected_pid == 0`
-   (`kernel/compat/src/user/syscall/linux/ipc_ops.rs`, argument check in
-   `syscall_linux_rustos_ipc_wait_service_endpoint`). Design: a flag
-   `IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER` that skips the owner check in
-   `service_endpoint_for_expected_process` and makes
-   `wake_registered_service_endpoint_waiters` match `expected_pid == 0`. Left unimplemented:
-   it edits existing kernel logic and the shared ABI crate.
+1. **Lifecycle exit evidence (connected).** Rootd's lifecycle queue already rang
+   its latched endpoint after publication (`record_process_exit` ->
+   `notify_rootd_supervisor`), and service registration rings it too. The
+   post-init receive was already due-time driven; the bootstrap readiness
+   boundary now waits until the nearest deadline rootd owns (`bootstrap_idle_ms`:
+   core readiness charge or restart backoff) instead of a fixed 10 ms slice, so
+   `ROOTD_SUPERVISOR_IDLE_POLL_MS` is gone. Procd has no timer at all: it drains
+   its own queue before every request it interprets, so a missing endpoint wake
+   there only delays eviction of dead-process state, never a decision (overflow
+   rebases). Runtimed needed a different contract, now built: exact
+   process-incarnation evidence bound to spawn custody, `proc_exit_watch`
+   (see `docs/ai/abi/loader-scheduling.md`), not the rootd queue of numeric PIDs.
+2. **Kernel memory-pressure notification (connected; see the table above)**: the
+   remaining timers are the governor's own settle windows and a liveness beat, not
+   discovery of a crossing.
+3. **App-buffer broker completion**: exact-sequence TAKE now uses a bounded,
+   non-consuming kernel wait on the provider's display interrupt; TAKE remains
+   the sole consumer. REAP is event-driven too: `WAIT_RETIRE` parks on the
+   provider interrupt while a retirement is in flight, and a devmgrd watcher
+   parks on a kernel teardown epoch published after every app-buffer
+   capability/mapping reference release (`device_buffer.rs`); the 2 ms sleep
+   and 250 ms idle timer are gone. Only a 250 ms failure backoff remains,
+   armed after a REAP that failed or ran out of budget.
+4. **Any-owner service-endpoint wait (connected)**: pagerd's warm worker
+   parks for vfsd within its existing 60-second budget, and uiserver uses
+   the same wait for its inputd pointer-surface handshake. Both routes were
+   already authorized by rootd. `IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER`
+   requires `expected_pid == 0`; publication wakes both exact matching PID
+   and any-owner waiters. The recheck and grant still bind to the exact live
+   endpoint and owner; the grant is published for its service epoch. An
+   exiting publisher does not satisfy an any-owner wait. Exact-PID behavior
+   is unchanged. The updated consumers and kernel must ship together.
 5. **Consumer-advance and arm doorbells on the DVM input ring** (driver-domain-host
    credit wait 1 ms, arm wait 1 to 10 ms): RustOS ring0 input receiver rings no doorbell
    when it advances the consumer cursor or arms; L0 re-reads the shared header.
-6. **procd inheritance wait** (`call_until_accepted`, `kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/procd_call.rs`):
-   yield, then 1/2/4/8 ms backoff, immediate when the fork epoch advanced. A kernel waiter
-   would need a procd-owned event the kernel can park on. Preferred Ring 3 design that needs
-   no kernel waiter: for requests with detachable reply authority procd parks an
-   inherit-refused request in a bounded table keyed by parent and re-queues it from
-   `ForkInFlight::drop` (the existing completion point), keeping the NOT_ACCEPTED refusal
-   only for a full table. Not implemented: it changes the "never park a receiver" admission
-   rule and needs its own proof.
+   The fixed one-vector broker does allocate peer 1's receive eventfd and announce it
+   to peer 0 (`input_broker_announces_the_reverse_eventfd_to_peer_zero` verifies the
+   broker edge), but the input kernel does not map/ring BAR0 and the L0 producer drops
+   its own eventfd. The test does not establish QEMU MMIO delivery. In particular,
+   peer 1's announcement is asynchronous: a shared-header update and attempted ring
+   before QEMU processes that announcement cannot be assumed to wake L0. Removing
+   the bounded polls requires an end-to-end admission handshake that covers that
+   window, publication-before-notification and provider replacement/teardown.
+6. **Procd inheritance wait (connected).** The receiver retains the original
+   detachable reply in a bounded parent-keyed queue and continues handling other
+   requests. The last `ForkInFlight` owner resumes that request after inheritance;
+   absolute ABI deadline expiry refuses before execution. Full admission still
+   returns a definite `NOT_ACCEPTED` for bounded overload backoff.
 
-## Needs a rootd change watch (protocol work, designed only)
+## Rootd change watch
 
-initd re-reads rootd every 100 ms (`rootd_lease_recovery.reconcile`, one query per
-rootd-managed startup entry) and every 250 ms (`UpdateReconciler::poll`, rotating over
-children). Design: new rootd supervisor op `SUPERVISION_WATCH_REGISTER` carrying a notify
-endpoint created by initd (`allow_notify_service(endpoint, IPC_SERVICE_ROOTD)`); rootd stores
-it and calls `ipc::notify_endpoint` after every lease state transition
-(`drain_lifecycle_events`, `restart_failed_leases`, lease report) and every update phase
-change; initd runs one receiver thread that bumps a `ChildHub` epoch (a third word in
-`ChildSignals`), re-queries on notify, and keeps a 5 s backstop with a missed-wake counter.
-Touches the shared ABI crate and the formal rootd-op tables, so it is left for a
-coordinated batch.
+`SUPERVISION_WATCH` admits one exact live initd lease and a private endpoint
+with delegated rootd notify authority. Rootd publishes lease/update state
+before ringing the latch; service registration also wakes rootd so late
+endpoint admission is observed. Initd's receiver publishes a change bit and
+advances the existing supervisor futex epoch. It reconciles after enrollment
+and notification, with genuine query/adoption deadlines separate from a 5 s
+audit/re-enrollment backstop. The existing bounded receive ABI reports both
+notification and timeout as `EAGAIN`, so an expiry race always reconciles.
+The initd identity-only publication remains requestless.

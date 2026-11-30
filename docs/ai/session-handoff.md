@@ -6,6 +6,172 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Artifact lifetime reclaim (uncommitted on `master`)
+
+Root cause of the 188G tree: no artifact had an owner or lifetime, and
+`clean --stale` needed someone to remember it. Added
+`tools/xtask/src/build/lifecycle.rs`: Evidence/Product entries are never
+touched; lane targets, incremental sessions (newest 3 per crate kept), `build/kvm`
+images, `build/net-speed-bench/*`, formal tool scratch and any unregistered
+`build/` name are reclaimed by TTL, then oldest-first past a 40G budget or
+30G free floor. In-use is detected from `/proc` (cwd/exe/fds). It runs before
+(only when the disk is low) and after every artifact-producing xtask command,
+throttled to 15 min; `cargo xtask clean --auto [--dry-run]` runs it now.
+`create_temp_dir` now returns an owned `TempDir` (the grub scratch dir leaked on
+early errors).
+
+Verified: 10 lifecycle unit tests, full `cargo test -p xtask` (429), clippy clean
+on the touched files, and a real-tree `clean --auto --dry-run` (173 entries,
+~98G). Not verified: a real deletion pass on this tree, and a KVM run after one.
+Not done: stage 3 (shared lane target pool, worktree lifetime; 79 worktrees,
+`~/worktrees/rustos` 50G) and stage 4 (`xtask du`, budget warnings). KVM image
+copies are full 1.4G copies on ext4 (no reflink); qcow2 backing images would
+cut that but change the launch contract. The Cargo `-Zgc` setting only governs
+CARGO_HOME, not `target/`.
+
+## Ring 3 polling final round (2026-11-30, uncommitted on `master`)
+
+Eight `sonnet` workers (worktrees `~/worktrees/rustos/ring3-last.3N4Qa7/<lane>`, base =
+the previous integrated tree) were reviewed and integrated; patches are also in
+`/tmp/r3-patches/`. Converted to producer-driven waits (publish, then signal;
+check-arm-recheck): GPU completion (`gpu_control_wait`, stall requery, SeqCst arm/publish
+fences, provider replacement wake); runtimed exact process exit
+(`SYS_RUSTOS_PROC_EXIT_WATCH` 0x5255_0074, enrolled before activation; `wait4`/`kill(0)`
+probe and 20 ms reap interval deleted); rootd/pagerd memory pressure
+(`kernel/compat/src/memory_pressure.rs`, broker ABI v3, hysteresis, safe-context edge);
+boot-volume readiness (storaged subscription -> vfsd mount epoch -> uiserver assets,
+acceptance selector, runtimed volume gate); app-buffer REAP teardown epoch
+(`WAIT_RETIRE`/`WAIT_TEARDOWN`); inputd aperture admission epoch (+ revoke now rings the
+L0 peer); netd one-epoch packet/local-work wait with explicit `PACKET_RX_MODE`
+(`DOORBELL`/`POLLING_ONLY`, no kernel wait timer); loaderd BEGIN queue + bounded handle
+receive; runtimed dependency-wait parking. Also fixed: loaderd source-projection test,
+pagerd dead test moved into lib, vfsd dead_code rationales, mutation rows re-pointed
+(`dvm-network-publication-retains-predecessor`, new `runtimed-enroll-exit-watch-refusal-ignored`;
+`inputd-dvm-arm-budget-restarts-each-refusal` and `runtimed-reap-empty-owner-bypass`
+removed with the code they mutated).
+
+Still timer-driven (named, bounded): frame pacing; provider health probes; GPU 1 s
+authority revalidation and 500 ms/1 s stall bounds; rootd/pagerd paced re-read while
+pressure is engaged and no-subscription mode; netd `PACKET_POLLING_ONLY_CADENCE` and
+protocol deadlines; devmgrd `RETRY_BACKOFF` after a failed REAP; uiserver 1 s x 90
+application-budget `EAGAIN` retry (loaderd budget release is not published to Ring 3);
+uiserver console graph-wait fallback (`app/runtime.rs`); audits (storaged 30 s, vfsd and
+consumers 5 s, initd 5 s); input aperture whose header is unpublished before the first
+MSI-X arm (expires fail-closed at the 30 s deadline).
+
+Evidence: `cargo xtask check`, `cargo test --workspace --features rootd/host-test,procd/host-test`
+(94 suites ok, before the volume lane), focused re-runs after it, `tools/agent/formal-preflight.sh`
+(24/24), two mutation rows killed. KVM 1 vCPU / 25 s with `--exercise-input
+--launch-desktop chrome.desktop` passed twice (rootd pressure subscription armed, initd
+supervision watch subscribed, Chrome launched, children reaped through the exit watch).
+**Fixed this round: the `--exercise-network` smoke failed ~5 of 7 boots because C apps
+dropped their own acceptance markers.** `SYS_RUSTOS_DEBUG_PRINT` refuses bytes when the
+kernel debug sink is full (EAGAIN or a short count, never acknowledged) and the sink drains
+at serial speed; every C app ignored the result, so lines such as `netprobe: qemu gateway
+reachable` vanished while netprobe itself exited 0 (ctor/main/atexit traced). All C apps
+and the shell now use `apps/common/rustos_debug.h` (`rustos_debug_write`: retries the
+unaccepted suffix with a bounded 2 ms sleep, about 400 ms per record; a bare yield was not
+enough). The header is a c-demo freshness input and a source guard test in
+`tools/xtask/src/build/tests.rs` rejects any raw `syscall(SYS_RUSTOS_DEBUG_PRINT`. Result:
+9/9 network smokes and the Chrome smoke pass (was 2 of 7, then 0 of 9 on a stale image).
+Not changed: the Rust `rustos_svc_runtime::ipc::debug_bytes` retries 64 bare yields and has
+the same weakness under a saturated sink; markers from Rust services are best-effort.
+No 16-vCPU run, no PR seal, no commit.
+
+## Ring 3 watch and handoff integration (uncommitted on `master`)
+
+Narrow packet and pump worktrees: `/home/hongii2/worktrees/rustos/ring3-next.3Hh6Nv/`.
+Integrated storaged's non-consuming exact ticket set. Replaced the pump
+worker's proposed 100 ms snapshot backstop with a
+same-generation newer-read predicate and publication wake on submit. Rootd's
+`SUPERVISION_WATCH` allows the current initd to subscribe through a separate
+notify-only endpoint; initd reconciles lease and update changes without the
+normal 100/250 ms cadence. It retains a 5 s audit and retry on actual errors;
+the private release-stage probe has its own test-only retry schedule.
+
+Still open: legacy network negotiation, DVM block/readiness and VFS mount
+publication, exact runtimed process exit, memory pressure, GPU/app-buffer
+completion, input aperture/credits, and loader/VFS and app-budget admission.
+Rootd bootstrap and provider heartbeat/expiry clocks are distinct.
+
+Evidence: 1,221 integrated host tests with the relay excluded, workspace
+check, formal-contract index, and zero-trust ingress check passed. The final
+1-vCPU/25-second smoke without `--exercise-network` passed with Chrome,
+input exercise and `initd: rootd supervision watch subscribed`. The later
+expired-retry pacing fix is covered by the initd host test, not that boot.
+The first 1-vCPU/25-second combined Chrome + network-traffic smoke reached boot,
+input, Chrome launch and the initd subscription, but missed netprobe's required
+traffic marker. The network-only retry also missed that marker after the
+probe started and the ring drained, so the MSI-X relay draft is retained in
+`ring3-next.3Hh6Nv/packet/`, not integrated. Both failed summaries are retained
+at `/tmp/rustos-ring3-watch-kvm-first-failure.json` and
+`/tmp/rustos-ring3-watch-kvm-network-only-failure.json`. Rebuilding with only
+the packet-relay patch removed reproduced the network-only failure and the
+same 2/2 TX and 3/3 RX counters; saved as
+`/tmp/rustos-ring3-watch-kvm-old-netd-failure.json`. The missing gateway proof
+is not isolated to the new relay. Do not infer network acceptance from ring
+counters alone. No full PR seal or multi-vCPU qualification was attempted.
+
+## Ring 3 event follow-up (uncommitted on `master`)
+
+Reviewed ten `gpt-6.1-terra` worktrees at
+`/home/hongii2/worktrees/rustos/ring3-finish.09Zmui/`. Each index is the
+previous integrated base; `git diff` in a lane is its incremental patch.
+Connected rootd lifecycle publication to its post-init deadline-driven receive;
+procd fork inheritance to the retained original reply and v5 absolute deadline;
+netd authenticated control to socket admission; and runtimed's launch worker
+slot to a bounded same-transaction queue. Devmgrd now also attempts the original
+cancel on provider outage; that does not replace app-buffer completion polling.
+
+Do not treat the entire polling backlog as done. VFS mount invalidation and volume
+consumers are not wired (the storaged registration draft remains in the volume and
+block worktrees); the input reverse-eventfd draft alone does not establish BAR0
+signaling and was not integrated. Likewise there is no exact runtimed exit watch,
+allocator-to-safe-context pressure wake, initd lease/update notification, DVM block
+readiness and pump ticket set, GPU/app-buffer completion, combined netd packet wait,
+or loader/VFS and application-budget release event. Keep the old waits until those
+producer contracts exist. Rootd's bootstrap/readiness cadence and procd's definite
+overload backoff were intentionally left in place, not confused with event delivery.
+
+Evidence: 1,638 integrated host tests passed, plus `cargo xtask check`, the
+formal-contract index and the performance source checks. An initial procd test
+failure exposed a deadline witness that still expected the old relative budget;
+the corrected deadline admission and expiry tests passed on the integrated tree.
+One 1-vCPU KVM smoke with a 25-second readiness limit, input exercise, and the
+private Chrome launch harness passed. The smoke did not deliberately trigger a
+parked fork-inheritance request or a contended runtime RPC launch. No full PR
+seal or multi-vCPU run was performed.
+
+## Ring 3 event integration (2026-11-30, uncommitted on `master`)
+
+The six `gpt-6.1-terra` lanes returned partial changes, reviewed and integrated
+from `/home/hongii2/worktrees/rustos/ring3-events.hVVo5w/` (base `ae89f962`).
+Connected: authenticated any-owner endpoint publication for pagerd's VFS warm
+worker and uiserver's inputd pointer-surface handshake; exact held transaction
+replies for uiserver/sessiond; storaged single-ticket completion predicate;
+receive-wait invalidation for the net transport lease. Also preserved original
+app-buffer request identity through retirement, bounded the asset failure retry
+budget and tested the broker half of the input reverse eventfd route.
+
+Still open: rootd/runtimed process exit and memory pressure wakes; initd
+lease/update publication; block readiness and the pump ticket set; VFS volume
+availability for UI startup; GPU fences/app-buffer completion; netd's combined
+wait and explicit legacy admission; input aperture publication and credits;
+loader/procd admission, and launch capacity. The owner docs
+([P1](polling-p1.md), [P2](polling-p2.md), [P3](polling-p3.md)) describe the
+missing producers. Do not treat those timers as removed. VFS inotify cannot
+supply the missing volume-ready edge: the KVM acceptance selector is written to
+the private disk before boot, not created through guest VFS.
+
+Evidence: `cargo xtask check`, `cargo xtask formal-contracts check`, and 1,488
+integrated host tests passed (plus a focused rerun of the 10 uiserver launch
+tests with new wire/backoff assertions). One 1-vCPU KVM smoke with a 25-second
+readiness limit passed with `--exercise-input` and `--launch-desktop chrome.desktop`.
+The guest showed inputd applying the pointer surface and pagerd warming its
+library cache. The smoke's Chrome launch used the private harness, not the
+parked runtime RPC path. Pagerd's standalone host test binary did not link;
+no full PR seal, multi-vCPU run, or performance measurement was done.
+
 ## Claude round-two recovery (2026-11-30, branch `formal/ring-proof-lanes`)
 
 Recovered the interrupted round from Claude session `b193099a-b8b2-4470-b895-4b8b3cdfa4e7`.

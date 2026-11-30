@@ -1,0 +1,215 @@
+//! Exact exit evidence for the programs this broker launched.
+//!
+//! - **Owner:** the broker loop drains this ledger; kernel-compat owns the
+//!   watch registry and publishes the terminal status
+//!   (`SYS_RUSTOS_PROC_EXIT_WATCH`, `docs/ai/abi/loader-scheduling.md`).
+//! - **Boundary:** a loader-spawned program is an independent root, not a
+//!   `wait4` child, so exit is learned only through a watch enrolled while the
+//!   child is still suspended and bound to its exact process generation and to
+//!   the broker's own wake endpoint. Nothing here probes a pid.
+//! - **Lifecycle:** `enroll` (before activation) -> kernel publishes the
+//!   terminal status and notifies the endpoint -> `take` settles the record
+//!   against the ledger -> the loop retires the running entry. `cancel`
+//!   withdraws a watch for a child the broker retired itself.
+//! - **Concurrency:** the ledger mutex is held across the enroll syscall and
+//!   its ledger insert, and `take` settles under the same mutex, so a record
+//!   the kernel published in the gap cannot be seen before its ledger entry.
+//! - **Failure:** a record whose generation differs from the ledger entry (a
+//!   reused pid) or that names no ledger entry is dropped, never applied.
+//!   Enrollment refusal is a launch failure: an unwatched child is never
+//!   activated.
+//! - **Forbidden:** pid-only subscription, `kill(pid, 0)` probing, a
+//!   timer-driven rediscovery of exits.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use rustos_user_abi::syscall::{
+    PROC_EXIT_WATCH_ABI_VERSION, PROC_EXIT_WATCH_OP_CANCEL, PROC_EXIT_WATCH_OP_ENROLL,
+    PROC_EXIT_WATCH_OP_TAKE, PROC_EXIT_WATCH_TAKE_MAX, RustosProcExitRecord,
+    RustosProcExitWatchArgs, SYS_RUSTOS_PROC_EXIT_WATCH, proc_exit_watch_shape_valid,
+};
+
+/// Pid -> exact process generation of every child with an outstanding watch.
+#[derive(Default)]
+struct Ledger {
+    watched: BTreeMap<i32, u32>,
+}
+
+impl Ledger {
+    fn enroll(&mut self, pid: i32, generation: u32) -> bool {
+        self.watched.insert(pid, generation).is_none()
+    }
+
+    fn cancel(&mut self, pid: i32) -> bool {
+        self.watched.remove(&pid).is_some()
+    }
+
+    /// Applies kernel records; returns `(pid, wait status)` for each exact
+    /// match. Anything else is dropped.
+    fn settle(&mut self, records: &[RustosProcExitRecord]) -> Vec<(i32, i32)> {
+        let mut exited = Vec::new();
+        for record in records {
+            let Ok(pid) = i32::try_from(record.pid) else { continue };
+            if self.watched.get(&pid) == Some(&record.generation) {
+                self.watched.remove(&pid);
+                exited.push((pid, record.status));
+            }
+        }
+        exited
+    }
+}
+
+static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { watched: BTreeMap::new() });
+/// Mirrors `LEDGER.watched.len()` so the loop can skip the syscall when no
+/// watch is outstanding.
+static OUTSTANDING: AtomicUsize = AtomicUsize::new(0);
+
+fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
+    LEDGER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn publish_outstanding(ledger: &Ledger) {
+    // ORDERING: Relaxed - a hint that only gates a syscall; the ledger mutex
+    // orders the data and a stale zero is corrected by the next enroll's wake.
+    OUTSTANDING.store(ledger.watched.len(), Ordering::Relaxed);
+}
+
+fn watch_call(args: &RustosProcExitWatchArgs) -> Result<u64, i32> {
+    if !proc_exit_watch_shape_valid(args) {
+        return Err(libc::EINVAL);
+    }
+    // SAFETY: `args` is a fully initialized fixed-layout record that stays live
+    // for the synchronous syscall; `out_ptr` (TAKE only) points at a live,
+    // writable array of `out_capacity` records owned by the caller.
+    let result = unsafe {
+        libc::syscall(
+            SYS_RUSTOS_PROC_EXIT_WATCH as libc::c_long,
+            args as *const RustosProcExitWatchArgs as u64,
+        ) as i64
+    };
+    let status = super::libc_syscall_status(result);
+    if status < 0 {
+        Err((-status) as i32)
+    } else {
+        Ok(status as u64)
+    }
+}
+
+/// Enrolls the exact suspended child `pid` against the broker's wake endpoint.
+/// Must run before activation: the kernel refuses a child that already ran.
+pub(crate) fn enroll(pid: i32) -> Result<(), i32> {
+    let endpoint = crate::wake::bound_endpoint();
+    if endpoint == 0 {
+        return Err(libc::ENODEV);
+    }
+    let args = RustosProcExitWatchArgs {
+        abi_version: PROC_EXIT_WATCH_ABI_VERSION,
+        op: PROC_EXIT_WATCH_OP_ENROLL,
+        target_pid: u64::try_from(pid).map_err(|_| libc::EINVAL)?,
+        endpoint,
+        ..RustosProcExitWatchArgs::default()
+    };
+    let mut ledger = ledger();
+    let generation = watch_call(&args)?;
+    let generation = u32::try_from(generation).map_err(|_| libc::EINVAL)?;
+    ledger.enroll(pid, generation);
+    publish_outstanding(&ledger);
+    Ok(())
+}
+
+/// Withdraws the watch of a child the broker retired itself. The kernel entry
+/// may already be gone (the child exited and its record was taken); both are
+/// fine.
+pub(crate) fn cancel(pid: i32) {
+    let Ok(target_pid) = u64::try_from(pid) else { return };
+    let mut ledger = ledger();
+    if !ledger.cancel(pid) {
+        return;
+    }
+    publish_outstanding(&ledger);
+    let args = RustosProcExitWatchArgs {
+        abi_version: PROC_EXIT_WATCH_ABI_VERSION,
+        op: PROC_EXIT_WATCH_OP_CANCEL,
+        target_pid,
+        ..RustosProcExitWatchArgs::default()
+    };
+    let _ = watch_call(&args);
+}
+
+/// Every terminal record the kernel has published for this broker's children,
+/// as `(pid, wait status)`. Nonblocking; a no-op while nothing is watched.
+pub(crate) fn take() -> Vec<(i32, i32)> {
+    let mut exited = Vec::new();
+    if OUTSTANDING.load(Ordering::Relaxed) == 0 {
+        return exited;
+    }
+    loop {
+        let mut records = [RustosProcExitRecord::default(); PROC_EXIT_WATCH_TAKE_MAX as usize];
+        let args = RustosProcExitWatchArgs {
+            abi_version: PROC_EXIT_WATCH_ABI_VERSION,
+            op: PROC_EXIT_WATCH_OP_TAKE,
+            out_ptr: records.as_mut_ptr() as u64,
+            out_capacity: PROC_EXIT_WATCH_TAKE_MAX,
+            ..RustosProcExitWatchArgs::default()
+        };
+        let count = match watch_call(&args) {
+            Ok(count) => usize::try_from(count).unwrap_or(0).min(records.len()),
+            Err(_) => 0,
+        };
+        let mut ledger = ledger();
+        exited.extend(ledger.settle(&records[..count]));
+        publish_outstanding(&ledger);
+        drop(ledger);
+        if count < records.len() {
+            return exited;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(pid: u64, generation: u32, status: i32) -> RustosProcExitRecord {
+        RustosProcExitRecord { pid, generation, status }
+    }
+
+    #[test]
+    fn only_the_exact_generation_settles_and_only_once() {
+        let mut ledger = Ledger::default();
+        assert!(ledger.enroll(41, 7));
+        assert!(ledger.settle(&[record(41, 8, 0)]).is_empty(), "a reused pid is not this child");
+        assert_eq!(ledger.watched.get(&41), Some(&7), "a stale record retires nothing");
+        assert_eq!(ledger.settle(&[record(41, 7, 0x0b)]), vec![(41, 0x0b)]);
+        assert!(ledger.settle(&[record(41, 7, 0x0b)]).is_empty(), "settled exactly once");
+        assert!(ledger.watched.is_empty());
+    }
+
+    #[test]
+    fn an_unwatched_or_cancelled_pid_is_ignored_and_a_batch_settles_in_order() {
+        let mut ledger = Ledger::default();
+        ledger.enroll(1, 1);
+        ledger.enroll(2, 1);
+        ledger.enroll(3, 1);
+        assert!(ledger.cancel(2));
+        assert!(!ledger.cancel(2));
+        let settled = ledger.settle(&[record(3, 1, 3), record(2, 1, 2), record(9, 1, 9), record(1, 1, 1)]);
+        assert_eq!(settled, vec![(3, 3), (1, 1)]);
+    }
+
+    #[test]
+    fn take_without_a_watch_performs_no_syscall_and_reports_nothing() {
+        // Host test: no kernel behind the syscall, so reaching it would not
+        // return an empty answer through the success path.
+        assert!(take().is_empty());
+    }
+
+    #[test]
+    fn enroll_is_refused_without_a_bound_wake_endpoint() {
+        // A detached broker (host test, or endpoint creation failed) cannot
+        // receive the notification, so it must not launch an unwatched child.
+        assert_eq!(enroll(41), Err(libc::ENODEV));
+    }
+}

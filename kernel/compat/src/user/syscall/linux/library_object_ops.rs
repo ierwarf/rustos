@@ -18,6 +18,7 @@ use crate::library_cache::{KernelSources, LibraryError, REGISTRY};
 use kernel_mm::api::frame_source::{self, FrameSourceOwner};
 use rustos_user_abi::syscall::{
     LibraryPressureWire, LIBRARY_OBJECT_OP_CREATE, LIBRARY_OBJECT_OP_PRESSURE,
+    LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE,
     LIBRARY_OBJECT_OP_RETIRE, LIBRARY_OBJECT_OP_SEAL,
     LIBRARY_OBJECT_OP_SUPPLY_PAGE, IPC_SERVICE_PAGERD, RustosLibraryObjectArgs, ServiceCapability,
 };
@@ -47,13 +48,29 @@ pub(super) fn control(args_ptr: u64) -> u64 {
         if args.op == LIBRARY_OBJECT_OP_PRESSURE {
             // Read-only counters for the pager's retention policy; no registry
             // mutation and no lease closure, so nothing to unwind.
+            // `low` first: a crossing after this read leaves the endpoint
+            // latched, so the pager's next wait returns at once.
+            let pressure_low = crate::memory_pressure::is_low(
+                crate::memory_pressure::Subscriber::Pager,
+            );
             let wire = LibraryPressureWire {
                 free_pages: crate::memory::phys::free_bytes() / PAGE_BYTES,
                 min_free_pages: crate::memory::phys::min_free_bytes() / PAGE_BYTES,
                 watermark_denials: crate::memory::phys::user_watermark_denials(),
                 reserved_pages: REGISTRY.lock().census().1,
+                pressure_low: u64::from(pressure_low),
             };
             write_user_struct(args.payload_ptr, &wire)?;
+            return Ok(0);
+        }
+        if args.op == LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE {
+            // `object` is an endpoint the pager owns; `subscribe` proves that.
+            crate::memory_pressure::subscribe(
+                crate::memory_pressure::Subscriber::Pager,
+                pid,
+                args.object,
+                args.page_index,
+            )?;
             return Ok(0);
         }
         if args.op == LIBRARY_OBJECT_OP_SUPPLY_PAGE {

@@ -170,6 +170,30 @@ fn service_endpoint_waiter_rearm_replaces_without_allocating_another_slot() {
 }
 
 #[test]
+fn service_publication_delivers_to_any_owner_and_exact_owner_only_for_that_service() {
+    let mut table = ServiceEndpointWaiterTable::new();
+    for (task_id, service_id, expected_pid) in [
+        (1, linux_abi::IPC_SERVICE_VFSD, 0),
+        (2, linux_abi::IPC_SERVICE_VFSD, 12),
+        (3, linux_abi::IPC_SERVICE_VFSD, 13),
+        (4, linux_abi::IPC_SERVICE_INPUTD, 0),
+    ] {
+        assert!(table.register(ServiceEndpointWaiter { task_id, service_id, expected_pid }));
+    }
+    let mut tasks = table.take_matching(|waiter| {
+        service_endpoint_waiter_matches(waiter, linux_abi::IPC_SERVICE_VFSD, 12)
+    });
+    tasks.sort_unstable();
+    assert_eq!(tasks, [1, 2]);
+    assert_eq!(table.take_matching(|waiter| {
+        service_endpoint_waiter_matches(waiter, linux_abi::IPC_SERVICE_VFSD, 13)
+    }), [3]);
+    assert_eq!(table.take_matching(|waiter| {
+        service_endpoint_waiter_matches(waiter, linux_abi::IPC_SERVICE_INPUTD, 12)
+    }), [4]);
+}
+
+#[test]
 fn service_endpoint_waiter_table_scales_dynamically_past_legacy_slot_limits() {
     let mut table = ServiceEndpointWaiterTable::new();
     for i in 0..1500_u64 {

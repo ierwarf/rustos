@@ -272,6 +272,21 @@ fn stream<H: WarmHost>(
     if computed == entry.sha256 { Ok(()) } else { Err(skip(Stage::DigestMismatch, 0)) }
 }
 
+/// Any-owner wait for the VFS service endpoint (pager warm worker).
+pub fn vfs_endpoint_wait_args(timeout_ms: u64) -> rustos_user_abi::syscall::RustosIpcWaitServiceEndpointArgs {
+    use rustos_user_abi::syscall::{
+        RustosIpcWaitServiceEndpointArgs, IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION,
+        IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER,
+    };
+    RustosIpcWaitServiceEndpointArgs {
+        abi_version: IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION,
+        flags: IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER,
+        service_id: rustos_user_abi::syscall::IPC_SERVICE_VFSD,
+        timeout_ms,
+        ..RustosIpcWaitServiceEndpointArgs::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -578,5 +593,15 @@ mod tests {
         assert_eq!(report.refused, 1);
         assert_eq!(report.first_refusal.map(|s| s.stage), Some(Stage::StreamShape));
         assert!(fake.0.objects[&1].2 && !fake.0.objects[&1].1);
+    }
+
+    #[test]
+    fn vfs_endpoint_wait_requests_any_owner_without_weakening_other_fields() {
+        let args = vfs_endpoint_wait_args(123);
+        assert_eq!(args.service_id, rustos_user_abi::syscall::IPC_SERVICE_VFSD);
+        assert_eq!(args.expected_pid, 0);
+        assert_eq!(args.flags, rustos_user_abi::syscall::IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER);
+        assert_eq!(args.timeout_ms, 123);
+        assert_eq!(args.reserved0, 0);
     }
 }

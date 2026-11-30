@@ -25,7 +25,7 @@ use driver_domain_protocol::{
 };
 
 use crate::input::ingestion_waiter::IngestionWaiter;
-use crate::network::{PacketError, PacketTransportStatus};
+use crate::network::{PacketError, PacketReceiveMode, PacketTransportStatus};
 use crate::sync::{KernelWaitGuard, KernelWaitLock};
 
 const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
@@ -68,6 +68,7 @@ struct DvmNetworkState {
 #[derive(Clone, Copy)]
 struct TransportLease {
     epoch: u32,
+    revision: u64,
 }
 
 /// Pins the predecessor lease while a rootd-authorized netd publication is
@@ -76,45 +77,69 @@ struct TransportLease {
 /// Packet and session operations cannot observe the publication with the old
 /// lease: they share this lock and proceed only after the reset is committed.
 pub struct DvmTransportPublicationGuard<'a> {
-    lease: KernelWaitGuard<
+    lease: Option<KernelWaitGuard<
         'a,
         TransportLease,
         { nucleus_core::util::lockdep::LockClass::DvmNetworkLeaseWait as u8 },
-    >,
+    >>,
+    retired: bool,
 }
 
 impl DvmTransportPublicationGuard<'_> {
     /// Call only after exact service publication authority has been validated.
     /// Dropping an uncommitted guard leaves the current lease unchanged.
     pub fn reset_predecessor(&mut self) {
-        self.lease.epoch = 0;
+        let lease = self.lease.as_mut().expect("publication guard owns lease");
+        self.retired |= lease.is_active();
+        lease.clear();
+    }
+}
+
+impl Drop for DvmTransportPublicationGuard<'_> {
+    fn drop(&mut self) {
+        // Publication callers drop this guard after releasing the registry lock.
+        drop(self.lease.take());
+        if self.retired {
+            wake_receive_waiter();
+        }
     }
 }
 
 pub(crate) fn begin_transport_publication() -> DvmTransportPublicationGuard<'static> {
     DvmTransportPublicationGuard {
-        lease: TRANSPORT_LEASE.lock(),
+        lease: Some(TRANSPORT_LEASE.lock()),
+        retired: false,
     }
 }
 
 impl TransportLease {
     const fn inactive() -> Self {
-        Self { epoch: 0 }
+        Self { epoch: 0, revision: 0 }
     }
 
     fn activate(&mut self, epoch: u32) -> bool {
         if epoch == 0 {
             return false;
         }
-        self.epoch = epoch;
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.revision = self.revision.wrapping_add(1);
+        }
         true
+    }
+
+    fn clear(&mut self) {
+        if self.is_active() {
+            self.epoch = 0;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     fn revoke_exact(&mut self, epoch: u32) -> bool {
         if epoch == 0 || self.epoch != epoch {
             return false;
         }
-        self.epoch = 0;
+        self.clear();
         true
     }
 
@@ -264,6 +289,10 @@ pub(crate) fn try_install() -> bool {
 fn network_interrupt(_vector: u8) {
     // No locks, packet work, or peer-controlled addresses in IRQ context.
     RX_IRQ_COUNT.fetch_add(1, Ordering::Release);
+    wake_receive_waiter();
+}
+
+fn wake_receive_waiter() {
     let task = RX_WAITER.holder();
     if task != 0 {
         let _ = crate::multitask::wake_task(task);
@@ -354,23 +383,43 @@ impl Drop for ReceiveWaiter {
     }
 }
 
-/// Wait for a hint or the bounded watchdog; neither advances a cursor.
+/// Declares how this attachment signals receive progress. Mapping alone never
+/// implies a doorbell: a polling-only attachment is reported as such so the
+/// consumer must choose its own declared cadence instead of discovering it from
+/// a failed wait.
+pub(crate) fn receive_mode(authorize: impl FnOnce() -> bool) -> Result<PacketReceiveMode, PacketError> {
+    // ORDERING: Acquire pairs with the Release store of INSTALLED in try_install.
+    if !INSTALLED.load(Ordering::Acquire) && !try_install() {
+        return Err(PacketError::NoDevice);
+    }
+    let _lease = authorized_lease(&TRANSPORT_LEASE, authorize)?;
+    let state = STATE.lock();
+    let state = state.as_ref().ok_or(PacketError::NoDevice)?;
+    Ok(receive_mode_of(state.notification.is_some()))
+}
+
+fn receive_mode_of(has_doorbell: bool) -> PacketReceiveMode {
+    if has_doorbell { PacketReceiveMode::Doorbell } else { PacketReceiveMode::PollingOnly }
+}
+
+/// Parks until the RX ring has a record, the doorbell fires, or the transport
+/// lease changes; there is no timer. A wake never advances a cursor.
 /// Check the active epoch and actual ring before and after scheduler arming.
-pub(crate) fn wait_receive(timeout_ms: u64, authorize: impl Fn() -> bool) -> Result<(), PacketError> {
-    use crate::{arch::rtc, multitask};
+pub(crate) fn wait_receive(authorize: impl Fn() -> bool) -> Result<(), PacketError> {
+    use crate::multitask;
 
     let task = multitask::current_task_id().filter(|id| *id != 0).ok_or(PacketError::Invalid)?;
-    let epoch = {
+    let (epoch, revision) = {
         let lease = authorized_lease(&TRANSPORT_LEASE, &authorize)?;
         if !lease.is_active() {
             return Err(PacketError::NoDevice);
         }
-        lease.epoch
+        (lease.epoch, lease.revision)
     };
     let _waiter = ReceiveWaiter::claim(task)?;
     let check = |arm: bool| {
         let lease = authorized_lease(&TRANSPORT_LEASE, &authorize)?;
-        if lease.epoch != epoch {
+        if lease.epoch != epoch || lease.revision != revision {
             return Err(PacketError::Revoked);
         }
         let state = STATE.lock();
@@ -388,8 +437,6 @@ pub(crate) fn wait_receive(timeout_ms: u64, authorize: impl Fn() -> bool) -> Res
         }
         Ok(available != 0)
     };
-    let deadline = rtc::ticks().saturating_add(timeout_ms.saturating_mul(rtc::ticks_per_second())
-        .div_ceil(1000).max(1));
     let initial_irq = RX_IRQ_COUNT.load(Ordering::Acquire);
     let mut parked = false;
     loop {
@@ -404,9 +451,6 @@ pub(crate) fn wait_receive(timeout_ms: u64, authorize: impl Fn() -> bool) -> Res
             }
             return Ok(());
         }
-        if rtc::ticks() >= deadline {
-            return Ok(());
-        }
         if !multitask::arm_block_current_task() {
             return Err(PacketError::Busy);
         }
@@ -417,12 +461,7 @@ pub(crate) fn wait_receive(timeout_ms: u64, authorize: impl Fn() -> bool) -> Res
                 return outcome.map(|_| ());
             }
         }
-        if !rtc::arm_sleep_waiter_until_tick(task, deadline) {
-            let _ = multitask::cancel_block_current_task();
-            return Err(PacketError::Busy);
-        }
         let blocked = multitask::commit_block_current_task_and_yield();
-        rtc::disarm_sleep_waiter(task);
         parked |= blocked == Some(true);
         if blocked.is_none() {
             return Err(PacketError::Invalid);
@@ -583,6 +622,7 @@ pub(crate) fn grant_transport_lease(epoch: u32, authorize: impl FnOnce() -> bool
     // before publishing the new lease. This drops only a bounded, validated
     // backlog from a retired session. A forged producer never advances a
     // RustOS-owned cursor during this reset.
+    let retired = lease.is_active() && lease.epoch != epoch;
     let (activated, discarded) = {
         let mut state = STATE.lock();
         let Some(state) = state.as_mut() else {
@@ -592,6 +632,9 @@ pub(crate) fn grant_transport_lease(epoch: u32, authorize: impl FnOnce() -> bool
         (lease.activate(epoch), discarded)
     };
     drop(lease);
+    if retired && activated {
+        wake_receive_waiter();
+    }
     if activated {
         // Do not call the logging path while either transport lock is held.
         crate::debug::println!(
@@ -610,6 +653,7 @@ pub(crate) fn revoke_transport_lease(epoch: u32, authorize: impl FnOnce() -> boo
         lease.revoke_exact(epoch)
     };
     if revoked {
+        wake_receive_waiter();
         crate::debug::println!("dvm-network: transport generation lease revoked");
     }
     revoked
@@ -619,7 +663,12 @@ pub(crate) fn revoke_transport_lease(epoch: u32, authorize: impl FnOnce() -> boo
 /// This is capability-gated by the net broker and carries no device policy.
 pub(crate) fn reset_transport_lease(authorize: impl FnOnce() -> bool) -> bool {
     let Ok(mut lease) = authorized_lease(&TRANSPORT_LEASE, authorize) else { return false; };
-    lease.epoch = 0;
+    let retired = lease.is_active();
+    lease.clear();
+    drop(lease);
+    if retired {
+        wake_receive_waiter();
+    }
     true
 }
 
@@ -704,20 +753,28 @@ mod tests {
     use super::{DVM_NET_APERTURE_BYTES, DvmTransportPublicationGuard, TransportLease, fixed_network_shared_bar_shape};
 
     #[test]
+    fn receive_mode_is_declared_from_the_doorbell_not_inferred_from_a_failed_wait() {
+        use crate::network::PacketReceiveMode;
+        assert_eq!(super::receive_mode_of(true), PacketReceiveMode::Doorbell);
+        assert_eq!(super::receive_mode_of(false), PacketReceiveMode::PollingOnly);
+    }
+
+    #[test]
     fn netd_publication_serializes_reset_and_preserves_rejected_admission() {
         let lease = crate::sync::KernelWaitLock::<
             _, { nucleus_core::util::lockdep::LockClass::DvmNetworkLeaseWait as u8 },
-        >::new(TransportLease { epoch: 7 });
+        >::new(TransportLease { epoch: 7, revision: 0 });
         {
-            let rejected = DvmTransportPublicationGuard { lease: lease.lock() };
+            let rejected = DvmTransportPublicationGuard { lease: Some(lease.lock()), retired: false };
             assert!(lease.try_lock().is_none(), "packet operations must await publication");
             drop(rejected);
         }
         assert_eq!(lease.lock().epoch, 7, "denied registration cannot revoke a live lease");
         {
-            let mut admitted = DvmTransportPublicationGuard { lease: lease.lock() };
+            let mut admitted = DvmTransportPublicationGuard { lease: Some(lease.lock()), retired: false };
             admitted.reset_predecessor();
-            assert_eq!(admitted.lease.epoch, 0);
+            assert_eq!(admitted.lease.as_ref().unwrap().epoch, 0);
+            assert!(admitted.retired);
             assert!(lease.try_lock().is_none(), "reset and publication retain one guard");
         }
         assert_eq!(lease.lock().epoch, 0, "new owner begins without predecessor authority");
@@ -726,12 +783,12 @@ mod tests {
     #[test]
     fn a_predecessor_operation_cannot_mutate_the_successor_after_waiting() {
         use core::sync::atomic::{AtomicU64, Ordering};
-        let lease = super::TransportLeaseLock::new(TransportLease { epoch: 7 });
+        let lease = super::TransportLeaseLock::new(TransportLease { epoch: 7, revision: 0 });
         let publication_epoch = AtomicU64::new(41);
         // ORDERING: Test models Acquire/Release publication epoch handoff.
         let captured = publication_epoch.load(Ordering::Acquire);
         {
-            let mut replacement = DvmTransportPublicationGuard { lease: lease.lock() };
+            let mut replacement = DvmTransportPublicationGuard { lease: Some(lease.lock()), retired: false };
             replacement.reset_predecessor();
             // ORDERING: Release publishes the successor epoch under the lease guard.
             publication_epoch.store(42, Ordering::Release);
@@ -792,6 +849,23 @@ mod tests {
         assert!(production.contains("read_u32(mapped, 36)"));
         assert!(production.contains("for index in 56..DVM_NET_RECORD_BYTES"));
         assert!(!production.contains("bytes.iter_mut().enumerate()"));
+    }
+
+    #[test]
+    fn receive_wait_revision_detects_revoke_and_same_epoch_regrant() {
+        let mut lease = TransportLease::inactive();
+        assert!(lease.activate(7));
+        let snapshot = (lease.epoch, lease.revision);
+        assert!(lease.activate(7));
+        assert_eq!((lease.epoch, lease.revision), snapshot);
+        assert!(!lease.revoke_exact(8));
+        assert_eq!((lease.epoch, lease.revision), snapshot);
+        assert!(lease.revoke_exact(7));
+        assert!(lease.activate(7));
+        assert_ne!((lease.epoch, lease.revision), snapshot);
+        let regranted = lease.revision;
+        lease.clear();
+        assert_ne!(lease.revision, regranted);
     }
 
     #[test]

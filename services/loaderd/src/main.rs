@@ -81,8 +81,7 @@ use commit::{commit_prepared_executable, LoaderOperation};
 use loaderd::application_jobs::UI_SERVER_EXEC_PATH;
 use loaderd::{
     activate_batch_targets_valid, prepare_authority, classify_loader_wire_size,
-    classify_reply_recv_recovery, completion_demotion_due, fused_loader_reply_eligible,
-    LoaderWireKind, ReplyRecvRecoveryAction,
+    completion_demotion_due, LoaderWireKind,
 };
 
 const SYS_EXIT: u64 = 60;
@@ -238,109 +237,106 @@ fn service_main() {
     serve(endpoint as u64);
 }
 
+struct ParkedBegin {
+    request: LoaderSpawnRequest,
+    reply_cap: u64,
+    sender_pid: u64,
+    sender_tid: u64,
+    handles: loaderd::placement::ReceivedHandles,
+}
+
 fn serve(endpoint: u64) {
-    let mut recv_error_reported = false;
+    const MAX_PARKED: usize = 16;
+    let mut parked = loaderd::begin_queue::BeginQueue::<ParkedBegin>::new(MAX_PARKED);
     let mut image_work = image_staging::ImageStaging::new();
+    let mut applications = loaderd::application_jobs::ApplicationJobs::default();
     let mut request = MaybeUninit::<LoaderdRecvBuffer>::uninit();
     let mut reply_cap = 0_u64;
     let mut sender_pid = 0_u64;
     let mut sender_tid = 0_u64;
     let mut handles = loaderd::placement::ReceivedHandles::default();
-    let mut applications = loaderd::application_jobs::ApplicationJobs::default();
-    let mut received = recv_loader_request(
-        endpoint,
-        &mut request,
-        &mut reply_cap,
-        &mut sender_pid,
-        &mut sender_tid,
-        &mut handles,
-    );
+    let mut fused_receive = None;
     loop {
         rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_LOADERD);
+        image_work.reap();
+        let now = rustos_svc_runtime::syscall::monotonic_nanos();
+        let received = if let Some(received) = fused_receive.take() {
+            received
+        } else if let Some(entry) = parked.take_ready(now, !image_work.full()) {
+            reply_cap = entry.reply_cap;
+            sender_pid = entry.sender_pid;
+            sender_tid = entry.sender_tid;
+            handles = entry.handles;
+            // SAFETY: buffer is large and aligned for a spawn request.
+            unsafe { request.as_mut_ptr().cast::<LoaderSpawnRequest>().write(entry.request); }
+            size_of::<LoaderSpawnRequest>() as i64
+        } else {
+            let next = image_work.oldest_expiry().into_iter()
+                .chain(parked.oldest_expiry()).min();
+            let timeout = next.map(|end| {
+                let ns = end.saturating_sub(now);
+                ns.saturating_add(NANOS_PER_MILLI - 1).saturating_div(NANOS_PER_MILLI)
+                    .max(1).min(rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS)
+            });
+            recv_loader_request(endpoint, &mut request, &mut reply_cap, &mut sender_pid,
+                &mut sender_tid, &mut handles, timeout)
+        };
         if received < 0 {
-            if !recv_error_reported {
-                debug_line("loaderd: recv failed");
-                recv_error_reported = true;
-            }
-            received = recv_loader_request(
-                endpoint,
-                &mut request,
-                &mut reply_cap,
-                &mut sender_pid,
-                &mut sender_tid,
-                &mut handles,
-            );
+            if received != -11 { debug_line("loaderd: recv failed"); }
             continue;
         }
-        recv_error_reported = false;
-        // SAFETY: `received` is a successful bounded receive length no larger
-        // than the initialized request buffer; the slice cannot outlive it.
+        // SAFETY: receive or the parked copy initialized exactly these bytes.
         let request_bytes = unsafe {
             core::slice::from_raw_parts(request.as_ptr() as *const u8, received as usize)
         };
-        image_work.reap();
+        if image_work.full() && parked.has_room()
+            && received as usize == size_of::<LoaderSpawnRequest>() {
+            // SAFETY: exact aligned all-integer wire record.
+            let begin = unsafe { &*request_bytes.as_ptr().cast::<LoaderSpawnRequest>() };
+            let now = rustos_svc_runtime::syscall::monotonic_nanos();
+            if matches!(begin.op, LOADER_OP_SPAWN_EXEC | LOADER_OP_EXEC_TARGET | rustos_user_abi::syscall::LOADER_OP_VALIDATE_IMAGE)
+                && begin.requester_is_exact_sender(sender_pid)
+                && validate_request(received as usize, begin).is_ok()
+                && authorize_loader_operation(begin.op, sender_pid).is_ok()
+                && loaderd::placement::job_handle(begin.op, handles.as_slice()).is_ok()
+                && begin.work_id == 0 && begin.deadline_ns > now
+                && begin.deadline_ns - now <= rustos_user_abi::syscall::LOADER_APPLICATION_WORK_MAX_LEASE_MS * NANOS_PER_MILLI
+            {
+                parked.push(begin.deadline_ns, ParkedBegin { request: *begin, reply_cap, sender_pid, sender_tid,
+                    handles: core::mem::take(&mut handles) });
+                continue;
+            }
+        }
         applications.collect(&mut loaderd::application_jobs::NativeJobs);
         let handled = handle_wire_request(received as usize, request_bytes, sender_pid, sender_tid, &mut handles, &mut applications, &mut image_work);
         let pending_work = match &handled.reply {
             LoaderReply::Spawn(response) if response.status == rustos_user_abi::syscall::LOADER_WORK_PENDING => Some(response.work_id),
             _ => None,
         };
-        // Staging may have moved its one attenuated loan into a lease. Only
-        // still-received descriptors are closed here; no authority is cloned.
         close_fds(handles.as_slice());
         handles.clear();
-        if handled.application_job.is_none()
-            && pending_work.is_none()
-            && fused_loader_reply_eligible(handled.cleanup_fds.len(), handled.demote_after_reply) {
-            // CONTRACT: this path owns no post-reply cleanup or class
-            // transition. The response and receive buffer are disjoint and
-            // remain live for the complete fused transaction.
-            received = reply_recv_loader_request(
-                endpoint,
-                reply_cap,
-                handled.reply.as_ptr(),
-                handled.reply.len(),
-                &mut request,
-                &mut reply_cap,
-                &mut sender_pid,
-                &mut sender_tid,
-                &mut handles,
-            );
+        if image_work.oldest_expiry().is_none() && parked.oldest_expiry().is_none()
+            && handled.application_job.is_none() && pending_work.is_none()
+            && loaderd::fused_loader_reply_eligible(handled.cleanup_fds.len(), handled.demote_after_reply)
+        {
+            fused_receive = Some(reply_recv_loader_request(
+                endpoint, reply_cap, handled.reply.as_ptr(), handled.reply.len(),
+                &mut request, &mut reply_cap, &mut sender_pid, &mut sender_tid, &mut handles,
+            ));
             continue;
         }
-
-        // Spawn transactions may retain snapshot descriptors until the exact
-        // reply commits, while the UI bootstrap reply also owns the immediate
-        // demotion boundary. Neither may block inside a fused receive before
-        // its post-reply action completes.
-        // SAFETY: `reply_cap` is the one-shot capability from the receive above and has
-        // not been consumed; `handled.reply` is a live value, so `as_ptr`/`len` name
-        // exactly its wire struct, which the kernel only reads during the call.
-        let reply = unsafe {
-            rustos_svc_runtime::ipc::reply(reply_cap, handled.reply.as_ptr(), handled.reply.len())
-        };
+        // Reply exactly once; a failed or ambiguous ACK must never replay BEGIN.
+        let reply = unsafe { rustos_svc_runtime::ipc::reply(reply_cap, handled.reply.as_ptr(), handled.reply.len()) };
         if reply < 0 {
             if let Some(id) = pending_work { image_work.cancel_owner(id, (sender_pid, sender_tid)); }
             if let Some(handle) = handled.application_job {
                 applications.abort(handle, &mut loaderd::application_jobs::NativeJobs);
             }
-            rustos_svc_runtime::ipc::debug_line("loaderd: reply failed");
+            debug_line("loaderd: reply failed");
         } else if completion_demotion_due(reply, handled.demote_after_reply) {
-            // CONTRACT: The terminal spawn reply transfers the prepared UI
-            // child to initd before loaderd drops its boot-critical class.
-            // Demoting while the reply capability is still live can strand
-            // the blocked supervisor behind ordinary User work.
             demote_after_ui_bootstrap_reply();
         }
         close_fds(&handled.cleanup_fds);
-        received = recv_loader_request(
-            endpoint,
-            &mut request,
-            &mut reply_cap,
-            &mut sender_pid,
-            &mut sender_tid,
-            &mut handles,
-        );
     }
 }
 
@@ -351,6 +347,7 @@ fn recv_loader_request(
     sender_pid: &mut u64,
     sender_tid: &mut u64,
     handles: &mut loaderd::placement::ReceivedHandles,
+    timeout: Option<u64>,
 ) -> i64 {
     // SAFETY: every output points into the single-threaded service loop's live
     // stack frame and remains exclusively borrowed for the blocking call.
@@ -370,65 +367,48 @@ fn recv_loader_request(
     };
     // SAFETY: the live disjoint request, metadata and descriptor buffers above
     // stay exclusively borrowed until this blocking receive returns.
-    let result = unsafe { rustos_svc_runtime::ipc::recv_with_handles_and_sender(&args) };
+    let result = unsafe { match timeout {
+        Some(ms) => rustos_svc_runtime::ipc::recv_with_handles_and_sender_bounded(&args, ms),
+        None => rustos_svc_runtime::ipc::recv_with_handles_and_sender(&args),
+    } };
     handles.finish(result)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reply_recv_loader_request(
-    endpoint: u64,
-    reply_cap: u64,
-    response: *const u8,
-    response_len: usize,
-    request: &mut MaybeUninit<LoaderdRecvBuffer>,
-    next_reply_cap: &mut u64,
-    sender_pid: &mut u64,
-    sender_tid: &mut u64,
-    handles: &mut loaderd::placement::ReceivedHandles,
+    endpoint: u64, reply_cap: u64, response: *const u8, response_len: usize,
+    request: &mut MaybeUninit<LoaderdRecvBuffer>, next_reply_cap: &mut u64,
+    sender_pid: &mut u64, sender_tid: &mut u64, handles: &mut loaderd::placement::ReceivedHandles,
 ) -> i64 {
-    // SAFETY: response storage and the disjoint receive buffer remain live and
-    // immovable until the fused syscall returns; every output is exclusive.
+    use loaderd::{classify_reply_recv_recovery, ReplyRecvRecoveryAction};
+    use rustos_user_abi::syscall::{IPC_ABI_VERSION, IpcReplyRecvWithHandlesAndSenderArgs, IpcReplyRecvWithSenderArgs};
     handles.clear();
-    let args = rustos_user_abi::syscall::IpcReplyRecvWithHandlesAndSenderArgs {
-        reply_recv: rustos_user_abi::syscall::IpcReplyRecvWithSenderArgs {
-            abi_version: rustos_user_abi::syscall::IPC_ABI_VERSION,
-            endpoint, reply_cap,
-            response_ptr: response as u64,
-            response_len: response_len as u64,
-            request_ptr: request.as_mut_ptr() as u64,
-            request_capacity: LOADERD_RECV_BYTES as u64,
+    let args = IpcReplyRecvWithHandlesAndSenderArgs {
+        reply_recv: IpcReplyRecvWithSenderArgs {
+            abi_version: IPC_ABI_VERSION, endpoint, reply_cap,
+            response_ptr: response as u64, response_len: response_len as u64,
+            request_ptr: request.as_mut_ptr() as u64, request_capacity: LOADERD_RECV_BYTES as u64,
             next_reply_cap_ptr: next_reply_cap as *mut u64 as u64,
-            sender_pid_ptr: sender_pid as *mut u64 as u64,
-            sender_tid_ptr: sender_tid as *mut u64 as u64,
-            ..rustos_user_abi::syscall::IpcReplyRecvWithSenderArgs::default()
+            sender_pid_ptr: sender_pid as *mut u64 as u64, sender_tid_ptr: sender_tid as *mut u64 as u64,
+            ..Default::default()
         },
-        recv_fds_ptr: handles.fds.as_mut_ptr() as u64,
-        recv_fd_capacity: 1,
+        recv_fds_ptr: handles.fds.as_mut_ptr() as u64, recv_fd_capacity: 1,
         recv_fd_count_ptr: &mut handles.count as *mut u16 as u64,
-        ..rustos_user_abi::syscall::IpcReplyRecvWithHandlesAndSenderArgs::default()
+        ..Default::default()
     };
-    // SAFETY: response, request, metadata, fd array and count remain live and
-    // disjoint across the full fused transaction, including a blocking receive.
+    // SAFETY: the live response and exclusively borrowed recv outputs are disjoint.
     let result = unsafe { rustos_svc_runtime::ipc::reply_recv_with_handles_and_sender(&args) };
     let result = handles.finish(result);
     match classify_reply_recv_recovery(result) {
         ReplyRecvRecoveryAction::None => {}
-        ReplyRecvRecoveryAction::PostCommit(_) => {
-            rustos_svc_runtime::ipc::debug_line("loaderd: reply-recv receive failed");
-        }
+        ReplyRecvRecoveryAction::PostCommit(_) => debug_line("loaderd: reply-recv receive failed"),
         ReplyRecvRecoveryAction::RetryReply(_) => {
-            rustos_svc_runtime::ipc::debug_line("loaderd: reply-recv reply failed");
-            // SAFETY: the result partition proves the fused syscall did not
-            // consume `reply_cap`; make exactly one terminal recovery attempt.
-            let recovery =
-                unsafe { rustos_svc_runtime::ipc::reply(reply_cap, response, response_len) };
-            if recovery < 0 {
-                rustos_svc_runtime::ipc::debug_line("loaderd: reply-recv recovery failed");
+            // SAFETY: the pre-commit result proves this one-shot reply is still unconsumed.
+            if unsafe { rustos_svc_runtime::ipc::reply(reply_cap, response, response_len) } < 0 {
+                debug_line("loaderd: reply-recv recovery failed");
             }
         }
-        ReplyRecvRecoveryAction::ProtocolViolation => {
-            panic!("loaderd: invalid reply-recv result outside native ABI partition")
-        }
+        ReplyRecvRecoveryAction::ProtocolViolation => panic!("loaderd: invalid reply-recv result"),
     }
     result
 }

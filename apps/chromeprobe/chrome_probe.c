@@ -27,13 +27,13 @@
 #include <sched.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
 /* Chromium-class Linux surface checker. Owner: docs/ai/commands.md
  * (`kvm-smoke --chrome-compat-probe`), xtask side tools/xtask/src/kvm/chrome_probe.rs.
  * Case names below must equal CHROME_PROBE_CASES there. Probe cases never use a
  * sandbox bypass; they only observe kernel behaviour. */
 
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
 #define CONTRACT_PATH "/system/registry/system/chromeprobe-v1.env"
 #define CONTRACT_BODY "contract=rustos-chrome-probe-v1\n"
 #define START_DELAY_S 4
@@ -136,7 +136,7 @@ static void say(const char *fmt, ...) {
         len = (int)sizeof(line) - 2;
     }
     line[len++] = '\n';
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, line, (unsigned long)len);
+    (void)rustos_debug_write(line, (unsigned long)len);
 }
 
 enum persist_phase { PERSIST_AUTO, PERSIST_FIRST, PERSIST_SECOND };

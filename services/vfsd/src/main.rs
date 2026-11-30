@@ -54,8 +54,8 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN, COMMERCIAL_MAX_VFSD_OP_DIRECTORY_CURSOR,
     COMMERCIAL_MAX_VFSD_OP_FD_TABLE_PLAN, COMMERCIAL_MAX_VFSD_OP_FILE_CURSOR,
     COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY, COMMERCIAL_MAX_VFSD_OP_MOUNT_GRAPH,
-    COMMERCIAL_MAX_VFSD_OP_PATH_RESOLVE, IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD,
-    IPC_SERVICE_ROOTD, IPC_SERVICE_VFSD,
+    COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH, COMMERCIAL_MAX_VFSD_OP_PATH_RESOLVE, IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD,
+    IPC_SERVICE_ROOTD, IPC_SERVICE_SESSIOND, IPC_SERVICE_UISERVER, IPC_SERVICE_VFSD,
     LINUX_STATX_SIZE, LINUX_STAT_SIZE, PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED,
     SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY,
     SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_OP_LINUX_ACCESS, SYSCALL_OFFLOAD_OP_LINUX_CHDIR,
@@ -127,6 +127,7 @@ mod end_table;
 mod operation_end;
 mod storage_owner;
 mod util;
+mod volume_watch;
 
 use block::BootBlockDevice;
 use devmgrd::{devmgrd_dir_entries, devmgrd_lookup};
@@ -428,6 +429,7 @@ fn serve(endpoint: u64, mut state: VfsState) {
     let mut receive_backoff = rustos_svc_runtime::retry_backoff::Backoff::new(1, 100);
     loop {
         rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_VFSD);
+        volume_watch::ensure_started();
         if received < 0 {
             // timing(backoff): fresh receive after an endpoint error; doubles from 1 ms to a 100 ms cap so a dead endpoint cannot become a 1 kHz poll
             rustos_svc_runtime::syscall::sleep_millis(receive_backoff.next_delay_ms());
@@ -1362,6 +1364,16 @@ fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result
         | COMMERCIAL_MAX_VFSD_OP_DIRECTORY_CURSOR
         | COMMERCIAL_MAX_VFSD_OP_FILE_CURSOR
         | COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY => Ok(()),
+        COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH
+            if request.path_len == 0
+                && request.payload_len == 0
+                && request.arg0 != 0
+                && request.arg1 == 0
+                && request.arg2 == 0
+                && request.arg3 == 0 =>
+        {
+            Ok(())
+        }
         _ => Err(EINVAL),
     }
 }

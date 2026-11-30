@@ -69,6 +69,16 @@ pub mod oom {
     }
 }
 
+/// Free-page pressure subscriptions for the Ring 3 policy services. See
+/// `crate::memory_pressure`.
+pub mod pressure {
+    /// One normal-context observation pass; latches the subscribers' endpoints
+    /// on a threshold edge. Returns the edges latched, for idle accounting.
+    pub fn service() -> usize {
+        crate::memory_pressure::service()
+    }
+}
+
 pub mod pager {
     /// Runs a fixed amount of normal-time pager work from nucleus housekeeping.
     ///

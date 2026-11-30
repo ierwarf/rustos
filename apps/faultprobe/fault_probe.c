@@ -18,8 +18,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/rustos_debug.h"
 
-#define SYS_RUSTOS_DEBUG_PRINT 0x52550001UL
 #define CONTRACT_PATH "/system/registry/system/faultprobe-v1.env"
 #define CONTRACT_BODY "contract=rustos-fault-probe-v1\n"
 #define START_DELAY_S 4
@@ -54,7 +54,7 @@ static void say(const char *fmt, ...) {
         len = (int)sizeof(line) - 2;
     }
     line[len++] = '\n';
-    (void)syscall(SYS_RUSTOS_DEBUG_PRINT, line, (unsigned long)len);
+    (void)rustos_debug_write(line, (unsigned long)len);
 }
 
 static void fail(const char *name, const char *fmt, ...) {

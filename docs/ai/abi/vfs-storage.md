@@ -306,6 +306,15 @@
   timeout, and reserved words must be zero. Tickets bind generation, request
   ID, and transfer slot; a failed ticket copyout cancels the submitted request
   rather than publishing ownerless work.
+  `DVM_WAIT_READY` compares an expected ready generation (zero denotes
+  unready) using check-arm-recheck and the block MSI-X wake; completion events
+  cannot satisfy it. An installed signed aperture can wait for peer readiness;
+  missing, unsigned, or revoked-without-successor topology returns an error
+  instead of parking without a producer, and storaged retries with backoff.
+  The fixed KVM layout signs its initial aperture before either VM starts. A
+  dynamically introduced unsigned aperture has no install/IRQ producer and
+  is not treated as a live readiness subscription. The 30-second wait cap is
+  an audit backstop, not proof of readiness or peer-death notification.
 - `SYS_RUSTOS_EARLY_SYSTEM_BROKER` ABI v1 is a separate vfsd-only immutable
   bootstrap-file lane. It accepts one inline exact path from the signed
   early-system table and provides only file length or at most 4 KiB of
@@ -507,6 +516,23 @@ the read-only accelerator; TmpFs has it (next section).
   frame identity and replacing any backing at the destination. Sequential
   zero-byte writes, including O_APPEND, leave the cursor unchanged.
 
+### Boot-volume ready snapshot (`COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH`)
+
+- Request: `arg0` = the caller's notify-only endpoint (it must have
+  `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`ed `IPC_SERVICE_VFSD`); `subject_pid`
+  must equal the kernel-stamped sender and own `IPC_SERVICE_UISERVER` or
+  `IPC_SERVICE_SESSIOND`. Everything else is zero. Reply: `value0` ready epoch,
+  `value1` `VFS_MOUNT_READY_ROOT | VFS_MOUNT_READY_DATA` bits, payload (8 bytes)
+  the mount generation the bits were validated against. Re-enrolling the same
+  `(pid, endpoint)` is a read; at most 8 subscribers (`ENOSPC`).
+- Invariant: a ready bit is published only when the mount was admitted against
+  exactly the generation storaged currently proves; a new generation, a revoke
+  and a same-generation recovery each drop the old volume mounts first. The
+  epoch advances only when the verdict changes. A wake is never the verdict.
+- Producer: vfsd's `volume_watch` thread, from storaged's authenticated
+  readiness subscription (see Storage Surface). Consumers: uiserver
+  (`boot_volume`), runtimed (`volume_ready`).
+
 ### Filesystem-neutral volumes, `MountTable`, and writable FAT
 
 - `storage-core::fs` defines `FsVolume: Send + Sync` as the filesystem-neutral
@@ -565,6 +591,14 @@ the read-only accelerator; TmpFs has it (next section).
   capacity is unchanged; Linux's larger pathname limit is not claimed.
 
 ## Storage Surface (`storaged`)
+
+- `COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH` (vfsd owner only; also valid while
+  storage is unready): `arg0` is vfsd's notify endpoint (storaged must be
+  allowed to notify it); reply `value0` proven generation (0 = none) and
+  `value1` availability sequence. The sequence advances on every publish and on
+  every revoke of a proven generation; storaged notifies the enrolled endpoint
+  only after the proof state is stored. One subscriber: a later enrolment
+  replaces it; a refused notification drops it.
 
 - Kernel storage inventory, `SYS_RUSTOS_STORAGE_LIST_BROKER`, boot extent
   leases, raw disk offsets, and AHCI/NVMe policy replies are retired. Storaged

@@ -197,6 +197,21 @@ impl RootdLeaseReconciler {
         self.leases.contains_key(&service_id)
     }
 
+    /// Only a real recovery expiry or an unsuccessful RPC owns a retry.
+    /// Ordinary endpoint publication is delivered by rootd's watch.
+    pub(super) fn next_retry(&self, now: Instant) -> Option<Instant> {
+        let retry = now + SLOW_QUERY_BACKOFF_BASE;
+        self.leases.iter().map(|(service, entry)| {
+            self.queries.slow.get(service).map_or(entry.deadline, |slow| entry.deadline.max(slow.retry_at))
+        })
+            .chain(self.queries.slow.values().map(|entry| entry.retry_at))
+            .chain((!self.queries.deadlines.is_empty()).then_some(retry))
+            // After reconciliation an elapsed entry means the query/reclaim
+            // did not settle. Don't turn it into the main loop's 2ms floor.
+            .map(|due| if due <= now { retry } else { due })
+            .min()
+    }
+
     pub(super) fn reconcile(
         &mut self,
         startup_entries: &[StartupLaunchEntry],
@@ -368,6 +383,17 @@ impl RootdLeaseReconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_failed_queries_or_pending_recovery_schedule_reconciliation() {
+        let now = Instant::now();
+        let mut reconciler = RootdLeaseReconciler::default();
+        assert_eq!(reconciler.next_retry(now), None);
+        reconciler.leases.insert(4, RootdLeaseRecovery { pid: 7, deadline: now });
+        assert_eq!(reconciler.next_retry(now), Some(now + SLOW_QUERY_BACKOFF_BASE));
+        reconciler.queries.slow.insert(4, SlowQuery { streak: 2, retry_at: now + SLOW_QUERY_BACKOFF_CAP });
+        assert_eq!(reconciler.next_retry(now), Some(now + SLOW_QUERY_BACKOFF_CAP));
+    }
 
     #[test]
     fn parent_deadline_clips_query_retries_without_reminting() {

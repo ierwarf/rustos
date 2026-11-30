@@ -8,7 +8,7 @@ extern crate alloc;
 
 mod admission;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use core::mem::size_of;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
@@ -77,7 +77,20 @@ use rustos_svc_runtime::lifecycle::DrainCursor;
 
 static LIFECYCLE_DRAIN: Mutex<DrainCursor> = Mutex::new(DrainCursor::new());
 /// Parents with a fork in progress, with the number of forks outstanding.
-static FORKS_IN_FLIGHT: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+const INHERIT_PARKED_LIMIT: usize = 32;
+struct ParkedRequest {
+    queue: &'static SlowJobQueue,
+    reply_cap: u64,
+    request: ProcdIpcRequest,
+    deadline: AbsoluteDeadline,
+}
+struct ForkState {
+    in_flight: BTreeMap<u64, u32>,
+    parked: VecDeque<ParkedRequest>,
+}
+static FORKS: Mutex<ForkState> = Mutex::new(ForkState {
+    in_flight: BTreeMap::new(), parked: VecDeque::new(),
+});
 /// Monotonic count of finished forks. Carried in every `InheritPending`
 /// refusal so the caller can tell that a fork completed since its last refusal
 /// and retry at once instead of sleeping.
@@ -313,6 +326,23 @@ fn handle_request(
     sender_pid: u64,
     sender_tid: u64,
 ) -> Option<ProcdIpcResponse> {
+    let budget_ms = if request.budget_ms == 0 {
+        rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS
+    } else {
+        u64::from(request.budget_ms)
+    };
+    let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
+    let relative_end = now_ns.saturating_add(budget_ms.saturating_mul(NANOS_PER_MILLI));
+    let wire_end = if cfg!(test) && request.deadline_ns == 0 { relative_end } else { request.deadline_ns };
+    let deadline = AbsoluteDeadline::after(now_ns, relative_end.min(wire_end).saturating_sub(now_ns));
+    handle_request_until(queue, reply_cap, received, request, sender_pid, sender_tid, deadline)
+}
+
+fn handle_request_until(
+    queue: &'static SlowJobQueue, reply_cap: u64, received: usize,
+    request: &ProcdIpcRequest, sender_pid: u64, sender_tid: u64,
+    deadline: AbsoluteDeadline,
+) -> Option<ProcdIpcResponse> {
     let mut response = ProcdIpcResponse {
         op: request.op,
         ..ProcdIpcResponse::default()
@@ -325,13 +355,23 @@ fn handle_request(
         response.status = errno;
         return Some(response);
     }
-    // A child's first request can be received on another thread before the
-    // forking thread has copied the parent's dispositions to it. The receiver
-    // never parks on that precondition: it refuses (`NotAccepted`, no side
-    // effect) and the caller retries inside its own remaining deadline.
-    if request.op != PROCD_OP_FORK {
-        if let Err(reason) = admission::inherit_gate(parent_is_forking(request.parent_pid)) {
-            return Some(ProcdIpcResponse::not_accepted(request.op, reason, fork_completion_epoch()));
+    if deadline.child_timeout_ms(rustos_svc_runtime::syscall::monotonic_nanos(),
+        rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS).is_err() {
+        return Some(ProcdIpcResponse::not_accepted(request.op,
+            PROCD_NOT_ACCEPTED_QUEUE_EXPIRED, fork_completion_epoch()));
+    }
+    // Check and park under the same lock as fork completion. The receiver
+    // retains no wait: the last fork owner resumes this exact reply capability.
+    if request.op != PROCD_OP_FORK && request.parent_pid != 0 {
+        let mut forks = FORKS.lock();
+        if forks.in_flight.contains_key(&request.parent_pid) {
+            if forks.parked.len() == INHERIT_PARKED_LIMIT {
+                return Some(ProcdIpcResponse::not_accepted(
+                    request.op, admission::slow_queue_full(), fork_completion_epoch()));
+            }
+            admission::STATS.inherit_pending.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            forks.parked.push_back(ParkedRequest { queue, reply_cap, request: *request, deadline });
+            return None;
         }
     }
     if admission::classify(request.op) == admission::WorkClass::Slow {
@@ -341,17 +381,9 @@ fn handle_request(
             response.status = EINVAL;
             return Some(response);
         }
-        let budget_ms = if request.budget_ms == 0 {
-            rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS
-        } else {
-            u64::from(request.budget_ms)
-        };
         let job = SlowJob {
             reply_cap,
-            deadline: AbsoluteDeadline::after(
-                rustos_svc_runtime::syscall::monotonic_nanos(),
-                budget_ms.saturating_mul(NANOS_PER_MILLI),
-            ),
+            deadline,
             request: *request,
         };
         return match queue.try_push(job) {
@@ -472,6 +504,9 @@ fn reply_slow_job(job: &SlowJob, response: &ProcdIpcResponse) {
         }
     }
 }
+
+#[cfg(test)]
+fn reply_slow_job(_job: &SlowJob, _response: &ProcdIpcResponse) {}
 
 fn handle_commercial_request(
     request: &CommercialMaxProtocolRequest,
@@ -813,30 +848,46 @@ struct ForkInFlight(u64);
 
 impl ForkInFlight {
     fn begin(parent: u64) -> Self {
-        *FORKS_IN_FLIGHT.lock().entry(parent).or_insert(0) += 1;
+        *FORKS.lock().in_flight.entry(parent).or_insert(0) += 1;
         Self(parent)
     }
 }
 
 impl Drop for ForkInFlight {
     fn drop(&mut self) {
-        {
-            let mut forks = FORKS_IN_FLIGHT.lock();
-            if let Some(count) = forks.get_mut(&self.0) {
+        let ready = {
+            let mut forks = FORKS.lock();
+            if let Some(count) = forks.in_flight.get_mut(&self.0) {
                 *count -= 1;
-                if *count == 0 {
-                    forks.remove(&self.0);
+                if *count == 0 { forks.in_flight.remove(&self.0); }
+            }
+            let mut ready = VecDeque::new();
+            if !forks.in_flight.contains_key(&self.0) {
+                let mut remaining = VecDeque::new();
+                while let Some(job) = forks.parked.pop_front() {
+                    if job.request.parent_pid == self.0 { ready.push_back(job); }
+                    else { remaining.push_back(job); }
                 }
+                forks.parked = remaining;
+            }
+            ready
+        };
+        FORK_COMPLETION_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
+        for job in ready {
+            let response = handle_request_until(job.queue, job.reply_cap,
+                size_of::<ProcdIpcRequest>(), &job.request, job.request.pid,
+                job.request.tid, job.deadline);
+            if let Some(response) = response {
+                let reply = SlowJob { reply_cap: job.reply_cap, deadline: job.deadline, request: job.request };
+                reply_slow_job(&reply, &response);
             }
         }
-        // ORDERING: Release publishes the FORKS_IN_FLIGHT removal before a
-        // refused caller can observe the advanced epoch and retry.
-        FORK_COMPLETION_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 }
 
+#[cfg(test)]
 fn parent_is_forking(parent: u64) -> bool {
-    parent != 0 && FORKS_IN_FLIGHT.lock().contains_key(&parent)
+    parent != 0 && FORKS.lock().in_flight.contains_key(&parent)
 }
 
 /// Fork completions so far; see `FORK_COMPLETION_EPOCH`.
@@ -1615,7 +1666,7 @@ mod tests {
         assert!(parent_is_forking(parent), "one fork is still outstanding");
         drop(sibling);
         assert!(!parent_is_forking(parent));
-        assert!(FORKS_IN_FLIGHT.lock().get(&parent).is_none());
+        assert!(FORKS.lock().in_flight.get(&parent).is_none());
     }
 
     fn leaked_queue() -> &'static SlowJobQueue {
@@ -1648,33 +1699,55 @@ mod tests {
     }
 
     #[test]
-    fn child_before_inheritance_gets_not_accepted_and_is_admitted_once_inherited() {
+    fn child_request_is_parked_until_last_fork_owner_drops() {
         let (parent, child) = (7_201, 7_202);
         let queue = leaked_queue();
         let mut sigaction = request_for(PROCD_OP_RT_SIGACTION, child, parent);
         sigaction.arg0 = 10;
-        sigaction.flags = 0x2;
+        sigaction.flags = 0x1;
+        sigaction.payload_len = LINUX_SIGACTION_SIZE as u32;
+        let first = ForkInFlight::begin(parent);
+        let last = ForkInFlight::begin(parent);
+        assert!(submit(queue, &sigaction, 1).is_none());
+        assert!(!PROCESS_SIGNAL_POLICY.lock().contains_key(&child));
+        drop(first);
+        assert!(!PROCESS_SIGNAL_POLICY.lock().contains_key(&child));
+        drop(last);
+        assert!(PROCESS_SIGNAL_POLICY.lock().contains_key(&child));
+    }
+
+    #[test]
+    fn inheritance_parking_is_bounded_and_other_parents_still_run() {
+        let parent = 7_221;
+        let queue = leaked_queue();
         let fork = ForkInFlight::begin(parent);
-        let epoch = fork_completion_epoch();
-        // No parked receiver: the call returns at once with a typed refusal.
-        let refused = submit(queue, &sigaction, 1).expect("refusal is a reply");
-        assert_eq!(refused.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_INHERIT_PENDING));
-        assert_eq!(refused.op, PROCD_OP_RT_SIGACTION);
-        assert_eq!(refused.result, i64::from(epoch));
-        // The refusal is not an errno, so compat can never surface it.
-        assert!(i64::from(refused.status) > 4095);
-        assert_ne!(refused.status, EAGAIN);
-        assert_eq!(queue.len(), 0);
-        assert!(!PROCESS_SIGNAL_POLICY.lock().contains_key(&child), "no side effect");
+        let mut request = request_for(PROCD_OP_RT_SIGACTION, 7_222, parent);
+        request.arg0 = 10;
+        request.flags = 2;
+        for cap in 1..=INHERIT_PARKED_LIMIT {
+            assert!(submit(queue, &request, cap as u64).is_none());
+        }
+        let refused = submit(queue, &request, 100).unwrap();
+        assert_eq!(refused.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL));
+        let independent = request_for(PROCD_OP_WAIT4, 7_223, 0);
+        assert!(submit(queue, &independent, 101).is_some());
         drop(fork);
-        assert_ne!(
-            fork_completion_epoch(),
-            epoch,
-            "a finished fork advances the epoch so the caller retries at once"
-        );
-        let admitted = submit(queue, &sigaction, 1).expect("short request answered");
-        assert_eq!(admitted.not_accepted_reason(), None);
-        assert_eq!(admitted.status, 0);
+    }
+
+    #[test]
+    fn expired_parked_child_request_has_no_side_effect() {
+        let (parent, child) = (7_211, 7_212);
+        let queue = leaked_queue();
+        let mut request = request_for(PROCD_OP_RT_SIGACTION, child, parent);
+        request.arg0 = 10;
+        request.flags = 1;
+        request.payload_len = LINUX_SIGACTION_SIZE as u32;
+        let fork = ForkInFlight::begin(parent);
+        assert!(submit(queue, &request, 2).is_none());
+        FORKS.lock().parked.iter_mut().find(|job| job.request.pid == child)
+            .expect("child waiting for inheritance").deadline = AbsoluteDeadline::at(0);
+        drop(fork);
+        assert!(!PROCESS_SIGNAL_POLICY.lock().contains_key(&child));
     }
 
     #[test]
@@ -1766,6 +1839,11 @@ mod tests {
             job.deadline.end_ns() - job.deadline.start_ns(),
             rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS * NANOS_PER_MILLI
         );
+        // A wire deadline can only shorten the budget, never be renewed by
+        // receive-to-enqueue time.
+        request.deadline_ns = rustos_svc_runtime::syscall::monotonic_nanos() + 500 * NANOS_PER_MILLI;
+        assert!(submit(queue, &request, 3).is_none());
+        assert_eq!(queue.pop().unwrap().deadline.end_ns(), request.deadline_ns);
         // A budget beyond the hard limit is malformed.
         request.budget_ms = 1_000_000;
         assert_eq!(submit(queue, &request, 3).expect("invalid").status, EINVAL);

@@ -129,6 +129,13 @@ impl MemoryGovernor {
         }
     }
 
+    /// True while a kill's aftermath still needs paced passes: a victim being
+    /// retired, memory recovering, or the post-recovery settle watch. These are
+    /// time-driven windows (`SETTLE_*`), not kernel edges.
+    pub(super) fn episode_open(&self) -> bool {
+        self.pending.is_some() || self.watch.is_some() || self.recovery_floor_pages != 0
+    }
+
     /// True exactly once, on the first call: lets the supervisor log a single
     /// line proving the census path works without logging every pass.
     pub(super) fn first_report(&mut self) -> bool {

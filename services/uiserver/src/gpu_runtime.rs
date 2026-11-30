@@ -77,8 +77,38 @@ const GPU_PROVIDER_HEALTH_INTERVAL: Duration = Duration::from_millis(100);
 // and trip a 50 ms limit a few seconds after activation. A dead DVM is
 // reported by the kernel as ENODEV; this only catches a silent stall.
 const GPU_COMPLETION_TIMEOUT: Duration = Duration::from_millis(500);
-// timing(hardware): frame-cadence re-query of an outstanding DVM completion (no completion edge).
-const GPU_COMPLETION_RECHECK: Duration = Duration::from_millis(16);
+// timing(expiry): after the completion deadline elapsed, re-query a stalled DVM
+// at the kernel's own re-doorbell interval (1 s) instead of spinning on an
+// already-expired deadline. A healthy completion is woken by the GPU control
+// worker below, never by a timer.
+const GPU_STALL_REQUERY: Duration = Duration::from_secs(1);
+
+/// The worker relays display control IRQ epochs to the UI thread. The IRQ and
+/// this worker never retire a fence or release an atlas slot.
+pub(crate) fn start_gpu_control_listener() -> Result<(), i32> {
+    if !crate::sys::running_on_rustos() { return Ok(()); }
+    crate::sys::spawn_ui_thread(crate::sys::UiThreadRole::Background, "uiserver-gpu-control", || {
+        let mut seen = 0;
+        let mut notified = false;
+        loop {
+            // Bounded to revalidate service authority after a silent revoke.
+            let result = unsafe { libc::syscall(
+                rustos_user_abi::syscall::SYS_RUSTOS_DISPLAY_GPU_WAIT as libc::c_long, seen, 1000u64,
+            ) };
+            if result > 0 {
+                if seen != 0 && !notified {
+                    debug_line("uiserver: GPU control notification received");
+                    notified = true;
+                }
+                seen = result as u64;
+                crate::input_loop::wake_main_loop();
+            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ETIMEDOUT) {
+                // timing(backoff): rejected syscall, not a healthy fence wait.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }).map(|_| ()).map_err(|err| err.raw_os_error().unwrap_or(libc::EAGAIN))
+}
 const GPU_SLOW_SUBMIT_THRESHOLD: Duration = Duration::from_millis(8);
 const MAX_GPU_SLOW_SUBMIT_LOGS: usize = 24;
 const MAX_RECONSTRUCTION_DAMAGE_NUMERATOR: u64 = 1;
@@ -146,6 +176,13 @@ fn completion_wait_origin(submitted_at: Instant, last_completion_at: Instant) ->
     submitted_at.max(last_completion_at)
 }
 
+/// When the loop must next query the head frame: its completion deadline, but
+/// never earlier than the throttled stall re-query once that deadline passed.
+fn completion_query_deadline(origin: Instant, stall_requery_at: Option<Instant>) -> Instant {
+    let deadline = origin + GPU_COMPLETION_TIMEOUT;
+    stall_requery_at.map_or(deadline, |at| deadline.max(at))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AtlasDamageEpoch {
     epoch: u64,
@@ -204,6 +241,8 @@ pub(crate) struct GpuCompositor {
     next_health_probe: Instant,
     last_completion_at: Instant,
     completion_stall_logged: bool,
+    /// Set once the head frame outlived its deadline; throttles re-queries.
+    stall_requery_at: Option<Instant>,
     next_submission_at: Instant,
     scene_wait_logged: bool,
 }
@@ -265,7 +304,7 @@ impl GpuCompositorRuntime {
     /// frame's readiness deadline and, while recovering, the next probe. The
     /// initialization worker wakes the loop itself, so a pending initialization
     /// only needs its overall deadline.
-    pub(crate) fn next_poll_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(crate) fn next_poll_deadline(&self, _now: Instant) -> Option<Instant> {
         match self {
             Self::SoftwareFallback => None,
             Self::Waiting {
@@ -279,12 +318,13 @@ impl GpuCompositorRuntime {
             }),
             Self::Active(compositor) => {
                 let mut next = compositor.next_health_probe;
-                if !compositor.pending.is_empty() {
-                    // timing(hardware): the DVM display exposes no completion
-                    // edge to uiserver (missing primitive: a completion wake on
-                    // the display fd), so an outstanding frame is re-queried at
-                    // the 16 ms frame cadence.
-                    next = next.min(now + GPU_COMPLETION_RECHECK);
+                if compositor.active {
+                    if let Some(frame) = compositor.pending.first() {
+                        next = next.min(completion_query_deadline(
+                            completion_wait_origin(frame.submitted_at, compositor.last_completion_at),
+                            compositor.stall_requery_at,
+                        ));
+                    }
                 }
                 if !compositor.active {
                     next = next.min(compositor.activation_deadline);
@@ -697,6 +737,7 @@ impl GpuCompositor {
                 next_health_probe: Instant::now() + GPU_PROVIDER_HEALTH_INTERVAL,
                 last_completion_at: Instant::now(),
                 completion_stall_logged: false,
+                stall_requery_at: None,
                 next_submission_at: Instant::now(),
                 scene_wait_logged: false,
             },
@@ -1421,6 +1462,7 @@ impl GpuCompositor {
                     self.pending.remove(0);
                     self.last_completion_at = Instant::now();
                     self.completion_stall_logged = false;
+                    self.stall_requery_at = None;
                     // Both exact render and present receipts validated above.
                     crate::input_completion::completed(frame.input_completion);
                     if !self.active {
@@ -1441,6 +1483,7 @@ impl GpuCompositor {
                 // keep serving input/Wayland; the queue backpressures with
                 // EAGAIN meanwhile.
                 Err(EAGAIN) if self.active => {
+                    self.stall_requery_at = Some(now + GPU_STALL_REQUERY);
                     if !self.completion_stall_logged {
                         self.completion_stall_logged = true;
                         diag_line(

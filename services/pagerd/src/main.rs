@@ -432,7 +432,14 @@ mod warm_worker {
     const _: () = assert!(CALL_LIMIT_MS <= rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS);
     const RETRY_MS: u64 = 250;
     const MAX_ATTEMPTS: u32 = 240;
-    const RECLAIM_POLL_MS: u64 = 100;
+    // timing(pace): while the cache is short of its high water (or the kernel's
+    // latch is still low) and objects remain, retirement is retried at this
+    // pace, because freed frames can lag the retire. Calm waits on the kernel edge.
+    const RECLAIM_PACE_MS: u64 = 100;
+    // timing(heartbeat): the longest an idle custodian parks; the kernel latches
+    // its endpoint on every free-page edge, and this bound only re-reads the
+    // counters and re-arms the (idempotent) subscription.
+    const RECLAIM_BACKSTOP_MS: u64 = 30_000;
 
     #[repr(align(16))]
     // LAYOUT: the field is only addressed, never read, as the worker's stack.
@@ -549,9 +556,28 @@ mod warm_worker {
         // Custody outlives retried runs: an object sealed by an earlier,
         // interrupted run stays tracked (a later run sees it as already present).
         let mut custody = Custody::new();
+        // Preserve the former 60-second startup budget while parking on the
+        // endpoint publication rather than probing it four times a second.
+        let deadline = rustos_svc_runtime::syscall::monotonic_nanos()
+            .saturating_add(RETRY_MS * u64::from(MAX_ATTEMPTS) * 1_000_000);
         for _ in 0..MAX_ATTEMPTS {
-            let endpoint = ipc::lookup_service_endpoint(IPC_SERVICE_VFSD);
-            last_endpoint = endpoint as i64;
+            let now = rustos_svc_runtime::syscall::monotonic_nanos();
+            if now >= deadline { break; }
+            let timeout_ms = ((deadline - now).saturating_add(999_999) / 1_000_000)
+                .min(rustos_user_abi::syscall::IPC_WAIT_SERVICE_ENDPOINT_MAX_TIMEOUT_MS);
+            let args = library_warm::vfs_endpoint_wait_args(timeout_ms);
+            // SAFETY: the initialized request remains live for the synchronous syscall.
+            let endpoint = unsafe { rustos_svc_runtime::syscall::syscall1(
+                rustos_user_abi::syscall::SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT,
+                (&args as *const _) as u64,
+            ) };
+            last_endpoint = endpoint;
+            if endpoint == -110 { continue; } // The bounded wait reached its deadline.
+            if endpoint <= 0 {
+                // timing(backoff): failed admission is not a readiness observation.
+                rustos_svc_runtime::syscall::sleep_millis(RETRY_MS);
+                continue;
+            }
             // SAFETY: `syscall0` of getpid takes no arguments and touches no memory.
             let pid = unsafe { rustos_svc_runtime::syscall::syscall0(SYS_GETPID) };
             // SAFETY: `syscall0` of gettid takes no arguments and touches no memory.
@@ -628,10 +654,8 @@ mod warm_worker {
                     Err(library_warm::WarmError::Host(errno)) => last_host_error = errno,
                 }
             }
-            // timing(backoff): vfsd has not published its endpoint (or the warm
-            // pass failed on a host error); retry every RETRY_MS, at most
-            // MAX_ATTEMPTS times. A service-endpoint wait that accepts any owner
-            // would replace the not-yet-published case (docs/ai/polling-p1.md).
+            // timing(backoff): the ready endpoint could not complete the warm
+            // pass, or process identity was unavailable; retry a failed attempt.
             rustos_svc_runtime::syscall::sleep_millis(RETRY_MS);
         }
         if !settled {
@@ -658,8 +682,31 @@ mod warm_worker {
         // ring0 frees only frames no mapping or pin still holds.
         let mut lowest_free = u64::MAX;
         let mut announced = false;
+        let wake = rustos_svc_runtime::notify_wait::NotifyWait::create().ok();
+        if wake.is_none() {
+            ipc::debug_line("pagerd: pressure wake endpoint unavailable, pacing reclaim");
+        }
+        let mut subscribed = false;
+        let mut subscribe_reported = false;
         loop {
             let sampled = (KernelReclaim).pressure();
+            // Armed from the first sample (it carries the reserve) and again on
+            // every backstop wake; the kernel replaces an earlier registration.
+            // Arming latches the endpoint, so the wait below returns and the next
+            // iteration samples whatever changed meanwhile.
+            let armable = sampled.as_ref().ok().filter(|sample| sample.high_water() != 0);
+            if let (Some(sample), Some(wake)) = (armable, wake.as_ref()) {
+                match pager_rendezvous::library_pressure_subscribe(wake.endpoint(), sample.high_water()) {
+                    Ok(()) => subscribed = true,
+                    Err(errno) => {
+                        subscribed = false;
+                        if !core::mem::replace(&mut subscribe_reported, true) {
+                            let _ = errno;
+                            ipc::debug_line("pagerd: pressure subscription rejected, pacing reclaim");
+                        }
+                    }
+                }
+            }
             if let Ok(sample) = sampled {
                 if !announced || sample.free_pages < lowest_free / 2 {
                     announced = true;
@@ -714,10 +761,18 @@ mod warm_worker {
                     rustos_svc_runtime::syscall::sleep_millis(60_000);
                 }
             }
-            // timing(hardware): reclaim is driven by the kernel's free-page counters,
-            // which publish no low-watermark notification; sampled every
-            // RECLAIM_POLL_MS only while the custodian holds objects.
-            rustos_svc_runtime::syscall::sleep_millis(RECLAIM_POLL_MS);
+            // Calm and the kernel latch released: only an edge (or the backstop)
+            // can change anything. Otherwise re-read at the reclaim pace.
+            let engaged = match &sampled {
+                Ok(sample) => sample.engaged(),
+                Err(_) => true,
+            };
+            let wait_ms = if engaged || !subscribed { RECLAIM_PACE_MS } else { RECLAIM_BACKSTOP_MS };
+            match wake.as_ref() {
+                Some(wake) => wake.wait(wait_ms),
+                // timing(backoff): no endpoint could be created; reclaim keeps its pace.
+                None => rustos_svc_runtime::syscall::sleep_millis(wait_ms),
+            }
         }
     }
 
@@ -729,6 +784,7 @@ mod warm_worker {
                 free_pages: wire.free_pages,
                 min_free_pages: wire.min_free_pages,
                 watermark_denials: wire.watermark_denials,
+                kernel_low: wire.pressure_low != 0,
             })
         }
         fn retire(&mut self, object: u64) -> Result<(), i64> {

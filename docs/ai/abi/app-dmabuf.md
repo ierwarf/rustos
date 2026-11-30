@@ -55,7 +55,31 @@ succeeds (`aperture_phys`).
    publication lease. Past the 500 ms deadline, owner/epoch change, provider
    error or lost lease the slot is cancelled and the range is revoked at the
    DVM; the range stays quarantined until the DVM acknowledges that its final
-   dma-buf reference is gone. `ECANCELED` from TAKE means "retired, no fd".
+   dma-buf reference is gone. TAKE and CANCEL continue to identify the original
+   BEGIN sequence during retirement, even when the provider revoke has a new
+   mailbox sequence; a different request is rejected before retirement work.
+   WAIT observes that exact original sequence without consuming a response;
+   it parks on the display completion interrupt, rechecking the mailbox after
+   registration and waking at the allocation deadline or its bounded caller
+   timeout. Interrupts are hints: only TAKE consumes and validates a response.
+   Internal REAP does not carry a client sequence. `ECANCELED` from TAKE means
+   "retired, no fd". On any other unsuccessful TAKE, devmgrd issues CANCEL
+   for the original sequence before abandoning the request, including when the
+   provider is unavailable; otherwise a later REAP could commit an orphan fd.
+   REAP is event-driven. `WAIT_RETIRE` (sequence 0, bounded 1..=2500 ms)
+   parks on the same display interrupt for the response of the retirement REAP
+   left in custody and never consumes it; REAP alone advances custody. Idle
+   reaping parks on the kernel teardown epoch: every release of a
+   `BufferCapability` or `BufferMappingHold` bumps it after the reference
+   count dropped, then wakes the single registered waiter (`TEARDOWN_EPOCH`
+   returns it, `WAIT_TEARDOWN` parks until it differs from the caller's
+   token, `timeout_ms` 0 = unbounded). devmgrd's watcher reads the epoch
+   before queueing a reap, so a release in between ends the park at once. The
+   only remaining timer is a 250 ms retry backoff after a REAP that failed or
+   exhausted its budget (provider outage, scrub refused); a quiescent worker
+   parks on requests and teardown events only. Reclaim also needs the
+   provider response, which `WAIT_RETIRE` covers; the provider-restart edge
+   is observed through the display interrupt/transport revoke publish.
 4. The reply carries exactly one transferred handle; the kernel installs it
    only if it is a `DeviceBuffer`, and only if the caller's table is still under
    quota at that instant (the quota check and the install are one critical

@@ -21,11 +21,11 @@ use super::*;
 use alloc::vec::Vec;
 use kernel_io_manager::api::{DvmBlockError, DvmBlockPoll, DvmBlockTicket, block as block_api};
 use rustos_user_abi::syscall::{ServiceCapability,
-    BLOCK_BROKER_ABI_VERSION, BLOCK_BROKER_FLAG_FUA, BLOCK_BROKER_INFO_FLAG_READ_ONLY,
+    BLOCK_BROKER_ABI_VERSION, BLOCK_BROKER_FLAG_FUA, BLOCK_BROKER_FLAG_WATCH_NEW_READS, BLOCK_BROKER_INFO_FLAG_READ_ONLY,
     BLOCK_BROKER_KNOWN_FLAGS, BLOCK_BROKER_MAX_IO_BYTES, BLOCK_BROKER_OP_DVM_CANCEL,
     BLOCK_BROKER_OP_DVM_COLLECT, BLOCK_BROKER_OP_DVM_INFO, BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH,
     BLOCK_BROKER_OP_DVM_SUBMIT_READ, BLOCK_BROKER_OP_DVM_SUBMIT_WRITE, BLOCK_BROKER_OP_DVM_WAIT,
-    BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS, DvmBlockInfoWire, DvmBlockTicketWire,
+    BLOCK_BROKER_OP_DVM_WAIT_TICKET, BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET, BLOCK_BROKER_OP_DVM_WAIT_READY, BLOCK_BROKER_WAIT_TICKET_SET_MAX, BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS, DvmBlockInfoWire, DvmBlockTicketWire,
     RustosBlockBrokerArgs,
 };
 
@@ -87,7 +87,7 @@ pub(super) fn syscall_linux_rustos_block_broker(args_ptr: u64) -> u64 {
             | BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH
             | BLOCK_BROKER_OP_DVM_COLLECT
             | BLOCK_BROKER_OP_DVM_CANCEL
-            | BLOCK_BROKER_OP_DVM_WAIT => {
+            | BLOCK_BROKER_OP_DVM_WAIT | BLOCK_BROKER_OP_DVM_WAIT_TICKET | BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET | BLOCK_BROKER_OP_DVM_WAIT_READY => {
                 if !ipc_ops::current_process_has_service_capability(ServiceCapability::StoragePolicy)
                 {
                     if let Some((process_id, capabilities)) =
@@ -118,10 +118,12 @@ pub(super) fn syscall_linux_rustos_block_broker(args_ptr: u64) -> u64 {
 
 fn submission_generation_shape_valid(op: u16, expected_generation: u64) -> bool {
     match op {
+        BLOCK_BROKER_OP_DVM_WAIT_READY => true,
         BLOCK_BROKER_OP_DVM_SUBMIT_READ | BLOCK_BROKER_OP_DVM_SUBMIT_WRITE
         | BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH => expected_generation != 0,
         BLOCK_BROKER_OP_DVM_INFO | BLOCK_BROKER_OP_DVM_COLLECT
-        | BLOCK_BROKER_OP_DVM_CANCEL | BLOCK_BROKER_OP_DVM_WAIT => expected_generation == 0,
+        | BLOCK_BROKER_OP_DVM_CANCEL | BLOCK_BROKER_OP_DVM_WAIT
+        | BLOCK_BROKER_OP_DVM_WAIT_TICKET | BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET => expected_generation == 0,
         _ => false,
     }
 }
@@ -134,7 +136,7 @@ fn broker_dvm(args: &RustosBlockBrokerArgs) -> LinuxResult<u64> {
         BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH => broker_dvm_flush(args),
         BLOCK_BROKER_OP_DVM_COLLECT => broker_dvm_collect(args),
         BLOCK_BROKER_OP_DVM_CANCEL => broker_dvm_cancel(args),
-        BLOCK_BROKER_OP_DVM_WAIT => broker_dvm_wait(args),
+        BLOCK_BROKER_OP_DVM_WAIT | BLOCK_BROKER_OP_DVM_WAIT_TICKET | BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET | BLOCK_BROKER_OP_DVM_WAIT_READY => broker_dvm_wait(args),
         _ => {
             nucleus_core::debug::write_debugcon_only_line(
                 b"dvm-block: broker rejected stage=operation",
@@ -186,7 +188,7 @@ fn broker_dvm_submit(args: &RustosBlockBrokerArgs, write: bool) -> Result<u64, i
         || args.block_count == 0
         || args.timeout_ms != 0
         || (!write && (args.flags != 0 || args.buffer_ptr != 0))
-        || (write && args.buffer_ptr == 0)
+        || (write && (args.buffer_ptr == 0 || args.flags & !BLOCK_BROKER_FLAG_FUA != 0))
     {
         return Err(LINUX_EINVAL);
     }
@@ -346,18 +348,70 @@ fn broker_dvm_cancel(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
 }
 
 fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
-    if args.flags != 0
+    let allowed_flags = if args.op == BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET {
+        BLOCK_BROKER_FLAG_WATCH_NEW_READS
+    } else { 0 };
+    if args.flags & !allowed_flags != 0
         || args.out_ticket_ptr != 0
         || args.out_info_ptr != 0
-        || args.ticket != DvmBlockTicketWire::default()
+        || (args.op != BLOCK_BROKER_OP_DVM_WAIT_TICKET && args.ticket != DvmBlockTicketWire::default())
         || !(1..=BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS).contains(&args.timeout_ms)
         || args.lba != 0
         || args.block_count != 0
-        || args.buffer_ptr != 0
-        || args.buffer_len != 0
+        || (args.op != BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET && (args.buffer_ptr != 0 || args.buffer_len != 0))
     {
         return Err(LINUX_EINVAL);
     }
+    // Copy the untrusted set exactly once, before registering or parking.
+    let mut tickets = Vec::new();
+    if args.op == BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET {
+        let count = usize::try_from(args.buffer_len).map_err(|_| LINUX_EINVAL)?;
+        if args.buffer_ptr == 0 || !(1..=BLOCK_BROKER_WAIT_TICKET_SET_MAX).contains(&count) {
+            return Err(LINUX_EINVAL);
+        }
+        const _: () = assert!(core::mem::size_of::<DvmBlockTicketWire>() == 24);
+        let byte_len = count * core::mem::size_of::<DvmBlockTicketWire>();
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(byte_len).map_err(|_| LINUX_ENOMEM)?;
+        bytes.resize(byte_len, 0);
+        tickets.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM)?;
+        read_user_bytes_as(args.buffer_ptr, &mut bytes)?;
+        for chunk in bytes.chunks_exact(core::mem::size_of::<DvmBlockTicketWire>()) {
+            tickets.push(read_dvm_ticket(DvmBlockTicketWire {
+                generation: u64::from_ne_bytes(chunk[0..8].try_into().unwrap()),
+                request_id: u64::from_ne_bytes(chunk[8..16].try_into().unwrap()),
+                data_slot: u32::from_ne_bytes(chunk[16..20].try_into().unwrap()),
+                reserved0: u32::from_ne_bytes(chunk[20..24].try_into().unwrap()),
+            })?);
+        }
+    }
+    let ticket = if args.op == BLOCK_BROKER_OP_DVM_WAIT_TICKET {
+        Some(read_dvm_ticket(args.ticket)?)
+    } else {
+        None
+    };
+    let read_cursor = if args.flags & BLOCK_BROKER_FLAG_WATCH_NEW_READS != 0 {
+        tickets.first().map(|first| (first.generation, tickets.iter()
+            .filter(|t| first.generation == t.generation).map(|t| t.request_id).max().unwrap_or(first.request_id)))
+    } else { None };
+    let ready = || {
+        if args.op == BLOCK_BROKER_OP_DVM_WAIT_READY {
+            return block_api::dvm_readiness_changed(args.expected_generation).map_err(dvm_error_to_linux_errno);
+        }
+        if read_cursor.is_some_and(|(generation, last)| block_api::dvm_newer_read_pending(generation, last)) {
+            return Ok(true);
+        }
+        if !tickets.is_empty() {
+            return ticket_set_ready(&tickets, |ticket| block_api::dvm_ticket_pending(ticket)
+                .map_err(dvm_error_to_linux_errno));
+        }
+        match ticket {
+            Some(ticket) => block_api::dvm_ticket_pending(ticket)
+                .map(|pending| !pending)
+                .map_err(dvm_error_to_linux_errno),
+            None => Ok(block_api::dvm_completion_or_fault_pending()),
+        }
+    };
     let ticks_per_second = crate::arch::rtc::ticks_per_second().max(1);
     let timeout_ticks = args
         .timeout_ms
@@ -366,7 +420,7 @@ fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
         .max(1);
     let deadline_tick = crate::arch::rtc::ticks().saturating_add(timeout_ticks);
     loop {
-        if block_api::dvm_completion_or_fault_pending() {
+        if ready()? {
             return Ok(0);
         }
         if crate::arch::rtc::ticks() >= deadline_tick {
@@ -384,10 +438,14 @@ fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
             let _ = multitask::cancel_block_current_task();
             return Err(LINUX_EBUSY);
         }
-        if block_api::dvm_completion_or_fault_pending() {
-            block_api::disarm_dvm_waiter(task_id);
-            let _ = multitask::cancel_block_current_task();
-            continue;
+        match ready() {
+            Ok(false) => {}
+            result => {
+                block_api::disarm_dvm_waiter(task_id);
+                let _ = multitask::cancel_block_current_task();
+                if result? { return Ok(0); }
+                continue;
+            }
         }
         if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline_tick) {
             block_api::disarm_dvm_waiter(task_id);
@@ -406,6 +464,19 @@ fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
         block_api::disarm_dvm_waiter(task_id);
         crate::arch::rtc::disarm_sleep_waiter(task_id);
     }
+}
+
+// A ready or invalid member ends the wait; this never consumes a ticket.
+fn ticket_set_ready<T: Copy, E>(
+    tickets: &[T],
+    mut pending: impl FnMut(T) -> Result<bool, E>,
+) -> Result<bool, E> {
+    for &ticket in tickets {
+        if !pending(ticket)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn checked_dvm_range(
@@ -484,15 +555,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ticket_set_observes_any_completion_and_terminal_member() {
+        assert_eq!(ticket_set_ready(&[1, 2, 3], |_| Ok::<_, i32>(true)), Ok(false));
+        assert_eq!(ticket_set_ready(&[1, 2, 3], |t| Ok::<_, i32>(t != 2)), Ok(true));
+        assert_eq!(ticket_set_ready(&[1, 2, 3], |t| if t == 2 { Err(4) } else { Ok(true) }), Err(4));
+    }
+
+    #[test]
     fn submissions_require_an_epoch_and_other_operations_refuse_one() {
         for op in [BLOCK_BROKER_OP_DVM_SUBMIT_READ, BLOCK_BROKER_OP_DVM_SUBMIT_WRITE, BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH] {
             assert!(!submission_generation_shape_valid(op, 0));
             assert!(submission_generation_shape_valid(op, 7));
         }
-        for op in [BLOCK_BROKER_OP_DVM_INFO, BLOCK_BROKER_OP_DVM_COLLECT, BLOCK_BROKER_OP_DVM_CANCEL, BLOCK_BROKER_OP_DVM_WAIT] {
+        for op in [BLOCK_BROKER_OP_DVM_INFO, BLOCK_BROKER_OP_DVM_COLLECT, BLOCK_BROKER_OP_DVM_CANCEL, BLOCK_BROKER_OP_DVM_WAIT, BLOCK_BROKER_OP_DVM_WAIT_TICKET, BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET] {
             assert!(submission_generation_shape_valid(op, 0));
             assert!(!submission_generation_shape_valid(op, 7));
         }
+        assert!(submission_generation_shape_valid(BLOCK_BROKER_OP_DVM_WAIT_READY, 0));
+        assert!(submission_generation_shape_valid(BLOCK_BROKER_OP_DVM_WAIT_READY, 7));
         assert!(!submission_generation_shape_valid(u16::MAX, 0));
     }
 }

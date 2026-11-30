@@ -324,6 +324,11 @@ impl UpdateBook {
         }
     }
 
+    pub(crate) fn next_expiry_ns(&self) -> Option<u64> {
+        self.entries.iter().filter(|slot| matches!(slot.state, Phase::Staged | Phase::Armed | Phase::Trial))
+            .map(|slot| slot.deadline_ns).min()
+    }
+
     /// Rootd supervisor owns timeout transitions, not the service being
     /// upgraded. A stopped candidate must never be considered committed.
     pub(crate) fn expired(&mut self, now_ns: u64) -> [Option<u64>; MAX_UPGRADES] {

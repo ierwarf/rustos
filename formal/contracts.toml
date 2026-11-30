@@ -1013,6 +1013,10 @@ path = "kernel/io-manager/src/io/dvm_display/app_buffer.rs"
 models = ["app-buffer-custody/AppBufferCustody"]
 
 [[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_display/app_buffer_event.rs"
+models = ["app-buffer-custody/AppBufferCustody", "scheduler-wakeup/SchedulerWakeup"]
+
+[[source_mappings]]
 path = "kernel/ps/src/user/handles/device_buffer.rs"
 models = ["app-buffer-custody/AppBufferCustody"]
 

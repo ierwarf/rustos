@@ -64,6 +64,7 @@ impl Transactions {
         let mut fingerprint = request;
         fingerprint.flags = 0;
         fingerprint.deadline_ns = 0;
+        fingerprint.wait_ms = 0;
         // The immutable creation half of the identity bounds BOTH admission
         // and replay. A caller cannot resurrect an evicted ID by supplying a
         // later deadline. Expired unknown metadata may then be reclaimed
@@ -112,6 +113,10 @@ impl Transactions {
             outcome: Outcome::Queued,
         });
         Ok((key, Outcome::Queued, true))
+    }
+
+    pub(super) fn outcome(&self, key: TransactionKey) -> Option<Outcome> {
+        self.records.iter().find(|record| record.key == key).map(|record| record.outcome)
     }
 
     pub(crate) fn finish(&mut self, key: TransactionKey, outcome: Outcome) {

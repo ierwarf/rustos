@@ -270,11 +270,23 @@ impl NetState {
 
 pub(super) struct NetStateGuard<'a> {
     state: Option<MutexGuard<'a, NetState>>,
+    /// Set by a mutable borrow. A caller that may have changed socket or stack
+    /// state publishes local work to the INET worker after unlocking, so the
+    /// worker needs no tick to notice a queued send, a consumed window, a
+    /// shutdown or a new deadline.
+    mutated: bool,
+    publishes_local_work: bool,
 }
 
 impl<'a> NetStateGuard<'a> {
     pub(super) fn new(state: MutexGuard<'a, NetState>) -> Self {
-        Self { state: Some(state) }
+        Self { state: Some(state), mutated: false, publishes_local_work: true }
+    }
+
+    /// The INET worker's own guard: its mutations are the poll result, not new
+    /// local work, so it must not wake itself.
+    pub(super) fn worker(state: MutexGuard<'a, NetState>) -> Self {
+        Self { state: Some(state), mutated: false, publishes_local_work: false }
     }
 }
 
@@ -287,16 +299,23 @@ impl Deref for NetStateGuard<'_> {
 
 impl DerefMut for NetStateGuard<'_> {
     fn deref_mut(&mut self) -> &mut NetState {
+        self.mutated = true;
         self.state.as_deref_mut().expect("live network guard")
     }
 }
 
 impl Drop for NetStateGuard<'_> {
     fn drop(&mut self) {
+        // Read before the drop bookkeeping below borrows the state mutably.
+        let local_work = self.mutated && self.publishes_local_work;
         self.record_readiness_changes();
         let publications = std::mem::take(&mut self.readiness_publications);
         let notify = !publications.is_empty();
         drop(self.state.take());
+        // State is published and the lock released before the signal.
+        if local_work {
+            notify_inet_worker();
+        }
         // Broker wake matching accepts only strictly newer generations, so
         // concurrent publishers may arrive out of order without a downgrade.
         for (token, generation) in publications {

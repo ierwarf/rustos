@@ -251,6 +251,7 @@ pub(super) fn is_linux_rustos_ipc_syscall(syscall_number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED
             | linux_abi::SYS_RUSTOS_IPC_REPLY_RECV_WITH_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER
+            | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED
             | linux_abi::SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER
             | linux_abi::SYS_RUSTOS_IPC_REPLY
             | linux_abi::SYS_RUSTOS_IPC_CALL_WITH_HANDLES
@@ -275,6 +276,7 @@ pub(super) fn consumes_deferred_fast_reply(number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER
+            | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED
     )
 }
 
@@ -332,6 +334,9 @@ pub(super) fn dispatch_linux_rustos_ipc_syscall(frame: &mut SyscallFrame) -> u64
         }
         linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER => {
             handle_receive::syscall_linux_rustos_ipc_recv_with_handles_and_sender(frame.rdi)
+        }
+        linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED => {
+            handle_receive::syscall_linux_rustos_ipc_recv_with_handles_and_sender_bounded(frame.rdi, frame.rsi)
         }
         linux_abi::SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER => {
             ipc_reply_recv::syscall_linux_rustos_ipc_reply_recv_with_handles_and_sender(frame.rdi)
@@ -692,8 +697,7 @@ fn validate_endpoint_publication_owner(endpoint: u64, process_id: u64) -> Result
 
 fn grant_current_process_service_call(
     service_id: u64,
-    expected_endpoint: Option<u64>,
-    expected_owner: Option<u64>,
+    expected_publication: Option<(u64, u64, u64)>,
 ) -> Result<u64, i64> {
     let Some(index) = service_index(service_id) else {
         return Err(LINUX_EINVAL);
@@ -707,13 +711,11 @@ fn grant_current_process_service_call(
     let endpoint = SERVICE_ENDPOINTS[index].load(Ordering::Acquire);
     let owner = SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire);
     let epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-    if expected_endpoint.is_some_and(|expected| endpoint != expected)
-        || expected_owner.is_some_and(|expected| owner != expected)
-    {
+    if expected_publication.is_some_and(|expected| expected != (endpoint, owner, epoch)) {
         return Err(LINUX_EAGAIN);
     }
     if endpoint == 0 || owner == 0 || epoch == 0 {
-        return Err(if expected_endpoint.is_some() {
+        return Err(if expected_publication.is_some() {
             LINUX_EAGAIN
         } else {
             LINUX_ENOSYS
@@ -876,9 +878,13 @@ pub(super) fn remove_service_endpoint_waiter(task_id: u64) -> usize {
     SERVICE_ENDPOINT_WAITERS.lock().remove_task(task_id)
 }
 
+fn service_endpoint_waiter_matches(waiter: ServiceEndpointWaiter, service_id: u64, owner_pid: u64) -> bool {
+    waiter.service_id == service_id && (waiter.expected_pid == 0 || waiter.expected_pid == owner_pid)
+}
+
 fn wake_registered_service_endpoint_waiters(service_id: u64, owner_pid: u64) {
     let tasks = SERVICE_ENDPOINT_WAITERS.lock().take_matching(|waiter| {
-        waiter.service_id == service_id && waiter.expected_pid == owner_pid
+        service_endpoint_waiter_matches(waiter, service_id, owner_pid)
     });
     for task_id in tasks {
         if multitask::wake_task(task_id) {
@@ -947,6 +953,45 @@ fn syscall_linux_rustos_ipc_endpoint_notify(endpoint: u64) -> u64 {
         }
         Ok(())
     })())
+}
+
+/// Wake the currently published root supervisor after lifecycle or service
+/// endpoint evidence is published. Snapshot endpoint and owner together; endpoint generation and owner
+/// checks in the IPC runtime prevent a stale snapshot from notifying a reused
+/// handle. A replacement rootd drains its queue on startup.
+pub(super) fn notify_rootd_supervisor() {
+    let index = linux_abi::IPC_SERVICE_ROOTD as usize;
+    let Some(publication) = stable_published_service_endpoint(index) else { return; };
+    let Ok(wake) = kernel_ipc_runtime::api::endpoint::notify_endpoint(
+        KernelEndpointHandle::from_raw(publication.endpoint), publication.owner, 0,
+    ) else { return; };
+    let mut woke = false;
+    for task_id in wake.receivers() {
+        woke |= multitask::wake_task(*task_id);
+    }
+    if woke { multitask::request_deferred_reschedule(); }
+}
+
+/// Latches the coalescing notification on `endpoint` as its owner process
+/// `owner_pid` and wakes its parked receivers. For kernel-originated edges
+/// (memory pressure) from a normal-context task that holds no lock: the
+/// endpoint generation and owner checks fail a stale registration closed
+/// instead of notifying a reused handle. Never blocks.
+pub(crate) fn notify_owned_endpoint(endpoint: u64, owner_pid: u64) -> Result<(), i64> {
+    let wake = kernel_ipc_runtime::api::endpoint::notify_endpoint(
+        KernelEndpointHandle::from_raw(endpoint),
+        owner_pid,
+        0,
+    )
+    .map_err(ipc_error_to_linux_errno)?;
+    let mut woke = false;
+    for task_id in wake.receivers() {
+        woke |= multitask::wake_task(*task_id);
+    }
+    if woke {
+        multitask::request_deferred_reschedule();
+    }
+    Ok(())
 }
 
 /// Lets the process owning service `service_id` notify `endpoint`; owner only.
@@ -1163,6 +1208,9 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
     );
     record_service_endpoint_milestone("ipc-service-register", service_id, process_id, endpoint);
     wake_registered_service_endpoint_waiters(service_id, process_id);
+    if service_id != linux_abi::IPC_SERVICE_ROOTD {
+        notify_rootd_supervisor();
+    }
     Ok(())
 }
 
@@ -1212,7 +1260,7 @@ pub(super) fn syscall_linux_rustos_ipc_lookup_service_endpoint(service_id: u64) 
                 authorize_service_lookup(service_id)?;
             }
         }
-        grant_current_process_service_call(service_id, None, None)
+        grant_current_process_service_call(service_id, None)
     })())
 }
 
@@ -1221,22 +1269,30 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
         Ok(args) => args,
         Err(errno) => return linux_errno(errno),
     };
+    let any_owner = args.flags == rustos_user_abi::syscall::IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER;
     if args.abi_version != IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION
         || args.reserved0 != 0
-        || args.flags != 0
+        || (args.flags != 0 && !any_owner)
         || service_index(args.service_id).is_none()
-        || args.expected_pid == 0
+        || (args.expected_pid == 0) != any_owner
         || args.timeout_ms == 0
         || args.timeout_ms > IPC_WAIT_SERVICE_ENDPOINT_MAX_TIMEOUT_MS
     {
         return linux_errno(LINUX_EINVAL);
     }
-    if args.service_id != linux_abi::IPC_SERVICE_ROOTD
-        && !current_process_can_lookup_service_endpoint()
-        && let Err(errno) = authorize_service_lookup(args.service_id)
-    {
+    let authorize = || {
+        if args.service_id == linux_abi::IPC_SERVICE_ROOTD
+            || current_process_can_lookup_service_endpoint()
+        {
+            Ok(())
+        } else {
+            authorize_service_lookup(args.service_id)
+        }
+    };
+    if let Err(errno) = authorize() {
         return linux_errno(errno);
     }
+    let expected_exit = || !any_owner && multitask::is_user_process_exiting(args.expected_pid);
 
     let Some(task_id) = multitask::current_task_id() else {
         return linux_errno(LINUX_EINVAL);
@@ -1248,7 +1304,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
         // retry as well as the ordinary wait path. A live endpoint whose grant
         // repeatedly races revocation otherwise loops forever on EAGAIN,
         // without reaching the timeout check further below.
-        if multitask::is_user_process_exiting(args.expected_pid) {
+        if expected_exit() {
             remove_service_endpoint_waiter(task_id);
             crate::arch::rtc::disarm_sleep_waiter(task_id);
             return linux_errno(LINUX_ESRCH);
@@ -1259,12 +1315,11 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
             return linux_errno(LINUX_ETIMEDOUT);
         }
         match service_endpoint_for_expected_process(args.service_id, args.expected_pid) {
-            Ok(Some(endpoint)) => {
-                let endpoint = match grant_current_process_service_call(
-                    args.service_id,
-                    Some(endpoint),
-                    Some(args.expected_pid),
-                ) {
+            Ok(Some(publication)) => {
+                if let Err(errno) = authorize() {
+                    return linux_errno(errno);
+                }
+                let endpoint = match grant_current_process_service_call(args.service_id, Some(publication)) {
                     Ok(endpoint) => endpoint,
                     Err(LINUX_EAGAIN) => {
                         // A generation change is not a busy-loop exemption:
@@ -1272,6 +1327,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
                         multitask::yield_now();
                         continue;
                     },
+                    Err(LINUX_ESRCH) if any_owner => continue,
                     Err(errno) => return linux_errno(errno),
                 };
                 remove_service_endpoint_waiter(task_id);
@@ -1281,7 +1337,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
             Ok(None) => {}
             Err(errno) => return linux_errno(errno),
         }
-        if multitask::is_user_process_exiting(args.expected_pid) {
+        if expected_exit() {
             remove_service_endpoint_waiter(task_id);
             crate::arch::rtc::disarm_sleep_waiter(task_id);
             return linux_errno(LINUX_ESRCH);
@@ -1322,9 +1378,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
                 return linux_errno(errno);
             }
         }
-        if multitask::is_user_process_exiting(args.expected_pid)
-            || crate::arch::rtc::ticks() >= deadline_tick
-        {
+        if expected_exit() || crate::arch::rtc::ticks() >= deadline_tick {
             remove_service_endpoint_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
             continue;
@@ -1351,7 +1405,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
 fn service_endpoint_for_expected_process(
     service_id: u64,
     expected_pid: u64,
-) -> Result<Option<u64>, i64> {
+) -> Result<Option<(u64, u64, u64)>, i64> {
     let index = service_index(service_id).ok_or(LINUX_EINVAL)?;
     let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     // ORDERING: lock held; Acquire pairs with the Release endpoint publication.
@@ -1362,13 +1416,16 @@ fn service_endpoint_for_expected_process(
     // ORDERING: lock held, so no re-registration interleaves; Acquire pairs with
     // the Release owner store.
     let owner = SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire);
-    if owner != expected_pid {
+    if expected_pid != 0 && owner != expected_pid {
         return Err(LINUX_EBUSY);
     }
     if multitask::is_user_process_exiting(owner) {
-        return Err(LINUX_ESRCH);
+        return if expected_pid == 0 { Ok(None) } else { Err(LINUX_ESRCH) };
     }
-    Ok(Some(endpoint))
+    // ORDERING: the registry lock also pins the epoch to this endpoint and
+    // owner. A withdraw/re-publish of the same endpoint must recheck policy.
+    let epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
+    Ok(Some((endpoint, owner, epoch)))
 }
 
 /// Decides a service lookup from the policy rootd installed in the kernel.

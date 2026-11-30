@@ -124,7 +124,7 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
     let Ok(mut active) = dvm_session_epoch().lock() else {
         return libc::EIO;
     };
-    match admit_dvm_session_transition(*active, epoch, request.arg1) {
+    let result = match admit_dvm_session_transition(*active, epoch, request.arg1) {
         Ok(DvmSessionTransition::Grant) => {
             match call_packet_broker(NET_BROKER_OP_PACKET_LEASE_GRANT, u64::from(epoch), 0) {
                 Ok(_) => {
@@ -144,7 +144,15 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
             }
         }
         Err(errno) => errno,
+    };
+    drop(active);
+    if result == 0 {
+        // The broker lease and local policy are published before wakeup.
+        notify_packet_authority();
+        notify_state_waiters();
+        notify_inet_worker();
     }
+    result
 }
 
 pub(super) fn admit_dvm_session_transition(

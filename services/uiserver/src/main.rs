@@ -1,5 +1,6 @@
 mod acceptance_profile;
 mod app;
+mod boot_volume;
 mod canvas;
 mod clock;
 mod cursor_sprites;
@@ -537,6 +538,7 @@ fn run() -> Result<(), i32> {
     let input_events = input_loop::start_input_reader(std::mem::take(&mut state.input_fds))?;
     input_loop::publish_main_loop_waker(input_events.wake_sender());
     boot_line("uiserver: input reader spawn done");
+    gpu_runtime::start_gpu_control_listener()?;
     // Admit the protocol owner before optional background loaders and GPU
     // activation. Thread creation crosses procd and may require a scheduler
     // turn; placing Wayland behind those jobs made a valid desktop miss the
@@ -1334,8 +1336,6 @@ fn main() {
     boot_line("uiserver: main enter");
     install_panic_hook();
     boot_line("uiserver: panic hook installed");
-    acceptance_profile::start_late_watcher();
-    acceptance_profile::announce_if_enabled();
     if let Err(err) = sys::start_display_policy_endpoint() {
         sys::debug_line(&format!(
             "uiserver: display policy endpoint failed errno={err}"
@@ -1345,6 +1345,10 @@ fn main() {
         ));
         std::process::exit(err);
     }
+    // vfsd admits boot-volume readiness subscribers by service ownership, so
+    // the acceptance watch starts only once uiserver owns its service endpoint.
+    acceptance_profile::start_late_watcher();
+    acceptance_profile::announce_if_enabled();
     if let Err(error)=start_supervisor_heartbeat() {
         sys::debug_line(&format!("uiserver: heartbeat worker failed {error}"));
         std::process::exit(libc::EIO);

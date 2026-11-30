@@ -50,12 +50,14 @@ use driver_domain_protocol::{
 };
 
 mod app_buffer;
+mod app_buffer_event;
 pub use app_buffer::AppBufferTransportError;
 pub(crate) use app_buffer::{
     aperture_phys as app_buffer_aperture_phys, begin as begin_app_buffer,
-    read_range as app_buffer_read_range,
+    pending as app_buffer_pending, read_range as app_buffer_read_range,
     scrub_range as app_buffer_scrub_range, take as take_app_buffer,
 };
+pub(crate) use app_buffer_event::{arm as arm_app_buffer_waiter, disarm as disarm_app_buffer_waiter};
 mod installation;
 mod peer;
 
@@ -163,14 +165,12 @@ static GPU_SLOT_CONTEXT_EPOCH: [AtomicU32; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize
     [const { AtomicU32::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
 static GPU_SLOT_SUBMIT_VALUE: [AtomicU64; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
     [const { AtomicU64::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
-/// Completion polls that found the slot still pending since its submission.
-/// The doorbell is the only DVM wakeup for a submitted slot and an
-/// ivshmem interrupt that is coalesced or lands before the DVM handler is
-/// armed is never repeated, so a pending poll periodically re-rings it. The
-/// DVM consumes invitations idempotently by sequence.
-static GPU_SLOT_PENDING_POLLS: [AtomicU32; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { AtomicU32::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
-const GPU_PENDING_REDOORBELL_POLLS: u32 = 64;
+/// Last invitation or recovery doorbell time for each submitted slot. The
+/// DVM consumes invitations idempotently by sequence. Recovery is based on
+/// elapsed time, not on how often callers happen to query the completion.
+static GPU_SLOT_LAST_DOORBELL_TICK: [AtomicU64; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
+    [const { AtomicU64::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
+const GPU_REDOORBELL_INTERVAL_SECONDS: u64 = 1;
 static PUBLISHED_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SLOT_STATE: [AtomicU8; GUI_SLOT_COUNT] = [
     AtomicU8::new(GUI_SLOT_FREE),
@@ -614,7 +614,7 @@ pub(crate) fn try_submit_gpu_atlas(
         return DvmGpuSubmitOutcome::Invalid;
     };
     write_u64(invitation_offset, sequence);
-    GPU_SLOT_PENDING_POLLS[slot].store(0, Ordering::Relaxed);
+    GPU_SLOT_LAST_DOORBELL_TICK[slot].store(crate::arch::rtc::ticks(), Ordering::Relaxed);
     // ORDERING: Release store under the submit guard; the next guard holder reads
     // it after its AcqRel CAS on the lock, so Release here is belt and braces.
     GPU_SESSION_SUBMISSIONS.store(next_session_submissions, Ordering::Release);
@@ -624,6 +624,11 @@ pub(crate) fn try_submit_gpu_atlas(
     fence(Ordering::SeqCst);
     signal_gpu_dvm();
     DvmGpuSubmitOutcome::Submitted
+}
+
+fn gpu_redoorbell_due(now: u64, last: u64, ticks_per_second: u64) -> bool {
+    let interval = ticks_per_second.max(1).saturating_mul(GPU_REDOORBELL_INTERVAL_SECONDS);
+    now.saturating_sub(last) >= interval
 }
 
 pub(crate) fn query_gpu_atlas_completion(
@@ -689,8 +694,13 @@ pub(crate) fn query_gpu_atlas_completion(
     };
     let observed_sequence = read_u64(sequence_offset);
     if observed_sequence == 0 || observed_sequence < expected_sequence {
-        let polls = GPU_SLOT_PENDING_POLLS[slot].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if polls % GPU_PENDING_REDOORBELL_POLLS == 0 {
+        let now = crate::arch::rtc::ticks();
+        let last = GPU_SLOT_LAST_DOORBELL_TICK[slot].load(Ordering::Relaxed);
+        if gpu_redoorbell_due(now, last, crate::arch::rtc::ticks_per_second())
+            && GPU_SLOT_LAST_DOORBELL_TICK[slot]
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
             signal_gpu_dvm();
         }
         restore_submitted();
@@ -1361,14 +1371,47 @@ pub(crate) fn on_framebuffer_installed(framebuffer_addr: u64) {
 
 /// MSI-X leaf callbacks: allocation, logging, composition, and protocol
 /// parsing are forbidden here. The next normal present drains the fixed record.
+static GPU_WAKE_EPOCH: AtomicU64 = AtomicU64::new(1);
+static GPU_WAKE_TASK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn gpu_wake_epoch() -> u64 { GPU_WAKE_EPOCH.load(Ordering::Acquire) }
+
+pub(crate) fn arm_gpu_wake(tid: u64) -> bool {
+    let old = GPU_WAKE_TASK.load(Ordering::Acquire);
+    let armed = (old == 0 || !crate::multitask::is_user_task_alive(old))
+        && GPU_WAKE_TASK.compare_exchange(old, tid, Ordering::AcqRel, Ordering::Acquire).is_ok();
+    // ORDERING: store-buffering with publish_gpu_wake (epoch bump, then task load). SeqCst fences on both sides
+    // guarantee that either the caller's epoch recheck sees the bump or the publisher sees this task.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    armed
+}
+
+pub(crate) fn disarm_gpu_wake(tid: u64) {
+    let _ = GPU_WAKE_TASK.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn publish_gpu_wake() {
+    let _ = GPU_WAKE_EPOCH.fetch_update(Ordering::Release, Ordering::Relaxed, |epoch| {
+        Some(if epoch == i64::MAX as u64 { 1 } else { epoch + 1 })
+    });
+    // ORDERING: pairs with the fence in arm_gpu_wake (see there).
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let tid = GPU_WAKE_TASK.load(Ordering::Acquire);
+    if tid != 0 { let _ = crate::multitask::wake_task(tid); }
+}
+
 fn gui_dvm_control_interrupt(_vector: u8) {
     // ORDERING: IRQ leaf: Release sets the pending bit; drain_dvm_control consumes it with an AcqRel swap in normal context.
     GUI_DVM_CONTROL_IRQ_PENDING.store(true, Ordering::Release);
+    publish_gpu_wake();
+    app_buffer_event::publish();
 }
 
 fn gui_dvm_offline_interrupt(_vector: u8) {
     // ORDERING: IRQ leaf: Release sets the offline pending bit; consumed by the AcqRel swap in drain_dvm_control.
     GUI_DVM_OFFLINE_IRQ_PENDING.store(true, Ordering::Release);
+    publish_gpu_wake();
+    app_buffer_event::publish();
 }
 
 #[cfg(test)]

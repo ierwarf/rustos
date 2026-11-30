@@ -171,6 +171,8 @@ pub(super) fn try_install_serialized() -> bool {
     // ORDERING: Release makes the complete context and initial invitation
     // visible before any present/discovery consumer can use this transport.
     INSTALLED.store(true, Ordering::Release);
+    // A replacement provider changes the completion identity; wake the GPU waiter to re-query.
+    publish_gpu_wake();
     interrupt_install.retain_permanent();
     crate::debug::info!(
         display,

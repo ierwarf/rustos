@@ -1467,6 +1467,9 @@ pub(super) fn cleanup_proc_broker_state_for_process(process_id: u64) -> (usize, 
     for target_pid in deferred_targets[..deferred_target_count].iter().copied() {
         let _ = multitask::terminate_user_process(target_pid);
     }
+    // After the activation records are gone: an enrollment that raced this
+    // cleanup is refused by the authority check, or removed here.
+    super::proc_exit_watch::revoke_exit_watches_for_process(process_id);
 
     // ProcPrepareState owns heap allocations and pinned file references. Remove
     // one state at a time so its destructor never runs under the registry lock.
@@ -2037,6 +2040,25 @@ pub(super) fn with_deferred_activation_authority_for_smp_bind<R>(
     // Keep the authority guard live until the registration has returned. This
     // is the bind-vs-activate serialization edge, not a best-effort lookup.
     let _still_bound = activations.get(&target_pid).is_some();
+    drop(activations);
+    result
+}
+
+/// Linearize an exit-watch enrollment with the deferred-child one-shot record,
+/// exactly as the qualification bind does, but for any deferred child: the
+/// caller must be the creator that holds the authority for this exact target
+/// generation, and the authority must still be unconsumed (not yet activated).
+pub(super) fn with_deferred_activation_authority_for_exit_watch<R>(
+    target_pid: u64,
+    owner: multitask::ProcessIdentity,
+    target: multitask::ProcessIdentity,
+    register: impl FnOnce() -> Result<R, i64>,
+) -> Result<R, i64> {
+    let activations = DEFERRED_ACTIVATIONS.lock();
+    if !deferred_spawn_authority_matches(&activations, target_pid, owner, target) {
+        return Err(LINUX_EPERM);
+    }
+    let result = register();
     drop(activations);
     result
 }
