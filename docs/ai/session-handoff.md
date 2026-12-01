@@ -6,6 +6,67 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Network speed: open items (2026-12-01)
+
+Closed and removed from this file: doorbell default, pagerd busy loop, relay
+warm-poll, and the 4-vCPU boot flake (`claim_mapping` stale free-list `next`,
+150/150 boots after the fix, regression test in the ledger tests).
+
+- WAN 25 MB down is ~25% below host Linux (229-240 vs ~302-315 Mbps) and the
+  local slirp path is far below a Linux guest. Evidence points at the 128 KiB
+  TCP window (256 KiB gave no gain beyond noise), ~24 us per frame through
+  `SYS_RUSTOS_NET_BROKER`, 1-2 ms ack gaps and the 4 ms PIT tick. Next:
+  per-frame batching in the broker, tickless/hrtimer clockevent.
+- Not measured: 2 and 8 vCPU, `--host-cpu-pressure`, `verify-all --profile pr`.
+- `prepare_shared_alias` reports a quota refusal (`try_charge_root`) as `None`,
+  which callers map to `InvalidFrameOwnership`/EFAULT instead of ENOMEM.
+- 1-vCPU `--expect 'dvm-network: RX doorbell woke packet waiter'` once exited 1
+  although traffic flowed; the marker appeared in every saved 1-vCPU and 150
+  4-vCPU boots since, so the cause is unexplained.
+- After any `make dev-net`, run `make rebuild-net` before KVM.
+
+## Memory leak / waste pass (uncommitted on `master`, 2026-12-01)
+
+Fixed: `claim_dynamic_slot` reserved the monotonic `NEXT_FRESH_SLOT` index
+before `ensure_slot` built the `Task`, so every OOM during slot growth burned a
+table slot for good (now built first, then reserved by CAS); Windows
+`DELETE_ON_CLOSE_FDS` kept marks of processes that exit without closing the fd
+(now purged in `finish_linux_process_termination` via `windows::forget_process`);
+`WIN32_THREAD_ALERTS` filled with dead tids and then dropped alerts (dead
+entries are reclaimed, liveness checked outside the table lock). Regression
+tests for the last two; the slot fix has no OOM-injection test.
+Verified: `cargo check -p kernel-ps/-compat`, native `windows::` (12) and
+`task_table` (6) tests. Not verified: KVM, verify-all.
+Named sync (fixed at the root, same pass): the old model gave every handle,
+even a `NtDuplicateObject` copy or a fork-inherited one, its own copy of the
+event/mutant/semaphore state, and `WIN32_NAMED_SYNC` only seeded the initial
+value of a later open, so named objects were never shared and their entries
+could not be released. Now one `Arc<Win32SyncObject>` (`kernel/ps/src/user/win32_sync.rs`)
+is the object; handle records (`Win32ProcessObjects::sync`) hold it, so
+duplicate, fork, exec retirement, teardown and `NtClose` keep the exact holder
+count; the name registry (`windows/sync/objects.rs`) holds `Weak` only and prunes
+on every create/open. Waiters target `WaitTarget::Object { id }`, so a signal
+reaches waiters through any handle or process; object bodies are atomics
+serialized by `WIN32_SYNC_WAITERS`, which makes `WaitAll` one step.
+Behavior changes to know: `SetEvent` on an auto-reset event no longer clears the
+flag when it wakes a waiter (the old code cleared it before the woken waiter
+re-checked, so the waiter went back to sleep); `PulseEvent` still clears the flag
+and only wakes, so its waiters re-check a false flag (unchanged, still wrong);
+a mutant is not abandoned when its owner thread exits (unchanged, so waiters
+stay blocked). Verified: kernel-compat 605 and kernel-ps 1304 lib tests,
+`cargo xtask check`, 1-vCPU `kvm-smoke --gui-dvm-surfaces`. Not verified: a real
+Wine/Chrome run that exercises named events, verify-all.
+Also annotated the debug-sink retry sleep in `rustos-svc-runtime/src/ipc.rs` with
+`timing(backoff)`; the timeout ratchet in `xtask check` rejected it before.
+Open, deliberately not changed: netd allocates 2x128 KiB per TCP socket and
+2x16 KiB per UDP/ICMP socket; whether those pages are demand-zero was not
+measured.
+Static footprint of nucleus.elf is 13 MB .data + 32 MB .bss; largest items:
+`PENDING_VFS_MUTATIONS` 5.6 MB (.data, non-zero init), `frame_source::SOURCES`
+7.5 MB, `JOURNAL` 4.8 MB. No runtime leak harness exists in `kvm-smoke`
+(only the OOM hog free-page check), so frame leaks on error paths were audited
+by reading only: kernel_stack and the raw `alloc_frame*` callers I read were clean.
+
 ## lane_lf Loom/Shuttle proofs (uncommitted on `master`, 2026-12-01)
 
 Added `formal/ring-proofs.d/lf*.tsv` + `lane_lf*_concurrency.rs` (74 sources,

@@ -1607,6 +1607,7 @@ fn merge_adjacent_regions(regions: &mut Vec<PagerVmRegionWire>) {
 /// When all currently allocated chunks are full and `live < ceiling`, one
 /// additional chunk is allocated before publishing; on policy limit or OOM,
 /// existing mappings are left untouched.
+#[cfg(test)]
 pub(super) fn publish(
     handle: ProcessHandle,
     identity: ProcessIdentity,

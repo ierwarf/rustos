@@ -310,7 +310,10 @@ static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
     for (;;) {
         uint32_t previous_tx = net->tx_tail;
         drain_tx(raw, net);
-        if (net->tx_tail != previous_tx || net->rx_head != last_rx)
+        /* With a doorbell both directions are event driven: a timed warm window
+         * only delays a TX publication by up to TX_RETRY_MS. Polling-only
+         * attachments have no other signal and keep it. */
+        if (!net->doorbell && (net->tx_tail != previous_tx || net->rx_head != last_rx))
             warm_turns = ACTIVE_POLL_TURNS;
         last_rx = net->rx_head;
         int timeout = TX_RETRY_MS;

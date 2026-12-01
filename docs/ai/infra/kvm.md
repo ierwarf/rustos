@@ -283,13 +283,17 @@
   relay owns the DVM virtio-net NIC, while RustOS `netd` keeps socket namespace,
   TCP, and route policy. Before publishing readiness, the relay disables and
   verifies software GRO on the DVM NIC: AF_PACKET otherwise sees merged
-  packets that do not fit the one-wire-frame slot. The default remains
-  `ivshmem-plain`: the MSI-X candidate has not passed the throughput gate.
-  With `KVM_DVM_NETWORK_DOORBELL=1`, a private server assigns RustOS peer 0
+  packets that do not fit the one-wire-frame slot. The default is the MSI-X
+  doorbell transport: on 2026-12-01 it cut the 1-vCPU local-path RTT from ~12 ms
+  (polling-only netd cadence) to ~2 ms and WAN 4 MiB throughput from 36/42 to
+  ~160-190/~110 Mbps down/up (see `docs/ai/session-handoff.md`).
+  `KVM_DVM_NETWORK_DOORBELL=0` selects polling-only `ivshmem-plain`. In doorbell mode a private server assigns RustOS peer 0
   and Linux peer 1 without changing the frame layout. Each consumer arms and
   rechecks its ring before waiting; each producer coalesces kicks by consuming
-  that arm after cursor publication. Both peers keep short bounded polls
-  during packet bursts to avoid per-fragment interrupts. Bounded watchdogs
+  that arm after cursor publication. RustOS keeps a short bounded poll
+  during packet bursts to avoid per-fragment interrupts; the Linux relay does not
+  warm-poll in doorbell mode (a 1 ms timed poll there delayed TX by up to its
+  retry period). Bounded watchdogs
   recover lost hints; Linux retries a full RX ring or blocked TX without
   spinning. The ring is authoritative even if a nudge is lost. See
   [QEMU ivshmem](https://www.qemu.org/docs/master/specs/ivshmem-spec.html),

@@ -174,10 +174,13 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
     let (dvm_network_shmem, dvm_network_doorbell) = if options.dvm_network_shmem {
         let path = shmem_dir.join("dvm-network.ivshmem");
         create_dvm_network_shmem(&path)?;
+        // Event-driven by default: a polling-only attachment bounds every
+        // packet round trip by netd's 10 ms cadence. `0` keeps the polling
+        // transport as the explicit control.
         let doorbell = match std::env::var("KVM_DVM_NETWORK_DOORBELL") {
-            Ok(value) if value == "1" => Some(run_dir.join("dvm-network-doorbell.sock")),
             Ok(value) if value == "0" => None,
-            Err(std::env::VarError::NotPresent) => None,
+            Ok(value) if value == "1" => Some(run_dir.join("dvm-network-doorbell.sock")),
+            Err(std::env::VarError::NotPresent) => Some(run_dir.join("dvm-network-doorbell.sock")),
             _ => bail!("KVM_DVM_NETWORK_DOORBELL must be 0 or 1"),
         };
         (Some(path), doorbell)

@@ -2306,7 +2306,18 @@ impl FrameDescriptorLedger {
                 return None;
             }
             let mapping = self.mapping(id)?;
-            let next = u32::try_from(mapping.next.load(Ordering::Relaxed)).ok()?;
+            // A node that is still the free-list head always links to a free
+            // id (`release_mapping_record` writes the link before the push
+            // CAS). A wider word is the AVL links of a node that another CPU
+            // popped and put into use after `head` was loaded: the stale head
+            // is the only thing wrong, and the tagged CAS would have refused
+            // it, so reload and retry instead of reporting an empty pool.
+            let Ok(next) = u32::try_from(mapping.next.load(Ordering::Relaxed)) else {
+                let current = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);
+                assert!(current != head, "free COW mapping list node holds in-use links");
+                head = current;
+                continue;
+            };
             // The tag only has to differ across one CAS window, so it wraps; a
             // panic here would let sustained fork churn kill ring0 after 2^32
             // free-list operations.

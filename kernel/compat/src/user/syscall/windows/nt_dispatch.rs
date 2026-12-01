@@ -46,7 +46,7 @@ use rustos_user_abi::windows::{
     STATUS_SUCCESS, WIN32_AFD_HANDLE_BASE, WIN32_EVENT_HANDLE_BASE,
     WIN32_FD_HANDLE_BASE, WIN32_HANDLE_ALLOCATED_END, WIN32_KEY_HANDLE_BASE,
     WIN32_MUTANT_HANDLE_BASE, WIN32_NSI_HANDLE_BASE, WIN32_OBJ_DIR_HANDLE_BASE,
-    WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE,
+    WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
     WIN32_SYMLINK_HANDLE_BASE, WIN32_THREAD_HANDLE_BASE, WindowsSystemBasicInformation,
 };
 use x86_64::VirtAddr;
@@ -2293,15 +2293,8 @@ fn nt_close(handle: u64) -> u64 {
     if handle >= WIN32_EVENT_HANDLE_BASE && handle < WIN32_HANDLE_ALLOCATED_END {
         let removed = multitask::with_current_user_process_state_mut(|_, _, st| {
             let objs = st.win32_objects_mut();
-            if handle < WIN32_MUTANT_HANDLE_BASE {
-                let idx = objs.events.iter().position(|e| e.handle == handle)?;
-                objs.events.remove(idx);
-            } else if handle < WIN32_SEMAPHORE_HANDLE_BASE {
-                let idx = objs.mutants.iter().position(|m| m.handle == handle)?;
-                objs.mutants.remove(idx);
-            } else if handle < WIN32_THREAD_HANDLE_BASE {
-                let idx = objs.semaphores.iter().position(|s| s.handle == handle)?;
-                objs.semaphores.remove(idx);
+            if handle < WIN32_THREAD_HANDLE_BASE {
+                sync::close_sync_handle(objs, handle)?;
             } else if handle < WIN32_PROCESS_HANDLE_BASE {
                 let idx = objs.threads.iter().position(|t| t.handle == handle)?;
                 objs.threads.remove(idx);
@@ -2414,27 +2407,8 @@ fn nt_duplicate_object(frame: &SyscallFrame) -> u64 {
     if src_handle >= WIN32_EVENT_HANDLE_BASE && src_handle < WIN32_AFD_HANDLE_BASE {
         let new_h = multitask::with_current_user_process_state_mut(|_, _, st| {
             let objs = st.win32_objects_mut();
-            if src_handle < WIN32_MUTANT_HANDLE_BASE {
-                let mut obj = objs.events.iter().find(|e| e.handle == src_handle)?.clone();
-                let h = WIN32_EVENT_HANDLE_BASE + objs.next_event_seq + 1;
-                objs.next_event_seq += 1;
-                obj.handle = h;
-                objs.events.push(obj);
-                Some(h)
-            } else if src_handle < WIN32_SEMAPHORE_HANDLE_BASE {
-                let mut obj = objs.mutants.iter().find(|m| m.handle == src_handle)?.clone();
-                let h = WIN32_MUTANT_HANDLE_BASE + objs.next_mutant_seq + 1;
-                objs.next_mutant_seq += 1;
-                obj.handle = h;
-                objs.mutants.push(obj);
-                Some(h)
-            } else if src_handle < WIN32_THREAD_HANDLE_BASE {
-                let mut obj = objs.semaphores.iter().find(|s| s.handle == src_handle)?.clone();
-                let h = WIN32_SEMAPHORE_HANDLE_BASE + objs.next_semaphore_seq + 1;
-                objs.next_semaphore_seq += 1;
-                obj.handle = h;
-                objs.semaphores.push(obj);
-                Some(h)
+            if src_handle < WIN32_THREAD_HANDLE_BASE {
+                sync::duplicate_sync_handle(objs, src_handle)
             } else if src_handle < WIN32_PROCESS_HANDLE_BASE {
                 let mut obj = objs.threads.iter().find(|t| t.handle == src_handle)?.clone();
                 let h = WIN32_THREAD_HANDLE_BASE + objs.next_thread_seq + 1;
@@ -2604,6 +2578,13 @@ fn set_delete_on_close_fd(fd: u64, delete: bool) {
     if delete {
         guard.push((pid, fd));
     }
+}
+
+/// Drops every delete-on-close mark of an exiting process. A process that
+/// exits without closing the marked descriptor (or is killed) never reaches
+/// `take_delete_on_close_target`, so its entries would otherwise accumulate.
+pub(super) fn forget_delete_on_close_process(pid: u64) {
+    DELETE_ON_CLOSE_FDS.lock().retain(|&(p, _)| p != pid);
 }
 
 fn take_delete_on_close_target(fd: u64) -> Option<(String, bool)> {
@@ -4234,6 +4215,22 @@ fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
 mod tests {
     use super::*;
     use rustos_user_abi::syscall::{encode_two_path_payload, decode_two_path_payload, VfsStatFsWire};
+
+    #[test]
+    fn exiting_process_drops_only_its_own_delete_on_close_marks() {
+        const EXITING: u64 = 0x7e57_0001;
+        const OTHER: u64 = 0x7e57_0002;
+        {
+            let mut marks = DELETE_ON_CLOSE_FDS.lock();
+            marks.extend([(EXITING, 3), (EXITING, 4), (OTHER, 3)]);
+        }
+        forget_delete_on_close_process(EXITING);
+        let marks = DELETE_ON_CLOSE_FDS.lock();
+        assert!(marks.iter().all(|&(pid, _)| pid != EXITING));
+        assert!(marks.contains(&(OTHER, 3)));
+        drop(marks);
+        forget_delete_on_close_process(OTHER);
+    }
 
     #[test]
     fn encode_two_path_payload_roundtrip_and_bounds() {

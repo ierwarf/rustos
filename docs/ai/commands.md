@@ -397,9 +397,10 @@ reported as guest boot latency. Guest milestones remain a separate clock.
   masquerade as a trembling cursor. It neither enables QMP nor a host-to-DVM
   input endpoint, and normal DVM boots do not run this self-test.
 - `--dvm-network-shmem` adds a private 512 KiB fixed-ring aperture to each
-  guest. The default `ivshmem-plain` path remains polling-based.
-  `KVM_DVM_NETWORK_DOORBELL=1` selects the experimental one-vector MSI-X
-  transport for comparison, without changing the ring format. RustOS owns
+  guest. The default is the one-vector MSI-X doorbell transport (event-driven,
+  ~2 ms local RTT); `KVM_DVM_NETWORK_DOORBELL=0` selects the polling-only
+  `ivshmem-plain` path (netd 10 ms cadence, ~12 ms RTT) for comparison. The
+  ring format is identical. RustOS owns
   only bounded Ethernet-frame ring access;
   Linux owns the virtio-net NIC and raw socket relay; `netd` retains socket/TCP
   policy. RustOS has no native virtio-net device in this topology.

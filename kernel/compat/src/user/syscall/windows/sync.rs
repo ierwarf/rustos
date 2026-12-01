@@ -8,24 +8,30 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::windows::{
-    STATUS_ABANDONED_WAIT_0, STATUS_ALERTED, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
-    STATUS_INVALID_PARAMETER, STATUS_MUTANT_NOT_OWNED, STATUS_NO_MEMORY,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SEMAPHORE_LIMIT_EXCEEDED, STATUS_SUCCESS, STATUS_TIMEOUT,
-    STATUS_WAIT_0, WIN32_EVENT_HANDLE_BASE, WIN32_MUTANT_HANDLE_BASE,
-    WIN32_SEMAPHORE_HANDLE_BASE, WIN32_THREAD_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE,
-    WIN32_TIMER_HANDLE_BASE, WIN32_FD_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
+    STATUS_ABANDONED_WAIT_0, STATUS_ALERTED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_NO_MEMORY, STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_WAIT_0, WIN32_EVENT_HANDLE_BASE,
+    WIN32_FD_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
+    WIN32_THREAD_HANDLE_BASE, WIN32_TIMER_HANDLE_BASE,
 };
 
-use super::super::SyscallFrame;
-use super::nt_dispatch::{
-    current_filetime_100ns, read_object_attributes_unicode, read_stack_arg,
-    write_user_u32_checked, write_user_u64,
-};
+use super::nt_dispatch::{current_filetime_100ns, write_user_u64};
 use crate::multitask;
-use crate::user::process_state::{
-    Win32EventObject, Win32MutantObject, Win32ProcessObjects, Win32SemaphoreObject,
-};
+use crate::user::process_state::{Win32ProcessObjects, Win32SyncObject};
+#[cfg(test)]
+use crate::user::process_state::{Win32SyncBody, Win32SyncHandle};
+#[cfg(test)]
+use alloc::sync::Arc;
+#[cfg(test)]
+use rustos_user_abi::windows::{WIN32_MUTANT_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE};
 use crate::user::sysops::usermem;
+
+mod objects;
+
+pub(super) use objects::{
+    close_handle as close_sync_handle, duplicate_handle as duplicate_sync_handle,
+    nt_create_event, nt_create_or_open_mutant, nt_create_or_open_semaphore, nt_modify_event,
+    nt_query_event, nt_query_mutant, nt_query_semaphore, nt_release_mutant, nt_release_semaphore,
+};
 
 const MAX_WAIT_OBJECTS: usize = 64;
 const SYNC_WAITERS_CAPACITY: usize = 256;
@@ -35,6 +41,9 @@ const ALERT_SLOTS_CAPACITY: usize = 256;
 enum WaitTarget {
     None,
     Handle { pid: u64, handle: u64 },
+    /// A shared sync object (`Win32SyncObject::id`); the same object is the
+    /// target whichever process or handle reached it.
+    Object { id: u64 },
     AlertTid { tid: u64 },
     Keyed { pid: u64, key: u64, release: bool },
     ThreadExit { tid: u64 },
@@ -64,24 +73,6 @@ static WIN32_THREAD_ALERTS: TrackedSpinLock<
     [Option<ThreadAlertFlag>; ALERT_SLOTS_CAPACITY],
     { LockClass::FutexWaiter as u8 },
 > = TrackedSpinLock::new([None; ALERT_SLOTS_CAPACITY]);
-
-#[derive(Clone, Debug)]
-enum NamedSyncKind {
-    Event { signaled: bool, manual_reset: bool },
-    Mutant { owner_tid: Option<u64>, recursion_count: u32, abandoned: bool },
-    Semaphore { count: i32, max_count: i32 },
-}
-
-#[derive(Clone, Debug)]
-struct NamedSyncEntry {
-    name: String,
-    kind: NamedSyncKind,
-}
-
-static WIN32_NAMED_SYNC: TrackedSpinLock<
-    Vec<NamedSyncEntry>,
-    { LockClass::CompatWaitset as u8 },
-> = TrackedSpinLock::new(Vec::new());
 
 fn normalize_sync_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
@@ -123,12 +114,15 @@ fn wake_tasks(tids: &[u64]) {
     }
 }
 
-fn collect_waiters_matching<F>(mut pred: F, max_wake: usize) -> Vec<u64>
+type WaiterTable = [Option<SyncWaiter>; SYNC_WAITERS_CAPACITY];
+
+/// Elects up to `max_wake` waiters matching `pred`. The caller holds the sync
+/// lock, so an object state change and the election are one step.
+fn collect_locked<F>(table: &mut WaiterTable, mut pred: F, max_wake: usize) -> Vec<u64>
 where
     F: FnMut(&SyncWaiter) -> bool,
 {
     let mut wakes = Vec::new();
-    let mut table = WIN32_SYNC_WAITERS.lock();
     for slot in table.iter_mut() {
         let Some(waiter) = slot.as_mut() else {
             continue;
@@ -144,6 +138,13 @@ where
     wakes
 }
 
+fn collect_waiters_matching<F>(pred: F, max_wake: usize) -> Vec<u64>
+where
+    F: FnMut(&SyncWaiter) -> bool,
+{
+    collect_locked(&mut WIN32_SYNC_WAITERS.lock(), pred, max_wake)
+}
+
 fn clear_sync_waiter(task_id: u64) {
     let mut table = WIN32_SYNC_WAITERS.lock();
     for slot in table.iter_mut() {
@@ -153,8 +154,7 @@ fn clear_sync_waiter(task_id: u64) {
     }
 }
 
-fn register_sync_waiter(waiter: SyncWaiter) -> bool {
-    let mut table = WIN32_SYNC_WAITERS.lock();
+fn register_locked(table: &mut WaiterTable, waiter: SyncWaiter) -> bool {
     for slot in table.iter_mut() {
         if slot.is_some_and(|w| w.task_id == waiter.task_id) {
             *slot = Some(waiter);
@@ -168,6 +168,10 @@ fn register_sync_waiter(waiter: SyncWaiter) -> bool {
         }
     }
     false
+}
+
+fn register_sync_waiter(waiter: SyncWaiter) -> bool {
+    register_locked(&mut WIN32_SYNC_WAITERS.lock(), waiter)
 }
 
 /// Wakes any thread waiting in `NtWaitForSingleObject`/`NtWaitForMultipleObjects`
@@ -188,16 +192,8 @@ pub(super) fn notify_task_exited(pid: u64, tid: u64, process_exiting: bool) {
     wake_tasks(&wakes);
 }
 
-fn is_event_handle(h: u64) -> bool {
-    (WIN32_EVENT_HANDLE_BASE..WIN32_MUTANT_HANDLE_BASE).contains(&h)
-}
-
-fn is_mutant_handle(h: u64) -> bool {
-    (WIN32_MUTANT_HANDLE_BASE..WIN32_SEMAPHORE_HANDLE_BASE).contains(&h)
-}
-
-fn is_semaphore_handle(h: u64) -> bool {
-    (WIN32_SEMAPHORE_HANDLE_BASE..WIN32_TIMER_HANDLE_BASE).contains(&h)
+fn is_sync_handle(h: u64) -> bool {
+    (WIN32_EVENT_HANDLE_BASE..WIN32_TIMER_HANDLE_BASE).contains(&h)
 }
 
 fn is_thread_handle(h: u64) -> bool {
@@ -208,78 +204,66 @@ fn is_process_handle(h: u64) -> bool {
     (WIN32_PROCESS_HANDLE_BASE..0x5000_0000).contains(&h)
 }
 
-/// Checks if a single handle is currently signaled without mutating it.
-fn handle_is_signaled(objs: &Win32ProcessObjects, cur_tid: u64, handle: u64) -> Result<bool, u64> {
-    if is_event_handle(handle) {
-        let Some(ev) = objs.events.iter().find(|e| e.handle == handle) else {
-            return Err(STATUS_INVALID_HANDLE);
-        };
-        return Ok(ev.signaled);
+/// What a wait needs to know about one handle. Sync objects are read later,
+/// under the sync lock; everything else is monotonic or immutable, so it is
+/// sampled before the lock without a lost-wake window.
+enum Probe<'a> {
+    Sync(&'a Win32SyncObject),
+    Ready(bool),
+}
+
+impl Probe<'_> {
+    fn signaled(&self, tid: u64) -> bool {
+        match self {
+            Probe::Sync(object) => objects::signaled(object, tid),
+            Probe::Ready(ready) => *ready,
+        }
     }
-    if is_mutant_handle(handle) {
-        let Some(m) = objs.mutants.iter().find(|m| m.handle == handle) else {
-            return Err(STATUS_INVALID_HANDLE);
-        };
-        return Ok(m.owner_tid.is_none() || m.owner_tid == Some(cur_tid));
+
+    /// Returns `true` for an abandoned mutant.
+    fn acquire(&self, tid: u64) -> bool {
+        match self {
+            Probe::Sync(object) => objects::acquire(object, tid),
+            Probe::Ready(_) => false,
+        }
     }
-    if is_semaphore_handle(handle) {
-        let Some(s) = objs.semaphores.iter().find(|s| s.handle == handle) else {
-            return Err(STATUS_INVALID_HANDLE);
-        };
-        return Ok(s.count > 0);
+}
+
+fn probe<'a>(objs: &'a Win32ProcessObjects, handle: u64) -> Result<Probe<'a>, u64> {
+    if is_sync_handle(handle) {
+        let entry = objs
+            .sync
+            .iter()
+            .find(|entry| entry.handle == handle)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        return Ok(Probe::Sync(&entry.object));
     }
     if is_thread_handle(handle) {
         let Some(th) = objs.threads.iter().find(|t| t.handle == handle) else {
             return Err(STATUS_INVALID_HANDLE);
         };
-        return Ok(!multitask::is_user_task_alive(th.tid));
+        return Ok(Probe::Ready(!multitask::is_user_task_alive(th.tid)));
     }
     if is_process_handle(handle) {
         let Some(pr) = objs.processes.iter().find(|p| p.handle == handle) else {
             return Err(STATUS_INVALID_HANDLE);
         };
-        return Ok(multitask::user_target_abi_if_alive(pr.pid, 0).is_none());
+        return Ok(Probe::Ready(multitask::user_target_abi_if_alive(pr.pid, 0).is_none()));
     }
     if (WIN32_FD_HANDLE_BASE..WIN32_SECTION_HANDLE_BASE).contains(&handle) {
-        return Ok(true);
+        return Ok(Probe::Ready(true));
     }
     Err(STATUS_INVALID_HANDLE)
 }
 
-/// Consumes/acquires a handle once known to be signaled. Returns `true` if abandoned mutant.
-fn acquire_signaled_handle(objs: &mut Win32ProcessObjects, cur_tid: u64, handle: u64) -> bool {
-    if is_event_handle(handle) {
-        if let Some(ev) = objs.events.iter_mut().find(|e| e.handle == handle)
-            && !ev.manual_reset
-        {
-            ev.signaled = false;
-        }
-        return false;
-    }
-    if is_mutant_handle(handle) {
-        if let Some(m) = objs.mutants.iter_mut().find(|m| m.handle == handle) {
-            let was_abandoned = m.abandoned;
-            m.owner_tid = Some(cur_tid);
-            m.recursion_count = m.recursion_count.saturating_add(1);
-            m.abandoned = false;
-            return was_abandoned;
-        }
-        return false;
-    }
-    if is_semaphore_handle(handle) {
-        if let Some(s) = objs.semaphores.iter_mut().find(|s| s.handle == handle)
-            && s.count > 0
-        {
-            s.count -= 1;
-        }
-        return false;
-    }
-    false
-}
-
 fn target_for_handle(objs: &Win32ProcessObjects, pid: u64, handle: u64) -> Result<WaitTarget, u64> {
-    if is_event_handle(handle) || is_mutant_handle(handle) || is_semaphore_handle(handle) {
-        Ok(WaitTarget::Handle { pid, handle })
+    if is_sync_handle(handle) {
+        let entry = objs
+            .sync
+            .iter()
+            .find(|entry| entry.handle == handle)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        Ok(objects::wait_target(&entry.object))
     } else if is_thread_handle(handle) {
         let th = objs
             .threads
@@ -299,506 +283,6 @@ fn target_for_handle(objs: &Win32ProcessObjects, pid: u64, handle: u64) -> Resul
     } else {
         Err(STATUS_INVALID_HANDLE)
     }
-}
-
-pub(super) fn nt_create_event(frame: &SyscallFrame, is_create: bool) -> u64 {
-    let (handle_ptr, _access, oa_ptr, event_type) = (frame.r10, frame.rdx, frame.r8, frame.r9);
-    if handle_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let name = if oa_ptr != 0 {
-        read_object_attributes_unicode(oa_ptr)
-            .ok()
-            .map(|(_, s)| normalize_sync_name(&s))
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-
-    let manual_reset;
-    let initial_state;
-    if is_create {
-        manual_reset = event_type == 0;
-        initial_state = read_stack_arg(frame, 4).unwrap_or(0) != 0;
-        if let Some(ref key) = name {
-            let mut named = WIN32_NAMED_SYNC.lock();
-            if let Some(existing) = named.iter().find(|e| e.name == *key) {
-                match existing.kind {
-                    NamedSyncKind::Event { signaled, manual_reset: mr } => {
-                        drop(named);
-                        return install_event_handle(handle_ptr, signaled, mr, Some(key.clone()));
-                    }
-                    _ => return STATUS_INVALID_HANDLE,
-                }
-            }
-            named.push(NamedSyncEntry {
-                name: key.clone(),
-                kind: NamedSyncKind::Event {
-                    signaled: initial_state,
-                    manual_reset,
-                },
-            });
-        }
-    } else {
-        let Some(ref key) = name else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        };
-        let named = WIN32_NAMED_SYNC.lock();
-        let Some(existing) = named.iter().find(|e| e.name == *key) else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        };
-        match existing.kind {
-            NamedSyncKind::Event { signaled, manual_reset: mr } => {
-                manual_reset = mr;
-                initial_state = signaled;
-            }
-            _ => return STATUS_OBJECT_NAME_NOT_FOUND,
-        }
-    }
-
-    install_event_handle(handle_ptr, initial_state, manual_reset, name)
-}
-
-fn install_event_handle(
-    handle_ptr: u64,
-    signaled: bool,
-    manual_reset: bool,
-    name: Option<String>,
-) -> u64 {
-    let handle = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let objs = st.win32_objects_mut();
-        let h = WIN32_EVENT_HANDLE_BASE + objs.next_event_seq + 1;
-        objs.next_event_seq += 1;
-        objs.events.push(Win32EventObject {
-            handle: h,
-            signaled,
-            manual_reset,
-            name,
-        });
-        h
-    });
-    match handle {
-        Some(h) => write_user_u64(handle_ptr, h),
-        None => STATUS_NO_MEMORY,
-    }
-}
-
-pub(super) fn nt_modify_event(handle: u64, prev_ptr: u64, signaled: bool, pulse: bool) -> u64 {
-    let pid = multitask::current_user_process_id().unwrap_or(0);
-    let mut sync_name: Option<String> = None;
-    let res = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let ev = st
-            .win32_objects_mut()
-            .events
-            .iter_mut()
-            .find(|e| e.handle == handle)?;
-        let was = ev.signaled;
-        let manual_reset = ev.manual_reset;
-        sync_name = ev.name.clone();
-        ev.signaled = if pulse { false } else { signaled };
-        Some((was, manual_reset))
-    })
-    .flatten();
-    let Some((was, manual_reset)) = res else {
-        return STATUS_INVALID_HANDLE;
-    };
-    if let Some(ref key) = sync_name {
-        let mut named = WIN32_NAMED_SYNC.lock();
-        if let Some(entry) = named.iter_mut().find(|e| e.name == *key)
-            && let NamedSyncKind::Event { signaled: ref mut s, .. } = entry.kind
-        {
-            *s = if pulse { false } else { signaled };
-        }
-    }
-    if signaled || pulse {
-        let max_wake = if manual_reset { SYNC_WAITERS_CAPACITY } else { 1 };
-        let wakes = collect_waiters_matching(
-            |w| {
-                w.targets[..w.count]
-                    .iter()
-                    .any(|t| matches!(*t, WaitTarget::Handle { pid: wp, handle: wh } if wp == pid && wh == handle))
-            },
-            max_wake,
-        );
-        if !pulse && !manual_reset && !wakes.is_empty() {
-            // Auto-reset event consumed by waking a single waiter.
-            let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
-                if let Some(ev) = st
-                    .win32_objects_mut()
-                    .events
-                    .iter_mut()
-                    .find(|e| e.handle == handle)
-                {
-                    ev.signaled = false;
-                }
-            });
-        }
-        wake_tasks(&wakes);
-    }
-    if prev_ptr != 0 {
-        return write_user_u32_checked(prev_ptr, was as u32);
-    }
-    STATUS_SUCCESS
-}
-
-pub(super) fn nt_query_event(handle: u64, info_class: u64, buf_ptr: u64, len: u64) -> u64 {
-    if info_class != 0 {
-        return STATUS_INVALID_INFO_CLASS;
-    }
-    if len < 8 || buf_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let state = multitask::with_current_user_process_state_mut(|_, _, st| {
-        st.win32_objects()
-            .events
-            .iter()
-            .find(|e| e.handle == handle)
-            .map(|e| (if e.manual_reset { 0_u32 } else { 1_u32 }, e.signaled as u32))
-    })
-    .flatten();
-    let Some((event_type, signaled)) = state else {
-        return STATUS_INVALID_HANDLE;
-    };
-    let mut raw = [0_u8; 8];
-    raw[0..4].copy_from_slice(&event_type.to_le_bytes());
-    raw[4..8].copy_from_slice(&signaled.to_le_bytes());
-    if usermem::write_current_user_bytes(buf_ptr, &raw).is_err() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    STATUS_SUCCESS
-}
-
-pub(super) fn nt_create_or_open_mutant(frame: &SyscallFrame, is_create: bool) -> u64 {
-    let (handle_ptr, _access, oa_ptr, initial_owner) =
-        (frame.r10, frame.rdx, frame.r8, frame.r9 != 0);
-    if handle_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let cur_tid = multitask::current_user_thread_id().unwrap_or(1);
-    let name = if oa_ptr != 0 {
-        read_object_attributes_unicode(oa_ptr)
-            .ok()
-            .map(|(_, s)| normalize_sync_name(&s))
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-
-    let owner_tid;
-    let recursion_count;
-    let abandoned;
-    if is_create {
-        owner_tid = initial_owner.then_some(cur_tid);
-        recursion_count = u32::from(initial_owner);
-        abandoned = false;
-        if let Some(ref key) = name {
-            let mut named = WIN32_NAMED_SYNC.lock();
-            if let Some(existing) = named.iter().find(|e| e.name == *key) {
-                match existing.kind {
-                    NamedSyncKind::Mutant { owner_tid: ot, recursion_count: rc, abandoned: ab } => {
-                        drop(named);
-                        return install_mutant_handle(handle_ptr, ot, rc, ab, Some(key.clone()));
-                    }
-                    _ => return STATUS_INVALID_HANDLE,
-                }
-            }
-            named.push(NamedSyncEntry {
-                name: key.clone(),
-                kind: NamedSyncKind::Mutant {
-                    owner_tid,
-                    recursion_count,
-                    abandoned,
-                },
-            });
-        }
-    } else {
-        let Some(ref key) = name else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        };
-        let named = WIN32_NAMED_SYNC.lock();
-        let Some(existing) = named.iter().find(|e| e.name == *key) else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        };
-        match existing.kind {
-            NamedSyncKind::Mutant { owner_tid: ot, recursion_count: rc, abandoned: ab } => {
-                owner_tid = ot;
-                recursion_count = rc;
-                abandoned = ab;
-            }
-            _ => return STATUS_OBJECT_NAME_NOT_FOUND,
-        }
-    }
-
-    install_mutant_handle(handle_ptr, owner_tid, recursion_count, abandoned, name)
-}
-
-fn install_mutant_handle(
-    handle_ptr: u64,
-    owner_tid: Option<u64>,
-    recursion_count: u32,
-    abandoned: bool,
-    name: Option<String>,
-) -> u64 {
-    let handle = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let objs = st.win32_objects_mut();
-        let h = WIN32_MUTANT_HANDLE_BASE + objs.next_mutant_seq + 1;
-        objs.next_mutant_seq += 1;
-        objs.mutants.push(Win32MutantObject {
-            handle: h,
-            owner_tid,
-            recursion_count,
-            abandoned,
-            name,
-        });
-        h
-    });
-    match handle {
-        Some(h) => write_user_u64(handle_ptr, h),
-        None => STATUS_NO_MEMORY,
-    }
-}
-
-pub(super) fn nt_release_mutant(handle: u64, prev_count_ptr: u64) -> u64 {
-    let cur_tid = multitask::current_user_thread_id().unwrap_or(1);
-    let pid = multitask::current_user_process_id().unwrap_or(0);
-    let outcome = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let m = st
-            .win32_objects_mut()
-            .mutants
-            .iter_mut()
-            .find(|m| m.handle == handle)?;
-        if m.owner_tid != Some(cur_tid) || m.recursion_count == 0 {
-            return Some(Err(STATUS_MUTANT_NOT_OWNED));
-        }
-        let prev = m.recursion_count;
-        m.recursion_count -= 1;
-        if m.recursion_count == 0 {
-            m.owner_tid = None;
-        }
-        Some(Ok((prev, m.owner_tid.is_none())))
-    })
-    .flatten();
-    match outcome {
-        None => return STATUS_INVALID_HANDLE,
-        Some(Err(status)) => return status,
-        Some(Ok((prev, released))) => {
-            if released {
-                let wakes = collect_waiters_matching(
-                    |w| {
-                        w.targets[..w.count].iter().any(|t| {
-                            matches!(*t, WaitTarget::Handle { pid: wp, handle: wh } if wp == pid && wh == handle)
-                        })
-                    },
-                    1,
-                );
-                wake_tasks(&wakes);
-            }
-            if prev_count_ptr != 0 {
-                return write_user_u32_checked(prev_count_ptr, prev);
-            }
-        }
-    }
-    STATUS_SUCCESS
-}
-
-pub(super) fn nt_query_mutant(frame: &SyscallFrame) -> u64 {
-    let (handle, info_class, buf_ptr, len) =
-        (frame.r10, frame.rdx, frame.r8, (frame.r9 as u32) as u64);
-    if info_class != 0 {
-        return STATUS_INVALID_INFO_CLASS;
-    }
-    if len < 8 || buf_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let cur_tid = multitask::current_user_thread_id().unwrap_or(1);
-    let state = multitask::with_current_user_process_state_mut(|_, _, st| {
-        st.win32_objects()
-            .mutants
-            .iter()
-            .find(|m| m.handle == handle)
-            .map(|m| {
-                let current_count: i32 = if m.owner_tid.is_none() {
-                    1
-                } else {
-                    -(m.recursion_count as i32)
-                };
-                let owned_by_caller = (m.owner_tid == Some(cur_tid)) as u8;
-                let abandoned = m.abandoned as u8;
-                (current_count, owned_by_caller, abandoned)
-            })
-    })
-    .flatten();
-    let Some((count, owned, abandoned)) = state else {
-        return STATUS_INVALID_HANDLE;
-    };
-    let mut raw = [0_u8; 8];
-    raw[0..4].copy_from_slice(&count.to_le_bytes());
-    raw[4] = owned;
-    raw[5] = abandoned;
-    if usermem::write_current_user_bytes(buf_ptr, &raw).is_err() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    STATUS_SUCCESS
-}
-
-pub(super) fn nt_create_or_open_semaphore(frame: &SyscallFrame, is_create: bool) -> u64 {
-    let (handle_ptr, _access, oa_ptr, initial_count) =
-        (frame.r10, frame.rdx, frame.r8, frame.r9 as i32);
-    if handle_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let max_count = if is_create {
-        read_stack_arg(frame, 4).unwrap_or(0) as i32
-    } else {
-        1
-    };
-    if is_create && (max_count <= 0 || initial_count < 0 || initial_count > max_count) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let name = if oa_ptr != 0 {
-        read_object_attributes_unicode(oa_ptr)
-            .ok()
-            .map(|(_, s)| normalize_sync_name(&s))
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-
-    let count;
-    let max_c;
-    if is_create {
-        count = initial_count;
-        max_c = max_count;
-        if let Some(ref key) = name {
-            let mut named = WIN32_NAMED_SYNC.lock();
-            if let Some(existing) = named.iter().find(|e| e.name == *key) {
-                match existing.kind {
-                    NamedSyncKind::Semaphore { count: c, max_count: mc } => {
-                        drop(named);
-                        return install_semaphore_handle(handle_ptr, c, mc, Some(key.clone()));
-                    }
-                    _ => return STATUS_INVALID_HANDLE,
-                }
-            }
-            named.push(NamedSyncEntry {
-                name: key.clone(),
-                kind: NamedSyncKind::Semaphore { count, max_count: max_c },
-            });
-        }
-    } else {
-        let Some(ref key) = name else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        };
-        let named = WIN32_NAMED_SYNC.lock();
-        let Some(existing) = named.iter().find(|e| e.name == *key) else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        };
-        match existing.kind {
-            NamedSyncKind::Semaphore { count: c, max_count: mc } => {
-                count = c;
-                max_c = mc;
-            }
-            _ => return STATUS_OBJECT_NAME_NOT_FOUND,
-        }
-    }
-
-    install_semaphore_handle(handle_ptr, count, max_c, name)
-}
-
-fn install_semaphore_handle(
-    handle_ptr: u64,
-    count: i32,
-    max_count: i32,
-    name: Option<String>,
-) -> u64 {
-    let handle = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let objs = st.win32_objects_mut();
-        let h = WIN32_SEMAPHORE_HANDLE_BASE + objs.next_semaphore_seq + 1;
-        objs.next_semaphore_seq += 1;
-        objs.semaphores.push(Win32SemaphoreObject {
-            handle: h,
-            count,
-            max_count,
-            name,
-        });
-        h
-    });
-    match handle {
-        Some(h) => write_user_u64(handle_ptr, h),
-        None => STATUS_NO_MEMORY,
-    }
-}
-
-pub(super) fn nt_release_semaphore(handle: u64, release_count: i32, prev_count_ptr: u64) -> u64 {
-    if release_count <= 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let pid = multitask::current_user_process_id().unwrap_or(0);
-    let outcome = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let sem = st
-            .win32_objects_mut()
-            .semaphores
-            .iter_mut()
-            .find(|s| s.handle == handle)?;
-        let Some(next) = sem.count.checked_add(release_count) else {
-            return Some(Err(STATUS_SEMAPHORE_LIMIT_EXCEEDED));
-        };
-        if next > sem.max_count {
-            return Some(Err(STATUS_SEMAPHORE_LIMIT_EXCEEDED));
-        }
-        let prev = sem.count;
-        sem.count = next;
-        Some(Ok(prev))
-    })
-    .flatten();
-    match outcome {
-        None => return STATUS_INVALID_HANDLE,
-        Some(Err(status)) => return status,
-        Some(Ok(prev)) => {
-            let wakes = collect_waiters_matching(
-                |w| {
-                    w.targets[..w.count].iter().any(|t| {
-                        matches!(*t, WaitTarget::Handle { pid: wp, handle: wh } if wp == pid && wh == handle)
-                    })
-                },
-                release_count as usize,
-            );
-            wake_tasks(&wakes);
-            if prev_count_ptr != 0 {
-                return write_user_u32_checked(prev_count_ptr, prev as u32);
-            }
-        }
-    }
-    STATUS_SUCCESS
-}
-
-pub(super) fn nt_query_semaphore(frame: &SyscallFrame) -> u64 {
-    let (handle, info_class, buf_ptr, len) =
-        (frame.r10, frame.rdx, frame.r8, (frame.r9 as u32) as u64);
-    if info_class != 0 {
-        return STATUS_INVALID_INFO_CLASS;
-    }
-    if len < 8 || buf_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let state = multitask::with_current_user_process_state_mut(|_, _, st| {
-        st.win32_objects()
-            .semaphores
-            .iter()
-            .find(|s| s.handle == handle)
-            .map(|s| (s.count, s.max_count))
-    })
-    .flatten();
-    let Some((count, max_count)) = state else {
-        return STATUS_INVALID_HANDLE;
-    };
-    let mut raw = [0_u8; 8];
-    raw[0..4].copy_from_slice(&count.to_le_bytes());
-    raw[4..8].copy_from_slice(&max_count.to_le_bytes());
-    if usermem::write_current_user_bytes(buf_ptr, &raw).is_err() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    STATUS_SUCCESS
 }
 
 pub(super) fn nt_wait_for_single_object(handle: u64, timeout_ptr: u64) -> u64 {
@@ -828,44 +312,70 @@ pub(super) fn nt_wait_for_multiple_objects(
     wait_handles_blocking(&handles[..count], wait_all, timeout_ptr)
 }
 
-fn try_satisfy_wait(
-    objs: &mut Win32ProcessObjects,
-    cur_tid: u64,
-    handles: &[u64],
-    wait_all: bool,
-) -> Result<Option<u64>, u64> {
+/// Completes the wait if it can, consuming every acquired object. All sync
+/// objects are examined and consumed under the sync lock, so a `WaitAll` is one
+/// step even when its objects belong to different processes.
+fn satisfy_locked(probes: &[Option<Probe<'_>>], cur_tid: u64, wait_all: bool) -> Option<u64> {
+    let probes = || probes.iter().flatten();
     if wait_all {
-        let mut all_ready = true;
-        for &h in handles {
-            if !handle_is_signaled(objs, cur_tid, h)? {
-                all_ready = false;
-                break;
-            }
+        if !probes().all(|probe| probe.signaled(cur_tid)) {
+            return None;
         }
-        if !all_ready {
-            return Ok(None);
-        }
-        let mut abandoned = false;
-        for &h in handles {
-            abandoned |= acquire_signaled_handle(objs, cur_tid, h);
-        }
-        return Ok(Some(if abandoned {
+        let abandoned = probes().fold(false, |abandoned, probe| probe.acquire(cur_tid) | abandoned);
+        return Some(if abandoned {
             STATUS_ABANDONED_WAIT_0
         } else {
             STATUS_WAIT_0
-        }));
+        });
     }
+    let (index, probe) = probes()
+        .enumerate()
+        .find(|(_, probe)| probe.signaled(cur_tid))?;
+    let base = if probe.acquire(cur_tid) {
+        STATUS_ABANDONED_WAIT_0
+    } else {
+        STATUS_WAIT_0
+    };
+    Some(base + index as u64)
+}
 
-    for (idx, &h) in handles.iter().enumerate() {
-        if handle_is_signaled(objs, cur_tid, h)? {
-            let abandoned = acquire_signaled_handle(objs, cur_tid, h);
-            let base = if abandoned {
-                STATUS_ABANDONED_WAIT_0
-            } else {
-                STATUS_WAIT_0
-            };
-            return Ok(Some(base + idx as u64));
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WaitMode {
+    /// Complete now or report `None`.
+    Poll,
+    /// Complete now or leave the caller registered as a waiter, atomically.
+    Block,
+}
+
+fn wait_attempt(
+    objs: &Win32ProcessObjects,
+    pid: u64,
+    cur_tid: u64,
+    handles: &[u64],
+    wait_all: bool,
+    mode: WaitMode,
+) -> Result<Option<u64>, u64> {
+    let mut probes: [Option<Probe<'_>>; MAX_WAIT_OBJECTS] = [const { None }; MAX_WAIT_OBJECTS];
+    for (slot, &handle) in probes.iter_mut().zip(handles) {
+        *slot = Some(probe(objs, handle)?);
+    }
+    let mut waiter = SyncWaiter {
+        task_id: cur_tid,
+        count: handles.len(),
+        targets: [WaitTarget::None; MAX_WAIT_OBJECTS],
+        completed: false,
+    };
+    if mode == WaitMode::Block {
+        for (target, &handle) in waiter.targets.iter_mut().zip(handles) {
+            *target = target_for_handle(objs, pid, handle)?;
         }
+    }
+    let mut table = WIN32_SYNC_WAITERS.lock();
+    if let Some(status) = satisfy_locked(&probes[..handles.len()], cur_tid, wait_all) {
+        return Ok(Some(status));
+    }
+    if mode == WaitMode::Block && !register_locked(&mut table, waiter) {
+        return Err(STATUS_NO_MEMORY);
     }
     Ok(None)
 }
@@ -894,28 +404,13 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
             multitask::cond_resched();
         }
 
+        let zero_timeout = matches!(deadline, Some((_, true)));
+        let mode = if zero_timeout { WaitMode::Poll } else { WaitMode::Block };
         let reg_outcome: Result<Option<u64>, u64> = multitask::with_current_user_process_state_mut(
-            |_, _, st| {
-                let objs = st.win32_objects_mut();
-                if let Some(status) = try_satisfy_wait(objs, cur_tid, handles, wait_all)? {
-                    return Ok(Some(status));
-                }
-                if matches!(deadline, Some((_, true))) {
-                    return Err(STATUS_TIMEOUT);
-                }
-                let mut waiter = SyncWaiter {
-                    task_id: cur_tid,
-                    count: handles.len(),
-                    targets: [WaitTarget::None; MAX_WAIT_OBJECTS],
-                    completed: false,
-                };
-                for (i, &h) in handles.iter().enumerate() {
-                    waiter.targets[i] = target_for_handle(objs, pid, h)?;
-                }
-                if !register_sync_waiter(waiter) {
-                    return Err(STATUS_NO_MEMORY);
-                }
-                Ok(None)
+            |_, _, st| match wait_attempt(st.win32_objects(), pid, cur_tid, handles, wait_all, mode)
+            {
+                Ok(None) if zero_timeout => Err(STATUS_TIMEOUT),
+                other => other,
             },
         )
         .unwrap_or(Err(STATUS_INVALID_HANDLE));
@@ -959,7 +454,7 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
         {
             // One final check in case the object became signaled just as the deadline fired.
             let final_check = multitask::with_current_user_process_state_mut(|_, _, st| {
-                try_satisfy_wait(st.win32_objects_mut(), cur_tid, handles, wait_all)
+                wait_attempt(st.win32_objects(), pid, cur_tid, handles, wait_all, WaitMode::Poll)
             })
             .unwrap_or(Ok(None));
             if let Ok(Some(status)) = final_check {
@@ -985,21 +480,48 @@ fn take_thread_alert(tid: u64) -> bool {
 }
 
 fn set_thread_alert(tid: u64) {
+    if try_set_thread_alert(tid) {
+        return;
+    }
+    // A thread that exits (or is killed) never clears its flag, so the fixed
+    // table would fill with dead tids and silently drop later alerts. Reclaim
+    // entries of threads that no longer exist, then retry once. Liveness is
+    // queried with the table lock released.
+    let mut tids = [0_u64; ALERT_SLOTS_CAPACITY];
+    for (copy, slot) in tids.iter_mut().zip(WIN32_THREAD_ALERTS.lock().iter()) {
+        *copy = slot.as_ref().map_or(0, |entry| entry.tid);
+    }
+    for dead in tids
+        .into_iter()
+        .filter(|&t| t != 0 && !multitask::is_user_task_alive(t))
+    {
+        let mut alerts = WIN32_THREAD_ALERTS.lock();
+        for slot in alerts.iter_mut() {
+            if slot.as_ref().is_some_and(|entry| entry.tid == dead) {
+                *slot = None;
+            }
+        }
+    }
+    let _ = try_set_thread_alert(tid);
+}
+
+fn try_set_thread_alert(tid: u64) -> bool {
     let mut alerts = WIN32_THREAD_ALERTS.lock();
     for slot in alerts.iter_mut() {
         if let Some(entry) = slot.as_mut()
             && entry.tid == tid
         {
             entry.alerted = true;
-            return;
+            return true;
         }
     }
     for slot in alerts.iter_mut() {
         if slot.is_none() {
             *slot = Some(ThreadAlertFlag { tid, alerted: true });
-            return;
+            return true;
         }
     }
+    false
 }
 
 pub(super) fn nt_alert_thread_by_thread_id(tid: u64) -> u64 {
@@ -1210,51 +732,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_handle_satisfaction_tracks_event_mutant_and_semaphore() {
-        let mut objs = Win32ProcessObjects::default();
-        objs.events.push(Win32EventObject {
-            handle: WIN32_EVENT_HANDLE_BASE + 1,
-            signaled: true,
-            manual_reset: false,
-            name: None,
-        });
-        objs.mutants.push(Win32MutantObject {
-            handle: WIN32_MUTANT_HANDLE_BASE + 1,
-            owner_tid: None,
-            recursion_count: 0,
-            abandoned: false,
-            name: None,
-        });
-        objs.semaphores.push(Win32SemaphoreObject {
-            handle: WIN32_SEMAPHORE_HANDLE_BASE + 1,
-            count: 2,
-            max_count: 2,
-            name: None,
-        });
+    fn thread_alerts_of_dead_threads_never_exhaust_the_table() {
+        const DEAD_BASE: u64 = 0x7e57_0000_0000;
+        {
+            let mut alerts = WIN32_THREAD_ALERTS.lock();
+            for (index, slot) in alerts.iter_mut().enumerate() {
+                *slot = Some(ThreadAlertFlag { tid: DEAD_BASE + index as u64, alerted: true });
+            }
+        }
+        let fresh = DEAD_BASE + 0xffff;
+        set_thread_alert(fresh);
+        assert!(take_thread_alert(fresh), "a full table of dead tids must not drop a new alert");
+        let mut alerts = WIN32_THREAD_ALERTS.lock();
+        alerts.iter_mut().for_each(|slot| *slot = None);
+    }
 
-        let handles = [
+    fn sync_handle(objs: &mut Win32ProcessObjects, handle: u64, object: Arc<Win32SyncObject>) {
+        objs.sync.push(Win32SyncHandle { handle, object });
+    }
+
+    fn attempt(objs: &Win32ProcessObjects, tid: u64, handles: &[u64], all: bool) -> Result<Option<u64>, u64> {
+        wait_attempt(objs, 1, tid, handles, all, WaitMode::Poll)
+    }
+
+    #[test]
+    fn wait_satisfaction_tracks_event_mutant_and_semaphore() {
+        let mut objs = Win32ProcessObjects::default();
+        let (event, mutant, semaphore) = (
             WIN32_EVENT_HANDLE_BASE + 1,
             WIN32_MUTANT_HANDLE_BASE + 1,
             WIN32_SEMAPHORE_HANDLE_BASE + 1,
-        ];
-        assert_eq!(try_satisfy_wait(&mut objs, 42, &handles, true), Ok(Some(STATUS_WAIT_0)));
-        assert!(!objs.events[0].signaled);
-        assert_eq!(objs.mutants[0].owner_tid, Some(42));
-        assert_eq!(objs.mutants[0].recursion_count, 1);
-        assert_eq!(objs.semaphores[0].count, 1);
+        );
+        sync_handle(&mut objs, event, Win32SyncObject::event(None, false, true));
+        sync_handle(&mut objs, mutant, Win32SyncObject::mutant(None, None));
+        sync_handle(&mut objs, semaphore, Win32SyncObject::semaphore(None, 2, 2));
+        let handles = [event, mutant, semaphore];
 
-        // WaitAll must now fail because auto-reset event was consumed.
-        assert_eq!(try_satisfy_wait(&mut objs, 42, &handles, true), Ok(None));
-        // Another thread cannot take mutant held by tid 42.
+        assert_eq!(attempt(&objs, 42, &handles, true), Ok(Some(STATUS_WAIT_0)));
+        // WaitAll must now fail because the auto-reset event was consumed,
+        // and the failed attempt must not have consumed anything else.
+        assert_eq!(attempt(&objs, 42, &handles, true), Ok(None));
+        let Win32SyncBody::Semaphore { count, .. } = objs.sync[2].object.body() else { panic!() };
+        assert_eq!(count.load(core::sync::atomic::Ordering::Relaxed), 1);
+        // Another thread cannot take the mutant held by tid 42; tid 42 can.
+        assert_eq!(attempt(&objs, 99, &[mutant], false), Ok(None));
+        assert_eq!(attempt(&objs, 42, &[mutant], false), Ok(Some(STATUS_WAIT_0)));
+        let Win32SyncBody::Mutant { recursion, .. } = objs.sync[1].object.body() else { panic!() };
+        assert_eq!(recursion.load(core::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(attempt(&objs, 42, &[0xdead_beef], false), Err(STATUS_INVALID_HANDLE));
+    }
+
+    #[test]
+    fn a_duplicate_handle_waits_on_the_state_of_the_original() {
+        let mut objs = Win32ProcessObjects::default();
+        let first = WIN32_EVENT_HANDLE_BASE + 1;
+        sync_handle(&mut objs, first, Win32SyncObject::event(None, true, false));
+        let second = duplicate_sync_handle(&mut objs, first).unwrap();
+        assert_eq!(attempt(&objs, 1, &[second], false), Ok(None));
+        let Win32SyncBody::Event { signaled, .. } = objs.sync[0].object.body() else { panic!() };
+        signaled.store(true, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(attempt(&objs, 1, &[second], false), Ok(Some(STATUS_WAIT_0)));
         assert_eq!(
-            try_satisfy_wait(&mut objs, 99, &[WIN32_MUTANT_HANDLE_BASE + 1], false),
-            Ok(None)
+            target_for_handle(&objs, 1, first),
+            target_for_handle(&objs, 1, second),
+            "both handles name one wait target, so one signal wakes either"
         );
-        // Same thread acquires mutant recursively.
-        assert_eq!(
-            try_satisfy_wait(&mut objs, 42, &[WIN32_MUTANT_HANDLE_BASE + 1], false),
-            Ok(Some(STATUS_WAIT_0))
-        );
-        assert_eq!(objs.mutants[0].recursion_count, 2);
     }
 }

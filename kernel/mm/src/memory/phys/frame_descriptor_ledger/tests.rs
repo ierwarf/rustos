@@ -1540,3 +1540,37 @@ fn high_fanout_shared_mapping_avl_supports_add_find_rekey_cancel_and_remove_in_l
         ledger.unregister_root(root);
     }
 }
+
+/// A free-list pop that races another CPU's pop-and-reuse of the same node
+/// reads that node's AVL links as its `next`. Those links are wider than a
+/// node id, and the pool is never empty here (each thread holds one record out
+/// of many), so every claim must succeed: a spurious `None` surfaced as `EFAULT`
+/// from `mmap` and killed services during parallel library mapping.
+#[test]
+fn claiming_a_mapping_record_survives_a_racing_pop_and_reuse() {
+    use std::sync::Barrier;
+    let threads = 4_usize;
+    let (ledger, _records, _mappings) = ledger_with_frames(64);
+    let barrier = Barrier::new(threads);
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (ledger, barrier) = (&ledger, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..200_000_u64 {
+                    let va = PAGE_SIZE * (1 + t as u64);
+                    let id = ledger
+                        .claim_mapping(PAGE_SIZE, va + i % 8 * PAGE_SIZE)
+                        .expect("pool holds free records, so a claim cannot fail");
+                    // In-use nodes carry AVL child links in `next`.
+                    ledger
+                        .mapping(id)
+                        .unwrap()
+                        .next
+                        .store(pack_mapping_links(id, id), Ordering::Relaxed);
+                    ledger.release_mapping_record(id);
+                }
+            });
+        }
+    });
+}

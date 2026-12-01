@@ -143,6 +143,7 @@ fn finish_linux_process_termination(process_id: u64, wait_status: i32) {
     release_all_service_handle_refs(process_id);
     ipc_ops::cleanup_service_endpoints_for_process(process_id);
     cleanup_proc_broker_state_for_process(process_id);
+    crate::user::syscall::windows::forget_process(process_id);
     let parent = multitask::parent_process_id_of(process_id).unwrap_or(0);
     // Queue the lifecycle EXIT before the zombie becomes visible to `wait4`:
     // service policy (vfsd advisory locks) must observe the exit no later than

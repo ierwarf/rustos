@@ -26,6 +26,7 @@ use x86_64::structures::paging::PageTableFlags;
 
 use crate::memory::paging::{self, AddressSpaceError, ProcessAddressSpace};
 use crate::user::handles::{HandleTable, KernelHandle};
+pub use crate::user::win32_sync::{Win32SyncBody, Win32SyncHandle, Win32SyncObject};
 use crate::user::linux::{
     LinuxMemoryMapState, LinuxProcessState, LinuxRuntimeProfile, LinuxSigAction, MAX_SIGNAL_NUMBER,
     SIG_IGN,
@@ -485,31 +486,6 @@ pub struct Win32SectionObject {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Win32EventObject {
-    pub handle: u64,
-    pub signaled: bool,
-    pub manual_reset: bool,
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Win32MutantObject {
-    pub handle: u64,
-    pub owner_tid: Option<u64>,
-    pub recursion_count: u32,
-    pub abandoned: bool,
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Win32SemaphoreObject {
-    pub handle: u64,
-    pub count: i32,
-    pub max_count: i32,
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Win32ThreadHandleObject {
     pub handle: u64,
     pub tid: u64,
@@ -602,9 +578,8 @@ pub struct Win32ProcessObjects {
     pub next_afd_seq: u64,
     pub next_nsi_seq: u64,
     pub sections: Vec<Win32SectionObject>,
-    pub events: Vec<Win32EventObject>,
-    pub mutants: Vec<Win32MutantObject>,
-    pub semaphores: Vec<Win32SemaphoreObject>,
+    /// Event, mutant and semaphore handles; the handle range selects the kind.
+    pub sync: Vec<Win32SyncHandle>,
     pub threads: Vec<Win32ThreadHandleObject>,
     pub processes: Vec<Win32ProcessHandleObject>,
     pub keys: Vec<Win32KeyHandleObject>,

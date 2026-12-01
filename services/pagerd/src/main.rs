@@ -688,16 +688,26 @@ mod warm_worker {
         }
         let mut subscribed = false;
         let mut subscribe_reported = false;
+        let mut rearm_at_ns = 0_u64;
         loop {
             let sampled = (KernelReclaim).pressure();
-            // Armed from the first sample (it carries the reserve) and again on
-            // every backstop wake; the kernel replaces an earlier registration.
-            // Arming latches the endpoint, so the wait below returns and the next
-            // iteration samples whatever changed meanwhile.
-            let armable = sampled.as_ref().ok().filter(|sample| sample.high_water() != 0);
+            // Armed from the first sample (it carries the reserve) and again once
+            // per backstop interval; the kernel replaces an earlier registration.
+            // Arming latches the endpoint (it is the ownership probe), so arming
+            // on every turn made the wait below return at once and turned this
+            // thread into a permanent busy loop.
+            let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
+            let armable = sampled
+                .as_ref()
+                .ok()
+                .filter(|sample| sample.high_water() != 0)
+                .filter(|_| !subscribed || now_ns >= rearm_at_ns);
             if let (Some(sample), Some(wake)) = (armable, wake.as_ref()) {
                 match pager_rendezvous::library_pressure_subscribe(wake.endpoint(), sample.high_water()) {
-                    Ok(()) => subscribed = true,
+                    Ok(()) => {
+                        subscribed = true;
+                        rearm_at_ns = now_ns.saturating_add(RECLAIM_BACKSTOP_MS * 1_000_000);
+                    }
                     Err(errno) => {
                         subscribed = false;
                         if !core::mem::replace(&mut subscribe_reported, true) {

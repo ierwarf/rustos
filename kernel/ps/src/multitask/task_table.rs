@@ -546,16 +546,24 @@ pub(in crate::multitask) fn claim_dynamic_slot() -> Option<usize> {
         set_slot_active(idx, true);
         return Some(idx);
     }
-    // ORDERING: AcqRel uniquely reserves the next monotonic dynamic slot index.
-    let slot = NEXT_FRESH_SLOT
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            usize::try_from(cur)
-                .ok()
-                .filter(|&n| n < MAX_TASK_SLOTS)
-                .map(|_| cur + 1)
-        })
-        .ok()? as usize;
-    ensure_slot(slot)?;
+    // Materialize the candidate slot before reserving its index. The index is
+    // monotonic and never returned, so reserving first would burn one slot of
+    // the fixed table per failed `Task` allocation; repeated heap exhaustion
+    // would then shrink the table permanently. `ensure_slot` is idempotent, so
+    // a racing claimant that wins the index simply finds the slot built.
+    let slot = loop {
+        // ORDERING: Acquire pairs with the AcqRel index reservation below.
+        let cur = NEXT_FRESH_SLOT.load(Ordering::Acquire);
+        let candidate = usize::try_from(cur).ok().filter(|&n| n < MAX_TASK_SLOTS)?;
+        ensure_slot(candidate)?;
+        // ORDERING: AcqRel uniquely reserves the next monotonic dynamic slot index.
+        if NEXT_FRESH_SLOT
+            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break candidate;
+        }
+    };
     set_slot_active(slot, true);
     Some(slot)
 }

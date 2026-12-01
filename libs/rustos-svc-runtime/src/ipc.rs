@@ -642,6 +642,7 @@ pub fn debug_bytes(bytes: &[u8]) {
                         syscall0(crate::syscall::SYS_SCHED_YIELD);
                     }
                 } else {
+                    // timing(backoff): the serial debug sink is full; the retry budget bounds the wait.
                     crate::syscall::sleep_millis(1);
                 }
             }
