@@ -29,10 +29,11 @@ use x86_64::instructions::interrupts;
 use x86_64::registers::model_specific::Msr;
 
 use super::acpi::MAX_SUPPORTED_CPUS;
+pub use super::msi_vector_pool::{
+    CommittedMsiVector, MSI_VECTOR_FIRST, MSI_VECTOR_LAST, MsiHandler, MsiVectorLease,
+    MsiVectorPool,
+};
 
-pub const MSI_VECTOR_FIRST: u8 = 0x40;
-pub const MSI_VECTOR_LAST: u8 = 0xdf;
-const MSI_VECTOR_COUNT: usize = (MSI_VECTOR_LAST - MSI_VECTOR_FIRST + 1) as usize;
 const IA32_APIC_BASE: u32 = 0x1b;
 // IA32_APIC_BASE[51:12]; the base may legally sit above 4 GiB.
 const APIC_BASE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -84,8 +85,6 @@ const CPUID_VENDOR_AMD: [u32; 3] = [0x6874_7541, 0x6974_6e65, 0x444d_4163];
 const CPUID_VENDOR_HYGON: [u32; 3] = [0x6f72_7948, 0x6e65_6748, 0x3638_6f6e];
 const SIPI_SETTLE_NS: u64 = 200_000;
 const ICR_DELIVERY_TIMEOUT_NS: u64 = 100_000_000;
-
-pub type MsiHandler = fn(u8);
 
 /// Whether this CPU needs the legacy 10 ms wait between INIT de-assert and the
 /// first SIPI.
@@ -147,22 +146,9 @@ pub struct MsiMessage {
     pub data: u32,
 }
 
-static HANDLERS: [AtomicUsize; MSI_VECTOR_COUNT] =
-    [const { AtomicUsize::new(0) }; MSI_VECTOR_COUNT];
-static ALLOCATED: [AtomicBool; MSI_VECTOR_COUNT] =
-    [const { AtomicBool::new(false) }; MSI_VECTOR_COUNT];
-/// Handler invocations currently executing (or about to load the handler) per
-/// vector. `release_vector_handler` waits for this to drain after revoking the
-/// handler so a vector is never reusable while a prior-generation `dispatch`
-/// on another CPU can still run the old handler.
-static IN_FLIGHT: [AtomicUsize; MSI_VECTOR_COUNT] =
-    [const { AtomicUsize::new(0) }; MSI_VECTOR_COUNT];
-/// Upper bound on quiesce spins. A handler is a bounded leaf callback, so a
-/// healthy drain is a few hundred cycles; exceeding this means the release is
-/// running inside that vector's own dispatch (IRQ context) or a handler is
-/// wedged, and the vector is quarantined instead of reused.
-const QUIESCE_MAX_SPINS: u32 = 1 << 22;
-static ALLOCATION_CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// The system MSI vector pool. Its claim, handler and in-flight protocol is
+/// the core-only `msi_vector_pool` file, which the ring-proof lane checks.
+static MSI_VECTORS: MsiVectorPool = MsiVectorPool::new();
 static LOCAL_APIC_BASE: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_APIC_PHYSICAL_BASE: AtomicU64 = AtomicU64::new(0);
 static LOCAL_APIC_READY: [AtomicBool; MAX_SUPPORTED_CPUS] =
@@ -228,27 +214,6 @@ pub enum StartupIpiError {
     UnsupportedDestination,
     InvalidVector,
     DeliveryTimeout,
-}
-
-/// A not-yet-published interrupt vector. Failed MSI-X setup drops the lease,
-/// clears its exact handler, and returns the slot to the bounded pool. Only a
-/// fully programmed, still-masked device may commit the reservation.
-pub struct MsiVectorLease {
-    vector: u8,
-    handler: usize,
-    committed: bool,
-}
-
-/// Revocable ownership of one published vector and its exact handler.
-///
-/// Device drivers keep this guard until every later transport publication has
-/// succeeded. Dropping it revokes handler authority and returns the bounded
-/// vector; `retain_permanent` is the final one-way commit for boot-lifetime
-/// devices.
-pub struct CommittedMsiVector {
-    vector: u8,
-    handler: usize,
-    retained: bool,
 }
 
 pub fn physical_base() -> Option<u64> {
@@ -667,76 +632,20 @@ fn busy_wait_ns(duration_ns: u64) {
     }
 }
 
-pub const fn vector_is_valid(vector: u8) -> bool {
-    vector >= MSI_VECTOR_FIRST && vector <= MSI_VECTOR_LAST
-}
-
 impl MsiVectorLease {
-    /// Reserve one vector without publishing any registration authority.
+    /// Reserve one vector from the system pool without publishing any
+    /// registration authority.
     pub fn allocate() -> Option<Self> {
-        // ORDERING: AcqRel on the scan cursor is only a start-index spread hint; slot
-        // ownership is decided by the per-slot CAS below, so no data depends on it.
-        let start = ALLOCATION_CURSOR.fetch_add(1, Ordering::AcqRel) % MSI_VECTOR_COUNT;
-        for offset in 0..MSI_VECTOR_COUNT {
-            let index = (start + offset) % MSI_VECTOR_COUNT;
-            if ALLOCATED[index]
-                // ORDERING: AcqRel CAS claims the slot exclusively (one winner per vector);
-                // Acquire pairs with `release_vector_handler`'s Release store so the previous
-                // owner's revoked handler and drained dispatch are visible before reuse.
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(Self {
-                    vector: MSI_VECTOR_FIRST + index as u8,
-                    handler: 0,
-                    committed: false,
-                });
-            }
-        }
-        None
-    }
-
-    pub const fn vector(&self) -> u8 {
-        self.vector
-    }
-
-    /// Bind exactly one leaf handler to this unpublished lease.
-    pub fn register_handler(&mut self, handler: MsiHandler) -> bool {
-        if self.handler != 0 {
-            return false;
-        }
-        let Some(index) = vector_index(self.vector) else {
-            return false;
-        };
-        // ORDERING: Acquire pairs with the AcqRel claim CAS in `allocate`; the lease
-        // may register only against a slot that is really reserved.
-        if !vector_has_registration_authority(self.vector, ALLOCATED[index].load(Ordering::Acquire))
-        {
-            return false;
-        }
-        let raw = handler as usize;
-        if HANDLERS[index]
-            // ORDERING: AcqRel CAS installs the handler word 0 -> raw exactly once; the
-            // SeqCst load in `dispatch` observes it, and a failed CAS means another owner.
-            .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
-        self.handler = raw;
-        true
+        Self::allocate_from(&MSI_VECTORS)
     }
 
     /// Return the exact xAPIC MSI tuple only for this lease's live handler.
     pub fn message(&self) -> Option<MsiMessage> {
-        let index = vector_index(self.vector)?;
-        if self.handler == 0
+        if !self.is_live()
             || !LOCAL_APIC_READY[nucleus_core::util::lockdep::current_cpu_index()]
                 // ORDERING: Acquire loads pair with the AcqRel handler CAS and the claim CAS,
                 // so the message is returned only for this lease's live handler and slot.
                 .load(Ordering::Acquire)
-            || !ALLOCATED[index].load(Ordering::Acquire)
-            || HANDLERS[index].load(Ordering::Acquire) != self.handler
         {
             return None;
         }
@@ -744,126 +653,22 @@ impl MsiVectorLease {
         let apic_id = (leaf1.ebx >> 24) as u64;
         Some(MsiMessage {
             address: 0xfee0_0000 | (apic_id << 12),
-            data: u32::from(self.vector),
+            data: u32::from(self.vector()),
         })
     }
-
-    /// Transfer the reservation into revocable committed ownership.
-    pub fn commit(mut self) -> CommittedMsiVector {
-        self.committed = true;
-        CommittedMsiVector {
-            vector: self.vector,
-            handler: self.handler,
-            retained: false,
-        }
-    }
-}
-
-impl CommittedMsiVector {
-    pub const fn vector(&self) -> u8 {
-        self.vector
-    }
-
-    /// Permanently retain the vector only after the complete device and
-    /// transport transaction is externally visible and cannot fail.
-    pub fn retain_permanent(mut self) -> u8 {
-        self.retained = true;
-        self.vector
-    }
-}
-
-impl Drop for CommittedMsiVector {
-    fn drop(&mut self) {
-        if !self.retained {
-            release_vector_handler(self.vector, self.handler);
-        }
-    }
-}
-
-impl Drop for MsiVectorLease {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        release_vector_handler(self.vector, self.handler);
-    }
-}
-
-/// Revoke `handler` from `vector` and return the slot for reuse only after any
-/// in-flight `dispatch` of the prior generation has drained.
-///
-/// Must not be called from within a handler for the same vector (IRQ context on
-/// the dispatching CPU): that dispatch can never drain, so the bounded wait
-/// expires and the vector is quarantined (stays `ALLOCATED`, handler already
-/// revoked) rather than risking reuse. This fails closed and never deadlocks.
-fn release_vector_handler(vector: u8, handler: usize) {
-    let Some(index) = vector_index(vector) else {
-        return;
-    };
-    // ORDERING: SeqCst pairs with the SeqCst in-flight increment in `dispatch`
-    // (store/load Dekker pattern): either dispatch observes the revoked handler
-    // or this release observes the in-flight count.
-    let handler_released = if handler == 0 {
-        HANDLERS[index].load(Ordering::SeqCst) == 0
-    } else {
-        // ORDERING: SeqCst revoke, see the Dekker pairing above.
-        HANDLERS[index]
-            .compare_exchange(handler, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    };
-    if handler_released && quiesce_in_flight(index, QUIESCE_MAX_SPINS) {
-        // ORDERING: release makes handler revocation and the drained dispatch
-        // visible before another allocator may successfully reserve this vector.
-        ALLOCATED[index].store(false, Ordering::Release);
-    }
-}
-
-/// Spin until no dispatch is in flight on `index`; false when `max_spins`
-/// expires first.
-fn quiesce_in_flight(index: usize, max_spins: u32) -> bool {
-    for _ in 0..max_spins {
-        // ORDERING: SeqCst (>= Acquire) observes the dispatch's Release decrement so the
-        // old handler's effects happen-before vector reuse.
-        if IN_FLIGHT[index].load(Ordering::SeqCst) == 0 {
-            return true;
-        }
-        spin_loop();
-    }
-    // ORDERING: final SeqCst re-check after the last spin, same pairing as above.
-    IN_FLIGHT[index].load(Ordering::SeqCst) == 0
 }
 
 /// Called only from the generic MSI IDT entries. The callback must only set a
 /// lock-free pending flag or acknowledge a bounded device register; policy and
 /// buffer work run later in the owning service/broker turn.
 pub fn dispatch(vector: u8) {
-    if let Some(index) = vector_index(vector) {
-        // ORDERING: SeqCst increment is published before the handler load; pairs
-        // with the SeqCst revoke + in-flight check in `release_vector_handler`.
-        IN_FLIGHT[index].fetch_add(1, Ordering::SeqCst);
-        let raw = HANDLERS[index].load(Ordering::SeqCst);
-        if raw != 0 {
-            // SAFETY: non-zero HANDLERS words are only ever stored by
-            // `register_handler` from a valid `MsiHandler` fn pointer.
-            let handler: MsiHandler = unsafe { core::mem::transmute(raw) };
-            handler(vector);
-        }
-        // ORDERING: Release orders the handler's effects before the releaser
-        // can observe the drained count and recycle the vector.
-        IN_FLIGHT[index].fetch_sub(1, Ordering::Release);
-    }
+    MSI_VECTORS.dispatch(vector, |raw| {
+        // SAFETY: non-zero handler words are only ever stored by
+        // `MsiVectorPool::install_handler` from a valid `MsiHandler` fn pointer.
+        let handler: MsiHandler = unsafe { core::mem::transmute(raw) };
+        handler(vector);
+    });
     end_of_interrupt();
-}
-
-fn vector_index(vector: u8) -> Option<usize> {
-    if !vector_is_valid(vector) {
-        return None;
-    }
-    Some((vector - MSI_VECTOR_FIRST) as usize)
-}
-
-const fn vector_has_registration_authority(vector: u8, allocated: bool) -> bool {
-    vector_is_valid(vector) && allocated
 }
 
 pub fn local_apic_eoi() {
@@ -945,119 +750,11 @@ mod tests {
         assert_eq!(cpuid_display_family(0x00a0_0f00), 0xf + 0xa);
     }
 
-    use core::sync::atomic::Ordering;
-
     use super::{
-        ALLOCATED, APIC_DELIVERY_MODE_FIXED, APIC_DELIVERY_MODE_INIT, APIC_DELIVERY_MODE_STARTUP,
-        APIC_ICR_LEVEL_ASSERT, APIC_ICR_TRIGGER_LEVEL, HANDLERS, IN_FLIGHT, MSI_VECTOR_FIRST,
-        MSI_VECTOR_LAST, MsiVectorLease, release_vector_handler, fixed_icr_words, startup_icr_words, vector_has_registration_authority,
-        vector_index, vector_is_valid,
+        APIC_DELIVERY_MODE_FIXED, APIC_DELIVERY_MODE_INIT, APIC_DELIVERY_MODE_STARTUP,
+        APIC_ICR_LEVEL_ASSERT, APIC_ICR_TRIGGER_LEVEL, MSI_VECTOR_FIRST, fixed_icr_words,
+        startup_icr_words,
     };
-
-    #[test]
-    fn msi_vector_pool_excludes_exceptions_pic_and_spurious_vectors() {
-        assert!(!vector_is_valid(0x1f));
-        assert_eq!(vector_index(0x1f), None);
-        assert!(vector_is_valid(MSI_VECTOR_FIRST));
-        assert!(vector_is_valid(MSI_VECTOR_LAST));
-        assert!(!vector_is_valid(0xe0));
-        assert_eq!(vector_index(0xe0), None);
-    }
-
-    #[test]
-    fn unallocated_vector_has_no_registration_authority() {
-        assert!(!vector_has_registration_authority(MSI_VECTOR_FIRST, false));
-        assert!(vector_has_registration_authority(MSI_VECTOR_FIRST, true));
-        assert!(!vector_has_registration_authority(0x20, true));
-    }
-
-    #[test]
-    fn failed_unpublished_vector_lease_revokes_exact_handler_and_slot() {
-        fn handler(_vector: u8) {}
-
-        let mut lease = MsiVectorLease::allocate().expect("bounded test vector");
-        let index = vector_index(lease.vector()).expect("allocated vector index");
-        // ORDERING: single-threaded test read; same Acquire as production `message`.
-        assert!(ALLOCATED[index].load(Ordering::Acquire));
-        assert!(lease.register_handler(handler));
-        assert_eq!(
-            HANDLERS[index].load(Ordering::Acquire),
-            handler as *const () as usize
-        );
-
-        drop(lease);
-        // ORDERING: single-threaded test check that drop released handler and slot;
-        // Acquire matches the production observers of the Release in the release path.
-        assert_eq!(HANDLERS[index].load(Ordering::Acquire), 0);
-        assert!(!ALLOCATED[index].load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn committed_vector_remains_revocable_until_permanent_publication() {
-        fn handler(_vector: u8) {}
-
-        let mut lease = MsiVectorLease::allocate().expect("bounded test vector");
-        let index = vector_index(lease.vector()).expect("allocated vector index");
-        assert!(lease.register_handler(handler));
-        let committed = lease.commit();
-        assert_eq!(committed.vector(), MSI_VECTOR_FIRST + index as u8);
-        // ORDERING: single-threaded test read, same strength as production observers.
-        assert!(ALLOCATED[index].load(Ordering::Acquire));
-
-        drop(committed);
-        assert_eq!(HANDLERS[index].load(Ordering::Acquire), 0);
-        // ORDERING: single-threaded test check that the slot was released after drop.
-        assert!(!ALLOCATED[index].load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn release_frees_vector_only_when_no_dispatch_in_flight() {
-        fn handler(_vector: u8) {}
-        let mut lease = MsiVectorLease::allocate().expect("vector");
-        assert!(lease.register_handler(handler));
-        let index = usize::from(lease.vector() - MSI_VECTOR_FIRST);
-        assert!(super::quiesce_in_flight(index, 1));
-        drop(lease);
-        // ORDERING: test-only observation after the single-threaded release.
-        assert_eq!(IN_FLIGHT[index].load(Ordering::SeqCst), 0);
-        assert!(!ALLOCATED[index].load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn dispatch_balances_in_flight_counter() {
-        fn handler(_vector: u8) {}
-        let mut lease = MsiVectorLease::allocate().expect("vector");
-        assert!(lease.register_handler(handler));
-        let index = usize::from(lease.vector() - MSI_VECTOR_FIRST);
-        // Handler runs between the matched increment/decrement; EOI needs a
-        // live APIC so only the counter protocol is exercised here.
-        // ORDERING: test-only stand-in for the dispatch increment/decrement pair.
-        IN_FLIGHT[index].fetch_add(1, Ordering::SeqCst);
-        assert!(!super::quiesce_in_flight(index, 8));
-        IN_FLIGHT[index].fetch_sub(1, Ordering::Release);
-        assert!(super::quiesce_in_flight(index, 8));
-    }
-
-    #[test]
-    fn release_quarantines_vector_when_dispatch_never_drains() {
-        fn handler(_vector: u8) {}
-        let mut lease = MsiVectorLease::allocate().expect("vector");
-        assert!(lease.register_handler(handler));
-        let index = usize::from(lease.vector() - MSI_VECTOR_FIRST);
-        // ORDERING: test-only stand-in for a dispatch that never drains.
-        IN_FLIGHT[index].fetch_add(1, Ordering::SeqCst);
-        // Bounded wait expires: this is the release-from-own-handler case.
-        assert!(!super::quiesce_in_flight(index, 1000));
-        release_vector_handler(lease.vector(), lease.handler);
-        lease.committed = true; // avoid second release in Drop
-        // ORDERING: test-only observation after the single-threaded release.
-        assert!(ALLOCATED[index].load(Ordering::Acquire), "quarantined");
-        assert_eq!(HANDLERS[index].load(Ordering::Acquire), 0);
-        // Test cleanup: drain and free the slot.
-        // ORDERING: test-only counter drain mirroring the dispatch decrement.
-        IN_FLIGHT[index].fetch_sub(1, Ordering::SeqCst);
-        ALLOCATED[index].store(false, Ordering::Release);
-    }
 
     #[test]
     fn startup_ipi_sequence_uses_exact_destination_and_vector() {

@@ -599,6 +599,7 @@ pub(super) mod admission;
 pub(in crate::multitask) mod context;
 pub(in crate::multitask) mod cpu_leases;
 pub(super) mod frame_access;
+mod frame_count;
 pub(super) mod frame_readers;
 pub(in crate::multitask::scheduler) mod reuse;
 pub(in crate::multitask) mod task_start;

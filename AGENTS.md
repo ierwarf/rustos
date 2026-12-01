@@ -112,6 +112,9 @@ the correctness of the result.
   implementations.
 - Prefer clean ownership and typed interfaces, and delete obsolete code instead
   of accumulating compatibility layers.
+- New or changed lock-free state (CAS words, atomic publication, wait/wake
+  arm/recheck) should normally come with a Loom/Shuttle proof; see
+  `docs/ai/ring-proofs.md` (When to add one). It is guidance, not a gate.
 - Update an owner contract in Markdown when behavior, interface, invariant,
   ownership or validation actually changes.
 - External research is warranted for a new subsystem architecture or an

@@ -6,68 +6,19 @@
 //! Forbidden: no global scheduler guard, live reset, generation alias or ready prefix.
 //! Evidence: bounded native authority witnesses and compiler/source routing; no target proof.
 use super::{ROOT_TASK_SLOT, runqueue};
+mod image_phase;
 mod initial_tasks;
-use core::{
-    cell::Cell,
-    marker::PhantomData,
-    sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{cell::Cell, marker::PhantomData, sync::atomic::Ordering};
+use image_phase::{BUILDING, CPU_POISON, EFFECTS, ENTERING, PUBLISHED, PUBLISHING, READY, RESERVED};
+#[cfg(test)]
+use image_phase::POISON;
 use kernel_hal::api::cpu::{self, CpuLifecycleState};
 const CAP: usize = nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
-const VACANT: u8 = 0;
-const BUILDING: u8 = 1;
-const READY: u8 = 2;
-const POISON: u8 = 3;
-const RESERVED: u8 = 1;
-const EFFECTS: u8 = 2;
-const PUBLISHING: u8 = 3;
-const PUBLISHED: u8 = 4;
-const ENTERING: u8 = 5;
-const ONLINE: u8 = 6;
-const CPU_POISON: u8 = 7;
-struct CpuCell {
-    phase: AtomicU8,
-    generation: AtomicU64,
-    slot: AtomicUsize,
-    id: AtomicU64,
-    owner: AtomicU64,
-}
-impl CpuCell {
-    const fn new() -> Self {
-        Self {
-            phase: AtomicU8::new(0),
-            generation: AtomicU64::new(0),
-            slot: AtomicUsize::new(0),
-            id: AtomicU64::new(0),
-            owner: AtomicU64::new(0),
-        }
-    }
-}
-struct ImageCell {
-    phase: AtomicU8,
-    count: AtomicUsize,
-    cpus: [CpuCell; CAP],
-}
+type ImageCell = image_phase::ImageCell<CAP>;
 impl ImageCell {
-    const fn new() -> Self {
-        Self {
-            phase: AtomicU8::new(VACANT),
-            count: AtomicUsize::new(0),
-            cpus: [const { CpuCell::new() }; CAP],
-        }
-    }
     fn claim(&self, generations: &[u64]) -> Option<ImageKey<'_>> {
-        if generations.is_empty() || generations.len() > CAP || generations.iter().any(|g| *g == 0)
-        {
+        if !self.admit_image(generations) {
             return None;
-        }
-        self.phase
-            // ORDERING: Single-winner phase admission precedes effects; successful Release carries prior tuple/image writes.
-            .compare_exchange(VACANT, BUILDING, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        self.count.store(generations.len(), Ordering::Relaxed);
-        for (cell, generation) in self.cpus.iter().zip(generations) {
-            cell.generation.store(*generation, Ordering::Relaxed);
         }
         Some(ImageKey {
             cell: self,
@@ -76,21 +27,9 @@ impl ImageCell {
         })
     }
     fn entry(&self, cpu: usize, generation: u64) -> Option<Entry<'_>> {
-        // ORDERING: Acquire observes producer admission before consuming its immutable tuple or published Current.
-        if self.phase.load(Ordering::Acquire) != READY
-            || cpu == 0
-            || cpu >= self.count.load(Ordering::Relaxed)
-        {
+        if !self.admit_entry(cpu, generation) {
             return None;
         }
-        let cell = &self.cpus[cpu];
-        if generation == 0 || cell.generation.load(Ordering::Relaxed) != generation {
-            return None;
-        }
-        cell.phase
-            // ORDERING: Single-winner phase admission precedes effects; successful Release carries prior tuple/image writes.
-            .compare_exchange(PUBLISHED, ENTERING, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
         Some(Entry {
             image: self,
             cpu,
@@ -108,35 +47,12 @@ pub(in crate::multitask) struct ImageKey<'a> {
 }
 impl<'a> ImageKey<'a> {
     fn cpu(&self, cpu: usize, id: u64) -> Option<InitialCpu<'_>> {
-        // ORDERING: Acquire observes producer admission before consuming its immutable tuple or published Current.
-        if self.cell.phase.load(Ordering::Acquire) != BUILDING
-            || cpu >= self.cell.count.load(Ordering::Relaxed)
-            || (cpu == 0 && id != 0)
-            || (cpu != 0 && id == 0)
-        {
-            return None;
-        }
         let slot = if cpu == 0 { ROOT_TASK_SLOT } else { cpu };
-        // The physical CPU ledger must not alias an already captured task UID.
-        if self.cell.cpus.iter().enumerate().any(|(other, c)| {
-            other != cpu
-                // ORDERING: Acquire observes producer admission before consuming its immutable tuple or published Current.
-                && c.phase.load(Ordering::Acquire) != 0
-                && c.id.load(Ordering::Relaxed) == id
-        }) {
-            return None;
-        }
-        let cell = &self.cell.cpus[cpu];
-        cell.phase
-            // ORDERING: Single-winner phase admission precedes effects; successful Release carries prior tuple/image writes.
-            .compare_exchange(0, RESERVED, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        cell.slot.store(slot, Ordering::Relaxed);
-        cell.id.store(id, Ordering::Relaxed);
+        let generation = self.cell.reserve_cpu(cpu, slot, id)?;
         Some(InitialCpu {
             image: self.cell,
             cpu,
-            generation: cell.generation.load(Ordering::Relaxed),
+            generation,
             slot,
             id,
             live: Cell::new(true),
@@ -151,19 +67,9 @@ impl<'a> ImageKey<'a> {
         }
     }
     fn seal(&mut self) -> Option<ReadyImage<'_>> {
-        let count = self.cell.count.load(Ordering::Relaxed);
-        if self.cell.cpus[..count]
-            .iter()
-            // ORDERING: Acquire observes producer admission before consuming its immutable tuple or published Current.
-            .any(|c| c.phase.load(Ordering::Acquire) != PUBLISHED)
-        {
+        if !self.cell.seal() {
             return None;
         }
-        self.cell
-            .phase
-            // ORDERING: Single-winner phase admission precedes effects; successful Release carries prior tuple/image writes.
-            .compare_exchange(BUILDING, READY, Ordering::Release, Ordering::Acquire)
-            .ok()?;
         self.live = false;
         Some(ReadyImage { image: self.cell })
     }
@@ -171,8 +77,7 @@ impl<'a> ImageKey<'a> {
 impl Drop for ImageKey<'_> {
     fn drop(&mut self) {
         if self.live {
-            // ORDERING: Release publishes irreversible phase/poison after owner effects; it never acknowledges hardware.
-            self.cell.phase.store(POISON, Ordering::Release);
+            self.cell.poison_image();
         }
     }
 }
@@ -212,10 +117,7 @@ impl InitialCpu<'_> {
     }
     pub(super) fn begin_effects(&self) {
         self.check(RESERVED);
-        self.image.cpus[self.cpu]
-            .phase
-            // ORDERING: Release publishes irreversible phase/poison after owner effects; it never acknowledges hardware.
-            .store(EFFECTS, Ordering::Release);
+        self.image.begin_effects(self.cpu);
     }
     pub(super) fn assert_materializing(&self) {
         self.check(EFFECTS);
@@ -248,22 +150,12 @@ impl InitialCpu<'_> {
         self.complete_publication();
     }
     fn begin_publication(&self, owner: u64) -> Option<()> {
-        if owner == 0
-            || !self.live.get()
-            // ORDERING: Acquire observes producer admission before consuming its immutable tuple or published Current.
-            || self.image.phase.load(Ordering::Acquire) != BUILDING
-            || self.image.cpus[self.cpu].generation.load(Ordering::Relaxed) != self.generation
-            || self.image.cpus[self.cpu].slot.load(Ordering::Relaxed) != self.slot
-            || self.image.cpus[self.cpu].id.load(Ordering::Relaxed) != self.id
-        {
+        if owner == 0 || !self.live.get() {
             return None;
         }
-        self.image.cpus[self.cpu]
-            .phase
-            // ORDERING: Single-winner phase admission precedes effects; successful Release carries prior tuple/image writes.
-            .compare_exchange(EFFECTS, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(())
+        self.image
+            .begin_publication(self.cpu, self.generation, self.slot, self.id)
+            .then_some(())
     }
     pub(in crate::multitask) fn assert_publication(&self) {
         self.check(PUBLISHING);
@@ -278,10 +170,8 @@ impl InitialCpu<'_> {
     }
     fn complete_publication(&self) {
         self.check(PUBLISHING);
-        self.image.cpus[self.cpu]
-            .phase
-            // ORDERING: Single-winner phase admission precedes effects; successful Release carries prior tuple/image writes.
-            .compare_exchange(PUBLISHING, PUBLISHED, Ordering::Release, Ordering::Acquire)
+        self.image
+            .complete_publication(self.cpu)
             .expect("initial publication lost producer ACK");
         self.live.set(false);
     }
@@ -289,11 +179,8 @@ impl InitialCpu<'_> {
 impl Drop for InitialCpu<'_> {
     fn drop(&mut self) {
         if self.live.get() {
-            self.image.cpus[self.cpu]
-                .phase
-                // ORDERING: Release publishes irreversible phase/poison after owner effects; it never acknowledges hardware.
-                .store(CPU_POISON, Ordering::Release);
-            self.image.phase.store(POISON, Ordering::Release);
+            self.image.poison_cpu(self.cpu);
+            self.image.poison_image();
         }
     }
 }
@@ -370,10 +257,8 @@ impl Entry<'_> {
     fn complete(mut self) {
         self.assert_entering();
         cpu::transition_lifecycle(self.cpu as u8, self.generation, CpuLifecycleState::Online);
-        self.image.cpus[self.cpu]
-            .phase
-            // ORDERING: Single-winner phase admission precedes effects; successful Release carries prior tuple/image writes.
-            .compare_exchange(ENTERING, ONLINE, Ordering::Release, Ordering::Acquire)
+        self.image
+            .complete_entry(self.cpu)
             .expect("AP completion lost producer");
         self.live = false;
     }
@@ -381,10 +266,7 @@ impl Entry<'_> {
 impl Drop for Entry<'_> {
     fn drop(&mut self) {
         if self.live {
-            self.image.cpus[self.cpu]
-                .phase
-                // ORDERING: Release publishes irreversible phase/poison after owner effects; it never acknowledges hardware.
-                .store(CPU_POISON, Ordering::Release);
+            self.image.poison_cpu(self.cpu);
         }
     }
 }

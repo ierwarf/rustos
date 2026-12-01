@@ -1,0 +1,30 @@
+# lane_lf registry rows for agent a (source/rule/mirror/proof); same format as lf.tsv
+# Task-table dynamic-slot freelist and single-winner publication, and the
+# scheduler image phase machine. Both are extracted core-only files so the
+# production state machines run unchanged under loom and shuttle; the production
+# files keep only the wrappers and effects, and `mirror` rows keep those call
+# sites from being replaced by inline copies.
+source	lfa_task_slot_protocol	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/task_table/slot_protocol.rs	task-table dynamic slot freelist (ABA-tagged) and single-winner chunk/task publication with its scanner bound
+rule	lfa_task_slot_protocol	pub(super)	pub(crate)
+mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	publish_once(cell, &PUBLISHED_CHUNK_BOUND, chunk_idx, candidate)
+mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	publish_once(cell, &ALLOCATED_SLOT_BOUND, slot, candidate)
+mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	FREE_SLOTS.pop(|slot| &get(slot as usize).next_free)
+mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	FREE_SLOTS.push(slot as u32, &task.next_free);
+proof	lfa-freelist-no-double-owner	loom+shuttle	lfa_task_slot_protocol	lfa_freelist_never_hands_a_slot_to_two_owners	a stale freelist head never matches after a pop and push of the same slot (tag); no slot is owned twice and none is lost
+proof	lfa-freelist-publication	loom	lfa_task_slot_protocol	lfa_freelist_publishes_the_releasers_stores	the stores a releaser makes before pushing a slot are visible to the claimant that pops it (weak memory, loom only)
+proof	lfa-publish-once-winner	loom+shuttle	lfa_task_slot_protocol	lfa_publish_once_admits_exactly_one_winner	two racing publishers into one empty cell: exactly one wins, the loser owns its candidate and both see the winner's pointer
+proof	lfa-publish-bound-covers	loom+shuttle	lfa_task_slot_protocol	lfa_a_published_chunk_is_always_covered_by_its_bound	a scanner that sees a published chunk or task pointer also sees a bound that covers its index
+source	lfa_image_phase	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/scheduler/bootstrap/image_phase.rs	scheduler image phase words: VACANT->BUILDING->READY, PUBLISHED->ENTERING->ONLINE, poison on abandonment
+rule	lfa_image_phase	pub(super)	pub(crate)
+rule	lfa_image_phase	cpus: [const { CpuCell::new() }; N],	cpus: core::array::from_fn(|_| CpuCell::new()),
+mirror	lfa_image_phase	kernel/ps/src/multitask/scheduler/bootstrap.rs	if !self.admit_image(generations) {
+mirror	lfa_image_phase	kernel/ps/src/multitask/scheduler/bootstrap.rs	if !self.admit_entry(cpu, generation) {
+mirror	lfa_image_phase	kernel/ps/src/multitask/scheduler/bootstrap.rs	self.cell.reserve_cpu(cpu, slot, id)?
+mirror	lfa_image_phase	kernel/ps/src/multitask/scheduler/bootstrap.rs	if !self.cell.seal() {
+mirror	lfa_image_phase	kernel/ps/src/multitask/scheduler/bootstrap.rs	self.cell.poison_image();
+proof	lfa-image-single-builder	loom+shuttle	lfa_image_phase	lfa_image_admits_exactly_one_builder	two racing builders for VACANT: exactly one is admitted and the refused one writes no tuple
+proof	lfa-ap-single-entrant	loom+shuttle	lfa_image_phase	lfa_ap_entry_admits_one_entrant_per_published_cpu	two racing AP entries for one published CPU: exactly one enters
+proof	lfa-ready-publishes-bank	loom	lfa_image_phase	lfa_ready_release_publishes_the_cpu_bank	an AP that is admitted to READY sees the BSP's bank (slot, UID, owner) written before the publication (weak memory, loom only)
+proof	lfa-image-poison	loom+shuttle	lfa_image_phase	lfa_abandoned_publication_poisons_and_never_restarts	an abandoned producer poisons its CPU and the image; no racing admission, entry, reservation or seal revives it
+proof	lfa-entry-poison	loom+shuttle	lfa_image_phase	lfa_abandoned_entry_is_never_reentered	at most one AP enters a CPU; after an abandoned entry the CPU is poisoned and is never entered again
+proof	lfa-seal-after-publication	loom+shuttle	lfa_image_phase	lfa_seal_only_after_every_cpu_publication	seal succeeds only once every admitted CPU is PUBLISHED; a refused seal succeeds after the last publication

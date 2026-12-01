@@ -14,6 +14,12 @@
   for loom/shuttle, swaps `core::sync::atomic`/`core::hint` for the tool's and
   drops `const` from `fn`. Hand-copied items (`ipc` constants, `EndpointOwner`)
   are guarded by `mirror` rows. Kani builds the file verbatim.
+- **When to add one.** A new or changed file that publishes state through
+  atomics (CAS state words, lock-free lists or tables, a wait/wake or
+  arm/recheck pair, a seqlock) should normally get a loom and/or shuttle proof in
+  the same change, taking the nearest `lf.tsv` rows as the template. Plain
+  counters, diagnostics and state serialized by one lock do not need one. This
+  is guidance, not a gate: nothing fails when a file has no row.
 - **Adding a proof:** make the state machine a small file that depends only on
   `core`/`alloc` (extract it, as `slot_pool.rs`, `class_limit.rs`,
   `snapshot_signal.rs` were extracted), add a `source` row, write the harness in
@@ -97,7 +103,42 @@
   The `ps2-irq-pool-payload-race` variant now checks the whole reference
   lifetime with loom's tracked `UnsafeCell`, not just pointer creation.
   Shuttle separately exercises queue custody with the normal cell.
-- **Pattern (four of five findings).** Code written for x86 that relies on a
+- **`pager_fault` waiter store-buffering (fixed, 2026-12-01).** `mark_blocked`
+  (state CAS) then `take_one_for_endpoint` (waiter load) races
+  `PagerFaultWaiterTable::register` (waiter store) then the pager's
+  `take_next_dispatchable_for_pager` re-check (state load). With Acquire/Release,
+  and on x86 where the waiter store is a plain `mov` sitting in the store buffer,
+  both sides can miss each other: the fault stays blocked and the pager sleeps
+  until the fault's deadline. loom failed it
+  (`the fault is blocked and nobody will wake the pager`); `register` and
+  `take_one_for_endpoint` now carry a paired `fence(SeqCst)`.
+- **shuttle 0.9.1 `fetch_update` is not atomic.** It does one scheduling point,
+  then the closure, then an unconditional store, so a closure that itself does an
+  atomic load (`charge::try_charge` reads `limit`) lets another task interleave
+  and loses an update the hardware CAS loop would retry. Such protocols are
+  loom-only (`lf_charge`, `lf_kmem_charge`); it is a tool artifact, not a race.
+- **`pager_fault` stale token vs. next generation (fixed, 2026-12-01).** Each
+  transition checked the slot generation, then CAS'd only the state byte; a stale
+  token could pass the check and cancel the next generation's fault. The slot word
+  is now `generation << 8 | state` and every transition CASes the whole word.
+- **Task-table publish bound (fixed, 2026-12-01).** Chunk/task publication raised
+  `PUBLISHED_CHUNK_BOUND` / `ALLOCATED_SLOT_BOUND` after the publishing CAS, so a
+  scan starting in between could skip a live slot. `publish_once` now raises the
+  bound first (scanners are null-safe; the bound only sizes arrays).
+- **Pair warm-switch window (fixed, 2026-12-01).** In `try_warm_call`/`try_reply`
+  a remote break post that read the old partner could win its CAS after the
+  successor identity was published (the CAS validated only the word) and the wake
+  went to the wrong task. `begin_switch`/`end_switch` set `FLAG_SWITCHING`, refuse
+  posts meanwhile, and bump the pair generation on completion. Callers treat a
+  refused post as retry; not every caller was audited and no KVM run covers it.
+- **loom 0.7 maps `SeqCst` to acquire/release**, so it rejects store-buffering
+  pairs that are correct under C11. Those proofs (`lfb` MSI reuse, teardown gate
+  lost-wake and revoke-notice) are shuttle-only and pinned by mirror rows.
+- **Proved without finding a bug:** MSI vector pool, device-buffer teardown gate,
+  frame-descriptor ledger (loom only; COW fault path and `rekey_data` not
+  modelled), lazy donation ledger, execution units, frame-reader count, cohort
+  word, dispatch turn phase, task-slot freelist, bootstrap image phase.
+- **Pattern (five of the SB-shaped findings).** Code written for x86 that relies on a
   locked RMW being a full barrier, using Acquire/Release in the model. Same
   shape each time: store A then read B on one side, store B then read A on the
   other. Grep for it when adding a wait/wake or drain protocol.

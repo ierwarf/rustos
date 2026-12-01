@@ -31,6 +31,9 @@ use nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
 
 use super::{current_identity, scheduler};
 
+mod slot_protocol;
+use slot_protocol::{SlotFreelist, publish_once};
+
 pub(in crate::multitask) const NO_SLOT: u32 = u32::MAX;
 pub(in crate::multitask) const NO_BORROWED_OWNER: u32 = u32::MAX;
 pub(in crate::multitask) const TASK_CHUNK_SIZE: usize = 64;
@@ -255,8 +258,8 @@ const INITIAL_DYNAMIC_SLOT: u32 = 512;
 
 /// Monotonic counter of slots dynamically allocated above initial boot slots.
 static NEXT_FRESH_SLOT: AtomicU32 = AtomicU32::new(INITIAL_DYNAMIC_SLOT);
-/// Lock-free ABA-safe freelist head: `(tag << 32) | slot` (`NO_SLOT` = empty).
-static FREE_SLOT_HEAD: AtomicU64 = AtomicU64::new(NO_SLOT as u64);
+/// Lock-free ABA-safe freelist of reclaimed dynamic slots.
+static FREE_SLOTS: SlotFreelist = SlotFreelist::new();
 static LIVE_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
@@ -285,24 +288,15 @@ fn chunk_for(chunk_idx: usize) -> Option<&'static TaskChunk> {
 
 fn ensure_chunk(chunk_idx: usize) -> Option<&'static TaskChunk> {
     let cell = TASK_CHUNKS.get(chunk_idx)?;
-    // ORDERING: Acquire pairs with Release chunk publication below.
+    // ORDERING: Acquire pairs with Release chunk publication in `publish_once`.
     let existing = cell.load(Ordering::Acquire);
     if !existing.is_null() {
         // SAFETY: published `TaskChunk` allocations remain valid for `'static`.
         return Some(unsafe { &*existing });
     }
     let candidate = Box::into_raw(TaskChunk::boxed()?);
-    // ORDERING: AcqRel publishes initialized chunk before raising `PUBLISHED_CHUNK_BOUND`.
-    let ptr = match cell.compare_exchange(
-        ptr::null_mut(),
-        candidate,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => {
-            PUBLISHED_CHUNK_BOUND.fetch_max(chunk_idx + 1, Ordering::AcqRel);
-            candidate
-        }
+    let ptr = match publish_once(cell, &PUBLISHED_CHUNK_BOUND, chunk_idx, candidate) {
+        Ok(published) => published,
         Err(winner) => {
             // SAFETY: `candidate` lost publication race and has no readers.
             drop(unsafe { Box::from_raw(candidate) });
@@ -331,17 +325,10 @@ pub(in crate::multitask) fn ensure_slot(slot: usize) -> Option<&'static Task> {
     }
     let slot_u32 = u32::try_from(slot).ok()?;
     let candidate = Box::into_raw(Task::boxed(slot_u32)?);
-    // ORDERING: AcqRel publishes initialized `Task` before making it readable.
-    let ptr = match cell.compare_exchange(
-        ptr::null_mut(),
-        candidate,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => {
-            ALLOCATED_SLOT_BOUND.fetch_max(slot + 1, Ordering::AcqRel);
+    let ptr = match publish_once(cell, &ALLOCATED_SLOT_BOUND, slot, candidate) {
+        Ok(published) => {
             notify_slot_growth(slot + 1);
-            candidate
+            published
         }
         Err(winner) => {
             // SAFETY: `candidate` lost publication race and has no readers.
@@ -531,27 +518,7 @@ pub(in crate::multitask) fn allocated_slots() -> impl Iterator<Item = usize> {
 }
 
 fn pop_free_dynamic_slot() -> Option<u32> {
-    loop {
-        // ORDERING: Acquire pairs with Release push below.
-        let packed = FREE_SLOT_HEAD.load(Ordering::Acquire);
-        let slot = packed as u32;
-        if slot == NO_SLOT {
-            return None;
-        }
-        let tag = (packed >> 32) as u32;
-        // ORDERING: Acquire observes next_free stored by release_dynamic_slot.
-        let next = get(slot as usize).next_free.load(Ordering::Acquire);
-        let next_packed = (u64::from(tag.wrapping_add(1)) << 32) | u64::from(next);
-        // ORDERING: AcqRel pops stack node while preventing ABA with incrementing tag.
-        if FREE_SLOT_HEAD
-            .compare_exchange_weak(packed, next_packed, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // ORDERING: Release clears dangling link after exclusive pop.
-            get(slot as usize).next_free.store(NO_SLOT, Ordering::Release);
-            return Some(slot);
-        }
-    }
+    FREE_SLOTS.pop(|slot| &get(slot as usize).next_free)
 }
 
 pub(in crate::multitask) fn release_dynamic_slot(slot: usize) {
@@ -562,30 +529,13 @@ pub(in crate::multitask) fn release_dynamic_slot(slot: usize) {
     let Some(task) = try_get(slot) else {
         return;
     };
-    let slot_u32 = slot as u32;
-    loop {
-        // ORDERING: Acquire reads current head + ABA tag before linking next_free.
-        let packed = FREE_SLOT_HEAD.load(Ordering::Acquire);
-        let head = packed as u32;
-        let tag = (packed >> 32) as u32;
-        // ORDERING: Release publishes next_free link before exposing slot via CAS.
-        task.next_free.store(head, Ordering::Release);
-        let next_packed = (u64::from(tag.wrapping_add(1)) << 32) | u64::from(slot_u32);
-        // ORDERING: AcqRel pushes node atomically with incremented ABA tag.
-        if FREE_SLOT_HEAD
-            .compare_exchange_weak(packed, next_packed, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return;
-        }
-    }
+    FREE_SLOTS.push(slot as u32, &task.next_free);
 }
 
 /// Acquires a dynamic task slot (`>= MAX_TRACKED_CPUS`), reusing a reclaimed
 /// slot first or allocating a fresh `Task` object from heap in normal context.
 pub(in crate::multitask) fn any_dynamic_available() -> bool {
-    // ORDERING: Acquire pairs with push/pop Release stores on FREE_SLOT_HEAD.
-    (FREE_SLOT_HEAD.load(Ordering::Acquire) as u32) != NO_SLOT
+    FREE_SLOTS.has_free()
         // ORDERING: Acquire observes monotonic NEXT_FRESH_SLOT ceiling check.
         || (NEXT_FRESH_SLOT.load(Ordering::Acquire) as usize) < MAX_TASK_SLOTS
 }

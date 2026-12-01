@@ -1,0 +1,8 @@
+# lane_lf registry rows for agent d (source/rule/proof); same format as lf.tsv
+source	lfd_pair_control	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/scheduler/pair/control.rs	paired-execution control word: phase, exact-partner break posts and the owner's transitions
+source	lfd_turn_phase	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/cpu_local/dispatch_turn/turn_phase.rs	dispatch turn phase word and the claim announcement readable from any CPU
+proof	lfd-pair-break-recorded-iff-captured	loom	lfd_pair_control	a_break_post_is_recorded_iff_the_dissolve_captures_it	a wake post is recorded exactly when the owner's dissolve captures it
+proof	lfd-pair-partner-superseded	loom	lfd_pair_control	a_break_request_never_outlives_the_partner_it_named	a wake for the old partner is never delivered to the partner a warm switch publishes
+proof	lfd-pair-stale-generation	loom	lfd_pair_control	a_stale_generation_post_never_lands_on_a_reformed_pair	a stale generation post never marks a pair formed after the old one dissolved
+proof	lfd-turn-claim-announcement	loom	lfd_turn_phase	a_claim_announcement_is_seen_by_whoever_sees_the_claimed_owner	a remote that sees the claimed owner also sees the announcement or the installation
+proof	lfd-turn-admission	loom+shuttle	lfd_turn_phase	a_turn_admits_one_producer_and_one_consumer	one producer opens a turn and one consumer commits its RSP

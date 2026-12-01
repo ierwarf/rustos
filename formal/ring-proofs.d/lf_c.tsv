@@ -1,0 +1,36 @@
+# lane_lf registry rows for agent c (source/rule/mirror/proof); same format as lf.tsv
+# The frame descriptor ledger is one production file with three children
+# (`api`, `encoding`, `anon_run`). Each child is its own source copied under
+# OUT_DIR, and the parent's `mod` declaration is retargeted with `#[path]` to that
+# copy, so the children keep their retargeting. The children use group
+# `lfc_child`: they are reached only through the parent's `#[path]` rule and are
+# never lane modules (a lane_lf child would not see `super::*` items).
+# Loom only: the ledger consumes `charge` and `kmem_charge`, which are loom-only
+# (shuttle 0.9.1's `fetch_update` is not atomic when its closure performs another
+# atomic operation; see lane_lf_concurrency.rs).
+# ANON_HUGE_PAGE_COUNT is shrunk to two frames so a huge-run race stays
+# enumerable; the run protocol is unchanged.
+source	lfc_fdl	lane_lf	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger.rs	frame-descriptor ledger role CAS, shared alias lock/publish/release, COW mapping records and lazy-table list
+source	lfc_fdl_api	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/api.rs	narrow public ledger API (child of the ledger, retargeted to the ProofTable)
+source	lfc_fdl_encoding	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/encoding.rs	packed role, shared-count, free-list and table-head encodings (child of the ledger)
+source	lfc_fdl_anon_run	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs	contiguous anonymous run claim and deposited split-table association (child of the ledger)
+rule	lfc_fdl	use super::PAGE_SIZE;	const PAGE_SIZE: u64 = 4096;
+rule	lfc_fdl	use crate::memory::{charge, kmem_charge};	use super::lf_charge as charge; use super::lf_kmem_charge as kmem_charge;
+rule	lfc_fdl	mod api;	#[path = "lfc_fdl_api.rs"] mod api;
+rule	lfc_fdl	mod anon_run;	#[path = "lfc_fdl_anon_run.rs"] mod anon_run;
+rule	lfc_fdl	mod encoding;	#[path = "lfc_fdl_encoding.rs"] mod encoding;
+rule	lfc_fdl	    const fn empty() -> Self {	    pub fn empty() -> Self {
+rule	lfc_fdl	pub static FRAME_DESCRIPTORS: FrameDescriptorLedger = FrameDescriptorLedger::empty();	pub static FRAME_DESCRIPTORS: crate::ProofTable<FrameDescriptorLedger> = crate::ProofTable::new();
+rule	lfc_fdl_api	FRAME_DESCRIPTORS.	FRAME_DESCRIPTORS.table().
+rule	lfc_fdl_anon_run	use crate::memory::phys::ANON_HUGE_PAGE_COUNT;	const ANON_HUGE_PAGE_COUNT: usize = 2;
+mirror	lfc_fdl	kernel/mm/src/memory/phys.rs	const PAGE_SIZE: u64 = 4096;
+mirror	lfc_fdl_anon_run	kernel/mm/src/memory/phys.rs	pub(crate) const ANON_HUGE_PAGE_COUNT: usize = 512;
+proof	lfc-fdl-last-release	loom	lfc_fdl	last_mapping_release_returns_the_frame_exactly_once	two mappings of one shared frame released concurrently: exactly one release returns the frame, no mapping survives it, both roots settle to zero leaves
+proof	lfc-fdl-owner-alias-race	loom	lfc_fdl	alias_publication_racing_the_owner_release_never_loses_the_alias	an alias attached while the exclusive owner releases is either refused (release returns the frame) or published (the frame is kept for the alias), never lost
+proof	lfc-fdl-sibling-alias-race	loom	lfc_fdl	sibling_alias_racing_owner_release_keeps_the_frame_live	an alias from a live sibling is always admitted, and the owner's release while two mappers remain never returns the frame
+proof	lfc-fdl-table-publish	loom	lfc_fdl	concurrent_lazy_table_publications_are_all_listed	two lazy-table publications onto one root both land in the packed count and head: none is lost
+proof	lfc-fdl-claim-race	loom	lfc_fdl_api	racing_claims_of_one_frame_elect_one_owner	two roots racing to claim one frame as a data leaf: the descriptor CAS elects exactly one owner and the loser changes nothing
+proof	lfc-fdl-pool-aba	loom	lfc_fdl_encoding	racing_mapping_claims_never_reuse_a_live_record	the generation tag in the packed free-list head stops a stale pop from handing out a record another thread still holds
+proof	lfc-fdl-run-claim	loom	lfc_fdl_anon_run	a_huge_run_claim_racing_a_leaf_claim_is_all_or_nothing	a run claim racing a leaf claim of its second frame wins exactly once and a losing run leaves no frame claimed
+rule	lfc_fdl	    fn claim_mapping(&self, root_phys: u64, va: u64) -> Option<u32> {	    pub fn claim_mapping(&self, root_phys: u64, va: u64) -> Option<u32> {
+rule	lfc_fdl	    fn release_mapping_record(&self, id: u32) {	    pub fn release_mapping_record(&self, id: u32) {

@@ -5,6 +5,7 @@ pub mod gdt;
 pub mod ibt;
 pub mod idt;
 pub mod msi;
+pub mod msi_vector_pool;
 pub mod pci;
 pub mod pic;
 pub mod pit;

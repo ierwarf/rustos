@@ -1,0 +1,37 @@
+# lane_lf registry rows for agent b (source/rule/mirror/proof); same format as lf.tsv
+# MSI vector pool (kernel/hal arch/msi_vector_pool.rs): claim, exact handler publication,
+# revoke with an in-flight dispatch drain, lease and committed-vector drop. Two vectors
+# and a 2-spin drain budget keep the model finite (production: 0x40..=0xdf and 1 << 22;
+# an expired drain quarantines the vector, which the quarantine proof checks). The pool
+# is passed as `&'static`, so no production static is retargeted.
+source	lfb_msi_vector_pool	lane_lf	0	loom,shuttle	kernel/hal/src/arch/msi_vector_pool.rs	MSI vector pool: claim, exact handler publication, revoke with in-flight dispatch drain, lease and committed-vector drop
+rule	lfb_msi_vector_pool	pub const MSI_VECTOR_LAST: u8 = 0xdf;	pub const MSI_VECTOR_LAST: u8 = 0x41;
+rule	lfb_msi_vector_pool	const QUIESCE_MAX_SPINS: u32 = 1 << 22;	const QUIESCE_MAX_SPINS: u32 = 2;
+rule	lfb_msi_vector_pool	[const { AtomicUsize::new(0) }; MSI_VECTOR_COUNT]	core::array::from_fn(|_| AtomicUsize::new(0))
+rule	lfb_msi_vector_pool	[const { AtomicBool::new(false) }; MSI_VECTOR_COUNT]	core::array::from_fn(|_| AtomicBool::new(false))
+mirror	lfb_msi_vector_pool	kernel/hal/src/arch/msi_vector_pool.rs	self.in_flight[index].fetch_add(1, Ordering::SeqCst);
+mirror	lfb_msi_vector_pool	kernel/hal/src/arch/msi_vector_pool.rs	let raw = self.handlers[index].load(Ordering::SeqCst);
+mirror	lfb_msi_vector_pool	kernel/hal/src/arch/msi_vector_pool.rs	.compare_exchange(handler, 0, Ordering::SeqCst, Ordering::SeqCst)
+mirror	lfb_msi_vector_pool	kernel/hal/src/arch/msi_vector_pool.rs	if self.in_flight[index].load(Ordering::SeqCst) == 0 {
+mirror	lfb_msi_vector_pool	kernel/hal/src/arch/msi_vector_pool.rs	self.in_flight[index].load(Ordering::SeqCst) == 0\n    }
+# Teardown gate (kernel/ps handles/teardown_gate.rs): epoch, single parked waiter, arm/recheck/publish.
+# Core-only; the rules above are the only retarget (none: its atomics are plain fields).
+source	lfb_teardown_gate	lane_lf	0	loom,shuttle	kernel/ps/src/user/handles/teardown_gate.rs	device-buffer teardown epoch and single parked waiter: arm, recheck, publish, revoke notice
+mirror	lfb_teardown_gate	kernel/ps/src/user/handles/teardown_gate.rs	self.epoch.load(Ordering::SeqCst)
+mirror	lfb_teardown_gate	kernel/ps/src/user/handles/teardown_gate.rs	let current = self.waiter.load(Ordering::SeqCst);
+mirror	lfb_teardown_gate	kernel/ps/src/user/handles/teardown_gate.rs	.compare_exchange(current, task, Ordering::SeqCst, Ordering::SeqCst)
+mirror	lfb_teardown_gate	kernel/ps/src/user/handles/teardown_gate.rs	self.epoch.fetch_add(1, Ordering::SeqCst);
+mirror	lfb_teardown_gate	kernel/ps/src/user/handles/teardown_gate.rs	if self.waiter.load(Ordering::SeqCst) != 0 {
+mirror	lfb_teardown_gate	kernel/ps/src/user/handles/teardown_gate.rs	let task = self.waiter.swap(0, Ordering::SeqCst);
+mirror	lfb_teardown_gate	kernel/ps/src/user/handles/teardown_gate.rs	.compare_exchange(task, 0, Ordering::SeqCst, Ordering::SeqCst);
+proof	lfb-msi-claim-exclusive	loom+shuttle	lfb_msi_vector_pool	racing_claims_for_the_last_vector_admit_exactly_one	two racing claims for the last free vector: exactly one wins, and the slot returns when the winner's lease is dropped
+proof	lfb-msi-install-once	loom+shuttle	lfb_msi_vector_pool	racing_installs_admit_exactly_one_handler	two racing installs into one claimed vector: exactly one publishes its handler word and a published word is never replaced
+proof	lfb-msi-drain-publishes	loom+shuttle	lfb_msi_vector_pool	a_completed_drain_publishes_the_handler_effects_to_the_reclaim	a claim that follows a drained dispatch sees the handler's effects through the pool's Release/Acquire chain, and the drain waits for an announced in-flight dispatch
+proof	lfb-msi-quarantine	loom+shuttle	lfb_msi_vector_pool	an_expired_drain_quarantines_the_vector_while_its_handler_still_runs	a drain that expires while a handler blocks quarantines the vector: it is not reclaimed until the lease is gone and the handler has returned
+proof	lfb-msi-install-publish	loom+shuttle	lfb_msi_vector_pool	registration_publishes_the_handler_to_a_racing_dispatch	a dispatch after registration runs the installed handler, a racing dispatch runs it or nothing, and a second registration of one lease is refused
+proof	lfb-msi-reuse-after-drain	shuttle	lfb_msi_vector_pool	reuse_waits_for_a_dispatch_that_is_running_the_old_handler	store-buffering: a vector is never claimed again while a dispatch of the prior generation still runs its handler; loom 0.7 cannot check the SeqCst pair, so the mirror rows pin it
+proof	lfb-teardown-lost-wake	shuttle	lfb_teardown_gate	an_armed_waiter_is_woken_by_a_racing_publish_or_sees_the_epoch	arm, recheck the epoch, park: a publish that bumps the epoch and reads the registration cannot be missed by a consumer that saw the old epoch
+proof	lfb-teardown-one-wake	loom+shuttle	lfb_teardown_gate	one_armed_waiter_is_woken_exactly_once_by_racing_publishers	two racing publishers wake one armed waiter exactly once and every publish advances the epoch exactly once
+proof	lfb-teardown-arm-exclusive	loom+shuttle	lfb_teardown_gate	racing_arms_admit_exactly_one_live_waiter	two racing live arms: exactly one registers and that one is the waiter the next publish wakes
+proof	lfb-teardown-disarm-successor	loom+shuttle	lfb_teardown_gate	disarm_never_clears_a_successor_registration	a stale disarm of a dead waiter never removes the successor that replaced it, and the successor is woken exactly when it registered
+proof	lfb-teardown-revoke-notice	shuttle	lfb_teardown_gate	revoke_notice_never_strands_an_armed_waiter	store-buffering: arm, recheck the owner state, park against a revoke that sets the state then swaps out the registration: the waiter is woken or sees the revoke

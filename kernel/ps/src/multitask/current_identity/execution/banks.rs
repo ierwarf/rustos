@@ -1,6 +1,7 @@
 //! CPU prepared/current/outgoing execution permits. Atomic slots move unique
 //! RAII units; remote readers see only membership, never mutable permits.
 use super::*;
+use super::units;
 use core::sync::atomic::AtomicUsize;
 struct Banks {
     prepared: AtomicUsize,
@@ -19,16 +20,10 @@ impl Banks {
     // move is a load and a store, not a locked exchange; remote readers observe
     // membership with Acquire loads and the switch publication ends in a fence.
     fn put(cell: &AtomicUsize, pin: ExecutionPermit) -> Option<ExecutionPermit> {
-        let previous = cell.load(Ordering::Relaxed);
-        cell.store(pin.park(), Ordering::Release);
-        ExecutionPermit::take(previous)
+        ExecutionPermit::take(units::bank_put(cell, pin.park()))
     }
     fn take(cell: &AtomicUsize) -> Option<ExecutionPermit> {
-        let previous = cell.load(Ordering::Relaxed);
-        if previous != 0 {
-            cell.store(0, Ordering::Release);
-        }
-        ExecutionPermit::take(previous)
+        ExecutionPermit::take(units::bank_take(cell))
     }
     fn initialize(&self, pin: ExecutionPermit) {
         assert_eq!(self.current.load(Ordering::Acquire), 0);

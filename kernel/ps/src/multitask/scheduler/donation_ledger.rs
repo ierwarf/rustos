@@ -357,6 +357,7 @@ static DONATION_LEDGER: IrqLeaf<DonationLedger, { LockClass::SchedulerDonation a
     IrqLeaf::new(DonationLedger::new());
 
 mod lazy;
+mod lazy_protocol;
 pub(in crate::multitask) use lazy::Edge as LazyDonationEdge;
 
 /// The ledger leaf with every lazily published own-funded edge already inserted,

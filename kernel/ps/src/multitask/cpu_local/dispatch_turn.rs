@@ -2,12 +2,10 @@
 //! The same non-Copy turn retains physical custody through the RSP ACK.
 use super::*;
 use core::marker::PhantomData;
-const VACANT: u8 = 0;
-const OPEN: u8 = 1;
-const PUBLISHING: u8 = 2;
-const AWAITING_RSP: u8 = 3;
-const POISONED: u8 = 4;
-const COMMITTING: u8 = 5;
+mod turn_phase;
+use turn_phase::{OPEN, PUBLISHING, TurnPhase, VACANT};
+#[cfg(test)]
+use turn_phase::{AWAITING_RSP, COMMITTING, POISONED};
 use super::super::scheduler::PlacementGrant;
 use super::super::scheduler::stack_resources::activation::ActivationCredential;
 use super::super::scheduler::rsp_handoff::RspHandoff;
@@ -18,11 +16,8 @@ use nucleus_core::util::lockdep::DispatchPreemption;
 use nucleus_core::util::lockdep::LockClass;
 
 struct TurnCell {
-    phase: core::sync::atomic::AtomicU8,
-    /// The slot this CPU's dispatch is claiming or has claimed and not yet
-    /// installed, plus one; zero when none. Readable from any CPU. See
-    /// `claim_announced`.
-    claiming: core::sync::atomic::AtomicUsize,
+    /// Phase word and the claim announcement (`claim_announced`), readable from any CPU.
+    phase: TurnPhase,
     parked: UnsafeCell<Option<DispatchPreemption<'static>>>,
     activation: UnsafeCell<Option<ActivationCredential>>,
     placement: UnsafeCell<Option<PlacementGrant>>,
@@ -42,8 +37,7 @@ unsafe impl Sync for TurnCell {}
 impl TurnCell {
     const fn new() -> Self {
         Self {
-            phase: core::sync::atomic::AtomicU8::new(VACANT),
-            claiming: core::sync::atomic::AtomicUsize::new(0),
+            phase: TurnPhase::new(),
             parked: UnsafeCell::new(None),
             activation: UnsafeCell::new(None),
             placement: UnsafeCell::new(None),
@@ -56,7 +50,7 @@ impl TurnCell {
 
     fn complete_placement(&self, grant: PlacementGrant) {
         assert!(
-            matches!(self.phase.load(Ordering::Acquire), PUBLISHING | COMMITTING),
+            self.phase.in_publication_or_commit(),
             "placement completion lacks admitted CPU phase"
         );
         grant.acknowledge();
@@ -74,9 +68,9 @@ impl TurnCell {
         }
     }
     fn begin(&self, cpu: usize, from: usize) -> Option<CpuDispatchTurn<'_>> {
-        self.phase
-            .compare_exchange(VACANT, OPEN, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
+        if !self.phase.begin() {
+            return None;
+        }
         #[cfg(test)]
         self.phase_model.store(false, Ordering::Relaxed);
         Some(CpuDispatchTurn {
@@ -106,14 +100,9 @@ impl TurnCell {
     }
     fn begin_commit(&self) -> Option<CpuRspCommit<'_>> {
         // Admit the unique post-RSP consumer BEFORE any bank or transition ACK.
-        self.phase
-            .compare_exchange(
-                AWAITING_RSP,
-                COMMITTING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .ok()?;
+        if !self.phase.begin_commit() {
+            return None;
+        }
         Some(CpuRspCommit {
             cell: self,
             live: true,
@@ -171,13 +160,13 @@ impl CpuRspCommit<'_> {
         drop(unsafe { (&mut *self.cell.rsp_handoff.get()).take() });
         drop(preemption);
         self.live = false;
-        self.cell.phase.store(VACANT, Ordering::Release);
+        self.cell.phase.finish_commit();
     }
 }
 impl Drop for CpuRspCommit<'_> {
     fn drop(&mut self) {
         if self.live {
-            self.cell.phase.store(POISONED, Ordering::Release);
+            self.cell.phase.poison_commit();
         }
     }
 }
@@ -202,7 +191,7 @@ impl<'a> CpuDispatchTurn<'a> {
     /// A returned loan borrows self, so Current publication cannot consume the
     /// turn or move its physical bank until the loan is dropped.
     pub(in crate::multitask) fn original_current(&self) -> Option<(usize, usize)> {
-        if self.cell.phase.load(Ordering::Acquire) != OPEN {
+        if !self.cell.phase.is_open() {
             return None;
         }
         #[cfg(not(test))]
@@ -279,11 +268,10 @@ impl<'a> CpuDispatchTurn<'a> {
     /// installing CPU. Cleared by `retract_claim` when the claim fails, and by
     /// the end of the turn when it succeeds.
     pub(in crate::multitask) fn announce_claim(&self, slot: usize) {
-        // ORDERING: Release; precedes the claiming owner CAS in program order.
-        self.cell.claiming.store(slot + 1, Ordering::Release);
+        self.cell.phase.announce(slot);
     }
     pub(in crate::multitask) fn retract_claim(&self) {
-        self.cell.claiming.store(0, Ordering::Release);
+        self.cell.phase.retract();
     }
     pub(in crate::multitask) fn has_claimed_placement(&self, slot: usize) -> bool {
         self.original_current().is_some() && has_placement(self.cpu, slot)
@@ -331,10 +319,7 @@ impl<'a> CpuDispatchTurn<'a> {
             "CPU return sealed before protected IRQ admission"
         );
         assert!(
-            self.cell
-                .phase
-                .compare_exchange(OPEN, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok(),
+            self.cell.phase.seal(),
             "CPU return published without its unique open turn"
         );
     }
@@ -364,10 +349,7 @@ impl<'a> CpuDispatchTurn<'a> {
                 assert!(parked.is_none(), "CPU overwrote parked preemption custody");
                 *parked = self.preemption.take();
             }
-            // ORDERING: Release; the claim is installed, so a remote stop may
-            // treat the claimed task as an ordinary executing one again.
-            self.cell.claiming.store(0, Ordering::Release);
-            self.cell.phase.store(AWAITING_RSP, Ordering::Release);
+            self.cell.phase.publish_installed();
         } else {
             // SAFETY: the unique Publishing producer owns activation storage.
             let activation = unsafe { (&mut *self.cell.activation.get()).take() };
@@ -377,8 +359,7 @@ impl<'a> CpuDispatchTurn<'a> {
             if let Some(grant) = placement {
                 self.cell.complete_placement(grant);
             }
-            self.cell.claiming.store(0, Ordering::Release);
-            self.cell.phase.store(VACANT, Ordering::Release);
+            self.cell.phase.publish_unchanged();
             // Make destruction inert before restoration can admit an IRQ turn.
             self.live = false;
             // After directory unlock; unchanged/control return restores caller IF.
@@ -492,8 +473,7 @@ impl Drop for CpuDispatchTurn<'_> {
             }
             // An abandoned/partially published architecture transaction is not
             // rollback-safe. Never reopen the CPU after a producer panic.
-            self.cell.claiming.store(0, Ordering::Release);
-            self.cell.phase.store(POISONED, Ordering::Release);
+            self.cell.phase.poison_turn();
             // Keep any successful claim/architecture MM grant quarantined.
             // No proven RSP completion exists; poison cannot authorize close.
         }
@@ -509,14 +489,14 @@ pub(in crate::multitask) fn claim_announced(slot: usize) -> bool {
         .iter()
         // ORDERING: Acquire pairs with the announcing store; the caller read the
         // owner word (Acquire) first, which orders this load after the claim.
-        .any(|cell| cell.claiming.load(Ordering::Acquire) == slot + 1)
+        .any(|cell| cell.phase.claims(slot))
 }
 
 impl TurnCell {
     /// This one cell's view of `claim_announced`, for tests of a private cell.
     #[cfg(test)]
     fn claiming_slot(&self, slot: usize) -> bool {
-        self.claiming.load(Ordering::Acquire) == slot + 1
+        self.phase.claims(slot)
     }
 }
 
@@ -766,8 +746,7 @@ pub(in crate::multitask) fn test_retry_refused_arrival(cpu: usize) {
     // SAFETY: the isolated native fixture owns this poisoned turn exclusively.
     assert!(unsafe { &*cell.parked.get() }.is_some());
     assert!(unsafe { &*cell.rsp_handoff.get() }.is_some());
-    assert_eq!(cell.phase.compare_exchange(POISONED, AWAITING_RSP,
-        Ordering::AcqRel, Ordering::Acquire), Ok(POISONED));
+    assert_eq!(cell.phase.fixture_exchange(POISONED, AWAITING_RSP), Ok(POISONED));
 }
 
 #[cfg(test)]
@@ -785,7 +764,7 @@ pub(super) fn test_restore_phase(cpu: usize, phase: u8) {
     // SAFETY: isolated native teardown, never production ACK or poison recovery.
     drop(unsafe { (&mut *TURNS[cpu].rsp_handoff.get()).take() });
     super::super::scheduler::dispatch_priority::reset_model(cpu);
-    TURNS[cpu].phase.store(phase, Ordering::Release);
+    TURNS[cpu].phase.fixture_store(phase);
 }
 #[cfg(test)]
 mod preemption_tests;

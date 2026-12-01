@@ -12,6 +12,7 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, MutexGuard};
 
+use super::teardown_gate::TeardownGate;
 use driver_domain_protocol::DVM_APP_BUFFER_APERTURE_BYTES;
 
 const PAGE_SIZE: u64 = 4096;
@@ -92,69 +93,47 @@ impl Allocation {
     }
 }
 
-/// Teardown epoch: bumped after every capability or mapping reference to an
-/// app buffer has been released. Reclaim needs custody references to reach 1,
-/// so this is the producer edge for a reaper that has nothing else to observe.
-/// The value is only a hint; the pool remains the authority.
-static TEARDOWN_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Task parked on the epoch (one consumer: the devmgrd teardown watcher).
-static TEARDOWN_WAITER: AtomicU64 = AtomicU64::new(0);
+/// Teardown epoch and the one parked waiter (the devmgrd teardown watcher). The
+/// epoch is bumped after every capability or mapping reference to an app buffer
+/// has been released: reclaim needs custody references to reach 1, so this is
+/// the producer edge for a reaper that has nothing else to observe. The value is
+/// only a hint; the pool remains the authority. The protocol is in
+/// `teardown_gate`.
+static TEARDOWN: TeardownGate = TeardownGate::new();
 /// Epoch values are handed to userspace as non-negative syscall results.
 pub const TEARDOWN_EPOCH_MASK: u64 = u64::MAX >> 2;
 
 pub fn teardown_epoch() -> u64 {
-    // ORDERING: SeqCst pairs with the SeqCst waiter registration in `arm_teardown_waiter` (store-buffering: the
-    // consumer registers then rechecks this epoch; the producer bumps it then reads the registration).
-    TEARDOWN_EPOCH.load(Ordering::SeqCst) & TEARDOWN_EPOCH_MASK
+    TEARDOWN.epoch() & TEARDOWN_EPOCH_MASK
 }
 
 /// Registers `task` to be woken by the next teardown. The caller must recheck
 /// `teardown_epoch` after this returns true and before parking. Fails when
 /// another live task is already registered.
 pub fn arm_teardown_waiter(task: u64) -> bool {
-    arm_waiter_slot(&TEARDOWN_WAITER, task, crate::multitask::is_user_task_alive)
+    TEARDOWN.arm_waiter(task, crate::multitask::is_user_task_alive)
 }
 
 /// Service retirement is not a buffer release: wake without advancing the
 /// reference-count epoch. The waiter revalidates its exact devmgrd lease.
 pub fn notify_teardown_owner_revoked() {
-    let task = TEARDOWN_WAITER.swap(0, Ordering::SeqCst);
-    if task != 0 { let _ = crate::multitask::wake_task(task); }
-}
-
-pub fn disarm_teardown_waiter(task: u64) {
-    let _ = TEARDOWN_WAITER.compare_exchange(task, 0, Ordering::SeqCst, Ordering::SeqCst);
-}
-
-fn arm_waiter_slot(slot: &AtomicU64, task: u64, alive: impl Fn(u64) -> bool) -> bool {
-    if task == 0 {
-        return false;
-    }
-    let current = slot.load(Ordering::SeqCst);
-    if current == task || (current != 0 && alive(current)) {
-        return current == task;
-    }
-    slot.compare_exchange(current, task, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-}
-
-/// Called only after the released reference is gone (the Arc decrement has
-/// happened), so a woken consumer that rechecks custody sees the new counts.
-fn publish_teardown() {
-    publish_teardown_with(&TEARDOWN_EPOCH, &TEARDOWN_WAITER, |task| {
+    TEARDOWN.notify_owner_revoked(|task| {
         let _ = crate::multitask::wake_task(task);
     });
 }
 
-fn publish_teardown_with(epoch: &AtomicU64, waiter: &AtomicU64, wake: impl FnOnce(u64)) {
-    // ORDERING: SeqCst epoch bump then SeqCst waiter read; see `teardown_epoch`. The wake runs outside every lock
-    // of this module and `wake_task` defers itself under disabled preemption.
-    epoch.fetch_add(1, Ordering::SeqCst);
-    if waiter.load(Ordering::SeqCst) != 0 {
-        let task = waiter.swap(0, Ordering::SeqCst);
-        if task != 0 {
-            wake(task);
-        }
-    }
+pub fn disarm_teardown_waiter(task: u64) {
+    TEARDOWN.disarm_waiter(task);
+}
+
+/// Called only after the released reference is gone (the Arc decrement has
+/// happened), so a woken consumer that rechecks custody sees the new counts.
+/// The wake runs outside every lock of this module and `wake_task` defers itself
+/// under disabled preemption.
+fn publish_teardown() {
+    TEARDOWN.publish(|task| {
+        let _ = crate::multitask::wake_task(task);
+    });
 }
 
 /// An attenuable capability, not a physical-address-bearing userspace token.
@@ -544,31 +523,14 @@ mod tests {
         let c = a.attenuate(BufferRights::ALL).unwrap();
         let hold = a.admit_mapping(0, PAGE_SIZE, false).unwrap();
         assert_eq!(a.custody_references(), 4);
-        let before = TEARDOWN_EPOCH.load(Ordering::SeqCst);
+        let before = TEARDOWN.epoch();
         drop(c);
-        assert!(TEARDOWN_EPOCH.load(Ordering::SeqCst) > before);
-        let before = TEARDOWN_EPOCH.load(Ordering::SeqCst);
+        assert!(TEARDOWN.epoch() > before);
+        let before = TEARDOWN.epoch();
         drop(hold);
-        assert!(TEARDOWN_EPOCH.load(Ordering::SeqCst) > before);
+        assert!(TEARDOWN.epoch() > before);
         assert_eq!(a.custody_references(), 2);
-        assert_eq!(teardown_epoch(), TEARDOWN_EPOCH.load(Ordering::SeqCst) & TEARDOWN_EPOCH_MASK);
-    }
-
-    #[test]
-    fn teardown_publish_wakes_an_armed_waiter_once_and_skips_an_unarmed_one() {
-        let (epoch, waiter) = (AtomicU64::new(5), AtomicU64::new(0));
-        publish_teardown_with(&epoch, &waiter, |_| panic!("nobody armed"));
-        assert_eq!(epoch.load(Ordering::SeqCst), 6);
-        assert!(arm_waiter_slot(&waiter, 9, |_| true));
-        assert!(arm_waiter_slot(&waiter, 9, |_| true), "re-arming the same task is idempotent");
-        assert!(!arm_waiter_slot(&waiter, 10, |_| true), "a live waiter is not displaced");
-        assert!(arm_waiter_slot(&waiter, 10, |t| t != 9), "a dead waiter is reclaimed");
-        let mut woken = alloc::vec::Vec::new();
-        publish_teardown_with(&epoch, &waiter, |t| woken.push(t));
-        publish_teardown_with(&epoch, &waiter, |t| woken.push(t));
-        assert_eq!(woken, [10]);
-        assert_eq!(epoch.load(Ordering::SeqCst), 8);
-        assert!(!arm_waiter_slot(&waiter, 0, |_| true));
+        assert_eq!(teardown_epoch(), TEARDOWN.epoch() & TEARDOWN_EPOCH_MASK);
     }
 
     #[test]

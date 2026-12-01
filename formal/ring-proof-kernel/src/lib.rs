@@ -181,3 +181,70 @@ mod lane_p3_concurrency;
 mod lane_p3_exhaustive;
 #[cfg(kani)]
 mod lane_p3_kani;
+lane!(lane_lf, "lane_lf_shim.rs");
+#[cfg(test)]
+mod lane_lf_concurrency;
+
+// A production singleton (`static GROUPS: [Group; N]`) cannot hold loom or shuttle
+// atomics: neither tool's atomics are `const`, and a static would carry state
+// from one explored execution into the next. A registered rule retargets such a
+// static to a `ProofTable`; every model installs a fresh table before it spawns
+// a thread and the leaked table is never reused by a later execution.
+/// Model-scoped stand-in for a production `static` table.
+pub struct ProofTable<T: 'static> {
+    current: std::sync::Mutex<Option<&'static T>>,
+    serial: std::sync::Mutex<()>,
+}
+
+impl<T: 'static> ProofTable<T> {
+    pub const fn new() -> Self {
+        Self { current: std::sync::Mutex::new(None), serial: std::sync::Mutex::new(()) }
+    }
+
+    /// Tests that share one table must not overlap: hold this across the model.
+    pub fn exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.serial.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Installs the table of the execution about to run.
+    pub fn install(&self, table: T) {
+        let leaked: &'static T = Box::leak(Box::new(table));
+        *self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(leaked);
+    }
+
+    pub fn table(&self) -> &'static T {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expect("a proof installs the table before it runs the protocol")
+    }
+}
+
+/// Stand-in for `kernel-ps`'s `ProcessHandle` (slot index plus generation).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProofProcessHandle {
+    index: usize,
+    generation: u32,
+}
+
+impl ProofProcessHandle {
+    pub const fn new(index: usize, generation: u32) -> Self {
+        Self { index, generation }
+    }
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+}
+#[cfg(test)]
+mod lane_lf_a_concurrency;
+#[cfg(test)]
+mod lane_lf_b_concurrency;
+#[cfg(test)]
+mod lane_lf_c_concurrency;
+#[cfg(test)]
+mod lane_lf_d_concurrency;
+#[cfg(test)]
+mod lane_lf_e_concurrency;

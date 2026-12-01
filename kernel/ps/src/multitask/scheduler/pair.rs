@@ -8,7 +8,10 @@
 //! - **Lifecycle:** `Vacant -> Preparing -> Live -> Breaking -> Vacant`. Cold pair
 //!   formation claims the partner into `Paired` first while `Preparing`, aborts cleanly
 //!   back to `Blocked` if a break/race arrives before `Live` commits, and publishes a
-//!   single `Live` state once both members' leases are safely held.
+//!   single `Live` state once both members' leases are safely held. A warm switch
+//!   (`try_warm_call`, `try_reply`) is admitted by `begin_switch` only while `Live` with
+//!   no break recorded, refuses posts while `FLAG_SWITCHING` is set, and publishes the
+//!   new partner under a fresh pair generation (`end_switch`).
 //! - **Concurrency:** remote observers (`retire_slot`, `conservation`, `wake_publication`,
 //!   `ipc_handoff`, affinity migration) read `PAIR_PARTNER` / `PAIR_STATES` lock-free and
 //!   post exact-generation break requests; only the owning CPU (with IRQs masked under
@@ -24,7 +27,8 @@
 
 #[cfg(not(test))]
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use core::sync::atomic::Ordering;
 
 use kernel_object::api::identity::ObjectIdentity;
 use nucleus_core::util::cache_padded::CachePadded;
@@ -51,38 +55,11 @@ use super::{
     runtime_profile, sync_handoff, task_directory, task_weight,
 };
 
-const PHASE_MASK: u64 = 0x3;
-const PHASE_VACANT: u64 = 0;
-const PHASE_PREPARING: u64 = 1;
-const PHASE_LIVE: u64 = 2;
-const PHASE_BREAKING: u64 = 3;
-
-const FLAG_BREAK_REQUESTED: u64 = 1 << 2;
-const FLAG_WAKE_PARTNER: u64 = 1 << 3;
-const GEN_SHIFT: u32 = 16;
-
-struct PairControl {
-    state: AtomicU64,
-    partner_slot_plus1: AtomicU64,
-    partner_owner_gen: AtomicU64,
-    generation_counter: AtomicU64,
-}
-
-impl PairControl {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU64::new(PHASE_VACANT),
-            partner_slot_plus1: AtomicU64::new(0),
-            partner_owner_gen: AtomicU64::new(0),
-            generation_counter: AtomicU64::new(1),
-        }
-    }
-
-    #[inline]
-    fn pack(phase: u64, flags: u64, pair_gen: u64) -> u64 {
-        (pair_gen << GEN_SHIFT) | (flags & !PHASE_MASK & ((1 << GEN_SHIFT) - 1)) | (phase & PHASE_MASK)
-    }
-}
+/// Control word and partner identity; the protocol state machine lives there.
+mod control;
+use control::{FLAG_WAKE_PARTNER, PHASE_LIVE, PHASE_VACANT, PairControl, current_phase};
+#[cfg(test)]
+use control::{FLAG_BREAK_REQUESTED, PHASE_BREAKING, PHASE_PREPARING};
 
 static PAIR_CONTROLS: [CachePadded<PairControl>; MAX_TRACKED_CPUS] =
     [const { CachePadded::new(PairControl::new()) }; MAX_TRACKED_CPUS];
@@ -159,16 +136,9 @@ fn with_pair_image<R>(cpu: usize, f: impl FnOnce(&mut PairImage) -> R) -> R {
     }
 }
 
-#[inline]
-fn current_phase(word: u64) -> u64 {
-    word & PHASE_MASK
-}
-
 pub(in crate::multitask::scheduler) fn reset_before_publication() {
     for cpu in 0..MAX_TRACKED_CPUS {
-        PAIR_CONTROLS[cpu].partner_slot_plus1.store(0, Ordering::Release);
-        PAIR_CONTROLS[cpu].partner_owner_gen.store(0, Ordering::Release);
-        PAIR_CONTROLS[cpu].state.store(PHASE_VACANT, Ordering::Release);
+        PAIR_CONTROLS[cpu].vacate();
         with_pair_image(cpu, |img| {
             let _ = img.partner_pin.take();
             let _ = img.partner_permit.take();
@@ -185,46 +155,20 @@ pub(in crate::multitask::scheduler) fn holds_partner(
     slot: usize,
     expected_gen: u64,
 ) -> bool {
-    let Some(ctrl) = PAIR_CONTROLS.get(cpu) else {
-        return false;
-    };
-    let state = ctrl.state.load(Ordering::Acquire);
-    let phase = current_phase(state);
-    if !matches!(phase, PHASE_PREPARING | PHASE_LIVE | PHASE_BREAKING) {
-        return false;
-    }
-    let partner = ctrl.partner_slot_plus1.load(Ordering::Acquire);
-    let partner_gen = ctrl.partner_owner_gen.load(Ordering::Acquire);
-    partner == (slot as u64) + 1 && partner_gen == expected_gen
+    PAIR_CONTROLS
+        .get(cpu)
+        .is_some_and(|ctrl| ctrl.holds_partner(slot, expected_gen))
 }
 
 #[inline]
 pub(in crate::multitask) fn break_requested(cpu: usize) -> bool {
-    PAIR_CONTROLS.get(cpu).is_some_and(|ctrl| {
-        let word = ctrl.state.load(Ordering::Acquire);
-        matches!(current_phase(word), PHASE_PREPARING | PHASE_LIVE)
-            && (word & FLAG_BREAK_REQUESTED) != 0
-    })
+    PAIR_CONTROLS.get(cpu).is_some_and(|ctrl| ctrl.break_requested())
 }
 
 fn post_break_flags(cpu: usize, slot: usize, expected_gen: u64, add_flags: u64) -> bool {
-    let Some(ctrl) = PAIR_CONTROLS.get(cpu) else {
-        return false;
-    };
-    ctrl.state
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-            let phase = current_phase(word);
-            if !matches!(phase, PHASE_PREPARING | PHASE_LIVE) {
-                return None;
-            }
-            let p = ctrl.partner_slot_plus1.load(Ordering::Acquire);
-            let g = ctrl.partner_owner_gen.load(Ordering::Acquire);
-            if p != (slot as u64) + 1 || g != expected_gen {
-                return None;
-            }
-            Some(word | FLAG_BREAK_REQUESTED | add_flags)
-        })
-        .is_ok()
+    PAIR_CONTROLS
+        .get(cpu)
+        .is_some_and(|ctrl| ctrl.post_break_flags(slot, expected_gen, add_flags))
 }
 
 pub(in crate::multitask::scheduler) fn request_break_for_retire(
@@ -275,27 +219,12 @@ pub(in crate::multitask) fn dissolve_if_live(scope: &DispatchPreemption<'_>) {
     }
     let cpu = scope.cpu();
     let ctrl = &PAIR_CONTROLS[cpu];
-    let prev = ctrl.state.load(Ordering::Acquire);
-    if current_phase(prev) != PHASE_LIVE {
-        return;
-    }
     // Atomically transition Live -> Breaking while capturing any concurrent wake/retire flag.
     // Because `post_break_flags` refuses updates once phase leaves `Live`,
     // `final_word` records every `FLAG_WAKE_PARTNER` bit guaranteed by `true`.
-    let mut final_word = prev;
-    if ctrl
-        .state
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-            if current_phase(word) != PHASE_LIVE {
-                return None;
-            }
-            final_word = (word & !PHASE_MASK) | PHASE_BREAKING;
-            Some(final_word)
-        })
-        .is_err()
-    {
+    let Some(final_word) = ctrl.begin_break() else {
         return;
-    }
+    };
 
     let (partner, pin, permit, placement) = with_pair_image(cpu, |img| {
         let partner_idx = img.active_idx ^ 1;
@@ -342,9 +271,7 @@ pub(in crate::multitask) fn dissolve_if_live(scope: &DispatchPreemption<'_>) {
         }
     }
 
-    ctrl.partner_slot_plus1.store(0, Ordering::Release);
-    ctrl.partner_owner_gen.store(0, Ordering::Release);
-    ctrl.state.store(PHASE_VACANT, Ordering::Release);
+    ctrl.vacate();
 
     drop(placement);
     drop(permit);
@@ -441,7 +368,7 @@ pub(in crate::multitask::scheduler) fn try_call(
     }
 
     let ctrl = &PAIR_CONTROLS[cpu];
-    let phase = current_phase(ctrl.state.load(Ordering::Acquire));
+    let phase = current_phase(ctrl.load());
 
     if phase == PHASE_LIVE {
         if let Some(next_rsp) = try_warm_call(
@@ -524,7 +451,7 @@ fn try_warm_call(
             Some(true) => true,
             _ => false,
         };
-        if !donated || break_requested(cpu) {
+        if !donated {
             return None;
         }
         Some((
@@ -536,10 +463,22 @@ fn try_warm_call(
         ))
     })?;
 
+    // Admit the switch only while no break is recorded. From here posts are refused
+    // until `end_switch` publishes the new partner, so no post can name the old one.
+    if !ctrl.begin_switch() {
+        with_pair_image(cpu, |img| {
+            img.partner_pin = Some(partner_pin);
+            img.partner_permit = Some(partner_permit);
+            img.partner_placement = Some(partner_placement);
+        });
+        return None;
+    }
+
     // Check c_owner can park and partner can resume.
     // SAFETY: masked lane scope; `c` is Current on `cpu`.
     unsafe { runqueue::simd_tls::save_simd_state_lane(c, c_id) };
     let Ok(c_paired) = runqueue::pair_park(c, c_owner, cpu) else {
+        ctrl.cancel_switch();
         with_pair_image(cpu, |img| {
             img.partner_pin = Some(partner_pin);
             img.partner_permit = Some(partner_permit);
@@ -586,8 +525,7 @@ fn try_warm_call(
         img.partner_permit = Some(out_permit);
         img.partner_placement = out_placement;
     });
-    ctrl.partner_slot_plus1.store(c as u64 + 1, Ordering::Release);
-    ctrl.partner_owner_gen.store(c_paired.generation, Ordering::Release);
+    ctrl.end_switch(c, c_paired.generation);
 
     Some(next_rsp)
 }
@@ -606,7 +544,7 @@ fn try_cold_call(
     clock: &crate::arch::rtc::ClockSample,
 ) -> Option<usize> {
     let ctrl = &PAIR_CONTROLS[cpu];
-    if current_phase(ctrl.state.load(Ordering::Acquire)) != PHASE_VACANT {
+    if current_phase(ctrl.load()) != PHASE_VACANT {
         return None;
     }
 
@@ -650,7 +588,7 @@ fn try_cold_call(
         return None;
     }
     let s_view = frame_publication::return_view(s).filter(|v| v.user_mode_task)?;
-    if current_phase(ctrl.state.load(Ordering::Acquire)) != PHASE_VACANT {
+    if current_phase(ctrl.load()) != PHASE_VACANT {
         return None;
     }
 
@@ -662,15 +600,9 @@ fn try_cold_call(
         return None;
     }
 
-    let pair_gen = ctrl.generation_counter.fetch_add(1, Ordering::Relaxed);
-    let preparing_word = PairControl::pack(PHASE_PREPARING, 0, pair_gen);
-    if ctrl
-        .state
-        .compare_exchange(PHASE_VACANT, preparing_word, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Some(pair_gen) = ctrl.begin_prepare() else {
         return None;
-    }
+    };
 
     // Park caller `c` into Paired (`Running -> Paired`) while masked on `cpu`.
     // `partner_slot_plus1` stays 0 until `lane_claim` succeeds, so any failure before
@@ -678,7 +610,7 @@ fn try_cold_call(
     // SAFETY: masked lane scope; `c` is Current on `cpu`.
     unsafe { runqueue::simd_tls::save_simd_state_lane(c, c_id) };
     let Ok(c_paired) = runqueue::pair_park(c, c_owner, cpu) else {
-        ctrl.state.store(PHASE_VACANT, Ordering::Release);
+        ctrl.abort_prepare();
         return None;
     };
 
@@ -691,7 +623,7 @@ fn try_cold_call(
     let Some((claimed, mut s_placement)) = claimed else {
         let _ = runqueue::pair_resume(c, c_paired, cpu)
             .expect("paired caller vanished during cold claim rollback");
-        ctrl.state.store(PHASE_VACANT, Ordering::Release);
+        ctrl.abort_prepare();
         return None;
     };
 
@@ -701,8 +633,7 @@ fn try_cold_call(
         .expect("cold paired claim won owner CAS after parked_cpu match without resident loans");
     s_placement.bind_claimed(s_running);
 
-    ctrl.partner_slot_plus1.store(c as u64 + 1, Ordering::Release);
-    ctrl.partner_owner_gen.store(c_paired.generation, Ordering::Release);
+    ctrl.publish_partner(c, c_paired.generation);
 
     let c_pin = stack_resources::cpu_leases::swap_paired(cpu, c, loans.pin);
     let c_permit = identity_execution::banks::swap_paired(cpu, c, loans.permit);
@@ -748,9 +679,7 @@ fn try_cold_call(
         img.partner_permit = Some(c_permit);
         img.partner_placement = c_placement;
     });
-    let _ = ctrl.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-        Some((word & !PHASE_MASK) | PHASE_LIVE)
-    });
+    ctrl.make_live();
 
     Some(next_rsp)
 }
@@ -769,7 +698,7 @@ pub(in crate::multitask::scheduler) fn try_reply(
 ) -> Option<usize> {
     let cpu = scope.cpu();
     let ctrl = &PAIR_CONTROLS[cpu];
-    if current_phase(ctrl.state.load(Ordering::Acquire)) != PHASE_LIVE {
+    if current_phase(ctrl.load()) != PHASE_LIVE {
         return None;
     }
     if break_requested(cpu)
@@ -855,10 +784,23 @@ pub(in crate::multitask::scheduler) fn try_reply(
         return None;
     };
 
+    // Same switching window as `try_warm_call`: no post may name the caller's old
+    // partner identity while the caller is parked and its successor is published.
+    if !ctrl.begin_switch() {
+        with_pair_image(cpu, |img| {
+            img.partner_pin = Some(c_pin);
+            img.partner_permit = Some(c_permit);
+            img.partner_placement = Some(c_placement);
+        });
+        dissolve_if_live(scope);
+        return None;
+    }
+
     let _ = donation_ledger::release_reply_lane(caller_member.slot, caller_id, reply);
     // SAFETY: masked lane scope; `s` is Current on `cpu`.
     unsafe { runqueue::simd_tls::save_simd_state_lane(s, s_id) };
     let Ok(s_paired) = runqueue::pair_park(s, s_owner, cpu) else {
+        ctrl.cancel_switch();
         with_pair_image(cpu, |img| {
             img.partner_pin = Some(c_pin);
             img.partner_permit = Some(c_permit);
@@ -904,8 +846,7 @@ pub(in crate::multitask::scheduler) fn try_reply(
         img.partner_permit = Some(out_permit);
         img.partner_placement = out_placement;
     });
-    ctrl.partner_slot_plus1.store(s as u64 + 1, Ordering::Release);
-    ctrl.partner_owner_gen.store(s_paired.generation, Ordering::Release);
+    ctrl.end_switch(s, s_paired.generation);
 
     Some(next_rsp)
 }

@@ -17,7 +17,7 @@
 //! - **Evidence:** Focused unit tests plus `pager-fault-slot-lifecycle` TLC,
 //!   spec mutations, and implementation mutations.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use rustos_user_abi::pager::{
     PAGER_FAULT_ABI_VERSION, PagerEndpointCapabilityWire, PagerFaultRequestWire,
@@ -44,6 +44,27 @@ const SLOT_BLOCKED_ON_PAGER: u64 = 3;
 const SLOT_REPLY_CLAIMED: u64 = 4;
 const SLOT_DISPATCHED_TO_PAGER: u64 = 5;
 const SLOT_CANCEL_CLAIMED: u64 = 6;
+
+// The slot word is `generation << STATE_BITS | state`. Every transition a token
+// holder performs is one CAS on the whole word, so a token of an old generation
+// can never move the state of the next generation: checking the generation in a
+// separate load and then CASing only the state left a window in which a
+// release, a reservation and a publication of the next generation fit.
+const STATE_BITS: u32 = 8;
+const STATE_MASK: u64 = (1 << STATE_BITS) - 1;
+const _: () = assert!(MAX_SLOT_GENERATION < 1 << (64 - STATE_BITS));
+
+const fn slot_word(generation: u64, state: u64) -> u64 {
+    (generation << STATE_BITS) | state
+}
+
+const fn word_state(word: u64) -> u64 {
+    word & STATE_MASK
+}
+
+const fn word_generation(word: u64) -> u64 {
+    word >> STATE_BITS
+}
 
 /// The observable custody state of one pager fault token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -324,43 +345,39 @@ impl PagerFaultTable {
             return Err(PagerFaultSlotError::Malformed);
         }
 
-        let Some((index, slot)) = self.slots.iter().enumerate().find(|(_, slot)| {
+        let Some((index, slot, generation)) = self.slots.iter().enumerate().find_map(|(index, slot)| {
+            let observed = slot.state.load(Ordering::Relaxed);
+            if word_state(observed) != SLOT_FREE {
+                return None;
+            }
+            // An exhausted generation retires the slot: it is never claimed
+            // again, so no usable token is ever published for it.
+            let generation = word_generation(observed)
+                .checked_add(1)
+                .filter(|generation| *generation <= MAX_SLOT_GENERATION)?;
             // ORDERING: Acquire on success pairs with the Release store that
             // freed this slot, so the winning claimant observes the previous
             // reservation's teardown before it writes any payload of its own.
             slot.state
                 .compare_exchange(
-                    SLOT_FREE,
-                    SLOT_INITIALIZING,
+                    observed,
+                    slot_word(generation, SLOT_INITIALIZING),
                     // ORDERING: see above; Acquire claims the freed slot.
                     Ordering::Acquire,
                     Ordering::Relaxed,
                 )
-                .is_ok()
+                .ok()
+                .map(|_| (index, slot, generation))
         }) else {
             return Err(PagerFaultSlotError::Pressure);
         };
-
-        let previous_generation = slot.generation.load(Ordering::Relaxed);
-        let Some(generation) = previous_generation.checked_add(1) else {
-            // ORDERING: Release publishes the abandoned reservation, so the
-            // next Acquire claimant cannot observe this half-initialised slot.
-            slot.state.store(SLOT_FREE, Ordering::Release);
-            return Err(PagerFaultSlotError::Pressure);
-        };
-        if generation > MAX_SLOT_GENERATION {
-            // ORDERING: same Release rollback edge; an exhausted generation
-            // must free the slot without publishing a usable token.
-            slot.state.store(SLOT_FREE, Ordering::Release);
-            return Err(PagerFaultSlotError::Pressure);
-        }
         let slot_part = u64::try_from(index + 1).expect("pager fault slot index fits in u64");
         let token = (generation << SLOT_BITS) | slot_part;
         request.fault_token = token;
         if !request.is_canonical() {
             // ORDERING: a malformed request is rejected before publication;
             // Release frees the slot without exposing its stamped token.
-            slot.state.store(SLOT_FREE, Ordering::Release);
+            slot.state.store(slot_word(generation, SLOT_FREE), Ordering::Release);
             return Err(PagerFaultSlotError::Malformed);
         }
 
@@ -369,7 +386,7 @@ impl PagerFaultTable {
             Err(error) => {
                 // ORDERING: the grant factory failed, so Release returns the
                 // slot before any frame authority becomes observable.
-                slot.state.store(SLOT_FREE, Ordering::Release);
+                slot.state.store(slot_word(generation, SLOT_FREE), Ordering::Release);
                 return Err(error);
             }
         };
@@ -384,7 +401,7 @@ impl PagerFaultTable {
             // ORDERING: anonymous requests need their exact zeroed grant;
             // private files need no reserve frame and must carry none.
             // Release frees malformed authority before a dispatcher sees it.
-            slot.state.store(SLOT_FREE, Ordering::Release);
+            slot.state.store(slot_word(generation, SLOT_FREE), Ordering::Release);
             return Err(PagerFaultSlotError::Malformed);
         }
 
@@ -397,7 +414,7 @@ impl PagerFaultTable {
         );
         // ORDERING: the single Release publishes request, endpoint, and exact
         // token-bound frame grant as one indivisible dispatch reservation.
-        slot.state.store(SLOT_FAULT_PENDING, Ordering::Release);
+        slot.state.store(slot_word(generation, SLOT_FAULT_PENDING), Ordering::Release);
         Ok(PagerFaultReservation {
             token,
             state: PagerFaultState::FaultPending,
@@ -415,10 +432,10 @@ impl PagerFaultTable {
         // loading Relaxed payload fields; no reply authority exists for an
         // initializing or freed slot.
         let before = slot.state.load(Ordering::Acquire);
-        let state = decode_state(before).ok_or(PagerFaultSlotError::Stale)?;
-        if slot.generation.load(Ordering::Relaxed) != generation {
+        if word_generation(before) != generation {
             return Err(PagerFaultSlotError::Stale);
         }
+        let state = decode_state(word_state(before)).ok_or(PagerFaultSlotError::Stale)?;
         let reservation = slot.read_reservation(token, state);
         // ORDERING: matching this second Acquire observation proves that a
         // consume/cancel transition did not invalidate the Relaxed fields while
@@ -431,12 +448,8 @@ impl PagerFaultTable {
 
     fn mark_blocked(&self, token: u64) -> Result<(), PagerFaultSlotError> {
         let (slot, generation) = self.slot_for_token(token)?;
-        // ORDERING: acquire the slot generation before accepting a blocked
-        // transition, so a recycled index cannot turn an old fault token into
-        // authority over a new request.
-        if slot.generation.load(Ordering::Acquire) != generation {
-            return Err(PagerFaultSlotError::Stale);
-        }
+        // The CAS names the token's generation, so a recycled index cannot
+        // turn an old fault token into authority over a new request.
         // ORDERING: the fused scheduler handoff invokes this AcqRel transition
         // after it has accepted the exact reply wait and before it releases the
         // CPU. A reply claimant therefore cannot observe BlockedOnPager first.
@@ -444,15 +457,15 @@ impl PagerFaultTable {
         // scheduler-coupled pager-blocked authority to a reply claimant.
         slot.state
             .compare_exchange(
-                SLOT_FAULT_PENDING,
-                SLOT_BLOCKED_ON_PAGER,
+                slot_word(generation, SLOT_FAULT_PENDING),
+                slot_word(generation, SLOT_BLOCKED_ON_PAGER),
                 // ORDERING: AcqRel commits the scheduler-coupled blocked
                 // authority before either the faulting task or pagerd runs.
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .map(|_| ())
-            .map_err(|state| state_error(state))
+            .map_err(|observed| word_error(observed, generation))
     }
 
     /// Claims one blocked fault for the pagerd rendezvous worker that will
@@ -469,7 +482,8 @@ impl PagerFaultTable {
         for (index, slot) in self.slots.iter().enumerate() {
             // ORDERING: Acquire observes the request published before the
             // fault owner committed its blocked state.
-            if slot.state.load(Ordering::Acquire) != SLOT_BLOCKED_ON_PAGER {
+            let observed = slot.state.load(Ordering::Acquire);
+            if word_state(observed) != SLOT_BLOCKED_ON_PAGER {
                 continue;
             }
             if slot.endpoint_slot.load(Ordering::Relaxed) != endpoint.slot
@@ -479,16 +493,17 @@ impl PagerFaultTable {
                 continue;
             }
             // ORDERING: the state Acquire above publishes every fixed slot
-            // field; generation Acquire additionally rejects recycled slots.
-            let generation = slot.generation.load(Ordering::Acquire);
+            // field; the CAS below names the observed generation, so a slot
+            // recycled since the endpoint check fails it.
+            let generation = word_generation(observed);
             if generation == 0 {
                 continue;
             }
             if slot
                 .state
                 .compare_exchange(
-                    SLOT_BLOCKED_ON_PAGER,
-                    SLOT_DISPATCHED_TO_PAGER,
+                    observed,
+                    slot_word(generation, SLOT_DISPATCHED_TO_PAGER),
                     // ORDERING: the blocked fault's complete request becomes
                     // visible to exactly one pagerd worker before it receives
                     // the dispatch wire.
@@ -520,18 +535,17 @@ impl PagerFaultTable {
             return Err(PagerFaultSlotError::Authority);
         }
         let (slot, generation) = self.slot_for_token(token)?;
-        // ORDERING: Acquire distinguishes this live generation from a slot
-        // that cancellation already released for reuse.
-        if slot.generation.load(Ordering::Acquire) != generation {
-            return Err(PagerFaultSlotError::Stale);
-        }
         // Check lifetime and state before ownership: a cancelled or recycled
         // token must never be misreported as a worker-authority violation.
         // ORDERING: Acquire observes dispatch publication before authority is
-        // inspected and reply ownership is claimed.
-        let state = slot.state.load(Ordering::Acquire);
-        if state != SLOT_DISPATCHED_TO_PAGER {
-            return Err(state_error(state));
+        // inspected and reply ownership is claimed, and distinguishes this live
+        // generation from a slot that cancellation already released for reuse.
+        let observed = slot.state.load(Ordering::Acquire);
+        if word_generation(observed) != generation {
+            return Err(PagerFaultSlotError::Stale);
+        }
+        if word_state(observed) != SLOT_DISPATCHED_TO_PAGER {
+            return Err(state_error(word_state(observed)));
         }
         // ORDERING: an Acquire load pairs with the rendezvous dispatch stamp,
         // so an arbitrary pagerd worker cannot turn a guessed live token into
@@ -541,14 +555,14 @@ impl PagerFaultTable {
         }
         slot.state
             .compare_exchange(
-                SLOT_DISPATCHED_TO_PAGER,
-                SLOT_REPLY_CLAIMED,
+                slot_word(generation, SLOT_DISPATCHED_TO_PAGER),
+                slot_word(generation, SLOT_REPLY_CLAIMED),
                 // ORDERING: AcqRel is the one-shot reply linearization point;
                 // a failed Acquire reports the winning terminal transition.
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map_err(state_error)?;
+            .map_err(|observed| word_error(observed, generation))?;
         self.snapshot(token)
     }
 
@@ -571,49 +585,43 @@ impl PagerFaultTable {
             return Err(PagerFaultSlotError::Transition);
         }
         let (slot, generation) = self.slot_for_token(token)?;
-        // ORDERING: Acquire rejects a recycled slot, so a stale token cannot
-        // drive the terminal transition of a newer reservation.
-        if slot.generation.load(Ordering::Acquire) != generation {
-            return Err(PagerFaultSlotError::Stale);
-        }
+        // The CAS names the token's generation, so a stale token cannot drive
+        // the terminal transition of a newer reservation.
         slot.state
             .compare_exchange(
-                encode_state(expected),
-                SLOT_CANCEL_CLAIMED,
+                slot_word(generation, encode_state(expected)),
+                slot_word(generation, SLOT_CANCEL_CLAIMED),
                 // ORDERING: AcqRel elects cancellation against dispatch and
                 // reply claim before any wake can expose the terminal result.
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map_err(state_error)?;
+            .map_err(|observed| word_error(observed, generation))?;
         self.snapshot(token)
     }
 
     fn release(&self, token: u64, expected: PagerFaultState) -> Result<(), PagerFaultSlotError> {
         let (slot, generation) = self.slot_for_token(token)?;
-        // ORDERING: this acquire rejects stale cancel/consume authority before
-        // the terminal state CAS clears the slot for a future generation.
-        if slot.generation.load(Ordering::Acquire) != generation {
-            return Err(PagerFaultSlotError::Stale);
-        }
+        // The CAS names the token's generation, so stale cancel/consume
+        // authority cannot free the slot of a future generation.
         let expected = encode_state(expected);
         // ORDERING: this AcqRel CAS elects the consume/cancel winner before
         // clear() removes payload authority and releases the next generation.
         slot.state
             .compare_exchange(
-                expected,
-                SLOT_INITIALIZING,
+                slot_word(generation, expected),
+                slot_word(generation, SLOT_INITIALIZING),
                 // ORDERING: AcqRel elects a terminal consume/cancel winner
                 // before the Relaxed payload clear below.
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map_err(state_error)?;
+            .map_err(|observed| word_error(observed, generation))?;
         slot.clear();
         // ORDERING: clear every Relaxed payload field before Free is released;
         // the next generation's reservation cannot inherit a prior fault's
         // endpoint, request, or frame authority.
-        slot.state.store(SLOT_FREE, Ordering::Release);
+        slot.state.store(slot_word(generation, SLOT_FREE), Ordering::Release);
         Ok(())
     }
 
@@ -647,6 +655,16 @@ const fn encode_state(state: PagerFaultState) -> u64 {
         PagerFaultState::DispatchedToPager => SLOT_DISPATCHED_TO_PAGER,
         PagerFaultState::ReplyClaimed => SLOT_REPLY_CLAIMED,
         PagerFaultState::CancelClaimed => SLOT_CANCEL_CLAIMED,
+    }
+}
+
+/// The error for a failed whole-word CAS: another generation is `Stale`, the
+/// same generation in another state is judged by that state.
+fn word_error(observed: u64, generation: u64) -> PagerFaultSlotError {
+    if word_generation(observed) != generation {
+        PagerFaultSlotError::Stale
+    } else {
+        state_error(word_state(observed))
     }
 }
 
@@ -715,6 +733,14 @@ impl PagerFaultWaiterTable {
             // ORDERING: Release publishes the complete endpoint identity to
             // exception ingress and later cancellation.
             slot.store(task_id, Ordering::Release);
+            // ORDERING: store-buffering with `mark_blocked` then
+            // `take_one_for_endpoint`. The caller re-checks for a dispatchable
+            // fault after this returns; without a full fence that re-check may
+            // read the pre-block state while the fault's waiter lookup still
+            // reads the pre-registration table, so neither side wakes the
+            // other and the fault sleeps until its deadline. Pairs with the
+            // fence in `take_one_for_endpoint`.
+            fence(Ordering::SeqCst);
             return true;
         }
         false
@@ -724,6 +750,9 @@ impl PagerFaultWaiterTable {
         if !endpoint.has_authority() {
             return None;
         }
+        // ORDERING: pairs with the fence in `register`; the blocked-state CAS
+        // that precedes this lookup must be ordered before the waiter loads.
+        fence(Ordering::SeqCst);
         for (index, task_id) in self.task_ids.iter().enumerate() {
             // ORDERING: Acquire observes all endpoint fields published before
             // the task identity and ignores the initializing sentinel.

@@ -1,6 +1,7 @@
 //! Saved-header readers and the Local/Direct -> Running CAS share one leaf.
 //! Allocation refs retain bytes; this separate admission excludes CPU claims.
 use super::super::runqueue;
+use super::frame_count;
 use super::{PublishedFrameView, ResourceCell, Resources, StackPin, resource, try_resource};
 use crate::multitask::cpu_local;
 #[cfg(not(rustos_boot_image))]
@@ -160,18 +161,17 @@ fn register(
     // Claims perform their owner CAS under this same leaf. Once registered,
     // no Local/Direct claim can activate these bytes until this reader drops.
     // ORDERING: AcqRel; registration and zero-reader admission share the leaf.
-    cell.readers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_add(1)).ok()?;
+    if !frame_count::register(&cell.readers) {
+        return None;
+    }
     Some(ReaderRegistration { slot, _local: PhantomData })
 }
 
 impl Drop for ReaderRegistration {
     fn drop(&mut self) {
-        // ORDERING: Release publishes every byte this reader observed before a
+        // The count's Release publishes every byte this reader observed before a
         // claim's Acquire read of zero under the leaf can activate the frame.
-        resource(self.slot)
-            .readers
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_sub(1))
-            .expect("frame reader released twice");
+        frame_count::unregister(&resource(self.slot).readers);
     }
 }
 
@@ -195,12 +195,12 @@ fn claim_eligible(
     // ORDERING: Acquire pairs with reader release. Registration needs this
     // same leaf. A consuming claim may retain ONLY its own original reader;
     // any independent observer still refuses without spending queue custody.
-    let readers = cell.readers.load(Ordering::Acquire);
     let allowed = u32::from(original.is_some());
+    let quiet = frame_count::quiet(&cell.readers, allowed);
     if original.is_some_and(|reader| !core::ptr::eq(cell, resource(reader.pin.slot))) {
         return false;
     }
-    if resources.reservation.is_some() || readers != allowed || resources.frame_writing {
+    if resources.reservation.is_some() || !quiet || resources.frame_writing {
         return false;
     }
     #[cfg(not(test))]
@@ -306,7 +306,7 @@ pub(in crate::multitask::scheduler) fn with_claim_activation_for_reader<R>(
 #[cfg(test)]
 pub(in crate::multitask::scheduler) fn test_count(slot: usize) -> u32 {
     try_resource(slot)
-        .map_or(0, |cell| cell.readers.load(Ordering::Acquire))
+        .map_or(0, |cell| frame_count::count(&cell.readers))
 }
 
 #[cfg(test)]

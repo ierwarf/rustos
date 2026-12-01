@@ -1,0 +1,15 @@
+# lane_lf registry rows for agent e (source/rule/proof); same format as lf.tsv
+# Lazy donation edges (kernel/ps donation_ledger): the slot word CAS, the dirty-donor
+# bitmap and the settle drain are extracted core-only, so production calls them verbatim.
+source	lfe_lazy_protocol	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/scheduler/donation_ledger/lazy_protocol.rs	lazy donation edge slot word, dirty-donor bitmap mark/drain and settle against the ledger leaf
+proof	lfe-lazy-mark-drain	loom+shuttle	lfe_lazy_protocol	lazy_marked_slots_survive_a_concurrent_drain	a dirty mark racing a drain is visited exactly once, by that drain or by the next one, across all three bitmap levels
+proof	lfe-lazy-reserve-settle	loom+shuttle	lfe_lazy_protocol	lazy_reservation_is_settled_or_survives_a_concurrent_settle	a lazy reservation racing a settle ends as exactly one ledger reservation and an idle slot, never lost or duplicated
+proof	lfe-lazy-bind-release-settle	loom+shuttle	lfe_lazy_protocol	lazy_bind_and_release_agree_with_a_concurrent_settle	bind, release and the locked fallbacks against a concurrent settle leave the ledger empty, the receiver word clear and the slot idle, with no duplicate entry
+source	lfe_exec_units	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/current_identity/execution/units.rs	execution permit count (acquire, last-release reap signal) and per-CPU bank cells
+source	lfe_frame_count	lane_lf	0	loom	kernel/ps/src/multitask/scheduler/stack_resources/frame_count.rs	frame reader count against the resource leaf: a claim never writes bytes a registered reader may read
+source	lfe_cohort_word	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/current_identity/cohort_word.rs	cohort batch epoch/phase CAS (begin, publish, release, poison) and member cookie seal, unseal and admission
+proof	lfe-exec-last-release	loom+shuttle	lfe_exec_units	exec_last_release_is_the_only_reap_signal	two releases of a two-unit count: exactly one is the last and it alone requests the reap
+proof	lfe-exec-bank-holder	loom+shuttle	lfe_exec_units	exec_bank_unit_holds_the_count_until_it_leaves_the_bank	a unit parked in a bank keeps the count above zero: the reap runs once, by the last unit, never under a bank
+proof	lfe-frame-reader-bytes	loom	lfe_frame_count	frame_reader_bytes_are_never_written_by_a_claim	a claim that takes the frame with no registered reader never races a reader's byte read (loom UnsafeCell tracking)
+proof	lfe-cohort-begin	loom+shuttle	lfe_cohort_word	cohort_concurrent_begins_never_both_pend	two cohorts racing to begin one root: exactly one pends and the batch word names its epoch
+proof	lfe-cohort-release	loom+shuttle	lfe_cohort_word	cohort_released_epoch_is_never_admitted	after the single release point a stale cookie of that epoch is never admitted

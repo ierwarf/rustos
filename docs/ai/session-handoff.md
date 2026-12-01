@@ -6,6 +6,25 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## lane_lf Loom/Shuttle proofs (uncommitted on `master`, 2026-12-01)
+
+Added `formal/ring-proofs.d/lf*.tsv` + `lane_lf*_concurrency.rs` (74 sources,
+263 proofs). Verified: registry closure, `cargo test -q lf` in
+`formal/ring-proof-kernel` (87 pass), kernel-ps native tests for the touched
+modules (69) and kernel-hal `msi` (15). Not verified: `verify-all.sh`, any KVM
+run, `cargo xtask check`. Production changes: pager_fault (SB fences, generation
+in slot word), task_table publish bound, pair warm-switch gate, MSI `commit()`
+asserts a handler, plus behavior-preserving extractions (`msi_vector_pool`,
+`teardown_gate`, `lazy_protocol`, `units`, `frame_count`, `cohort_word`,
+`slot_protocol`, `image_phase`, `pair/control`, `dispatch_turn/turn_phase`).
+Open, reasoned but unproven (donation_ledger/lazy): `reserve` does not check an
+existing eager reservation of the same donor (debug panic, release silently
+drops the edge); `release` CAS has no generation (ABA if donor re-reserves
+mid-release); concurrent lazy `bind` to one receiver could overwrite the borrowed
+token; settle refusal is only a `debug_assert`. Also: `claim_dynamic_slot` leaks
+the fresh index when `ensure_slot` fails (OOM path); `request_break_for_retire`
+has no callers.
+
 ## Artifact lifetime reclaim (uncommitted on `master`)
 
 Root cause of the 188G tree: no artifact had an owner or lifetime, and

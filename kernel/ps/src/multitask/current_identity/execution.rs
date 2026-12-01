@@ -25,23 +25,19 @@ impl ExecutionPermit {
         self.slot
     }
     pub(in crate::multitask) fn park(self) -> usize {
-        let encoded = self.slot + 1;
+        let encoded = units::encode(self.slot);
         core::mem::forget(self);
         encoded
     }
     /// Only an atomic bank that consumed a parked unit may reconstruct it.
     pub(in crate::multitask) fn take(encoded: usize) -> Option<Self> {
-        (encoded != 0).then(|| Self { slot: encoded - 1 })
+        units::decode(encoded).map(|slot| Self { slot })
     }
 }
 impl Drop for ExecutionPermit {
     fn drop(&mut self) {
-        // ORDERING: AcqRel release pairs with zero-ref teardown checks.
-        let previous = ref_cell(self.slot)
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            })
-            .expect("execution permit released twice");
+        // The last release (count left at zero) is the only one that requests the reap.
+        let previous = units::release(ref_cell(self.slot));
         if previous == 1 {
             scheduler::retirement_cleanup::mark_reap_pending();
         }
@@ -232,12 +228,7 @@ pub(super) fn recover_binding_pin_for_test(slot: usize) {
 }
 
 fn acquire(slot: usize) -> Option<ExecutionPermit> {
-    try_ref_cell(slot)?
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            count.checked_add(1)
-        })
-        .ok()?;
-    Some(ExecutionPermit { slot })
+    units::acquire(try_ref_cell(slot)?).then(|| ExecutionPermit { slot })
 }
 fn eligible(writer: &IdentityWriter) -> Option<TaskIdentity> {
     if !writer.lifecycle.dispatchable() {
@@ -296,5 +287,6 @@ pub(in crate::multitask) fn binding(slot: usize) -> Option<u64> {
     with_writer(slot, |writer| writer.bound_task_id).flatten()
 }
 pub(in crate::multitask) mod banks;
+mod units;
 #[cfg(test)]
 mod tests;

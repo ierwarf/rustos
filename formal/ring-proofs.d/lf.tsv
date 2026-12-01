@@ -1,0 +1,65 @@
+# lane_lf registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
+# Lock-free kernel protocols whose property is the interleaving, not a sequence.
+# A production `static` table cannot hold loom/shuttle atomics, so a rule
+# retargets it to the lane's `ProofTable` (see lane_lf_shim.rs).
+# The charge sources are loom-only: shuttle 0.9.1's `fetch_update` is not atomic
+# when its closure performs another atomic operation (see lane_lf_concurrency.rs).
+source	lf_charge	lane_lf	0	loom	kernel/mm/src/memory/charge.rs	kernel-mm resident-page charge groups under racing admission, rollback and slot reuse
+source	lf_kmem_charge	lane_lf	0	loom	kernel/mm/src/memory/kmem_charge.rs	hierarchical kernel-object byte charge under racing admission and rollback
+rule	lf_charge	pub const CHARGE_GROUPS: usize = 64;	pub const CHARGE_GROUPS: usize = 3;
+rule	lf_charge	struct Group {	pub struct Group {
+rule	lf_charge	static GROUPS: [Group; CHARGE_GROUPS] = [const { Group::new() }; CHARGE_GROUPS];	pub static GROUPS: crate::ProofTable<[Group; CHARGE_GROUPS]> = crate::ProofTable::new(); pub fn fresh_groups() -> [Group; CHARGE_GROUPS] { core::array::from_fn(|_| Group::new()) }
+rule	lf_charge	GROUPS.get(	GROUPS.table().get(
+rule	lf_kmem_charge	use super::charge::{CHARGE_GROUPS, UNLIMITED};	use super::lf_charge::{CHARGE_GROUPS, UNLIMITED};
+rule	lf_kmem_charge	struct Group {	pub struct Group {
+rule	lf_kmem_charge	static GROUPS: [[Group; CHARGE_GROUPS]; CLASSES] =	pub static GROUPS: crate::ProofTable<[[Group; CHARGE_GROUPS]; CLASSES]> = crate::ProofTable::new(); pub fn fresh_groups() -> [[Group; CHARGE_GROUPS]; CLASSES] { core::array::from_fn(|_| core::array::from_fn(|_| Group::new())) } const _UNUSED: () =
+rule	lf_kmem_charge	[const { [const { Group::new() }; CHARGE_GROUPS] }; CLASSES];	();
+rule	lf_kmem_charge	GROUPS.get(	GROUPS.table().get(
+rule	lf_kmem_charge	GROUPS[	GROUPS.table()[
+proof	lf-charge-race	loom	lf_charge	racing_admissions_never_exceed_the_ancestor_limit	two children race for the last page under a limited root: the root is never observed over its limit, exactly one wins, the loser's speculative charge is rolled back
+proof	lf-charge-rollback	loom	lf_charge	rollback_of_a_refused_charge_composes_with_a_concurrent_refund	a refused charge's unconditional rollback and a concurrent charge/refund of the same child never underflow or leave a page behind
+proof	lf-charge-retainer-publication	loom	lf_charge	retainer_release_publishes_the_drained_usage	a reuse check that sees no retainer also sees the drained usage although the counters are relaxed
+proof	lf-kmem-race	loom	lf_kmem_charge	kmem_racing_admissions_never_exceed_the_ancestor_limit	the byte meter admits exactly one racer for the last byte and rolls the loser back
+proof	lf-kmem-rollback	loom	lf_kmem_charge	kmem_rollback_composes_with_a_concurrent_refund	a refused byte charge never leaves speculative bytes behind against a concurrent forced charge and refund
+source	lf_pin_owner	lane_ps	0	loom,shuttle	kernel/ps/src/multitask/process_table/pin_owner.rs	generation-bound process-object pin, close-before-zero reap and last-release rescan notification
+rule	lf_pin_owner	use super::ProcessHandle;	use crate::ProofProcessHandle as ProcessHandle;
+rule	lf_pin_owner	struct PinCell(AtomicU64);	pub struct PinCell(AtomicU64);
+rule	lf_pin_owner	use crate::multitask::slot_dir::AtomicDir;	use super::ps_slot_dir::AtomicDir;
+rule	lf_pin_owner	static PINS: AtomicDir<PinCell> = AtomicDir::new();	pub static PINS: crate::ProofTable<AtomicDir<PinCell>> = crate::ProofTable::new(); pub fn fresh_pins() -> AtomicDir<PinCell> { AtomicDir::new() }
+rule	lf_pin_owner	PINS.	PINS.table().
+rule	lf_pin_owner	PINS[	PINS.table()[
+rule	lf_pin_owner	static REAP_PENDING: AtomicBool = AtomicBool::new(false);	pub static REAP_PENDING: crate::ProofTable<AtomicBool> = crate::ProofTable::new();
+rule	lf_pin_owner	REAP_PENDING.	REAP_PENDING.table().
+rule	lf_pin_owner	pub(in crate::multitask)	pub(crate)
+rule	lf_pin_owner	pub(super)	pub(crate)
+proof	lf-pin-single-reaper	loom+shuttle	lf_pin_owner	pin_close_and_release_signal_exactly_one_reaper	close-before-zero against a holder's pin and release: exactly one of the immediate close result and the last-release notification asks for the reap, never neither and never both
+proof	lf-pin-two-holders	loom+shuttle	lf_pin_owner	two_holders_and_a_reaper_signal_exactly_one_reaper	with two concurrent holders the last release alone requests the rescan and an immediate reap needs both to be gone
+proof	lf-pin-stale-generation	loom+shuttle	lf_pin_owner	a_stale_handle_never_pins_a_rebound_slot	after the reaper closes and rebinds a slot a stale-generation pin fails and cannot consume the new tenant's count
+source	lf_pager_fault	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/pager_fault.rs	fixed all-atomic pager fault slots and the pagerd waiter table
+rule	lf_pager_fault	pub const MAX_PAGER_FAULT_SLOTS: usize = rustos_user_abi::pager::PAGER_MAX_FAULT_SLOTS;	pub const MAX_PAGER_FAULT_SLOTS: usize = 1;
+rule	lf_pager_fault	[const { PagerFaultSlot::empty() }; MAX_PAGER_FAULT_SLOTS]	core::array::from_fn(|_| PagerFaultSlot::empty())
+rule	lf_pager_fault	[const { AtomicU64::new(0) }; MAX_PAGER_FAULT_SLOTS]	core::array::from_fn(|_| AtomicU64::new(0))
+rule	lf_pager_fault	struct PagerFaultTable {	pub struct PagerFaultTable {
+rule	lf_pager_fault	struct PagerFaultWaiterTable {	pub struct PagerFaultWaiterTable {
+rule	lf_pager_fault	    const fn new() -> Self {	    pub fn new() -> Self {
+rule	lf_pager_fault	    fn reserve_with_dispatch_grant<F>	    pub fn reserve_with_dispatch_grant<F>
+rule	lf_pager_fault	    fn snapshot	    pub fn snapshot
+rule	lf_pager_fault	    fn mark_blocked	    pub fn mark_blocked
+rule	lf_pager_fault	    fn take_next_dispatchable_for_pager	    pub fn take_next_dispatchable_for_pager
+rule	lf_pager_fault	    fn claim_reply_from_pager	    pub fn claim_reply_from_pager
+rule	lf_pager_fault	    fn claim_cancellation	    pub fn claim_cancellation
+rule	lf_pager_fault	    fn release	    pub fn release
+rule	lf_pager_fault	    fn register	    pub fn register
+rule	lf_pager_fault	    fn take_one_for_endpoint	    pub fn take_one_for_endpoint
+rule	lf_pager_fault	    fn remove	    pub fn remove
+rule	lf_pager_fault	static PAGER_FAULTS: PagerFaultTable = PagerFaultTable::new();	static PAGER_FAULTS: crate::ProofTable<PagerFaultTable> = crate::ProofTable::new();
+rule	lf_pager_fault	static PAGER_FAULT_WAITERS: PagerFaultWaiterTable = PagerFaultWaiterTable::new();	static PAGER_FAULT_WAITERS: crate::ProofTable<PagerFaultWaiterTable> = crate::ProofTable::new();
+rule	lf_pager_fault	PAGER_FAULTS.	PAGER_FAULTS.table().
+rule	lf_pager_fault	let _ = super::current::release_ipc_priority(token);	let _ = token;
+rule	lf_pager_fault	let _ = super::current::wake_task(claimed.request.task_id);	let _ = claimed.request.task_id;
+rule	lf_pager_fault	PAGER_FAULT_WAITERS.	PAGER_FAULT_WAITERS.table().
+proof	lf-pager-terminal	loom+shuttle	lf_pager_fault	reply_and_cancellation_elect_one_terminal_authority	a dispatched fault is consumed by exactly one of the pagerd reply claim and the cancellation claim; the loser changes nothing
+proof	lf-pager-dispatch-once	loom+shuttle	lf_pager_fault	two_pagers_never_dispatch_one_fault_twice	two pagerd workers racing for one blocked fault: exactly one dispatches it and only that worker may claim the reply
+proof	lf-pager-late-clear	loom+shuttle	lf_pager_fault	a_late_clear_never_clobbers_the_next_generation	the previous generation's payload clear cannot land after the next reservation's writes: the Release free pairs with the Acquire claim
+proof	lf-pager-stale-entry	loom+shuttle	lf_pager_fault	a_stale_token_is_refused_by_every_entry_point	claim, cancel, release and block with an old token fail while the next generation is being published and leave it untouched
+proof	lf-pager-wake	loom+shuttle	lf_pager_fault	a_blocked_fault_is_never_stranded_between_waiter_registration_and_dispatch	fault block commit then waiter lookup against waiter registration then dispatch re-check: at least one side finds the other

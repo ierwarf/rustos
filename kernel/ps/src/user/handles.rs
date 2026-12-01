@@ -27,6 +27,8 @@ mod console_registry;
 mod display_surface;
 #[path = "handles/device_buffer.rs"]
 mod device_buffer;
+#[path = "handles/teardown_gate.rs"]
+mod teardown_gate;
 #[path = "handles/table.rs"]
 mod table;
 mod transfer_registry;

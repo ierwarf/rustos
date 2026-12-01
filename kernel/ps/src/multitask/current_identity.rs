@@ -943,6 +943,7 @@ pub(super) fn matches_authority(
 }
 
 pub(in crate::multitask) mod cohort;
+mod cohort_word;
 pub(in crate::multitask) mod exec_intent;
 pub(in crate::multitask) mod execution;
 #[cfg(test)]

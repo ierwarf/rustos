@@ -3,14 +3,10 @@
 use super::{execution, with_writer};
 use crate::multitask::task_table;
 use alloc::vec::Vec;
+use super::cohort_word;
+#[cfg(test)]
+use super::cohort_word::{COMPLETE, COOKIE_ROOT_BITS, COOKIE_ROOT_MASK};
 use core::sync::atomic::{AtomicU64, Ordering};
-const PENDING: u64 = 1;
-const COMPLETE: u64 = 2;
-const POISON: u64 = 3;
-// The cookie keeps `root + 1` (1..=u32::MAX) in its low 32 bits, allowing
-// 32-bit root slot indices without aliasing the cohort epoch.
-const COOKIE_ROOT_BITS: u32 = 32;
-const COOKIE_ROOT_MASK: u64 = (1 << COOKIE_ROOT_BITS) - 1;
 
 #[inline]
 fn batch_word(slot: usize) -> &'static AtomicU64 {
@@ -48,13 +44,9 @@ pub(super) fn admission_ready(slot: usize) -> bool {
     let Some(member) = try_member_word(slot) else {
         return false;
     };
-    let cookie = member.load(Ordering::Acquire);
-    if cookie == 0 {
-        return true;
-    }
-    let root = ((cookie & COOKIE_ROOT_MASK) - 1) as usize;
-    task_table::try_get(root)
-        .is_some_and(|task| task.cohort_batch.load(Ordering::Acquire) == ((cookie >> COOKIE_ROOT_BITS) << 2) | COMPLETE)
+    cohort_word::admissible(member.load(Ordering::Acquire), |root| {
+        task_table::try_get(root).map(|task| &task.cohort_batch)
+    })
 }
 impl Cohort {
     pub(in crate::multitask) fn begin(members: &[(usize, u64)]) -> Option<Self> {
@@ -62,7 +54,7 @@ impl Cohort {
     }
     fn begin_kind(members: &[(usize, u64)], activation: bool) -> Option<Self> {
         let &(root, _) = members.first()?;
-        if task_table::try_get(root).is_none() || (root as u64 + 1) > COOKIE_ROOT_MASK {
+        if task_table::try_get(root).is_none() || (root as u64 + 1) > cohort_word::COOKIE_ROOT_MASK {
             return None;
         }
         for (i, &(slot, _)) in members.iter().enumerate() {
@@ -70,23 +62,8 @@ impl Cohort {
                 return None;
             }
         }
-        let ledger = batch_word(root);
-        let old = ledger.load(Ordering::Acquire);
-        if old & 3 != 0 {
-            return None;
-        }
-        let epoch = (old >> 2)
-            .checked_add(1)
-            .filter(|epoch| *epoch <= u64::MAX >> COOKIE_ROOT_BITS)?;
-        ledger
-            .compare_exchange(
-                old,
-                epoch << 2 | PENDING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .ok()?;
-        let cookie = epoch << COOKIE_ROOT_BITS | (root as u64 + 1);
+        let epoch = cohort_word::begin(batch_word(root))?;
+        let cookie = cohort_word::cookie(epoch, root);
         let mut owner = Self {
             root,
             epoch,
@@ -109,8 +86,7 @@ impl Cohort {
                     return None;
                 }
                 let pin = execution::pin_binding(slot, writer, id)?;
-                // ORDERING: Release publishes cohort cookie membership under writer lock.
-                task_table::get(slot).cohort_member.store(cookie, Ordering::Release);
+                cohort_word::seal(&task_table::get(slot).cohort_member, cookie);
                 Some(pin)
             })??;
             owner.pins.push(Some(pin));
@@ -176,7 +152,7 @@ impl Cohort {
             && self.effects
             && try_member_word(slot)
                 .is_some_and(|word| word.load(Ordering::Acquire) == self.cookie)
-            && batch_word(self.root).load(Ordering::Acquire) == (self.epoch << 2 | PENDING)
+            && batch_word(self.root).load(Ordering::Acquire) == cohort_word::phase(self.epoch, cohort_word::PENDING)
             && self.pins
                 .iter()
                 .flatten()
@@ -194,19 +170,12 @@ impl Cohort {
     /// Pure atomic release; may join a higher-ranked process publication leaf.
     pub(in crate::multitask) fn publish_admission(&mut self) {
         assert!(self.effects, "cohort completed without owned publication");
-        batch_word(self.root)
-            .compare_exchange(
-                self.epoch << 2 | PENDING,
-                self.epoch << 2 | COMPLETE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .expect("cohort lost exact completion epoch");
+        cohort_word::publish(batch_word(self.root), self.epoch);
     }
     pub(in crate::multitask) fn finish_published(mut self) {
         assert_eq!(
             batch_word(self.root).load(Ordering::Acquire),
-            self.epoch << 2 | COMPLETE
+            cohort_word::phase(self.epoch, cohort_word::COMPLETE)
         );
         self.unseal();
     }
@@ -214,19 +183,13 @@ impl Cohort {
         for pin in self.pins.iter_mut() {
             let pin = pin.take().expect("cohort lost binding pin");
             with_writer(pin.slot(), |_| {
-                task_table::get(pin.slot())
-                    .cohort_member
-                    .compare_exchange(self.cookie, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .expect("cohort unsealed a foreign slot epoch");
+                cohort_word::unseal(&task_table::get(pin.slot()).cohort_member, self.cookie);
             })
             .expect("cohort lost slot");
             drop(pin); // outside Identity51; last release may notify reaper
         }
-        let phase = batch_word(self.root).load(Ordering::Acquire);
-        assert!(phase == (self.epoch << 2 | PENDING) || phase == (self.epoch << 2 | COMPLETE));
-        batch_word(self.root)
-            .compare_exchange(phase, self.epoch << 2, Ordering::AcqRel, Ordering::Acquire)
-            .expect("cohort release lost producer");
+        // The single release point of the batch: after every member is unsealed.
+        cohort_word::release(batch_word(self.root), self.epoch);
         self.live = false;
     }
 }
@@ -239,16 +202,7 @@ impl Drop for Cohort {
             self.unseal();
             return;
         }
-        let phase = batch_word(self.root).load(Ordering::Acquire);
-        assert!(phase == (self.epoch << 2 | PENDING) || phase == (self.epoch << 2 | COMPLETE));
-        batch_word(self.root)
-            .compare_exchange(
-                phase,
-                self.epoch << 2 | POISON,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .expect("cohort poison lost producer");
+        cohort_word::poison(batch_word(self.root), self.epoch);
         for pin in self.pins.iter_mut() {
             core::mem::forget(pin.take());
         }
