@@ -416,9 +416,9 @@ The capability-gated
 `NET_BROKER_OP_PACKET_STATUS` ABI distinguishes `UNAVAILABLE` (no valid
 aperture), `AWAITING_AUTHENTICATED_CONTROL` (mapped but fail-closed), and
 `ACTIVE`; netd may use only a bounded wait while authentication is pending.
-The optional KVM MSI-X backend uses one vector per peer, with RustOS at
+MMIO mapping. The optional KVM MSI-X backend uses one vector per peer, with RustOS at
 position 0 and Linux at position 1. A polling-only attachment never reads
-or writes notification words. Version 2 (`RSDVMNT2`) defines aligned wake
+or writes notification words. Version 2 (`RSDVMNT2`, `2 MiB` prefetchable WB aperture, `256` 2 KiB slots per ring) defines aligned wake
 hints at offsets 64 (TX data, Linux arms), 68 (RX data, RustOS arms), and
 72 (TX space, RustOS arms). They are not frame records or authority. Each
 waiter arms and rechecks the selected cursor level before parking; after
@@ -446,18 +446,24 @@ Polling-only attachments do not use the combined wait; mode discovery and a
 (the former standalone RX wait) is retired.
 Frame data crosses the broker only in batches: `NET_BROKER_OP_PACKET_TX_BATCH`
 and `NET_BROKER_OP_PACKET_RX_BATCH` carry up to `NET_BROKER_BATCH_MAX_FRAMES`
-(16) records of `[u32 LE length][frame padded to 4 bytes]` in one user buffer
-of `NET_BROKER_BATCH_BUFFER_BYTES`. TX returns the number of leading frames
+(256) records of `[u32 LE length][frame padded to 4 bytes]` in one buffer
+of `NET_BROKER_BATCH_BUFFER_BYTES`. `NET_BROKER_OP_PACKET_BATCH_MAP` (`0x8019`)
+maps a sealed `NET_BROKER_BATCH_REGION_BYTES` memfd (`arg0 = fd`) for `netd`'s
+RX and TX halves; when `TX_BATCH`/`RX_BATCH` passes `arg0 == 0`, Ring0 copies
+directly between BAR2 slots and the pinned direct-map pages without scratch
+heap or user page-table walks (`arg0 != 0` keeps the validated user-pointer path).
+TX returns the number of leading frames
 accepted, or `EAGAIN` for a full ring. netd retains only the unaccepted
 suffix in its bounded staging batch and does not issue another smoltcp TX
 token until it is submitted. Because ingress also needs a reply token, the
 owner selects the TX-space wait rather than repeatedly observing an RX
 backlog it cannot drain. RX returns
-`bytes_used << 32 | frame_count` and `0` for an empty ring. RX validates that
-the user buffer is writable before it dequeues anything, so a failed copy-out
-never loses frames. The kernel reads each slot length exactly once, copies the
-slot into private memory, and validates the private copy; a hostile peer
-cannot change a length after validation. Ring0 still treats frames as opaque
+`bytes_used << 32 | frame_count`, or `EAGAIN` for an empty ring. When `arg0 != 0`,
+RX validates that the user buffer is writable before it dequeues anything, so a
+failed copy-out never loses frames. The kernel reads each slot length exactly once,
+validates the bounded Ethernet/ARP/IPv4 header prefix from a private stack
+copy (`<= 74` bytes), and writes the frame once; a hostile peer cannot change
+a length or header after validation. Ring0 still treats frames as opaque
 bytes with no Ethernet or IP policy. RX batches and the retained TX suffix
 are tagged with the transport session generation; a lease change serializes
 with packet I/O under the netd state lock and retires both before the next
@@ -469,8 +475,9 @@ boundary instead of scanning sockets for every input frame. Loopback and
 external ingress spend the same owner budget. Immediate ingress replies,
 other outgoing data and ACKs share the TX batch. It attempts publication on
 capacity or turn end, resuming an unaccepted suffix on TX progress. A broker
-batch takes one syscall and at most one doorbell. In netd, new and resized TCP sockets cap delayed ACK at 2 ms;
-the protocol still decides which ACKs must be immediate. Neither the kernel
+batch takes one syscall and at most one doorbell. In netd, new and resized TCP sockets disable `smoltcp` delayed-ACK timers (`ack_delay = None`)
+so per-batch ACKs coalesce across `poll_turn` without stalling trailing segments;
+the protocol still decides which ACKs must be generated. Neither the kernel
 nor the DVM relay chooses a TCP ACK policy. `netd` keeps closing TCP tuples
 within the bounded linger table. An abort is not considered emitted until
 smoltcp hands the reset to a TX token; the tuple and its local port survive

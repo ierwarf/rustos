@@ -28,14 +28,14 @@
 #define MAGIC "RSDVMNT2"
 #define VERSION 2U
 #define HEADER_BYTES 4096U
-#define SLOT_COUNT 64U
+#define SLOT_COUNT 256U
 #define SLOT_BYTES 2048U
 #define MTU 1514U
 #define FLAG_READY 1U
 #define FLAG_DVM_READY 2U
 #define KNOWN_FLAGS (FLAG_READY | FLAG_DVM_READY)
 #define USED_BYTES (HEADER_BYTES + 2U * SLOT_COUNT * SLOT_BYTES)
-#define APERTURE_BYTES (512U * 1024U)
+#define APERTURE_BYTES (2U * 1024U * 1024U)
 #define UIO_NAME "rustos-dvm-net"
 #define FLAGS 36U
 #define TX_HEAD 40U
@@ -192,21 +192,43 @@ static volatile uint8_t *slot(volatile uint8_t *base, uint32_t ring, uint32_t se
 /* Slot payloads start at offset 4 and are 4-byte aligned. Keep every shared
  * access volatile; the local buffer needs no alignment and can use memcpy.
  * Do not round up: the caller may read or publish only the validated length. */
-static void frame_from_shared(uint8_t *dst, const volatile uint8_t *src, size_t len) {
+static __attribute__((unused)) void frame_from_shared(uint8_t *dst, const volatile uint8_t *src, size_t len) {
     size_t i = 0;
-    for (; len - i >= sizeof(uint32_t); i += sizeof(uint32_t)) {
+    if (len >= sizeof(uint32_t) && (((uintptr_t)src & 7U) != 0U)) {
+        uint32_t word = *(const volatile uint32_t *)src;
+        memcpy(dst, &word, sizeof(word));
+        i += sizeof(uint32_t);
+    }
+    for (; len - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+        uint64_t word = *(const volatile uint64_t *)(src + i);
+        memcpy(dst + i, &word, sizeof(word));
+    }
+    if (len - i >= sizeof(uint32_t)) {
         uint32_t word = *(const volatile uint32_t *)(src + i);
         memcpy(dst + i, &word, sizeof(word));
+        i += sizeof(uint32_t);
     }
     for (; i < len; ++i) dst[i] = src[i];
 }
 
-static void frame_to_shared(volatile uint8_t *dst, const uint8_t *src, size_t len) {
+static __attribute__((unused)) void frame_to_shared(volatile uint8_t *dst, const uint8_t *src, size_t len) {
     size_t i = 0;
-    for (; len - i >= sizeof(uint32_t); i += sizeof(uint32_t)) {
+    if (len >= sizeof(uint32_t) && (((uintptr_t)dst & 7U) != 0U)) {
+        uint32_t word;
+        memcpy(&word, src, sizeof(word));
+        *(volatile uint32_t *)dst = word;
+        i += sizeof(uint32_t);
+    }
+    for (; len - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, src + i, sizeof(word));
+        *(volatile uint64_t *)(dst + i) = word;
+    }
+    if (len - i >= sizeof(uint32_t)) {
         uint32_t word;
         memcpy(&word, src + i, sizeof(word));
         *(volatile uint32_t *)(dst + i) = word;
+        i += sizeof(uint32_t);
     }
     for (; i < len; ++i) dst[i] = src[i];
 }
@@ -257,9 +279,15 @@ static int disable_gro(const char *name) {
 
 static int raw_socket(struct raw_endpoint *endpoint) {
     int ignore = 1;
+    int rcvbuf = 4 * 1024 * 1024;
+    int sndbuf = 2 * 1024 * 1024;
     memset(endpoint, 0, sizeof(*endpoint));
     endpoint->fd = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, htons(ETH_P_ALL));
     if (endpoint->fd < 0) return -1;
+    if (setsockopt(endpoint->fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) != 0)
+        (void)setsockopt(endpoint->fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    if (setsockopt(endpoint->fd, SOL_SOCKET, SO_SNDBUFFORCE, &sndbuf, sizeof(sndbuf)) != 0)
+        (void)setsockopt(endpoint->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     endpoint->address.sll_family = AF_PACKET;
     endpoint->address.sll_protocol = htons(ETH_P_ALL);
     endpoint->address.sll_ifindex = if_nametoindex("eth0");
@@ -278,20 +306,51 @@ static void mark_dvm_ready(struct shared_net *net) {
 }
 
 static void drain_tx(const struct raw_endpoint *raw, struct shared_net *net) {
+    static struct iovec tx_iov[SLOT_COUNT];
+    static struct mmsghdr tx_msgs[SLOT_COUNT];
+    static int tx_inited = 0;
+    if (!tx_inited) {
+        for (unsigned int i = 0; i < SLOT_COUNT; ++i) {
+            tx_msgs[i].msg_hdr.msg_namelen = sizeof(raw->address);
+            tx_msgs[i].msg_hdr.msg_iov = &tx_iov[i];
+            tx_msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        tx_inited = 1;
+    }
     uint32_t head = le32(net->base + TX_HEAD);
     while (head - net->tx_tail <= SLOT_COUNT && head != net->tx_tail) {
-        volatile uint8_t *s = slot(net->base, TX_RING, net->tx_tail); uint32_t len = le32(s);
-        uint8_t frame[MTU]; ssize_t sent;
-        if (len == 0 || len > MTU) {
-            /* A malformed length must not wedge the whole TX ring: the slot is
-             * already published, so drop it and advance past it. */
-            net->tx_tail++; put32(net->base + TX_TAIL, net->tx_tail);
-            continue;
+        uint32_t pending = head - net->tx_tail;
+        unsigned int batch = 0;
+        uint32_t cur_tail = net->tx_tail;
+        while (batch < pending) {
+            volatile uint8_t *s = slot(net->base, TX_RING, cur_tail);
+            uint32_t len = le32(s);
+            if (len == 0 || len > MTU) {
+                if (batch > 0) break;
+                /* A malformed length must not wedge the whole TX ring: the slot is
+                 * already published, so drop it and advance past it. */
+                cur_tail++;
+                net->tx_tail = cur_tail;
+                put32(net->base + TX_TAIL, cur_tail);
+                pending--;
+                continue;
+            }
+            tx_iov[batch].iov_base = (void *)(uintptr_t)(s + 4U);
+            tx_iov[batch].iov_len = len;
+            tx_msgs[batch].msg_hdr.msg_name = (void *)&raw->address;
+            tx_msgs[batch].msg_len = 0;
+            batch++;
+            cur_tail++;
         }
-        frame_from_shared(frame, s + 4U, len);
-        sent = sendto(raw->fd, frame, len, MSG_DONTWAIT, (const struct sockaddr *)&raw->address, sizeof(raw->address));
-        if (sent != (ssize_t)len) {
-            int tx_errno = sent < 0 ? errno : EIO;
+        if (batch == 0) break;
+        int sent = sendmmsg(raw->fd, tx_msgs, batch, MSG_DONTWAIT);
+        if (sent > 0) {
+            net->last_tx_errno = 0;
+            net->tx_tail += (uint32_t)sent;
+            put32(net->base + TX_TAIL, net->tx_tail);
+        }
+        if (sent < (int)batch) {
+            int tx_errno = sent < 0 ? errno : EAGAIN;
             if (tx_errno != EAGAIN && tx_errno != EWOULDBLOCK && tx_errno != net->last_tx_errno) {
                 struct ifreq state;
                 unsigned int flags = interface_flags("eth0", &state) ? 0U : (unsigned int)state.ifr_flags;
@@ -300,28 +359,51 @@ static void drain_tx(const struct raw_endpoint *raw, struct shared_net *net) {
             net->last_tx_errno = tx_errno;
             return;
         }
-        net->last_tx_errno = 0; net->tx_tail++; put32(net->base + TX_TAIL, net->tx_tail);
+        head = le32(net->base + TX_HEAD);
     }
 }
 
-static ssize_t receive_frame(int fd, uint8_t *frame, size_t capacity) {
-    /* MSG_TRUNC reports the original datagram length instead of silently
-     * forwarding an oversized Ethernet frame with its tail cut off. */
-    return recv(fd, frame, capacity, MSG_DONTWAIT | MSG_TRUNC);
-}
-
 static void drain_rx(const struct raw_endpoint *raw, struct shared_net *net) {
-    uint8_t frame[MTU];
-    for (unsigned int budget = 0; budget < SLOT_COUNT; ++budget) {
-        uint32_t tail = le32(net->base + RX_TAIL);
-        if (net->rx_head - tail >= SLOT_COUNT) return;
-        ssize_t len = receive_frame(raw->fd, frame, sizeof(frame));
-        if (len < 0) return;
-        if (len == 0 || (size_t)len > sizeof(frame)) continue;
-        volatile uint8_t *s = slot(net->base, RX_RING, net->rx_head);
-        frame_to_shared(s + 4U, frame, (size_t)len);
-        put32(s, (uint32_t)len);
-        net->rx_head++; put32(net->base + RX_HEAD, net->rx_head);
+    static struct iovec rx_iov[SLOT_COUNT];
+    static struct mmsghdr rx_msgs[SLOT_COUNT];
+    static int rx_inited = 0;
+    if (!rx_inited) {
+        for (unsigned int i = 0; i < SLOT_COUNT; ++i) {
+            rx_msgs[i].msg_hdr.msg_iov = &rx_iov[i];
+            rx_msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        rx_inited = 1;
+    }
+    uint32_t tail = le32(net->base + RX_TAIL);
+    uint32_t used = net->rx_head - tail;
+    if (used >= SLOT_COUNT) return;
+    unsigned int free_slots = SLOT_COUNT - used;
+    for (unsigned int i = 0; i < free_slots; ++i) {
+        volatile uint8_t *s = slot(net->base, RX_RING, net->rx_head + i);
+        rx_iov[i].iov_base = (void *)(uintptr_t)(s + 4U);
+        rx_iov[i].iov_len = MTU;
+    }
+    int count = recvmmsg(raw->fd, rx_msgs, free_slots, MSG_DONTWAIT | MSG_TRUNC, NULL);
+    if (count <= 0) return;
+    uint32_t produced = 0;
+    for (int i = 0; i < count; ++i) {
+        unsigned int len = rx_msgs[i].msg_len;
+        rx_msgs[i].msg_len = 0;
+        rx_msgs[i].msg_hdr.msg_flags = 0;
+        if (len == 0 || len > MTU) continue;
+        volatile uint8_t *dst = slot(net->base, RX_RING, net->rx_head + produced);
+        if (produced != (uint32_t)i) {
+            volatile uint8_t *src = slot(net->base, RX_RING, net->rx_head + (uint32_t)i);
+            uint8_t tmp[MTU];
+            frame_from_shared(tmp, src + 4U, (size_t)len);
+            frame_to_shared(dst + 4U, tmp, (size_t)len);
+        }
+        put32(dst, (uint32_t)len);
+        produced++;
+    }
+    if (produced > 0) {
+        net->rx_head += produced;
+        put32(net->base + RX_HEAD, net->rx_head);
     }
 }
 
@@ -380,14 +462,19 @@ static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
         }
         /* If the RX ring is full, do not consume a frame or busy-loop on
          * the readable raw socket. Recheck credits at the bounded timeout. */
-        int raw_fd = net->rx_head - le32(net->base + RX_TAIL) < SLOT_COUNT ? raw->fd : -1;
-        if (raw_fd < 0 && timeout > TX_RETRY_MS) timeout = TX_RETRY_MS;
-        struct pollfd p[2] = {{.fd = raw_fd, .events = POLLIN},
+        int can_rx = net->rx_head - le32(net->base + RX_TAIL) < SLOT_COUNT;
+        uint32_t tx_pending = le32(net->base + TX_HEAD) - net->tx_tail;
+        int want_tx_wake = net->last_tx_errno && tx_pending > 0U && tx_pending <= SLOT_COUNT;
+        int raw_fd = (can_rx || want_tx_wake) ? raw->fd : -1;
+        short raw_events = (short)((can_rx ? POLLIN : 0) | (want_tx_wake ? POLLOUT : 0));
+        if (!can_rx && timeout > TX_RETRY_MS) timeout = TX_RETRY_MS;
+        struct pollfd p[2] = {{.fd = raw_fd, .events = raw_events},
                               {.fd = net->doorbell ? net->fd : -1, .events = POLLIN}};
         int result = poll(p, 2, timeout);
         if (net->doorbell) put32(net->base + TX_WAIT_ARMED, 0);
         if (result < 0 && errno == EINTR) continue;
         if (result < 0 || ((p[0].revents | p[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+        if (p[0].revents & POLLOUT) net->last_tx_errno = 0;
         if (p[1].revents & POLLIN) {
             uint32_t events;
             if (read(net->fd, &events, sizeof(events)) != sizeof(events)) return -1;
@@ -396,7 +483,7 @@ static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
                 logged_irq = 1;
             }
         }
-        if (p[0].revents & POLLIN) {
+        if ((p[0].revents & POLLIN) && can_rx) {
             uint32_t before = net->rx_head;
             drain_rx(raw, net);
             if (notify_rustos_progress(net, before != net->rx_head, 0) < 0)

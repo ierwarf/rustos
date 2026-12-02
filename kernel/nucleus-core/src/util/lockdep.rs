@@ -137,6 +137,8 @@ pub enum LockClass {
     DeviceIoctlRouteMemo = 44,
     /// Reply-edge ledger: inheritance independent of task-directory state.
     SchedulerDonation = 45,
+    /// TCP FIFO custody; may follow ServiceEndpointRegistry. No allocation, user copy or wake.
+    NetdStreamTx = 46,
     /// Serializes pager VMA writers; exception-time readers never acquire it.
     PagerVmaPublication = 47,
     /// Context budget/refill runtime: catalog/runqueue → context → domain.

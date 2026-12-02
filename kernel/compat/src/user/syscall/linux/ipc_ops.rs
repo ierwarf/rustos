@@ -491,7 +491,10 @@ fn notify_service_revocation(service_id: u64) {
             kernel_io_manager::api::app_buffer::notify_owner_revoked();
             kernel_ps::api::handles::notify_teardown_owner_revoked();
         }
-        linux_abi::IPC_SERVICE_NETD => kernel_io_manager::api::network::notify_owner_revoked(),
+        linux_abi::IPC_SERVICE_NETD => {
+            super::stream_tx::retire_unpublished();
+            kernel_io_manager::api::network::notify_owner_revoked();
+        }
         _ => {}
     }
     notify_service_lifecycle(service_id);
@@ -624,7 +627,13 @@ pub(crate) fn published_service_endpoint_owner_and_epoch(service_id: u64) -> Opt
 }
 
 fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
-    let index = service_index(service_id)?;
+    with_service_publication(service_id, |current| current)
+}
+
+/// Lets a bounded, non-sleeping transport leaf commit against the exact
+/// publication. The callback cannot perform IPC, allocation or user copies.
+pub(super) fn with_service_publication<T>(service_id: u64, f: impl FnOnce(Option<(u64, u64, u64)>) -> T) -> T {
+    let Some(index) = service_index(service_id) else { return f(None); };
     let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     // ORDERING: the registry mutation lock serializes compound publication;
     // Acquire pairs with each endpoint/owner/epoch Release store so this
@@ -633,7 +642,7 @@ fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
     let owner = SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire);
     // ORDERING: Acquire pairs with the epoch Release in advance_service_endpoint_epoch.
     let epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-    (endpoint != 0 && owner != 0 && epoch != 0).then_some((endpoint, owner, epoch))
+    f((endpoint != 0 && owner != 0 && epoch != 0).then_some((endpoint, owner, epoch)))
 }
 
 fn next_service_endpoint_epoch(current: u64) -> Option<u64> {
@@ -2391,11 +2400,15 @@ fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
     with_net: bool,
 ) -> u64 {
     use kernel_io_manager::api::network::PacketProgress;
-    use rustos_user_abi::syscall::{NET_RECV_EVENT_PENDING, NET_RECV_WAIT_TX_SPACE};
+    use rustos_user_abi::syscall::{NET_RECV_EVENT_PENDING, NET_RECV_WAIT_STREAM_TX_ONLY, NET_RECV_WAIT_TX_SPACE};
 
     linux_result((|| {
         let tx_space = with_net && timeout_ms & NET_RECV_WAIT_TX_SPACE != 0;
-        let timeout_ms = if tx_space { timeout_ms & !NET_RECV_WAIT_TX_SPACE } else { timeout_ms };
+        let stream_only = with_net && timeout_ms & NET_RECV_WAIT_STREAM_TX_ONLY != 0;
+        if stream_only && tx_space { return Err(LINUX_EINVAL); }
+        let timeout_ms = if with_net {
+            timeout_ms & !(NET_RECV_WAIT_TX_SPACE | NET_RECV_WAIT_STREAM_TX_ONLY)
+        } else { timeout_ms };
         if !bounded_ipc_call_timeout_is_valid(timeout_ms) {
             return Err(LINUX_EINVAL);
         }
@@ -2417,10 +2430,13 @@ fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
                 retained_mm,
             )?;
         let deadline_at = service_ipc_deadline_after(timeout_ms);
-        let net_wait = if with_net {
-            let expected = service_publication(linux_abi::IPC_SERVICE_NETD)
+        let net_publication = if with_net {
+            Some(service_publication(linux_abi::IPC_SERVICE_NETD)
                 .filter(|&(raw, owner, _)| raw == endpoint.raw() && owner == process_id)
-                .ok_or(LINUX_EPERM)?;
+                .ok_or(LINUX_EPERM)?)
+        } else { None };
+        let tx_epoch = net_publication.filter(|_| super::stream_tx::enabled()).map(|(_, _, epoch)| epoch);
+        let net_wait = if let Some(expected) = net_publication.filter(|_| !stream_only) {
             let progress = if tx_space { PacketProgress::TransmitSpace } else { PacketProgress::Receive };
             kernel_io_manager::api::network::prepare_endpoint_net_wait(progress, || {
                 service_publication(linux_abi::IPC_SERVICE_NETD) == Some(expected)
@@ -2442,10 +2458,12 @@ fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
                 sender_pid_ptr: args.sender_pid_ptr,
                 sender_tid_ptr: args.sender_tid_ptr,
                 net_wait: net_wait.as_ref(),
+                tx_epoch,
             },
         )
         .map(|(received, _yielded)| {
-            let net_pending = net_wait.as_ref().is_some_and(|wait| wait.ready());
+            let net_pending = net_wait.as_ref().is_some_and(|wait| wait.ready())
+                || tx_epoch.is_some_and(super::stream_tx::has_ready_for);
             received as u64 | if net_pending { NET_RECV_EVENT_PENDING } else { 0 }
         })
         .map_err(|(errno, _yielded)| errno)
@@ -2572,6 +2590,7 @@ fn recv_with_sender_blocking_prepared(
             sender_pid_ptr,
             sender_tid_ptr,
             net_wait: None,
+            tx_epoch: None,
         },
     )
 }
@@ -2624,7 +2643,8 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
             continue;
         }
         let may_wait = deadline_at.is_none_or(|deadline| !deadline.reached())
-            && !destination.net_wait().is_some_and(|wait| wait.arm_and_check());
+            && !destination.net_wait().is_some_and(|wait| wait.arm_and_check())
+            && !destination.stream_tx_ready();
         // Only a bounded receive can be ended early by an owner notification;
         // an unbounded one has no caller prepared for an `EAGAIN`.
         let received = if deadline_at.is_some() {

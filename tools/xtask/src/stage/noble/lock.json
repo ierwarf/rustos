@@ -1,4 +1,39 @@
 {
+  "fonts-noto-cjk": [
+    "noble",
+    "main",
+    "pool/main/f/fonts-noto-cjk/fonts-noto-cjk_20230817+repack1-3_all.deb",
+    "7d64b985f6fe128c99eae5610d5c047338e572bdcfb2bb09736be01b824a7f6c",
+    61229778
+  ],
+  "fonts-noto-color-emoji": [
+    "noble-updates",
+    "main",
+    "pool/main/f/fonts-noto-color-emoji/fonts-noto-color-emoji_2.047-0ubuntu0.24.04.1_all.deb",
+    "b102b62ce6a7313315223cff5e052bdf8fc0ad162c9e961ce0dc2202bc139ce2",
+    9763994
+  ],
+  "fonts-noto-core": [
+    "noble",
+    "main",
+    "pool/main/f/fonts-noto/fonts-noto-core_20201225-2_all.deb",
+    "4fee136cb12fc197703a340e010478f780a41044339fcefbd78ed9aa96c8b617",
+    13291094
+  ],
+  "fonts-noto-mono": [
+    "noble",
+    "main",
+    "pool/main/f/fonts-noto/fonts-noto-mono_20201225-2_all.deb",
+    "ce277a6e2fbbe7562206171e20e0493ac42c9c405758505cb42aaa01c982036c",
+    434770
+  ],
+  "fonts-noto-ui-core": [
+    "noble",
+    "main",
+    "pool/main/f/fonts-noto/fonts-noto-ui-core_20201225-2_all.deb",
+    "13ab8e81960cbb83c84adf89bfa657e6756f92696fbe28bfbf585c94df91f9d8",
+    1551948
+  ],
   "libasound2t64": [
     "noble-updates",
     "main",
@@ -75,6 +110,13 @@
     "pool/main/b/bzip2/libbz2-1.0_1.0.8-5.1ubuntu0.1_amd64.deb",
     "36ee08b00b1ee5018b2fce02881b7d2d73c9b4e32990bde3388400d86c48126a",
     34562
+  ],
+  "libc-bin": [
+    "noble-updates",
+    "main",
+    "pool/main/g/glibc/libc-bin_2.39-0ubuntu8.9_amd64.deb",
+    "066398a06ef1a218d4109461d4c636eafe83322ad19b179de9ef7af42b3fec58",
+    682164
   ],
   "libc6": [
     "noble-updates",
@@ -964,6 +1006,13 @@
     "pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1.1_amd64.deb",
     "dfcf25061e07aad7efd3f4f880ba5ad4d4d09ebe7fc8cc77ab6b8a161d6d4727",
     299472
+  ],
+  "locales": [
+    "noble-updates",
+    "main",
+    "pool/main/g/glibc/locales_2.39-0ubuntu8.9_all.deb",
+    "f8310ef4ba442845cf5d44a5ce3d5d7accb659bae96b3a0999002132209cd367",
+    4231704
   ],
   "qt6-wayland": [
     "noble",

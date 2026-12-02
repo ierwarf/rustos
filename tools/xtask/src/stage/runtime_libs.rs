@@ -369,6 +369,38 @@ pub(super) fn stage_prebuilt_app_runtime_libraries(
         ensure!(from.join("rules/evdev").is_file(), "missing authenticated XKB rules");
         ensure!(!to.exists(), "refusing to overwrite staged XKB data");
         super::copy_tree_files(&from, &to)?;
+
+        let noto_fonts = Path::new("/usr/share/fonts");
+        let fonts_from = image_path(&source, noto_fonts)?;
+        let fonts_to = image_path(&config.image_dir, noto_fonts)?;
+        ensure!(
+            fonts_from.join("opentype/noto/NotoSansCJK-Regular.ttc").is_file()
+                && fonts_from.join("truetype/noto/NotoSans-Regular.ttf").is_file()
+                && fonts_from.join("truetype/noto/NotoColorEmoji.ttf").is_file(),
+            "missing authenticated Noto multilingual/CJK/emoji fonts"
+        );
+        super::copy_tree_files(&fonts_from, &fonts_to)?;
+
+        let locales = Path::new("/usr/lib/locale");
+        let locales_from = image_path(&source, locales)?;
+        let locales_to = image_path(&config.image_dir, locales)?;
+        ensure!(
+            locales_from.join("locale-archive").is_file()
+                && locales_from.join("C.utf8/LC_CTYPE").is_file(),
+            "missing authenticated glibc UTF-8 locales"
+        );
+        ensure!(!locales_to.exists(), "refusing to overwrite staged locales");
+        super::copy_tree_files(&locales_from, &locales_to)?;
+
+        let gconv = Path::new("/usr/lib/x86_64-linux-gnu/gconv");
+        let gconv_from = image_path(&source, gconv)?;
+        let gconv_to = image_path(&config.image_dir, gconv)?;
+        ensure!(
+            gconv_from.join("gconv-modules").is_file() && gconv_from.join("EUC-KR.so").is_file(),
+            "missing authenticated glibc gconv modules"
+        );
+        ensure!(!gconv_to.exists(), "refusing to overwrite staged gconv modules");
+        super::copy_tree_files(&gconv_from, &gconv_to)?;
     }
     resolve_closures(&config.image_dir, &source, &apps)?;
     Ok(apps)

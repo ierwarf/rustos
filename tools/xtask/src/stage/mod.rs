@@ -84,6 +84,7 @@ const DEFAULT_RUNTIME_ASSET_DIRS: &[&str] = &[
     "/usr/lib/locale",
     "/usr/share/locale",
     "/usr/lib/gconv",
+    "/usr/lib/x86_64-linux-gnu/gconv",
     "/usr/share/zoneinfo",
     "/usr/share/fonts",
     "/usr/share/fontconfig-cache",

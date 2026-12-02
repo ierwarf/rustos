@@ -525,9 +525,17 @@ fn route_one_poll_fd(
         return Ok(PollRoute::Done(linux_abi::POLLNVAL as u32));
     };
     match handle {
-        multitask::KernelHandle::InetSocket(socket) => Ok(PollRoute::Netd {
-            token: socket.token_id(),
-        }),
+        multitask::KernelHandle::InetSocket(socket) => {
+            let token = socket.token_id();
+            if super::super::stream_tx::enabled()
+                && let Some((revents, generation)) =
+                    super::super::stream_tx::poll_attached(token, events)
+            {
+                note_poll_observation(state, WAITSET_PROVIDER_NETD, token, generation);
+                return Ok(PollRoute::Done(revents));
+            }
+            Ok(PollRoute::Netd { token })
+        }
         multitask::KernelHandle::Epoll(epoll) => {
             let nested = collect_epoll_readiness(
                 epoll.token_id(),
@@ -759,7 +767,7 @@ fn waitset_input_object_id(access: u16) -> u64 {
     }
 }
 
-pub(super) fn has_unmasked_pending_signal() -> bool {
+pub(in crate::user::syscall::linux) fn has_unmasked_pending_signal() -> bool {
     multitask::current_linux_thread_state()
         .is_some_and(|state| state.pending_signals & !state.signal_mask != 0)
 }

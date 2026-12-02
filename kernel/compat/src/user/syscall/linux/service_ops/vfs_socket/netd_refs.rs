@@ -174,12 +174,12 @@ impl<const N: usize> Registry<N> {
         self.forget(index);
     }
 
-    fn acquire(&mut self, token: u64) -> Result<(), i64> {
+    fn acquire(&mut self, token: u64) -> Result<u64, i64> {
         let index = self.find(token).ok_or(LINUX_EBADF)?;
         let slot = &mut self.slots[index];
         if slot.phase != Phase::Live || slot.references == 0 { return Err(LINUX_EBADF); }
         slot.references = slot.references.checked_add(1).ok_or(LINUX_EOVERFLOW)?;
-        Ok(())
+        Ok(slot.epoch)
     }
 
     fn release(&mut self, token: u64) -> Result<bool, i64> {
@@ -275,11 +275,23 @@ pub(in crate::user::syscall::linux) fn cancel_initial(token: u64, epoch: u64) {
     REFERENCES.lock().cancel_unpublished(token, epoch);
 }
 
+pub(in crate::user::syscall::linux) fn is_live(token: u64, epoch: u64) -> bool {
+    let refs = REFERENCES.lock();
+    refs.find(token).is_some_and(|index| {
+        let slot = refs.slots[index];
+        slot.phase == Phase::Live && slot.epoch == epoch
+    })
+}
+
 pub(super) fn acquire(token: u64) -> Result<(), i64> {
+    pin(token).map(|_| ())
+}
+
+pub(in crate::user::syscall::linux::service_ops) fn pin(token: u64) -> Result<u64, i64> {
     REFERENCES.lock().acquire(token)
 }
 
-pub(super) fn release(token: u64) {
+pub(in crate::user::syscall::linux::service_ops) fn release(token: u64) {
     let final_release = REFERENCES.lock().release(token);
     match final_release {
         Ok(true) => {

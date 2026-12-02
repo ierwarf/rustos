@@ -61,6 +61,7 @@ pub(super) struct ClosingSocket {
     deadline: StdInstant,
     generation: u64,
     reset_pending: bool,
+    pending_tx: VecDeque<u8>,
 }
 
 impl InetStack {
@@ -100,14 +101,23 @@ impl InetStack {
 
     pub(super) fn add_tcp_socket(&mut self) -> SocketHandle {
         let handle = self.sockets.add(new_tcp_socket(
-            INET_TCP_BUFFER_CAPACITY,
-            INET_TCP_BUFFER_CAPACITY,
+            INET_TCP_RX_BUFFER_CAPACITY,
+            INET_TCP_TX_BUFFER_CAPACITY,
         ));
         inet_tcp::forget_tcp_termination(handle);
         handle
     }
 
     pub(super) fn remove(&mut self, transport: InetTransport, immediate_abort: bool) {
+        self.remove_with_pending_tx(transport, immediate_abort, VecDeque::new());
+    }
+
+    pub(super) fn remove_with_pending_tx(
+        &mut self,
+        transport: InetTransport,
+        immediate_abort: bool,
+        mut pending_tx: VecDeque<u8>,
+    ) {
         let handle = transport.handle();
         if transport.is_datagram() {
             self.sockets.remove(handle);
@@ -118,8 +128,9 @@ impl InetStack {
         }
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
         if immediate_abort && socket.state() != tcp::State::TimeWait {
+            pending_tx.clear();
             socket.abort();
-        } else {
+        } else if pending_tx.is_empty() {
             socket.close();
         }
         if socket.remote_endpoint().is_some() {
@@ -131,6 +142,7 @@ impl InetStack {
                     deadline: now + INET_CLOSE_LINGER,
                     generation: packet_batch_generation(),
                     reset_pending: socket.state() == tcp::State::Closed,
+                    pending_tx,
                 });
                 return;
             }
@@ -150,11 +162,37 @@ impl InetStack {
         self.closing.iter().map(|socket| socket.deadline).min()
     }
 
+    pub(super) fn flush_stream_egress(&mut self, now: SmolInstant) -> bool {
+        if !self.device.tx.blocked {
+            for _ in 0..NET_BROKER_BATCH_MAX_FRAMES {
+                if matches!(
+                    self.iface.poll_egress(now, &mut self.device, &mut self.sockets),
+                    PollResult::None
+                ) {
+                    break;
+                }
+            }
+            self.device.flush_tx();
+        }
+        self.device.tx.blocked
+    }
+
     fn reap_closing(&mut self, now: StdInstant) {
         let generation = packet_batch_generation();
         let sockets = &mut self.sockets;
         self.closing.retain_mut(|closing| {
             let socket = sockets.get_mut::<tcp::Socket>(closing.handle);
+            if !closing.pending_tx.is_empty() && socket.may_send() && generation == closing.generation {
+                let (s1, s2) = closing.pending_tx.as_slices();
+                let mut sent = socket.send_slice(s1).unwrap_or(0);
+                if sent == s1.len() && !s2.is_empty() {
+                    sent += socket.send_slice(s2).unwrap_or(0);
+                }
+                closing.pending_tx.drain(..sent);
+                if closing.pending_tx.is_empty() {
+                    socket.close();
+                }
+            }
             // smoltcp retains the remote tuple after abort, and clears it
             // only after a TX token took the RST (or on peer teardown).
             if generation != closing.generation || socket.remote_endpoint().is_none()
@@ -165,6 +203,7 @@ impl InetStack {
                 false
             } else {
                 if now >= closing.deadline {
+                    closing.pending_tx.clear();
                     socket.abort();
                     closing.reset_pending = true;
                     closing.deadline = now + INET_CLOSE_LINGER;
@@ -188,6 +227,7 @@ impl InetStack {
         let mut outcome = BudgetOutcome::IDLE;
         let mut changed = false;
         let mut left = budget;
+        self.device.rx_ring_drained = false;
         // Retire the previous session's closing tuples before any egress.
         if !self.closing.is_empty() {
             self.reap_closing(wall);
@@ -226,7 +266,6 @@ impl InetStack {
                 sent_or_changed = true;
             }
             if sent_or_changed {
-                inet_tcp::observe_tcp_states(&self.sockets);
                 changed = true;
             }
             // An egress pass can reflect a packet into loopback even when
@@ -252,7 +291,7 @@ impl InetStack {
         // The owner also visits timer-only transitions, for which smoltcp
         // may report no packet/state change. Local loopback retains its
         // existing periodic sweep without requiring an owner turn.
-        if owner || timer_sweep_due {
+        if (owner && changed) || timer_sweep_due {
             inet_tcp::observe_tcp_states(&self.sockets);
         }
         self.readiness_dirty |= owner || changed || timer_sweep_due;
@@ -322,8 +361,13 @@ pub(super) fn poll_turn_changes_readiness(ingress: PollIngressSingleResult, egre
         || matches!(egress, PollResult::SocketStateChanged)
 }
 
-fn submit_staged_frames(records: &[u8], frames: usize) -> Option<usize> {
-    match packet_tx_batch(records, frames) {
+fn submit_staged_frames(records: &[u8], frames: usize, mapped: bool) -> Option<usize> {
+    let result = if mapped {
+        packet_tx_batch_mapped(records.len(), frames)
+    } else {
+        packet_tx_batch(records, frames)
+    };
+    match result {
         Ok(accepted) => Some(accepted),
         Err(libc::EAGAIN) => Some(0),
         Err(_) => None,
@@ -333,7 +377,7 @@ fn submit_staged_frames(records: &[u8], frames: usize) -> Option<usize> {
 /// Owns the receive batch buffer so an empty poll costs one broker call and no
 /// allocation, and a busy ring costs one call per `NET_BROKER_BATCH_MAX_FRAMES`.
 pub(super) struct BrokerDevice {
-    rx_batch: Vec<u8>,
+    rx_batch: crate::tx_staging::BatchBuffer,
     rx_pos: usize,
     rx_end: usize,
     rx_left: usize,
@@ -346,18 +390,43 @@ pub(super) struct BrokerDevice {
     /// owner's turn reads the ring; `settle_local` clears it so a request can
     /// finish loopback work without a broker call.
     ring_rx_enabled: bool,
+    rx_ring_drained: bool,
 }
 
 impl Default for BrokerDevice {
     fn default() -> Self {
+        let generation = packet_batch_generation();
+        let (rx_batch, tx) = match map_packet_batch_arena() {
+            Some(arena) => (
+                crate::tx_staging::BatchBuffer::new_mapped(
+                    arena.ptr_at(rustos_user_abi::syscall::NET_BROKER_BATCH_RX_OFFSET),
+                    NET_BROKER_BATCH_BUFFER_BYTES,
+                    NET_BROKER_BATCH_BUFFER_BYTES,
+                    std::sync::Arc::clone(&arena) as std::sync::Arc<dyn core::any::Any + Send + Sync>,
+                ),
+                crate::tx_staging::TxStaging::new_mapped(
+                    generation,
+                    arena.ptr_at(rustos_user_abi::syscall::NET_BROKER_BATCH_TX_OFFSET),
+                    arena,
+                ),
+            ),
+            None => (
+                crate::tx_staging::BatchBuffer::new_heap(
+                    NET_BROKER_BATCH_BUFFER_BYTES,
+                    NET_BROKER_BATCH_BUFFER_BYTES,
+                ),
+                crate::tx_staging::TxStaging::new(generation),
+            ),
+        };
         Self {
             ring_rx_enabled: true,
-            rx_batch: vec![0; NET_BROKER_BATCH_BUFFER_BYTES],
+            rx_ring_drained: false,
+            rx_batch,
             rx_pos: 0,
             rx_end: 0,
             rx_left: 0,
             rx_generation: 0,
-            tx: crate::tx_staging::TxStaging::new(packet_batch_generation()),
+            tx,
             loopback_rx: VecDeque::new(),
             errors: inet_datagram::ErrorIngress::default(),
         }
@@ -366,7 +435,8 @@ impl Default for BrokerDevice {
 
 impl BrokerDevice {
     fn flush_tx(&mut self) {
-        self.tx.flush(packet_batch_generation(), submit_staged_frames);
+        let mapped = self.tx.records.is_mapped();
+        self.tx.flush(packet_batch_generation(), |r, f| submit_staged_frames(r, f, mapped));
     }
 
     /// Next external frame as a range of `rx_batch`, refilling it from the
@@ -377,9 +447,22 @@ impl BrokerDevice {
             self.rx_left = 0;
         }
         if self.rx_left == 0 {
+            if self.rx_ring_drained {
+                return None;
+            }
             let generation = packet_batch_generation();
-            let refill = packet_rx_batch(self.rx_batch.as_mut_slice(), NET_BROKER_BATCH_MAX_FRAMES);
-            let (frames, used) = refill.ok()?;
+            let refill = if self.rx_batch.is_mapped() {
+                packet_rx_batch_mapped(self.rx_batch.len(), NET_BROKER_BATCH_MAX_FRAMES)
+            } else {
+                packet_rx_batch(&mut self.rx_batch, NET_BROKER_BATCH_MAX_FRAMES)
+            };
+            let Ok((frames, used)) = refill else {
+                self.rx_ring_drained = true;
+                return None;
+            };
+            if frames < NET_BROKER_BATCH_MAX_FRAMES {
+                self.rx_ring_drained = true;
+            }
             if frames == 0 || used > self.rx_batch.len() {
                 return None;
             }
@@ -416,7 +499,10 @@ impl Device for BrokerDevice {
         &mut self,
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if !self.tx.offer(packet_batch_generation(), submit_staged_frames) {
+        let mapped = self.tx.records.is_mapped();
+        if !self.tx.offer(packet_batch_generation(), |r, f| {
+            submit_staged_frames(r, f, mapped)
+        }) {
             return None;
         }
         if let Some(mut frame) = self.loopback_rx.pop_front() {
@@ -433,7 +519,12 @@ impl Device for BrokerDevice {
         if !self.ring_rx_enabled {
             return None;
         }
-        let range = self.next_ring_frame()?;
+        let range = loop {
+            let candidate = self.next_ring_frame()?;
+            if verify_rx_frame_checksum(&self.rx_batch[candidate.clone()]) {
+                break candidate;
+            }
+        };
         self.errors.record(&self.rx_batch[range.clone()]);
         Some((
             BrokerRxToken::Borrowed(&self.rx_batch[range]),
@@ -445,7 +536,10 @@ impl Device for BrokerDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        if !self.tx.offer(packet_batch_generation(), submit_staged_frames) {
+        let mapped = self.tx.records.is_mapped();
+        if !self.tx.offer(packet_batch_generation(), |r, f| {
+            submit_staged_frames(r, f, mapped)
+        }) {
             return None;
         }
         Some(BrokerTxToken {
@@ -458,6 +552,7 @@ impl Device for BrokerDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = NET_BROKER_PACKET_MTU;
+        caps.checksum = ChecksumCapabilities::ignored();
         caps
     }
 }
@@ -655,6 +750,205 @@ fn maybe_reflect_loopback(frame: &[u8], loopback_rx: &mut VecDeque<Vec<u8>>) -> 
     }
 }
 
+#[inline(always)]
+fn csum_add_bytes(data: &[u8]) -> u64 {
+    let mut s0 = 0_u64;
+    let mut s1 = 0_u64;
+    let mut s2 = 0_u64;
+    let mut s3 = 0_u64;
+    let mut blocks = data.chunks_exact(16);
+    for blk in blocks.by_ref() {
+        s0 = s0.wrapping_add(u64::from(u32::from_ne_bytes([blk[0], blk[1], blk[2], blk[3]])));
+        s1 = s1.wrapping_add(u64::from(u32::from_ne_bytes([blk[4], blk[5], blk[6], blk[7]])));
+        s2 = s2.wrapping_add(u64::from(u32::from_ne_bytes([blk[8], blk[9], blk[10], blk[11]])));
+        s3 = s3.wrapping_add(u64::from(u32::from_ne_bytes([blk[12], blk[13], blk[14], blk[15]])));
+    }
+    let mut sum = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
+    let mut words = blocks.remainder().chunks_exact(4);
+    for w in words.by_ref() {
+        sum = sum.wrapping_add(u64::from(u32::from_ne_bytes([w[0], w[1], w[2], w[3]])));
+    }
+    let mut pairs = words.remainder().chunks_exact(2);
+    for p in pairs.by_ref() {
+        sum = sum.wrapping_add(u64::from(u16::from_ne_bytes([p[0], p[1]])));
+    }
+    if let Some(&last) = pairs.remainder().first() {
+        sum = sum.wrapping_add(u64::from(u16::from_ne_bytes([last, 0])));
+    }
+    sum
+}
+
+#[inline(always)]
+fn csum_finish(acc: u64) -> u16 {
+    let mut s = (acc & 0xffff_ffff) + (acc >> 32);
+    s = (s & 0xffff) + ((s >> 16) & 0xffff) + (s >> 32);
+    s = (s & 0xffff) + (s >> 16);
+    s = (s & 0xffff) + (s >> 16);
+    (s as u16).to_be()
+}
+
+#[inline(always)]
+fn ipv4_l4_csum(ip_addrs: &[u8], proto: u8, l4: &[u8]) -> u16 {
+    let pseudo = u64::from(u32::from_ne_bytes([ip_addrs[0], ip_addrs[1], ip_addrs[2], ip_addrs[3]]))
+        + u64::from(u32::from_ne_bytes([ip_addrs[4], ip_addrs[5], ip_addrs[6], ip_addrs[7]]))
+        + u64::from(u16::from_ne_bytes([0, proto]))
+        + u64::from(u16::from_ne_bytes((l4.len() as u16).to_be_bytes()));
+    csum_finish(pseudo + csum_add_bytes(l4))
+}
+
+#[inline(always)]
+fn ipv6_l4_csum(ip_addrs: &[u8], next_hdr: u8, l4: &[u8]) -> u16 {
+    let pseudo = csum_add_bytes(ip_addrs)
+        + u64::from(u32::from_ne_bytes((l4.len() as u32).to_be_bytes()))
+        + u64::from(u16::from_ne_bytes([0, next_hdr]));
+    csum_finish(pseudo + csum_add_bytes(l4))
+}
+
+fn verify_rx_frame_checksum(frame: &[u8]) -> bool {
+    if frame.len() < 14 {
+        return false;
+    }
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        0x0800 => {
+            let ip = &frame[14..];
+            if ip.len() < 20 || ip[0] >> 4 != 4 {
+                return false;
+            }
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            if ihl < 20 || ihl > ip.len() {
+                return false;
+            }
+            let tot = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+            if tot < ihl || tot > ip.len() {
+                return false;
+            }
+            if csum_finish(csum_add_bytes(&ip[..ihl])) != 0xffff {
+                return false;
+            }
+            if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
+                return true;
+            }
+            let l4 = &ip[ihl..tot];
+            match ip[9] {
+                6 => l4.len() >= 20 && ipv4_l4_csum(&ip[12..20], 6, l4) == 0xffff,
+                17 => {
+                    l4.len() >= 8
+                        && (l4[6..8] == [0, 0] || ipv4_l4_csum(&ip[12..20], 17, l4) == 0xffff)
+                }
+                1 => l4.len() >= 4 && csum_finish(csum_add_bytes(l4)) == 0xffff,
+                _ => true,
+            }
+        }
+        0x86dd => {
+            let ip = &frame[14..];
+            if ip.len() < 40 || ip[0] >> 4 != 6 {
+                return false;
+            }
+            let plen = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+            if 40 + plen > ip.len() {
+                return false;
+            }
+            let l4 = &ip[40..40 + plen];
+            match ip[6] {
+                6 => l4.len() >= 20 && ipv6_l4_csum(&ip[8..40], 6, l4) == 0xffff,
+                17 => {
+                    l4.len() >= 8
+                        && l4[6..8] != [0, 0]
+                        && ipv6_l4_csum(&ip[8..40], 17, l4) == 0xffff
+                }
+                58 => l4.len() >= 4 && ipv6_l4_csum(&ip[8..40], 58, l4) == 0xffff,
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+fn fill_tx_frame_checksum(frame: &mut [u8]) {
+    if frame.len() < 14 {
+        return;
+    }
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        0x0800 => {
+            let ip = &mut frame[14..];
+            if ip.len() < 20 || ip[0] >> 4 != 4 {
+                return;
+            }
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            if ihl < 20 || ihl > ip.len() {
+                return;
+            }
+            let tot = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+            if tot < ihl || tot > ip.len() {
+                return;
+            }
+            ip[10..12].fill(0);
+            let hdr_csum = !csum_finish(csum_add_bytes(&ip[..ihl]));
+            ip[10..12].copy_from_slice(&hdr_csum.to_be_bytes());
+            if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
+                return;
+            }
+            let mut addrs = [0_u8; 8];
+            addrs.copy_from_slice(&ip[12..20]);
+            let proto = ip[9];
+            let l4 = &mut ip[ihl..tot];
+            match proto {
+                6 if l4.len() >= 20 => {
+                    l4[16..18].fill(0);
+                    let sum = !ipv4_l4_csum(&addrs, 6, l4);
+                    l4[16..18].copy_from_slice(&sum.to_be_bytes());
+                }
+                17 if l4.len() >= 8 => {
+                    l4[6..8].fill(0);
+                    let sum = !ipv4_l4_csum(&addrs, 17, l4);
+                    let wire = if sum == 0 { 0xffff } else { sum };
+                    l4[6..8].copy_from_slice(&wire.to_be_bytes());
+                }
+                1 if l4.len() >= 4 => {
+                    l4[2..4].fill(0);
+                    let sum = !csum_finish(csum_add_bytes(l4));
+                    l4[2..4].copy_from_slice(&sum.to_be_bytes());
+                }
+                _ => {}
+            }
+        }
+        0x86dd => {
+            let ip = &mut frame[14..];
+            if ip.len() < 40 || ip[0] >> 4 != 6 {
+                return;
+            }
+            let plen = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+            if 40 + plen > ip.len() {
+                return;
+            }
+            let mut addrs = [0_u8; 32];
+            addrs.copy_from_slice(&ip[8..40]);
+            let next = ip[6];
+            let l4 = &mut ip[40..40 + plen];
+            match next {
+                6 if l4.len() >= 20 => {
+                    l4[16..18].fill(0);
+                    let sum = !ipv6_l4_csum(&addrs, 6, l4);
+                    l4[16..18].copy_from_slice(&sum.to_be_bytes());
+                }
+                17 if l4.len() >= 8 => {
+                    l4[6..8].fill(0);
+                    let sum = !ipv6_l4_csum(&addrs, 17, l4);
+                    let wire = if sum == 0 { 0xffff } else { sum };
+                    l4[6..8].copy_from_slice(&wire.to_be_bytes());
+                }
+                58 if l4.len() >= 4 => {
+                    l4[2..4].fill(0);
+                    let sum = !ipv6_l4_csum(&addrs, 58, l4);
+                    l4[2..4].copy_from_slice(&sum.to_be_bytes());
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 impl TxToken for BrokerTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
@@ -663,19 +957,20 @@ impl TxToken for BrokerTxToken<'_> {
         let len = len.min(NET_BROKER_PACKET_MTU);
         self.tx.stage(len, |frame| {
             let result = f(frame);
+            fill_tx_frame_checksum(frame);
             (result, !maybe_reflect_loopback(frame, self.loopback_rx))
         })
     }
 }
 
-/// Keep the every-other-segment ACK rule in smoltcp. Only shorten the wait
-/// for the last unacknowledged segment of a burst, which may gate the peer.
+/// Because `poll_turn` drains the full available RX batch before running
+/// `poll_egress`, disabling delayed ACK coalesces per-batch ACKs automatically
+/// while avoiding a 2 ms timer stall on the trailing segment of a peer burst.
 pub(super) fn new_tcp_socket(rx_capacity: usize, tx_capacity: usize) -> tcp::Socket<'static> {
     let rx = tcp::SocketBuffer::new(vec![0; rx_capacity]);
     let tx = tcp::SocketBuffer::new(vec![0; tx_capacity]);
     let mut socket = tcp::Socket::new(rx, tx);
-    // timing(pace): bounded TCP delayed ACK, not a polling cadence.
-    socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(2)));
+    socket.set_ack_delay(None);
     socket
 }
 
@@ -696,7 +991,7 @@ mod tests {
     #[test]
     fn tcp_socket_factory_preserves_delayed_ack_for_custom_buffers() {
         let socket = new_tcp_socket(65_536, 131_072);
-        assert_eq!(socket.ack_delay(), Some(smoltcp::time::Duration::from_millis(2)));
+        assert_eq!(socket.ack_delay(), None);
         assert_eq!(socket.recv_capacity(), 65_536);
         assert_eq!(socket.send_capacity(), 131_072);
     }
@@ -873,5 +1168,51 @@ mod tests {
         // and the refill that follows finds no ring on a host test.
         assert!(device.next_ring_frame().is_none());
         assert_eq!(device.rx_left, 0);
+    }
+
+    #[test]
+    fn fast_checksum_matches_smoltcp_across_ipv4_ipv6_and_odd_lengths() {
+        for len in [1_usize, 7, 8, 9, 15, 20, 61, 1460] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+            let mut tcp = vec![0_u8; 20 + len];
+            tcp[0..2].copy_from_slice(&12345_u16.to_be_bytes());
+            tcp[2..4].copy_from_slice(&80_u16.to_be_bytes());
+            tcp[12] = 0x50;
+            tcp[20..].copy_from_slice(&payload);
+            let mut frame = vec![0_u8; 14 + 20 + tcp.len()];
+            frame[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+            frame[14] = 0x45;
+            frame[16..18].copy_from_slice(&((20 + tcp.len()) as u16).to_be_bytes());
+            frame[22] = 64;
+            frame[23] = 6;
+            frame[26..30].copy_from_slice(&[10, 0, 2, 15]);
+            frame[30..34].copy_from_slice(&[10, 0, 2, 2]);
+            frame[34..].copy_from_slice(&tcp);
+            fill_tx_frame_checksum(&mut frame);
+            assert!(verify_rx_frame_checksum(&frame));
+            let ip = Ipv4Packet::new_checked(&frame[14..]).unwrap();
+            assert!(ip.verify_checksum());
+            let tcp_pkt = smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp_pkt.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+
+            let mut corrupt = frame.clone();
+            corrupt[14 + 20 + 20] ^= 0x01;
+            assert!(!verify_rx_frame_checksum(&corrupt));
+
+            let mut v6 = vec![0_u8; 14 + 40 + tcp.len()];
+            v6[12..14].copy_from_slice(&0x86dd_u16.to_be_bytes());
+            v6[14] = 0x60;
+            v6[18..20].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
+            v6[20] = 6;
+            v6[21] = 64;
+            v6[22..38].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            v6[38..54].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            v6[54..].copy_from_slice(&tcp);
+            fill_tx_frame_checksum(&mut v6);
+            assert!(verify_rx_frame_checksum(&v6));
+            let ip6 = Ipv6Packet::new_checked(&v6[14..]).unwrap();
+            let tcp6 = smoltcp::wire::TcpPacket::new_checked(ip6.payload()).unwrap();
+            assert!(tcp6.verify_checksum(&ip6.src_addr().into(), &ip6.dst_addr().into()));
+        }
     }
 }

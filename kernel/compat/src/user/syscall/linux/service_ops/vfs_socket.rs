@@ -37,8 +37,10 @@ const VFS_DEVICE_ACCESS_FULL: u16 = VFS_DEVICE_ACCESS_DRM_COMPAT + 4;
 const REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY: usize = 32 * 1024;
 
 mod netd_refs;
+pub(super) use netd_refs::{pin as pin_netd_socket_ref, release as release_netd_socket_ref};
 pub(in crate::user::syscall::linux) use netd_refs::{
     cancel_initial as cancel_initial_netd_socket_ref,
+    is_live as live_netd_socket_ref,
     reserve_initial as reserve_initial_netd_socket_ref,
 };
 

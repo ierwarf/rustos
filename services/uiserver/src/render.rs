@@ -592,8 +592,16 @@ fn build_full_gpu_atlas_scene(
     let cursor_source_rect = layout.reserve(CURSOR_TEXTURE_SIZE, CURSOR_TEXTURE_SIZE)?;
 
     let mut planned_window_rects: Vec<Option<(Rect, Rect)>> = vec![None; plan.len()];
-    for (plan_index, planned) in plan.iter().enumerate().rev() {
-        let outer = match *planned {
+    // Pack atlas slots in stable window-identity order while still emitting draw
+    // commands in `plan` Z-order, so focus changes or transient popups never shift
+    // retained window coordinates and invalidate megabytes of unchanged pixels.
+    let mut pack_order: Vec<usize> = (0..plan.len()).collect();
+    pack_order.sort_by_key(|&plan_index| match plan[plan_index] {
+        PlannedWindow::Console { index, .. } => (0_u8, state.console_windows[index].session_handle),
+        PlannedWindow::Wayland { index, .. } => (1_u8, u64::from(state.wayland_windows[index].surface_id)),
+    });
+    for plan_index in pack_order {
+        let outer = match plan[plan_index] {
             PlannedWindow::Wayland { index, .. } => {
                 wayland_window_outer_rect(&state.wayland_windows[index])
             }
@@ -1254,7 +1262,7 @@ pub(crate) fn update_wayland_gpu_textures(
             .find(|window| !window.minimized && window.surface_id == binding.surface_id)
             .is_none_or(|window| {
                 let outer = wayland_window_outer_rect(window);
-                (Some(window.surface_id) == focused) != binding.focused
+                (window.server_decoration && (Some(window.surface_id) == focused) != binding.focused)
                     || outer.width != binding.source_rect.width
                     || outer.height != binding.source_rect.height
             })
@@ -1271,6 +1279,9 @@ pub(crate) fn update_wayland_gpu_textures(
         else {
             return Ok(None);
         };
+        if let Some(window) = state.wayland_windows.get(index) {
+            binding.focused = Some(window.surface_id) == focused;
+        }
         if state.wayland_windows[index].content_version == binding.content_version {
             continue;
         }
@@ -1366,7 +1377,8 @@ pub(crate) fn update_cropped_wayland_textures(
             .find(|window| !window.minimized && window.surface_id == binding.surface_id)
             .is_none_or(|window| {
                 wayland_window_outer_rect(window) != binding.outer
-                    || (Some(window.surface_id) == focused) != binding.focused
+                    || (window.server_decoration
+                        && (Some(window.surface_id) == focused) != binding.focused)
             })
     }) {
         return Ok(None);
@@ -1380,6 +1392,9 @@ pub(crate) fn update_cropped_wayland_textures(
         else {
             return Ok(None);
         };
+        if let Some(window) = state.wayland_windows.get(index) {
+            binding.focused = Some(window.surface_id) == focused;
+        }
         if state.wayland_windows[index].content_version == binding.content_version {
             continue;
         }

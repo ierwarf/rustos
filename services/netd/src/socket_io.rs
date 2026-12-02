@@ -81,7 +81,13 @@ pub(super) fn handle_recv(request: &NetdIpcRequest, response: &mut NetdIpcRespon
         if inet.transport.is_datagram() {
             return inet_datagram::recv_in_state(&mut state, request, response);
         }
-        return handle_inet_recv_in_state(&mut state, request, response);
+        // Draining TCP bytes only needs an owner turn when it opens the
+        // advertised receive window enough for smoltcp to emit a window update.
+        let (status, wake) = inet_tcp::handle_inet_recv_with_wake(&mut state, request, response);
+        if !wake {
+            state.suppress_local_work_wake();
+        }
+        return status;
     }
     // A netlink `recvmsg` reply carries the msghdr envelope the kernel parses;
     // `recvfrom` carries the bare datagram.

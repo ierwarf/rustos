@@ -950,7 +950,9 @@ fn build_corner_rows(radius: usize) -> Vec<CornerRow> {
     let r2 = (r as f32) * (r as f32);
     (0..r)
         .map(|dy| {
-            let dy_from_center = (r - dy) as f32;
+            // Sample at the vertical center of row `dy` so row 0 is not clipped
+            // out and horizontal tangents receive smooth subpixel coverage.
+            let dy_from_center = (r as f32) - (dy as f32 + 0.5);
             let max_extent_sq = r2 - dy_from_center * dy_from_center;
             if max_extent_sq <= 0.0 {
                 return CornerRow {

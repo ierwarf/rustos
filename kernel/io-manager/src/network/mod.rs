@@ -45,6 +45,19 @@ pub fn transmit_batch(records: &[u8], frames: usize, authorize: impl FnOnce() ->
     crate::io::dvm_network::transmit_batch(records, frames, authorize)
 }
 
+pub fn transmit_batch_pages(
+    pages: &[*mut u8],
+    base: usize,
+    bytes: usize,
+    frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<usize, PacketError> {
+    if bytes == 0 {
+        return Err(PacketError::Invalid);
+    }
+    crate::io::dvm_network::transmit_batch_pages(pages, base, bytes, frames, authorize)
+}
+
 pub fn receive_batch(
     out: &mut [u8],
     max_frames: usize,
@@ -54,4 +67,17 @@ pub fn receive_batch(
         return Err(PacketError::Invalid);
     }
     crate::io::dvm_network::receive_batch(out, max_frames, authorize)
+}
+
+pub fn receive_batch_pages(
+    pages: &[*mut u8],
+    base: usize,
+    cap: usize,
+    max_frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<(usize, usize), PacketError> {
+    if cap == 0 || max_frames == 0 {
+        return Err(PacketError::Invalid);
+    }
+    crate::io::dvm_network::receive_batch_pages(pages, base, cap, max_frames, authorize)
 }

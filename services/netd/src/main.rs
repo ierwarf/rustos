@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant as StdInstant};
@@ -159,7 +159,7 @@ static LOCAL_POLL_CLIENTS: ClientSlots = ClientSlots::new();
 static ACTIVE_BLOCKING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static READINESS_GENERATION: work_signal::ReadinessRevision = work_signal::ReadinessRevision::new();
 #[cfg(test)]
-static BLOCKING_PROVIDER_STARTS: AtomicU64 = AtomicU64::new(0);
+static BLOCKING_PROVIDER_STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn dvm_session_epoch() -> &'static Mutex<u32> {
     static EPOCH: OnceLock<Mutex<u32>> = OnceLock::new();
@@ -181,14 +181,15 @@ struct RefReplayEntry {
 /// Table-wide socket ceilings. Per-process Job billing bounds one client, but
 /// netd's heap is shared by every client: each netlink socket may queue
 /// `SOCKET_BUFFER_CAPACITY` bytes and each TCP socket pins two
-/// `INET_TCP_BUFFER_CAPACITY` rings, so an unbounded table lets one service
+/// `INET_TCP_RX_BUFFER_CAPACITY`/`INET_TCP_TX_BUFFER_CAPACITY` rings, so an unbounded table lets one service
 /// bug exhaust memory and abort all networking. Exceeding a ceiling reports
 /// `ENFILE`, the system-wide analogue of `EMFILE`.
 const MAX_NETLINK_SOCKETS: usize = 8192;
 const MAX_INET_SOCKETS: usize = 1024;
-const SOCKET_BUFFER_CAPACITY: usize = 1024 * 1024;
-const INET_TCP_BUFFER_CAPACITY: usize = 128 * 1024;
-const MAX_INET_TCP_BUFFER_CAPACITY: usize = 512 * 1024;
+const SOCKET_BUFFER_CAPACITY: usize = 512 * 1024;
+const INET_TCP_RX_BUFFER_CAPACITY: usize = 512 * 1024;
+const INET_TCP_TX_BUFFER_CAPACITY: usize = 1024 * 1024;
+const MAX_INET_TCP_BUFFER_CAPACITY: usize = 1024 * 1024;
 const INET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Abort horizon for an established connection whose peer stays silent with
 /// data queued (Linux `tcp_retries2` default, about 15 minutes).
@@ -214,7 +215,7 @@ const AUTHENTICATED_CONTROL_WAIT: Duration = Duration::from_secs(5);
 // ring cursor is the only RX signal; a doorbell attachment never uses this.
 const PACKET_POLLING_ONLY_CADENCE: Duration = Duration::from_millis(10);
 // Drain up to one 64-slot transport ring per worker turn.
-const INET_READINESS_POLL_BUDGET: usize = 64;
+const INET_READINESS_POLL_BUDGET: usize = 256;
 /// Upper bound on how long a timer-only smoltcp socket transition may go
 /// unobserved by the readiness table. Twice the worker cadence, so a silent
 /// transition is seen by at most the second worker tick after it happens.
@@ -229,7 +230,7 @@ fn main() {
 
 mod receive_turn;
 use receive_turn::{
-    ReceiveTurn, ReceivedNetdRequest, dispatch_admitted_request, service_received_request_with,
+    ReceiveTurn, ReceivedNetdRequest, dispatch_admitted_request, service_received_request_into,
 };
 
 #[cfg(test)]
@@ -436,14 +437,17 @@ impl Default for SocketOptions {
 impl SocketOptions {
     fn inet_default() -> Self {
         Self {
-            send_buffer: INET_TCP_BUFFER_CAPACITY as i32,
-            recv_buffer: INET_TCP_BUFFER_CAPACITY as i32,
+            send_buffer: INET_TCP_TX_BUFFER_CAPACITY as i32,
+            recv_buffer: INET_TCP_RX_BUFFER_CAPACITY as i32,
             ..Self::default()
         }
     }
 }
 
+mod stream_tx;
+
 struct NetState {
+    stream_tx: stream_tx::StreamTx,
     netlink_sockets: SocketTable<NetlinkSocket>,
     inet_sockets: SocketTable<InetSocket>,
     inet: Option<InetStack>,
@@ -460,6 +464,7 @@ struct NetState {
 impl NetState {
     fn new() -> Self {
         Self {
+            stream_tx: stream_tx::StreamTx::default(),
             netlink_sockets: SocketTable::new(),
             inet_sockets: SocketTable::new(),
             inet: None,

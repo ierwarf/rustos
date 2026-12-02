@@ -116,6 +116,23 @@ class NobleRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing XKB data'):
             dict(runtime.xkb_data(deb_with(entries[1:])))
 
+    def test_font_and_gconv_filters_validate_paths_and_types(self):
+        fonts = dict(runtime.font_files(deb_with([
+            (runtime.FONT_PREFIX + 'opentype/noto/NotoSansCJK-Regular.ttc', b'ttc', None),
+            (runtime.FONT_PREFIX + 'truetype/noto/NotoColorEmoji.ttf', b'ttf', None),
+            (runtime.FONT_PREFIX + 'truetype/noto/README.txt', b'skip', None),
+        ])))
+        self.assertEqual(sorted(fonts), ['opentype/noto/NotoSansCJK-Regular.ttc', 'truetype/noto/NotoColorEmoji.ttf'])
+        with self.assertRaisesRegex(ValueError, 'invalid font member'):
+            dict(runtime.font_files(deb_with([(runtime.FONT_PREFIX + 'Noto.ttf', b'', '../bad')])))
+        gconv = dict(runtime.gconv_files(deb_with([
+            (runtime.GCONV_PREFIX + 'gconv-modules', b'mods', None),
+            (runtime.GCONV_PREFIX + 'EUC-KR.so', b'elf', None),
+        ])))
+        self.assertEqual(sorted(gconv), ['EUC-KR.so', 'gconv-modules'])
+        with self.assertRaisesRegex(ValueError, 'missing gconv'):
+            dict(runtime.gconv_files(deb_with([(runtime.GCONV_PREFIX + 'gconv-modules', b'mods', None)])))
+
     def test_rejects_escaping_link_and_duplicate_members(self):
         prefix = runtime.PREFIX
         with self.assertRaises(ValueError):

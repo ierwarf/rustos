@@ -853,8 +853,9 @@ pub fn syscall_linux_ioctl(fd: u64, request_number: u64, arg: u64) -> u64 {
         return result;
     }
     if request_number == linux_abi::FIONREAD
-        && current_kernel_handle(fd).is_some_and(|handle| {
-            matches!(handle, multitask::KernelHandle::InetSocket(_))
+        && let Some(token) = current_kernel_handle(fd).and_then(|handle| match handle {
+            multitask::KernelHandle::InetSocket(socket) => Some(socket.token_id()),
+            _ => None,
         })
     {
         return linux_unit_result((|| {
@@ -865,7 +866,12 @@ pub fn syscall_linux_ioctl(fd: u64, request_number: u64, arg: u64) -> u64 {
                 &[],
                 None,
             )?;
-            let val = decode_fixed_response::<i32>(&payload)?;
+            let mut val = decode_fixed_response::<i32>(&payload)?;
+            if super::super::stream_tx::enabled()
+                && let Some(avail) = super::super::stream_tx::rx_avail(token)
+            {
+                val = val.saturating_add(i32::try_from(avail).unwrap_or(i32::MAX));
+            }
             write_user_struct_as(arg, &val)
         })());
     }
@@ -1167,6 +1173,59 @@ pub fn syscall_linux_net6_with_timeout(
     arg5: u64,
     timeout_ms: Option<u64>,
 ) -> u64 {
+    if super::super::stream_tx::enabled() && timeout_ms.is_none() {
+        match op {
+            SYSCALL_OFFLOAD_OP_LINUX_SENDTO
+                if arg2 != 0
+                    && arg4 == 0
+                    && arg5 == 0
+                    && arg3
+                        & !(linux_abi::MSG_DONTWAIT
+                            | linux_abi::MSG_NOSIGNAL
+                            | linux_abi::MSG_MORE)
+                        == 0 =>
+            {
+                if let Some(admitted) = try_stream_send(arg0, arg1, arg2, arg3) {
+                    return linux_result(admitted);
+                }
+            }
+            SYSCALL_OFFLOAD_OP_LINUX_RECVFROM
+                if arg2 != 0
+                    && arg3
+                        & !(linux_abi::MSG_DONTWAIT
+                            | linux_abi::MSG_NOSIGNAL
+                            | linux_abi::MSG_PEEK)
+                        == 0 =>
+            {
+                if let Some(received) = try_stream_recv(arg0, arg1, arg2, arg3, arg4, arg5) {
+                    return linux_result(received);
+                }
+            }
+            SYSCALL_OFFLOAD_OP_LINUX_SENDMSG
+                if arg2
+                    & !(linux_abi::MSG_DONTWAIT
+                        | linux_abi::MSG_NOSIGNAL
+                        | linux_abi::MSG_MORE)
+                    == 0 =>
+            {
+                if let Some(admitted) = try_stream_sendmsg(arg0, arg1, arg2) {
+                    return linux_result(admitted);
+                }
+            }
+            SYSCALL_OFFLOAD_OP_LINUX_RECVMSG
+                if arg2
+                    & !(linux_abi::MSG_DONTWAIT
+                        | linux_abi::MSG_NOSIGNAL
+                        | linux_abi::MSG_PEEK)
+                    == 0 =>
+            {
+                if let Some(received) = try_stream_recvmsg(arg0, arg1, arg2) {
+                    return linux_result(received);
+                }
+            }
+            _ => {}
+        }
+    }
     let result = syscall_linux_net6_once(op, arg0, arg1, arg2, arg3, arg4, arg5, timeout_ms);
     if result != linux_errno(LINUX_EAGAIN) || timeout_ms.is_some() {
         return result;
@@ -1181,6 +1240,205 @@ pub fn syscall_linux_net6_with_timeout(
             syscall_linux_net6_once(op, arg0, arg1, arg2, arg3, arg4, arg5, None)
         });
     }
+    result
+}
+
+fn pin_stream_socket(
+    fd: u64,
+    need_right: kernel_object::api::SocketHandleRights,
+) -> Option<(u64, u64, u64)> {
+    use super::vfs_socket::pin_netd_socket_ref;
+
+    // Pin the exact description while the fd table is stable, not a later
+    // lookup of the numeric fd. A concurrent last close must not run FIN in
+    // the middle of the user copy or let token reuse redirect the I/O.
+    multitask::with_current_user_process_state(|_, _, state| {
+        let entry = state.handles().get_entry(fd)?;
+        let multitask::KernelHandle::InetSocket(socket) = entry.handle() else {
+            return None;
+        };
+        if socket.type_() != linux_abi::SOCK_STREAM
+            || !matches!(socket.domain(), linux_abi::AF_INET | linux_abi::AF_INET6)
+            || !matches!(entry.rights(), kernel_object::api::HandleRights::Socket(rights)
+                if rights.contains(need_right))
+        {
+            return None;
+        }
+        let token = socket.token_id();
+        let epoch = pin_netd_socket_ref(token).ok()?;
+        Some((token, epoch, entry.status_flags()))
+    })
+    .flatten()
+}
+
+fn try_stream_send(fd: u64, ptr: u64, len: u64, flags: u64) -> Option<LinuxResult<u64>> {
+    use super::vfs_socket::release_netd_socket_ref;
+
+    let Ok(len) = usize::try_from(len) else {
+        return Some(Err(LINUX_EINVAL));
+    };
+    let (token, epoch, status) =
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::SEND)?;
+    let nonblocking =
+        status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
+    let result = super::super::stream_tx::try_send(token, epoch, ptr, len, nonblocking);
+    release_netd_socket_ref(token);
+    result
+}
+
+fn try_stream_recv(
+    fd: u64,
+    ptr: u64,
+    len: u64,
+    flags: u64,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> Option<LinuxResult<u64>> {
+    use super::vfs_socket::release_netd_socket_ref;
+
+    let Ok(len) = usize::try_from(len) else {
+        return Some(Err(LINUX_EINVAL));
+    };
+    let (token, epoch, status) =
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::RECV)?;
+    let nonblocking =
+        status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
+    let result = super::super::stream_tx::try_recv(
+        token,
+        epoch,
+        ptr,
+        len,
+        flags,
+        addr_ptr,
+        addrlen_ptr,
+        nonblocking,
+    );
+    release_netd_socket_ref(token);
+    result
+}
+
+fn try_stream_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> Option<LinuxResult<u64>> {
+    use super::vfs_socket::release_netd_socket_ref;
+
+    let (token, epoch, status) =
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::SEND)?;
+    if super::super::stream_tx::rx_avail(token).is_none() {
+        release_netd_socket_ref(token);
+        return None;
+    }
+    let result = (|| -> Option<LinuxResult<u64>> {
+        let header: linux_abi::LinuxMsghdr = match read_user_struct_as(msg_ptr) {
+            Ok(h) => h,
+            Err(e) => return Some(Err(e)),
+        };
+        if header.msg_controllen != 0 {
+            return None;
+        }
+        let iovecs = match read_current_iovecs_payload(header.msg_iov, header.msg_iovlen) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) = iovec_payload_total_len(&iovecs) {
+            return Some(Err(e));
+        }
+        let nonblocking =
+            status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
+        let mut total_sent = 0_u64;
+        for iov in iovecs {
+            let Ok(len) = usize::try_from(iov.iov_len) else {
+                return Some(Err(LINUX_EINVAL));
+            };
+            if len == 0 {
+                continue;
+            }
+            let nb = nonblocking || total_sent != 0;
+            match super::super::stream_tx::try_send(token, epoch, iov.iov_base, len, nb) {
+                Some(Ok(n)) => {
+                    total_sent += n;
+                    if (n as usize) < len {
+                        break;
+                    }
+                }
+                Some(Err(LINUX_EAGAIN)) if total_sent != 0 => break,
+                Some(Err(e)) => return Some(Err(e)),
+                None => return if total_sent != 0 { Some(Ok(total_sent)) } else { None },
+            }
+        }
+        Some(Ok(total_sent))
+    })();
+    release_netd_socket_ref(token);
+    result
+}
+
+fn try_stream_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> Option<LinuxResult<u64>> {
+    use super::vfs_socket::release_netd_socket_ref;
+
+    let (token, epoch, status) =
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::RECV)?;
+    if super::super::stream_tx::rx_avail(token).is_none() {
+        release_netd_socket_ref(token);
+        return None;
+    }
+    let result = (|| -> Option<LinuxResult<u64>> {
+        let mut header: linux_abi::LinuxMsghdr = match read_user_struct_as(msg_ptr) {
+            Ok(h) => h,
+            Err(e) => return Some(Err(e)),
+        };
+        let iovecs = match read_current_iovecs_payload(header.msg_iov, header.msg_iovlen) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) = iovec_payload_total_len(&iovecs) {
+            return Some(Err(e));
+        }
+        let nonblocking =
+            status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
+        let peek = flags & linux_abi::MSG_PEEK != 0;
+        let mut total_recv = 0_u64;
+        for iov in iovecs {
+            let Ok(len) = usize::try_from(iov.iov_len) else {
+                return Some(Err(LINUX_EINVAL));
+            };
+            if len == 0 {
+                continue;
+            }
+            if peek && total_recv != 0 {
+                break;
+            }
+            let nb = nonblocking || total_recv != 0;
+            match super::super::stream_tx::try_recv(
+                token,
+                epoch,
+                iov.iov_base,
+                len,
+                flags,
+                0,
+                0,
+                nb,
+            ) {
+                Some(Ok(0)) => break,
+                Some(Ok(n)) => {
+                    total_recv += n;
+                    if (n as usize) < len {
+                        break;
+                    }
+                }
+                Some(Err(LINUX_EAGAIN)) if total_recv != 0 => break,
+                Some(Err(e)) => return Some(Err(e)),
+                None => return if total_recv != 0 { Some(Ok(total_recv)) } else { None },
+            }
+        }
+        if let Err(e) = write_msghdr_name(&mut header, &[], UserCopyMode::AddressSpace) {
+            return Some(Err(e));
+        }
+        header.msg_controllen = 0;
+        header.msg_flags = 0;
+        if let Err(e) = write_user_struct_as(msg_ptr, &header) {
+            return Some(Err(e));
+        }
+        Some(Ok(total_recv))
+    })();
+    release_netd_socket_ref(token);
     result
 }
 

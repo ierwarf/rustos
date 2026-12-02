@@ -20,9 +20,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use driver_domain_protocol::{
-    DVM_NET_APERTURE_BYTES, DVM_NET_RECORD_BYTES, DVM_NET_RX_WAIT_ARMED_OFFSET,
-    DVM_NET_SLOT_BYTES, DVM_NET_TX_SPACE_ARMED_OFFSET, DVM_NET_TX_WAIT_ARMED_OFFSET,
-    DvmNetHeader, validate_dvm_ethernet_frame,
+    DVM_NET_APERTURE_BYTES, DVM_NET_FRAME_VALIDATE_PREFIX_BYTES, DVM_NET_RECORD_BYTES,
+    DVM_NET_RX_WAIT_ARMED_OFFSET, DVM_NET_SLOT_BYTES, DVM_NET_TX_SPACE_ARMED_OFFSET,
+    DVM_NET_TX_WAIT_ARMED_OFFSET, DvmNetHeader, validate_dvm_ethernet_frame_prefix,
 };
 
 use crate::input::ingestion_waiter::IngestionWaiter;
@@ -504,6 +504,126 @@ pub(crate) fn prepare_endpoint_net_wait(
     }))
 }
 
+const BATCH_PAGE_SIZE: usize = 4096;
+
+#[derive(Clone, Copy)]
+enum BatchSource<'a> {
+    Slice(&'a [u8]),
+    Pages { pages: &'a [*mut u8], base: usize, len: usize },
+}
+
+enum BatchSink<'a> {
+    Slice(&'a mut [u8]),
+    Pages { pages: &'a [*mut u8], base: usize, len: usize },
+}
+
+fn validate_batch_pages(pages: &[*mut u8], base: usize, len: usize) -> Result<(), PacketError> {
+    let end = base.checked_add(len).ok_or(PacketError::Invalid)?;
+    let region_bytes = pages.len().checked_mul(BATCH_PAGE_SIZE).ok_or(PacketError::Invalid)?;
+    if len == 0 || end > region_bytes {
+        return Err(PacketError::Invalid);
+    }
+    Ok(())
+}
+
+/// SAFETY: caller guarantees `base + off + len <= pages.len() * BATCH_PAGE_SIZE`.
+#[inline]
+unsafe fn for_each_page_chunk(
+    pages: &[*mut u8],
+    base: usize,
+    off: usize,
+    len: usize,
+    mut f: impl FnMut(*mut u8, usize, usize),
+) {
+    let mut done = 0;
+    while done < len {
+        let abs = base + off + done;
+        let page_off = abs & (BATCH_PAGE_SIZE - 1);
+        // SAFETY: `abs >> 12 < pages.len()` and `page_off + chunk <= BATCH_PAGE_SIZE`.
+        let ptr = unsafe { pages[abs >> 12].add(page_off) };
+        let chunk = (len - done).min(BATCH_PAGE_SIZE - page_off);
+        f(ptr, done, chunk);
+        done += chunk;
+    }
+}
+
+impl BatchSource<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Pages { len, .. } => len,
+        }
+    }
+
+    fn read_bytes(self, off: usize, dst: &mut [u8]) -> Option<()> {
+        if off.checked_add(dst.len())? > self.len() {
+            return None;
+        }
+        match self {
+            Self::Slice(s) => dst.copy_from_slice(&s[off..off + dst.len()]),
+            Self::Pages { pages, base, .. } => {
+                // SAFETY: bounds checked above against `base + len <= pages.len() * 4096`.
+                unsafe {
+                    for_each_page_chunk(pages, base, off, dst.len(), |ptr, done, chunk| {
+                        rep_movsb(dst.as_mut_ptr().add(done), ptr, chunk);
+                    });
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// SAFETY: caller guarantees `dst` spans `len` bytes inside the TX aperture
+    /// and `off + len <= self.len()`.
+    unsafe fn copy_to_shared(self, off: usize, len: usize, dst: *mut u8) {
+        match self {
+            Self::Slice(s) => unsafe { rep_movsb(dst, s[off..off + len].as_ptr(), len) },
+            Self::Pages { pages, base, .. } => unsafe {
+                for_each_page_chunk(pages, base, off, len, |ptr, done, chunk| {
+                    rep_movsb(dst.add(done), ptr, chunk);
+                });
+            },
+        }
+    }
+}
+
+impl BatchSink<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Pages { len, .. } => *len,
+        }
+    }
+
+    fn write_bytes(&mut self, off: usize, src: &[u8]) {
+        debug_assert!(off + src.len() <= self.len());
+        match self {
+            Self::Slice(s) => s[off..off + src.len()].copy_from_slice(src),
+            Self::Pages { pages, base, .. } => {
+                // SAFETY: caller guarantees `off + src.len() <= self.len()`.
+                unsafe {
+                    for_each_page_chunk(pages, *base, off, src.len(), |ptr, done, chunk| {
+                        rep_movsb(ptr, src.as_ptr().add(done), chunk);
+                    });
+                }
+            }
+        }
+    }
+
+    /// SAFETY: caller guarantees `src` spans `len` bytes inside the RX aperture
+    /// and `off + len <= self.len()`.
+    unsafe fn copy_from_shared(&mut self, off: usize, src: *const u8, len: usize) {
+        match self {
+            Self::Slice(s) => unsafe { rep_movsb(s[off..off + len].as_mut_ptr(), src, len) },
+            Self::Pages { pages, base, .. } => unsafe {
+                for_each_page_chunk(pages, *base, off, len, |ptr, done, chunk| {
+                    rep_movsb(ptr, src.add(done), chunk);
+                });
+            },
+        }
+    }
+}
+
 /// Publishes the accepted prefix of a validated batch of frames with one
 /// producer store and one doorbell. `records` is the user batch buffer; every
 /// record is parsed and its frame validated before any lock is taken, so a
@@ -513,19 +633,54 @@ pub(crate) fn transmit_batch(
     frames: usize,
     authorize: impl FnOnce() -> bool,
 ) -> Result<usize, PacketError> {
-    use rustos_user_abi::syscall::{NET_BROKER_BATCH_MAX_FRAMES, net_broker_batch_frame};
+    transmit_batch_from(BatchSource::Slice(records), frames, authorize)
+}
+
+pub(crate) fn transmit_batch_pages(
+    pages: &[*mut u8],
+    base: usize,
+    bytes: usize,
+    frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<usize, PacketError> {
+    validate_batch_pages(pages, base, bytes)?;
+    transmit_batch_from(BatchSource::Pages { pages, base, len: bytes }, frames, authorize)
+}
+
+fn transmit_batch_from(
+    source: BatchSource<'_>,
+    frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<usize, PacketError> {
+    use rustos_user_abi::syscall::{
+        NET_BROKER_BATCH_MAX_FRAMES, NET_BROKER_BATCH_RECORD_HEADER, NET_BROKER_PACKET_MTU,
+        net_broker_batch_record_len,
+    };
 
     if frames == 0 || frames > NET_BROKER_BATCH_MAX_FRAMES {
         return Err(PacketError::Invalid);
     }
-    let mut ranges = [(0_usize, 0_usize); NET_BROKER_BATCH_MAX_FRAMES];
+    let mut ranges = [(0_u32, 0_u32); NET_BROKER_BATCH_MAX_FRAMES];
     let mut offset = 0;
+    let mut prefix = [0_u8; DVM_NET_FRAME_VALIDATE_PREFIX_BYTES];
     for slot in ranges.iter_mut().take(frames) {
-        let (range, next) = net_broker_batch_frame(records, offset).ok_or(PacketError::Invalid)?;
-        if validate_dvm_ethernet_frame(&records[range.clone()]).is_err() {
+        let mut hdr = [0_u8; NET_BROKER_BATCH_RECORD_HEADER];
+        source.read_bytes(offset, &mut hdr).ok_or(PacketError::Invalid)?;
+        let len = u32::from_le_bytes(hdr) as usize;
+        if len == 0 || len > NET_BROKER_PACKET_MTU {
             return Err(PacketError::Invalid);
         }
-        *slot = (range.start, range.end);
+        let body = offset + NET_BROKER_BATCH_RECORD_HEADER;
+        let next = offset.checked_add(net_broker_batch_record_len(len)).ok_or(PacketError::Invalid)?;
+        if body + len > source.len() || next > source.len() {
+            return Err(PacketError::Invalid);
+        }
+        let prefix_len = len.min(DVM_NET_FRAME_VALIDATE_PREFIX_BYTES);
+        source.read_bytes(body, &mut prefix[..prefix_len]).ok_or(PacketError::Invalid)?;
+        if validate_dvm_ethernet_frame_prefix(&prefix[..prefix_len], len).is_err() {
+            return Err(PacketError::Invalid);
+        }
+        *slot = (body as u32, len as u32);
         offset = next;
     }
     // Lock ordering is always control lease, then ring state.  Revocation
@@ -548,16 +703,16 @@ pub(crate) fn transmit_batch(
         return Err(PacketError::Busy);
     }
     let accepted = frames.min(free);
-    for (index, (start, end)) in ranges.iter().take(accepted).enumerate() {
-        let frame = &records[*start..*end];
-        if frame.len() > mtu {
+    for (index, (body, frame_len)) in ranges.iter().take(accepted).enumerate() {
+        let len = *frame_len as usize;
+        if len > mtu {
             return Err(PacketError::TooLarge);
         }
         let slot = tx_slot(state, state.tx_producer.wrapping_add(index as u32)).ok_or(PacketError::Invalid)?;
-        write_u32(slot, 0, frame.len() as u32);
+        write_u32(slot, 0, *frame_len);
         // SAFETY: `slot` spans DVM_NET_SLOT_BYTES inside the admitted aperture
-        // and `frame.len() <= mtu` was checked above.
-        unsafe { copy_to_shared(slot.add(SLOT_LEN_BYTES), frame) };
+        // and `len <= mtu` was checked above.
+        unsafe { source.copy_to_shared(*body as usize, len, slot.add(SLOT_LEN_BYTES)) };
     }
     // ORDERING: Release fence orders every volatile slot length and payload
     // write before the TX producer store below (itself a Release store); it
@@ -578,6 +733,27 @@ pub(crate) fn transmit_batch(
 /// and dropped, exactly as a single-frame receive consumed it before.
 pub(crate) fn receive_batch(
     out: &mut [u8],
+    max_frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<(usize, usize), PacketError> {
+    let mut sink = BatchSink::Slice(out);
+    receive_batch_into(&mut sink, max_frames, authorize)
+}
+
+pub(crate) fn receive_batch_pages(
+    pages: &[*mut u8],
+    base: usize,
+    cap: usize,
+    max_frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<(usize, usize), PacketError> {
+    validate_batch_pages(pages, base, cap)?;
+    let mut sink = BatchSink::Pages { pages, base, len: cap };
+    receive_batch_into(&mut sink, max_frames, authorize)
+}
+
+fn receive_batch_into(
+    sink: &mut BatchSink<'_>,
     max_frames: usize,
     authorize: impl FnOnce() -> bool,
 ) -> Result<(usize, usize), PacketError> {
@@ -603,25 +779,38 @@ pub(crate) fn receive_batch(
     // it filled the slot.
     fence(Ordering::Acquire);
     let mtu = state.header.mtu as usize;
+    let out_len = sink.len();
     let mut consumed = 0_u32;
     let (mut frames, mut used) = (0_usize, 0_usize);
+    let mut prefix = [0_u8; DVM_NET_FRAME_VALIDATE_PREFIX_BYTES];
     while consumed < available && frames < max_frames {
         let slot = rx_slot(state, state.rx_consumer.wrapping_add(consumed)).ok_or(PacketError::Invalid)?;
         // One read of the untrusted length; every later check uses this copy.
         let len = read_u32(slot, 0) as usize;
         let record = if len == 0 || len > mtu { 0 } else { net_broker_batch_record_len(len) };
-        if record != 0 && used + record > out.len() {
+        if record != 0 && used + record > out_len {
             if frames != 0 {
                 break; // the frame stays queued for the next batch
             }
             // Not even an empty buffer would hold it: consume and drop.
         } else if record != 0 {
-            let body = used + NET_BROKER_BATCH_RECORD_HEADER;
-            // SAFETY: `len <= mtu` and `body + len <= out.len()` were checked
-            // above; the slot spans DVM_NET_SLOT_BYTES inside the aperture.
-            unsafe { copy_from_shared(slot.add(SLOT_LEN_BYTES), &mut out[body..body + len]) };
-            if validate_dvm_ethernet_frame(&out[body..body + len]).is_ok() {
-                out[used..body].copy_from_slice(&(len as u32).to_le_bytes());
+            let prefix_len = len.min(DVM_NET_FRAME_VALIDATE_PREFIX_BYTES);
+            // SAFETY: `len <= mtu <= DVM_NET_SLOT_BYTES - SLOT_LEN_BYTES` and `prefix_len <= len`.
+            unsafe { rep_movsb(prefix.as_mut_ptr(), slot.add(SLOT_LEN_BYTES), prefix_len) };
+            if validate_dvm_ethernet_frame_prefix(&prefix[..prefix_len], len).is_ok() {
+                let body = used + NET_BROKER_BATCH_RECORD_HEADER;
+                sink.write_bytes(used, &(len as u32).to_le_bytes());
+                sink.write_bytes(body, &prefix[..prefix_len]);
+                if len > prefix_len {
+                    // SAFETY: `body + len <= used + record <= out_len` checked above.
+                    unsafe {
+                        sink.copy_from_shared(
+                            body + prefix_len,
+                            slot.add(SLOT_LEN_BYTES + prefix_len),
+                            len - prefix_len,
+                        );
+                    }
+                }
                 used += record;
                 frames += 1;
             }
@@ -635,47 +824,33 @@ pub(crate) fn receive_batch(
     fence(Ordering::Release);
     state.rx_consumer = state.rx_consumer.wrapping_add(consumed);
     write_u32(state.base, RX_CONSUMER_OFFSET, state.rx_consumer);
+    if available == state.header.slot_count && consumed != 0 {
+        if let Some(doorbell) = &state.notification {
+            doorbell.after_transmit(wait_arm(state.base, DVM_NET_TX_WAIT_ARMED_OFFSET));
+        }
+    }
     if frames == 0 {
         return Err(PacketError::WouldBlock);
     }
     Ok((frames, used))
 }
 
-/// Copy into the shared aperture with one `rep movsb`. The aperture is
-/// write-back RAM the DVM can write concurrently, so a hostile peer must not
-/// be able to make the compiler assume stable bytes: the asm is opaque and
-/// reads or writes each byte exactly once, and callers only ever trust the
-/// private side of the copy. Slots are 4-byte aligned, not 8, which fast-string
-/// moves tolerate where wider volatile accesses would not.
+/// Copy `len` bytes with one `rep movsb`. Used for write-back shared memory
+/// and mapped user buffers so the compiler cannot assume stable bytes.
 ///
 /// # Safety
-/// `dst` must be valid for `src.len()` bytes.
-unsafe fn copy_to_shared(dst: *mut u8, src: &[u8]) {
-    // SAFETY: caller guarantees `dst`; `src` is a live slice; DF is clear in
-    // kernel code and `rep movsb` moves exactly `src.len()` bytes.
-    unsafe {
-        core::arch::asm!(
-            "rep movsb",
-            inout("rcx") src.len() => _,
-            inout("rdi") dst => _,
-            inout("rsi") src.as_ptr() => _,
-            options(nostack, preserves_flags),
-        );
+/// `dst` and `src` must be valid, non-overlapping regions of `len` bytes.
+unsafe fn rep_movsb(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
     }
-}
-
-/// Counterpart of [`copy_to_shared`].
-///
-/// # Safety
-/// `src` must be valid for `dst.len()` bytes.
-unsafe fn copy_from_shared(src: *const u8, dst: &mut [u8]) {
-    // SAFETY: caller guarantees `src`; `dst` is a live exclusive slice; DF is
-    // clear in kernel code and `rep movsb` moves exactly `dst.len()` bytes.
+    // SAFETY: caller guarantees valid non-overlapping `dst`/`src` for `len`; DF
+    // is clear in kernel code and `rep movsb` moves `len` bytes once.
     unsafe {
         core::arch::asm!(
             "rep movsb",
-            inout("rcx") dst.len() => _,
-            inout("rdi") dst.as_mut_ptr() => _,
+            inout("rcx") len => _,
+            inout("rdi") dst => _,
             inout("rsi") src => _,
             options(nostack, preserves_flags),
         );

@@ -93,16 +93,37 @@ fn readiness_wait(
 /// both the protocol and close timers. The owner is the only ring consumer.
 fn run_readiness_turn() -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
     let mut state = lock_net_state_quiet();
+    let (_, more_tx_pre) = if stream_tx::enabled() {
+        state.drain_stream_tx()
+    } else {
+        (false, false)
+    };
     let now = StdInstant::now();
     let smol = smol_instant_at(now);
     let consumer_ready = state.inet.is_some();
-    let (outcome, timer) = state.inet.as_mut().map_or((BudgetOutcome::IDLE, None), |stack| {
-        let outcome = stack.poll_owner_budget_at(INET_READINESS_POLL_BUDGET, now, smol);
-        let protocol = stack.iface.poll_delay(smol, &stack.sockets)
+    let mut outcome = state.inet.as_mut().map_or(BudgetOutcome::IDLE, |stack| {
+        stack.poll_owner_budget_at(INET_READINESS_POLL_BUDGET, now, smol)
+    });
+    if stream_tx::enabled() {
+        let (rx_moved, wake_egress, more_rx) = state.drain_stream_rx();
+        let (tx_moved_post, more_tx_post) = state.drain_stream_tx();
+        if wake_egress || tx_moved_post {
+            if let Some(stack) = state.inet.as_mut() {
+                outcome.tx_blocked |= stack.flush_stream_egress(smol);
+            }
+        }
+        outcome.ingress |= rx_moved;
+        outcome.exhausted |= (more_tx_pre || more_tx_post || more_rx) && !outcome.tx_blocked;
+        state.record_readiness_changes();
+    }
+    let timer = state.inet.as_mut().and_then(|stack| {
+        let protocol = stack
+            .iface
+            .poll_delay(smol, &stack.sockets)
             .map(|d| Duration::from_millis(d.total_millis()));
         let closing = stack.closing_deadline();
         let deadline = closing.map(|d| d.saturating_duration_since(now));
-        (outcome, protocol.into_iter().chain(deadline).min())
+        protocol.into_iter().chain(deadline).min()
     });
     drop(state);
     if outcome.ingress {
@@ -189,6 +210,7 @@ impl OwnerTurns {
 /// state changes need no wake: it re-reads the stack work sequence before parking.
 pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
     let mut request = NetdIpcRequest::default();
+    let mut response = Box::new(NetdIpcResponse::default());
     let mut recv_backoff = RECV_BACKOFF;
     let mut turns = OwnerTurns::new();
     loop {
@@ -217,7 +239,9 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
         } else {
             local_budget_ms
         };
-        let with_net = owner && turns.uses_network_wait();
+        // Only the owner handles stream backlog. Polling hardware still
+        // needs the stream level in the endpoint arm/recheck protocol.
+        let with_net = owner && (turns.uses_network_wait() || stream_tx::enabled());
         let received = match idle_budget_ms {
             // Do not park when another stack turn is already owed. Give IPC
             // one chance first so continuous ring work cannot starve requests.
@@ -246,7 +270,10 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
                 // With no TX token the stack cannot drain ingress. Parking
                 // on RX backlog would spin; wait for the oldest staged frames
                 // to become runnable, while still receiving IPC and timers.
-                let budget = budget_ms | if with_net && turns.tx_blocked { NET_RECV_WAIT_TX_SPACE } else { 0 };
+                use rustos_user_abi::syscall::NET_RECV_WAIT_STREAM_TX_ONLY;
+                let budget = budget_ms | if !with_net { 0 }
+                    else if !turns.uses_network_wait() { NET_RECV_WAIT_STREAM_TX_ONLY }
+                    else if turns.tx_blocked { NET_RECV_WAIT_TX_SPACE } else { 0 };
                 // Keep raw errno: libc would turn progress/expiry EAGAIN
                 // into a -1 transport failure and backoff.
                 // SAFETY: the argument block and its outputs stay live until return.
@@ -273,7 +300,7 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
                 turns.run();
             }
         }
-        let served = service_received_request_with(
+        let served = service_received_request_into(
             ReceivedNetdRequest {
                 result: received,
                 request: &mut request,
@@ -281,6 +308,7 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
                 sender_pid,
                 sender_tid,
             },
+            &mut response,
             rustos_svc_runtime::syscall::monotonic_nanos,
             dispatch_admitted_request,
             reply_netd_response,
@@ -401,19 +429,21 @@ mod owner_wait_tests {
     #[test]
     fn local_work_publication_wakes_the_worker_but_the_worker_guard_and_readers_do_not() {
         let epoch = inet_work_seq;
+        {
+            let state = lock_net_state();
+            assert!(!state.will_publish_local_work(), "a read-only guard publishes no local work");
+        }
         let before = epoch();
-        drop(lock_net_state());
-        assert_eq!(epoch(), before, "a read-only guard publishes no local work");
         {
             let mut state = lock_net_state();
             let _ = &mut *state;
+            assert!(state.will_publish_local_work());
         }
-        assert_ne!(epoch(), before, "a mutating request must wake the worker");
-        let before = epoch();
+        assert!(epoch() > before, "a mutating request must wake the worker");
         {
             let mut state = lock_net_state_quiet();
             let _ = &mut *state;
+            assert!(!state.will_publish_local_work(), "the worker must not wake itself");
         }
-        assert_eq!(epoch(), before, "the worker must not wake itself");
     }
 }

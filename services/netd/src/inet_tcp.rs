@@ -238,7 +238,7 @@ pub(super) fn forget_tcp_termination(handle: SocketHandle) {
 }
 
 /// Reports (without consuming) that a reset is pending for this socket.
-fn tcp_reset_pending(socket: &tcp::Socket, handle: SocketHandle) -> bool {
+pub(super) fn tcp_reset_pending(socket: &tcp::Socket, handle: SocketHandle) -> bool {
     with_terminations(|table| {
         note_tcp_state(table, handle, socket.state());
         table.get(&handle).is_some_and(|entry| entry.reset)
@@ -299,6 +299,7 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
     let deadline = inet.connect_deadline;
     let started = inet.connect_started;
     let budget = inet.connect_budget;
+    let options = inet.options;
     let stack = match state.inet_stack() {
         Ok(stack) => stack,
         Err(errno) => return errno,
@@ -325,6 +326,11 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
     } else {
         libc::EINPROGRESS
     };
+    if status == 0 {
+        let NetState { inet, stream_tx, .. } = state;
+        let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
+        stream_tx.try_attach(token, socket, tcp_handle, &options);
+    }
     if status != libc::EINPROGRESS {
         if let Some(inet) = state.inet_sockets.get_mut(&token) {
             inet.connect_deadline = None;
@@ -368,25 +374,32 @@ pub(super) fn handle_inet_send_in_state(
         return libc::EBADF;
     };
     let InetTransport::Tcp(tcp_handle) = inet.transport else { return libc::EOPNOTSUPP; };
-    let stack = match state.inet_stack() {
-        Ok(stack) => stack,
-        Err(errno) => return errno,
-    };
-    let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
+    let options = inet.options;
+    if let Err(errno) = state.inet_stack() { return errno; }
+    let NetState { inet, stream_tx, inet_sockets, .. } = state;
+    let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
+    if let Err(errno) = stream_tx.fence(request.socket_token, socket) {
+        inet_sockets.mark_dirty(request.socket_token);
+        return errno;
+    }
     if socket.can_send() {
         match socket.send_slice(bytes) {
             Ok(sent) => {
                 response.value = sent as u64;
                 // The segments leave on the stack owner's next turn, which the
                 // guard drop owes because this request mutated state.
-                let filled = !socket.can_send();
-                if filled {
-                    state.inet_sockets.mark_dirty(request.socket_token);
+                stream_tx.after_send(request.socket_token, socket, tcp_handle, &options, sent);
+                if !socket.can_send() || stream_tx.contains(request.socket_token) {
+                    inet_sockets.mark_dirty(request.socket_token);
                 }
                 return 0;
             }
             Err(_) => return libc::EPIPE,
         }
+    }
+    stream_tx.after_send(request.socket_token, socket, tcp_handle, &options, 0);
+    if stream_tx.contains(request.socket_token) {
+        inet_sockets.mark_dirty(request.socket_token);
     }
     if !socket.may_send() {
         // A reset not yet reported surfaces as the socket error first.
@@ -404,6 +417,14 @@ pub(super) fn handle_inet_recv_in_state(
     request: &NetdIpcRequest,
     response: &mut NetdIpcResponse,
 ) -> i32 {
+    handle_inet_recv_with_wake(state, request, response).0
+}
+
+pub(super) fn handle_inet_recv_with_wake(
+    state: &mut NetState,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> (i32, bool) {
     // RECVMSG carries its length in `payload_len` (arg2 holds the msg flags)
     // and expects the reply to start with the recvmsg envelope header.
     let recvmsg = request.op == SYSCALL_OFFLOAD_OP_LINUX_RECVMSG;
@@ -417,25 +438,27 @@ pub(super) fn handle_inet_recv_in_state(
         response.value = 0;
         response.payload_len = data_start as u32;
         response.payload[..data_start].fill(0);
-        return 0;
+        return (0, false);
     }
     let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
-        return libc::EBADF;
+        return (libc::EBADF, false);
     };
-    let InetTransport::Tcp(tcp_handle) = inet.transport else { return libc::EOPNOTSUPP; };
-    let stack = match state.inet_stack() {
-        Ok(stack) => stack,
-        Err(errno) => return errno,
-    };
-    let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
+    let InetTransport::Tcp(tcp_handle) = inet.transport else { return (libc::EOPNOTSUPP, false); };
+    let options = inet.options;
+    if let Err(errno) = state.inet_stack() { return (errno, false); }
+    let NetState { inet, stream_tx, inet_sockets, .. } = state;
+    let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
     if socket.can_recv() {
         let flags = request_msg_flags(request);
         if tcp_waitall_must_wait(flags, request.status_flags, socket, limit) {
-            return libc::EAGAIN;
+            return (libc::EAGAIN, false);
         }
         // MSG_PEEK must leave the bytes queued; consuming them would corrupt
         // the stream for liveness probes such as `recv(fd, &b, 1, MSG_PEEK)`.
         let peek = flags & libc::MSG_PEEK as u64 != 0;
+        let before_queue = socket.recv_queue();
+        let cap = socket.recv_capacity();
+        let before_free = cap.saturating_sub(before_queue);
         let dest = &mut response.payload[data_start..data_start + limit];
         let outcome = if peek { socket.peek_slice(dest) } else { socket.recv_slice(dest) };
         match outcome {
@@ -446,29 +469,39 @@ pub(super) fn handle_inet_recv_in_state(
                 if recvmsg {
                     response.payload[0..4].copy_from_slice(&(read as u32).to_ne_bytes());
                 }
+                let after_queue = socket.recv_queue();
+                let after_free = cap.saturating_sub(after_queue);
                 // A local drain can change readiness without any packet I/O.
                 // Record it before the next ingress can make the socket readable again.
-                // Draining opens the receive window; the update leaves on the
-                // owner's next turn.
+                // Draining opens the receive window; wake the owner only when the
+                // freed window could trigger an immediate smoltcp window update.
                 let drained = !peek && !socket.can_recv();
-                if drained {
-                    state.inet_sockets.mark_dirty(request.socket_token);
+                let wake = !peek && (before_queue > cap / 3 || after_free >= 2 * before_free.max(1));
+                if !peek {
+                    stream_tx.try_attach(request.socket_token, socket, tcp_handle, &options);
                 }
-                return 0;
+                if drained || stream_tx.contains(request.socket_token) {
+                    inet_sockets.mark_dirty(request.socket_token);
+                }
+                return (0, wake);
             }
-            Err(_) => return libc::ECONNRESET,
+            Err(_) => return (libc::ECONNRESET, false),
         }
     }
     if !socket.may_recv() {
         if take_tcp_reset(socket, tcp_handle) {
-            return libc::ECONNRESET;
+            return (libc::ECONNRESET, false);
         }
         response.value = 0;
         response.payload_len = data_start as u32;
         response.payload[..data_start].fill(0);
-        0
+        (0, false)
     } else {
-        libc::EAGAIN
+        stream_tx.try_attach(request.socket_token, socket, tcp_handle, &options);
+        if stream_tx.contains(request.socket_token) {
+            inet_sockets.mark_dirty(request.socket_token);
+        }
+        (libc::EAGAIN, false)
     }
 }
 
@@ -534,14 +567,21 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
         return Ok(revents);
     }
     let InetTransport::Tcp(tcp_handle) = transport else { unreachable!() };
-    let stack = state.inet_stack()?;
+    state.inet_stack()?;
+    let rx_stream_ready =
+        requested & linux_abi::POLLIN as u32 != 0 && state.stream_tx.rx_has_data_or_eof(token);
+    let credited = (requested & linux_abi::POLLOUT as u32 != 0 && state.stream_tx.contains(token))
+        .then(|| state.tcp_stream_writable(token));
+    let stack = state.inet.as_mut().unwrap();
     let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
     let rx_closed = tcp_receive_closed(socket);
     let mut revents = 0_u32;
-    if requested & linux_abi::POLLIN as u32 != 0 && (socket.can_recv() || rx_closed) {
+    if requested & linux_abi::POLLIN as u32 != 0
+        && (socket.can_recv() || rx_closed || rx_stream_ready)
+    {
         revents |= linux_abi::POLLIN as u32;
     }
-    if requested & linux_abi::POLLOUT as u32 != 0 && socket.can_send() {
+    if requested & linux_abi::POLLOUT as u32 != 0 && credited.unwrap_or_else(|| socket.can_send()) {
         revents |= linux_abi::POLLOUT as u32;
     }
     if requested & linux_abi::POLLRDHUP as u32 != 0 && rx_closed {
@@ -912,6 +952,15 @@ pub(super) fn pop_ready_tcp_accept_in_state(
             connect_budget: None,
         },
     );
+    let NetState { inet, stream_tx, .. } = state;
+    if let Some(stack) = inet.as_mut() {
+        stream_tx.try_attach(
+            accepted_token,
+            stack.sockets.get_mut::<tcp::Socket>(accepted_handle),
+            accepted_handle,
+            &options,
+        );
+    }
     Ok(())
 }
 

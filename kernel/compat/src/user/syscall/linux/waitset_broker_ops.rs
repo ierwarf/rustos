@@ -643,6 +643,14 @@ fn take_local_waiters(token: u64, generation: u64, task_ids: &mut [u64]) -> (usi
     (count, more)
 }
 
+/// A channel level became writable or reverted to netd status queries.
+/// No service generation is fabricated: exact token waiters are invalidated
+/// and recheck the transport (including those still arming a scheduler wait).
+pub(in crate::user::syscall::linux) fn wake_netd_credit_waiters(token: u64) {
+    bump_signal_epoch();
+    wake_matching(WAITSET_PROVIDER_NETD, Some(token), None);
+}
+
 fn wake_matching(provider: u16, object_id: Option<u64>, generation: Option<u64>) {
     let task_ids = take_matching_waiters(provider, object_id, generation);
     for task_id in task_ids {

@@ -6,6 +6,60 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Network speed: DVM/netd/kernel stream + zero-copy packet optimization (Batch 1–9, 2026-12-03)
+
+- **Measured 1 GB isolated medians (`batch9`, 3 reps per VM run)**:
+  - `passt` 1 vCPU: `1.600 s` down (`5000.69 Mbps`, `cpu=0.162..0.182 s`) / `2.085 s` up (`3836.74 Mbps`, `cpu=0.187..0.193 s`) — vs pre-Batch-1 `4.550 s / 3.511 s` and 1-vCPU Linux guest `0.824 s / 1.561 s`.
+  - `passt` 4 vCPU: `1.746 s` down (`4582.68 Mbps`) / `1.777 s` up (`4502.33 Mbps`, 1st rep had a 1 s stall at `2.784 s`; reps 2–3 `1.774 / 1.777 s`) — vs 4-vCPU Linux guest `0.678 s / 2.166 s`.
+  - `slirp` 1 vCPU: `2.083 s` down (`3840.77 Mbps`, best `1.945 s`) / `6.127 s` up (`1305.75 Mbps`) — vs pre-Batch-1 `3.858 s / 6.579 s` and Linux guest `1.242 s / 5.047 s`.
+  - Evidence: `build/net-speed-bench/1gb-isolate/batch9-{passt,passt-4vcpu,slirp}/`.
+- **Implemented across Batches 1–9**:
+  - Sealed-`memfd` shared-memory stream RX+TX ring (`NET_BROKER_OP_STREAM_SLOT_MAP`/`ATTACH`/`DETACH`/`WAKE`, `512 KiB` RX + `512 KiB` TX, deleted obsolete `0x8012..0x8014` `STREAM_TX_*`).
+  - `DVM` scaled to `256` slots (`2 MiB` `RSDVMNT2` aperture), `recvmmsg`/`sendmmsg` directly targeting `BAR2` `iovec` + `4 MiB` `SO_RCVBUF` / `2 MiB` `SO_SNDBUF` + `POLLOUT` wake on TX backpressure (`driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c`).
+  - Sealed-`memfd` packet batch zero-copy aperture (`NET_BROKER_OP_PACKET_BATCH_MAP = 0x8019`) copying directly between `BAR2` and `netd` direct-map pages with stack-prefix Ethernet/IPv4 validation (`libs/driver-domain-protocol`, `kernel/io-manager`, `kernel/compat`, `services/netd`).
+  - `netd` 4-lane `u64`/`u32` SIMD RX/TX checksums, pre-zeroed `TxStaging`, `ack_delay = None`, and asymmetric TCP buffers (`512 KiB` RX / `1024 KiB` TX + `64 KiB` stream TX wake).
+- **Remaining / unverified at pause**:
+  - Single-stream saturation at ~`4.5–5.0 Gbps` stems from single-owner `netd` serialization + `1500 B` MTU software copy/checksum + DVM hop; reaching `10+ Gbps` requires multi-worker/flow sharding and/or LRO/GSO + offload.
+  - `StreamRingHeader` arm/recheck lacks its own dedicated Loom/Shuttle row in `formal/ring-proofs.tsv`; semantic probes (`build/stream-tx/semantics.c`) and full `formal/verify-all.sh --profile pr` / 3-boot independent pairs have not been re-run on `batch9`.
+
+## Network speed: reply-free TCP send experiment (2026-12-03)
+
+- `RUSTOS_NETD_STREAM_TX=1` (signed build option, default off) enables a
+  credit-backed kernel FIFO feeding netd. TCP stays in Ring 3; sender aliases
+  pin the exact description, and synchronous send/FIN fences consume earlier
+  accepted bytes. This does not eliminate copies. `credit-poll` additionally
+  makes pure `poll(POLLOUT)` consult credit without a service reply, with an
+  exact-token wake on renewed credit or retirement. Other interest masks and
+  epoll retain netd queries.
+- In three accepted uncaptured 1-vCPU slirp boots per mode, ordinary IPC vs
+  FIFO-only medians for 1 GB were 3.902/4.126 s down and 6.676/6.653 s up.
+  On upload, timed send brackets fell from 6.228 to 1.328 s, but poll brackets
+  rose from 0.221 to 5.073 s and poll calls from 946 to 53,408; caller CPU
+  rose from 1.794 to 1.907 s. This is a migration of elapsed wait, not a speed
+  win. Server and guest checked all bytes. `stream-tx-off-3` transferred the
+  bytes but failed the current-source trace check; replaced by `off-4`.
+  Evidence: `build/net-speed-bench/1gb-isolate/stream-tx-{off,on}-*/`.
+- Kernel tests (608), netd (138, one ignored), source contracts, and an
+  enabled signed KVM probe passed. The probe verified partial sends, credit
+  EAGAIN, EPOLLET rearm, dup/fork, bytes before half-close and send-after-FIN.
+  `build/stream-tx/semantics-kvm.log` and `semantics-debugcon.log`.
+- `credit-poll` also passed the functional probe (including blocking pure
+  POLLOUT) at 1 and 4 vCPUs. Another three alternating accepted pairs gave
+  IPC vs credit-poll 4.030/3.932 s down and 6.477/7.036 s up. Upload caller
+  CPU fell 1.783→1.564 s, but wall rose 8.6%; this fails the throughput
+  guardrail. Timed poll still accounted for 3.844 s and ~29k calls. Results
+  in `build/net-speed-bench/1gb-isolate/stream-tx-paired-*/` precede the
+  TAKE scratch lifetime fix. The fix prevents allocation failure on an
+  already accepted prefix from turning the ready-level check into a spin.
+  The final scratch version passed `cargo xtask check`, both native suites
+  (608 kernel-compat; 138 netd, one ignored), source contracts, and the signed
+  1- and 4-vCPU probes in `build/stream-tx/prealloc-semantics-*-kvm.log`.
+  Throughput was not remeasured after that fix. Keep the transport opt-in;
+  do not tune FIFO size to hide the shifted wait. The larger RX gap warrants
+  independent owner/copy measurements; a future mapped TX path must remove
+  broker copies and excess credit exchanges together. Multi-flow, SCM_RIGHTS,
+  rare tails, WAN and the PR seal are not qualified.
+
 ## Network speed: distinguish passt partial ACK from link loss (2026-12-02)
 
 - Prior exact-start matching overstated DVM/QEMU loss. The retransmit starts

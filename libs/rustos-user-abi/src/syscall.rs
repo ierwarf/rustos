@@ -263,6 +263,8 @@ pub const SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED: u64 = 0x5255_004a;
 /// network source is also ready. Without a request, progress returns EAGAIN.
 pub const SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED: u64 = 0x5255_006f;
 pub const NET_RECV_WAIT_TX_SPACE: u64 = 1 << 63;
+/// Only IPC and stream work; no hardware ring wait on a polling attachment.
+pub const NET_RECV_WAIT_STREAM_TX_ONLY: u64 = 1 << 62;
 pub const NET_RECV_EVENT_PENDING: u64 = 1 << 32;
 /// Posts one coalescing wake to an endpoint the caller's process owns: `rdi` is
 /// the endpoint handle, the result is `0` or `-errno`, and no argument block is
@@ -1440,7 +1442,7 @@ pub const NET_BROKER_OP_PACKET_RX_BATCH: u16 = 0x8003;
 /// Bytes of the little-endian length that starts every batch record.
 pub const NET_BROKER_BATCH_RECORD_HEADER: usize = 4;
 /// Most frames one batch call may carry.
-pub const NET_BROKER_BATCH_MAX_FRAMES: usize = 16;
+pub const NET_BROKER_BATCH_MAX_FRAMES: usize = 256;
 /// Bytes one record occupies in a batch buffer: header plus the frame padded
 /// to a 4-byte boundary, so every record starts 4-byte aligned.
 pub const fn net_broker_batch_record_len(frame_len: usize) -> usize {
@@ -1480,6 +1482,62 @@ pub const NET_BROKER_PACKET_RX_MODE_POLLING_ONLY: u64 = 2;
 /// This is deliberately a prepare operation: it never installs an fd into the
 /// target process before that caller accepts the exact reply capability.
 pub const NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION: u16 = 0x8011;
+/// Shared-memory TCP stream ring constants and broker operations.
+/// Each active stream slot maps a sealed memfd of `STREAM_RING_REGION_BYTES`:
+/// page 0 holds `StreamRingHeader`, followed by `STREAM_RING_RX_BYTES` and
+/// `STREAM_RING_TX_BYTES`.
+pub const NET_BROKER_OP_STREAM_SLOT_MAP: u16 = 0x8015;
+pub const NET_BROKER_OP_STREAM_ATTACH: u16 = 0x8016;
+pub const NET_BROKER_OP_STREAM_DETACH: u16 = 0x8017;
+pub const NET_BROKER_OP_STREAM_WAKE: u16 = 0x8018;
+/// Registers a pinned sealed memfd of `NET_BROKER_BATCH_REGION_BYTES` for
+/// direct-map RX/TX packet batch copies (`arg0 = fd`, remaining args zero).
+/// Subsequent `NET_BROKER_OP_PACKET_RX_BATCH`/`TX_BATCH` calls with `arg0 == 0`
+/// target `NET_BROKER_BATCH_RX_OFFSET` and `NET_BROKER_BATCH_TX_OFFSET`.
+pub const NET_BROKER_OP_PACKET_BATCH_MAP: u16 = 0x8019;
+pub const NET_BROKER_BATCH_HALF_BYTES: usize =
+    (NET_BROKER_BATCH_BUFFER_BYTES + 4095) & !4095;
+pub const NET_BROKER_BATCH_REGION_BYTES: usize = 2 * NET_BROKER_BATCH_HALF_BYTES;
+pub const NET_BROKER_BATCH_RX_OFFSET: usize = 0;
+pub const NET_BROKER_BATCH_TX_OFFSET: usize = NET_BROKER_BATCH_HALF_BYTES;
+pub const NET_STREAM_DETACH_RETIRE: u64 = 0;
+pub const NET_STREAM_DETACH_PAUSE_TX: u64 = 1;
+pub const NET_STREAM_DETACH_RESUME_TX: u64 = 2;
+pub const NET_STREAM_DETACH_PAUSE_RX: u64 = 3;
+pub const NET_STREAM_DETACH_RESUME_RX: u64 = 4;
+pub const STREAM_RING_SLOTS: usize = 16;
+pub const STREAM_RING_HEADER_BYTES: usize = 4096;
+pub const STREAM_RING_RX_BYTES: usize = 512 * 1024;
+pub const STREAM_RING_TX_BYTES: usize = 512 * 1024;
+pub const STREAM_RING_REGION_BYTES: usize =
+    STREAM_RING_HEADER_BYTES + STREAM_RING_RX_BYTES + STREAM_RING_TX_BYTES;
+pub const STREAM_RING_PAGES: usize = STREAM_RING_REGION_BYTES / 4096;
+pub const STREAM_RX_FLAG_EOF: u32 = 1 << 0;
+pub const STREAM_RX_FLAG_RESET: u32 = 1 << 1;
+pub const STREAM_RX_FLAG_RETIRED: u32 = 1 << 2;
+pub const STREAM_TX_FLAG_CLOSED: u32 = 1 << 0;
+pub const STREAM_TX_FLAG_RESET: u32 = 1 << 1;
+pub const STREAM_TX_FLAG_RETIRED: u32 = 1 << 2;
+
+#[repr(C)]
+pub struct StreamRingHeader {
+    pub rx_head: core::sync::atomic::AtomicU32,
+    pub rx_flags: core::sync::atomic::AtomicU32,
+    pub rx_space_armed: core::sync::atomic::AtomicU32,
+    _pad0: [u32; 13],
+    pub rx_tail: core::sync::atomic::AtomicU32,
+    pub rx_wait_armed: core::sync::atomic::AtomicU32,
+    _pad1: [u32; 14],
+    pub tx_head: core::sync::atomic::AtomicU32,
+    pub tx_wait_armed: core::sync::atomic::AtomicU32,
+    _pad2: [u32; 14],
+    pub tx_tail: core::sync::atomic::AtomicU32,
+    pub tx_flags: core::sync::atomic::AtomicU32,
+    pub tx_work_armed: core::sync::atomic::AtomicU32,
+    _pad3: [u32; 13],
+}
+
+const _: () = assert!(core::mem::size_of::<StreamRingHeader>() == 256);
 pub const NET_BROKER_SOCKET_PUBLICATION_VERSION: u16 = 2;
 /// Kernel-only acknowledgement that retires one completed replay-safe
 /// dup/close operation from netd's bounded reconciliation table.

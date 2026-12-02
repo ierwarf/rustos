@@ -1,11 +1,13 @@
 use super::*;
 
 use rustos_user_abi::syscall::{
-    NET_BROKER_OP_PACKET_LEASE_GRANT, NET_BROKER_OP_PACKET_LEASE_RESET,
-    NET_BROKER_BATCH_BUFFER_BYTES, NET_BROKER_BATCH_MAX_FRAMES,
-    NET_BROKER_OP_PACKET_LEASE_REVOKE, NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
+    NET_BROKER_BATCH_BUFFER_BYTES, NET_BROKER_BATCH_MAX_FRAMES, NET_BROKER_BATCH_RX_OFFSET,
+    NET_BROKER_BATCH_TX_OFFSET, NET_BROKER_OP_PACKET_BATCH_MAP, NET_BROKER_OP_PACKET_LEASE_GRANT,
+    NET_BROKER_OP_PACKET_LEASE_RESET, NET_BROKER_OP_PACKET_LEASE_REVOKE,
+    NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
     NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
-    NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
+    NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
+    NET_BROKER_OP_STREAM_WAKE, NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
     ServiceCapability, net_broker_socket_publication_shape_valid,
 };
 
@@ -23,6 +25,16 @@ pub(super) fn syscall_linux_rustos_net_broker(args_ptr: u64) -> u64 {
 fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     match args.op {
         NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION => broker_prepare_socket_publication(args),
+        NET_BROKER_OP_STREAM_SLOT_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
+            stream_tx::slot_map(args.arg0 as usize, args.arg1),
+        NET_BROKER_OP_STREAM_ATTACH if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
+            stream_tx::attach(args.arg0 as usize, args.arg1),
+        NET_BROKER_OP_STREAM_DETACH if [args.arg3, args.arg4, args.arg5] == [0; 3] =>
+            stream_tx::detach(args.arg0 as usize, args.arg1, args.arg2),
+        NET_BROKER_OP_STREAM_WAKE if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
+            stream_tx::wake(args.arg0),
+        NET_BROKER_OP_PACKET_BATCH_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
+            stream_tx::packet_batch_map(args.arg0),
         NET_BROKER_OP_PACKET_STATUS => broker_packet_status(),
         NET_BROKER_OP_PACKET_TX_BATCH => broker_packet_tx_batch(args),
         NET_BROKER_OP_PACKET_RX_BATCH => broker_packet_rx_batch(args),
@@ -159,6 +171,44 @@ fn broker_packet_status() -> Result<u64, i64> {
         .map(|status| status as u64).map_err(packet_error_to_linux_errno)
 }
 
+struct BrokerScratchGuard {
+    slot: Option<(usize, Vec<u8>)>,
+}
+
+static BROKER_SCRATCH_POOL: spin::Mutex<[Option<Vec<u8>>; 2]> = spin::Mutex::new([None, None]);
+
+impl BrokerScratchGuard {
+    fn acquire(len: usize) -> Result<(Self, Vec<u8>), i64> {
+        {
+            let mut pool = BROKER_SCRATCH_POOL.lock();
+            for (idx, slot) in pool.iter_mut().enumerate() {
+                if let Some(mut buf) = slot.take() {
+                    if buf.len() < len {
+                        buf.resize(len, 0);
+                    }
+                    return Ok((Self { slot: Some((idx, Vec::new())) }, buf));
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(NET_BROKER_BATCH_BUFFER_BYTES.max(len))
+            .map_err(|_| LINUX_ENOMEM)?;
+        buf.resize(NET_BROKER_BATCH_BUFFER_BYTES.max(len), 0);
+        Ok((Self { slot: Some((0, Vec::new())) }, buf))
+    }
+
+    fn release(mut self, buf: Vec<u8>) {
+        if let Some((idx, _)) = self.slot.take() {
+            let mut pool = BROKER_SCRATCH_POOL.lock();
+            if pool[idx].is_none() {
+                pool[idx] = Some(buf);
+            } else if let Some(free) = pool.iter_mut().find(|s| s.is_none()) {
+                *free = Some(buf);
+            }
+        }
+    }
+}
+
 fn broker_packet_tx_batch(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     if [args.arg3, args.arg4, args.arg5] != [0; 3] {
         return Err(LINUX_EINVAL);
@@ -168,11 +218,27 @@ fn broker_packet_tx_batch(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     if bytes == 0 || bytes > NET_BROKER_BATCH_BUFFER_BYTES || frames == 0 || frames > NET_BROKER_BATCH_MAX_FRAMES {
         return Err(LINUX_EINVAL);
     }
-    let mut records = alloc::vec![0_u8; bytes];
-    read_user_bytes(args.arg0, &mut records)?;
-    kernel_io_manager::api::network::transmit_batch(&records, frames, packet_authority()?)
+    if args.arg0 == 0 {
+        let backing = stream_tx::packet_batch_backing()?;
+        return kernel_io_manager::api::network::transmit_batch_pages(
+            &backing.pages,
+            NET_BROKER_BATCH_TX_OFFSET,
+            bytes,
+            frames,
+            packet_authority()?,
+        )
         .map(|accepted| accepted as u64)
-        .map_err(packet_error_to_linux_errno)
+        .map_err(packet_error_to_linux_errno);
+    }
+    let (guard, mut records) = BrokerScratchGuard::acquire(bytes)?;
+    let result = (|| {
+        read_user_bytes(args.arg0, &mut records[..bytes])?;
+        kernel_io_manager::api::network::transmit_batch(&records[..bytes], frames, packet_authority()?)
+            .map(|accepted| accepted as u64)
+            .map_err(packet_error_to_linux_errno)
+    })();
+    guard.release(records);
+    result
 }
 
 fn broker_packet_rx_mode(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
@@ -193,13 +259,33 @@ fn broker_packet_rx_batch(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     if cap == 0 || cap > NET_BROKER_BATCH_BUFFER_BYTES || max_frames == 0 || max_frames > NET_BROKER_BATCH_MAX_FRAMES {
         return Err(LINUX_EINVAL);
     }
+    if args.arg0 == 0 {
+        let backing = stream_tx::packet_batch_backing()?;
+        let (frames, used) = kernel_io_manager::api::network::receive_batch_pages(
+            &backing.pages,
+            NET_BROKER_BATCH_RX_OFFSET,
+            cap,
+            max_frames,
+            packet_authority()?,
+        )
+        .map_err(packet_error_to_linux_errno)?;
+        return Ok(((used as u64) << 32) | frames as u64);
+    }
     // receive_batch dequeues; refuse a bad destination before frames are lost.
     validate_user_write(args.arg0, cap)?;
-    let mut records = alloc::vec![0_u8; cap];
-    let (frames, used) = kernel_io_manager::api::network::receive_batch(&mut records, max_frames, packet_authority()?)
+    let (guard, mut records) = BrokerScratchGuard::acquire(cap)?;
+    let result = (|| {
+        let (frames, used) = kernel_io_manager::api::network::receive_batch(
+            &mut records[..cap],
+            max_frames,
+            packet_authority()?,
+        )
         .map_err(packet_error_to_linux_errno)?;
-    write_user_bytes(args.arg0, records.get(..used).ok_or(LINUX_EIO)?)?;
-    Ok(((used as u64) << 32) | frames as u64)
+        write_user_bytes(args.arg0, records.get(..used).ok_or(LINUX_EIO)?)?;
+        Ok(((used as u64) << 32) | frames as u64)
+    })();
+    guard.release(records);
+    result
 }
 
 pub(in crate::user::syscall::linux) fn packet_error_to_linux_errno(

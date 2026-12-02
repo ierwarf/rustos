@@ -24,6 +24,27 @@ Routed Linux ops after bootstrap (for `AF_INET`, `AF_INET6`, and `AF_NETLINK` so
 
 netd invokes gated `SYS_RUSTOS_NET_BROKER` with target pid. Net broker arg struct carries six 64-bit syscall arg slots. Kernel performs handle install and target user-memory validation/copy; `AF_INET`/`AF_INET6` TCP/UDP/ICMP and `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_KOBJECT_UEVENT` including `SO_ATTACH_FILTER`) lifecycle, queues, and socket option policy belong to netd. `netd` rejects `AF_UNIX` and `socketpair`. Version-10 `NetdIpcRequest`/`Response` frames copy an exact 136/32-byte header plus only the actual bounded payload, rather than a fixed maximum-size buffer. Request offset 112 carries a mandatory nonzero absolute `CLOCK_MONOTONIC` deadline; the frames also carry `socket_token`, fd `status_flags`, and a bounded inline payload for this service-owned socket path.
 
+### Shared-memory TCP stream ring
+
+By default (`RUSTOS_NETD_STREAM_RING=0` disables it at build time), `netd` may
+attach a sealed-`memfd` shared-memory stream ring (`STREAM_RING_REGION_BYTES`:
+4 KiB `StreamRingHeader` + `512 KiB` RX ring + `512 KiB` TX ring across up to
+`STREAM_RING_SLOTS = 16` slots) after an established TCP socket activates. TCP
+and socket state remain in Ring 3 `netd`; the per-description slot is shared by
+`dup`/`fork` aliases, pinned across Ring 0 copies, and fenced on synchronous
+flagged/ancillary sends, `shutdown`, or close via `NET_BROKER_OP_STREAM_DETACH`.
+
+Only `NetPolicy` in the exact live `netd` publication (`epoch`) can map slots
+(`NET_BROKER_OP_STREAM_SLOT_MAP` `0x8015`), attach/detach socket tokens
+(`NET_BROKER_OP_STREAM_ATTACH` `0x8016`, `NET_BROKER_OP_STREAM_DETACH` `0x8017`),
+or request Ring 0 waiter wakeups (`NET_BROKER_OP_STREAM_WAKE` `0x8018`). The
+retired `NET_BROKER_OP_STREAM_TX_*` (`0x8012..0x8014`) opcodes are deleted. Ring 0
+reads/writes direct-map pages of sealed memfds without holding the `NetdStreamTx`
+spinlock across copies, heap work, or wakes, and retires stale slots on `netd`
+restart/unpublication. `netd` owns all TX/RX checksum verification (using a
+4-lane `u64`/`u32` SIMD accumulator) with asymmetric default TCP buffers
+(`512 KiB` RX / `1024 KiB` TX).
+
 Note: `AF_UNIX` stream, seqpacket, and datagram sockets (including `SCM_RIGHTS` and pathname bindings) now live in Ring0 (`kernel/ps/src/user/unix_socket.rs`, billed to the client Job via `page_lease.rs`); see [local-fd.md](local-fd.md) and [ipc.md](ipc.md). Pathname `AF_UNIX` bind/connect delegates traversal/inode creation to `vfsd` with caller credentials (`VFS_IPC_OP_MKNOD` / `STAT` / `UNLINKAT`); abstract names stay kernel-local.
 
 The producer fixes that transaction end before payload preparation and reuses

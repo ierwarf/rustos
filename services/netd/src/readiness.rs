@@ -137,6 +137,13 @@ fn observe(
 }
 
 impl NetState {
+    pub(super) fn tcp_stream_writable(&mut self, token: u64) -> bool {
+        self.inet_sockets.mark_dirty(token);
+        self.record_readiness_changes();
+        matches!(self.readiness_observations.get(&token),
+            Some(Readiness::Inet(ready)) if ready.can_send)
+    }
+
     pub(super) fn record_readiness_changes(&mut self) {
         let stack_advanced = self
             .inet
@@ -222,6 +229,7 @@ impl NetState {
             inet,
             inet_sockets,
             readiness_observations,
+            stream_tx,
             ..
         } = self;
         if let Some(stack) = inet.as_mut() {
@@ -234,10 +242,14 @@ impl NetState {
             let after = match (inet.as_mut(), socket) {
                 (Some(stack), Some(socket)) => {
                     inet_datagram::stage_socket(stack, socket);
+                    let mut readiness = inet_datagram::readiness(stack, socket);
                     if let InetTransport::Tcp(handle) = socket.transport {
-                        settle_established_timeout(stack.sockets.get_mut::<tcp::Socket>(handle));
+                        let tcp = stack.sockets.get_mut::<tcp::Socket>(handle);
+                        settle_established_timeout(tcp);
+                        readiness.can_send = stream_tx.observe_tx(token, tcp);
+                        readiness.can_recv |= stream_tx.rx_has_data_or_eof(token);
                     }
-                    Some(Readiness::Inet(inet_datagram::readiness(stack, socket)))
+                    Some(Readiness::Inet(readiness))
                 }
                 _ => None,
             };
@@ -282,6 +294,15 @@ impl<'a> NetStateGuard<'a> {
     /// local work, so it must not wake itself.
     pub(super) fn worker(state: MutexGuard<'a, NetState>) -> Self {
         Self { state: Some(state), mutated: false, publishes_local_work: false }
+    }
+
+    pub(super) fn suppress_local_work_wake(&mut self) {
+        self.publishes_local_work = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn will_publish_local_work(&self) -> bool {
+        self.mutated && self.publishes_local_work
     }
 }
 

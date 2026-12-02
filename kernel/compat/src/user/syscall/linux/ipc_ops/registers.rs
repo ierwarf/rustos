@@ -20,6 +20,7 @@ pub(super) enum ReceiveDestination<'a> {
         sender_pid_ptr: u64,
         sender_tid_ptr: u64,
         net_wait: Option<&'a kernel_io_manager::api::network::EndpointNetWait>,
+        tx_epoch: Option<u64>,
     },
     Registers(&'a mut SyscallFrame),
     UserWithHandles(super::handle_receive::ReceiveOutputs<'a>),
@@ -30,6 +31,13 @@ impl ReceiveDestination<'_> {
         match self {
             Self::User { net_wait, .. } => *net_wait,
             _ => None,
+        }
+    }
+
+    pub(super) fn stream_tx_ready(&self) -> bool {
+        match self {
+            Self::User { tx_epoch, .. } => tx_epoch.is_some_and(super::super::stream_tx::has_ready_for),
+            _ => false,
         }
     }
 

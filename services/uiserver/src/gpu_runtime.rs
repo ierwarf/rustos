@@ -1591,6 +1591,20 @@ fn push_damage_span(
     last: usize,
 ) {
     let limit = driver_domain_protocol::DVM_GPU_ATLAS_MAX_DAMAGE_RECTS as usize;
+    push_damage_span_within(damage, 0, limit, bounds, collapsed, y, first, last);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_damage_span_within(
+    damage: &mut Vec<DvmGpuAtlasDamage>,
+    region_start: usize,
+    region_limit: usize,
+    bounds: &mut Rect,
+    collapsed: &mut bool,
+    y: usize,
+    first: usize,
+    last: usize,
+) {
     let changed = Rect {
         x: first,
         y,
@@ -1599,20 +1613,22 @@ fn push_damage_span(
     };
     *bounds = bounds.union(changed);
     if *collapsed {
-        damage[0] = damage_from_rect(*bounds);
+        damage[region_start] = damage_from_rect(*bounds);
         return;
     }
-    if let Some(band) = damage.last_mut() {
-        if band.x as usize == changed.x
-            && band.width as usize == changed.width
-            && band.y as usize + band.height as usize == y
-        {
-            band.height += 1;
-            return;
+    if damage.len() > region_start {
+        if let Some(band) = damage.last_mut() {
+            if band.x as usize == changed.x
+                && band.width as usize == changed.width
+                && band.y as usize + band.height as usize == y
+            {
+                band.height += 1;
+                return;
+            }
         }
     }
-    if damage.len() == limit {
-        damage.clear();
+    if damage.len() - region_start >= region_limit {
+        damage.truncate(region_start);
         damage.push(damage_from_rect(*bounds));
         *collapsed = true;
     } else {
@@ -1649,8 +1665,16 @@ fn diff_and_commit_incremental_rebuild(
     {
         return Err(EINVAL);
     }
-    let mut bounds = Rect::empty();
-    let mut collapsed = false;
+    let limit = driver_domain_protocol::DVM_GPU_ATLAS_MAX_DAMAGE_RECTS as usize;
+    let outer_count = changed_outer_rects.iter().filter(|r| !r.is_empty()).count();
+    let has_borders = border_only_rects.iter().any(|r| !r.is_empty());
+    let total_regions = outer_count + usize::from(has_borders);
+    let per_region = total_regions <= limit;
+
+    let mut global_bounds = Rect::empty();
+    let mut global_collapsed = false;
+    let mut completed_regions = 0_usize;
+
     for &outer in changed_outer_rects {
         if outer.is_empty() {
             continue;
@@ -1660,58 +1684,123 @@ fn diff_and_commit_incremental_rebuild(
         {
             return Err(EINVAL);
         }
-        crate::simd::diff_and_commit_rect_u32(
-            atlas,
-            scratch,
-            outer.x,
-            outer.y,
-            outer.width,
-            outer.height,
-            stride,
-            |y, first, last| push_damage_span(damage, &mut bounds, &mut collapsed, y, first, last),
-        );
+        if per_region {
+            let region_start = damage.len();
+            let remaining_after = total_regions - 1 - completed_regions;
+            let region_limit = limit.saturating_sub(damage.len() + remaining_after).max(1);
+            let mut region_bounds = Rect::empty();
+            let mut region_collapsed = false;
+            crate::simd::diff_and_commit_rect_u32(
+                atlas,
+                scratch,
+                outer.x,
+                outer.y,
+                outer.width,
+                outer.height,
+                stride,
+                |y, first, last| {
+                    push_damage_span_within(
+                        damage,
+                        region_start,
+                        region_limit,
+                        &mut region_bounds,
+                        &mut region_collapsed,
+                        y,
+                        first,
+                        last,
+                    );
+                },
+            );
+            completed_regions += 1;
+        } else {
+            crate::simd::diff_and_commit_rect_u32(
+                atlas,
+                scratch,
+                outer.x,
+                outer.y,
+                outer.width,
+                outer.height,
+                stride,
+                |y, first, last| {
+                    push_damage_span(
+                        damage,
+                        &mut global_bounds,
+                        &mut global_collapsed,
+                        y,
+                        first,
+                        last,
+                    );
+                },
+            );
+        }
     }
-    for &inner in border_only_rects {
-        if inner.is_empty() {
-            continue;
-        }
-        if inner.x == 0
-            || inner.y == 0
-            || inner.x + inner.width >= atlas_width
-            || inner.y + inner.height >= atlas_height
-        {
-            return Err(EINVAL);
-        }
-        let outer_x = inner.x - 1;
-        let outer_y = inner.y - 1;
-        let outer_w = inner.width + 2;
-        let outer_right = inner.x + inner.width;
-        let outer_bottom = inner.y + inner.height;
-
-        // Top and bottom 1-px padding rows.
-        for row_y in [outer_y, outer_bottom] {
-            let start = row_y * stride + outer_x;
-            let row = &mut atlas[start..start + outer_w];
-            if let Some(first) = row.iter().position(|&p| p != 0) {
-                let last = row.iter().rposition(|&p| p != 0).unwrap_or(first);
-                row[first..=last].fill(0);
-                push_damage_span(
-                    damage,
-                    &mut bounds,
-                    &mut collapsed,
-                    row_y,
-                    outer_x + first,
-                    outer_x + last,
-                );
+    if has_borders {
+        let region_start = if per_region { damage.len() } else { 0 };
+        let region_limit = if per_region {
+            limit.saturating_sub(damage.len()).max(1)
+        } else {
+            limit
+        };
+        let mut border_bounds = Rect::empty();
+        let mut border_collapsed = false;
+        let (bounds_ref, collapsed_ref) = if per_region {
+            (&mut border_bounds, &mut border_collapsed)
+        } else {
+            (&mut global_bounds, &mut global_collapsed)
+        };
+        for &inner in border_only_rects {
+            if inner.is_empty() {
+                continue;
             }
-        }
-        // Left and right 1-px padding columns (between top and bottom rows).
-        for col_x in [outer_x, outer_right] {
-            for row_y in inner.y..inner.y + inner.height {
-                let idx = row_y * stride + col_x;
-                if atlas[idx] != 0 {
-                    atlas[idx] = 0;
-                    push_damage_span(damage, &mut bounds, &mut collapsed, row_y, col_x, col_x);
+            if inner.x == 0
+                || inner.y == 0
+                || inner.x + inner.width >= atlas_width
+                || inner.y + inner.height >= atlas_height
+            {
+                return Err(EINVAL);
+            }
+            let outer_x = inner.x - 1;
+            let outer_y = inner.y - 1;
+            let outer_w = inner.width + 2;
+            let outer_right = inner.x + inner.width;
+            let outer_bottom = inner.y + inner.height;
+
+            // Top and bottom 1-px padding rows.
+            for row_y in [outer_y, outer_bottom] {
+                let start = row_y * stride + outer_x;
+                let row = &mut atlas[start..start + outer_w];
+                if let Some(first) = row.iter().position(|&p| p != 0) {
+                    let last = row.iter().rposition(|&p| p != 0).unwrap_or(first);
+                    row[first..=last].fill(0);
+                    push_damage_span_within(
+                        damage,
+                        region_start,
+                        region_limit,
+                        bounds_ref,
+                        collapsed_ref,
+                        row_y,
+                        outer_x + first,
+                        outer_x + last,
+                    );
+                }
+            }
+            // Left and right 1-px padding columns (between top and bottom rows).
+            for col_x in [outer_x, outer_right] {
+                for row_y in inner.y..inner.y + inner.height {
+                    let idx = row_y * stride + col_x;
+                    if atlas[idx] != 0 {
+                        atlas[idx] = 0;
+                        push_damage_span_within(
+                            damage,
+                            region_start,
+                            region_limit,
+                            bounds_ref,
+                            collapsed_ref,
+                            row_y,
+                            col_x,
+                            col_x,
+                        );
+                    }
                 }
             }
         }

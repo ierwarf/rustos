@@ -786,15 +786,21 @@ pub(super) fn handle_shutdown(request: &NetdIpcRequest) -> i32 {
         if !matches!(how, linux_abi::SHUT_RD | linux_abi::SHUT_WR | linux_abi::SHUT_RDWR) {
             return libc::EINVAL;
         }
-        let stack = match state.inet_stack() {
-            Ok(stack) => stack,
-            Err(errno) => return errno,
-        };
+        if let Err(errno) = state.inet_stack() { return errno; }
+        let NetState { inet, stream_tx, inet_sockets, .. } = &mut *state;
         // smoltcp has no receive half-close; only the write side (FIN) maps.
         // SHUT_RD alone must not send a FIN.
         if how != linux_abi::SHUT_RD {
             // The FIN leaves on the owner's next turn (state was mutated).
-            stack.sockets.get_mut::<tcp::Socket>(tcp_handle).close();
+            let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
+            let deferred = match stream_tx.fence_and_retire_for_shutdown(request.socket_token, socket) {
+                Ok(deferred) => deferred,
+                Err(errno) => return errno,
+            };
+            if !deferred {
+                socket.close();
+            }
+            inet_sockets.mark_dirty(request.socket_token);
         }
         return 0;
     }

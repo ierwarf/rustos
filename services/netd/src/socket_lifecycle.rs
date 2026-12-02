@@ -171,51 +171,63 @@ pub(super) fn handle_socketpair(request: &NetdIpcRequest) -> i32 {
     }
 }
 
-pub(super) fn handle_close(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
+/// `Err` leaves the reference unchanged so the exact CLOSE can be retried.
+pub(super) fn handle_close(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> Result<i32, i32> {
     let mut state = lock_net_state();
     if let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) {
         if socket.refs > 1 {
             socket.refs -= 1;
             response.value = socket.refs as u64;
-            return 0;
+            return Ok(0);
         }
-        let Some(mut socket) = state.inet_sockets.remove(&request.socket_token) else {
-            return libc::EBADF;
+        let token = request.socket_token;
+        let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
+        let transport = socket.transport;
+        let NetState { inet, stream_tx, inet_sockets, .. } = &mut *state;
+        let pending_tx = if let (false, Some(stack), InetTransport::Tcp(handle)) =
+            (immediate_abort, inet.as_mut(), transport)
+        {
+            stream_tx.fence_and_retire_for_close(token, stack.sockets.get_mut::<tcp::Socket>(handle))?
+        } else {
+            stream_tx.retire(token)?;
+            VecDeque::new()
+        };
+        let Some(mut socket) = inet_sockets.remove(&token) else {
+            return Ok(libc::EBADF);
         };
         // Keep the last observation until guard drop records the removal.
         // Erasing it here turns the final close into an invisible None→None
         // transition and strands clients waiting on the previous generation.
-        if let Some(stack) = state.inet.as_mut() {
-            let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
+        if let Some(stack) = inet.as_mut() {
             if let Some(mut listener) = socket.tcp_listener.take() {
                 for handle in listener.handles.drain(..) {
                     stack.remove(InetTransport::Tcp(handle), true);
                 }
             } else {
-                stack.remove(socket.transport, immediate_abort);
+                stack.remove_with_pending_tx(socket.transport, immediate_abort, pending_tx);
             }
             // The FIN or RST this owes the wire leaves on the owner's next
             // turn: closing mutated state, so the guard drop publishes it.
         }
         drop(state);
         // No local socket lock crosses the rootd billing control IPC.
-        return provider_accounting::retire_final(request.socket_token)
+        return Ok(provider_accounting::retire_final(request.socket_token)
             .err()
-            .unwrap_or(0);
+            .unwrap_or(0));
     }
     let Some(socket) = state.netlink_sockets.get_mut(&request.socket_token) else {
-        return libc::EBADF;
+        return Ok(libc::EBADF);
     };
     if socket.refs > 1 {
         socket.refs -= 1;
         response.value = socket.refs as u64;
-        return 0;
+        return Ok(0);
     }
     retire_netlink_socket(&mut state, request.socket_token);
     drop(state);
-    provider_accounting::retire_final(request.socket_token)
+    Ok(provider_accounting::retire_final(request.socket_token)
         .err()
-        .unwrap_or(0)
+        .unwrap_or(0))
 }
 
 /// Withdraws a netlink identity. The readiness publisher consumes the previous

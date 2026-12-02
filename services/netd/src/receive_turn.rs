@@ -41,6 +41,17 @@ pub(super) fn service_received_request_with(
     dispatch: impl FnOnce(&NetdIpcRequest, &mut NetdIpcResponse, u64) -> Option<i32>,
     reply: impl FnOnce(u64, &NetdIpcResponse) -> i64,
 ) -> ReceiveTurn {
+    let mut response = NetdIpcResponse::default();
+    service_received_request_into(turn, &mut response, now, dispatch, reply)
+}
+
+pub(super) fn service_received_request_into(
+    turn: ReceivedNetdRequest<'_>,
+    response: &mut NetdIpcResponse,
+    now: impl FnOnce() -> u64,
+    dispatch: impl FnOnce(&NetdIpcRequest, &mut NetdIpcResponse, u64) -> Option<i32>,
+    reply: impl FnOnce(u64, &NetdIpcResponse) -> i64,
+) -> ReceiveTurn {
     let Ok(received) = usize::try_from(turn.result) else {
         return ReceiveTurn::Retry;
     };
@@ -67,11 +78,13 @@ pub(super) fn service_received_request_with(
             };
         }
     }
-    let mut response = NetdIpcResponse {
-        version: NETD_IPC_ABI_VERSION,
-        op: request.op,
-        ..NetdIpcResponse::default()
-    };
+    response.version = NETD_IPC_ABI_VERSION;
+    response.op = request.op;
+    response.status = 0;
+    response.reserved0 = 0;
+    response.reserved1 = 0;
+    response.value = 0;
+    response.payload_len = 0;
     response.status = match validate_request(received, request) {
         Err(errno) => errno,
         // Kernel maintenance uses (0, live kernel task ID), as attested by
@@ -83,7 +96,7 @@ pub(super) fn service_received_request_with(
             // and deferred queues cannot refresh their service-local budget.
             match clamp_request_deadline_at(request, now()) {
                 Err(errno) => errno,
-                Ok(()) => match dispatch(request, &mut response, turn.reply_cap) {
+                Ok(()) => match dispatch(request, response, turn.reply_cap) {
                     Some(status) => status,
                     None => return ReceiveTurn::Deferred,
                 },
@@ -91,7 +104,7 @@ pub(super) fn service_received_request_with(
         }
     };
     ReceiveTurn::Replied {
-        status: reply(turn.reply_cap, &response),
+        status: reply(turn.reply_cap, response),
         poll_after_reply: true,
     }
 }

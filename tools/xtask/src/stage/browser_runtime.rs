@@ -59,8 +59,79 @@ const FONTS_CONF: &str = r#"<?xml version="1.0"?>
   <cachedir prefix="xdg">fontconfig</cachedir>
   <cachedir>/tmp/fontconfig</cachedir>
   <cachedir>/usr/share/fontconfig-cache</cachedir>
-  <alias><family>sans-serif</family><prefer><family>Inter</family></prefer></alias>
-  <alias><family>monospace</family><prefer><family>Maple Mono</family></prefer></alias>
+  <match target="pattern">
+    <test name="family"><string>sans</string></test>
+    <edit name="family" mode="assign" binding="same"><string>sans-serif</string></edit>
+  </match>
+  <match target="pattern">
+    <test name="family"><string>mono</string></test>
+    <edit name="family" mode="assign" binding="same"><string>monospace</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="all" name="family" compare="not_eq"><string>sans-serif</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>serif</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>monospace</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>emoji</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>system-ui</string></test>
+    <edit name="family" mode="append_last"><string>sans-serif</string></edit>
+  </match>
+  <match target="pattern">
+    <test name="family"><string>emoji</string></test>
+    <edit name="lang" mode="prepend"><string>und-zsye</string></edit>
+    <edit name="color" mode="append"><bool>true</bool></edit>
+  </match>
+  <match target="pattern"><test name="lang"><string>ja</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Serif CJK JP</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ko</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Serif CJK KR</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-cn</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Serif CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-tw</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Serif CJK TC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-hk</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Serif CJK HK</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ja</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK JP</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ko</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK KR</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-cn</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-tw</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK TC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-hk</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK HK</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ja</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans Mono CJK JP</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ko</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans Mono CJK KR</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-cn</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans Mono CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-tw</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans Mono CJK TC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-hk</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend" binding="strong"><string>Noto Sans Mono CJK HK</string></edit></match>
+  <alias>
+    <family>sans-serif</family>
+    <prefer>
+      <family>Noto Sans</family>
+      <family>Noto Sans CJK KR</family>
+      <family>Noto Sans CJK JP</family>
+      <family>Noto Sans CJK SC</family>
+      <family>Noto Sans CJK TC</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+  <alias>
+    <family>serif</family>
+    <prefer>
+      <family>Noto Serif</family>
+      <family>Noto Serif CJK KR</family>
+      <family>Noto Serif CJK JP</family>
+      <family>Noto Serif CJK SC</family>
+      <family>Noto Serif CJK TC</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+  <alias>
+    <family>monospace</family>
+    <prefer>
+      <family>Maple Mono</family>
+      <family>Noto Sans Mono</family>
+      <family>Noto Sans Mono CJK KR</family>
+      <family>Noto Sans Mono CJK JP</family>
+      <family>Noto Sans Mono CJK SC</family>
+      <family>Noto Sans Mono CJK TC</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+  <alias><family>system-ui</family><prefer><family>Noto Sans UI</family><family>sans-serif</family></prefer></alias>
+  <alias><family>Inter</family><prefer><family>Inter 28pt</family><family>Noto Sans</family></prefer></alias>
+  <alias binding="same"><family>emoji</family><prefer><family>Noto Color Emoji</family></prefer></alias>
 </fontconfig>
 "#;
 
@@ -429,6 +500,29 @@ mod tests {
             "fonts.conf must not hardcode /data/cache/fontconfig because /data may be read-only; prefix=\"xdg\" follows XDG_CACHE_HOME"
         );
         assert_eq!(format!("/{FONT_CACHE_DIR}"), "/usr/share/fontconfig-cache");
+    }
+
+    #[test]
+    fn staged_fonts_conf_routes_cjk_and_world_fallbacks_to_noto() {
+        for expected in [
+            "<string>ko</string>",
+            "<string>ja</string>",
+            "<string>zh-cn</string>",
+            "<string>zh-tw</string>",
+            "<string>zh-hk</string>",
+            "<string>Noto Sans CJK KR</string>",
+            "<string>Noto Serif CJK KR</string>",
+            "<string>Noto Sans Mono CJK KR</string>",
+            "<family>Noto Sans</family>",
+            "<family>Noto Serif</family>",
+            "<family>Noto Sans Mono</family>",
+            "<family>Noto Color Emoji</family>",
+        ] {
+            assert!(
+                FONTS_CONF.contains(expected),
+                "fonts.conf must contain {expected}"
+            );
+        }
     }
 
     #[test]

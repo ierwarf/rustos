@@ -62,7 +62,7 @@ int main(void) {
     put32(memory + TX_HEAD, 1);
     put32(memory + TX_TAIL, UINT32_MAX);
     assert(header_is_valid(memory));
-    put32(memory + TX_HEAD, 64);
+    put32(memory + TX_HEAD, SLOT_COUNT);
     assert(!header_is_valid(memory));
     put32(memory + TX_HEAD, 0);
     put32(memory + TX_TAIL, 0);

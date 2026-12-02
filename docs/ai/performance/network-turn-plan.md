@@ -105,9 +105,10 @@ credit으로 분리한다. [Fuchsia StreamSocket](https://fuchsia.dev/reference/
 SPSC 소유권 및 필요 시 깨움이 참고다. AF_XDP를 애플리케이션 TCP ABI로 가져오거나
 DVM의 raw 링을 앱에 노출하자는 뜻은 아니다.
 
-- 같은 open description을 `dup`/`fork`/fd 전달로 공유할 때 여러 writer가 SPSC
-  producer가 되지 않도록 먼저 직렬화/소유권 모델을 정한다. socket generation별
-  매핑·credit·회수, cursor 검증, Release/Acquire 게시와 arm/recheck를 명세한다.
+- 첫 후보는 사용자 매핑 대신 kernel-owned FIFO로 동기 응답만 분리한다. 동일
+  open description의 `dup`/`fork`/fd 전달은 같은 FIFO를 쓰고, 커널이 커밋을
+  직렬화한다. [ABI 계약](../abi/policy-display.md#experimental-reply-free-tcp-tx)의
+  선택형 이미지로 기존 IPC와 비교한다. 추가 복사는 아직 제거하지 않았다.
 - 짧은 송수신, `O_NONBLOCK`, EOF/RST, `poll`/`epoll`, half-close 및 종료와 revoke
   경합을 기존 동작과 대조한다. 데이터 경로를 분리하더라도 netd가 TCP 정책을 계속
   집행한다. 새 경로가 실제 왕복과 복사를 줄였는지는 호출·바이트·CPU로 검증한다.

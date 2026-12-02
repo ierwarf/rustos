@@ -72,7 +72,13 @@ pub(super) fn dispatch_request(
         SYSCALL_OFFLOAD_OP_LINUX_SOCKET => handle_socket(request, response, reply_cap),
         SYSCALL_OFFLOAD_OP_LINUX_SOCKETPAIR => handle_socketpair(request),
         SYSCALL_OFFLOAD_OP_LINUX_DUP => handle_dup(request),
-        SYSCALL_OFFLOAD_OP_LINUX_CLOSE => handle_close(request, response),
+        SYSCALL_OFFLOAD_OP_LINUX_CLOSE => match handle_close(request, response) {
+            Ok(status) => status,
+            Err(errno) => {
+                cancel_uncommitted_close(request);
+                return errno;
+            }
+        },
         SYSCALL_OFFLOAD_OP_LINUX_BIND => handle_bind(request),
         SYSCALL_OFFLOAD_OP_LINUX_LISTEN => handle_listen(request),
         SYSCALL_OFFLOAD_OP_LINUX_ACCEPT => handle_accept(request, response, reply_cap),

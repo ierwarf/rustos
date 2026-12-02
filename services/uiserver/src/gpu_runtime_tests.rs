@@ -717,3 +717,55 @@ fn stalled_completion_requery_is_throttled_and_healthy_frame_has_no_cadence_time
     assert!(next > now && next - now >= GPU_STALL_REQUERY);
     assert!(GPU_COMPLETION_TIMEOUT > GPU_FRAME_INTERVAL);
 }
+
+#[test]
+fn incremental_diff_collapses_per_region_without_spanning_distant_regions() {
+    let limit = driver_domain_protocol::DVM_GPU_ATLAS_MAX_DAMAGE_RECTS as usize;
+    let width = 32_usize;
+    let height = 1000_usize;
+    let stride = 32_usize;
+    let mut atlas = vec![0_u32; stride * height];
+    let mut scratch = atlas.clone();
+
+    // Region A near the top has more span rows than the wire cap (curved/text-like).
+    let top_region = Rect {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: limit * 2 + 4,
+    };
+    for band in 0..limit + 2 {
+        let y = band * 2;
+        scratch[y * stride + (band % 16)] = 0xff11_2233;
+    }
+    // Region B near the bottom has a small localized change.
+    let bottom_region = Rect {
+        x: 16,
+        y: 900,
+        width: 8,
+        height: 4,
+    };
+    for y in 901..903 {
+        scratch[y * stride + 18..y * stride + 22].fill(0xff44_5566);
+    }
+
+    let mut damage = Vec::new();
+    diff_and_commit_incremental_rebuild(
+        &mut atlas,
+        &scratch,
+        width,
+        height,
+        stride,
+        &[top_region, bottom_region],
+        &[],
+        &mut damage,
+    )
+    .unwrap();
+
+    assert!(damage.len() <= limit);
+    assert!(
+        damage.iter().all(|rect| rect.y < 200 || rect.y >= 900),
+        "distant untouched atlas rows must not be collapsed into a single full-atlas box: {damage:?}"
+    );
+    assert_eq!(atlas, scratch);
+}

@@ -114,14 +114,20 @@ runtimed (`services/runtimed/src/launch_profile.rs`) resolves them per launch:
 
 `stage` ships a fontconfig cache so a launch never scans every font and then
 fails to write the result onto a read-only `/data`. `bake_font_cache` runs the
-host `fc-cache --force --sysroot <image>` after the fonts are staged and keeps
-only the regular `*-le64.cache-12` files under `/usr/share/fontconfig-cache`,
-which `fonts.conf` lists as the first `<cachedir>`. Staging fails when `fc-cache`
+host `fc-cache --force --sysroot <image>` after all fonts (UI fonts and
+world Noto packs) are staged and keeps only the regular `*-le64.cache-12`
+files under `/usr/share/fontconfig-cache`, which `fonts.conf` lists after writable
+XDG/`/tmp` `<cachedir>` entries. Staging fails when `fc-cache`
 is missing, writes another cache format, or does not cover every staged font
-directory. A cache is valid for fontconfig when its recorded checksum equals the
+directory. `fonts.conf` normalizes `sans`/`mono` to `sans-serif`/`monospace`,
+routes CJK (`ko`, `ja`, `zh-cn`, `zh-tw`, `zh-hk`) `sans-serif`/`serif`/`monospace`
+requests to the corresponding `Noto {Sans,Serif,Sans Mono} CJK {KR,JP,SC,TC,HK}`
+family, configures Noto fallbacks (`Noto Sans`, `Noto Serif`, `Maple Mono`,
+`Noto Sans Mono`, `Noto Color Emoji`), and pins `emoji` to `Noto Color Emoji`.
+A cache is valid for fontconfig when its recorded checksum equals the
 directory mtime or the directory mtime is 0; the image FAT writes no timestamps,
-so staged directories report mtime 0. Not verified in a guest: that the Chrome
-build's bundled fontconfig accepts the host-generated cache-12 bytes.
+so staged directories report mtime 0. Not verified in a guest screenshot:
+rasterized Korean/world glyph pixels inside the Chrome compositor frame.
 
 ## Provenance and updates
 
@@ -153,8 +159,17 @@ Chrome, not as separate library-prewarm consumers. EGL, XComposite and
 compositor-side plugins are not included. Pinned `xkb-data` provides only
 `/usr/share/X11/xkb` data; three recognized rules aliases become ordinary
 files for FAT. The runtime can compile or load keyboard maps without borrowing
-host files. These checks prove dependency and asset admission, not a browser
-frame or successful input. `noble_lock.py BUILD_DIR LIBRARY_PACKAGE...` can
+host files. Pinned Noto packages (`fonts-noto-cjk`, `fonts-noto-core`,
+`fonts-noto-ui-core`, `fonts-noto-mono`, `fonts-noto-color-emoji`) supply
+`/usr/share/fonts/{opentype/noto,truetype/noto}` for Korean, CJK, major world
+scripts, and color emoji without touching host fonts. Pinned `libc6` provides
+`/usr/lib/x86_64-linux-gnu/gconv` (listed in `DEFAULT_RUNTIME_ASSET_DIRS`), and
+`noble_runtime.py` compiles `/usr/lib/locale/locale-archive` for 38 major world
+UTF-8 locales plus `/usr/lib/locale/C.utf8` inside bubblewrap using pinned
+`libc-bin` (`localedef`) and `locales` against the baseline `assets/image`
+`libc.so.6` and loader rather than the host glibc. These checks prove
+dependency, fontconfig mapping, and asset admission, not a browser frame,
+rasterized glyph screenshot, or successful input. `noble_lock.py BUILD_DIR LIBRARY_PACKAGE...` can
 extend the lock using only the authenticated pinned indexes. It preserves
 existing records, resolves versioned Provides (including Noble's t64 names),
 and checks Debian epoch/upstream/revision constraints without depending on a

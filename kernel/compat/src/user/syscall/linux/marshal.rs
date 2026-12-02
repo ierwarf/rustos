@@ -260,7 +260,7 @@ pub(super) fn check_ipc_status(status: i32) -> LinuxResult<()> {
 /// Largest value Linux userspace treats as an errno in a syscall return.
 const MAX_LINUX_ERRNO: i64 = 4095;
 /// `EPROTO`: the peer service violated the wire contract.
-const LINUX_EPROTO: i64 = 71;
+pub(super) const LINUX_EPROTO: i64 = 71;
 
 #[inline]
 pub(super) fn alloc_box_zeroed<T>() -> alloc::boxed::Box<T> {

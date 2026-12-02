@@ -149,10 +149,115 @@ pub(super) fn packet_tx_batch(records: &[u8], frames: usize) -> Result<usize, i3
         .map(|value| value as usize)
 }
 
+/// Queues `frames` batch records from the mapped packet batch arena (`TX` half).
+pub(super) fn packet_tx_batch_mapped(bytes: usize, frames: usize) -> Result<usize, i32> {
+    call_packet_broker_args(NET_BROKER_OP_PACKET_TX_BATCH, 0, bytes as u64, frames as u64)
+        .map(|value| value as usize)
+}
+
 /// Dequeues up to `max_frames` records into `out`; returns `(frames, bytes)`.
 pub(super) fn packet_rx_batch(out: &mut [u8], max_frames: usize) -> Result<(usize, usize), i32> {
     call_packet_broker_args(NET_BROKER_OP_PACKET_RX_BATCH, out.as_mut_ptr() as u64, out.len() as u64, max_frames as u64)
         .map(|value| ((value & 0xffff_ffff) as usize, (value >> 32) as usize))
+}
+
+/// Dequeues up to `max_frames` records into the mapped packet batch arena (`RX` half).
+pub(super) fn packet_rx_batch_mapped(cap: usize, max_frames: usize) -> Result<(usize, usize), i32> {
+    call_packet_broker_args(NET_BROKER_OP_PACKET_RX_BATCH, 0, cap as u64, max_frames as u64)
+        .map(|value| ((value & 0xffff_ffff) as usize, (value >> 32) as usize))
+}
+
+#[cfg(not(test))]
+pub(super) fn alloc_sealed_memfd_mapping(
+    name: &core::ffi::CStr,
+    region_bytes: usize,
+    register: impl FnOnce(libc::c_int) -> Result<(), i32>,
+) -> Option<*mut u8> {
+    // SAFETY: NUL-terminated name, bounded size, standard sealed memfd + mmap lifecycle.
+    let fd = unsafe {
+        libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+    };
+    if fd < 0 {
+        return None;
+    }
+    if unsafe { libc::ftruncate(fd, region_bytes as libc::off_t) } != 0 {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW) } != 0 {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            region_bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    let reg = register(fd);
+    unsafe { libc::close(fd) };
+    if reg.is_err() {
+        unsafe { libc::munmap(ptr, region_bytes) };
+        return None;
+    }
+    Some(ptr.cast::<u8>())
+}
+
+#[cfg(test)]
+pub(super) fn alloc_sealed_memfd_mapping(
+    _name: &core::ffi::CStr,
+    _region_bytes: usize,
+    _register: impl FnOnce(libc::c_int) -> Result<(), i32>,
+) -> Option<*mut u8> {
+    None
+}
+
+pub(crate) struct MappedPacketBatchArena {
+    base: *mut u8,
+}
+
+// SAFETY: `base` points to netd's process-wide `MAP_SHARED` packet batch memfd
+// unmapped only on final `Arc` drop; access is serialized under `NetState`.
+unsafe impl Send for MappedPacketBatchArena {}
+unsafe impl Sync for MappedPacketBatchArena {}
+
+impl MappedPacketBatchArena {
+    #[inline]
+    pub(crate) fn ptr_at(&self, offset: usize) -> *mut u8 {
+        debug_assert!(offset <= rustos_user_abi::syscall::NET_BROKER_BATCH_REGION_BYTES);
+        // SAFETY: `offset <= NET_BROKER_BATCH_REGION_BYTES` lies inside the mapping.
+        unsafe { self.base.add(offset) }
+    }
+}
+
+impl Drop for MappedPacketBatchArena {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: `base` came from `alloc_sealed_memfd_mapping` with `NET_BROKER_BATCH_REGION_BYTES`.
+            unsafe {
+                let _ = libc::munmap(
+                    self.base.cast(),
+                    rustos_user_abi::syscall::NET_BROKER_BATCH_REGION_BYTES,
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn map_packet_batch_arena() -> Option<std::sync::Arc<MappedPacketBatchArena>> {
+    use rustos_user_abi::syscall::{NET_BROKER_BATCH_REGION_BYTES, NET_BROKER_OP_PACKET_BATCH_MAP};
+    let base = alloc_sealed_memfd_mapping(c"netd-pkt-batch", NET_BROKER_BATCH_REGION_BYTES, |fd| {
+        call_packet_broker(NET_BROKER_OP_PACKET_BATCH_MAP, fd as u64, 0).map(|_| ())
+    })?;
+    Some(std::sync::Arc::new(MappedPacketBatchArena { base }))
 }
 
 pub(super) fn call_packet_broker(op: u16, arg0: u64, arg1: u64) -> Result<u64, i32> {

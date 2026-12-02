@@ -509,6 +509,30 @@ impl MemfdHandle {
         f()
     }
 
+    /// Returns kernel direct-map page pointers when this memfd is sealed against
+    /// shrinking and growing and its backing covers `expected_len` bytes.
+    pub fn sealed_direct_pages(&self, expected_len: usize) -> Option<Vec<*mut u8>> {
+        let expected_pages = expected_len.div_ceil(PAGE_SIZE);
+        let object = self.object();
+        if object.proc_snapshot.is_some() {
+            return None;
+        }
+        let state = object.state.lock();
+        let required_seals = (linux_abi::F_SEAL_SHRINK | linux_abi::F_SEAL_GROW) as u32;
+        if state.seals & required_seals != required_seals
+            || state.len != expected_len
+            || state.frames.len() != expected_pages
+        {
+            return None;
+        }
+        let mut ptrs = Vec::new();
+        ptrs.try_reserve_exact(expected_pages).ok()?;
+        for &phys in &state.frames {
+            ptrs.push(frame_ptr(phys));
+        }
+        Some(ptrs)
+    }
+
     pub fn acquire_mapping_with_eof_guard(
         &self,
         offset: usize,

@@ -80,6 +80,13 @@ pub(super) fn begin_ref_result_in(
     Ok(RefReplayAction::Execute)
 }
 
+pub(super) fn cancel_uncommitted_close(request: &NetdIpcRequest) {
+    let mut log = ref_replay_log().lock().expect("ref replay cancellation lock");
+    let key = (request.pid, request.operation_hi, request.operation_lo);
+    let entry = log.remove(&key).expect("reserved close replay record");
+    assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
+}
+
 pub(super) fn complete_ref_result(request: &NetdIpcRequest, response: &NetdIpcResponse, status: i32) {
     let Ok(mut log) = ref_replay_log().lock() else {
         debug_line("netd: ref replay completion lock poisoned");

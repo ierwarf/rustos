@@ -259,6 +259,7 @@ raw_u64! {
     SOCK_CLOEXEC = linux::O_CLOEXEC;
     MSG_DONTWAIT = linux_net::MSG_DONTWAIT;
     MSG_PEEK = linux_net::MSG_PEEK;
+    MSG_MORE = linux_net::MSG_MORE;
     MSG_TRUNC = linux_net::MSG_TRUNC;
     MSG_ERRQUEUE = linux_net::MSG_ERRQUEUE;
     SOL_IP = linux_net::SOL_IP;

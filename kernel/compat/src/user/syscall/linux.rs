@@ -32,6 +32,7 @@ mod proc_broker_ops;
 mod runtime_maintenance;
 mod scheduler_ops;
 pub(super) mod service_ops;
+mod stream_tx;
 mod smp_qualification_ops;
 mod proc_exit_watch;
 mod support;

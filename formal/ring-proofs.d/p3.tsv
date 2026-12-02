@@ -9,7 +9,7 @@ mirror	p3_stack_work	services/netd/src/main.rs	STACK_WORK.publish(IS_STACK_OWNER
 mirror	p3_stack_work	services/netd/src/service_loop.rs	self.seq = inet_work_seq();
 mirror	p3_stack_work	services/netd/src/receive_turn.rs	if READINESS_GENERATION.snapshot() != generation_before {
 mirror	p3_tx_staging	services/netd/src/dispatch.rs	let state = lock_net_state_quiet();
-mirror	p3_tx_staging	services/netd/src/inet_stack.rs	self.tx.flush(packet_batch_generation(), submit_staged_frames);
+mirror	p3_tx_staging	services/netd/src/inet_stack.rs	self.tx.flush(packet_batch_generation(), |r, f| submit_staged_frames(r, f, mapped));
 proof	p3-refund-publication	loom+shuttle	p3_epoch_wake	refund_publication_cannot_be_slept_through	Publisher after ledger release wakes the sole worker even if it has not parked yet
 proof	p3-readiness-broadcast	loom+shuttle	p3_epoch_wake	readiness_epoch_wakes_every_enrolled_waiter	The no-sleeper fast path and notification cover ready predicates before concurrent waits
 proof	p3-stack-owner-notification	loom+shuttle	p3_stack_work	owner_work_event_survives_snapshot_to_receive_race	A work publication racing owner enrollment is observed directly or through the coalescible IPC event

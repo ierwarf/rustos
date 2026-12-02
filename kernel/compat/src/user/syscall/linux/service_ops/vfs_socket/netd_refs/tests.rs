@@ -4,8 +4,8 @@ use super::*;
 fn local_socket_dup_releases_only_the_last_reference_to_the_provider() {
     let mut registry = Registry::<4>::new();
     assert_eq!(registry.reserve(11, 7, 1), Ok(()));
-    assert_eq!(registry.acquire(11), Ok(())); // fork/dup
-    assert_eq!(registry.acquire(11), Ok(())); // SCM_RIGHTS or epoll pin
+    assert_eq!(registry.acquire(11), Ok(7)); // fork/dup
+    assert_eq!(registry.acquire(11), Ok(7)); // SCM_RIGHTS, TX syscall or epoll pin
     assert_eq!(registry.release(11), Ok(false));
     assert_eq!(registry.release(11), Ok(false));
     assert!(registry.claim(Phase::Close, 0, None).is_none());
