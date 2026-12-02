@@ -6,8 +6,13 @@
   book. Producers publish the refund or ACK under the accounting lock, drop
   that lock, then advance the wake epoch. An empty book parks indefinitely;
   failed work has a bounded exponential retry. The actual epoch implementation
-  in `services/netd/src/refund_wake.rs` runs against loom and shuttle mutexes
+  in `services/netd/src/epoch_wake.rs` runs against Loom and Shuttle mutexes
   and condvars in `p3-refund-publication` (no timer to hide a lost wake).
+  Socket waiters use the same epoch with broadcast enabled. Publication
+  advances the epoch even with no sleepers; it only calls the condvar if a
+  waiter enrolled under the same lock (`p3-readiness-broadcast`). The stack
+  owner work sequence, worker reply custody, and TX-credit versus lease
+  retirement are also covered in the production-source `lane_p3` models.
 - uiserver no longer gates runtime or console work on a 16 ms idle tick. Input,
   Wayland, console, runtime sync, launcher, UI assets, background and GPU-init
   workers publish before waking the compositor. An early producer before
@@ -63,29 +68,23 @@ These waits are not claimed converted. Replace each timer only once the
 producer and consumer are connected and can reconcile publication before
 registration, teardown, and provider replacement.
 
-The netd packet receive waiter rechecks the authorized lease and its revision
-after scheduler admission. Exact revocation, reset, and predecessor retirement
-wake it after releasing the lease; a revoke followed by a grant of the same
-numeric epoch still invalidates the old wait.
-netd packet readiness is one wait on the INET worker's wake epoch. Its three
-producers each publish state first and signal after unlocking: the packet relay
-thread (kernel doorbell wait returned), local work (any mutating `NetStateGuard`
-drop except the worker's own guard) and lease transitions; the protocol
-deadline is the wait's only timeout (`poll_delay` and `closing`). The worker
-snapshots the epoch before polling and parks only on an unchanged epoch. The
-relay declares the kernel receive mode once (`NET_BROKER_OP_PACKET_RX_MODE`),
-then parks in `PACKET_WAIT_RX` without a timer. `ENODEV`/`ESTALE` park on a
-dedicated packet-authority epoch snapshotted before the probe and advanced
-after each broker lease change; other failures retry at
-`PACKET_RELAY_FAILURE_BACKOFF`. Unit tests cover the wake ordering; the doorbell
-path with real KVM traffic is not verified by host tests.
+The netd stack owner waits on its service IPC endpoint, with DVM RX enrolled
+as an additional wake source only for a doorbell attachment and an initialized
+stack. After arming the scheduler, the kernel publishes the one-shot RX arm
+and rechecks the ring; the IRQ wakes the enrolled receiver, not a relay
+thread. Revocation and predecessor retirement advance the lease wake sequence
+and end the wait; the sequence is a hint, not packet authority. The owner
+also observes endpoint notifications from non-owner work and the protocol or
+closing deadline. A full turn gives IPC a nonblocking receive opportunity
+before draining again. The ordinary bounded-receive ceiling also covers late
+mode discovery; a polling-only attachment uses the explicit cadence below.
 
 Current network transport matrix (not a negotiated compatibility contract):
 
 | PCI/relay mode | Current behavior | Eventless exception |
 | --- | --- | --- |
-| Valid single-vector MSI-X, matching doorbell relay | Declared `DOORBELL`; timerless `PACKET_WAIT_RX` | None. |
-| No MSI-X | Declared `POLLING_ONLY` by `PACKET_RX_MODE`; netd never enters the wait | Explicit, named cadence `PACKET_POLLING_ONLY_CADENCE` (10 ms, only while an INET stack exists). Not an event conversion. |
+| Valid single-vector MSI-X, matching doorbell relay | Declared `DOORBELL`; RX can end `NET_RECV_WITH_SENDER_BOUNDED` | None. |
+| No MSI-X | Declared `POLLING_ONLY` by `PACKET_RX_MODE`; ordinary bounded IPC receive | Explicit, named cadence `PACKET_POLLING_ONLY_CADENCE` (10 ms, only while an INET stack exists). Not an event conversion. |
 | Present but invalid MSI-X or invalid doorbell registers | Installation rejected | No silent polling fallback for this case. |
 
 netd socket admission now snapshots its state wake epoch before querying the

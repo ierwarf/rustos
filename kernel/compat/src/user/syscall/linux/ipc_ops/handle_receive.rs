@@ -152,10 +152,10 @@ pub(super) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender(args_ptr: u6
 
 pub(super) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender_bounded(args_ptr: u64, timeout_ms: u64) -> u64 {
     if !bounded_ipc_call_timeout_is_valid(timeout_ms) { return linux_result(Err(LINUX_EINVAL)); }
-    linux_result(receive(args_ptr, Some(service_ipc_deadline_tick_after(timeout_ms))).map(|len| len as u64))
+    linux_result(receive(args_ptr, Some(service_ipc_deadline_after(timeout_ms))).map(|len| len as u64))
 }
 
-fn receive(args_ptr: u64, deadline: Option<u64>) -> Result<usize, i64> {
+fn receive(args_ptr: u64, deadline: Option<Deadline>) -> Result<usize, i64> {
     let retained = usermem::current_user_address_space().map_err(address_space_error_to_linux_errno)?;
     let args: rustos_user_abi::syscall::IpcRecvWithHandlesAndSenderArgs =
         read_retained_user_struct_as(&retained, args_ptr)?;

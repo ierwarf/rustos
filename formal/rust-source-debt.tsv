@@ -162,7 +162,6 @@ kernel/ps/src/multitask/scheduler/sync_handoff.rs	0	0
 kernel/ps/src/multitask/scheduler/reclaim.rs	0	0
 kernel/ps/src/multitask/cpu_local.rs	0	0
 kernel/ps/src/multitask/scheduler/smp.rs	0	0
-kernel/ps/src/multitask/scheduler/boot_execution.rs	0	0
 kernel/ps/src/multitask/scheduler/domain_admission.rs	0	0
 kernel/ps/src/multitask/scheduler/domain_admission/tests.rs	0	0
 kernel/ps/src/multitask/scheduler/activation.rs	0	0

@@ -16,7 +16,7 @@ use super::*;
 use crate::multitask::{cpu_local, current_identity as identity};
 const KERNEL: usize = 121;
 fn result(slot: usize, original: usize) -> SchedulerDispatch {
-    SchedulerDispatch::new(runqueue::saved_rsp(slot), 0, original, slot)
+    SchedulerDispatch::new(runqueue::saved_rsp(slot), original, slot)
 }
 #[test]
 fn actual_copied_dispatch_without_successful_claim_refuses_architecture() {

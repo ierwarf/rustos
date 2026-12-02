@@ -375,10 +375,7 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
                             if let Some(stack) = state.inet.as_mut() {
                                 let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
                                 if tcp_sock.state() == tcp::State::Closed {
-                                    *tcp_sock = tcp::Socket::new(
-                                        tcp::SocketBuffer::new(vec![0; new_rx]),
-                                        tcp::SocketBuffer::new(vec![0; new_tx]),
-                                    );
+                                    *tcp_sock = new_tcp_socket(new_rx, new_tx);
                                     // The replacement socket starts from smoltcp
                                     // defaults: restore NODELAY/KEEPALIVE/TTL.
                                     inet_tcp::configure_accepted_or_listening_tcp(
@@ -752,9 +749,6 @@ pub(super) fn handle_ioctl_in_state(
         return libc::ENOTTY;
     }
     if state.inet_sockets.contains_key(&request.socket_token) {
-        if let Some(stack) = state.inet.as_mut() {
-            stack.poll_budget(4);
-        }
         if state.inet_sockets[&request.socket_token].transport.is_datagram() {
             if let Err(errno) = inet_datagram::stage_one(state, request.socket_token) {
                 return errno;
@@ -799,8 +793,8 @@ pub(super) fn handle_shutdown(request: &NetdIpcRequest) -> i32 {
         // smoltcp has no receive half-close; only the write side (FIN) maps.
         // SHUT_RD alone must not send a FIN.
         if how != linux_abi::SHUT_RD {
+            // The FIN leaves on the owner's next turn (state was mutated).
             stack.sockets.get_mut::<tcp::Socket>(tcp_handle).close();
-            stack.poll_budget(8);
         }
         return 0;
     }

@@ -306,11 +306,11 @@ fn child_retry_timeout_never_exceeds_the_caller_remaining_budget() {
         Ok(Duration::from_nanos(1))
     );
     assert_eq!(
-        capped_request_wait_at(&request, 49, BLOCKING_RETRY_BACKOFF),
+        capped_request_wait_at(&request, 49, Duration::from_millis(1)),
         Ok(Duration::from_nanos(1))
     );
     assert_eq!(
-        capped_request_wait_at(&request, 50, BLOCKING_RETRY_BACKOFF),
+        capped_request_wait_at(&request, 50, Duration::from_millis(1)),
         Err(libc::ETIMEDOUT)
     );
 }

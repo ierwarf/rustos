@@ -223,6 +223,14 @@ A one-CPU topology may therefore publish raw TSC directly, while a
 multiprocessor topology starts on the validated 64-bit HPET. TSC frequency
 remains available for local TSC-deadline clockevents in both cases.
 
+Timeouts and sleeps are `rtc::Deadline` values: monotonic clocksource
+nanoseconds, not ticks. The sleeper registry orders them exactly, the BSP
+clockevent is programmed for the earliest due instant (never earlier than its
+50 us minimum edge), and an expired waiter is re-notified every 8 ms until its
+task acknowledges. `rtc::ticks()` (1024 Hz) remains only the coarse accounting
+stamp of the scheduler and the profilers; a deadline and a tick are different
+types so the two units cannot be compared by accident.
+
 A multiprocessor topology upgrades to raw TSC only through the bounded
 cross-CPU warp rendezvous. While each application processor is parked in
 `OnlineParked`, it and the boot processor both publish timestamps into one

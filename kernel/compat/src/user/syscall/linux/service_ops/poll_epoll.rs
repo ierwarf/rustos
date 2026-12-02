@@ -17,6 +17,7 @@
 mod control;
 
 use super::*;
+use crate::arch::rtc::Deadline;
 use alloc::vec;
 
 // Every provider-backed descriptor in one poll arm must fit in the exact
@@ -63,61 +64,44 @@ pub fn syscall_linux_poll(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> u64 {
 }
 
 fn poll_fds_timeout(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> LinuxResult<u64> {
-    let deadline_tick = (timeout_ms >= 0).then(|| deadline_tick_from_ms(timeout_ms as u64));
-    wait_until_poll_ready(timeout_ms == 0, deadline_tick, || {
-        collect_poll_readiness(fds_ptr, nfds, deadline_tick)
+    let deadline_at = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
+    wait_until_poll_ready(timeout_ms == 0, deadline_at, || {
+        collect_poll_readiness(fds_ptr, nfds, deadline_at)
     })
 }
 
-fn deadline_tick_from_ms_at(timeout_ms: u64, now_ticks: u64, ticks_per_second: u64) -> u64 {
-    let tps = u128::from(ticks_per_second.max(1));
-    let timeout_ticks = (u128::from(timeout_ms) * tps).div_ceil(1000);
-    let ticks = u64::try_from(timeout_ticks).unwrap_or(u64::MAX);
-    now_ticks.saturating_add(ticks)
-}
-
-fn deadline_tick_from_ms(timeout_ms: u64) -> u64 {
-    deadline_tick_from_ms_at(
-        timeout_ms,
-        crate::arch::rtc::ticks(),
-        crate::arch::rtc::ticks_per_second(),
-    )
-}
-
-fn deadline_tick_from_nanos_at(nanos: u128, now_ticks: u64, ticks_per_second: u64) -> u64 {
+/// `now` plus `nanos`; a zero timeout is `now` itself, already reached.
+fn deadline_from_nanos_at(nanos: u128, now: Deadline) -> Deadline {
+    let nanos = u64::try_from(nanos).unwrap_or(u64::MAX);
     if nanos == 0 {
-        return now_ticks;
+        return now;
     }
-    let tps = u128::from(ticks_per_second.max(1));
-    let timeout_ticks = nanos.saturating_mul(tps).div_ceil(1_000_000_000);
-    let ticks = u64::try_from(timeout_ticks).unwrap_or(u64::MAX);
-    now_ticks.saturating_add(ticks.max(1))
+    Deadline::at_monotonic_nanos(now.as_nanos().saturating_add(nanos))
 }
 
-fn deadline_tick_from_nanos(nanos: u128) -> u64 {
-    deadline_tick_from_nanos_at(
-        nanos,
-        crate::arch::rtc::ticks(),
-        crate::arch::rtc::ticks_per_second(),
-    )
+fn deadline_from_nanos(nanos: u128) -> Deadline {
+    deadline_from_nanos_at(nanos, Deadline::now())
 }
 
-pub(super) fn monotonic_deadline_tick_from_ns(deadline_ns: u64) -> u64 {
-    let now_ns = crate::arch::rtc::monotonic_nanos();
-    let remaining_ns = deadline_ns.saturating_sub(now_ns);
-    deadline_tick_from_nanos(u128::from(remaining_ns))
+fn deadline_from_ms(timeout_ms: u64) -> Deadline {
+    deadline_from_nanos(u128::from(timeout_ms) * 1_000_000)
 }
 
-fn effective_sleep_deadline_tick(
-    caller_deadline: Option<u64>,
+/// The absolute `CLOCK_MONOTONIC` instant is already a deadline.
+pub(super) fn monotonic_deadline_from_ns(deadline_ns: u64) -> Deadline {
+    Deadline::at_monotonic_nanos(deadline_ns)
+}
+
+fn effective_sleep_deadline(
+    caller_deadline: Option<Deadline>,
     observations: &[super::super::broker_ops::waitset_broker_ops::ProviderObservation],
-) -> Option<u64> {
+) -> Option<Deadline> {
     let mut effective = caller_deadline;
     for obs in observations {
         if obs.provider == WAITSET_PROVIDER_KERNEL
             && let Some(timer_ns) = kernel_ps::api::local_fd_deadline_ns_of(obs.object_id)
         {
-            let timer_tick = monotonic_deadline_tick_from_ns(timer_ns);
+            let timer_tick = monotonic_deadline_from_ns(timer_ns);
             effective = Some(effective.map_or(timer_tick, |tick| tick.min(timer_tick)));
         }
     }
@@ -126,14 +110,14 @@ fn effective_sleep_deadline_tick(
 
 fn wait_until_poll_ready(
     immediate: bool,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     mut collect: impl FnMut() -> Result<PollReadinessState, i64>,
 ) -> Result<u64, i64> {
     loop {
         let first = match collect() {
             Ok(state) => state,
             Err(LINUX_ETIMEDOUT)
-                if deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) =>
+                if deadline_at.is_some_and(|deadline| deadline.reached()) =>
             {
                 return Ok(0);
             }
@@ -150,7 +134,7 @@ fn wait_until_poll_ready(
             return Ok(first.ready);
         }
         if immediate
-            || deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline)
+            || deadline_at.is_some_and(|deadline| deadline.reached())
         {
             return Ok(0);
         }
@@ -174,7 +158,7 @@ fn wait_until_poll_ready(
         let second = match collect() {
             Ok(state) => state,
             Err(LINUX_ETIMEDOUT)
-                if deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) =>
+                if deadline_at.is_some_and(|deadline| deadline.reached()) =>
             {
                 super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                 return Ok(0);
@@ -194,7 +178,7 @@ fn wait_until_poll_ready(
         };
         if second.ready != 0
             || second.observations != first.observations
-            || deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline)
+            || deadline_at.is_some_and(|deadline| deadline.reached())
         {
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
             if second.ready != 0 {
@@ -227,8 +211,8 @@ fn wait_until_poll_ready(
             }
             continue;
         }
-        if let Some(deadline) = effective_sleep_deadline_tick(deadline_tick, &second.observations)
-            && !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline)
+        if let Some(deadline) = effective_sleep_deadline(deadline_at, &second.observations)
+            && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
         {
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
             let _ = multitask::cancel_block_current_task();
@@ -279,7 +263,7 @@ struct PollEntry {
 fn collect_poll_readiness(
     fds_ptr: u64,
     nfds: u64,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
 ) -> Result<PollReadinessState, i64> {
     let nfds = usize::try_from(nfds).map_err(|_| LINUX_EINVAL)?;
     if nfds > MAX_POLL_FDS {
@@ -314,7 +298,7 @@ fn collect_poll_readiness(
             raw,
             fd,
             events,
-            deadline_tick,
+            deadline_at,
             &mut state,
         )?;
     }
@@ -325,7 +309,7 @@ fn collect_poll_readiness(
         &vfs_slots,
         &vfs_keyed_slots,
         &vfs_keyed_queries,
-        deadline_tick,
+        deadline_at,
         &mut state,
     )?;
     for entry in &entries {
@@ -355,14 +339,14 @@ fn push_poll_entry(
     raw: [u8; POLLFD_SIZE],
     fd: i32,
     events: u32,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     state: &mut PollReadinessState,
 ) -> Result<u32, i64> {
     let index = entries.len();
     let route = if fd < 0 {
         PollRoute::Done(0)
     } else {
-        match route_one_poll_fd(fd as u64, events, deadline_tick, state) {
+        match route_one_poll_fd(fd as u64, events, deadline_at, state) {
             Ok(route) => route,
             Err(LINUX_ETIMEDOUT) => {
                 state.provider_timed_out = true;
@@ -406,12 +390,12 @@ fn evaluate_poll_entries(
     vfs_slots: &[usize],
     vfs_keyed_slots: &[usize],
     vfs_keyed_queries: &[(i32, u32, u64)],
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     state: &mut PollReadinessState,
 ) -> Result<(), i64> {
-    resolve_poll_netd_batch(entries, netd_slots, netd_queries, deadline_tick, state)?;
-    resolve_poll_vfs_batch(entries, vfs_slots, deadline_tick, state)?;
-    resolve_poll_vfs_keyed_batch(entries, vfs_keyed_slots, vfs_keyed_queries, deadline_tick, state)?;
+    resolve_poll_netd_batch(entries, netd_slots, netd_queries, deadline_at, state)?;
+    resolve_poll_vfs_batch(entries, vfs_slots, deadline_at, state)?;
+    resolve_poll_vfs_keyed_batch(entries, vfs_keyed_slots, vfs_keyed_queries, deadline_at, state)?;
     if state.observations.len()
         > super::super::broker_ops::waitset_broker_ops::WAITSET_MAX_OBSERVATIONS
     {
@@ -425,13 +409,13 @@ fn resolve_poll_netd_batch(
     entries: &mut [PollEntry],
     slots: &[usize],
     queries: &[(u64, u32)],
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     state: &mut PollReadinessState,
 ) -> Result<(), i64> {
     if queries.is_empty() {
         return Ok(());
     }
-    let outcomes = match poll_netd_socket_batch(queries, waitset_provider_query_timeout_ms(deadline_tick))
+    let outcomes = match poll_netd_socket_batch(queries, waitset_provider_query_timeout_ms(deadline_at))
     {
         Ok(outcomes) => outcomes,
         Err(LINUX_ETIMEDOUT) => {
@@ -465,7 +449,7 @@ fn resolve_poll_netd_batch(
 fn resolve_poll_vfs_batch(
     entries: &mut [PollEntry],
     slots: &[usize],
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     state: &mut PollReadinessState,
 ) -> Result<(), i64> {
     for chunk in slots.chunks(VFS_POLL_BATCH_MAX) {
@@ -473,7 +457,7 @@ fn resolve_poll_vfs_batch(
             .iter()
             .map(|slot| (entries[*slot].fd, entries[*slot].events))
             .collect::<Vec<_>>();
-        match poll_vfs_batch(&queries, deadline_tick) {
+        match poll_vfs_batch(&queries, deadline_at) {
             Ok(revents) => {
                 for (slot, revents) in chunk.iter().zip(revents) {
                     entries[*slot].revents = revents;
@@ -495,14 +479,14 @@ fn resolve_poll_vfs_keyed_batch(
     entries: &mut [PollEntry],
     slots: &[usize],
     queries: &[(i32, u32, u64)],
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     state: &mut PollReadinessState,
 ) -> Result<(), i64> {
     for (slot_chunk, query_chunk) in slots
         .chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX)
         .zip(queries.chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX))
     {
-        match poll_vfs_keyed_batch(query_chunk, deadline_tick) {
+        match poll_vfs_keyed_batch(query_chunk, deadline_at) {
             Ok((revents, generation)) => {
                 for ((slot, &(_, _, remote_id)), revents) in
                     slot_chunk.iter().zip(query_chunk.iter()).zip(revents)
@@ -534,7 +518,7 @@ fn require_completed_provider_scan(timed_out: bool, has_ready: bool) -> Result<(
 fn route_one_poll_fd(
     fd: u64,
     events: u32,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     state: &mut PollReadinessState,
 ) -> Result<PollRoute, i64> {
     let Some(handle) = current_kernel_handle(fd) else {
@@ -548,7 +532,7 @@ fn route_one_poll_fd(
             let nested = collect_epoll_readiness(
                 epoll.token_id(),
                 1,
-                deadline_tick,
+                deadline_at,
                 EpollScanMode::Peek,
             )?;
             for observation in nested.observations {
@@ -582,7 +566,7 @@ fn route_one_poll_fd(
             {
                 return Err(LINUX_EBADF);
             }
-            let (ready, generation) = match input_readiness_for_access(access, deadline_tick) {
+            let (ready, generation) = match input_readiness_for_access(access, deadline_at) {
                 Ok(result) => result,
                 Err(errno) if provider_revoke_events(errno).is_some() => {
                     return Ok(PollRoute::Done(provider_revoke_events(errno).unwrap()));
@@ -610,7 +594,7 @@ fn route_one_poll_fd(
                 .raw();
             let (ready, live, generation) = match console_readiness_via_sessiond_with_timeout(
                 session,
-                waitset_provider_query_timeout_ms(deadline_tick),
+                waitset_provider_query_timeout_ms(deadline_at),
             ) {
                 Ok(result) => result,
                 Err(errno) if provider_revoke_events(errno).is_some() => {
@@ -637,7 +621,7 @@ fn route_one_poll_fd(
                 .raw();
             let (_, live, generation) = match console_readiness_via_sessiond_with_timeout(
                 session,
-                waitset_provider_query_timeout_ms(deadline_tick),
+                waitset_provider_query_timeout_ms(deadline_at),
             ) {
                 Ok(result) => result,
                 Err(errno) if provider_revoke_events(errno).is_some() => {
@@ -701,7 +685,7 @@ fn transient_waitset_scan_error(errno: i64) -> bool {
 /// 90-second run froze the pointer that way at t=21.3s: sixteen
 /// `ipc-service-reply-timeout` records, then ninety-eight consecutive rejected
 /// inputd replies, and an `epoll_wait` that never returned again.
-fn input_readiness_for_access(access: u16, deadline_tick: Option<u64>) -> Result<(bool, u64), i64> {
+fn input_readiness_for_access(access: u16, deadline_at: Option<Deadline>) -> Result<(bool, u64), i64> {
     if let Some(published) =
         super::super::broker_ops::waitset_broker_ops::published_provider_readiness(
             WAITSET_PROVIDER_INPUTD,
@@ -712,30 +696,18 @@ fn input_readiness_for_access(access: u16, deadline_tick: Option<u64>) -> Result
     }
     input_device_readiness_for_access_with_timeout(
         access,
-        waitset_provider_query_timeout_ms(deadline_tick),
+        waitset_provider_query_timeout_ms(deadline_at),
     )
 }
 
-fn waitset_provider_query_timeout_ms(deadline_tick: Option<u64>) -> u64 {
-    deadline_tick.map_or(WAITSET_PROVIDER_QUERY_TIMEOUT_MS, |deadline| {
-        waitset_provider_query_timeout_ms_from_ticks(
-            crate::arch::rtc::ticks(),
-            deadline,
-            crate::arch::rtc::ticks_per_second().max(1),
-        )
+fn waitset_provider_query_timeout_ms(deadline_at: Option<Deadline>) -> u64 {
+    deadline_at.map_or(WAITSET_PROVIDER_QUERY_TIMEOUT_MS, |deadline| {
+        waitset_provider_query_timeout_ms_from_remaining(deadline.remaining_nanos())
     })
 }
 
-fn waitset_provider_query_timeout_ms_from_ticks(
-    now: u64,
-    deadline: u64,
-    ticks_per_second: u64,
-) -> u64 {
-    let remaining_ticks = deadline.saturating_sub(now);
-    let milliseconds = remaining_ticks
-        .saturating_mul(1000)
-        .saturating_add(ticks_per_second.saturating_sub(1))
-        / ticks_per_second.max(1);
+fn waitset_provider_query_timeout_ms_from_remaining(remaining_nanos: u64) -> u64 {
+    let milliseconds = remaining_nanos.saturating_add(999_999) / 1_000_000;
     milliseconds.clamp(1, WAITSET_PROVIDER_QUERY_TIMEOUT_MS)
 }
 
@@ -799,7 +771,7 @@ fn acknowledge_epoll_wait_block(task_id: u64) {
 
 /// Readiness of descriptors vfsd answers for, `VFS_POLL_BATCH_MAX` per round
 /// trip. The reply echoes every entry in order with `revents` filled in.
-fn poll_vfs_batch(queries: &[(i32, u32)], deadline_tick: Option<u64>) -> Result<Vec<u32>, i64> {
+fn poll_vfs_batch(queries: &[(i32, u32)], deadline_at: Option<Deadline>) -> Result<Vec<u32>, i64> {
     if queries.is_empty() || queries.len() > VFS_POLL_BATCH_MAX {
         return Err(LINUX_EINVAL);
     }
@@ -814,7 +786,7 @@ fn poll_vfs_batch(queries: &[(i32, u32)], deadline_tick: Option<u64>) -> Result<
     }
     let response = call_vfs_ipc_request_with_timeout(
         &request,
-        waitset_provider_query_timeout_ms(deadline_tick),
+        waitset_provider_query_timeout_ms(deadline_at),
     )?;
     ensure_vfs_status(&response)?;
     if response.payload_len as usize != queries.len() * POLLFD_SIZE {
@@ -835,7 +807,7 @@ fn poll_vfs_batch(queries: &[(i32, u32)], deadline_tick: Option<u64>) -> Result<
 
 fn poll_vfs_keyed_batch(
     queries: &[(i32, u32, u64)],
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
 ) -> Result<(Vec<u32>, u64), i64> {
     const ENTRY_SIZE: usize = 16;
     if queries.is_empty() || queries.len() > rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX {
@@ -853,7 +825,7 @@ fn poll_vfs_keyed_batch(
     }
     let response = call_vfs_ipc_request_with_timeout(
         &request,
-        waitset_provider_query_timeout_ms(deadline_tick),
+        waitset_provider_query_timeout_ms(deadline_at),
     )?;
     ensure_vfs_status(&response)?;
     if response.payload_len as usize != queries.len() * ENTRY_SIZE {
@@ -915,7 +887,7 @@ fn timespec_to_timeout_ms(ts: LinuxTimespecWire) -> i64 {
         .saturating_add((ts.tv_nsec + 999_999) / 1_000_000)
 }
 
-fn read_pselect6_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<u64>)> {
+fn read_pselect6_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<Deadline>)> {
     let Some(ts) = read_user_optional_struct::<LinuxTimespecWire>(timeout_ptr)? else {
         return Ok((false, None));
     };
@@ -924,13 +896,13 @@ fn read_pselect6_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<u64>)> {
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u128);
     if total_nanos == 0 {
-        Ok((true, Some(crate::arch::rtc::ticks())))
+        Ok((true, Some(Deadline::now())))
     } else {
-        Ok((false, Some(deadline_tick_from_nanos(total_nanos))))
+        Ok((false, Some(deadline_from_nanos(total_nanos))))
     }
 }
 
-fn parse_select_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<u64>)> {
+fn parse_select_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<Deadline>)> {
     let Some(tv) = read_user_optional_struct::<linux_abi::LinuxTimeval>(timeout_ptr)? else {
         return Ok((false, None));
     };
@@ -941,18 +913,14 @@ fn parse_select_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<u64>)> {
         .saturating_mul(1_000_000_000)
         .saturating_add((tv.tv_usec as u128).saturating_mul(1_000));
     if total_nanos == 0 {
-        Ok((true, Some(crate::arch::rtc::ticks())))
+        Ok((true, Some(Deadline::now())))
     } else {
-        Ok((false, Some(deadline_tick_from_nanos(total_nanos))))
+        Ok((false, Some(deadline_from_nanos(total_nanos))))
     }
 }
 
-fn remaining_timeval_from_ticks(
-    remaining_ticks: u64,
-    ticks_per_second: u64,
-) -> linux_abi::LinuxTimeval {
-    let tps = u128::from(ticks_per_second.max(1));
-    let remaining_usec = (u128::from(remaining_ticks) * 1_000_000) / tps;
+fn remaining_timeval_from_nanos(remaining_nanos: u64) -> linux_abi::LinuxTimeval {
+    let remaining_usec = u128::from(remaining_nanos) / 1_000;
     match i64::try_from(remaining_usec / 1_000_000) {
         Ok(tv_sec) => linux_abi::LinuxTimeval {
             tv_sec,
@@ -1000,23 +968,18 @@ pub fn syscall_linux_select(
     timeout_ptr: u64,
 ) -> u64 {
     linux_result((|| {
-        let (immediate, deadline_tick) = parse_select_timeout(timeout_ptr)?;
+        let (immediate, deadline_at) = parse_select_timeout(timeout_ptr)?;
         let ready = execute_select(
             nfds,
             readfds_ptr,
             writefds_ptr,
             exceptfds_ptr,
             immediate,
-            deadline_tick,
+            deadline_at,
         )?;
         if timeout_ptr != 0 {
-            let remaining_ticks = deadline_tick
-                .map(|deadline| deadline.saturating_sub(crate::arch::rtc::ticks()))
-                .unwrap_or(0);
-            let remaining = remaining_timeval_from_ticks(
-                remaining_ticks,
-                crate::arch::rtc::ticks_per_second(),
-            );
+            let remaining_nanos = deadline_at.map_or(0, |deadline| deadline.remaining_nanos());
+            let remaining = remaining_timeval_from_nanos(remaining_nanos);
             write_user_struct(timeout_ptr, &remaining)?;
         }
         Ok(ready)
@@ -1034,12 +997,12 @@ pub fn syscall_linux_pselect6(
     sigmask_arg_ptr: u64,
 ) -> u64 {
     let prepared = (|| {
-        let (immediate, deadline_tick) = read_pselect6_timeout(timeout_ptr)?;
+        let (immediate, deadline_at) = read_pselect6_timeout(timeout_ptr)?;
         let [ss_ptr, ss_len] =
             read_user_optional_struct::<[u64; 2]>(sigmask_arg_ptr)?.unwrap_or([0, 0]);
-        Ok::<_, i64>((immediate, deadline_tick, ss_ptr, ss_len))
+        Ok::<_, i64>((immediate, deadline_at, ss_ptr, ss_len))
     })();
-    let (immediate, deadline_tick, ss_ptr, ss_len) = match prepared {
+    let (immediate, deadline_at, ss_ptr, ss_len) = match prepared {
         Ok(prepared) => prepared,
         Err(errno) => return complete_syscall_with_signals(frame, linux_errno(errno), None).0,
     };
@@ -1050,7 +1013,7 @@ pub fn syscall_linux_pselect6(
             writefds_ptr,
             exceptfds_ptr,
             immediate,
-            deadline_tick,
+            deadline_at,
         )
     })
 }
@@ -1061,7 +1024,7 @@ fn execute_select(
     writefds_ptr: u64,
     exceptfds_ptr: u64,
     immediate: bool,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
 ) -> LinuxResult<u64> {
     let nfds_i64 = nfds as i64;
     if nfds_i64 < 0 || nfds_i64 as usize > SELECT_MAX_FDS {
@@ -1084,8 +1047,8 @@ fn execute_select(
     }
 
     let mut last_revents = vec![0_u32; requests.len()];
-    wait_until_poll_ready(immediate, deadline_tick, || {
-        collect_select_readiness(&requests, deadline_tick, &mut last_revents)
+    wait_until_poll_ready(immediate, deadline_at, || {
+        collect_select_readiness(&requests, deadline_at, &mut last_revents)
     })?;
 
     let (ready_bits, out_read, out_write, out_except) = encode_select_results(
@@ -1213,7 +1176,7 @@ fn encode_select_results(
 
 fn collect_select_readiness(
     requests: &[SelectRequestEntry],
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     last_revents: &mut [u32],
 ) -> Result<PollReadinessState, i64> {
     let mut state = PollReadinessState {
@@ -1239,7 +1202,7 @@ fn collect_select_readiness(
             [0_u8; POLLFD_SIZE],
             req.fd,
             req.events,
-            deadline_tick,
+            deadline_at,
             &mut state,
         )?;
         if rev & (linux_abi::POLLNVAL as u32) != 0 {
@@ -1253,7 +1216,7 @@ fn collect_select_readiness(
         &vfs_slots,
         &vfs_keyed_slots,
         &vfs_keyed_queries,
-        deadline_tick,
+        deadline_at,
         &mut state,
     )?;
     for ((req, entry), out_rev) in requests.iter().zip(entries.iter()).zip(last_revents.iter_mut()) {
@@ -1539,19 +1502,19 @@ pub fn syscall_linux_epoll_wait(
         let maxevents = parse_epoll_maxevents(maxevents)?;
         validate_user_write(events_ptr, maxevents * EPOLL_EVENT_SIZE)?;
         let epoll = epoll_handle_or_errno(epfd)?;
-        let deadline_tick = (timeout_ms >= 0).then(|| deadline_tick_from_ms(timeout_ms as u64));
+        let deadline_at = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
 
         loop {
             let signal_epoch_before = super::super::broker_ops::waitset_broker_ops::signal_epoch();
             let first = match collect_epoll_readiness(
                 epoll.token_id(),
                 maxevents,
-                deadline_tick,
+                deadline_at,
                 EpollScanMode::Consume,
             ) {
                 Ok(state) => state,
                 Err(LINUX_ETIMEDOUT)
-                    if deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) =>
+                    if deadline_at.is_some_and(|deadline| deadline.reached()) =>
                 {
                     return Ok(0);
                 }
@@ -1572,7 +1535,7 @@ pub fn syscall_linux_epoll_wait(
                 return write_epoll_ready_events(events_ptr, &first.ready);
             }
             if timeout_ms == 0
-                || deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline)
+                || deadline_at.is_some_and(|deadline| deadline.reached())
             {
                 return Ok(0);
             }
@@ -1597,7 +1560,7 @@ pub fn syscall_linux_epoll_wait(
             let armed_observations = if super::super::broker_ops::waitset_broker_ops::signal_epoch()
                 == signal_epoch_before
             {
-                if deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) {
+                if deadline_at.is_some_and(|deadline| deadline.reached()) {
                     super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                     continue;
                 }
@@ -1606,13 +1569,12 @@ pub fn syscall_linux_epoll_wait(
                 let second = match collect_epoll_readiness(
                     epoll.token_id(),
                     maxevents,
-                    deadline_tick,
+                    deadline_at,
                     EpollScanMode::Consume,
                 ) {
                     Ok(state) => state,
                     Err(LINUX_ETIMEDOUT)
-                        if deadline_tick
-                            .is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) =>
+                        if deadline_at.is_some_and(|deadline| deadline.reached()) =>
                     {
                         super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                         return Ok(0);
@@ -1637,7 +1599,7 @@ pub fn syscall_linux_epoll_wait(
                 };
                 if !second.ready.is_empty()
                     || second.observations != first.observations
-                    || deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline)
+                    || deadline_at.is_some_and(|deadline| deadline.reached())
                 {
                     super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                     if !second.ready.is_empty() {
@@ -1675,8 +1637,8 @@ pub fn syscall_linux_epoll_wait(
                 }
                 continue;
             }
-            if let Some(deadline) = effective_sleep_deadline_tick(deadline_tick, &armed_observations)
-                && !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline)
+            if let Some(deadline) = effective_sleep_deadline(deadline_at, &armed_observations)
+                && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
             {
                 super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                 let _ = multitask::cancel_block_current_task();
@@ -1870,7 +1832,7 @@ fn epoll_report_events(provider_revents: u32, requested: u32) -> u32 {
 fn collect_epoll_readiness(
     epoll_token: u64,
     maxevents: usize,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     mode: EpollScanMode,
 ) -> Result<EpollReadinessState, i64> {
     let (snapshot_generation, entries) =
@@ -1944,7 +1906,7 @@ fn collect_epoll_readiness(
                             record.key.object_id,
                         )
                         .ok_or(LINUX_EBADF)?;
-                    let (is_ready, generation) = input_readiness_for_access(access, deadline_tick)?;
+                    let (is_ready, generation) = input_readiness_for_access(access, deadline_at)?;
                     merge_provider_observation(
                         &mut observations,
                         super::super::broker_ops::waitset_broker_ops::ProviderObservation {
@@ -1968,7 +1930,7 @@ fn collect_epoll_readiness(
                         .raw();
                     let (is_ready, live, generation) = console_readiness_via_sessiond_with_timeout(
                         session,
-                        waitset_provider_query_timeout_ms(deadline_tick),
+                        waitset_provider_query_timeout_ms(deadline_at),
                     )?;
                     merge_provider_observation(
                         &mut observations,
@@ -2027,7 +1989,7 @@ fn collect_epoll_readiness(
 
     // Every netd-backed interest is answered by one exchange, not one each.
     if !netd_queries.is_empty() {
-        match poll_netd_socket_batch(&netd_queries, waitset_provider_query_timeout_ms(deadline_tick)) {
+        match poll_netd_socket_batch(&netd_queries, waitset_provider_query_timeout_ms(deadline_at)) {
             Ok(outcomes) => {
                 for (slot, ((token, _), outcome)) in
                     netd_slots.iter().zip(netd_queries.iter().zip(outcomes))
@@ -2077,7 +2039,7 @@ fn collect_epoll_readiness(
             .chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX)
             .zip(vfs_keyed_queries.chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX))
         {
-            match poll_vfs_keyed_batch(query_chunk, deadline_tick) {
+            match poll_vfs_keyed_batch(query_chunk, deadline_at) {
                 Ok((outcomes, generation)) => {
                     for ((slot, &(_, _, remote_id)), revents) in
                         slot_chunk.iter().zip(query_chunk.iter()).zip(outcomes)
@@ -2226,14 +2188,17 @@ mod audit_tests {
     }
 
     #[test]
-    fn deadline_tick_helpers_avoid_zero_bias_and_u64_overflow() {
-        assert_eq!(deadline_tick_from_nanos_at(0, 100, 1000), 100);
-        assert_eq!(deadline_tick_from_nanos_at(1, 100, 1000), 101);
-        assert_eq!(deadline_tick_from_ms_at(0, 100, 1000), 100);
-        assert_eq!(deadline_tick_from_ms_at(u64::MAX, 100, 1000), u64::MAX);
+    fn deadline_helpers_avoid_zero_bias_and_u64_overflow() {
+        let now = Deadline::at_monotonic_nanos(100);
+        assert_eq!(deadline_from_nanos_at(0, now), now);
+        assert_eq!(deadline_from_nanos_at(1, now), Deadline::at_monotonic_nanos(101));
         assert_eq!(
-            deadline_tick_from_ms_at(1_000_000_000_000, 0, 100_000),
-            100_000_000_000_000
+            deadline_from_nanos_at(u128::from(u64::MAX) * 1_000, now),
+            Deadline::at_monotonic_nanos(u64::MAX)
+        );
+        assert_eq!(
+            deadline_from_nanos_at(1_000_000_000_000 * 1_000_000, now),
+            Deadline::at_monotonic_nanos(1_000_000_000_000_000_100)
         );
     }
 
@@ -2252,11 +2217,13 @@ mod audit_tests {
 
     #[test]
     fn remaining_timeval_saturates_above_i64_max() {
-        let huge = remaining_timeval_from_ticks(u64::MAX, 1);
-        assert_eq!(huge.tv_sec, i64::MAX);
-        assert_eq!(huge.tv_usec, 999_999);
+        // The largest instant a deadline can hold still fits a timeval, so the
+        // saturating arm below it is only a guard against a wider future type.
+        let huge = remaining_timeval_from_nanos(u64::MAX);
+        assert_eq!(huge.tv_sec, 18_446_744_073);
+        assert_eq!(huge.tv_usec, 709_551);
 
-        let exact = remaining_timeval_from_ticks(1500, 1000);
+        let exact = remaining_timeval_from_nanos(1_500_000_000);
         assert_eq!(exact.tv_sec, 1);
         assert_eq!(exact.tv_usec, 500_000);
     }

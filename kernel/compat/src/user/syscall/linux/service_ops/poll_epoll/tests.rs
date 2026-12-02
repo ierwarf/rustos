@@ -4,7 +4,7 @@ use super::{
     console_ready_events, decode_select_queries, encode_select_results,
     epoll_ctl_requires_live_provider_epoch, linux_abi, multitask,
     note_poll_observation, provider_revoke_events, require_completed_provider_scan,
-    sanitize_wait_signal_mask, waitset_provider_query_timeout_ms_from_ticks,
+    sanitize_wait_signal_mask, waitset_provider_query_timeout_ms_from_remaining,
     SELECT_POLLIN_EVENTS, SELECT_POLLOUT_EVENTS, SELECT_POLLEX_EVENTS,
 };
 use alloc::vec::Vec;
@@ -72,22 +72,11 @@ fn temporary_wait_mask_cannot_block_kill_or_stop() {
 
 #[test]
 fn provider_query_timeout_never_exceeds_the_wait_deadline_or_service_cap() {
-    assert_eq!(
-        waitset_provider_query_timeout_ms_from_ticks(10, 10, 1000),
-        1
-    );
-    assert_eq!(
-        waitset_provider_query_timeout_ms_from_ticks(10, 15, 1000),
-        5
-    );
-    assert_eq!(
-        waitset_provider_query_timeout_ms_from_ticks(10, 100, 1000),
-        16
-    );
-    assert_eq!(
-        waitset_provider_query_timeout_ms_from_ticks(10, 11, 100),
-        10
-    );
+    assert_eq!(waitset_provider_query_timeout_ms_from_remaining(0), 1);
+    assert_eq!(waitset_provider_query_timeout_ms_from_remaining(1), 1);
+    assert_eq!(waitset_provider_query_timeout_ms_from_remaining(5_000_000), 5);
+    assert_eq!(waitset_provider_query_timeout_ms_from_remaining(5_000_001), 6);
+    assert_eq!(waitset_provider_query_timeout_ms_from_remaining(90_000_000), 16);
 }
 
 #[test]
@@ -165,11 +154,11 @@ fn epoll_wait_reuse_disarms_previous_deadline_after_wake() {
     }
 
     let task_id = 0xfeed_u64;
-    let first_deadline = 100_u64;
-    let second_deadline = 200_u64;
+    let first_deadline = crate::arch::rtc::Deadline::at_monotonic_nanos(100);
+    let second_deadline = crate::arch::rtc::Deadline::at_monotonic_nanos(200);
     let disarm: fn(u64) -> bool = crate::arch::rtc::disarm_sleep_waiter;
     let _cleanup = DeadlineCleanup { task_id, disarm };
-    assert!(crate::arch::rtc::arm_sleep_waiter_until_tick(
+    assert!(crate::arch::rtc::arm_sleep_waiter_until(
         task_id,
         first_deadline
     ));
@@ -179,7 +168,7 @@ fn epoll_wait_reuse_disarms_previous_deadline_after_wake() {
     acknowledge_epoll_wait_block(task_id);
     assert!(!(disarm)(task_id), "post-commit timer owner leaked");
 
-    assert!(crate::arch::rtc::arm_sleep_waiter_until_tick(
+    assert!(crate::arch::rtc::arm_sleep_waiter_until(
         task_id,
         second_deadline
     ));

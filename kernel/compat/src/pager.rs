@@ -17,6 +17,10 @@ use x86_64::{PhysAddr, VirtAddr, structures::paging::PageTableFlags};
 
 static FIRST_ANONYMOUS_FAULT_COMPLETED: AtomicBool = AtomicBool::new(false);
 static COMPLETED_ANONYMOUS_FAULTS: AtomicU64 = AtomicU64::new(0);
+static LAST_CENSUS_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
+static CENSUS_QUIET_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Quiet census calls between forced emissions (one call per 256 refill passes).
+const CENSUS_QUIET_STRIDE: u64 = 64;
 static REJECTED_ANONYMOUS_FAULT_GRANTS: AtomicU64 = AtomicU64::new(0);
 static REJECTED_ANONYMOUS_FAULT_MAPS: AtomicU64 = AtomicU64::new(0);
 /// Pages populated around a fault rather than by a fault of their own.
@@ -921,6 +925,23 @@ pub fn record_anonymous_fault_census() {
     let refused = REJECTED_ANONYMOUS_FAULT_MAPS.load(Ordering::Relaxed);
     let reserve_misses = RING0_FAULTS_WITHOUT_FRAME.load(Ordering::Relaxed);
     let run_pages = POPULATED_RUN_PAGES.load(Ordering::Relaxed);
+    // An unchanged fault path says nothing new, and every debugcon byte is a
+    // VM exit (~40-100 us each under KVM): the seven rows below were ~9 KB/s on
+    // an idle system. Emit when a counter moved, and otherwise only every
+    // CENSUS_QUIET_STRIDE-th call so "never entered" stays distinguishable.
+    let fingerprint = completed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(contended.rotate_left(13))
+        .wrapping_add(refused.rotate_left(27))
+        .wrapping_add(reserve_misses.rotate_left(41))
+        .wrapping_add(run_pages.rotate_left(7))
+        .wrapping_add(LAZY_TABLES_PUBLISHED.load(Ordering::Relaxed).rotate_left(19));
+    let quiet_calls = CENSUS_QUIET_CALLS.fetch_add(1, Ordering::Relaxed);
+    if LAST_CENSUS_FINGERPRINT.swap(fingerprint, Ordering::Relaxed) == fingerprint
+        && !quiet_calls.is_multiple_of(CENSUS_QUIET_STRIDE)
+    {
+        return;
+    }
     nucleus_core::debug::record_milestone(
         nucleus_core::debug::LogCategory::Compat,
         "pager-anon-census-served",

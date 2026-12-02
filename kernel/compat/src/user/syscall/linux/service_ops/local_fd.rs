@@ -32,6 +32,7 @@ use super::super::broker_ops::waitset_broker_ops::{
     wake_local_fd_object,
 };
 use super::*;
+use crate::arch::rtc::Deadline;
 use rustos_user_abi::syscall::WAITSET_PROVIDER_KERNEL;
 
 const LINUX_ENFILE: i64 = 23;
@@ -204,14 +205,14 @@ fn raise_sigpipe() {
 }
 
 /// Sleeps until `token`'s generation moves past `generation`, a signal
-/// arrives, `deadline_tick` elapses, or the object closes. `Ok(())` means
+/// arrives, `deadline_at` elapses, or the object closes. `Ok(())` means
 /// "retry the operation".
 pub(super) fn wait_for_local_generation(
     token: u64,
     generation: u64,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
 ) -> Result<(), i64> {
-    if deadline_tick.is_some_and(|d| crate::arch::rtc::ticks() >= d) {
+    if deadline_at.is_some_and(|d| d.reached()) {
         return Err(LINUX_EAGAIN);
     }
     let Some(task_id) = multitask::current_task_id() else {
@@ -259,13 +260,13 @@ pub(super) fn wait_for_local_generation(
         multitask::cond_resched();
         return Ok(());
     }
-    if let Some(deadline) = deadline_tick {
-        if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline) {
+    if let Some(deadline) = deadline_at {
+        if !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline) {
             remove_waitset_waiters(task_id);
             let _ = multitask::cancel_block_current_task();
             return Err(LINUX_EAGAIN);
         }
-        if crate::arch::rtc::ticks() >= deadline {
+        if deadline.reached() {
             remove_waitset_waiters(task_id);
             crate::arch::rtc::disarm_sleep_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
@@ -274,7 +275,7 @@ pub(super) fn wait_for_local_generation(
     }
     let committed = multitask::commit_block_current_task_and_yield();
     remove_waitset_waiters(task_id);
-    if deadline_tick.is_some() {
+    if deadline_at.is_some() {
         crate::arch::rtc::disarm_sleep_waiter(task_id);
     }
     if committed.is_none() {
@@ -283,7 +284,7 @@ pub(super) fn wait_for_local_generation(
     if current_wait_interrupted() {
         return Err(LINUX_EINTR);
     }
-    if deadline_tick.is_some_and(|d| crate::arch::rtc::ticks() >= d) {
+    if deadline_at.is_some_and(|d| d.reached()) {
         return Err(LINUX_EAGAIN);
     }
     Ok(())
@@ -292,12 +293,12 @@ pub(super) fn wait_for_local_generation(
 /// Handles a `WouldBlock { generation }` response for a local fd operation:
 /// fails immediately with `EAGAIN` if `nonblocking` or `EINTR` if interrupted
 /// by a deliverable signal, otherwise waits for `generation` to advance or
-/// `deadline_tick` to elapse.
+/// `deadline_at` to elapse.
 pub(super) fn wait_local_wouldblock(
     token: u64,
     generation: u64,
     nonblocking: bool,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
 ) -> Result<(), i64> {
     if nonblocking {
         return Err(LINUX_EAGAIN);
@@ -305,7 +306,7 @@ pub(super) fn wait_local_wouldblock(
     if current_wait_interrupted() {
         return Err(LINUX_EINTR);
     }
-    wait_for_local_generation(token, generation, deadline_tick)
+    wait_for_local_generation(token, generation, deadline_at)
 }
 
 // ---- creation -------------------------------------------------------------
@@ -846,8 +847,8 @@ fn timerfd_read(timerfd: &TimerFdHandle, user_ptr: u64, user_len: u64) -> u64 {
             if timerfd.nonblocking() {
                 return Err(LINUX_EAGAIN);
             }
-            let deadline_tick = deadline_ns.map(super::poll_epoll::monotonic_deadline_tick_from_ns);
-            match wait_for_local_generation(timerfd.token_id(), generation, deadline_tick) {
+            let deadline_at = deadline_ns.map(super::poll_epoll::monotonic_deadline_from_ns);
+            match wait_for_local_generation(timerfd.token_id(), generation, deadline_at) {
                 Ok(()) | Err(LINUX_EAGAIN) => {}
                 Err(errno) => return Err(errno),
             }

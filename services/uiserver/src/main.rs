@@ -638,16 +638,10 @@ fn run() -> Result<(), i32> {
     // lets clients render in parallel with that present while preventing an
     // unpaced callback loop when the display is backpressured.
     let mut wayland_frame_permit = true;
-    let mut loop_count = 0_u64;
     let mut total_loop_count = 0_u64;
     let mut frames_rendered_window = 0_u64;
     let mut cursor_moves_window = 0_u64;
     let mut input_events_window = 0_u64;
-    let mut pointer_motion_events_window = 0_u64;
-    let mut pointer_position_events_window = 0_u64;
-    let mut wayland_motion_calls_window = 0_u64;
-    let mut input_backlog_window = 0_u64;
-    let mut processed_input_events_total = 0_u64;
     let mut last_input_processed_at: Option<Instant> = None;
     // Armed by the first input-bearing iteration since the last present,
     // disarmed by the present that carries it. See the arming site.
@@ -660,7 +654,6 @@ fn run() -> Result<(), i32> {
 
     sys::debug_line("uiserver: main loop entered");
     'main_loop: loop {
-        loop_count = loop_count.saturating_add(1);
         total_loop_count = total_loop_count.saturating_add(1);
         watchdog.begin_loop(total_loop_count);
         // A required dependency that spent its owned budget (or whose worker
@@ -759,18 +752,7 @@ fn run() -> Result<(), i32> {
                 state.cursor_x, state.cursor_y,
             );
         }
-        processed_input_events_total =
-            processed_input_events_total.saturating_add(input.input_events);
         input_events_window = input_events_window.saturating_add(input.input_events);
-        pointer_motion_events_window =
-            pointer_motion_events_window.saturating_add(input.pointer_motion_events);
-        pointer_position_events_window =
-            pointer_position_events_window.saturating_add(input.pointer_position_events);
-        wayland_motion_calls_window =
-            wayland_motion_calls_window.saturating_add(input.wayland_motion_calls);
-        if input.backlog_remaining {
-            input_backlog_window = input_backlog_window.saturating_add(1);
-        }
         let input_caused_visual_work = should_arm_input_to_submit(
             !input.visual_update.is_empty(),
             cursor_before_input != (state.cursor_x, state.cursor_y),
@@ -1091,11 +1073,6 @@ fn run() -> Result<(), i32> {
                 .duration_since(loop_summary_started)
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
-            let input_reader = input_events.snapshot();
-            let console_command = state.console_command_snapshot();
-            let input_pending_reader = input_reader
-                .delivered_events
-                .saturating_sub(processed_input_events_total);
             let input_drops_window = input_reader
                 .queue_drops
                 .saturating_sub(input_drops_summary_baseline);
@@ -1105,41 +1082,25 @@ fn run() -> Result<(), i32> {
             let input_errors_window = input_reader
                 .errors
                 .saturating_sub(input_errors_summary_baseline);
-            heartbeat_line(&format!(
-                "uiserver: update tick elapsed_ms={} loops={} total_loops={} frames={} cursor_moves={} cursor={},{} presented_cursor={},{} pending_update={} pending_full={} pending_rects={} drawable_full={} drawable_rects={} backlog={} backlog_loops={} input_loop_events={} pointer_motion={} pointer_position={} wayland_motion_calls={} input_pending={} input_gap_ms={} input_wait_active={} input_wait_ms={} input_waits={}/{} input_read_active={} input_read_ms={} input_last_age_ms={} input_reads={}/{} input_raw_events={} input_events={} input_drops={} input_slow={} input_errors={} input_drops_window={} input_slow_window={} input_errors_window={} background_thread_demotions={} console_cmd_pending={} console_cmd_accepted={} console_cmd_completed={} console_cmd_rejected={} console_cmd_slow={} console_cmd_errors={} console_cmd_active={} console_cmd_active_ms={} console_windows={} wayland_windows={} focused_session={} focused_wayland={:?}",
+            // Keep the liveness and input/FPS acceptance fields. Detailed
+            // first-frame, render and input timings are opt-in via profile.rs.
+            heartbeat_line(&format!(concat!(
+                "uiserver: update tick elapsed_ms={} frames={} cursor_moves={} cursor={},{} ",
+                "presented_cursor={},{} backlog={} input_loop_events={} input_gap_ms={} ",
+                "input_last_age_ms={} input_drops={} input_slow={} input_errors={} ",
+                "input_drops_window={} input_slow_window={} input_errors_window={} ",
+                "background_thread_demotions={}"),
                 heartbeat_elapsed_ms,
-                loop_count,
-                total_loop_count,
                 frames_rendered_window,
                 cursor_moves_window,
                 state.cursor_x,
                 state.cursor_y,
                 presented_cursor_x,
                 presented_cursor_y,
-                !pending_update.is_empty(),
-                pending_update.needs_full_redraw,
-                pending_update.partial_rects().len(),
-                drawable_update.needs_full_redraw,
-                drawable_update.partial_rects().len(),
                 input.backlog_remaining,
-                input_backlog_window,
                 input_events_window,
-                pointer_motion_events_window,
-                pointer_position_events_window,
-                wayland_motion_calls_window,
-                input_pending_reader,
                 max_input_gap_ms_window,
-                input_reader.wait_active,
-                input_reader.wait_elapsed_ms,
-                input_reader.completed_waits,
-                input_reader.wait_attempts,
-                input_reader.read_active,
-                input_reader.read_elapsed_ms,
                 input_reader.last_delivery_age_ms,
-                input_reader.completed_reads,
-                input_reader.read_attempts,
-                input_reader.raw_events,
-                input_reader.delivered_events,
                 input_reader.queue_drops,
                 input_reader.slow_reads,
                 input_reader.errors,
@@ -1147,29 +1108,26 @@ fn run() -> Result<(), i32> {
                 input_slow_window,
                 input_errors_window,
                 background_thread_demotion_count(),
-                console_command.pending,
-                console_command.accepted,
-                console_command.completed,
-                console_command.rejected,
-                console_command.slow_commands,
-                console_command.errors,
-                console_command.active,
-                console_command.active_elapsed_ms,
-                state.console_windows.len(),
-                state.wayland_windows.len(),
-                state.focused_session_handle,
-                state.focused_wayland_surface_id,
             ));
+            if profile::enabled() {
+                let cmd = state.console_command_snapshot();
+                diag_line(format!(concat!(
+                    "uiserver profile console: pending={} accepted={} completed={} rejected={} ",
+                    "slow={} errors={} active={} active_ms={}"),
+                    cmd.pending, cmd.accepted, cmd.completed, cmd.rejected,
+                    cmd.slow_commands, cmd.errors, cmd.active, cmd.active_elapsed_ms,
+                ));
+                diag_line(format!(
+                    "uiserver profile reader: wait_active={} wait_ms={} waits={}/{}",
+                    input_reader.wait_active, input_reader.wait_elapsed_ms,
+                    input_reader.completed_waits, input_reader.wait_attempts,
+                ));
+            }
             next_loop_summary = summary_now + UI_HEARTBEAT_INTERVAL;
             loop_summary_started = summary_now;
-            loop_count = 0;
             frames_rendered_window = 0;
             cursor_moves_window = 0;
             input_events_window = 0;
-            pointer_motion_events_window = 0;
-            pointer_position_events_window = 0;
-            wayland_motion_calls_window = 0;
-            input_backlog_window = 0;
             max_input_gap_ms_window = 0;
             input_drops_summary_baseline = input_reader.queue_drops;
             input_slow_summary_baseline = input_reader.slow_reads;

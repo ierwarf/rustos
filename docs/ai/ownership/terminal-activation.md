@@ -175,9 +175,9 @@ arbitration and joint CPU/MM/terminal refinement remain required before deletion
 Production `Scheduler` now has no data fields (`size_of::<Scheduler>() == 0`
 is compiler-checked). Native catalog fixtures remain isolated. AP idle CPU
 placement derives from the admitted runqueue idle tag and fixed boot slot;
-slot 0's idle tag marks completed bootstrap work, not an AP CPU mapping. Tick
-configuration lives in `boot_execution`, published before boot admission and
-preserving the raw zero PIT encoding independently of task weights.
+slot 0's idle tag marks completed bootstrap work, not an AP CPU mapping. The
+quantum is a fixed `arch::timer::QUANTUM_NANOS`; no boot tick configuration is
+published and task weights are independent of it.
 
 `runtime_profile/owner` owns CPU-local counter cells and exact-UID per-slot
 migration history under scalar Class56 leaves. IRQ exclusion precedes local CPU

@@ -66,7 +66,6 @@ pub(crate) struct InputProcessingResult {
     pub(crate) input_events: u64,
     pub(crate) pointer_motion_events: u64,
     pub(crate) pointer_position_events: u64,
-    pub(crate) wayland_motion_calls: u64,
 }
 
 const MAX_PARTIAL_RECTS: usize = 32;

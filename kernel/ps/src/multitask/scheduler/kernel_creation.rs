@@ -77,7 +77,7 @@ pub(super) fn ready_floor(cpu: usize, system: Option<bool>) -> u64 {
 pub(super) fn publish_reserved(
     ticket: stack_resources::admission::Ticket,
     entry: fn(u64),
-    pit: u16,
+    weight_code: u16,
     cs: u64,
     ss: u64,
     flags: u64,
@@ -95,7 +95,7 @@ pub(super) fn publish_reserved(
     );
     assert_ne!(root, 0, "kernel creator lacks physical root namespace");
     let (kernel_base, kernel_top) = stack_resources::stack_bounds(slot);
-    let weight = task_weight::weight_from_pit_divisor(pit);
+    let weight = task_weight::weight_from_code(weight_code);
     let rsp = execution_image::reserved_kernel_entry(&ticket, cs, ss, flags, rip, 0);
     let view = PublishedFrameView {
         user_mode_task: false,
@@ -223,7 +223,7 @@ pub(super) fn commit_image(
 pub(in crate::multitask) fn allocate(
     entry: fn(u64),
     id: u64,
-    pit: u16,
+    weight_code: u16,
     cs: u64,
     ss: u64,
     flags: u64,
@@ -240,7 +240,7 @@ pub(in crate::multitask) fn allocate(
     let slot = publish_reserved(
         ticket,
         entry,
-        pit,
+        weight_code,
         cs,
         ss,
         flags,
@@ -267,7 +267,7 @@ impl super::super::Thread {
             let ss = SS::get_reg().0 as u64;
             let flags = super::super::initial_task_rflags().bits();
             let rip = super::super::kernel_task_entry_trampoline_addr();
-            let slot = allocate(self.entry, self.id, self.pit_divisor, cs, ss, flags, rip)
+            let slot = allocate(self.entry, self.id, self.weight_code, cs, ss, flags, rip)
                 .expect("No free task slot");
             self.slot.set(Some(slot));
         });

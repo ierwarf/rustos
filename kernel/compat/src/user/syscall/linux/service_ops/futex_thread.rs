@@ -15,6 +15,7 @@
 //!   address-only waiter identity, or removal before wake ownership settles.
 //! - **Evidence:** `futex-wait-lifecycle`.
 use super::*;
+use crate::arch::rtc::Deadline;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use x86_64::VirtAddr;
 
@@ -776,14 +777,14 @@ fn futex_wait(
     bitset: u32,
     op: u64,
 ) -> Result<u64, i64> {
-    let deadline_tick = futex_wait_deadline_tick(op, timeout_ptr)?;
+    let deadline_at = futex_wait_deadline(op, timeout_ptr)?;
     let (task_id, address_space_root, retained) = current_futex_binding()?;
     loop {
         while !multitask::arm_block_current_task() {
             if multitask::current_task_id() != Some(task_id) {
                 return Err(LINUX_ENOSYS);
             }
-            if deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) {
+            if deadline_at.is_some_and(|deadline| deadline.reached()) {
                 return Err(LINUX_ETIMEDOUT);
             }
             multitask::cond_resched();
@@ -821,18 +822,18 @@ fn futex_wait(
             if current_wait_interrupted() {
                 return Err(LINUX_EINTR);
             }
-            if deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) {
+            if deadline_at.is_some_and(|deadline| deadline.reached()) {
                 return Err(LINUX_ETIMEDOUT);
             }
             continue;
         }
-        if deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline) {
+        if deadline_at.is_some_and(|deadline| deadline.reached()) {
             clear_futex_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
             return Err(LINUX_ETIMEDOUT);
         }
-        if let Some(deadline) = deadline_tick
-            && !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline)
+        if let Some(deadline) = deadline_at
+            && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
         {
             clear_futex_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
@@ -859,7 +860,7 @@ fn futex_wait(
     // in the resumed kernel path indistinguishable from a completed wait.
     let still_waiting = take_futex_waiter(task_id);
     let timed_out = still_waiting
-        && deadline_tick.is_some_and(|deadline| crate::arch::rtc::ticks() >= deadline);
+        && deadline_at.is_some_and(|deadline| deadline.reached());
     crate::arch::rtc::disarm_sleep_waiter(task_id);
     let interrupted = !timed_out && still_waiting && current_wait_interrupted();
     if timed_out {
@@ -878,7 +879,7 @@ fn futex_wait(
     }
 }
 
-fn futex_wait_deadline_tick(op: u64, timeout_ptr: u64) -> Result<Option<u64>, i64> {
+fn futex_wait_deadline(op: u64, timeout_ptr: u64) -> Result<Option<Deadline>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
@@ -886,20 +887,18 @@ fn futex_wait_deadline_tick(op: u64, timeout_ptr: u64) -> Result<Option<u64>, i6
         .map_err(user_pointer_error_to_linux_errno)?;
     validate_futex_timespec(timeout)?;
 
-    let now_tick = crate::arch::rtc::ticks();
-    let ticks_per_second = crate::arch::rtc::ticks_per_second().max(1);
-    let timeout_ticks = if op & linux_abi::FUTEX_CMD_MASK == linux_abi::FUTEX_WAIT_BITSET {
+    let timeout_nanos = if op & linux_abi::FUTEX_CMD_MASK == linux_abi::FUTEX_WAIT_BITSET {
         let clock_id = if op & linux_abi::FUTEX_CLOCK_REALTIME != 0 {
             linux_abi::CLOCK_REALTIME
         } else {
             linux_abi::CLOCK_MONOTONIC
         };
         let now = process_time::current_clock_timespec_substrate(clock_id);
-        timespec_delta_ticks(timeout, now, ticks_per_second)
+        timespec_delta_nanos(timeout, now)
     } else {
-        timespec_duration_ticks(timeout, ticks_per_second)
+        timespec_duration_nanos(timeout)
     };
-    Ok(Some(now_tick.saturating_add(timeout_ticks)))
+    Ok(Some(Deadline::after_nanos(timeout_nanos)))
 }
 
 fn validate_futex_timespec(timespec: LinuxTimespecWire) -> Result<(), i64> {
@@ -909,22 +908,14 @@ fn validate_futex_timespec(timespec: LinuxTimespecWire) -> Result<(), i64> {
     Ok(())
 }
 
-fn timespec_duration_ticks(timespec: LinuxTimespecWire, ticks_per_second: u64) -> u64 {
+fn timespec_duration_nanos(timespec: LinuxTimespecWire) -> u64 {
     let nanos = (timespec.tv_sec as u128)
         .saturating_mul(1_000_000_000)
         .saturating_add(timespec.tv_nsec as u128);
-    nanos
-        .saturating_mul(ticks_per_second as u128)
-        .saturating_add(999_999_999)
-        .saturating_div(1_000_000_000)
-        .min(u64::MAX as u128) as u64
+    nanos.min(u64::MAX as u128) as u64
 }
 
-fn timespec_delta_ticks(
-    deadline: LinuxTimespecWire,
-    now: LinuxTimespecWire,
-    ticks_per_second: u64,
-) -> u64 {
+fn timespec_delta_nanos(deadline: LinuxTimespecWire, now: LinuxTimespecWire) -> u64 {
     if deadline.tv_sec < now.tv_sec
         || deadline.tv_sec == now.tv_sec && deadline.tv_nsec <= now.tv_nsec
     {
@@ -937,13 +928,10 @@ fn timespec_delta_ticks(
         seconds = seconds.saturating_sub(1);
         deadline.tv_nsec + 1_000_000_000 - now.tv_nsec
     };
-    timespec_duration_ticks(
-        LinuxTimespecWire {
-            tv_sec: seconds,
-            tv_nsec: nanos,
-        },
-        ticks_per_second,
-    )
+    timespec_duration_nanos(LinuxTimespecWire {
+        tv_sec: seconds,
+        tv_nsec: nanos,
+    })
 }
 
 /// `val` is a C `int`. Linux's `futex_wake` stops after `++ret >= nr_wake` and

@@ -29,6 +29,7 @@ mod job_policy_ops;
 mod lifecycle_broker_ops;
 #[path = "net_broker_ops.rs"]
 mod net_broker_ops;
+pub(super) use net_broker_ops::packet_error_to_linux_errno;
 #[path = "waitset_broker_ops.rs"]
 pub(crate) mod waitset_broker_ops;
 

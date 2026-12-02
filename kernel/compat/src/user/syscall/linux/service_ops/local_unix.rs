@@ -42,6 +42,7 @@ use super::vfs_meta::{
     write_sockaddr_payload_with_mode, write_sockopt_payload,
 };
 use super::*;
+use crate::arch::rtc::Deadline;
 
 const LINUX_ENFILE: i64 = 23;
 const LINUX_ENOBUFS: i64 = 105;
@@ -136,18 +137,12 @@ fn raise_sigpipe() {
     }
 }
 
-fn deadline_tick_from_us(timeout_us: Option<u64>) -> Option<u64> {
+fn deadline_from_us(timeout_us: Option<u64>) -> Option<Deadline> {
     let us = timeout_us?;
     if us == 0 {
         return None;
     }
-    let ticks_per_sec = crate::arch::rtc::ticks_per_second().max(1) as u128;
-    let ticks = ((us as u128)
-        .saturating_mul(ticks_per_sec)
-        .saturating_add(999_999))
-        / 1_000_000;
-    let delta = u64::try_from(ticks).unwrap_or(u64::MAX).max(1);
-    Some(crate::arch::rtc::ticks().saturating_add(delta))
+    Some(Deadline::after_nanos(us.saturating_mul(1_000)))
 }
 
 // ---- Address parsing / encoding & vfsd helpers ----------------------------
@@ -501,7 +496,7 @@ pub(in crate::user::syscall::linux) fn try_accept4(
         }
         let child_nonblock = flags & linux_abi::SOCK_NONBLOCK != 0;
         let child_cloexec = flags & linux_abi::SOCK_CLOEXEC != 0;
-        let deadline = deadline_tick_from_us(sock.0.rcvtimeo_us());
+        let deadline = deadline_from_us(sock.0.rcvtimeo_us());
         loop {
             match sock.0.try_accept(child_nonblock) {
                 Ok((accepted, peer_addr, wake)) => {
@@ -555,7 +550,7 @@ pub(in crate::user::syscall::linux) fn try_connect(
         // the listener accepts, a signal, SO_SNDTIMEO (EAGAIN) or listener
         // close (ECONNREFUSED); O_NONBLOCK gets EAGAIN. Each attempt is
         // all-or-nothing, so a retry never holds a Job charge while asleep.
-        let deadline = deadline_tick_from_us(sock.0.sndtimeo_us());
+        let deadline = deadline_from_us(sock.0.sndtimeo_us());
         loop {
             match sock.0.connect(&key, current_credentials()) {
                 Ok(wake) => {
@@ -1093,7 +1088,7 @@ fn send_core_bytes(
 ) -> Result<usize, i64> {
     let nonblocking = sock.nonblocking() || flags & linux_abi::MSG_DONTWAIT != 0;
     let nosignal = flags & linux_abi::MSG_NOSIGNAL != 0;
-    let deadline = deadline_tick_from_us(sock.sndtimeo_us());
+    let deadline = deadline_from_us(sock.sndtimeo_us());
     let mut rights = PassedHandlesGuard(rights);
     let mut sent = 0_usize;
 
@@ -1167,7 +1162,7 @@ fn recv_core(
 ) -> Result<kernel_ps::api::UnixReceivedMessage, i64> {
     let nonblocking = sock.nonblocking() || flags & linux_abi::MSG_DONTWAIT != 0;
     let peek = flags & linux_abi::MSG_PEEK != 0;
-    let deadline = deadline_tick_from_us(sock.rcvtimeo_us());
+    let deadline = deadline_from_us(sock.rcvtimeo_us());
     loop {
         match sock.try_recv(max_len, peek) {
             Ok(msg) => {

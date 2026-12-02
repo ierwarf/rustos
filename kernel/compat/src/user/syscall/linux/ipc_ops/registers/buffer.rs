@@ -95,6 +95,10 @@ mod tests {
             ),
             (
                 SYS_RUSTOS_IPC_REGISTER_RECV,
+                SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED,
+            ),
+            (
+                SYS_RUSTOS_IPC_REGISTER_RECV,
                 SYS_RUSTOS_IPC_RECV_WITH_HANDLES,
             ),
             (

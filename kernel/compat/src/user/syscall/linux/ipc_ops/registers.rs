@@ -19,12 +19,20 @@ pub(super) enum ReceiveDestination<'a> {
         reply_cap_ptr: u64,
         sender_pid_ptr: u64,
         sender_tid_ptr: u64,
+        net_wait: Option<&'a kernel_io_manager::api::network::EndpointNetWait>,
     },
     Registers(&'a mut SyscallFrame),
     UserWithHandles(super::handle_receive::ReceiveOutputs<'a>),
 }
 
 impl ReceiveDestination<'_> {
+    pub(super) fn net_wait(&self) -> Option<&kernel_io_manager::api::network::EndpointNetWait> {
+        match self {
+            Self::User { net_wait, .. } => *net_wait,
+            _ => None,
+        }
+    }
+
     pub(super) fn handle_capacity(&self) -> usize {
         match self {
             Self::UserWithHandles(outputs) => outputs.handles.capacity,
@@ -58,6 +66,7 @@ impl ReceiveDestination<'_> {
                 reply_cap_ptr,
                 sender_pid_ptr,
                 sender_tid_ptr,
+                ..
             } => write_fast_endpoint_request_with_sender(
                 received,
                 retained_mm,
@@ -92,6 +101,7 @@ impl ReceiveDestination<'_> {
                 reply_cap_ptr,
                 sender_pid_ptr,
                 sender_tid_ptr,
+                ..
             } => {
                 let (cap, pid, tid) = (
                     reply.raw().to_ne_bytes(),
@@ -185,7 +195,7 @@ fn call(
     let (task_id, identity) = entry_or_current(entry)?;
     let service = authorize_ipc_call_for_process(raw, identity.process_id())?;
     let endpoint = KernelEndpointHandle::from_raw(raw);
-    let deadline = service_reply_deadline_tick_for_authorized_service(
+    let deadline = service_reply_deadline_for_authorized_service(
         service, request, SERVICE_IPC_TIMEOUT_MS,
     );
     let _ = charge_phase(IpcCallPhase::FastAuthority, auth_mark);
@@ -273,7 +283,7 @@ fn complete_parked_call(frame: &mut SyscallFrame, record: &crate::user::syscall:
         Ok(None) => collect_inline_reply::<IPC_REGISTER_BYTES>(
             reply,
             task_id,
-            record.deadline_tick,
+            record.deadline_at,
             IPC_REGISTER_BYTES,
             take_mark,
             transport,
@@ -463,7 +473,7 @@ mod tests {
     fn direct_blocks_describe_themselves_before_they_can_abandon_their_frames() {
         let source = include_str!("../ipc_ops.rs");
         let call = source
-            .find("park_register_call(frame, endpoint.raw(), reply.raw(), deadline_tick);")
+            .find("park_register_call(frame, endpoint.raw(), reply.raw(), deadline_at);")
             .expect("call park record");
         let commit = source
             .find("multitask::commit_fast_ipc_call_handoff_direct(")

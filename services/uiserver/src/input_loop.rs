@@ -633,7 +633,6 @@ pub(crate) fn process_pending_input(
     let mut pointer_motion_events = 0_u64;
     let mut pointer_position_events = 0_u64;
     let mut other_events = 0_u64;
-    let mut wayland_motion_calls = 0_u64;
     let max_x = state.display.width.saturating_sub(1);
     let max_y = state.display.height.saturating_sub(1);
     let mut pending_pointer = PendingPointerPosition::new(state.cursor_x, state.cursor_y);
@@ -670,27 +669,18 @@ pub(crate) fn process_pending_input(
             }
         }
 
-        if flush_pending_pointer(
+        flush_pending_pointer(
             state,
             wayland.as_deref_mut(),
             &mut pending_pointer,
             &mut visual_update,
-        )? {
-            wayland_motion_calls = wayland_motion_calls.saturating_add(1);
-        }
+        )?;
 
         let redraw = state.handle_input_event(&event, wayland.as_deref_mut())?;
         visual_update.absorb(redraw);
     }
 
-    if flush_pending_pointer(
-        state,
-        wayland,
-        &mut pending_pointer,
-        &mut visual_update,
-    )? {
-        wayland_motion_calls = wayland_motion_calls.saturating_add(1);
-    }
+    flush_pending_pointer(state, wayland, &mut pending_pointer, &mut visual_update)?;
 
     let cursor_moved = state.cursor_x != previous_cursor_x || state.cursor_y != previous_cursor_y;
     profile::record_input_loop(
@@ -709,7 +699,6 @@ pub(crate) fn process_pending_input(
         input_events,
         pointer_motion_events,
         pointer_position_events,
-        wayland_motion_calls,
     })
 }
 
@@ -718,14 +707,11 @@ fn flush_pending_pointer(
     wayland: Option<&mut WaylandCompositor>,
     pending_pointer: &mut PendingPointerPosition,
     visual_update: &mut VisualUpdate,
-) -> Result<bool, i32> {
-    let Some(event) = pending_pointer.take_event() else {
-        return Ok(false);
-    };
-
-    let redraw = state.handle_input_event(&event, wayland)?;
-    visual_update.absorb(redraw);
-    Ok(true)
+) -> Result<(), i32> {
+    if let Some(event) = pending_pointer.take_event() {
+        visual_update.absorb(state.handle_input_event(&event, wayland)?);
+    }
+    Ok(())
 }
 
 fn clamp_pointer_coordinate(value: i64, max: u32) -> u32 {

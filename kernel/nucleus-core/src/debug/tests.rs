@@ -77,6 +77,18 @@ fn high_frequency_ipc_timeout_milestones_stay_off_debugcon() {
 }
 
 #[test]
+fn bulky_success_diagnostics_do_not_reach_default_debugcon() {
+    for name in ["ipc-fast-reply-wake-deferred", "ipc-terminal-wake-not-waiting",
+        "pager-anon-census-supply", "pager-fault-around-pages", "library-bind-mismatch"]
+    {
+        let class = milestone_output_class(name);
+        assert!(!class.admits_debugcon(true, false), "{name}");
+        assert!(class.admits_debugcon(true, true), "{name}");
+    }
+    assert!(milestone_output_class("pager-user-anon-fault-refused").admits_debugcon(false, false));
+}
+
+#[test]
 fn ap_startup_detail_uses_opt_in_boot_trace_without_changing_acceptance() {
     for name in [
         "smp-init-assert-begin",

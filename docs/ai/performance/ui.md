@@ -39,7 +39,11 @@
   `reap_us=5,003,496`; after removal, the same app replaced PID 58 and exited
   zero while the concurrent launch turn's largest observed reap was 85,270 us.
 
-- Default KVM-smoke runs keep coarse `uiserver: update tick` logs only.
+- Default KVM-smoke runs keep compact `uiserver: update tick` records: the
+  elapsed window, frame and input counts, cursor synchronization, backlog,
+  input errors and scheduler demotions needed by the acceptance parsers.
+  Per-command, per-read and per-loop diagnostics are not repeated on the
+  ordinary debugcon heartbeat.
 - Generic and typed slow-IPC diagnostics each emit at most one representative
   sample per second. Typed terminal failures have a separate one-per-second
   lane, so an earlier slow success cannot hide the failing call. A rate-limited

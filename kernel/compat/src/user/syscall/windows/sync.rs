@@ -5,6 +5,7 @@
 //! `wake_user_task`) and per-process / named NT sync objects.
 
 use alloc::string::String;
+use crate::arch::rtc::Deadline;
 use alloc::vec::Vec;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::windows::{
@@ -78,32 +79,26 @@ fn normalize_sync_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-pub(super) fn deadline_from_nt_timeout(timeout_ptr: u64) -> Result<Option<(u64, bool)>, u64> {
+pub(super) fn deadline_from_nt_timeout(timeout_ptr: u64) -> Result<Option<(Deadline, bool)>, u64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
     let raw_100ns = usermem::read_current_user_struct::<i64>(timeout_ptr)
         .map_err(|_| STATUS_INVALID_PARAMETER)?;
     if raw_100ns == 0 {
-        return Ok(Some((crate::arch::rtc::ticks(), true)));
+        return Ok(Some((Deadline::now(), true)));
     }
     let delta_100ns: u64 = if raw_100ns < 0 {
         raw_100ns.unsigned_abs()
     } else {
         let now_ft = current_filetime_100ns();
         if raw_100ns <= now_ft {
-            return Ok(Some((crate::arch::rtc::ticks(), true)));
+            return Ok(Some((Deadline::now(), true)));
         }
         (raw_100ns - now_ft) as u64
     };
-    let tps = crate::arch::rtc::ticks_per_second().max(1);
-    let wait_ticks = ((delta_100ns as u128)
-        .saturating_mul(tps as u128)
-        .saturating_add(9_999_999)
-        / 10_000_000)
-        .min(u64::MAX as u128) as u64;
-    let now_tick = crate::arch::rtc::ticks();
-    Ok(Some((now_tick.saturating_add(wait_ticks.max(1)), false)))
+    let wait_nanos = delta_100ns.saturating_mul(100);
+    Ok(Some((Deadline::after_nanos(wait_nanos), false)))
 }
 
 fn wake_tasks(tids: &[u64]) {
@@ -397,7 +392,7 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
                 return STATUS_INVALID_PARAMETER;
             }
             if let Some((tick, _)) = deadline
-                && crate::arch::rtc::ticks() >= tick
+                && tick.reached()
             {
                 return STATUS_TIMEOUT;
             }
@@ -429,12 +424,12 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
         }
 
         if let Some((tick, _)) = deadline {
-            if crate::arch::rtc::ticks() >= tick {
+            if tick.reached() {
                 clear_sync_waiter(cur_tid);
                 let _ = multitask::cancel_block_current_task();
                 return STATUS_TIMEOUT;
             }
-            if !crate::arch::rtc::arm_sleep_waiter_until_tick(cur_tid, tick) {
+            if !crate::arch::rtc::arm_sleep_waiter_until(cur_tid, tick) {
                 clear_sync_waiter(cur_tid);
                 let _ = multitask::cancel_block_current_task();
                 return STATUS_NO_MEMORY;
@@ -450,7 +445,7 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
             return STATUS_INVALID_PARAMETER;
         }
         if let Some((tick, _)) = deadline
-            && crate::arch::rtc::ticks() >= tick
+            && tick.reached()
         {
             // One final check in case the object became signaled just as the deadline fired.
             let final_check = multitask::with_current_user_process_state_mut(|_, _, st| {
@@ -569,7 +564,7 @@ pub(super) fn nt_wait_for_alert_by_thread_id(_addr: u64, timeout_ptr: u64) -> u6
         }
         while !multitask::arm_block_current_task() {
             if let Some((tick, _)) = deadline
-                && crate::arch::rtc::ticks() >= tick
+                && tick.reached()
             {
                 return STATUS_TIMEOUT;
             }
@@ -591,12 +586,12 @@ pub(super) fn nt_wait_for_alert_by_thread_id(_addr: u64, timeout_ptr: u64) -> u6
             return STATUS_NO_MEMORY;
         }
         if let Some((tick, _)) = deadline {
-            if crate::arch::rtc::ticks() >= tick {
+            if tick.reached() {
                 clear_sync_waiter(cur_tid);
                 let _ = multitask::cancel_block_current_task();
                 return STATUS_TIMEOUT;
             }
-            if !crate::arch::rtc::arm_sleep_waiter_until_tick(cur_tid, tick) {
+            if !crate::arch::rtc::arm_sleep_waiter_until(cur_tid, tick) {
                 clear_sync_waiter(cur_tid);
                 let _ = multitask::cancel_block_current_task();
                 return STATUS_NO_MEMORY;
@@ -614,7 +609,7 @@ pub(super) fn nt_wait_for_alert_by_thread_id(_addr: u64, timeout_ptr: u64) -> u6
             return STATUS_ALERTED;
         }
         if let Some((tick, _)) = deadline
-            && crate::arch::rtc::ticks() >= tick
+            && tick.reached()
         {
             return STATUS_TIMEOUT;
         }
@@ -661,7 +656,7 @@ pub(super) fn nt_keyed_event_op(key: u64, timeout_ptr: u64, is_release: bool) ->
 
     while !multitask::arm_block_current_task() {
         if let Some((tick, _)) = deadline
-            && crate::arch::rtc::ticks() >= tick
+            && tick.reached()
         {
             return STATUS_TIMEOUT;
         }
@@ -696,7 +691,7 @@ pub(super) fn nt_keyed_event_op(key: u64, timeout_ptr: u64, is_release: bool) ->
         return STATUS_NO_MEMORY;
     }
     if let Some((tick, _)) = deadline {
-        if !crate::arch::rtc::arm_sleep_waiter_until_tick(cur_tid, tick) {
+        if !crate::arch::rtc::arm_sleep_waiter_until(cur_tid, tick) {
             clear_sync_waiter(cur_tid);
             let _ = multitask::cancel_block_current_task();
             return STATUS_NO_MEMORY;
@@ -720,7 +715,7 @@ pub(super) fn nt_keyed_event_op(key: u64, timeout_ptr: u64, is_release: bool) ->
         crate::arch::rtc::disarm_sleep_waiter(cur_tid);
     }
     if still_waiting
-        && deadline.is_some_and(|(tick, _)| crate::arch::rtc::ticks() >= tick)
+        && deadline.is_some_and(|(tick, _)| tick.reached())
     {
         return STATUS_TIMEOUT;
     }

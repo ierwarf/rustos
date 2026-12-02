@@ -440,7 +440,7 @@ path = "kernel/ps/src/multitask/scheduler/dispatcher.rs"
 tokens = ["smp::idle_slot_for_cpu(cpu)", "dispatch_claim::claim_fallback(turn, idle, class_sequence)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/dispatcher.rs"
-tokens = ["SchedulerDispatch::new(receipt.token.saved_rsp, boot_execution::tick_divisor(), previous, next)"]
+tokens = ["SchedulerDispatch::new(receipt.token.saved_rsp, previous, next)"]
 
 [[forbidden_patterns]]
 scope = "kernel/ps/src/multitask/scheduler/runtime_profile/owner.rs"

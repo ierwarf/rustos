@@ -8,13 +8,26 @@ pub(in crate::multitask) const MIN_LOAD_WEIGHT: u32 = 32;
 pub(in crate::multitask) const MAX_LOAD_WEIGHT: u32 = 1_000_000;
 pub(in crate::multitask) const SYSTEM_CLASS_WEIGHT_FLAG: u32 = 1 << 31;
 pub(in crate::multitask) const LOAD_WEIGHT_MASK: u32 = !SYSTEM_CLASS_WEIGHT_FLAG;
-pub(in crate::multitask) const INTERACTIVE_PIT_DIVISOR_FLAG: u16 = 1 << 15;
+pub(in crate::multitask) const INTERACTIVE_WEIGHT_CODE_FLAG: u16 = 1 << 15;
 
-/// Pure PIT encoding to load-weight conversion; not scheduling admission.
-pub(super) fn weight_from_pit_divisor(divisor: u16) -> u32 {
-    let interactive = divisor & INTERACTIVE_PIT_DIVISOR_FLAG != 0;
-    let raw_divisor = divisor & !INTERACTIVE_PIT_DIVISOR_FLAG;
-    let scaled = (raw_divisor.max(1) as u32).saturating_mul(8);
+/// Weight codes count 1/1_193_182 s of requested weight. The unit is kept (it
+/// was a timer divisor once) so every task's load weight, and each baseline
+/// derived from one, is unchanged; nothing programs hardware with it.
+const WEIGHT_CODE_HZ: u64 = 1_193_182;
+const WEIGHT_CODE_MAX: u64 = u16::MAX as u64 >> 1;
+
+/// The weight code of `micros` of requested weight, or `None` when it does not
+/// fit the code's 15 value bits. The interactive flag is not applied here.
+pub(in crate::multitask) fn weight_code_from_micros(micros: u64) -> Option<u16> {
+    let code = WEIGHT_CODE_HZ.checked_mul(micros)? / 1_000_000;
+    (1..=WEIGHT_CODE_MAX).contains(&code).then_some(code as u16)
+}
+
+/// Pure weight-code to load-weight conversion; not scheduling admission.
+pub(super) fn weight_from_code(code: u16) -> u32 {
+    let interactive = code & INTERACTIVE_WEIGHT_CODE_FLAG != 0;
+    let raw = code & !INTERACTIVE_WEIGHT_CODE_FLAG;
+    let scaled = (raw.max(1) as u32).saturating_mul(8);
     let load = scaled.clamp(MIN_LOAD_WEIGHT, MAX_LOAD_WEIGHT);
     load | if interactive {
         SYSTEM_CLASS_WEIGHT_FLAG

@@ -25,7 +25,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAGIC "RSDVMNT1"
+#define MAGIC "RSDVMNT2"
+#define VERSION 2U
 #define HEADER_BYTES 4096U
 #define SLOT_COUNT 64U
 #define SLOT_BYTES 2048U
@@ -43,12 +44,21 @@
 #define RX_TAIL 52U
 #define TX_WAIT_ARMED 64U
 #define RX_WAIT_ARMED 68U
+#define TX_SPACE_ARMED 72U
 #define TX_RING HEADER_BYTES
 #define RX_RING (HEADER_BYTES + SLOT_COUNT * SLOT_BYTES)
 /* Timeout recovers a lost notification and retries transient TX backpressure. */
 #define RELAY_WATCHDOG_MS 20
 #define TX_RETRY_MS 1
 #define ACTIVE_POLL_TURNS 16U
+/* A TCP flow through the user-mode network backend is paced by this relay's
+ * round trip: the peer window is fixed (no scaling), so each window waits for
+ * the ACK to cross guest wake, raw send, backend, raw receive and guest wake
+ * again. After any frame moves, keep servicing both directions for this long
+ * instead of sleeping, so a reply that is already on its way is not delayed by
+ * a wake-up. The doorbell stays disarmed meanwhile, which also spares RustOS an
+ * exit per transmit. Idle links never spin. */
+#define ACTIVE_SPIN_NS 500000LL
 
 _Static_assert(USED_BYTES <= APERTURE_BYTES, "network rings exceed BAR2");
 _Static_assert((FLAGS % _Alignof(uint32_t)) == 0U, "flags must be atomic aligned");
@@ -58,6 +68,7 @@ _Static_assert((RX_HEAD % _Alignof(uint32_t)) == 0U, "rx head must be atomic ali
 _Static_assert((RX_TAIL % _Alignof(uint32_t)) == 0U, "rx tail must be atomic aligned");
 _Static_assert((TX_WAIT_ARMED % _Alignof(uint32_t)) == 0U, "tx wait must be atomic aligned");
 _Static_assert((RX_WAIT_ARMED % _Alignof(uint32_t)) == 0U, "rx wait must be atomic aligned");
+_Static_assert((TX_SPACE_ARMED % _Alignof(uint32_t)) == 0U, "tx space wait must be atomic aligned");
 
 struct shared_net { int fd; volatile uint8_t *base; size_t bytes; uint32_t tx_tail; uint32_t rx_head; int last_tx_errno; int doorbell; };
 struct raw_endpoint { int fd; struct sockaddr_ll address; };
@@ -81,12 +92,23 @@ static uint32_t le32(const volatile uint8_t *p) { return __atomic_load_n((const 
 static uint64_t le64(const volatile uint8_t *p) { uint64_t v = 0; unsigned int i; for (i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8U * i); return v; }
 static void put32(volatile uint8_t *p, uint32_t v) { __atomic_store_n((volatile uint32_t *)p, v, __ATOMIC_RELEASE); }
 
-/* Publish the producer cursor first, then fence before consuming the arm.
- * Pair with the RustOS consumer's fence. One RX batch needs at most one kick. */
-static int take_rx_wait_arm(volatile uint8_t *base) {
+static int take_rustos_arm(volatile uint8_t *base, unsigned int offset) {
+    volatile uint32_t *arm = (volatile uint32_t *)(base + offset);
+    return __atomic_load_n(arm, __ATOMIC_ACQUIRE) == 1U &&
+           __atomic_exchange_n(arm, 0U, __ATOMIC_ACQ_REL) == 1U;
+}
+
+/* Publish RX head / TX tail first, then fence before looking at the arms.
+ * Pair with the RustOS endpoint's arm/recheck. The same vector carries both
+ * kinds of progress, and two publications need at most one kick. */
+static int notify_rustos_progress(const struct shared_net *net, int rx, int tx_space) {
+    if (!net->doorbell || (!rx && !tx_space)) return 0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    return __atomic_exchange_n((volatile uint32_t *)(base + RX_WAIT_ARMED), 0U,
-                               __ATOMIC_ACQ_REL) == 1U;
+    int wake = rx && take_rustos_arm(net->base, RX_WAIT_ARMED);
+    if (tx_space) wake |= take_rustos_arm(net->base, TX_SPACE_ARMED);
+    if (!wake) return 0;
+    int32_t kick = 1;
+    return write(net->fd, &kick, sizeof(kick)) == sizeof(kick) ? 0 : -1;
 }
 
 static unsigned int arm_tx_wait(const struct shared_net *net) {
@@ -139,7 +161,7 @@ static int find_uio(char *name, size_t name_capacity) {
 
 static int header_is_valid(const volatile uint8_t *base) {
     uint32_t flags = le32(base + FLAGS), tx_head = le32(base + TX_HEAD), tx_tail = le32(base + TX_TAIL), rx_head = le32(base + RX_HEAD), rx_tail = le32(base + RX_TAIL);
-    return memcmp((const void *)base, MAGIC, 8) == 0 && le32(base + 8) == 1U && le32(base + 12) == HEADER_BYTES && le64(base + 16) == APERTURE_BYTES && le32(base + 24) == SLOT_COUNT && le32(base + 28) == SLOT_BYTES && le32(base + 32) == MTU && (flags & FLAG_READY) != 0 && (flags & ~KNOWN_FLAGS) == 0 && le64(base + 56) != 0 && tx_head - tx_tail <= SLOT_COUNT && rx_head - rx_tail <= SLOT_COUNT;
+    return memcmp((const void *)base, MAGIC, 8) == 0 && le32(base + 8) == VERSION && le32(base + 12) == HEADER_BYTES && le64(base + 16) == APERTURE_BYTES && le32(base + 24) == SLOT_COUNT && le32(base + 28) == SLOT_BYTES && le32(base + 32) == MTU && (flags & FLAG_READY) != 0 && (flags & ~KNOWN_FLAGS) == 0 && le64(base + 56) != 0 && tx_head - tx_tail <= SLOT_COUNT && rx_head - rx_tail <= SLOT_COUNT;
 }
 
 static int open_shared(struct shared_net *net) {
@@ -303,6 +325,30 @@ static void drain_rx(const struct raw_endpoint *raw, struct shared_net *net) {
     }
 }
 
+static int64_t monotonic_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+}
+
+/* Services TX and RX without sleeping until ACTIVE_SPIN_NS passes with no
+ * frame moving in either direction. Returns -1 on a kick failure. */
+static int spin_while_active(struct shared_net *net, const struct raw_endpoint *raw) {
+    int64_t deadline = monotonic_ns() + ACTIVE_SPIN_NS;
+    while (monotonic_ns() < deadline) {
+        uint32_t tx_before = net->tx_tail, rx_before = net->rx_head;
+        drain_tx(raw, net);
+        drain_rx(raw, net);
+        if (notify_rustos_progress(net, net->rx_head != rx_before, net->tx_tail != tx_before) < 0)
+            return -1;
+        if (net->tx_tail != tx_before || net->rx_head != rx_before)
+            deadline = monotonic_ns() + ACTIVE_SPIN_NS;
+        else
+            __builtin_ia32_pause();
+    }
+    return 0;
+}
+
 static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
     int logged_irq = 0;
     unsigned int warm_turns = 0;
@@ -310,11 +356,16 @@ static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
     for (;;) {
         uint32_t previous_tx = net->tx_tail;
         drain_tx(raw, net);
+        if (notify_rustos_progress(net, 0, net->tx_tail != previous_tx) < 0)
+            return -1;
         /* With a doorbell both directions are event driven: a timed warm window
          * only delays a TX publication by up to TX_RETRY_MS. Polling-only
          * attachments have no other signal and keep it. */
         if (!net->doorbell && (net->tx_tail != previous_tx || net->rx_head != last_rx))
             warm_turns = ACTIVE_POLL_TURNS;
+        if (net->doorbell && (net->tx_tail != previous_tx || net->rx_head != last_rx)
+            && spin_while_active(net, raw) < 0)
+            return -1;
         last_rx = net->rx_head;
         int timeout = TX_RETRY_MS;
         if (warm_turns != 0) {
@@ -348,10 +399,8 @@ static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
         if (p[0].revents & POLLIN) {
             uint32_t before = net->rx_head;
             drain_rx(raw, net);
-            if (net->doorbell && before != net->rx_head && take_rx_wait_arm(net->base)) {
-                int32_t kick = 1;
-                if (write(net->fd, &kick, sizeof(kick)) != sizeof(kick)) return -1;
-            }
+            if (notify_rustos_progress(net, before != net->rx_head, 0) < 0)
+                return -1;
         }
     }
 }

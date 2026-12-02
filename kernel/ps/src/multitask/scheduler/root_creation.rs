@@ -222,7 +222,7 @@ pub(in crate::multitask) fn allocate(
     input: Input,
     bootstrap: UserTaskBootstrap,
     parent: Option<u64>,
-    pit: u16,
+    weight_code: u16,
     cs: u64,
     ss: u64,
     flags: u64,
@@ -254,7 +254,7 @@ pub(in crate::multitask) fn allocate(
         input,
         bootstrap,
         parent,
-        pit,
+        weight_code,
         cs,
         ss,
         flags,
@@ -298,7 +298,7 @@ fn construct(
     input: Input,
     bootstrap: UserTaskBootstrap,
     parent: Option<u64>,
-    pit: u16,
+    weight_code: u16,
     cs: u64,
     ss: u64,
     flags: u64,
@@ -319,7 +319,7 @@ fn construct(
         input,
         bootstrap,
         parent,
-        pit,
+        weight_code,
         cs,
         ss,
         flags,
@@ -340,7 +340,7 @@ fn construct_with_ticket(
     input: Input,
     mut bootstrap: UserTaskBootstrap,
     parent: Option<u64>,
-    pit: u16,
+    weight_code: u16,
     cs: u64,
     ss: u64,
     flags: u64,
@@ -420,7 +420,7 @@ fn construct_with_ticket(
                 scheduling,
                 address_space_root,
                 rsp,
-                pit,
+                weight_code,
                 vruntime,
                 suspended,
                 eligible_cpus,
@@ -470,7 +470,7 @@ fn construct_with_ticket(
         scheduling,
         phys,
         rsp,
-        pit,
+        weight_code,
         vruntime,
         suspended,
         eligible_cpus,
@@ -491,7 +491,7 @@ fn publish(
     scheduling: scheduling_context::SchedulingContext,
     phys: u64,
     rsp: usize,
-    pit: u16,
+    weight_code: u16,
     vruntime: u64,
     suspended: bool,
     eligible_cpus: impl FnOnce(usize) -> u64,
@@ -503,7 +503,7 @@ fn publish(
     // The exact Reserved writer's returned fixed ABI RSP was retained through
     // pinned PID publication; no pointer is recomputed from unowned metadata.
     let (kernel_base, kernel_top) = stack_resources::stack_bounds(slot);
-    let weight = task_weight::weight_from_pit_divisor(pit);
+    let weight = task_weight::weight_from_code(weight_code);
     root.begin_commit();
     let context = TaskContext {
         scheduling_context: scheduling,

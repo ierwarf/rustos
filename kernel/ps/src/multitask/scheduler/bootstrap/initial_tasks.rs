@@ -65,7 +65,7 @@ impl InitialCpu<'_> {
 
 /// Initial image starts only from true empty resources, not teardown/reset of a
 /// previous lifetime. This check precedes all global owner initialization.
-pub(super) fn initialize_owners(image: &InitialCpu<'_>, pit: u16) {
+pub(super) fn initialize_owners(image: &InitialCpu<'_>) {
     image.assert_effects();
     assert_eq!(image.cpu(), 0);
     stack_resources::assert_boot_vacant();
@@ -79,13 +79,12 @@ pub(super) fn initialize_owners(image: &InitialCpu<'_>, pit: u16) {
     super::super::donation_ledger::reset();
     super::super::runtime_profile::owner::reset_before_boot();
     super::super::pending_reply::reset();
-    super::super::boot_execution::publish_tick(pit);
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn root(
     image: &InitialCpu<'_>,
-    pit: u16,
+    weight_code: u16,
     entry: fn(u64),
     cs: u64,
     ss: u64,
@@ -113,7 +112,7 @@ pub(super) fn root(
     let backing = image.commit_kernel(
         ticket,
         entry,
-        task_weight::weight_from_pit_divisor(pit),
+        task_weight::weight_from_code(weight_code),
         crate::memory::paging::kernel_root_phys().as_u64(),
         rsp,
         view,

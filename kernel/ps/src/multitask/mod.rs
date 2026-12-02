@@ -184,16 +184,15 @@ pub use self::spawn::{
     spawn_user_thread_suspended, start, start_secondary_cpu,
 };
 
-// A one-millisecond periodic preemption edge spent a material fraction of a
-// vCPU re-entering the scheduler even when the local runqueue had no competing
-// task.  Four milliseconds keeps the worst-case fair-class dispatch latency
-// well inside a 60 Hz frame while cutting periodic scheduler entries by 75%.
-// Explicit wakeups, IPC handoffs, and remote mailbox notifications still use
-// immediate software/IPI safe points and are not delayed by this quantum.
-const MAIN_THREAD_SLICE_MICROS: u64 = 4_000;
+// The scheduler quantum lives with the clockevent (`arch::timer::QUANTUM_NANOS`,
+// four milliseconds: a one-millisecond edge spent a material fraction of a vCPU
+// re-entering the scheduler with no competing task, and four keeps worst-case
+// fair-class dispatch latency well inside a 60 Hz frame). Explicit wakeups, IPC
+// handoffs, and remote mailbox notifications use immediate software/IPI safe
+// points and are not delayed by it. The root thread's *weight* is independent.
+const MAIN_THREAD_WEIGHT_MICROS: u64 = 4_000;
 const MIN_THREAD_WEIGHT_MICROS: u64 = 1;
 const MAX_THREAD_WEIGHT_MICROS: u64 = 10_000;
-const INTERACTIVE_PIT_DIVISOR_FLAG: u16 = 1 << 15;
 pub const DEFAULT_USER_TASK_WEIGHT_MICROS: u64 = 100;
 const USER_TASK_EXEC_PATH_CAPACITY: usize = 192;
 
@@ -496,7 +495,7 @@ impl UserTaskBootstrap {
 pub struct Thread {
     entry: fn(u64),
     id: u64,
-    pit_divisor: u16,
+    weight_code: u16,
     slot: Cell<Option<usize>>,
 }
 
@@ -505,7 +504,7 @@ impl Thread {
         Self {
             entry: kernel_fn_in_higher_half(entry),
             id: allocate_task_id().expect("kernel task identity exhausted"),
-            pit_divisor: checked_thread_pit_divisor(weight_micros)
+            weight_code: checked_thread_weight_code(weight_micros)
                 .expect("kernel thread weight must satisfy scheduler limits"),
             slot: Cell::new(None),
         }
@@ -515,18 +514,18 @@ impl Thread {
 #[cfg(test)]
 mod identity_tests;
 
-fn checked_thread_pit_divisor(weight_micros: u64) -> Result<u16, SpawnTaskError> {
+fn checked_thread_weight_code(weight_micros: u64) -> Result<u16, SpawnTaskError> {
     if !thread_weight_is_valid(weight_micros) {
         return Err(SpawnTaskError::InvalidWeightMicros);
     }
 
     let value = weight_micros & rustos_user_abi::syscall::TASK_WEIGHT_VALUE_MASK;
-    let divisor = crate::arch::pit::divisor_from_micros(value);
+    let code = scheduler::weight_code_from_micros(value).ok_or(SpawnTaskError::InvalidWeightMicros)?;
     Ok(
         if weight_micros & rustos_user_abi::syscall::TASK_WEIGHT_INTERACTIVE_FLAG != 0 {
-            divisor | INTERACTIVE_PIT_DIVISOR_FLAG
+            code | scheduler::INTERACTIVE_WEIGHT_CODE_FLAG
         } else {
-            divisor
+            code
         },
     )
 }

@@ -1,8 +1,6 @@
 //! loom and shuttle tests of lane_r3 (see `lane!` in lib.rs).
 //!
-//! `lane_r3_concurrency!` bodies run under loom and shuttle; `lane_r3_sc!`
-//! bodies depend on the SeqCst total order (store-buffering) and run under
-//! shuttle only, because loom 0.7 treats SeqCst as acquire/release.
+//! All bodies run under Loom and Shuttle.
 
 macro_rules! lane_r3_concurrency {
     ($name:ident, $tool:ident, $src:ident, $run:path) => {
@@ -165,31 +163,28 @@ macro_rules! lane_r3_concurrency {
                 });
             }
 
-            /// Two contexts due at the same instant: the pass runs exactly once
-            /// (the stale-deadline re-check under the gate), never concurrently.
+            /// Two inline fallbacks due at the same instant: the pass runs
+            /// once (stale-deadline recheck) and never concurrently. A dedicated
+            /// thread wake is intentionally forced, not a cadenced claimant.
             #[test]
             fn pressure_gate_runs_a_due_pass_exactly_once() {
                 $run(|| {
                     let gate = Arc::new(PressureGate::new());
                     let runs = Arc::new(AtomicUsize::new(0));
                     let inside = Arc::new(AtomicUsize::new(0));
-                    let step = |gate: &PressureGate, runs: &AtomicUsize, inside: &AtomicUsize, thread_side: bool| {
+                    let step = |gate: &PressureGate, runs: &AtomicUsize, inside: &AtomicUsize| {
                         let pass = || {
                             assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0, "two passes at once");
                             runs.fetch_add(1, Ordering::SeqCst);
                             inside.fetch_sub(1, Ordering::SeqCst);
                         };
-                        if thread_side {
-                            gate.thread_step(100, 50, pass);
-                        } else {
-                            gate.inline_tick(100, 50, pass);
-                        }
+                        gate.inline_tick(100, 50, pass);
                     };
                     let other = {
                         let (gate, runs, inside) = (gate.clone(), runs.clone(), inside.clone());
-                        thread::spawn(move || step(&gate, &runs, &inside, true))
+                        thread::spawn(move || step(&gate, &runs, &inside))
                     };
-                    step(&gate, &runs, &inside, false);
+                    step(&gate, &runs, &inside);
                     other.join().unwrap();
                     assert_eq!(runs.load(Ordering::SeqCst), 1, "a due pass ran twice or never");
                 });
@@ -225,46 +220,40 @@ macro_rules! lane_r3_concurrency {
     };
 }
 
-macro_rules! lane_r3_sc {
+macro_rules! lane_r3_serialized {
     ($name:ident, $tool:ident, $src:ident, $run:path) => {
         mod $name {
-            use crate::lane_r3::$src::r3_serialized_pass::run_serialized_passes;
-            use $tool::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use crate::lane_r3::$src::r3_serialized_pass::SerializedPass;
+            use $tool::sync::atomic::{AtomicUsize, Ordering};
             use $tool::sync::Arc;
             use $tool::thread;
 
             /// Two callers each commit a state change, then request a pass. Once
             /// both calls returned, some pass started after the *last* commit
             /// (a request is never stranded behind a runner that already left)
-            /// and no two passes overlapped. Under loom the pre-fix
-            /// Acquire/Release version of `serialized_pass.rs` fails this body
-            /// ("commit never seen": the runner's `running = false` store and
-            /// `requested` re-check both read stale values); loom also fails the
-            /// fixed SeqCst version because it models SeqCst as acquire/release,
-            /// so the fixed protocol is checked under shuttle only.
+            /// and no two passes overlapped. The commit uses Relaxed so only
+            /// the production latch can publish it to another caller.
             #[test]
             fn serialized_passes_never_strand_a_request() {
                 $run(|| {
                     struct Shared {
-                        requested: AtomicBool,
-                        running: AtomicBool,
+                        pass: SerializedPass,
                         committed: AtomicUsize,
                         observed: AtomicUsize,
                         inside: AtomicUsize,
                     }
                     let shared = Arc::new(Shared {
-                        requested: AtomicBool::new(false),
-                        running: AtomicBool::new(false),
+                        pass: SerializedPass::new(),
                         committed: AtomicUsize::new(0),
                         observed: AtomicUsize::new(0),
                         inside: AtomicUsize::new(0),
                     });
                     let call = |shared: &Shared| {
                         // The commit a pass must observe: it precedes the call.
-                        shared.committed.fetch_add(1, Ordering::SeqCst);
-                        run_serialized_passes(&shared.requested, &shared.running, || {
+                        shared.committed.fetch_add(1, Ordering::Relaxed);
+                        shared.pass.run(|| {
                             assert_eq!(shared.inside.fetch_add(1, Ordering::SeqCst), 0, "two passes at once");
-                            let seen = shared.committed.load(Ordering::SeqCst);
+                            let seen = shared.committed.load(Ordering::Relaxed);
                             shared.observed.fetch_max(seen, Ordering::SeqCst);
                             shared.inside.fetch_sub(1, Ordering::SeqCst);
                         });
@@ -280,7 +269,7 @@ macro_rules! lane_r3_sc {
                         2,
                         "a returned call's commit was never seen by any pass"
                     );
-                    assert!(!shared.requested.load(Ordering::SeqCst), "a request is left outstanding");
+                    assert!(shared.pass.is_idle(), "a request is left outstanding");
                 });
             }
         }
@@ -289,4 +278,5 @@ macro_rules! lane_r3_sc {
 
 lane_r3_concurrency!(loom_r3, loom, lv, crate::ring3_concurrency::loom_run);
 lane_r3_concurrency!(shuttle_r3, shuttle, sv, crate::ring3_concurrency::shuttle_run);
-lane_r3_sc!(shuttle_r3_sc, shuttle, sv, crate::ring3_concurrency::shuttle_run);
+lane_r3_serialized!(loom_r3_serialized, loom, lv, crate::ring3_concurrency::loom_run);
+lane_r3_serialized!(shuttle_r3_serialized, shuttle, sv, crate::ring3_concurrency::shuttle_run);

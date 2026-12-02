@@ -16,12 +16,12 @@ rule	r3_pressure_gate	protected: [ZERO; PROTECTED_PIDS_MAX],	protected: core::ar
 mirror	r3_path_normalize	services/vfsd/src/lib.rs	pub const ENAMETOOLONG: i32 = 36;
 mirror	r3_path_normalize	services/vfsd/src/lib.rs	const EINVAL: i32 = 22;
 proof	r3-pending-bound	loom+shuttle	r3_serialized_pass	pending_slots_never_exceed_the_limit_and_refund_exactly	racing admissions never exceed the limit and releases refund exactly
-proof	r3-pass-no-stranded-rerun	shuttle	r3_serialized_pass	serialized_passes_never_strand_a_request	a returned call's commit is seen by a later pass and passes never overlap (store-buffering; needs SeqCst, loom cannot model it)
+proof	r3-pass-no-stranded-rerun	loom+shuttle	r3_serialized_pass	serialized_passes_never_strand_a_request	a returned call's commit is seen by a later pass and passes never overlap (single latch)
 proof	r3-alloc-lock-mutex	loom+shuttle	r3_alloc_lock	alloc_lock_is_a_mutex_with_publication_and_no_lost_wake	allocator futex lock: one holder, previous holder's writes visible, no sleeper stranded
 proof	r3-end-table-handoff	loom+shuttle	r3_end_table	end_table_slot_handoff_never_leaks_another_threads_end	a successful claim reads back exactly its own end; a cleared slot is reusable and silent
 proof	r3-budget-race	loom+shuttle	r3_snapshot_budget	snapshot_budget_never_exceeds_its_limit_and_refunds_exactly	racing reservations never exceed the byte limit and every drop refunds exactly
 proof	r3-pressure-seqlock	loom+shuttle	r3_pressure_gate	pressure_gate_seqlock_never_returns_a_torn_snapshot	a reader racing a publish sees one whole publication (pids and realm agree), weak-memory honest
-proof	r3-pressure-run-once	loom+shuttle	r3_pressure_gate	pressure_gate_runs_a_due_pass_exactly_once	two contexts due at one instant run the pass exactly once and never concurrently
+proof	r3-pressure-run-once	loom+shuttle	r3_pressure_gate	pressure_gate_runs_a_due_pass_exactly_once	two cadenced inline fallbacks due at one instant run the pass exactly once and never concurrently
 proof	r3-path-normalize	exhaustive	r3_path_normalize	path_normalization_matches_the_stack_oracle_never_escapes_and_is_idempotent	normalization equals a stack oracle, is clean, cannot climb above root, ignores base for absolute paths, is a fixed point
 proof	r3-path-refusals	exhaustive	r3_path_normalize	path_normalization_refuses_nul_and_backslash_and_cannot_climb_above_root	NUL and backslash are refused wherever they sit; a .. flood stays at root
 proof	r3-path-capacity	exhaustive	r3_path_normalize	path_normalization_capacity_is_exact_on_both_paths	512 bytes accepted and 513 refused on the verbatim and rebuilt paths; long intermediates that normalize short are accepted

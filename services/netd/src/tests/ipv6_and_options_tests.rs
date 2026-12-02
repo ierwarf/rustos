@@ -140,6 +140,8 @@ fn udp_loopback_works_on_both_ipv4_and_ipv6_through_broker_device() {
         netd_message::encode(&mut send4.payload, b"ping4", &[], 0, &dst4.payload[..16]).unwrap()
             as u32;
     assert_eq!(inet_datagram::send_in_state(&mut state, &send4, &mut resp), 0);
+    // Handlers no longer pump the stack; the owner's turn delivers the datagram.
+    state.inet.as_mut().unwrap().poll_budget(16);
 
     let recv4 = NetdIpcRequest {
         op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
@@ -161,6 +163,7 @@ fn udp_loopback_works_on_both_ipv4_and_ipv6_through_broker_device() {
     send6.payload_len =
         netd_message::encode(&mut send6.payload, b"ping6", &[], 0, &dst6).unwrap() as u32;
     assert_eq!(inet_datagram::send_in_state(&mut state, &send6, &mut resp), 0);
+    state.inet.as_mut().unwrap().poll_budget(16);
 
     let recv6 = NetdIpcRequest {
         op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
@@ -225,6 +228,8 @@ fn tcp_bind_listen_accept_and_data_transfer_over_ipv6_loopback() {
         0
     );
     assert_eq!(send_resp.value, 16);
+    // Handlers no longer pump the stack; the owner's turn delivers the segment.
+    state.inet.as_mut().unwrap().poll_budget(16);
 
     let mut recv_resp = NetdIpcResponse::default();
     let recv_req = NetdIpcRequest {

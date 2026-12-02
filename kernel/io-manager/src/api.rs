@@ -291,7 +291,7 @@ pub mod console {
 
 pub mod network {
     pub use crate::network::{PACKET_MTU, PacketError, PacketReceiveMode, PacketTransportStatus};
-    pub use crate::io::dvm_network::DvmTransportPublicationGuard;
+    pub use crate::io::dvm_network::{DvmTransportPublicationGuard, EndpointNetWait, PacketProgress};
 
     /// Acquire in sleepable context before the registry mutation spinlock.
     /// The authorized registrar resets predecessor authority only on commit.
@@ -305,24 +305,31 @@ pub mod network {
         crate::network::transport_status(authorize)
     }
 
-    pub fn transmit_frame(frame: &[u8], authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
-        crate::network::transmit_frame(frame, authorize)
+    pub fn transmit_batch(records: &[u8], frames: usize, authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
+        crate::network::transmit_batch(records, frames, authorize)
     }
 
-    pub fn receive_frame(out: &mut [u8], authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
-        crate::network::receive_frame(out, authorize)
+    pub fn receive_batch(
+        out: &mut [u8],
+        max_frames: usize,
+        authorize: impl FnOnce() -> bool,
+    ) -> Result<(usize, usize), PacketError> {
+        crate::network::receive_batch(out, max_frames, authorize)
     }
 
     pub fn receive_mode(authorize: impl FnOnce() -> bool) -> Result<PacketReceiveMode, PacketError> {
         crate::network::receive_mode(authorize)
     }
 
-    /// Parks until RX progress or a lease change; there is no timer.
-    pub fn wait_receive(authorize: impl Fn() -> bool) -> Result<(), PacketError> {
-        crate::io::dvm_network::wait_receive(authorize)
+    /// Enrol the selected network progress source on this task's IPC receive.
+    pub fn prepare_endpoint_net_wait(
+        progress: PacketProgress,
+        authorize: impl FnOnce() -> bool,
+    ) -> Result<Option<EndpointNetWait>, PacketError> {
+        crate::io::dvm_network::prepare_endpoint_net_wait(progress, authorize)
     }
 
-    /// End a predecessor's RX park without modifying the successor's lease.
+    /// End a predecessor's network park without modifying the successor's lease.
     pub fn notify_owner_revoked() { crate::io::dvm_network::wake_receive_waiter(); }
 
     pub fn grant_dvm_transport_lease(generation: u32, authorize: impl FnOnce() -> bool) -> bool {

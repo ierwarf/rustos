@@ -344,7 +344,7 @@ impl Bootstrap {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::multitask) fn reset_root(
         &mut self,
-        pit: u16,
+        weight_code: u16,
         entry: fn(u64),
         cs: u64,
         ss: u64,
@@ -353,8 +353,8 @@ impl Bootstrap {
     ) {
         let image = self.key.cpu(0, 0).expect("BSP producer unavailable");
         image.begin_effects();
-        initial_tasks::initialize_owners(&image, pit);
-        initial_tasks::root(&image, pit, entry, cs, ss, flags, rip);
+        initial_tasks::initialize_owners(&image);
+        initial_tasks::root(&image, weight_code, entry, cs, ss, flags, rip);
     }
     pub(in crate::multitask) fn initialize_ap(&mut self, index: u8, entry: fn(u64), id: u64) {
         let image = self

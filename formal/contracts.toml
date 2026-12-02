@@ -787,12 +787,6 @@ flows = ["cpu-online-lifecycle", "scheduler-lifecycle", "scheduler-cpu-ownership
 reason = "Per-CPU current-task publication is the unique running-task and cross-CPU lifetime authority."
 
 [[risk_surfaces]]
-path = "kernel/ps/src/multitask/scheduler/boot_execution.rs"
-severity = "high"
-flows = ["scheduler-dispatch", "cpu-online-lifecycle"]
-reason = "Boot tick publication retains the raw PIT encoding independently of task weights and the Scheduler facade."
-
-[[risk_surfaces]]
 path = "kernel/ps/src/multitask/scheduler/runtime_profile.rs"
 severity = "high"
 flows = ["scheduler-dispatch"]
@@ -2412,10 +2406,6 @@ models = [
 [[source_mappings]]
 path = "kernel/ps/src/multitask/scheduler/smp.rs"
 models = ["cold-exec-intent/ColdExecIntent", "cpu-online-lifecycle/CpuOnlineLifecycle", "cross-cpu-task-retirement/CrossCpuTaskRetirement", "scheduler-wakeup/SchedulerWakeup", "smp-reschedule-ipi/SmpRescheduleIpi", "synchronous-ipc-handoff-concurrency/SynchronousIpcHandoffConcurrency", "synchronous-ipc-handoff/SynchronousIpcHandoff"]
-
-[[source_mappings]]
-path = "kernel/ps/src/multitask/scheduler/boot_execution.rs"
-models = ["scheduler-cpu-distribution/SchedulerCpuDistribution", "cpu-online-lifecycle/CpuOnlineLifecycle"]
 
 [[source_mappings]]
 path = "kernel/ps/src/multitask/scheduler/runtime_profile.rs"

@@ -30,8 +30,9 @@ rule	ipc_reply_mirror	    pub(super) fn 	    pub fn
 source	ipc_ingestion_waiter	lane_ipc	0	kani,loom,shuttle	kernel/io-manager/src/input/ingestion_waiter.rs	inputd DVM ingestion wake slot
 source	ipc_doorbell_arm	lane_ipc	0	kani,loom,shuttle	kernel/io-manager/src/io/doorbell_arm.rs	network doorbell arm and producer kick handshake
 rule	ipc_doorbell_arm	pub(super) fn	pub fn
-mirror	ipc_doorbell_arm	kernel/io-manager/src/io/dvm_network.rs	super::doorbell_arm::publish_wait_arm(wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET));
-mirror	ipc_doorbell_arm	driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c	static int take_rx_wait_arm(volatile uint8_t *base) {\n    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+mirror	ipc_doorbell_arm	kernel/io-manager/src/io/dvm_network.rs	super::doorbell_arm::publish_wait_arm(self.armed);
+mirror	ipc_doorbell_arm	kernel/io-manager/src/io/dvm_network.rs	PacketProgress::TransmitSpace => tx_space_available(self.local_cursor, peer, self.slots),
+mirror	ipc_doorbell_arm	driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c	if (!net->doorbell || (!rx && !tx_space)) return 0;\n    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 mirror	ipc_doorbell_arm	driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c	put32(net->base + TX_WAIT_ARMED, 1U);\n    /* Pair with the RustOS producer's fence after publishing its cursor. */\n    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 proof	ipc-slab-last-slot	loom+shuttle	ipc_slab	ipc_slab_last_slot_goes_to_exactly_one_inserter	two inserters racing for the last slot: exactly one wins, the loser gets its value back, the bitmap counts the winner
 proof	ipc-slab-two-inserters	loom+shuttle	ipc_slab	ipc_slab_concurrent_inserters_never_share_a_slot	two inserters over two slots get distinct handles and both values stay visible

@@ -12,21 +12,26 @@ pub(super) struct CallSchedulingAdmission {
 
 /// Read-only transport race discriminator after the original scheduler wake
 /// returned. This never grants funding, a generic wake, or execution custody.
+///
+/// The request advances monotonically while a receiver on another CPU runs:
+/// queued -> taken by a receive (or fast frame taken) -> answered, custody
+/// returned. Each predicate below observes the live objects separately, so
+/// they are evaluated in that same order: a transition that lands between two
+/// predicates is then always seen by a later one. The opposite order loses a
+/// request taken between the "taken" and "queued" reads and cancels it under
+/// its receiver (ENOSPC to the caller; one 4-vCPU boot failed an mmap this way).
 pub(super) fn refused_wake_can_keep_delivered_reply(
     reply: KernelReplyHandle, caller: u64, donation_admitted: bool,
 ) -> bool {
-    kernel_ipc_runtime::api::endpoint_reply_custody_returned(reply, caller)
-        || (donation_admitted
-            && (kernel_ipc_runtime::api::endpoint::received_request_retains_custody(reply, caller)
-                // A fast frame its receiver already took or answered: the
-                // request is executing (or done) under that receiver, and
-                // cancelling it lost a service launch at eight vCPUs.
-                || kernel_ipc_runtime::api::endpoint::fast_request_owned_by_receiver(reply, caller)
-                // Still queued with admitted custody: exactly the state an
-                // enqueue with no parked receiver leaves, served by the next
-                // receive. Cancelling it raced that receive and killed a
-                // service launch at eight vCPUs.
-                || kernel_ipc_runtime::api::endpoint::queued_request_retains_custody(reply, caller)))
+    (donation_admitted
+        // Still queued with admitted custody: exactly the state an enqueue
+        // with no parked receiver leaves, served by the next receive.
+        && (kernel_ipc_runtime::api::endpoint::queued_request_retains_custody(reply, caller)
+            || kernel_ipc_runtime::api::endpoint::received_request_retains_custody(reply, caller)
+            // A fast frame its receiver already took or answered: the request
+            // is executing (or done) under that receiver.
+            || kernel_ipc_runtime::api::endpoint::fast_request_owned_by_receiver(reply, caller)))
+        || kernel_ipc_runtime::api::endpoint_reply_custody_returned(reply, caller)
 }
 
 /// Bounded retries of a cold call handoff refused with `ReceiverMismatch`.

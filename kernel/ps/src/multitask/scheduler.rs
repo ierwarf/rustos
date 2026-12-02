@@ -26,7 +26,6 @@ pub(in crate::multitask) mod activation;
 mod affinity;
 pub(in crate::multitask) mod return_architecture;
 mod block_reason;
-mod boot_execution;
 pub(in crate::multitask) mod bootstrap;
 mod domain_admission;
 pub(in crate::multitask) mod kernel_creation;
@@ -97,8 +96,8 @@ pub(in crate::multitask) use runtime_profile::{
     SchedulerEntryCause, publish_scheduler_runtime_profile,
 };
 pub(super) use task_weight::{
-    LOAD_WEIGHT_MASK, NICE_0_LOAD,
-    SYSTEM_CLASS_WEIGHT_FLAG,
+    INTERACTIVE_WEIGHT_CODE_FLAG, LOAD_WEIGHT_MASK, NICE_0_LOAD, SYSTEM_CLASS_WEIGHT_FLAG,
+    weight_code_from_micros,
 };
 #[cfg(test)]
 pub(super) use task_weight::MIN_LOAD_WEIGHT;
@@ -455,7 +454,6 @@ impl FastIpcReplyHandoffOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SchedulerDispatch {
     pub(super) next_rsp: usize,
-    pub(super) tick_divisor: u16,
     previous_slot: usize,
     next_slot: usize,
 }
@@ -463,13 +461,11 @@ pub(super) struct SchedulerDispatch {
 impl SchedulerDispatch {
     const fn new(
         next_rsp: usize,
-        tick_divisor: u16,
         previous_slot: usize,
         next_slot: usize,
     ) -> Self {
         Self {
             next_rsp,
-            tick_divisor,
             previous_slot,
             next_slot,
         }

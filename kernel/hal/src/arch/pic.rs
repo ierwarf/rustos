@@ -8,7 +8,6 @@ pub const PIC_1_OFFSET: u8 = 0x20;
 pub const PIC_2_OFFSET: u8 = 0x28;
 
 const MAX_IRQ: u8 = 15;
-const CASCADE_IRQ: u8 = 2;
 const ALL_IRQS_MASKED: u8 = u8::MAX;
 const PIC_1_COMMAND_PORT: u16 = 0x20;
 const PIC_2_COMMAND_PORT: u16 = 0xa0;
@@ -26,29 +25,6 @@ pub fn init() {
         let mut pics = PICS.lock();
         pics.initialize();
         pics.write_masks(ALL_IRQS_MASKED, ALL_IRQS_MASKED);
-    });
-}
-
-/// Unmask one legacy PIC line. Only the PIT timer line (IRQ 0) is ever
-/// unmasked; every other line stays masked after `init`.
-pub fn enable_irq(irq: u8) {
-    if irq > MAX_IRQ {
-        panic!("IRQ must be between 0 and 15");
-    }
-
-    interrupts::without_interrupts(|| unsafe {
-        let mut pics = PICS.lock();
-        let [mut mask1, mut mask2] = pics.read_masks();
-
-        if irq < 8 {
-            mask1 &= !(1u8 << irq);
-        } else {
-            mask2 &= !(1u8 << (irq - 8));
-            // Keep cascade line enabled when using slave PIC IRQs.
-            mask1 &= !(1u8 << CASCADE_IRQ);
-        }
-
-        pics.write_masks(mask1, mask2);
     });
 }
 

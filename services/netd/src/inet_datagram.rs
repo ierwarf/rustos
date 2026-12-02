@@ -731,7 +731,6 @@ pub(super) fn send_in_state(
     let Some(stack) = state.inet.as_mut() else {
         return libc::ENODEV;
     };
-    stack.poll_budget(4);
     let result = match transport {
         InetTransport::Udp(h) => stack
             .sockets
@@ -761,8 +760,8 @@ pub(super) fn send_in_state(
     if let Err(e) = result {
         return e;
     }
+    // The datagram leaves on the stack owner's next turn.
     response.value = message.data.len() as u64;
-    stack.poll_budget(16);
     0
 }
 
@@ -834,7 +833,6 @@ pub(super) fn recv_in_state(
     let Some(stack) = inet.as_mut() else {
         return libc::ENODEV;
     };
-    stack.poll_budget(8);
     error_queue::stage_all(stack, inet_sockets);
     let Some(socket) = inet_sockets.get_mut(&request.socket_token) else {
         return libc::EBADF;

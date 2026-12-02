@@ -21,6 +21,7 @@
 //! - **Evidence:** `formal/app-buffer-custody` and the DMA-BUF KVM probe
 //!   (`kvm-smoke --app-dmabuf-probe`).
 use super::*;
+use crate::arch::rtc::Deadline;
 use alloc::vec::Vec;
 use driver_domain_protocol::DvmAppBuffer;
 use kernel_io_manager::api::app_buffer as transport;
@@ -44,7 +45,7 @@ struct Pending {
     /// Original client request, distinct from subsequent provider revoke sequences.
     request_sequence: Option<u64>,
     sequence: u64,
-    deadline: u64,
+    deadline: Deadline,
     reservation: u64,
     fd: u64,
     cancelled: bool,
@@ -119,8 +120,7 @@ fn begin(args: &RustosAppBufferBrokerArgs, owner: u64, epoch: u64) -> Result<u64
         }
     };
     let fd = slots[0];
-    let deadline = crate::arch::rtc::ticks().saturating_add(u64::from(args.timeout_ms)
-        .saturating_mul(crate::arch::rtc::ticks_per_second().max(1)).div_ceil(1000).max(1));
+    let deadline = deadline_after(args.timeout_ms);
     let published = ipc_ops::with_devmgrd_publication(owner, epoch, || transport::begin(&cap, record, false));
     let sequence = match published {
         Some(Ok(sequence)) => sequence,
@@ -156,7 +156,7 @@ fn progress(owner: u64, epoch: u64, requested: Option<u64>, cancel: bool) -> Res
             Err(err) => { state.pending = Some(pending); return Err(terr(err)); }
         }
     }
-    if cancel || owner != pending.owner || epoch != pending.epoch || crate::arch::rtc::ticks() >= pending.deadline {
+    if cancel || owner != pending.owner || epoch != pending.epoch || pending.deadline.reached() {
         if !pending.cancelled { cancel_slot(&pending); }
         pending.cancelled = true;
     }
@@ -189,7 +189,7 @@ fn progress(owner: u64, epoch: u64, requested: Option<u64>, cancel: bool) -> Res
             // Commit only after the timely response take, while exact service
             // publication is still live. Capacity was prepared before locking.
             let committed = ipc_ops::with_devmgrd_publication(owner, epoch, || {
-                if crate::arch::rtc::ticks() >= pending.deadline { return false; }
+                if pending.deadline.reached() { return false; }
                 multitask::with_process_state_by_generation_mut(
                     pending.owner, pending.process_generation, pending.mm_generation, |process| {
                         process.handles_mut().commit_reserved_device_buffer(pending.reservation, pending.fd, cap)
@@ -250,7 +250,7 @@ fn reap(owner: u64, epoch: u64) -> Result<u64, i64> {
     let active = state.active.swap_remove(index);
     match transport::begin(&active.capability, active.record, true) {
         Ok(sequence) => {
-            state.pending = Some(Pending { active, owner, process_generation: 1, mm_generation: 1, epoch, request_sequence: None, sequence, deadline: u64::MAX,
+            state.pending = Some(Pending { active, owner, process_generation: 1, mm_generation: 1, epoch, request_sequence: None, sequence, deadline: Deadline::at_monotonic_nanos(u64::MAX),
                 reservation: 0, fd: 0, cancelled: true, retiring: true });
             // Report EAGAIN so callers keep polling until the retirement is
             // acknowledged and scrubbed back into the free pool.
@@ -264,18 +264,18 @@ fn reap(owner: u64, epoch: u64) -> Result<u64, i64> {
 struct Wake { mailbox: bool, teardown: bool }
 
 /// Shared check-arm-recheck park. `ready` returns `(done, limit)`: `limit` is
-/// the tick at which the caller must look again (already folded with
+/// the instant at which the caller must look again (already folded with
 /// `deadline`), or `None` for no clock. Never takes a response or advances
 /// custody; `ready` is re-run after every registration.
 fn park_until(
-    deadline: Option<u64>,
+    deadline: Option<Deadline>,
     wake: Wake,
-    ready: impl Fn() -> Result<(bool, Option<u64>), i64>,
+    ready: impl Fn() -> Result<(bool, Option<Deadline>), i64>,
 ) -> Result<u64, i64> {
     loop {
         let (done, _) = ready()?;
         if done {
-            if deadline.is_some_and(|d| crate::arch::rtc::ticks() >= d) { return Err(LINUX_ETIMEDOUT); }
+            if deadline.is_some_and(|d| d.reached()) { return Err(LINUX_ETIMEDOUT); }
             return Ok(0);
         }
         let task = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
@@ -304,7 +304,7 @@ fn park_until(
             }
         };
         if let Some(until) = sleep_until {
-            if !crate::arch::rtc::arm_sleep_waiter_until_tick(task, until) {
+            if !crate::arch::rtc::arm_sleep_waiter_until(task, until) {
                 disarm();
                 let _ = multitask::cancel_block_current_task();
                 return Err(LINUX_EBUSY);
@@ -317,9 +317,8 @@ fn park_until(
     }
 }
 
-fn deadline_after(timeout_ms: u32) -> u64 {
-    let ticks = crate::arch::rtc::ticks_per_second().max(1);
-    crate::arch::rtc::ticks().saturating_add(u64::from(timeout_ms).saturating_mul(ticks).div_ceil(1000).max(1))
+fn deadline_after(timeout_ms: u32) -> Deadline {
+    Deadline::after_millis(u64::from(timeout_ms))
 }
 
 fn no_geometry(args: &RustosAppBufferBrokerArgs) -> bool {
@@ -341,7 +340,7 @@ fn wait(owner: u64, epoch: u64, args: &RustosAppBufferBrokerArgs) -> Result<u64,
             return Err(LINUX_ESTALE);
         }
         let limit = if p.cancelled { deadline } else { deadline.min(p.deadline) };
-        if p.sequence == 0 || crate::arch::rtc::ticks() >= limit { return Ok((true, Some(limit))); }
+        if p.sequence == 0 || limit.reached() { return Ok((true, Some(limit))); }
         Ok((!transport::pending(p.sequence).map_err(terr)?, Some(limit)))
     })
 }
@@ -362,7 +361,7 @@ fn wait_retire(owner: u64, epoch: u64, args: &RustosAppBufferBrokerArgs) -> Resu
         let state = STATE.lock();
         let Some(p) = state.pending.as_ref() else { return Ok((true, Some(deadline))); };
         let limit = if p.cancelled { deadline } else { deadline.min(p.deadline) };
-        if p.owner != owner || p.epoch != epoch || p.sequence == 0 || crate::arch::rtc::ticks() >= limit {
+        if p.owner != owner || p.epoch != epoch || p.sequence == 0 || limit.reached() {
             return Ok((true, Some(limit)));
         }
         match transport::pending(p.sequence) {

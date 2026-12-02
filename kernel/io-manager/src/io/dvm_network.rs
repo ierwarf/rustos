@@ -21,7 +21,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use driver_domain_protocol::{
     DVM_NET_APERTURE_BYTES, DVM_NET_RECORD_BYTES, DVM_NET_RX_WAIT_ARMED_OFFSET,
-    DVM_NET_SLOT_BYTES, DVM_NET_TX_WAIT_ARMED_OFFSET, DvmNetHeader, validate_dvm_ethernet_frame,
+    DVM_NET_SLOT_BYTES, DVM_NET_TX_SPACE_ARMED_OFFSET, DVM_NET_TX_WAIT_ARMED_OFFSET,
+    DvmNetHeader, validate_dvm_ethernet_frame,
 };
 
 use crate::input::ingestion_waiter::IngestionWaiter;
@@ -43,7 +44,9 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 static RX_WAITER: IngestionWaiter = IngestionWaiter::new();
 static RX_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static RX_LEASE_EVENT: AtomicU64 = AtomicU64::new(0);
 static RX_IRQ_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
+static TX_SPACE_IRQ_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
 static STATE: KernelWaitLock<
     Option<DvmNetworkState>,
     { nucleus_core::util::lockdep::LockClass::DvmNetworkStateWait as u8 },
@@ -287,20 +290,28 @@ pub(crate) fn try_install() -> bool {
 }
 
 fn network_interrupt(_vector: u8) {
-    // No locks, packet work, or peer-controlled addresses in IRQ context.
+    // No IPC/transport locks, packet work, or peer-controlled addresses here.
     RX_IRQ_COUNT.fetch_add(1, Ordering::Release);
-    wake_receive_waiter();
+    wake_enrolled_receiver();
 }
 
 pub(crate) fn wake_receive_waiter() {
+    RX_LEASE_EVENT.fetch_add(1, Ordering::Release);
+    // Pair with the enrolling task's arm/recheck fence. If this event
+    // races claim and finds no holder, the recheck observes the event.
+    fence(Ordering::SeqCst);
+    wake_enrolled_receiver();
+}
+
+fn wake_enrolled_receiver() {
     let task = RX_WAITER.holder();
-    if task != 0 {
-        let _ = crate::multitask::wake_task(task);
+    if task != 0 && crate::multitask::wake_task(task) {
+        kernel_ps::api::request_deferred_reschedule();
     }
 }
 
 fn wait_arm(base: *mut u8, offset: usize) -> &'static AtomicU32 {
-    debug_assert!(matches!(offset, DVM_NET_RX_WAIT_ARMED_OFFSET | DVM_NET_TX_WAIT_ARMED_OFFSET));
+    debug_assert!(matches!(offset, DVM_NET_RX_WAIT_ARMED_OFFSET | DVM_NET_TX_WAIT_ARMED_OFFSET | DVM_NET_TX_SPACE_ARMED_OFFSET));
     // SAFETY: callers supply a kernel-lifetime WB network aperture and one
     // of the ABI's aligned atomic words within the header page.
     unsafe { &*base.add(offset).cast::<AtomicU32>() }
@@ -352,34 +363,84 @@ pub(crate) fn transport_status(authorize: impl FnOnce() -> bool) -> Result<Packe
     })
 }
 
-struct ReceiveWaiter(u64);
+/// Wait for input normally, or for credits when netd cannot take any more
+/// frames (the device needs a TX token even to accept ingress).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketProgress {
+    Receive,
+    TransmitSpace,
+}
 
-impl ReceiveWaiter {
-    fn claim(task: u64) -> Result<Self, PacketError> {
-        let state = STATE.lock();
-        let state = state.as_ref().ok_or(PacketError::NoDevice)?;
-        if state.notification.is_none() {
-            return Err(PacketError::Unsupported);
+/// One syscall-scoped progress source for the scheduler arm of netd's IPC
+/// receive. No IPC object lock, lease lock or ring-state lock in IRQ context.
+/// This guard never grants authority to access frame data.
+pub struct EndpointNetWait {
+    task: u64,
+    progress: PacketProgress,
+    peer_cursor: &'static AtomicU32,
+    armed: &'static AtomicU32,
+    local_cursor: u32,
+    slots: u32,
+    lease_event: u64,
+    irq: u64,
+}
+
+fn rx_level_valid(producer: u32, consumer: u32, slots: u32) -> bool {
+    matches!(producer.wrapping_sub(consumer), available if available != 0 && available <= slots)
+}
+
+fn tx_space_available(producer: u32, consumer: u32, slots: u32) -> bool {
+    producer.wrapping_sub(consumer) < slots
+}
+
+impl EndpointNetWait {
+    fn level_ready(&self) -> bool {
+        let peer = u32::from_le(self.peer_cursor.load(Ordering::Acquire));
+        match self.progress {
+            PacketProgress::Receive => rx_level_valid(peer, self.local_cursor, self.slots),
+            PacketProgress::TransmitSpace => tx_space_available(self.local_cursor, peer, self.slots),
         }
-        // The slot's compare-exchange claim (a dead predecessor is reclaimed by
-        // exact-value CAS) no longer relies on the STATE lock for exclusivity;
-        // the lock only keeps the aperture base valid for the arm reset.
-        if !RX_WAITER.arm(task, crate::multitask::is_user_task_alive) {
-            return Err(PacketError::Busy);
+    }
+
+    pub fn ready(&self) -> bool {
+        RX_LEASE_EVENT.load(Ordering::Acquire) != self.lease_event
+            || RX_IRQ_COUNT.load(Ordering::Acquire) != self.irq
+            || self.level_ready()
+    }
+
+    /// Called after scheduler arm and before IPC receiver publication. The
+    /// shared arm's fence pairs with the peer's cursor/fence/consume-arm.
+    /// Progress either prevents the block from committing, wakes the task,
+    /// or is already visible as a level (including freed TX slots).
+    pub fn arm_and_check(&self) -> bool {
+        if self.ready() {
+            return true;
         }
-        wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET).store(0, Ordering::Release);
-        Ok(Self(task))
+        super::doorbell_arm::publish_wait_arm(self.armed);
+        self.ready()
+    }
+
+    pub fn note_parked_wake(&self) {
+        if RX_IRQ_COUNT.load(Ordering::Acquire) == self.irq || !self.level_ready() {
+            return;
+        }
+        let (logged, _line): (&AtomicBool, &[u8]) = match self.progress {
+            PacketProgress::Receive => (&RX_IRQ_WAKE_LOGGED, b"dvm-network: RX doorbell woke packet waiter"),
+            PacketProgress::TransmitSpace => (&TX_SPACE_IRQ_WAKE_LOGGED, b"dvm-network: TX space doorbell woke packet waiter"),
+        };
+        if !logged.swap(true, Ordering::Relaxed) {
+            #[cfg(not(test))]
+            nucleus_core::debug::write_debugcon_only_line(_line);
+        }
     }
 }
 
-impl Drop for ReceiveWaiter {
+impl Drop for EndpointNetWait {
     fn drop(&mut self) {
-        let state = STATE.lock();
-        if RX_WAITER.disarm(self.0) {
-            if let Some(state) = state.as_ref() {
-                wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET).store(0, Ordering::Release);
-            }
-        }
+        // Release only our exact claim. An unconsumed one-shot arm may send
+        // a harmless extra IRQ; the next claim resets it. Touching the shared
+        // word here would let a late predecessor clear its successor's arm.
+        let _ = RX_WAITER.disarm(self.task);
     }
 }
 
@@ -402,74 +463,71 @@ fn receive_mode_of(has_doorbell: bool) -> PacketReceiveMode {
     if has_doorbell { PacketReceiveMode::Doorbell } else { PacketReceiveMode::PollingOnly }
 }
 
-/// Parks until the RX ring has a record, the doorbell fires, or the transport
-/// lease changes; there is no timer. A wake never advances a cursor.
-/// Check the active epoch and actual ring before and after scheduler arming.
-pub(crate) fn wait_receive(authorize: impl Fn() -> bool) -> Result<(), PacketError> {
-    use crate::multitask;
-
-    let task = multitask::current_task_id().filter(|id| *id != 0).ok_or(PacketError::Invalid)?;
-    let (epoch, revision) = {
-        let lease = authorized_lease(&TRANSPORT_LEASE, &authorize)?;
-        if !lease.is_active() {
-            return Err(PacketError::NoDevice);
-        }
-        (lease.epoch, lease.revision)
-    };
-    let _waiter = ReceiveWaiter::claim(task)?;
-    let check = |arm: bool| {
-        let lease = authorized_lease(&TRANSPORT_LEASE, &authorize)?;
-        if lease.epoch != epoch || lease.revision != revision {
-            return Err(PacketError::Revoked);
-        }
-        let state = STATE.lock();
-        let state = state.as_ref().ok_or(PacketError::NoDevice)?;
-        if arm {
-            super::doorbell_arm::publish_wait_arm(wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET));
-        }
-        // ORDERING: Acquire observes published records; the arm helper's
-        // fence before this recheck pairs with the relay's fence before it
-        // consumes our arm. This holds even for a Release cursor store.
-        let producer = read_u32(state.base, RX_PRODUCER_OFFSET);
-        let available = producer.wrapping_sub(state.rx_consumer);
-        if available > state.header.slot_count {
-            return Err(PacketError::Invalid);
-        }
-        Ok(available != 0)
-    };
-    let initial_irq = RX_IRQ_COUNT.load(Ordering::Acquire);
-    let mut parked = false;
-    loop {
-        if check(false)? {
-            if parked && RX_IRQ_COUNT.load(Ordering::Acquire) != initial_irq
-                && !RX_IRQ_WAKE_LOGGED.swap(true, Ordering::Relaxed)
-            {
-                #[cfg(not(test))]
-                nucleus_core::debug::write_debugcon_only_line(
-                    b"dvm-network: RX doorbell woke packet waiter",
-                );
-            }
-            return Ok(());
-        }
-        if !multitask::arm_block_current_task() {
-            return Err(PacketError::Busy);
-        }
-        match check(true) {
-            Ok(false) => {}
-            outcome => {
-                let _ = multitask::cancel_block_current_task();
-                return outcome.map(|_| ());
-            }
-        }
-        let blocked = multitask::commit_block_current_task_and_yield();
-        parked |= blocked == Some(true);
-        if blocked.is_none() {
-            return Err(PacketError::Invalid);
-        }
+/// Snapshot the selected ring source before IPC arms its scheduler block;
+/// sleepable transport/registry admission must never run inside that arm.
+/// Inactive leases add no event source. A polling attachment is not silently
+/// treated as a doorbell; netd chooses its declared polling cadence.
+pub(crate) fn prepare_endpoint_net_wait(
+    progress: PacketProgress,
+    authorize: impl FnOnce() -> bool,
+) -> Result<Option<EndpointNetWait>, PacketError> {
+    let task = crate::multitask::current_task_id().filter(|id| *id != 0).ok_or(PacketError::Invalid)?;
+    let lease = authorized_lease(&TRANSPORT_LEASE, authorize)?;
+    if !lease.is_active() {
+        return Ok(None);
     }
+    let state = STATE.lock();
+    let state = state.as_ref().ok_or(PacketError::NoDevice)?;
+    if state.notification.is_none() {
+        return Err(PacketError::Unsupported);
+    }
+    let lease_event = RX_LEASE_EVENT.load(Ordering::Acquire);
+    let irq = RX_IRQ_COUNT.load(Ordering::Acquire);
+    if !RX_WAITER.arm(task, crate::multitask::is_user_task_alive) {
+        return Err(PacketError::Busy);
+    }
+    let (arm_offset, peer_offset, local_cursor) = match progress {
+        PacketProgress::Receive => (DVM_NET_RX_WAIT_ARMED_OFFSET, RX_PRODUCER_OFFSET, state.rx_consumer),
+        PacketProgress::TransmitSpace => (DVM_NET_TX_SPACE_ARMED_OFFSET, TX_CONSUMER_OFFSET, state.tx_producer),
+    };
+    let armed = wait_arm(state.base, arm_offset);
+    // One task owns this enrolment. Cancel stale arms from either previous
+    // mode; a racing kick is harmless and is covered by the IRQ sequence.
+    wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET).store(0, Ordering::Release);
+    wait_arm(state.base, DVM_NET_TX_SPACE_ARMED_OFFSET).store(0, Ordering::Release);
+    // SAFETY: both aligned peer words are in this kernel-lifetime WB aperture.
+    // Check only a bounded distance from the trusted, kernel-owned cursor.
+    let peer_cursor = unsafe { &*state.base.add(peer_offset).cast::<AtomicU32>() };
+    Ok(Some(EndpointNetWait {
+        task, progress, peer_cursor, armed, local_cursor, slots: state.header.slot_count,
+        lease_event, irq,
+    }))
 }
 
-pub(crate) fn transmit(frame: &[u8], authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
+/// Publishes the accepted prefix of a validated batch of frames with one
+/// producer store and one doorbell. `records` is the user batch buffer; every
+/// record is parsed and its frame validated before any lock is taken, so a
+/// malformed batch changes nothing. Returns how many frames the TX ring took.
+pub(crate) fn transmit_batch(
+    records: &[u8],
+    frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<usize, PacketError> {
+    use rustos_user_abi::syscall::{NET_BROKER_BATCH_MAX_FRAMES, net_broker_batch_frame};
+
+    if frames == 0 || frames > NET_BROKER_BATCH_MAX_FRAMES {
+        return Err(PacketError::Invalid);
+    }
+    let mut ranges = [(0_usize, 0_usize); NET_BROKER_BATCH_MAX_FRAMES];
+    let mut offset = 0;
+    for slot in ranges.iter_mut().take(frames) {
+        let (range, next) = net_broker_batch_frame(records, offset).ok_or(PacketError::Invalid)?;
+        if validate_dvm_ethernet_frame(&records[range.clone()]).is_err() {
+            return Err(PacketError::Invalid);
+        }
+        *slot = (range.start, range.end);
+        offset = next;
+    }
     // Lock ordering is always control lease, then ring state.  Revocation
     // waits for an already-started bounded packet operation, then makes every
     // later operation fail as NoDevice rather than using an untrusted aperture.
@@ -479,39 +537,52 @@ pub(crate) fn transmit(frame: &[u8], authorize: impl FnOnce() -> bool) -> Result
     }
     let mut state = STATE.lock();
     let state = state.as_mut().ok_or(PacketError::NoDevice)?;
-    if frame.len() > state.header.mtu as usize {
-        return Err(PacketError::TooLarge);
-    }
-    if validate_dvm_ethernet_frame(frame).is_err() {
-        return Err(PacketError::Invalid);
-    }
+    let mtu = state.header.mtu as usize;
     let consumer = read_u32(state.base, TX_CONSUMER_OFFSET);
     let used = state.tx_producer.wrapping_sub(consumer);
     if used > state.header.slot_count {
         return Err(PacketError::Invalid);
     }
-    if used == state.header.slot_count {
+    let free = (state.header.slot_count - used) as usize;
+    if free == 0 {
         return Err(PacketError::Busy);
     }
-    let slot = tx_slot(state, state.tx_producer).ok_or(PacketError::Invalid)?;
-    write_u32(slot, 0, frame.len() as u32);
-    // SAFETY: `slot` spans DVM_NET_SLOT_BYTES inside the admitted aperture and
-    // `frame.len() <= mtu` was checked above.
-    unsafe { copy_to_shared(slot.add(SLOT_LEN_BYTES), frame) };
-    // ORDERING: Release fence orders the volatile slot length and payload
-    // writes before the TX producer store below (itself a Release store); it
+    let accepted = frames.min(free);
+    for (index, (start, end)) in ranges.iter().take(accepted).enumerate() {
+        let frame = &records[*start..*end];
+        if frame.len() > mtu {
+            return Err(PacketError::TooLarge);
+        }
+        let slot = tx_slot(state, state.tx_producer.wrapping_add(index as u32)).ok_or(PacketError::Invalid)?;
+        write_u32(slot, 0, frame.len() as u32);
+        // SAFETY: `slot` spans DVM_NET_SLOT_BYTES inside the admitted aperture
+        // and `frame.len() <= mtu` was checked above.
+        unsafe { copy_to_shared(slot.add(SLOT_LEN_BYTES), frame) };
+    }
+    // ORDERING: Release fence orders every volatile slot length and payload
+    // write before the TX producer store below (itself a Release store); it
     // pairs with the Linux relay's Acquire read of the TX producer, so the
     // DVM never sees the new producer before the slot bytes.
     fence(Ordering::Release);
-    state.tx_producer = state.tx_producer.wrapping_add(1);
+    state.tx_producer = state.tx_producer.wrapping_add(accepted as u32);
     write_u32(state.base, TX_PRODUCER_OFFSET, state.tx_producer);
     if let Some(doorbell) = &state.notification {
         doorbell.after_transmit(wait_arm(state.base, DVM_NET_TX_WAIT_ARMED_OFFSET));
     }
-    Ok(frame.len())
+    Ok(accepted)
 }
 
-pub(crate) fn receive(out: &mut [u8], authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
+/// Copies up to `max_frames` validated frames out of the RX ring into `out` as
+/// batch records and releases their slots with one consumer store. Returns the
+/// frame count and the bytes used. A slot that fails validation is consumed
+/// and dropped, exactly as a single-frame receive consumed it before.
+pub(crate) fn receive_batch(
+    out: &mut [u8],
+    max_frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<(usize, usize), PacketError> {
+    use rustos_user_abi::syscall::{NET_BROKER_BATCH_RECORD_HEADER, net_broker_batch_record_len};
+
     let lease = authorized_lease(&TRANSPORT_LEASE, authorize)?;
     if !lease.is_active() {
         return Err(PacketError::NoDevice);
@@ -531,73 +602,84 @@ pub(crate) fn receive(out: &mut [u8], authorize: impl FnOnce() -> bool) -> Resul
     // producer; pairs with the DVM's Release store of the RX producer after
     // it filled the slot.
     fence(Ordering::Acquire);
-    let slot = rx_slot(state, state.rx_consumer).ok_or(PacketError::Invalid)?;
-    let len = read_u32(slot, 0) as usize;
-    if len == 0 || len > state.header.mtu as usize || len > out.len() {
-        advance_rx_consumer(state);
-        return Err(PacketError::Invalid);
+    let mtu = state.header.mtu as usize;
+    let mut consumed = 0_u32;
+    let (mut frames, mut used) = (0_usize, 0_usize);
+    while consumed < available && frames < max_frames {
+        let slot = rx_slot(state, state.rx_consumer.wrapping_add(consumed)).ok_or(PacketError::Invalid)?;
+        // One read of the untrusted length; every later check uses this copy.
+        let len = read_u32(slot, 0) as usize;
+        let record = if len == 0 || len > mtu { 0 } else { net_broker_batch_record_len(len) };
+        if record != 0 && used + record > out.len() {
+            if frames != 0 {
+                break; // the frame stays queued for the next batch
+            }
+            // Not even an empty buffer would hold it: consume and drop.
+        } else if record != 0 {
+            let body = used + NET_BROKER_BATCH_RECORD_HEADER;
+            // SAFETY: `len <= mtu` and `body + len <= out.len()` were checked
+            // above; the slot spans DVM_NET_SLOT_BYTES inside the aperture.
+            unsafe { copy_from_shared(slot.add(SLOT_LEN_BYTES), &mut out[body..body + len]) };
+            if validate_dvm_ethernet_frame(&out[body..body + len]).is_ok() {
+                out[used..body].copy_from_slice(&(len as u32).to_le_bytes());
+                used += record;
+                frames += 1;
+            }
+        }
+        consumed += 1;
     }
-    // SAFETY: `len <= mtu` and `len <= out.len()` were checked above; the slot
-    // spans DVM_NET_SLOT_BYTES inside the admitted aperture.
-    unsafe { copy_from_shared(slot.add(SLOT_LEN_BYTES), &mut out[..len]) };
-    if validate_dvm_ethernet_frame(&out[..len]).is_err() {
-        advance_rx_consumer(state);
-        return Err(PacketError::Invalid);
+    // ORDERING: Release fence orders every earlier volatile read of the RX
+    // slots before the consumer store below, so the DVM cannot reuse and
+    // overwrite a slot while the kernel is still copying it. Pairs with the
+    // DVM's Acquire read of the RX consumer.
+    fence(Ordering::Release);
+    state.rx_consumer = state.rx_consumer.wrapping_add(consumed);
+    write_u32(state.base, RX_CONSUMER_OFFSET, state.rx_consumer);
+    if frames == 0 {
+        return Err(PacketError::WouldBlock);
     }
-    advance_rx_consumer(state);
-    Ok(len)
+    Ok((frames, used))
 }
 
-/// Volatile copy into the shared aperture in 4-byte words (slots are 4-byte
-/// aligned: the length word at offset 0 is already accessed as `AtomicU32`)
-/// with a byte tail. Volatile keeps a hostile peer's concurrent writes from
-/// being assumed stable by the compiler; word width cuts the access count 4x.
+/// Copy into the shared aperture with one `rep movsb`. The aperture is
+/// write-back RAM the DVM can write concurrently, so a hostile peer must not
+/// be able to make the compiler assume stable bytes: the asm is opaque and
+/// reads or writes each byte exactly once, and callers only ever trust the
+/// private side of the copy. Slots are 4-byte aligned, not 8, which fast-string
+/// moves tolerate where wider volatile accesses would not.
 ///
 /// # Safety
-/// `dst` must be valid for `src.len()` bytes and 4-byte aligned.
+/// `dst` must be valid for `src.len()` bytes.
 unsafe fn copy_to_shared(dst: *mut u8, src: &[u8]) {
-    let words = src.len() / 4;
-    for word in 0..words {
-        let value = u32::from_ne_bytes([
-            src[word * 4],
-            src[word * 4 + 1],
-            src[word * 4 + 2],
-            src[word * 4 + 3],
-        ]);
-        // SAFETY: word < len / 4, so the 4 bytes lie inside `dst`'s validated span.
-        unsafe { dst.add(word * 4).cast::<u32>().write_volatile(value) };
-    }
-    for index in words * 4..src.len() {
-        // SAFETY: index < src.len(), inside `dst`'s validated span.
-        unsafe { dst.add(index).write_volatile(src[index]) };
+    // SAFETY: caller guarantees `dst`; `src` is a live slice; DF is clear in
+    // kernel code and `rep movsb` moves exactly `src.len()` bytes.
+    unsafe {
+        core::arch::asm!(
+            "rep movsb",
+            inout("rcx") src.len() => _,
+            inout("rdi") dst => _,
+            inout("rsi") src.as_ptr() => _,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
 /// Counterpart of [`copy_to_shared`].
 ///
 /// # Safety
-/// `src` must be valid for `dst.len()` bytes and 4-byte aligned.
+/// `src` must be valid for `dst.len()` bytes.
 unsafe fn copy_from_shared(src: *const u8, dst: &mut [u8]) {
-    let words = dst.len() / 4;
-    for word in 0..words {
-        // SAFETY: word < len / 4, so the 4 bytes lie inside `src`'s validated span.
-        let value = unsafe { src.add(word * 4).cast::<u32>().read_volatile() };
-        dst[word * 4..word * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    // SAFETY: caller guarantees `src`; `dst` is a live exclusive slice; DF is
+    // clear in kernel code and `rep movsb` moves exactly `dst.len()` bytes.
+    unsafe {
+        core::arch::asm!(
+            "rep movsb",
+            inout("rcx") dst.len() => _,
+            inout("rdi") dst.as_mut_ptr() => _,
+            inout("rsi") src => _,
+            options(nostack, preserves_flags),
+        );
     }
-    for index in words * 4..dst.len() {
-        // SAFETY: index < dst.len(), inside `src`'s validated span.
-        dst[index] = unsafe { src.add(index).read_volatile() };
-    }
-}
-
-fn advance_rx_consumer(state: &mut DvmNetworkState) {
-    // ORDERING: Release fence orders every earlier volatile read of the RX slot
-    // before the consumer store below, so the DVM cannot reuse and overwrite
-    // the slot while the kernel is still copying it. Pairs with the DVM's
-    // Acquire read of the RX consumer.
-    fence(Ordering::Release);
-    state.rx_consumer = state.rx_consumer.wrapping_add(1);
-    write_u32(state.base, RX_CONSUMER_OFFSET, state.rx_consumer);
 }
 
 /// Enforce a netd-selected transport generation. The kernel validates only
@@ -613,6 +695,9 @@ pub(crate) fn grant_transport_lease(epoch: u32, authorize: impl FnOnce() -> bool
     // is re-examined under its lock before any ring access.
     let installed = INSTALLED.load(Ordering::Acquire) || try_install();
     let Ok(mut lease) = authorized_lease(&TRANSPORT_LEASE, authorize) else { return false; };
+    // An idempotent grant is not a session change. In particular it must
+    // not advance the cursor under an enrolled receiver's snapshot.
+    if lease.epoch == epoch { return true; }
     if !installed {
         // Only the still-current policy owner may retain an early generation.
         return lease.activate(epoch);
@@ -849,6 +934,21 @@ mod tests {
         assert!(production.contains("read_u32(mapped, 36)"));
         assert!(production.contains("for index in 56..DVM_NET_RECORD_BYTES"));
         assert!(!production.contains("bytes.iter_mut().enumerate()"));
+    }
+
+    #[test]
+    fn endpoint_wait_level_uses_bounded_wrapping_distance() {
+        assert!(!super::rx_level_valid(17, 17, 64));
+        assert!(super::rx_level_valid(1, u32::MAX, 64));
+        assert!(super::rx_level_valid(81, 17, 64));
+        assert!(!super::rx_level_valid(82, 17, 64));
+        assert!(!super::rx_level_valid(16, 17, 64));
+        assert!(super::tx_space_available(17, 17, 64));
+        assert!(super::tx_space_available(1, u32::MAX, 64));
+        assert!(super::tx_space_available(80, 17, 64));
+        assert!(!super::tx_space_available(81, 17, 64));
+        assert!(!super::tx_space_available(82, 17, 64));
+        assert!(!super::tx_space_available(16, 17, 64));
     }
 
     #[test]

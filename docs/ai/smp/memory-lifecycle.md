@@ -249,14 +249,16 @@ success. `clear_child_tid` uses a release atomic zero store. Both wakes occur
 strictly after publication.
 
 AP preemption is refined by
-`formal/per-cpu-clockevent-lifecycle/PerCpuClockeventLifecycle.tla`. CPU 0
-retains the admitted PIT clockevent during this stage (its rate-generator
-divisor is written only when it changes); every AP requires a local APIC (x2APIC
+`formal/per-cpu-clockevent-lifecycle/PerCpuClockeventLifecycle.tla`. every
+CPU, BSP included, uses the one-shot LAPIC TSC-deadline clockevent
+(`arch::timer`); the legacy PIT/PIC timer path is gone. The BSP edge is the
+earlier of its quantum end and the next sleeper-registry due instant; a CPU
+registering an earlier deadline kicks the BSP with vector 0xe3. Every CPU requires a local APIC (x2APIC
 MSRs when supported, otherwise xAPIC MMIO), invariant-TSC calibration, and
 CPUID TSC-deadline support. Its LVT is
 programmed masked, the first future deadline is published, and only then is the
 vector unmasked and the CPU allowed Online. Interrupt entry rearms a strictly
-future deadline before scheduler work, never changes the BSP PIT divisor, and
+future deadline before scheduler work, never programs a legacy timer, and
 uses local APIC EOI. Missing prerequisites fail AP admission rather than
 silently creating a non-preemptible CPU.
 The same calibrated TSC rate does not by itself authorize global SMP

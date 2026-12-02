@@ -8,7 +8,9 @@
 //! - **Forbidden:** No poll outside the state lock, no unbounded ingress per turn, no readiness change without a sweep request.
 //! - **Evidence:** `readiness_tests`, `error_queue` tests, `dvm-network-ingress`.
 
-use std::cell::RefCell;
+use rustos_user_abi::syscall::net_broker_batch_frame;
+#[cfg(test)]
+use rustos_user_abi::syscall::net_broker_batch_record_len;
 
 use super::*;
 use smoltcp::phy::ChecksumCapabilities;
@@ -29,9 +31,16 @@ fn is_local_ipv6(addr: Ipv6Address) -> bool {
     addr.is_loopback() || addr == LINK_LOCAL_IPV6
 }
 
-thread_local! {
-    static TX_SCRATCH: RefCell<[u8; NET_BROKER_PACKET_MTU]> =
-        const { RefCell::new([0; NET_BROKER_PACKET_MTU]) };
+/// Result of a bounded run of poll turns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BudgetOutcome {
+    pub(super) ingress: bool,
+    pub(super) exhausted: bool,
+    pub(super) tx_blocked: bool,
+}
+
+impl BudgetOutcome {
+    pub(super) const IDLE: Self = Self { ingress: false, exhausted: false, tx_blocked: false };
 }
 
 pub(super) struct InetStack {
@@ -39,13 +48,19 @@ pub(super) struct InetStack {
     pub(super) sockets: SocketSet<'static>,
     pub(super) device: BrokerDevice,
     pub(super) next_port: u16,
-    /// Sockets whose owner closed them while the connection was still live.
-    /// They stay in the set until the FIN handshake finishes (or the deadline
-    /// passes) so the peer observes an orderly close instead of silence.
-    pub(super) closing: Vec<(SocketHandle, StdInstant)>,
+    /// The application no longer owns these sockets. Keep the TCP tuple
+    /// until FIN completes, a staged RST takes custody, or the bound expires.
+    pub(super) closing: Vec<ClosingSocket>,
     pub(super) readiness_dirty: bool,
     /// When the last timer-driven full readiness sweep was requested.
     pub(super) last_timer_sweep: StdInstant,
+}
+
+pub(super) struct ClosingSocket {
+    handle: SocketHandle,
+    deadline: StdInstant,
+    generation: u64,
+    reset_pending: bool,
 }
 
 impl InetStack {
@@ -70,7 +85,7 @@ impl InetStack {
             .add_default_ipv4_route(QEMU_USERNET_GATEWAY)
             .map_err(|_| libc::ENOSPC)?;
         seed_loopback_neighbors(&mut device);
-        let mut stack = Self {
+        let stack = Self {
             iface,
             sockets: SocketSet::new(Vec::new()),
             device,
@@ -80,14 +95,14 @@ impl InetStack {
             readiness_dirty: false,
             last_timer_sweep: StdInstant::now(),
         };
-        stack.poll_budget(4);
         Ok(stack)
     }
 
     pub(super) fn add_tcp_socket(&mut self) -> SocketHandle {
-        let rx = tcp::SocketBuffer::new(vec![0; INET_TCP_BUFFER_CAPACITY]);
-        let tx = tcp::SocketBuffer::new(vec![0; INET_TCP_BUFFER_CAPACITY]);
-        let handle = self.sockets.add(tcp::Socket::new(rx, tx));
+        let handle = self.sockets.add(new_tcp_socket(
+            INET_TCP_BUFFER_CAPACITY,
+            INET_TCP_BUFFER_CAPACITY,
+        ));
         inet_tcp::forget_tcp_termination(handle);
         handle
     }
@@ -98,103 +113,174 @@ impl InetStack {
             self.sockets.remove(handle);
             return;
         }
+        if self.closing.len() == INET_CLOSING_CAPACITY {
+            self.reap_closing(StdInstant::now());
+        }
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-        if immediate_abort {
+        if immediate_abort && socket.state() != tcp::State::TimeWait {
             socket.abort();
-            self.discard_aborted(&[handle]);
-            return;
-        }
-        // `close` queues a FIN for a synchronized connection and drops a
-        // half-open or listening one straight to Closed.
-        socket.close();
-        if socket.is_open() && self.closing.len() < INET_CLOSING_CAPACITY {
-            self.closing
-                .push((handle, StdInstant::now() + INET_CLOSE_LINGER));
         } else {
-            socket.abort();
-            self.discard_aborted(&[handle]);
+            socket.close();
         }
-    }
-
-    /// Removes aborted sockets after one egress pass: `abort` only queues the
-    /// RST, so removing first would leave the peer holding a dead connection.
-    fn discard_aborted(&mut self, handles: &[SocketHandle]) {
-        let _ = self
-            .iface
-            .poll_egress(smol_now(), &mut self.device, &mut self.sockets);
-        for handle in handles {
-            self.sockets.remove(*handle);
-            inet_tcp::forget_tcp_termination(*handle);
-        }
-    }
-
-    pub(super) fn reap_closing(&mut self) {
-        if self.closing.is_empty() {
-            return;
-        }
-        let now = StdInstant::now();
-        let sockets = &mut self.sockets;
-        let mut expired = Vec::new();
-        self.closing.retain(|(handle, deadline)| {
-            let socket = sockets.get_mut::<tcp::Socket>(*handle);
-            if socket.is_open() && now < *deadline {
-                return true;
+        if socket.remote_endpoint().is_some() {
+            let now = StdInstant::now();
+            let time_wait = socket.state() == tcp::State::TimeWait;
+            if self.closing.len() < INET_CLOSING_CAPACITY {
+                self.closing.push(ClosingSocket {
+                    handle,
+                    deadline: now + INET_CLOSE_LINGER,
+                    generation: packet_batch_generation(),
+                    reset_pending: socket.state() == tcp::State::Closed,
+                });
+                return;
             }
-            socket.abort();
-            expired.push(*handle);
-            false
+            // No unbounded teardown queue. Under saturation make one
+            // best-effort reset attempt, but never reset a graceful TIME-WAIT.
+            if !time_wait {
+                self.sockets.get_mut::<tcp::Socket>(handle).abort();
+                let _ = self.iface.poll_egress(smol_instant_at(now), &mut self.device, &mut self.sockets);
+                self.device.flush_tx();
+            }
+        }
+        self.sockets.remove(handle);
+        inet_tcp::forget_tcp_termination(handle);
+    }
+
+    pub(super) fn closing_deadline(&self) -> Option<StdInstant> {
+        self.closing.iter().map(|socket| socket.deadline).min()
+    }
+
+    fn reap_closing(&mut self, now: StdInstant) {
+        let generation = packet_batch_generation();
+        let sockets = &mut self.sockets;
+        self.closing.retain_mut(|closing| {
+            let socket = sockets.get_mut::<tcp::Socket>(closing.handle);
+            // smoltcp retains the remote tuple after abort, and clears it
+            // only after a TX token took the RST (or on peer teardown).
+            if generation != closing.generation || socket.remote_endpoint().is_none()
+                || (now >= closing.deadline && (closing.reset_pending || socket.state() == tcp::State::TimeWait))
+            {
+                sockets.remove(closing.handle);
+                inet_tcp::forget_tcp_termination(closing.handle);
+                false
+            } else {
+                if now >= closing.deadline {
+                    socket.abort();
+                    closing.reset_pending = true;
+                    closing.deadline = now + INET_CLOSE_LINGER;
+                }
+                true
+            }
         });
-        if !expired.is_empty() {
-            self.discard_aborted(&expired);
-        }
     }
 
+    /// One ingress attempt plus egress, using the same path as a full turn.
+    #[cfg(test)]
     pub(super) fn poll_one(&mut self) -> (bool, bool) {
-        let now = smol_now();
-        self.iface.poll_maintenance(now);
-        let ingress = self
-            .iface
-            .poll_ingress_single(now, &mut self.device, &mut self.sockets);
-        let egress = self
-            .iface
-            .poll_egress(now, &mut self.device, &mut self.sockets);
-        // Captured ICMP errors stay queued until a readiness observation
-        // stages them, so any outstanding capture (new or not) is a change.
-        let changed =
-            poll_turn_changes_readiness(ingress, egress) || self.device.errors.len() != 0;
-        // smoltcp reports a socket-state change only when a packet was
-        // processed or emitted. A timer-only transition (retransmit or
-        // connect timeout reaching `Closed`, TIME-WAIT expiry) is silent, so a
-        // full INET sweep is still owed periodically - but not on every poll
-        // turn: the idle worker and every request used to force an O(sockets)
-        // sweep each time, whether or not anything had happened.
-        let timer_sweep_due =
-            self.last_timer_sweep.elapsed() >= INET_TIMER_SWEEP_INTERVAL;
-        if changed || timer_sweep_due {
-            inet_tcp::observe_tcp_states(&self.sockets);
-            self.readiness_dirty = true;
-        }
-        if timer_sweep_due {
-            self.last_timer_sweep = StdInstant::now();
-        }
-        (
-            !matches!(ingress, PollIngressSingleResult::None),
-            changed,
-        )
+        let now = StdInstant::now();
+        let (outcome, changed) = self.poll_turn(1, now, smol_instant_at(now), false);
+        (outcome.ingress, changed)
     }
 
-    /// Returns whether this turn consumed ingress, independently of readiness.
-    pub(super) fn poll_budget(&mut self, budget: usize) -> bool {
-        let mut made_ingress_progress = false;
-        for _ in 0..budget {
-            let (processed_ingress, _) = self.poll_one();
-            made_ingress_progress |= processed_ingress;
-            if !processed_ingress && self.device.loopback_rx.is_empty() {
+    /// Ingress may generate immediate replies directly. Other egress scans
+    /// the socket set, so do that once per small RX quantum, not per frame.
+    fn poll_turn(&mut self, budget: usize, wall: StdInstant, now: SmolInstant, owner: bool) -> (BudgetOutcome, bool) {
+        let mut outcome = BudgetOutcome::IDLE;
+        let mut changed = false;
+        let mut left = budget;
+        // Retire the previous session's closing tuples before any egress.
+        if !self.closing.is_empty() {
+            self.reap_closing(wall);
+        }
+        // The retained suffix goes first, even when the stack itself has
+        // no more protocol work scheduled.
+        if self.device.tx.blocked {
+            self.device.flush_tx();
+        }
+        if left != 0 {
+            self.iface.poll_maintenance(now);
+        }
+        while left != 0 && !self.device.tx.blocked {
+            let mut drained = false;
+            for _ in 0..left.min(NET_BROKER_BATCH_MAX_FRAMES) {
+                let ingress = self.iface.poll_ingress_single(now, &mut self.device, &mut self.sockets);
+                left -= 1;
+                if matches!(ingress, PollIngressSingleResult::None) {
+                    drained = true;
+                    break;
+                }
+                outcome.ingress = true;
+                if poll_turn_changes_readiness(ingress, PollResult::None) {
+                    // Keep TCP terminal observations in ingress order: a
+                    // following frame must not hide an intermediate transition.
+                    inet_tcp::observe_tcp_states(&self.sockets);
+                    changed = true;
+                }
+            }
+            let mut sent_or_changed = false;
+            for _ in 0..NET_BROKER_BATCH_MAX_FRAMES {
+                let egress = self.iface.poll_egress(now, &mut self.device, &mut self.sockets);
+                if matches!(egress, PollResult::None) {
+                    break;
+                }
+                sent_or_changed = true;
+            }
+            if sent_or_changed {
+                inet_tcp::observe_tcp_states(&self.sockets);
+                changed = true;
+            }
+            // An egress pass can reflect a packet into loopback even when
+            // ingress just saw empty. Count that towards the same RX budget.
+            outcome.exhausted = !drained || !self.device.loopback_rx.is_empty();
+            if drained && self.device.loopback_rx.is_empty() {
                 break;
             }
         }
-        self.reap_closing();
-        made_ingress_progress
+        if !self.device.tx.blocked {
+            self.device.flush_tx();
+        }
+        if !self.closing.is_empty() {
+            self.reap_closing(wall);
+        }
+        outcome.tx_blocked = self.device.tx.blocked;
+        // smoltcp needs a TX token even to accept ingress. When staging is
+        // blocked, wait for TX progress instead of spinning on RX backlog.
+        outcome.exhausted &= !outcome.tx_blocked;
+        changed |= self.device.errors.len() != 0;
+        let timer_sweep_due = left != budget
+            && wall.saturating_duration_since(self.last_timer_sweep) >= INET_TIMER_SWEEP_INTERVAL;
+        // The owner also visits timer-only transitions, for which smoltcp
+        // may report no packet/state change. Local loopback retains its
+        // existing periodic sweep without requiring an owner turn.
+        if owner || timer_sweep_due {
+            inet_tcp::observe_tcp_states(&self.sockets);
+        }
+        self.readiness_dirty |= owner || changed || timer_sweep_due;
+        if timer_sweep_due {
+            self.last_timer_sweep = wall;
+        }
+        (outcome, changed)
+    }
+
+    /// Finishes work that never leaves the process (a loopback handshake or
+    /// reset) without reading the packet ring: frames this stack addressed to
+    /// itself are delivered, external frames wait for the stack owner's turn.
+    pub(super) fn settle_local(&mut self, budget: usize) {
+        self.device.ring_rx_enabled = false;
+        self.poll_budget(budget);
+        self.device.ring_rx_enabled = true;
+    }
+
+    /// Runs up to `budget` poll turns. `ingress` is whether any turn consumed a
+    /// frame, independently of readiness; `exhausted` is whether the budget
+    /// ran out while frames were still arriving, so more may be waiting.
+    pub(super) fn poll_budget(&mut self, budget: usize) -> BudgetOutcome {
+        let wall = StdInstant::now();
+        self.poll_turn(budget, wall, smol_instant_at(wall), false).0
+    }
+
+    pub(super) fn poll_owner_budget_at(&mut self, budget: usize, wall: StdInstant, smol: SmolInstant) -> BudgetOutcome {
+        self.poll_turn(budget, wall, smol, true).0
     }
 
     pub(super) fn next_ephemeral_port(&mut self) -> Option<u16> {
@@ -203,7 +289,7 @@ impl InetStack {
         let mut used = [0_u64; 256];
         for (_, socket) in self.sockets.iter() {
             let port = match socket {
-                smoltcp::socket::Socket::Tcp(tcp) if tcp.is_open() => {
+                smoltcp::socket::Socket::Tcp(tcp) if tcp.is_open() || tcp.remote_endpoint().is_some() => {
                     tcp.local_endpoint().map(|ep| ep.port)
                 }
                 smoltcp::socket::Socket::Udp(udp) if udp.is_open() => Some(udp.endpoint().port),
@@ -236,20 +322,77 @@ pub(super) fn poll_turn_changes_readiness(ingress: PollIngressSingleResult, egre
         || matches!(egress, PollResult::SocketStateChanged)
 }
 
-/// Owns one receive scratch frame so an empty poll costs no allocation.
+fn submit_staged_frames(records: &[u8], frames: usize) -> Option<usize> {
+    match packet_tx_batch(records, frames) {
+        Ok(accepted) => Some(accepted),
+        Err(libc::EAGAIN) => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// Owns the receive batch buffer so an empty poll costs one broker call and no
+/// allocation, and a busy ring costs one call per `NET_BROKER_BATCH_MAX_FRAMES`.
 pub(super) struct BrokerDevice {
-    pub(super) rx: [u8; NET_BROKER_PACKET_MTU],
+    rx_batch: Vec<u8>,
+    rx_pos: usize,
+    rx_end: usize,
+    rx_left: usize,
+    /// `packet_provider::packet_batch_generation` when `rx_batch` was filled.
+    rx_generation: u64,
+    tx: crate::tx_staging::TxStaging,
     pub(super) loopback_rx: VecDeque<Vec<u8>>,
     pub(super) errors: inet_datagram::ErrorIngress,
+    /// Whether `receive` may refill from the packet ring. Only the stack
+    /// owner's turn reads the ring; `settle_local` clears it so a request can
+    /// finish loopback work without a broker call.
+    ring_rx_enabled: bool,
 }
 
 impl Default for BrokerDevice {
     fn default() -> Self {
         Self {
-            rx: [0; NET_BROKER_PACKET_MTU],
+            ring_rx_enabled: true,
+            rx_batch: vec![0; NET_BROKER_BATCH_BUFFER_BYTES],
+            rx_pos: 0,
+            rx_end: 0,
+            rx_left: 0,
+            rx_generation: 0,
+            tx: crate::tx_staging::TxStaging::new(packet_batch_generation()),
             loopback_rx: VecDeque::new(),
             errors: inet_datagram::ErrorIngress::default(),
         }
+    }
+}
+
+impl BrokerDevice {
+    fn flush_tx(&mut self) {
+        self.tx.flush(packet_batch_generation(), submit_staged_frames);
+    }
+
+    /// Next external frame as a range of `rx_batch`, refilling it from the
+    /// ring when drained. Frames drawn under an earlier session generation are
+    /// never delivered.
+    fn next_ring_frame(&mut self) -> Option<core::ops::Range<usize>> {
+        if self.rx_left != 0 && self.rx_generation != packet_batch_generation() {
+            self.rx_left = 0;
+        }
+        if self.rx_left == 0 {
+            let generation = packet_batch_generation();
+            let refill = packet_rx_batch(self.rx_batch.as_mut_slice(), NET_BROKER_BATCH_MAX_FRAMES);
+            let (frames, used) = refill.ok()?;
+            if frames == 0 || used > self.rx_batch.len() {
+                return None;
+            }
+            (self.rx_pos, self.rx_end, self.rx_left, self.rx_generation) = (0, used, frames, generation);
+        }
+        let Some((range, next)) = net_broker_batch_frame(&self.rx_batch[..self.rx_end], self.rx_pos) else {
+            // A record the kernel framed badly ends the batch.
+            self.rx_left = 0;
+            return None;
+        };
+        self.rx_pos = next;
+        self.rx_left -= 1;
+        Some(range)
     }
 }
 
@@ -262,6 +405,7 @@ pub(super) enum BrokerRxToken<'a> {
 
 pub(super) struct BrokerTxToken<'a> {
     loopback_rx: &'a mut VecDeque<Vec<u8>>,
+    tx: &'a mut crate::tx_staging::TxStaging,
 }
 
 impl Device for BrokerDevice {
@@ -272,33 +416,41 @@ impl Device for BrokerDevice {
         &mut self,
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if !self.tx.offer(packet_batch_generation(), submit_staged_frames) {
+            return None;
+        }
         if let Some(mut frame) = self.loopback_rx.pop_front() {
-            frame.truncate(self.rx.len());
+            frame.truncate(NET_BROKER_PACKET_MTU);
             self.errors.record(&frame);
             return Some((
                 BrokerRxToken::Owned(frame),
                 BrokerTxToken {
                     loopback_rx: &mut self.loopback_rx,
+                    tx: &mut self.tx,
                 },
             ));
         }
-        match packet_rx(self.rx.as_mut_slice()) {
-            Ok(len) if len > 0 && len <= self.rx.len() => {
-                self.errors.record(&self.rx[..len]);
-                Some((
-                    BrokerRxToken::Borrowed(&self.rx[..len]),
-                    BrokerTxToken {
-                        loopback_rx: &mut self.loopback_rx,
-                    },
-                ))
-            }
-            _ => None,
+        if !self.ring_rx_enabled {
+            return None;
         }
+        let range = self.next_ring_frame()?;
+        self.errors.record(&self.rx_batch[range.clone()]);
+        Some((
+            BrokerRxToken::Borrowed(&self.rx_batch[range]),
+            BrokerTxToken {
+                loopback_rx: &mut self.loopback_rx,
+                tx: &mut self.tx,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        if !self.tx.offer(packet_batch_generation(), submit_staged_frames) {
+            return None;
+        }
         Some(BrokerTxToken {
             loopback_rx: &mut self.loopback_rx,
+            tx: &mut self.tx,
         })
     }
 
@@ -508,25 +660,33 @@ impl TxToken for BrokerTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        TX_SCRATCH.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            let len = len.min(NET_BROKER_PACKET_MTU);
-            // smoltcp may leave padding/reserved bytes unwritten; never let a
-            // previous frame's bytes reach the wire.
-            buf[..len].fill(0);
-            let result = f(&mut buf[..len]);
-            if !maybe_reflect_loopback(&buf[..len], self.loopback_rx) {
-                let _ = packet_tx(&buf[..len]);
-            }
-            result
+        let len = len.min(NET_BROKER_PACKET_MTU);
+        self.tx.stage(len, |frame| {
+            let result = f(frame);
+            (result, !maybe_reflect_loopback(frame, self.loopback_rx))
         })
     }
 }
 
+/// Keep the every-other-segment ACK rule in smoltcp. Only shorten the wait
+/// for the last unacknowledged segment of a burst, which may gate the peer.
+pub(super) fn new_tcp_socket(rx_capacity: usize, tx_capacity: usize) -> tcp::Socket<'static> {
+    let rx = tcp::SocketBuffer::new(vec![0; rx_capacity]);
+    let tx = tcp::SocketBuffer::new(vec![0; tx_capacity]);
+    let mut socket = tcp::Socket::new(rx, tx);
+    // timing(pace): bounded TCP delayed ACK, not a polling cadence.
+    socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(2)));
+    socket
+}
+
 pub(super) fn smol_now() -> SmolInstant {
+    smol_instant_at(StdInstant::now())
+}
+
+pub(super) fn smol_instant_at(now: StdInstant) -> SmolInstant {
     static START: OnceLock<StdInstant> = OnceLock::new();
-    let start = START.get_or_init(StdInstant::now);
-    SmolInstant::from_millis(start.elapsed().as_millis().min(i64::MAX as u128) as i64)
+    let start = START.get_or_init(|| now);
+    SmolInstant::from_millis(now.saturating_duration_since(*start).as_millis().min(i64::MAX as u128) as i64)
 }
 
 #[cfg(test)]
@@ -534,9 +694,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tcp_socket_factory_preserves_delayed_ack_for_custom_buffers() {
+        let socket = new_tcp_socket(65_536, 131_072);
+        assert_eq!(socket.ack_delay(), Some(smoltcp::time::Duration::from_millis(2)));
+        assert_eq!(socket.recv_capacity(), 65_536);
+        assert_eq!(socket.send_capacity(), 131_072);
+    }
+
+    #[test]
+    fn owner_budget_leaves_another_turn_when_slices_have_more_ingress() {
+        let wall = StdInstant::now();
+        let now = smol_instant_at(wall);
+        let mut device = BrokerDevice::default();
+        device.ring_rx_enabled = false;
+        let mut frame = vec![0; 60];
+        frame[0..6].copy_from_slice(&QEMU_USERNET_MAC.0);
+        frame[12..14].copy_from_slice(&0x88b5_u16.to_be_bytes());
+        let budget = 2 * NET_BROKER_BATCH_MAX_FRAMES;
+        for _ in 0..=budget {
+            device.loopback_rx.push_back(frame.clone());
+        }
+        let iface = Interface::new(SmolConfig::new(HardwareAddress::Ethernet(QEMU_USERNET_MAC)), &mut device, now);
+        let mut stack = InetStack {
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            device,
+            next_port: 49152,
+            closing: Vec::new(),
+            readiness_dirty: false,
+            last_timer_sweep: wall,
+        };
+        let first = stack.poll_owner_budget_at(budget, wall, now);
+        assert!(first.ingress && first.exhausted);
+        assert_eq!(stack.device.loopback_rx.len(), 1);
+        let next = stack.poll_owner_budget_at(budget, wall, now);
+        assert!(next.ingress && !next.exhausted);
+        assert!(stack.device.loopback_rx.is_empty());
+    }
+
+    #[test]
     fn loopback_receive_keeps_owned_bytes_and_external_scratch_untouched() {
         let mut device = BrokerDevice::default();
-        device.rx.fill(0xa5);
+        device.rx_batch.fill(0xa5);
         let frame = vec![0x3c; 64];
         let original = frame.as_ptr();
         device.loopback_rx.push_back(frame);
@@ -547,7 +746,132 @@ mod tests {
                 assert_eq!(bytes, &[0x3c; 64]);
             });
         }
-        assert!(device.rx.iter().all(|&byte| byte == 0xa5));
+        assert!(device.rx_batch.iter().all(|&byte| byte == 0xa5));
         assert!(device.loopback_rx.is_empty());
+    }
+
+    #[test]
+    fn emitted_frames_queue_as_batch_records_until_flushed() {
+        let mut device = BrokerDevice::default();
+        for fill in [0x11_u8, 0x22] {
+            let token = device.transmit(SmolInstant::from_millis(0)).unwrap();
+            token.consume(61, |bytes| bytes.fill(fill));
+        }
+        assert_eq!(device.tx.frames, 2);
+        let record = net_broker_batch_record_len(61);
+        assert_eq!(device.tx.records.len(), 2 * record);
+        let (range, next) = net_broker_batch_frame(&device.tx.records, 0).unwrap();
+        assert!(device.tx.records[range].iter().all(|&b| b == 0x11));
+        let (range, end) = net_broker_batch_frame(&device.tx.records, next).unwrap();
+        assert!(device.tx.records[range].iter().all(|&b| b == 0x22));
+        assert_eq!(end, device.tx.records.len());
+        // The pad bytes of a 61-byte frame are zero, never stale data.
+        assert_eq!(device.tx.records[4 + 61..record], [0; 3]);
+    }
+
+    #[test]
+    fn abort_keeps_tcp_tuple_until_a_tx_token_accepts_reset() {
+        let wall = StdInstant::now();
+        let now = smol_instant_at(wall);
+        let mut device = BrokerDevice::default();
+        device.ring_rx_enabled = false;
+        seed_loopback_neighbors(&mut device);
+        let mut iface = Interface::new(SmolConfig::new(HardwareAddress::Ethernet(QEMU_USERNET_MAC)), &mut device, now);
+        iface.update_ip_addrs(|addrs| {
+            addrs.push(IpCidr::new(IpAddress::Ipv4(QEMU_USERNET_ADDR), 24)).unwrap();
+            addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8)).unwrap();
+        });
+        let mut stack = InetStack {
+            iface, device, sockets: SocketSet::new(Vec::new()),
+            next_port: 50000, closing: Vec::new(), readiness_dirty: false, last_timer_sweep: wall,
+        };
+        let server = stack.add_tcp_socket();
+        stack.sockets.get_mut::<tcp::Socket>(server).listen(6000).unwrap();
+        let handle = stack.add_tcp_socket();
+        stack.sockets.get_mut::<tcp::Socket>(handle)
+            .connect(stack.iface.context(), (IpAddress::v4(127, 0, 0, 1), 6000), 50000).unwrap();
+        stack.poll_owner_budget_at(16, wall, now);
+        assert_eq!(stack.sockets.get::<tcp::Socket>(handle).state(), tcp::State::Established);
+        let generation = packet_batch_generation();
+        stack.device.tx.stage(64, |buf| { buf.fill(0x11); ((), true) });
+        stack.device.tx.flush(generation, |_, _| Some(0));
+        stack.remove(InetTransport::Tcp(handle), true);
+        stack.reap_closing(wall);
+        assert_eq!(stack.closing.len(), 1);
+        assert!(stack.sockets.get::<tcp::Socket>(handle).remote_endpoint().is_some());
+        assert_eq!(stack.next_ephemeral_port(), Some(50001), "pending reset owns its port");
+
+        // Return credit without opening a broker on the test host. The next
+        // egress can stage the loopback RST before reaping the socket.
+        stack.device.tx.flush(generation, |_, count| Some(count));
+        stack.poll_owner_budget_at(8, wall, now);
+        assert_eq!(stack.sockets.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+        assert!(stack.closing.is_empty());
+        assert!(!stack.sockets.iter().any(|(id, _)| id == handle));
+    }
+
+    #[test]
+    fn tx_backpressure_retains_only_the_unaccepted_suffix_in_order() {
+        let now = SmolInstant::from_millis(0);
+        let mut device = BrokerDevice::default();
+        for fill in [0x11_u8, 0x22, 0x33] {
+            device.transmit(now).unwrap().consume(61, |bytes| bytes.fill(fill));
+        }
+        let generation = device.tx.generation;
+        device.tx.flush(generation, |_, frames| {
+            assert_eq!(frames, 3);
+            Some(1)
+        });
+        assert!(device.tx.blocked);
+        assert_eq!(device.tx.frames, 2);
+        assert!(device.transmit(now).is_none());
+        device.loopback_rx.push_back(vec![0; 60]);
+        assert!(device.receive(now).is_none());
+        assert_eq!(device.loopback_rx.len(), 1, "must not dequeue before reply capacity");
+        device.tx.flush(generation, |_, _| Some(0));
+        assert_eq!(device.tx.frames, 2);
+        device.tx.flush(generation, |records, frames| {
+            assert_eq!(frames, 2);
+            let (first, next) = net_broker_batch_frame(records, 0).unwrap();
+            let (second, end) = net_broker_batch_frame(records, next).unwrap();
+            assert_eq!(records[first], [0x22; 61]);
+            assert_eq!(records[second], [0x33; 61]);
+            assert_eq!(end, records.len());
+            Some(frames)
+        });
+        assert_eq!(device.tx.frames, 0);
+        assert!(device.receive(now).is_some());
+    }
+
+    #[test]
+    fn deferred_tx_cannot_cross_a_dvm_session_generation() {
+        let mut device = BrokerDevice::default();
+        let now = SmolInstant::from_millis(0);
+        device.transmit(now).unwrap().consume(61, |buf| buf.fill(0x11));
+        let generation = device.tx.generation;
+        device.tx.flush(generation, |_, _| Some(0));
+        device.tx.flush(generation.wrapping_add(1), |_, _| panic!("stale TX submitted"));
+        assert!(!device.tx.blocked);
+        assert!(device.tx.records.is_empty());
+    }
+
+    #[test]
+    fn receive_batch_hands_out_records_in_order_and_drops_a_retired_generation() {
+        let mut device = BrokerDevice::default();
+        let mut at = 0;
+        for (len, fill) in [(60_usize, 0xa1_u8), (64, 0xb2)] {
+            device.rx_batch[at..at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+            device.rx_batch[at + 4..at + 4 + len].fill(fill);
+            at += net_broker_batch_record_len(len);
+        }
+        (device.rx_pos, device.rx_end, device.rx_left) = (0, at, 2);
+        device.rx_generation = packet_batch_generation();
+        let first = device.next_ring_frame().unwrap();
+        assert_eq!((first.len(), device.rx_batch[first.start]), (60, 0xa1));
+        device.rx_generation = packet_batch_generation().wrapping_sub(1);
+        // The second frame was drawn before the session changed: it is gone,
+        // and the refill that follows finds no ring on a host test.
+        assert!(device.next_ring_frame().is_none());
+        assert_eq!(device.rx_left, 0);
     }
 }

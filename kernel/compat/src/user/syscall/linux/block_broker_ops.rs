@@ -412,18 +412,12 @@ fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
             None => Ok(block_api::dvm_completion_or_fault_pending()),
         }
     };
-    let ticks_per_second = crate::arch::rtc::ticks_per_second().max(1);
-    let timeout_ticks = args
-        .timeout_ms
-        .saturating_mul(ticks_per_second)
-        .div_ceil(1000)
-        .max(1);
-    let deadline_tick = crate::arch::rtc::ticks().saturating_add(timeout_ticks);
+    let deadline = crate::arch::rtc::Deadline::after_millis(args.timeout_ms);
     loop {
         if ready()? {
             return Ok(0);
         }
-        if crate::arch::rtc::ticks() >= deadline_tick {
+        if deadline.reached() {
             return Err(LINUX_ETIMEDOUT);
         }
         let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
@@ -447,7 +441,7 @@ fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
                 continue;
             }
         }
-        if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline_tick) {
+        if !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline) {
             block_api::disarm_dvm_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
             return Err(LINUX_EBUSY);

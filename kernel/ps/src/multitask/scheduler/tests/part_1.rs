@@ -45,10 +45,10 @@ fn kernel_stack_top_is_aligned_for_sysv_rust_calls() {
 
 #[test]
 fn architectural_restore_is_required_exactly_for_a_task_switch() {
-    let same = SchedulerDispatch::new(0x1000, 119, 7, 7);
+    let same = SchedulerDispatch::new(0x1000, 7, 7);
     assert!(!same.requires_architectural_restore());
 
-    let switched = SchedulerDispatch::new(0x2000, 119, 7, 9);
+    let switched = SchedulerDispatch::new(0x2000, 7, 9);
     assert!(switched.requires_architectural_restore());
     assert!(!switched.requires_address_space_restore(0x1234_0000, 0x1234_0000));
     assert!(switched.requires_address_space_restore(0x1234_0000, 0x5678_0000));

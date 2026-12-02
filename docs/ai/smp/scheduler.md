@@ -143,7 +143,7 @@ or mailbox lock is forbidden. Internal duplicate ownership, lost generation,
 invalid queue order, or dispatch on an unready CPU panics.
 
 An empty periodic edge is not itself dispatch authority. After CPU0 has
-serviced the shared deadline registry, both BSP RTC and PIT/LAPIC leaves retain
+serviced the shared deadline registry, every CPU's timer leaf (BSP registry/quantum edges included) retains
 the exact current continuation when it is either the sole User task or the
 CPU's published Idle task and there is no local queue/mailbox work, foreign
 runnable load, deferred reschedule, or user-return request. Each checked source

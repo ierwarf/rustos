@@ -6,23 +6,616 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
-## Network speed: open items (2026-12-01)
+## Network speed: distinguish passt partial ACK from link loss (2026-12-02)
+
+- Prior exact-start matching overstated DVM/QEMU loss. The retransmit starts
+  at a new byte boundary. `1gb-isolate/link-loss/check-spans.py` finds the
+  original covering frame before the higher-sequence frames in all eleven
+  stalls (seven old captures plus four new Linux virtio descriptor traces).
+  The first ACK split a 1460-byte frame after 620–1128 bytes; only one or two
+  ACKs at the partial boundary were visible, and the new-start retransmit
+  arrived around 1 s later. Neither an absent sequence-start nor a successful
+  relay send proves a packet was lost before the QEMU filter. New descriptor
+  probes accepted the complete flows; the module and relay were restored and
+  regular DVM artifacts re-signed and verified.
+- On passt `2026_10_02.cba3570`, `tcp_data_from_tap()` queues a batch with a
+  nonblocking host `sendmsg`. A short write advances only its accepted prefix
+  and discards the suffix, queuing a two-copy ACK for recovery. In one trace the
+  first partially ACKed frame was wholly inside the advertised window: prior
+  edge was 291604 bytes past the eventual ACK boundary. The LOCAL/low-RTT
+  fast path advertises `tcpi_snd_wnd` without the host socket queue-credit
+  check used for other peers. The isolated backend candidate applies the
+  existing send-queue accounting for those connections too. In a two-boot
+  ABBA capture (one 1 GB upload and eighteen fresh 16 MiB uploads per boot),
+  stock had 3/38 ~1 s upload gaps and the credit candidate 0/38. The 1 GB
+  captured uploads stayed around 4.5 s in both variants.
+- The final, pinned optional build is `tools/kvm-passt/`. It also saturates
+  subtraction when scaled usable send-buffer credit is below queued memory.
+  With the host application deliberately waiting 12 ms to read each upload,
+  stock reproduced all 19 pauses and each stalled sequence matched an exact
+  logged short-write boundary. The final patch gave 0/19; 16 MiB upload median
+  1144.20 -> 110.74 ms, both KVM smokes accepted. The tracked wrapper also
+  passed two clean uncaptured signed KVM boots: 1 GB 4.32/3.86 s and
+  4.12/3.73 s down/up; all eighteen 16 MiB uploads per boot completed within
+  93 ms. Slirp default, RustOS TCP timers and DVM artefacts are unchanged.
+  Verification is local IPv4 stream mode, not a claim about WAN, vhost-user
+  or every possible host load.
+- Default slirp is an independent throughput constraint: the direct Linux
+  guest using slirp spent 5.05 s on 1 GB upload vs RustOS 6.28 s. RustOS still
+  made 111729 `send()` calls for that upload and 61258 `recv()` calls for the
+  download. Most measured syscall wall is not copy-body CPU. The wake/clock
+  changes do not remove these synchronous dispatches or the DVM data path;
+  don't report a scheduler or throughput gain from the corrected tail alone.
+
+## Network speed: netd correctness and wake coverage (2026-12-02)
+
+- Netd now shares one epoch primitive for readiness broadcast and refund wake.
+  It does not issue a Condvar wake without a registered sleeper. Deferred
+  poll uses a single AcqRel runner/request latch instead of two SeqCst
+  atomics. Worker reply transfer, owner publication, readiness enrolment and
+  bounded TX staging are source-backed via `formal/ring-proofs.d/p3.tsv`;
+  see the scope table in `docs/ai/ring-proofs.md`. Native regression: without
+  TX credit an aborted TCP tuple and its port stay owned until reset staging,
+  not just until an attempted egress. Graceful TIME-WAIT isn't reset.
+- First-flight tests (`build/net-speed-bench/1gb-isolate/startup-loss/`) ran
+  one 1 GB pair plus 18 fresh 16 MiB uploads. Under passt stream, two
+  raw-frontier boots caught 7 ~1 s pauses across 38 uploads. The missing
+  sequence was already successfully submitted through Linux AF_PACKET in
+  each case, but only present at the QEMU Ethernet capture after retry.
+  Missing spans were not in netd/DVM staging. The isolated PACKET_QDISC_BYPASS
+  candidate still reproduced 4/38, including one smoke with no parked RX
+  marker despite transfer completion; the candidate was removed and regular
+  signed DVM artifacts rebuilt. The earlier after-raw inference matched
+  packet starts rather than byte intervals; the section above supersedes
+  the link-loss attribution. QEMU's passt vhost-user mode booted the relay
+  but timed out at the TCP gateway check, even when pointed at the running
+  local service on port 18765; it provides no alternate throughput or
+  reliability evidence. Keep slirp as the default.
+- Native netd 138 passed (one ignored); `lane_p3_concurrency` 12 tests and
+  both serialized-pass model schedulers passed. `cargo xtask check` and
+  source-contract check passed (source-contract warnings are in existing
+  scheduler/pager code). Latest signed 1-vCPU image passed the 1 GB pair
+  and all 18 fresh 16 MiB uploads on slirp and passt stream. Slirp
+  4.07/6.28 s down/up; stream passt 4.45/4.40 s. No reliable end-to-end
+  speedup was established for the wake optimization. The whole `lane_r3`
+  passed 24 tests after repairing an unrelated stale rootd proof: it must
+  race two cadenced inline fallbacks, not a dedicated forced kernel edge
+  against a periodic fallback. No production rootd policy change or PR seal.
+
+## Network speed: TX backpressure follow-up (2026-12-02)
+
+- The apparent time in `Instant::now()` was not clock arithmetic. Alternating
+  libc and raw `clock_gettime` at the owner site put ~23–42 µs into whichever
+  syscall ran first; the second took only ~0.3–0.5 µs. A private, single-vCPU
+  image bypassed that clock entry (<0.2% of wall) without a material throughput
+  change (3.80/7.01 s down/up vs 3.88/7.14 s). The RX broker then took
+  2.81/4.91 s (74%/70% of wall). The clock speedup candidate was rejected;
+  the remaining investigation is scheduling across the first kernel crossing,
+  not glibc, HPET, or sampling intervals. No diagnostic clock ships.
+- TX keeps an unaccepted suffix in its existing bounded netd batch. While it
+  is retained, neither new TX tokens nor ingress needing a reply token can
+  jump ahead. The owner can park on the TX consumer cursor instead of RX
+  and still service IPC and deadlines. The Linux relay sends one combined
+  progress kick; the I/O manager checks credits relative to its own cursor.
+  Aperture version 2 prevents pairing with a relay that cannot publish this
+  wake. The lease transition retires cached RX/TX under the netd state lock.
+- `cargo xtask check`, netd (137 passed, one ignored), I/O manager (89),
+  driver-domain protocol (29), four selected Loom cases, the DVM network
+  selftest, and the signed DVM rebuild passed. No PR seal was attempted.
+- Clean single-vCPU 1 GB smoke (`1gb-isolate/tx-fixed-*`): slirp 3.76/6.48 s
+  down/up; passt 4.55/3.51 s versus the earlier 3.51/9.18 s. The passt upload
+  actually observed the TX-space wake while TX occupancy reached 64. A
+  second clean 1-vCPU boot ran 3.99/3.65 s; 4-vCPU smoke ran 4.20/3.90 s
+  (no matched 4-vCPU baseline or PR seal). Polling-only network smoke also
+  passed (not a 1 GB measurement). The header-captured run had one
+  ~1 s upload-start loss vs eight in the old
+  instrumented capture. It was not accompanied by a demonstrated broker
+  capacity drop; these capture images have different instrumentation, and
+  the remaining loss point is unknown. The clean run had a separate ~1 s
+  download-start gap; do not claim all passt stalls or a download speedup.
+
+## Network speed: 1 GB isolation (2026-12-02)
+
+- One local HTTP flow of exactly 1,000,000,000 bytes per direction; host and
+  client independently checked bytes. Artifacts: `build/net-speed-bench/1gb-isolate/`.
+  Native host loopback 0.438/0.473 s down/up. Without packet capture, direct
+  Linux guest on the DVM kernel took 1.242/5.047 s (slirp), 0.824/1.561 s
+  (passt). RustOS through the regular DVM took 4.450/6.607 s (slirp),
+  3.510/9.176 s (passt), with a coarse ring sampler. One boot per cohort;
+  host loopback is an upper bound, not a matched guest-stack baseline.
+- Slirp TX is already slow in direct Linux; changing to passt without
+  fixing RustOS's burst loss is not an upgrade. RustOS passt upload had five
+  ~1 s gaps with both rings empty; a private owner profile independently
+  captured ~18 s of recurring gaps and 262 frames not accepted by the TX
+  broker during a 23.14 s upload, versus zero rejected in the profiled
+  slirp upload. Low sampled steady-state occupancy does not rule out
+  transient ring-full loss. Header-only capture plus per-rejected-frame
+  sequence records (`profile-v2-passt`) matched **all eight** ~1 s pauses:
+  the first TCP segment after each pause had been rejected by the TX broker
+  and was never seen on the virtual Ethernet link before retransmission.
+  The cumulative ACK was still at precisely that byte and no zero-window
+  ACK was observed. Fix the TX handoff to reserve/backpressure transport
+  capacity before smoltcp commits a send; do not mask this by making the RTO
+  shorter or increasing the ring size.
+- A second profile (`profile-v2-slirp`) measured owner turns at 3.51 s of
+  3.97 s download and 5.85 s of 6.80 s upload (elapsed durations, not CPU).
+  Request dispatch plus reply were only 0.16/0.27 s. Inside the owner turn,
+  the measured ingress/egress stack path took 0.83/1.32 s; readiness scans,
+  readiness publication, and condition-variable wakes were small. RX broker
+  copies/refills contribute 0.46/0.59 s within the measured stack span.
+  Upload drew ~687k RX frames in slirp (mostly ACKs), versus ~117k in the
+  first passt profile.
+- The bracket immediately around `StdInstant::now()` closed the remaining
+  wall-time gap (`profile-v3-slirp`). Download: **2.958 / 4.615 s** (64%;
+  71,687 reads, mean 41.3 µs elapsed). Upload: **4.368 / 7.038 s** (62%;
+  162,148 reads, mean 26.9 µs elapsed). The actual stack poll was
+  0.963/1.362 s, and dispatch plus reply just 0.221/0.311 s. These are
+  nested wall spans, not additive CPU costs. The image calls glibc
+  `clock_gettime(CLOCK_MONOTONIC)` for `Instant::now`; the boot selected
+  invariant TSC, not HPET. The split between libc, kernel clock syscall
+  and scheduling in that span was not measured. First isolate those
+  layers, then consider a validated Ring 3 monotonic fast path or sharing
+  an authoritative sample across decisions without lengthening deadlines.
+  KVM checks and byte-count guards passed. All private source overlays
+  restored byte-for-byte; no production code change in this investigation.
+
+## Network speed: split packet processing (2026-12-02)
+
+- Current implementation separates bounded ingress and egress stages in the
+  single `netd` owner. One RX slice uses the existing broker record bound;
+  TCP terminal observations retain ingress order, and ACK/data TX flush on
+  batch capacity or turn end. ABI, scheduler wake ownership and DVM relay
+  behavior are unchanged. The trial zero-budget IPC send offer was reverted
+  (default slirp 4 MiB upload 58.32→58.60 ms in the paired single boots).
+- Two isolated 2 ms ACK builds under passt gave 55.74 and 55.92 ms per
+  4 MiB download (three samples each), vs 159.67 ms with 10 ms. Data-to-ACK
+  p95 went from ~9.5–10.4 to ~1.4–2.4 ms; the ratio of pure ACKs to data
+  frames stayed ~4–6%, not the ~100% of immediate ACK. Kept delayed ACK;
+  did not sweep shorter delays or resize rings. New and buffer-resized TCP
+  sockets share a factory so they cannot silently fall back to 10 ms.
+- Private DVM relay instrumentation (`net-plan/dvm-profile`) sampled
+  `PACKET_STATISTICS` after each quiet-separated large flow. Six flows per
+  backend: zero AF_PACKET drops, truncations, and raw TX failures in both
+  slirp and passt. Passt did hit the RX-full branch on some downloads, but
+  without loss in these samples. These runs do not localize the earlier
+  rare one-second upload retransmission. Diagnostic source restored
+  byte-for-byte and the regular DVM release artifacts re-signed/verified.
+- Clean single-vCPU KVM, three 4 MiB samples per boot: slirp control
+  down 37.03/35.47 ms, up 57.77/56.78 ms; final passing boots down
+  31.36/32.08 ms, up 55.76/66.54 ms. One additional boot finished every
+  transfer (down 29.72 ms, up 57.07 ms) but failed smoke before its 55 s
+  deadline because `dvm-network: RX doorbell woke packet waiter` was absent.
+  The identical image passed on retry; the required evidence was not relaxed.
+  Passt control 159.67/44.77 ms down/up vs final 51.33/33.89 ms. The four-vCPU
+  slirp smoke passed (29.82/57.54 ms); no matched four-vCPU control. The slirp
+  upload target and three independently paired boots are not established.
+  Do not claim that the synchronous TX contention was removed.
+- `cargo xtask check`, `cargo test -p netd` (135 passed, one ignored), and
+  `git diff --check` passed. `formal/selftest.sh` failed on current SMP
+  source-conformance requirements (e.g. missing `NEXT_DEADLINE`, scheduler
+  dispatch/cohort sequence checks); see `net-plan/formal-selftest.log`.
+  No PR seal, matched concurrent-flow, or WAN qualification. Next design
+  work is to decouple stream bytes from synchronous IPC, retaining the IPC
+  control path and explicitly specifying writer ownership, credit, readiness,
+  FIN/RST and revoke. Do not try another ACK or packet-budget sweep.
+
+## Network speed: bottleneck isolation (2026-12-02)
+
+All new runs are local 4 MiB, 1 RustOS vCPU, with probe output off the timed
+path. Data and private signed probe images are under `build/net-speed-bench/`.
+
+- **Upload on default slirp:** paired kernel/owner TSC stamps in
+  `bottleneck/top-slirp` locate the wait before netd starts the next IPC
+  receive. For 64 sampled sends, that interval is 73.2% of synchronous IPC
+  wall time (median 28.6 µs); 98.9% of it overlaps the owner's preceding
+  `run_readiness_turn`, not the previous reply. Handler-to-reply is only
+  1.6 µs median. This is serialization of packet turns with synchronous
+  stream requests, not measured IPC-copy CPU. Repeated on passt: 67.6% of
+  IPC time is pre-receive, 98.5% overlaps the stack turn (23 sends).
+- **Download under passt:** same-image slirp/passt ABBA (`1-slirp` through
+  `4-slirp`, all accepted) negotiated no WS / WS 8 on the SYN-ACK; down
+  flight ceilings ~64 / 128 KiB. Median download nevertheless went
+  36.71→155.07 ms (6 samples each). A direct Linux guest with the same
+  kernel, server and backends measured 22.91 / 25.48 ms (one boot each),
+  ruling out a similar passt-alone regression in that control. RustOS's
+  passt traces repeatedly wait ~10 ms for the receiver ACK; after the ACK,
+  the next burst comes in ~0.1–0.7 ms. A 64 KiB receive buffer on netd
+  did not fix this: 128 / 64 KiB medians were 194.31 / 242.18 ms in the
+  same `top-passt` boot. RX ring reached 64 four times in the coarse
+  sampler; full-ring intervals do not explain the ~10 ms periodic gaps.
+- **Delayed-ACK causal check:** the private `bottleneck-ack0` image disabled
+  only smoltcp's default 10 ms delayed ACK relative to `bottleneck-top`.
+  Passt down 221.17→49.33 ms median (six per side, feeding the same
+  interleaved 64/128 KiB probe); the recurring ~10 ms pauses disappeared
+  in pcap. Slirp down 33.59→37.08 ms, inside the measured ranges, so do
+  not globally disable delayed ACK on this evidence. Passt still had a
+  roughly 1-second upload retransmission tail in each arm; the exact loss
+  point is unproven. Next test a short/adaptive ACK policy for interactive
+  and burst-end traffic, then verify throughput, ACK count, fairness and
+  WAN. For default slirp upload, test bounded RPC/stack interleaving or
+  shared byte queues to avoid one scheduling dependency per send.
+- Removed all private guest hooks and ACK overrides from the source. No
+  product TCP policy or Linux relay change in this follow-up. The ABBA,
+  buffer and ACK probe KVM runs all exited zero and observed both
+  doorbells. No new SMP/WAN or formal PR seal evidence.
+
+## Network speed: direct RX follow-up (2026-12-02)
+
+- Implemented the exact-netd bounded IPC receive with RX enrolled on the same
+  scheduler arm, removed the user relay thread, and kept the polling-only
+  fallback separate. The first candidate failed under real traffic: the
+  ring and kernel trace showed immediate `-EAGAIN` with queued RX, but libc
+  collapsed it to `-1` and netd applied 1→2→…→100 ms receive backoff. Raw IPC
+  result handling fixed it; both MSI-X directions were then observed in KVM.
+  The stack now takes one clock sample per poll budget and flushes ACKs with
+  the TX batch on capacity or turn end. Exact lease retries don't retire
+  valid buffered frames. See `abi/driver-domain.md` for the contract.
+- Evidence is under `build/net-speed-bench/`: `direct-control{,-2}` and
+  `direct-release{,-2}` are two 1-vCPU boots per side, three 4 MiB local
+  samples per boot. Pooled down 30.41 → 37.79 ms, up 51.23 → 69.19 ms.
+  An earlier clean candidate (`direct-final`) ran at 24.06 / 45.15 ms; do
+  not claim a repeatable throughput speedup. The 4-vCPU release benchmark
+  and 1-vCPU explicit polling-mode traffic smoke passed. Public WAN samples
+  are not repeatable A/B evidence.
+- `direct-fixed-profile` shows download owner CPU ~3.10 µs/data frame vs
+  ~3.94 in the earlier control; clock ~0.21 µs/frame, RX broker ~1.07,
+  ACKs/flush 1→3.95. Upload: ~46% empty RX broker calls; TX batches ~3.24
+  frames and zero recorded TX drops in the selected windows. In the warm
+  six-sample 16 KiB upload sweep, 41.17 ms wall and 36.30 ms inside the
+  client kernel's synchronous netd IPC scope (overlapping netd packet work
+  and scheduler wait, not pure IPC CPU). Decode ~0.29 ms. 4/16/32 KiB write
+  caps: 52.01/41.17/44.62 ms and ~1025/620/600 sends. Increasing write size
+  above 16 KiB does not remove the short sends. The 16-vs-64 ingress-turn
+  A/B (`direct-cpu16-*` vs `direct-cpu-profile-*`) tied in two boots per
+  side; kept 64.
+- Wire (`direct-release*`, slirp): down peaks at ~64 KiB in flight and
+  spends much of the transfer near that ceiling; up peaks at one MSS with
+  many intervals of no data outstanding, so it is not the same window
+  bottleneck. Next compare the same image against passt/tap before tuning
+  download ACK pacing. For upload, prototype a bounded shared stream data
+  plane, with IPC for control and revocation, rather than widening the
+  existing message. For netd CPU, measure/reduce empty RX calls before
+  widening the DVM ring or adding GRO.
+- Boot-to-benchmark debugcon bytes (same ~45 s; no stage dumps yet) fell
+  from 217–218 KB to 138–141 KB. The 1 s UI heartbeat retained acceptance
+  fields and shrank from ~1011 to ~352 wire bytes. Nonrequired trace records
+  remain available with opt-in tracing. The preemptible background writer
+  drains up to 32 records per turn (was 8); raw QEMU `0xe9` is still a
+  single-byte chardev path. No required-milestone-loss marker in these runs.
+- `direct-log-profile` used an ABBA run in one boot (six 4 MiB samples per
+  mode/direction), exact writer task ID 1, and raw port byte counters. With
+  interleaved client output the writer occupied a median 8.26 ms down /
+  17.13 ms up; buffering client records outside the timed work made that
+  0.07 / 0 ms. Wall 38.75→38.16 ms down, 67.62→60.10 ms up in that one
+  boot. Do not count log CPU as a network data-path cost or turn its removal
+  directly into wall-time savings. The default private probe now defers its
+  output until after measurement. Removed all guest TEMP-STAGE hooks and
+  the former 20-second completion delay. The final clean 1-vCPU run
+  (`direct-quiet-final`) passed both doorbell checks and all samples: local
+  4 MiB down/up 34.63/63.67 ms (3/3 each), 1 KiB 1.25/1.17 ms (5/5 each).
+  This is a different logging regime from the original control, not a new
+  matched speedup claim.
+
+## Network speed: open items (2026-12-01, historical)
 
 Closed and removed from this file: doorbell default, pagerd busy loop, relay
-warm-poll, and the 4-vCPU boot flake (`claim_mapping` stale free-list `next`,
-150/150 boots after the fix, regression test in the ledger tests).
+warm-poll, the 4-vCPU boot flake (`claim_mapping` stale free-list `next`,
+150/150 boots after the fix, regression test in the ledger tests), and the
+4 ms PIT tick.
 
-- WAN 25 MB down is ~25% below host Linux (229-240 vs ~302-315 Mbps) and the
-  local slirp path is far below a Linux guest. Evidence points at the 128 KiB
-  TCP window (256 KiB gave no gain beyond noise), ~24 us per frame through
-  `SYS_RUSTOS_NET_BROKER`, 1-2 ms ack gaps and the 4 ms PIT tick. Next:
-  per-frame batching in the broker, tickless/hrtimer clockevent.
-- Not measured: 2 and 8 vCPU, `--host-cpu-pressure`, `verify-all --profile pr`.
+Timer (2026-12-02): the PIT/PIC clockevent is deleted. Every CPU, BSP included,
+runs one-shot LAPIC TSC-deadline (`kernel/hal/src/arch/timer.rs`); the BSP edge
+is min(quantum end, next sleeper-registry due), and a CPU registering an
+earlier sleeper kicks the BSP with vector 0xe3. Quantum is
+`QUANTUM_NANOS` = 4 ms measured from the handler's own TSC read; no grid.
+Boots on this tree before the `ipc_call_admission` fix below: 1 vCPU 1/1,
+4 vCPU 56/56 + one failure (below), 8 vCPU 10/10. Bench (1 vCPU, doorbell,
+`timer-1201`/`timer2-1201` vs `final-1201`): local 1 KiB down 2.9 -> ~1.0-1.3
+ms, WAN 1 KiB up 23.7 -> ~18 ms, WAN 25 MB down 229 -> 241-247 Mbps, WAN 25 MB up
+209 -> 199-236 Mbps (noisy), host Linux ~302-315 Mbps down.
+
+- 4-vCPU failure (1 in 72 boots): mmap returned ENOSPC from
+  `ipc-donation-handoff-refused`. `refused_wake_can_keep_delivered_reply`
+  read queued/received/answered request state in the reverse of its
+  transition order, so a receiver taking the request between two reads made
+  every read false and the call was cancelled under its receiver. Reordered
+  to transition order; after it, rebuilt tree boots 5/5 at 4 vCPU and 5/5 at 8 vCPU
+  (small sample; the failure was 1 in 72).
+- 1-vCPU bench boots (and half of plain 1-vCPU boots) no longer print
+  `dvm-network: RX doorbell woke packet waiter`, so `BENCH_DOORBELL=1` runs
+  exit 1 after completing all samples. The marker needs netd parked when the
+  IRQ lands; the 4 ms PIT tick used to make that deterministic. Traffic is
+  fine (`dvm-network-traffic-ready=true`); use `BENCH_DOORBELL=0` for 1 vCPU
+  or drop the marker gate.
+- MTRR/PAT root cause (2026-12-02): the DVM's ivshmem BAR2 sits at 0xf0800000,
+  inside the firmware's uncachable MTRR range (0xc0000000-0xffffffff). Linux
+  `pat_x_mtrr_type()` downgrades the relay's write-back mapping to UC-, so each
+  1440-byte frame cost 38-70 us of uncached accesses (RustOS's own WB mapping:
+  ~0.12 us). `board/overlay/etc/init.d/S11rustos-dvm-aperture` now disables any
+  uncachable MTRR reg overlapping a 1af4:1110 BAR2 before the relays start
+  (non-fatal; safe because KVM ignores guest MTRR for coherent-DMA guests).
+  Not yet checked: whether the dvm-block/display relays gain from it.
+- Same-slirp comparison (1 vCPU RustOS vs Linux guest with the same DVM kernel
+  and `-netdev user`), local server, after the aperture fix: 4 MB down 30 ms
+  (1.1 Gbps) vs Linux 7.4 ms (4.6 Gbps); 4 MB up 50 ms (650 Mbps) vs 25 ms
+  (1.3 Gbps); 1 KiB ~1.9 ms vs 0.77 ms. WAN is internet-limited and at parity
+  (slirp's SYNACK carries no window scale, so a guest-to-WAN TCP window is
+  64 KiB): 4 MB down RustOS 120-176 ms, Linux 147-149, host 138. Cloudflare
+  throttles repeated 25 MB downloads (http=71), so interleave A/B runs.
+- Tried and dropped: re-polling at once after an ingress burst instead of the
+  1 ms `MIN_WAIT` (local 4 MB down 30 -> 30 ms, 1 KiB unchanged), so the wait is
+  not the gap. What remains is CPU per frame on one vCPU: RustOS consumes ~6 us
+  per RX frame versus ~4.8 us for slirp to produce one, plus one
+  `SYS_RUSTOS_NET_BROKER` call, `poll_one` (two `Instant::now`), and a
+  relay-thread -> condvar -> worker -> request-worker hop chain per burst.
+  Next: batch broker receive/transmit (`kernel/io-manager/src/io/dvm_network.rs`
+  copy loops are 4-byte volatile), `recvmmsg`/`sendmmsg` in the relay, and a
+  sub-ms sleeper registry. Profile with the pcap + ring-sampler tools before
+  choosing; the per-frame split has not been measured inside netd.
+- Sleeper registry (2026-12-02, closed): deadlines are `rtc::Deadline`, monotonic
+  nanoseconds, in the registry and in every timeout caller (IPC reply, futex,
+  poll/epoll/select, local fd/unix, block/input/app-buffer/gpu brokers, Win32
+  sync, nanosleep). `ticks()` stays the 1024 Hz accounting stamp. 1-vCPU bench
+  (`dl-1201` vs `poll0-1201`): nanosleep(200 us) mean 1952 -> 255 us (Linux
+  ~260), nanosleep/poll(1 ms) 1951 -> 1027 us, local 1 KiB down 2.0 -> 0.80 ms
+  (Linux 0.77), local 1 KiB up 1.76 -> 1.2 ms, local 4 MB down 30 -> 24.3 ms
+  (Linux 7.4), up 52.8 -> 45.6 ms (Linux 25). Boots 3/3 each at 1, 4, 8 vCPU;
+  kernel-hal 14 and kernel-compat 605 lib tests, `cargo xtask check` pass.
+  Not run: `formal/verify-all.sh --profile pr` (formal strings for renamed
+  `arm_sleep_waiter_until`/netd wire-deadline test were updated; only
+  `formal/run-source-conformance.sh` and `cargo xtask check` were executed).
+  The `deadline_tick` variables were renamed to `deadline_at` with their formal
+  anchors.
+- Local 4 MB CPU split (2026-12-02, 1 vCPU, per-slot `settled_cpu_ns` read at
+  phase start/end through temporary clock ids; instrumentation removed). Wall
+  ~28 ms down / ~50 ms up: kernel boot task (the CPU's idle loop, tid 1, slot
+  16) 25-30%, client 16%, netd 46-48% (six threads: four request workers at
+  ~2.3 ms each down / ~4.5 ms up, readiness worker, packet relay). Earlier
+  sampling saw only three netd threads and wrongly concluded netd was ~18%;
+  that conclusion and the "batching saves <=8%" bound are withdrawn. The
+  debugcon task is not the cost (0-2 turns per phase). Per request:
+  `recvfrom` ~70-80k cycles, `sendto` ~68k cycles, because
+  `handle_inet_recv_in_state`/`handle_inet_send_in_state` run
+  `stack.poll_budget(8)` before and after the copy (resp. 4 and 16) under the
+  global net-state lock, i.e. the request thread does the ring RX/TX itself.
+  Client: ~330 recv + ~30 poll calls down (12.7 KB each), ~600 send + ~40 poll
+  calls up (7 KB each). Per-frame RX broker syscall ~4k cycles, TX ~7k.
+  Hoisting clock reads in `inet_stack.rs` gave no gain (down 22.1/24.0 vs
+  24.5/25.6 ms, up 33.5/40.7 vs 43.2/45.1) and was reverted.
+  Linux parity (7.4 / 25 ms) needs roughly a 4x cut of the whole path; removing
+  broker syscalls alone is ~6 of 28 ms. Candidate stages: (1) one packet pump
+  instead of poll_budget in every request thread, (2) map the DVM ring into
+  netd (copy-then-validate in ring3) so RX needs no syscall and TX one
+  doorbell per batch, (3) fewer client round trips (larger recv/send, direct
+  socket data path), (4) drop the 4-worker request pool on 1 vCPU.
+- Stage profile of the netd data path (2026-12-02, 1 vCPU, rdtsc around each stage,
+  3.99 GHz TSC, diagnostics removed; wall inflated ~20% by the counters). 4 MB down:
+  broker RX ~5.8k cycles/call (3390 calls, 5.0 ms), TX ~8.6k (1510 ACKs, 3.3 ms).
+  4 MB up: RX ~5.5k (4476 calls, 6.1 ms; only ~1450 are ACK frames, the rest return
+  empty), TX 13-15k (2807 data frames, 9-10 ms). A `recvfrom` op is ~100k cycles,
+  of which the inline `poll_budget` calls are ~93k (60k before, 33k after the copy)
+  and lock+copy ~5k; a `sendto` op is ~83-130k with ~6.8 RX syscalls in its
+  pre-poll. So the request threads are not duplicating work: per-frame broker
+  syscalls are the cost (down ~24% of wall, up ~24%), smoltcp itself <1k/frame.
+  Consequence: consolidating the packet pump or shrinking the request-worker pool
+  would save well under 1 ms of 28; do not do it for speed. Real levers are the
+  per-frame broker cost (syscall + lease lock + 4-byte volatile copy of a frame
+  another core just wrote, ~23 cache-line pulls), empty RX polls on upload, one
+  doorbell per TX frame, and frame count (no GRO/TSO between relay and netd).
+- Broker batching (2026-12-02, uncommitted): `SYS_RUSTOS_NET_BROKER` ops 0x8002/0x8003
+  (single frame) are replaced by `PACKET_TX_BATCH`/`PACKET_RX_BATCH` (<=16 frames per
+  call, record format and ordering in `docs/ai/abi/driver-domain.md`), `rep movsb`
+  slot copies, one doorbell per TX batch, netd `BrokerDevice` RX buffer with a
+  session generation and a TX batch flushed once per `poll_one`. Same-session 1-vCPU
+  A/B (`dl-1201` baseline vs `s2b-1202`): local 4 MB down about -20%, up about
+  -15%. Kept. Not reached: Linux parity (7.4 / 25 ms), ~3.5x still.
+  Measured and dropped (`s3-1202`, `s2-1202`): skipping the inline `poll_budget` in
+  recv/send (netd "pump only" model) was 10-15% SLOWER, because the inline poll
+  avoids a relay -> worker -> request-thread hop on one vCPU; the "consolidate the
+  pump" advice above is therefore withdrawn, not just "not worth it". The up-direction
+  TX batch is mostly size 1 for ACKs since each poll turn flushes.
+  Unverified: `formal/verify-all.sh --profile pr`, multi-vCPU boot of this change,
+  2 vCPU, `--host-cpu-pressure`, kernel unit tests for `transmit_batch`/`receive_batch`.
+  Not started: relay GRO + netd large segments (needs protocol v2: RX slot size and
+  BAR2 are powers of two, separate RX mtu, validate limits, smoltcp RX checksum off,
+  Linux uio + relay C change, xtask ivshmem sizing, formal specs; the gain depends
+  on the real GRO merge ratio through slirp, which is unmeasured), mapping the ring
+  into netd (security-boundary change), kernel fast return for empty RX.
+  `services/netd/src/netlink.rs` `NetlinkState::family` is a pre-existing unused
+  method (dead_code warning, untouched here).
+- GRO merge ratio (2026-12-02, measured; temporary relay patch removed): with GRO on
+  `eth0` in the DVM and merged skbs re-split to MSS frames (correct checksums, so
+  traffic kept flowing), the local 4 MB download phases carried 9984 skbs for 16230
+  wire segments = 1.63 segments per skb (5183 single, 4125 pairs, 558 of 3-4,
+  90 of 5-8, 15 of 9-16, 13 of 17+). Whole run 1.09 (mostly unmerged ACK/small traffic).
+  So relay GRO caps frame-count reduction at ~38% for downloads (and it grows only if
+  the consumer gets faster, since merging needs frames queued per NAPI poll). That is
+  not the ~3.5x gap, so protocol v2 (larger RX slots, BAR size, Linux uio/relay,
+  smoltcp checksum off, formal specs) is NOT justified by this alone. Upload-side
+  TSO is unmeasured. Not claimed: that GRO has no value; only that it is bounded.
+- netd structural review (2026-12-02, code read + web, nothing implemented): tuning
+  inside the current shape tops out near what batching gave. Structural items, by
+  evidence: (1) data plane is one synchronous IPC per send/recv (32 KiB payload
+  copied into the request and the reply, `inet_tcp.rs` `handle_inet_*_in_state`);
+  sDDF/LionsOS use shared SPSC queues + empty->non-empty notification only, and
+  Fuchsia keeps FIDL for control and a zircon socket for data. (2) one global
+  `NetState` mutex with 4 request workers + readiness worker + relay thread +
+  blocking workers; request threads do ring RX/TX themselves, so a burst costs
+  relay -> condvar -> worker -> request-thread hops. The stage-3 test removed the
+  polls but kept the threads, so it did not test a single stack-owning thread.
+  (3) packet path copies: relay->ring, ring->kernel batch buffer, ->smoltcp rx,
+  ->IPC reply, kernel->client. (4) no multi-source wait (IPC endpoint + packet
+  doorbell), so a relay thread exists only to turn the doorbell into a condvar.
+  Smaller: smoltcp `DeviceCapabilities` leave checksums on both ways, one
+  `poll_ingress_single` per frame. GRO is bounded at ~38% (above).
+- netd polling rewrite (2026-12-02, uncommitted, builds, 141 netd tests pass):
+  one stack-owner thread (`serve_request_loop(endpoint, owner=true)`) does the
+  bounded IPC receive and `run_readiness_turn()`; producers wake it with
+  `notify_endpoint` and bump `INET_WORK_SEQ` (`OwnerTurns` in `service_loop.rs`);
+  `NETD_REQUEST_WORKERS = 1`; blocking callers wait on the state epoch bounded by
+  their own deadline (no retry backoff, no request-path `poll_budget`; connect
+  uses `settle_local(8)`); 100 ms backstop only. Only the `netd-packet-wait`
+  relay thread remains besides the owner. Multi-vCPU effect of one owner and one
+  request worker is UNMEASURED. A/B against the pre-rewrite build is
+  inconclusive (same-source builds differ 30-50 ms per 4 MiB download), so no
+  speed claim is made for the rewrite; earlier "worse/+9%" readings are withdrawn.
+- Bottleneck measurement (1 vCPU, local 4 MiB download x3, wall 86-99 ms, temporary
+  rdtsc/ns probes, since removed). The owner's `run()` turn was 69 ms wall but only
+  ~19-24 ms of it is netd code: `poll_budget` 16.5-21.6 ms over ~9,700 `poll_one`
+  (RX syscall 4.4 ms, 2,888 calls, 8,539 frames = ~3 frames/call; TX flush 4.1 ms,
+  4,446 calls, ~1 frame/call; smoltcp ingress ~2.4 ms; egress 1 ms; maintenance
+  2 ms), `observe_tcp_states` 0.06-0.3 ms, `poll_delay` 0.3 ms, lock acquire
+  ~0, guard drop ~1 ms (522 readiness publications, 0.45 ms), notify+relay ~1-1.6 ms.
+  The other ~50 ms (m0 probe: 52 ms download, 98 ms upload) elapsed at the first
+  `monotonic_nanos` syscall of the turn, i.e. between the owner waking and it
+  running: run-queue wait while other threads (client, relay, kernel work) hold
+  the single vCPU. Not established: which thread or kernel path consumes that
+  time. Netd compute is ~25% of download wall, so shaving `poll_one` alone cannot
+  reach parity. Upload is TX-bound: TX flush 12-13 ms with 1 frame/call
+  (`poll_one` flushes per frame, defeating TX batching).
+- CPU occupancy (1 vCPU, `BENCH_LOCAL_BYTES=67108864`, kernel
+  `kernel-scheduler-top-N` 1 s windows; each window holds one down+up rep, ~1.06 s,
+  so down and up are not separable): netd pid 36 (main tid = owner) 340-353 ms
+  (~33%), bench client pid 214 ~183 ms (~18%, matches `cpu_us` 70+125),
+  pid0/tid0 60-94 ms and pid0/tid1 183-242 ms (kernel tasks; tid0 is the root idle,
+  tid1 is NOT identified), the other ~250 ms is spread over tasks outside the top 4.
+  The same pid0 tasks take ~450+~310 ms of a quiet window. So the vCPU is not
+  saturated by netd + client (~50%), and the owner's CPU use matches its turn
+  compute, not the 52-98 ms m0 gap. NOT established: who runs during that gap
+  (needs a dispatch trace: per-switch tid + TSC over one 4 MiB download) or whether
+  host-side vCPU steal contributes. Top-4 windows cannot answer that.
+- Dispatch trace (temporary `lane_account` ring + per-turn debugcon drain stats,
+  all removed): in 45-49 ms of a 4 MiB local download the root idle task never ran;
+  netd owner (pid36/tid36) 14-16 ms, client 7-8 ms, and pid0/tid1 15.7-20.6 ms in
+  30-53 slices (median ~400 us, max ~1 ms), preceded by tasks 0.2-0.4 and followed
+  by the netd relay thread. pid0/tid1 is probably `nucleus_debugcon_task` (first
+  `Thread::new` in `executive/boot.rs`), not confirmed. Drain stats: one 46 ms turn
+  with 8 records / 903 final-batch bytes (trace-1402); 6 turns / 1,990 bytes in a
+  window after a 150 ms settle sleep (settle-1403, rep 2 was SLOWER, 56.9 ms vs
+  40.9 / 32.9); a rep-3 window with 0 completed drain turns still had 13 ms of
+  pid0/tid1. So the "bench's own output drains into the next phase" hypothesis is
+  refuted, and the "~20 us/byte" figure was only 18.6 ms / final-batch bytes
+  (mid-batch flushes uncounted), not a measurement. Open: what pid0/tid1 does
+  while running, true per-byte cost of `rep outsb` to QEMU debugcon (web: one
+  chardev write per byte, userspace PIO exit ~1.5-6 us), and who emits the steady
+  output (uiserver chatter is a candidate). Next: reduce logging in
+  `config/rustos.toml` and defer client output, then rerun.
+- debugcon cost and what changed (2026-12-02, uncommitted). Measured at boot on this
+  host: writing 1 KiB through port 0xE9 took 40-100 ms regardless of method
+  (`rep outsb` in chunks of 1..1024 B and a plain `out` loop were all in that
+  range; single-sample, preemption included), i.e. tens of us per byte, because
+  every byte is a QEMU userspace PIO exit plus a file write. pid0/tid1 is
+  `nucleus_debugcon_task` (first `Thread::new` in `executive/boot.rs`). The bulk of
+  the steady output was kernel milestones, ~330 B each: the scheduler's ~30 rows
+  every second (`drain_scheduler_runtime_profile`) and the pager census (7 rows
+  every 256 refill passes, ~4/s). Fixes: statistical profile rows are rendered
+  only under `rustos_scheduler_phase_profile` (divergence, long-blocked, budget
+  exhaustion, unresolved-candidate and domain-refusal rows stay unconditional);
+  `record_anonymous_fault_census` emits only when a counter moved, else every 64th
+  call; the drain task runs at weight 10 (load ~88/1024) instead of 100. Result:
+  the debugcon log of the same smoke went from 1.30 MB to 0.27 MB. The effect on
+  throughput is NOT established: one run after the change gave local 4 MiB down
+  41 ms / up 66 ms with client `cpu_us` 8/13 ms, no better than earlier builds
+  and inside the 30-50 ms build-to-build spread. `kernel-scheduler-top-N` rows are
+  gone from default builds (enable `[telemetry.scheduler] phase_profile`).
+- netd TX (superseded the per-RX-batch flush above): `poll_one` now drains
+  `poll_egress` until it reports nothing (<= `NET_BROKER_BATCH_MAX_FRAMES`
+  iterations; smoltcp emits one segment per socket per call) and flushes once per
+  turn, so download ACKs leave immediately and bulk upload fills a TX batch. 141
+  netd tests pass. Bench `burst-1`: local 4 MiB down 41 ms / up 67 ms - no change.
+- Wire analysis (pcap at the QEMU netdev, `build/net-speed-bench/*/wire.pcap`;
+  analysers in the session scratchpad): slirp ignores window scaling, so a flow
+  has <= 64 KiB (~45 segments) in flight. In a local download the sender stalls
+  with ~64.8 KB in flight for 0.5-1.1 ms until the first ACK; segment->ACK
+  p50 ~240-310 us, p90 ~1.1-1.2 ms, p99 1.7-3.3 ms. The ACK for the last frame of
+  a burst leaves only after netd consumed the whole burst (~45 frames), which
+  matches ~14 us per segment of RustOS RX processing (2,900 segments in ~41 ms)
+  better than relay wake latency. Upload in-flight stays ~1 MSS because the ACK
+  returns faster than RustOS produces the next segment (p50 gap 9-12 us); it is
+  not window-gated. Earlier claims withdrawn: "bench output drains into the next
+  phase", "~20 us per debugcon byte", and the polling-rewrite A/B claims.
+- DVM relay (`rustos-dvm-net.c`): in doorbell mode the relay now keeps servicing
+  TX and RX without sleeping for `ACTIVE_SPIN_NS` (500 us) after any frame moved
+  (doorbell stays disarmed meanwhile). Bench `spin-1` (single run, no A/B): local
+  1 KiB 2.2 -> 1.2 ms, local 4 MiB unchanged (down 41.8 / up 63 ms), WAN 25 MB up
+  1974 -> 1395 ms, down 1146 -> 970 ms; run-to-run spread is large, treat as
+  indicative. Costs one DVM vCPU only while traffic moves. Rootfs rebuilt with
+  `make dev-net && make rebuild-net`.
+- Where the local 4 MiB time goes is still unproven; the leading hypothesis is
+  per-segment netd RX cost (~14 us: broker call, smoltcp ingress, socket copy,
+  IPC to the client in <= 32 KiB chunks). Next step is per-segment CPU
+  attribution inside netd (not another end-to-end bench).
+- RX ring mapping and batched ingress were NOT done: RX is
+  ~1.5 us per call, 2,888 calls per 4 MiB download (~5% of wall, no empty calls),
+  so the measured gain would be at most a few percent against a new kernel ABI.
+  Ring depth (64 x 2 KiB) and the request path stay unmeasured hypotheses.
+- Candidate follow-ups (none done): read-only RX cursor to skip empty RX calls; find what holds the CPU
+  during the owner's wake-to-run gap (per-thread CPU accounting on 1 vCPU).
+- netd structure / unimplemented performance audit (2026-12-02, read-only review plus
+  web search; nothing here is measured unless stated). Evidence: C = read in code,
+  M = measured this session, W = web claim, H = hypothesis.
+  1. No per-stage cost accounting inside netd (C). The ~14 us/segment (M, 4 MiB in
+     ~41 ms) cannot be attributed; every other item is ranked without it.
+  2. `BrokerDevice::capabilities` leaves `ChecksumCapabilities` at default (C):
+     smoltcp checksums every TX frame and verifies every RX frame in software, on
+     a private shared-memory link whose peer is a local relay.
+  3. Frame granularity: MTU 1514, 64 x 2 KiB slots, relay disables GRO and uses no
+     `PACKET_VNET_HDR` (C). Every 64 KiB window is ~45 frames through each layer.
+     smoltcp 0.13 has no GSO/TSO/GRO. Under the slirp bench backend segments are
+     <= 1500 B anyway (slirp does no GSO), so this only pays with GRO in the DVM
+     guest or a tap/vhost/passt backend (H).
+  4. Copy count on the RustOS side of a download: ivshmem slot -> kernel batch ->
+     netd batch buffer -> smoltcp RX buffer -> IPC reply payload -> client (C);
+     TX is the mirror plus a `TxBatch` record copy. RX ring mapping was rejected on
+     call-count grounds (~5% of wall), which did not count the copies (H).
+  5. One stack-owner thread, `NETD_REQUEST_WORKERS = 1`, global `NetState` mutex:
+     client IPC, RX, TX and timers are serialised (C). No data-plane/control-plane
+     split and no client-visible shared socket buffer; payloads move in <= 32 KiB
+     IPC replies (128 round trips per 4 MiB).
+  6. Loopback frames are `Vec<u8>` allocations pushed through the whole stack
+     (`loopback_rx: VecDeque<Vec<u8>>`) (C); no in-memory TCP loopback fast path.
+  7. Relay does one `sendto`/`recv` syscall and one stack-buffer copy per frame (C):
+     no `sendmmsg`/`recvmmsg`, no TPACKET_V3/AF_XDP ring.
+  8. Ring depth 64 slots ~ one slirp window (45 frames); a full RX ring makes the
+     relay stop reading the raw socket (C). Effect unmeasured; bigger rings need a
+     larger BAR aperture (512 KiB today, 266 KiB used).
+  9. Backend: libslirp's 64 KiB window is a known throughput cap (W: passt bug 74
+     comment, libslirp MR 105 on TCP_SND/RCVSPACE); throughput = 64 KiB / ACK RTT
+     (M: p50 ~240-310 us). passt (QEMU netdev, vhost-user) and tap are the usual
+     faster backends (W); a bench on tap/passt would separate stack cost from
+     backend cost (not done).
+  10. smoltcp features: netd enables neither `socket-tcp-reno` nor `-cubic` (C), so
+     there is no congestion control on the WAN path (correctness/fairness, not
+     speed on this link).
+  Suggested order: (1) stage counters, then 2 (checksum policy), 4/5 (copy and
+  lock structure), 6 (loopback), 7 (relay batching), 8 only if counters show ring
+  stalls, 3 only with a GSO-capable backend.
+- netd stage-cycle measurement (2026-12-02, 1 vCPU, `stage-2..4`, single runs;
+  historical TEMP-STAGE counters, since removed, plus a former 20 s sleep before
+  `speedbench: complete` in the private probe). TSC 3.99 GHz.
+  Download (per 4 MiB-like windows, 9.6k data frames + 4.8k ACKs, owner thread):
+  one stack turn is ~104 us wall and ~7.5 poll_one; 68% of it (~70 us/turn, 8.7 us
+  per data frame) is the FIRST `packet_relay().0.lock()` at the top of
+  `run_readiness_turn` (stage `rlk1`); `poll_budget` is ~29 us/turn (28%) and
+  thread CPU time per turn is ~32 us, matching it. So netd's real CPU is ~3.9 us
+  per data frame; of that ingress 1.4 (refill syscall ~2.5 us/call at only ~2.7
+  frames/call), two clock reads per `poll_one` (`smol_now` + sweep `elapsed`)
+  ~1.1, TX flush 0.7 (1 ACK per flush call), egress 0.2. The other ~8.7 us per
+  frame is the owner blocked on the handshake mutex shared with the
+  `netd-packet-wait` relay thread (the relay thread is woken by the owner's
+  acknowledgement and its work + two context switches run before the owner
+  resumes; exact holder/interleaving not separated). Upload: owner is idle ~75% of
+  the time in `recvw` (waiting for the client's 32 KiB sends), so the upload
+  limit is on the client->netd request side, not in netd's turn.
+  Candidate fixes (not done): remove the relay-thread handshake from the hot path
+  (atomic `pending`/`mode`, or have the kernel notify the netd endpoint from the RX
+  doorbell so the owner needs no relay thread), read the clock once per
+  `poll_budget`, flush ACKs per turn.
+- Not measured: 2 vCPU, `--host-cpu-pressure`, `verify-all --profile pr`;
+  formal strings naming the old netd threads/`PACKET_POLLING_ONLY_CADENCE` not
+  re-checked.
 - `prepare_shared_alias` reports a quota refusal (`try_charge_root`) as `None`,
   which callers map to `InvalidFrameOwnership`/EFAULT instead of ENOMEM.
-- 1-vCPU `--expect 'dvm-network: RX doorbell woke packet waiter'` once exited 1
-  although traffic flowed; the marker appeared in every saved 1-vCPU and 150
-  4-vCPU boots since, so the cause is unexplained.
 - After any `make dev-net`, run `make rebuild-net` before KVM.
 
 ## Memory leak / waste pass (uncommitted on `master`, 2026-12-01)

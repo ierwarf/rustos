@@ -64,7 +64,7 @@ fn lifecycle_pool_has_its_own_bound_and_cannot_borrow_blocking_slots() {
         enqueue_to_pool(queue, &pending, 2, &active, third, 3, 1),
         Err(libc::EAGAIN)
     );
-    assert_eq!(queue.requests.lock().unwrap().len(), 2);
+    assert_eq!(queue.requests.queued(), 2);
     // The shared blocking-I/O counters were never touched.
     assert_eq!(PENDING_LIFECYCLE_REQUESTS.load(Ordering::Acquire), 0);
 }
@@ -108,12 +108,20 @@ fn one_client_cannot_take_more_than_its_share_of_a_pool() {
 }
 
 #[test]
-fn blocking_retry_backoff_doubles_to_a_fixed_cap() {
-    let ms: Vec<u128> = (0..6)
-        .map(|attempt| blocking_retry_backoff(attempt).as_millis())
-        .collect();
-    assert_eq!(ms, [1, 2, 4, 4, 4, 4]);
-    assert_eq!(blocking_retry_backoff(usize::MAX).as_millis(), 4);
+fn blocked_request_waits_for_an_event_and_never_past_the_callers_deadline() {
+    let request = NetdIpcRequest {
+        deadline_ns: 5_000_000,
+        ..NetdIpcRequest::default()
+    };
+    // No service-local retry cadence: the only bound is the caller's end.
+    assert_eq!(
+        capped_request_wait_at(&request, 1_000_000, WAIT_FOR_STATE_CHANGE),
+        Ok(Duration::from_nanos(4_000_000))
+    );
+    assert_eq!(
+        capped_request_wait_at(&request, 5_000_000, WAIT_FOR_STATE_CHANGE),
+        Err(libc::ETIMEDOUT)
+    );
 }
 
 fn replay_entry(operation_lo: u64, complete: bool) -> RefReplayEntry {
@@ -152,30 +160,17 @@ fn full_replay_log_keeps_unacknowledged_results_and_refuses_new_mutation() {
 
 #[test]
 fn local_poll_passes_are_serialized_and_never_strand_a_request() {
-    let requested = AtomicBool::new(false);
-    let running = AtomicBool::new(false);
+    let latch = SerializedPass::new();
     let passes = std::cell::Cell::new(0_u32);
-    run_serialized_passes(&requested, &running, || {
+    latch.run(|| {
         let seen = passes.get() + 1;
         passes.set(seen);
         if seen == 1 {
-            // Another worker commits a state change and asks for a pass while
-            // this one is mid-flight: it must not run concurrently, and it must
-            // not be dropped either.
-            requested.store(true, Ordering::Release);
+            latch.run(|| panic!("nested caller ran concurrently"));
         }
     });
     assert_eq!(passes.get(), 2);
-    assert!(!running.load(Ordering::Acquire));
-    assert!(!requested.load(Ordering::Acquire));
-
-    // A caller that arrives while a pass owns the slot returns immediately and
-    // leaves its request for the owner.
-    running.store(true, Ordering::Release);
-    let extra = std::cell::Cell::new(0_u32);
-    run_serialized_passes(&requested, &running, || extra.set(extra.get() + 1));
-    assert_eq!(extra.get(), 0);
-    assert!(requested.load(Ordering::Acquire));
+    assert!(latch.is_idle());
 }
 
 #[test]

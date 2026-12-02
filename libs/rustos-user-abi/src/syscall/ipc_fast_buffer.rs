@@ -35,6 +35,7 @@ pub const fn ipc_register_buffer_entry(operation: u64) -> Option<u64> {
         | SYS_RUSTOS_IPC_RECV_WITH_SENDER
         | SYS_RUSTOS_IPC_TRY_RECV_WITH_SENDER
         | SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED
+        | SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED
         | SYS_RUSTOS_IPC_RECV_WITH_HANDLES => Some(SYS_RUSTOS_IPC_REGISTER_RECV),
         SYS_RUSTOS_IPC_REPLY => Some(SYS_RUSTOS_IPC_REGISTER_REPLY),
         SYS_RUSTOS_IPC_REPLY_WITH_HANDLES => Some(SYS_RUSTOS_IPC_REGISTER_REPLY),
@@ -96,6 +97,7 @@ mod tests {
                     SYS_RUSTOS_IPC_RECV_WITH_SENDER,
                     SYS_RUSTOS_IPC_TRY_RECV_WITH_SENDER,
                     SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
+                    SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED,
                     SYS_RUSTOS_IPC_RECV_WITH_HANDLES,
                 ],
             ),

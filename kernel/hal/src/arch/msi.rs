@@ -517,6 +517,11 @@ pub fn send_reschedule_ipi(apic_id: u32) -> Result<(), StartupIpiError> {
     send_private_fixed_ipi(apic_id, super::idt::RESCHEDULE_IPI_VECTOR)
 }
 
+/// Asks the BSP to reread the sleeper registry and reprogram its one-shot edge.
+pub fn send_timer_kick_ipi(apic_id: u32) -> Result<(), StartupIpiError> {
+    send_private_fixed_ipi(apic_id, super::idt::TIMER_KICK_IPI_VECTOR)
+}
+
 pub fn send_tlb_shootdown_ipi(apic_id: u32) -> Result<(), StartupIpiError> {
     send_private_fixed_ipi(apic_id, super::idt::TLB_SHOOTDOWN_IPI_VECTOR)
 }

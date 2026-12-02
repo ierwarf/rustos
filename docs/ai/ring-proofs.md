@@ -75,8 +75,10 @@
   then re-read `requested`. Acquire/Release lets both miss each other, so a
   returned request is never re-run and a local-poll waiter sleeps until
   unrelated traffic or its deadline. loom failed the original
-  (`a returned call's commit was never seen by any pass`). The four accesses
-  are SeqCst; the fixed protocol is a shuttle-only test.
+  (`a returned call's commit was never seen by any pass`). The original
+  repair used SeqCst and Shuttle; netd now uses one AcqRel latch for runner
+  election, rerun requests, and release. `r3-pass-no-stranded-rerun` runs the
+  production latch under both Loom and Shuttle.
 - **`ProcessStateLock` lost wake (fixed).** The blocker does
   `waiting.fetch_add`, queue push, `state` CAS; the unlocker does `state.swap`
   then `waiting.load`. The old comment called the swap a full barrier: true on
@@ -179,3 +181,18 @@
   `docs/ai/polling-p3.md` distinguish implemented wakes from missing producers.
 - Kani 0.67 `compare_exchange` and CBMC `VecDeque`/64-bit division limits are in
   the section above; they produced no production findings.
+
+## netd concurrency coverage
+
+| Shared protocol | Evidence |
+| --- | --- |
+| Owner work sequence + coalescing endpoint wake | `p3-stack-owner-notification` (Loom/Shuttle); real syscall/IRQ wiring is KVM |
+| Socket readiness epoch and single-consumer refund epoch | `p3-readiness-broadcast`, `p3-refund-publication` (Loom/Shuttle); no timeout in the lost-wake assertions |
+| Deferred poll enrolment, detachment and rerun | `p3-local-poll-enrolment`, `r3-pass-no-stranded-rerun` (Loom/Shuttle); native expiry/terminal-reply tests |
+| Worker queue/reply custody, atomic slot bound | `p3-worker-custody`, `r3-pending-bound` (Loom/Shuttle); native per-client accounting and rejection tests |
+| TX credit vs. transport generation retirement | `p3-tx-generation` (Loom/Shuttle), `ipc-doorbell-sc` plus endpoint TX-space Loom; real DVM credit wake is KVM |
+
+These run the selected production protocol sources with model synchronization.
+The application/TCP state machines under the net state mutex, exact ref-ACK
+wire validation, and smoltcp reset delivery are not modelled packet-by-packet;
+use the native netd suites and `service-mutation-recovery` contract there.

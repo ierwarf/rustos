@@ -22,8 +22,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant as StdInstant};
 
@@ -39,8 +39,8 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_NETD, CommercialMaxCapabilityLeaseWire,
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
     CommercialMaxProtocolResponse, IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, IpcRecvWithSenderArgs,
-    NET_BROKER_OP_PACKET_LEASE_GRANT, NET_BROKER_OP_PACKET_LEASE_REVOKE, NET_BROKER_OP_PACKET_RX, NET_BROKER_OP_PACKET_STATUS,
-    NET_BROKER_OP_PACKET_TX, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION, NET_BROKER_PACKET_MTU,
+    NET_BROKER_OP_PACKET_LEASE_GRANT, NET_BROKER_OP_PACKET_LEASE_REVOKE, NET_BROKER_BATCH_BUFFER_BYTES, NET_BROKER_BATCH_MAX_FRAMES, NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_STATUS,
+    NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION, NET_BROKER_PACKET_MTU,
     NET_BROKER_PACKET_STATUS_ACTIVE, NET_BROKER_PACKET_STATUS_AWAITING_AUTHENTICATED_CONTROL,
     NET_BROKER_PACKET_STATUS_UNAVAILABLE, NET_BROKER_SOCKET_PUBLICATION_VERSION,
     NETD_DVM_SESSION_GRANT, NETD_DVM_SESSION_REVOKE, NETD_IPC_ABI_VERSION, NETD_IPC_OP_DVM_SESSION,
@@ -51,6 +51,7 @@ use rustos_user_abi::syscall::{
     NetBrokerPrepareSocketPublication, NetdIpcRequest, NetdIpcResponse, NetdPollQueryWire, NetdPollResultWire, RustosNetBrokerArgs,
     SYS_RUSTOS_IPC_RECV_WITH_SENDER,
     SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED, SYS_RUSTOS_IPC_REPLY, SYS_RUSTOS_NET_BROKER,
+    NET_RECV_EVENT_PENDING, NET_RECV_WAIT_TX_SPACE, SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED,
     SYSCALL_OFFLOAD_OP_LINUX_ACCEPT, SYSCALL_OFFLOAD_OP_LINUX_BIND, SYSCALL_OFFLOAD_OP_LINUX_CLOSE,
     SYSCALL_OFFLOAD_OP_LINUX_CONNECT, SYSCALL_OFFLOAD_OP_LINUX_DUP,
     SYSCALL_OFFLOAD_OP_LINUX_GETPEERNAME, SYSCALL_OFFLOAD_OP_LINUX_GETSOCKNAME,
@@ -81,7 +82,10 @@ mod inet_datagram;
 
 mod commercial_protocol;
 mod provider_accounting;
-mod refund_wake;
+mod epoch_wake;
+mod work_signal;
+mod worker_queue;
+mod tx_staging;
 mod blocking;
 use blocking::*;
 mod deadline;
@@ -127,11 +131,12 @@ static REPLY_FAILURE_DIAGNOSTICS: rustos_svc_runtime::ipc::ReplyFailureDiagnosti
 /// fault, so it is counted apart from genuine reply failures.
 static ABANDONED_REPLY_DIAGNOSTICS: rustos_svc_runtime::ipc::ReplyFailureDiagnostics =
     rustos_svc_runtime::ipc::ReplyFailureDiagnostics::new();
-/// Fixed endpoint front-end pool. Short local-socket requests from independent
-/// clients must not queue behind one receiver, while shared protocol state
-/// remains serialized by `NetState` and blocking INET work stays in its
-/// separate bounded pool.
-const NETD_REQUEST_WORKERS: usize = 4;
+/// Endpoint receivers, the stack owner included. Every inline handler is
+/// non-blocking and serialized by `NetState` anyway, and blocking INET work
+/// stays in its separate bounded pool, so one receiver that also runs the
+/// stack's turn avoids a thread hop between a request and its packet work.
+/// More receivers only add hops until a multi-vCPU measurement says otherwise.
+const NETD_REQUEST_WORKERS: usize = 1;
 const BLOCKING_WORKER_COUNT: usize = 8;
 const MAX_PENDING_BLOCKING_REQUESTS: usize = 32;
 /// Charges and provider-gated socket creation must never occupy a receiver
@@ -152,7 +157,7 @@ static PENDING_BLOCKING_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static PENDING_LOCAL_POLLS: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_POLL_CLIENTS: ClientSlots = ClientSlots::new();
 static ACTIVE_BLOCKING_WORKERS: AtomicUsize = AtomicUsize::new(0);
-static READINESS_GENERATION: AtomicU64 = AtomicU64::new(1);
+static READINESS_GENERATION: work_signal::ReadinessRevision = work_signal::ReadinessRevision::new();
 #[cfg(test)]
 static BLOCKING_PROVIDER_STARTS: AtomicU64 = AtomicU64::new(0);
 
@@ -188,17 +193,10 @@ const INET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Abort horizon for an established connection whose peer stays silent with
 /// data queued (Linux `tcp_retries2` default, about 15 minutes).
 const INET_ESTABLISHED_TIMEOUT: Duration = Duration::from_secs(924);
-const INET_IO_POLL_BUDGET: usize = 256;
 /// Bound on how long a closed-by-owner connection may linger to finish its FIN
 /// exchange, and on how many may do so at once (each pins 32 KiB of buffers).
 const INET_CLOSE_LINGER: Duration = Duration::from_secs(5);
 const INET_CLOSING_CAPACITY: usize = 64;
-const BLOCKING_RETRY_BACKOFF: Duration = Duration::from_millis(1);
-/// Retry delay doubles per unsuccessful attempt up to this many doublings
-/// (1, 2, 4 ms). Up to `BLOCKING_WORKER_COUNT` workers retry against the same
-/// global state lock and packet-broker syscall; a flat 1 ms cadence made eight
-/// idle blocking waiters a steady load on a single CPU.
-const BLOCKING_RETRY_MAX_DOUBLINGS: u32 = 2;
 
 // A mapped aperture can appear before the L0-authenticated control relay has
 // delivered SESSION_START. Delay only that explicitly transitional state so a
@@ -215,11 +213,6 @@ const AUTHENTICATED_CONTROL_WAIT: Duration = Duration::from_secs(5);
 // timing(hardware): a polling-only attachment has no receive interrupt, so the
 // ring cursor is the only RX signal; a doorbell attachment never uses this.
 const PACKET_POLLING_ONLY_CADENCE: Duration = Duration::from_millis(10);
-/// Retry period after a packet wait fails for a reason that no netd or kernel
-/// event reports (ring corruption, transient arm failure, rejected authority).
-// timing(backoff): bounded retry of a failed packet wait; authority loss and
-// activation are event-driven and never use this.
-const PACKET_RELAY_FAILURE_BACKOFF: Duration = Duration::from_millis(100);
 // Drain up to one 64-slot transport ring per worker turn.
 const INET_READINESS_POLL_BUDGET: usize = 64;
 /// Upper bound on how long a timer-only smoltcp socket transition may go
@@ -249,8 +242,7 @@ struct BlockingRequest {
 }
 
 struct BlockingRequestQueue {
-    requests: Mutex<VecDeque<BlockingRequest>>,
-    available: Condvar,
+    requests: worker_queue::WorkerQueue<BlockingRequest>,
     /// Pending slots (queued plus running) per requesting process.
     clients: ClientSlots,
 }
@@ -543,84 +535,46 @@ fn net_state() -> &'static Mutex<NetState> {
     STATE.get_or_init(|| Mutex::new(NetState::new()))
 }
 
-fn inet_worker_wake_signal() -> &'static (Mutex<u64>, Condvar) {
-    static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
-    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+/// Ring 3 publications share the owner's receive wait with kernel packet events.
+static STACK_WORK: work_signal::StackWorkSignal = work_signal::StackWorkSignal::new();
+
+thread_local! {
+    static IS_STACK_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn inet_work_seq() -> u64 {
+    STACK_WORK.snapshot()
+}
+
+/// Marks the calling thread as the one that owns the INET stack's turn loop.
+fn become_stack_owner(endpoint: u64) {
+    IS_STACK_OWNER.with(|owner| owner.set(true));
+    STACK_WORK.bind(endpoint);
+}
+
+/// Tells the stack owner there is stack work. The owner parks in a bounded
+/// receive on the service endpoint, so a non-owner thread ends that wait with
+/// the endpoint notification (state first, then the wake; a coalesced or
+/// spurious wake only costs one empty turn). The owner itself re-reads the
+/// sequence before it parks and needs no syscall.
 fn notify_inet_worker() {
-    let (lock, cv) = inet_worker_wake_signal();
-    if let Ok(mut seq) = lock.lock() {
-        *seq = seq.wrapping_add(1);
-        cv.notify_all();
-    }
+    STACK_WORK.publish(IS_STACK_OWNER.with(std::cell::Cell::get), |endpoint| {
+        let _ = rustos_svc_runtime::ipc::notify_endpoint(endpoint);
+    });
 }
 
-fn state_waiters_signal() -> &'static (Mutex<u64>, Condvar) {
-    static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
-    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
-}
+static STATE_WAKE: epoch_wake::EpochWake<true> = epoch_wake::EpochWake::new();
 
 fn state_waiter_epoch() -> u64 {
-    state_waiters_signal()
-        .0
-        .lock()
-        .map(|seq| *seq)
-        .unwrap_or(0)
-}
-
-fn packet_authority_signal() -> &'static (Mutex<u64>, Condvar) {
-    static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
-    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
-}
-
-/// Epoch of the broker transport lease (grant/revoke/reset) as published by
-/// netd. Distinct from the state epoch so socket readiness churn never wakes
-/// the packet relay's authority wait.
-fn packet_authority_epoch() -> u64 {
-    packet_authority_signal().0.lock().map(|seq| *seq).unwrap_or(0)
-}
-
-/// Publishes after the broker lease changed and local policy was updated.
-fn notify_packet_authority() {
-    let (lock, cv) = packet_authority_signal();
-    if let Ok(mut seq) = lock.lock() {
-        *seq = seq.wrapping_add(1);
-        cv.notify_all();
-    }
-}
-
-/// Parks until the packet authority epoch differs from `seen_epoch`; no timer.
-/// The caller snapshotted the epoch before the probe that observed the state.
-fn park_until_packet_authority_change(seen_epoch: u64) {
-    let (lock, cv) = packet_authority_signal();
-    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    while *guard == seen_epoch {
-        guard = cv.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
-    }
+    STATE_WAKE.snapshot()
 }
 
 fn wait_state_change(seen_epoch: u64, timeout: Duration) -> u64 {
-    let (lock, cv) = state_waiters_signal();
-    let Ok(guard) = lock.lock() else {
-        std::thread::sleep(timeout);
-        return seen_epoch;
-    };
-    if *guard != seen_epoch {
-        return *guard;
-    }
-    match cv.wait_timeout(guard, timeout) {
-        Ok((guard, _)) => *guard,
-        Err(poisoned) => *poisoned.into_inner().0,
-    }
+    STATE_WAKE.wait(seen_epoch, Some(timeout))
 }
 
 fn notify_state_waiters() {
-    let (lock, cv) = state_waiters_signal();
-    if let Ok(mut seq) = lock.lock() {
-        *seq = seq.wrapping_add(1);
-        cv.notify_all();
-    }
+    STATE_WAKE.signal();
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -652,22 +606,7 @@ mod ipv6_and_options_tests;
 
 #[cfg(test)]
 mod idle_cadence_tests {
-    use super::{
-        PACKET_RELAY_FAILURE_BACKOFF, PACKET_POLLING_ONLY_CADENCE, NETD_MAX_IDLE_WAIT_MS,
-        local_poll_budget_ms_for_deadline,
-    };
-
-    #[test]
-    fn an_idle_stack_backs_off_without_relaxing_the_live_socket_cadence() {
-        // A live socket keeps the timer/retransmit cadence it had.
-        assert_eq!(
-            PACKET_POLLING_ONLY_CADENCE,
-            std::time::Duration::from_millis(10)
-        );
-        // And the idle cadence has to be a real back-off, or the global net
-        // lock is still being taken at the same rate for no work.
-        assert!(PACKET_RELAY_FAILURE_BACKOFF >= PACKET_POLLING_ONLY_CADENCE * 4);
-    }
+    use super::{NETD_MAX_IDLE_WAIT_MS, local_poll_budget_ms_for_deadline};
 
     #[test]
     fn deferred_poll_deadline_always_wakes_the_request_owner() {

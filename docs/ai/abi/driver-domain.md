@@ -417,25 +417,65 @@ The capability-gated
 aperture), `AWAITING_AUTHENTICATED_CONTROL` (mapped but fail-closed), and
 `ACTIVE`; netd may use only a bounded wait while authentication is pending.
 The optional KVM MSI-X backend uses one vector per peer, with RustOS at
-position 0 and Linux at position 1. A legacy polling attachment never reads
-or writes notification words. Header-page words at offsets 64 (TX) and
-68 (RX) are aligned atomic wake hints, not frame records or authority. The
-consumer arms and rechecks its cursor before parking. The producer publishes
-its cursor before taking the arm and sending a fixed peer/vector nudge. Linux
-can read interrupt counts and send that fixed kick through UIO, not map BAR0.
+position 0 and Linux at position 1. A polling-only attachment never reads
+or writes notification words. Version 2 (`RSDVMNT2`) defines aligned wake
+hints at offsets 64 (TX data, Linux arms), 68 (RX data, RustOS arms), and
+72 (TX space, RustOS arms). They are not frame records or authority. Each
+waiter arms and rechecks the selected cursor level before parking; after
+publishing a cursor update its peer fences, takes the arm, and sends the
+fixed nudge. Linux can combine RX publication and TX tail progress in one
+kick through UIO; it cannot map BAR0.
 `NET_BROKER_OP_PACKET_RX_MODE` (all arguments zero) declares the attachment:
 `NET_BROKER_PACKET_RX_MODE_DOORBELL` (valid single-vector MSI-X and doorbell
 registers) or `..._POLLING_ONLY` (no receive interrupt); any other wire value
 is refused by netd as `EPROTO`, and a missing aperture is `NoDevice`.
-`NET_BROKER_OP_PACKET_WAIT_RX` takes all-zero arguments and has no timer: it
-parks until the RX ring is non-empty, the doorbell fires, or the transport
-lease changes (revoke wakes it; the lease revision is rechecked after
-scheduler arming). Only the current netd owner may wait; the kernel uses a
-single waiter. A polling-only attachment returns `EOPNOTSUPP`; netd never
-calls the wait after a polling-only declaration, and an `EOPNOTSUPP` after a
-doorbell declaration is a contradiction that netd fails closed on with a
-bounded retry. An IRQ or cursor check never consumes a frame, and an IRQ does
-not grant packet authority.
+`SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED` takes `IpcRecvWithSenderArgs` and a
+finite millisecond timeout. `NET_RECV_WAIT_TX_SPACE` in the high bit selects
+TX credits instead of RX data. NetPolicy and the exact live published netd
+endpoint (handle, owner and service generation) are required. An active
+lease adds the selected, syscall-scoped source. The kernel arms the endpoint
+receiver's scheduler block, publishes the selected arm, and rechecks the
+bounded level and lease/IRQ notifications before committing. The IRQ wakes
+the task directly without taking an IPC or packet lock. An IPC request keeps
+dequeue priority; its byte count carries `NET_RECV_EVENT_PENDING` when there
+is also packet progress. Progress, a lease wake, an endpoint notification,
+or expiry without a request returns `EAGAIN`. Waiting does not advance
+cursors or authorize a subsequent packet operation.
+Polling-only attachments do not use the combined wait; mode discovery and a
+10 ms polling-only cadence are netd policy. Packet broker opcode `0x8007`
+(the former standalone RX wait) is retired.
+Frame data crosses the broker only in batches: `NET_BROKER_OP_PACKET_TX_BATCH`
+and `NET_BROKER_OP_PACKET_RX_BATCH` carry up to `NET_BROKER_BATCH_MAX_FRAMES`
+(16) records of `[u32 LE length][frame padded to 4 bytes]` in one user buffer
+of `NET_BROKER_BATCH_BUFFER_BYTES`. TX returns the number of leading frames
+accepted, or `EAGAIN` for a full ring. netd retains only the unaccepted
+suffix in its bounded staging batch and does not issue another smoltcp TX
+token until it is submitted. Because ingress also needs a reply token, the
+owner selects the TX-space wait rather than repeatedly observing an RX
+backlog it cannot drain. RX returns
+`bytes_used << 32 | frame_count` and `0` for an empty ring. RX validates that
+the user buffer is writable before it dequeues anything, so a failed copy-out
+never loses frames. The kernel reads each slot length exactly once, copies the
+slot into private memory, and validates the private copy; a hostile peer
+cannot change a length after validation. Ring0 still treats frames as opaque
+bytes with no Ethernet or IP policy. RX batches and the retained TX suffix
+are tagged with the transport session generation; a lease change serializes
+with packet I/O under the netd state lock and retires both before the next
+session can use them.
+The stack samples the clock and runs smoltcp maintenance once per bounded
+poll budget. A receive slice spans at most one broker batch; terminal TCP
+observations retain ingress order, and smoltcp egress runs at the slice
+boundary instead of scanning sockets for every input frame. Loopback and
+external ingress spend the same owner budget. Immediate ingress replies,
+other outgoing data and ACKs share the TX batch. It attempts publication on
+capacity or turn end, resuming an unaccepted suffix on TX progress. A broker
+batch takes one syscall and at most one doorbell. In netd, new and resized TCP sockets cap delayed ACK at 2 ms;
+the protocol still decides which ACKs must be immediate. Neither the kernel
+nor the DVM relay chooses a TCP ACK policy. `netd` keeps closing TCP tuples
+within the bounded linger table. An abort is not considered emitted until
+smoltcp hands the reset to a TX token; the tuple and its local port survive
+backpressure until that handoff, timeout, or transport retirement. Graceful
+TIME-WAIT is never converted into a reset just to reap the tuple.
 `DISPLAY_INFO_FLAG_DVM_SCANOUT` is a one-way provenance bit propagated from
 the DVM framebuffer registration. It can only downgrade trust: it never
 attests the display. `COMMERCIAL_MAX_UISERVER_OP_TRUSTED_UI_STATUS` reports

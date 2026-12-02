@@ -155,12 +155,12 @@ pub(super) struct ParkRecord {
     pub(super) kind: u64,
     pub(super) endpoint: u64,
     pub(super) reply: u64,
-    pub(super) deadline_tick: u64,
+    pub(super) deadline_at: crate::arch::rtc::Deadline,
 }
 
 pub(super) mod park_kind {
     pub(in crate::user::syscall) const NONE: u64 = 0;
-    /// A `REGISTER_CALL` waiting for its reply (`endpoint`, `reply`, `deadline_tick`).
+    /// A `REGISTER_CALL` waiting for its reply (`endpoint`, `reply`, `deadline_at`).
     pub(in crate::user::syscall) const CALL: u64 = 1;
     /// The same register reply wait, backed by a queued message/reply object.
     pub(in crate::user::syscall) const CALL_QUEUED: u64 = 3;

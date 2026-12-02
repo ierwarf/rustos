@@ -25,15 +25,9 @@ pub(super) fn handle_poll_batch(request: &NetdIpcRequest, response: &mut NetdIpc
             return libc::EINVAL;
         }
     }
+    // Readiness is read from the state the stack owner's last turn left: the
+    // owner applies published ring and socket work before it serves a request.
     let mut state = lock_net_state();
-    if payload.chunks_exact(QUERY).any(|bytes| {
-        let socket_token = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        state.inet_sockets.contains_key(&socket_token)
-    }) {
-        if let Ok(stack) = state.inet_stack() {
-            stack.poll_budget(8);
-        }
-    }
     for (index, bytes) in payload.chunks_exact(QUERY).enumerate() {
         let socket_token = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let events = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -68,9 +62,8 @@ pub(super) fn handle_poll_batch(request: &NetdIpcRequest, response: &mut NetdIpc
 pub(super) fn handle_poll_socket(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
     let mut state = lock_net_state();
     let outcome = if state.inet_sockets.contains_key(&request.socket_token) {
-        match state.inet_stack() {
-            Ok(stack) => { stack.poll_budget(8); }
-            Err(errno) => return errno,
+        if let Err(errno) = state.inet_stack() {
+            return errno;
         }
         inet_socket_revents(&mut state, request.socket_token, request.arg1 as u32)
     } else {
@@ -109,7 +102,9 @@ pub(super) fn wait_for_socket_readiness(request: &NetdIpcRequest, response: &mut
     if !inet_socket_exists(request.socket_token) {
         return libc::EBADF;
     }
-    for attempt in 0..INET_IO_POLL_BUDGET {
+    // Event-driven: re-evaluate when the state epoch moves, until the caller's
+    // own deadline ends the wait (see `run_blocking_request_at`).
+    loop {
         if let Err(errno) = request_deadline_remaining_ns(request) {
             return errno;
         }
@@ -118,11 +113,8 @@ pub(super) fn wait_for_socket_readiness(request: &NetdIpcRequest, response: &mut
         if status != 0 || response.value != 0 {
             return status;
         }
-        if let Err(errno) =
-            wait_state_within_request_deadline(epoch, request, blocking_retry_backoff(attempt))
-        {
+        if let Err(errno) = wait_state_within_request_deadline(epoch, request, WAIT_FOR_STATE_CHANGE) {
             return errno;
         }
     }
-    libc::EAGAIN
 }

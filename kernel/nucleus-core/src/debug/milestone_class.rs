@@ -71,7 +71,19 @@ pub(super) fn milestone_output_class(name: &str) -> MilestoneOutputClass {
         | "console-load-enter"
         | "console-load-allowed"
         | "console-read-begin"
-        | "console-read-done" => MilestoneOutputClass::BootTrace,
+        | "console-read-done"
+        // Detailed IPC observations, demand paging/loader profiling and
+        // census rows are not acceptance signals. Keep them in the local
+        // milestone history and off the byte-at-a-time sink by default.
+        | "ipc-fast-reply-wake-deferred"
+        | "ipc-terminal-wake-not-waiting"
+        | "pager-fault-around-pages"
+        | "library-bind-mismatch"
+        | "proc-image-bytes"
+        | "fork-clone-leaves"
+        | "frame-batch-alloc"
+        | "frame-batch-free" => MilestoneOutputClass::BootTrace,
+        _ if name.starts_with("pager-anon-census-") => MilestoneOutputClass::BootTrace,
         _ if name.starts_with("kernel-scheduler-") => MilestoneOutputClass::Measurement,
         _ if name.starts_with("smp-")
             || name.starts_with("product-")

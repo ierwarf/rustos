@@ -49,14 +49,34 @@ static CPU_FIRST_RESCHEDULE_IPI_RECORDED: [AtomicBool;
     nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
     [const { AtomicBool::new(false) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
 static TARGET_RESCHEDULE_IPI_PENDING: AtomicU64 = AtomicU64::new(0);
-static PERIODIC_FAIRNESS_TICKS: [core::sync::atomic::AtomicU8;
-    nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
+/// Monotonic instant at which this CPU first found a runnable peer waiting
+/// behind its running user task, or zero while no peer has been waiting.
+static FAIRNESS_WAIT_SINCE_NANOS: [AtomicU64; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
+    [const { AtomicU64::new(0) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
 // Explicit wake/block/handoff requests schedule immediately. A runnable peer
 // that merely needs fair CPU time is sampled at this bounded per-CPU cadence,
 // keeping the legacy global backend below its convoy knee until the per-CPU
-// backend cutover. Two 1 ms ticks bound fair queueing delay without convoy.
-const PERIODIC_FAIRNESS_INTERVAL_TICKS: u8 = 2;
+// backend cutover. One quantum of continuous waiting bounds fair queueing
+// delay without convoy. Elapsed time, not an edge count: clockevent edges also
+// arrive for sleeper deadlines and must not shorten the interval.
+const PERIODIC_FAIRNESS_INTERVAL_NANOS: u64 = crate::arch::timer::QUANTUM_NANOS;
+
+/// Whether a peer has now waited a full fairness interval; starts the wait on
+/// the first call and restarts it after each due answer.
+fn fairness_wait_elapsed(logical_index: usize, now_nanos: u64) -> bool {
+    let since = &FAIRNESS_WAIT_SINCE_NANOS[logical_index];
+    // ORDERING: Relaxed; the slot is written only by its own CPU's clockevent.
+    let started = since.load(Ordering::Relaxed);
+    if started == 0 {
+        since.store(now_nanos.max(1), Ordering::Relaxed);
+        return false;
+    }
+    if now_nanos.saturating_sub(started) < PERIODIC_FAIRNESS_INTERVAL_NANOS {
+        return false;
+    }
+    since.store(0, Ordering::Relaxed);
+    true
+}
 
 pub fn timer_interrupt_handler_addr() -> u64 {
     crate::lowlevel::interrupts::timer_interrupt_handler_addr()
@@ -180,7 +200,7 @@ fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedC
     if interrupted_user_frame
         && kernel_mm::api::frame_capability::pager_fault_frame_refill_requested()
     {
-        PERIODIC_FAIRNESS_TICKS[logical_index].store(0, Ordering::Relaxed);
+        FAIRNESS_WAIT_SINCE_NANOS[logical_index].store(0, Ordering::Relaxed);
         return false;
     }
     let fair_dispatch_due = if local_work_pending
@@ -188,17 +208,9 @@ fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedC
         && !user_return_reschedule_pending
         && interrupted_user_frame
     {
-        let elapsed = PERIODIC_FAIRNESS_TICKS[logical_index]
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        if elapsed >= PERIODIC_FAIRNESS_INTERVAL_TICKS {
-            PERIODIC_FAIRNESS_TICKS[logical_index].store(0, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
+        fairness_wait_elapsed(logical_index, crate::arch::rtc::monotonic_nanos())
     } else {
-        PERIODIC_FAIRNESS_TICKS[logical_index].store(0, Ordering::Relaxed);
+        FAIRNESS_WAIT_SINCE_NANOS[logical_index].store(0, Ordering::Relaxed);
         false
     };
     periodic_user_continuation_is_local(
@@ -344,7 +356,7 @@ extern "C" fn direct_ipc_reply_dispatch(
 extern "C" fn timer_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut SavedContext {
     // The low-level timer assembly enters this function directly rather than
     // the generic PIC wrapper, so publish the IRQ context for the complete
-    // clockevent, scheduler, PIT, and EOI transaction.
+    // clockevent, scheduler, rearm, and EOI transaction.
     let _irq_context = nucleus_core::util::lockdep::enter_irq_context();
     let logical_index = current_cpu_index();
     nucleus_core::debug::ipc_tail::record_irq_tail_event(
@@ -365,7 +377,7 @@ extern "C" fn timer_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut S
         return context_ptr;
     }
     // The deadline registry is one global clock base, not eight per-CPU timer
-    // bases. Only its BSP/PIT owner may expire it. Letting every LAPIC tick
+    // bases. Only its BSP clockevent owner may expire it. Letting every LAPIC tick
     // walk the same registry reissued each still-unacknowledged wake once per
     // CPU and formed an SMP thundering herd on the global scheduler lock.
     // Absolute deadlines make a delayed owner edge catch up without extending
@@ -427,9 +439,6 @@ extern "C" fn timer_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut S
         let now_ticks = crate::arch::rtc::ticks();
         let runtime_profile = super::scheduler::runtime_profile::take_owned(entry.turn(), now_ticks);
         let (dispatch, _) = entry.dispatch(current_rsp, false, None);
-        if logical_index == 0 {
-            crate::arch::pit::set_divisor(0, dispatch.tick_divisor);
-        }
         let user = entry.install(dispatch, false);
         (dispatch.next_rsp, user, runtime_profile, reschedule_goal, now_ticks)
     };
@@ -479,18 +488,13 @@ fn record_first_ap_work_dispatch(logical_index: usize) {
 }
 
 fn complete_clockevent(logical_index: usize) {
-    if logical_index == 0 {
-        crate::arch::pic::send_eoi(crate::arch::pic::PIC_1_OFFSET);
-    } else {
-        // Rearm only after all scheduler/debug work is complete. At high CPU
-        // counts that work can exceed one 1 ms period; arming at entry then
-        // makes the deadline expire while IF=0 and causes an immediate
-        // interrupt on IRET, starving a newly selected user context before
-        // its first instruction. Absolute catch-up still preserves monotonic
-        // time while guaranteeing the next edge is strictly in the future.
-        crate::arch::timer::arm_next_tick();
-        crate::arch::msi::local_apic_eoi();
-    }
+    // Rearm only after all scheduler/debug work is complete. At high CPU
+    // counts that work can exceed a quantum; arming at entry then makes the
+    // deadline expire while IF=0 and causes an immediate interrupt on IRET,
+    // starving a newly selected user context before its first instruction.
+    // The next edge is measured from this call, so it is strictly in the future.
+    crate::arch::timer::arm_next_edge();
+    crate::arch::msi::local_apic_eoi();
     record_first_cpu_event(
         &CPU_FIRST_CLOCKEVENT_RECORDED,
         "smp-cpu-first-clockevent",
@@ -499,7 +503,7 @@ fn complete_clockevent(logical_index: usize) {
 }
 
 extern "C" fn rtc_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut SavedContext {
-    // Like the PIT/LAPIC dispatcher, the low-level RTC stub enters this
+    // Like the LAPIC timer dispatcher, the low-level RTC stub enters this
     // function directly. Keep IRQ context published through wake processing,
     // scheduler selection, acknowledgement, and the final stack decision;
     // `rtc::on_interrupt`'s inner guard covers only device accounting.

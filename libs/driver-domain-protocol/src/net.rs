@@ -7,14 +7,16 @@ use crate::*;
 /// A fixed two-ring Ethernet transport. RustOS is the producer of `tx` and
 /// consumer of `rx`; the Linux DVM has the inverse ownership. No peer may
 /// select an address, descriptor chain, or allocation outside this aperture.
-pub const DVM_NET_MAGIC: [u8; 8] = *b"RSDVMNT1";
-pub const DVM_NET_VERSION: u32 = 1;
+pub const DVM_NET_MAGIC: [u8; 8] = *b"RSDVMNT2";
+pub const DVM_NET_VERSION: u32 = 2;
 pub const DVM_NET_HEADER_BYTES: u32 = 4096;
 pub const DVM_NET_RECORD_BYTES: usize = 64;
 /// Consumer-owned wake hints in the mutable header page, outside the record.
 /// A producer may consume (clear) an arm only after publishing its cursor.
 pub const DVM_NET_TX_WAIT_ARMED_OFFSET: usize = 64;
 pub const DVM_NET_RX_WAIT_ARMED_OFFSET: usize = 68;
+/// RustOS arms for TX credits; Linux clears it after advancing the TX tail.
+pub const DVM_NET_TX_SPACE_ARMED_OFFSET: usize = 72;
 pub const DVM_NET_SLOT_COUNT: u32 = 64;
 pub const DVM_NET_SLOT_BYTES: u32 = 2048;
 pub const DVM_NET_MTU: u32 = 1514;

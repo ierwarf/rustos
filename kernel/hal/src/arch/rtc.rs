@@ -43,8 +43,10 @@ const RTC_PERIODIC_INTERRUPT_ENABLE: u8 = 1 << 6;
 const RTC_TICKS_PER_SEC: u64 = 1024;
 const RTC_SLEEP_INITIAL_CAPACITY: usize = 256;
 const RTC_SLEEP_READY_BATCH: usize = 64;
-const RTC_SLEEP_RENOTIFY_TICKS: u64 = 8;
-const RTC_SLEEP_UNNOTIFIED_TICK: u64 = u64::MAX;
+/// Re-delivery interval for an expired waiter whose task has not yet
+/// acknowledged: roughly the 8 ticks of the old 1024 Hz wheel.
+const RTC_SLEEP_RENOTIFY_NANOS: u64 = 8_000_000;
+const RTC_SLEEP_UNNOTIFIED_NANOS: u64 = u64::MAX;
 
 static RTC_TICKS: AtomicU64 = AtomicU64::new(0);
 static RTC_TICKS_COMPLETED: AtomicU64 = AtomicU64::new(0);
@@ -63,7 +65,7 @@ static RTC_SLEEP_LOCK_MISSES: AtomicU64 = AtomicU64::new(0);
 type RtcSleepWaiterLock = TrackedSpinLock<SleepWaiterTable, { LockClass::RtcSleepWaiter as u8 }>;
 static RTC_SLEEP_WAITERS: RtcSleepWaiterLock = TrackedSpinLock::new(SleepWaiterTable::new());
 /// Lock-free mirror of `SleepWaiterTable::next_due`, written only while the
-/// table lock is held. The 1024 Hz clockevent compares against it and skips
+/// table lock is held. The BSP clockevent compares against it and skips
 /// the table entirely while no deadline or renotification is due, instead of
 /// taking the lock that every bounded IPC wait arms and disarms and scanning
 /// all 256 slots on every edge. A stale (earlier) value only costs one scan.
@@ -72,8 +74,8 @@ static RTC_SLEEP_NEXT_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SleepWaiter {
     task_id: u64,
-    wake_tick: u64,
-    last_notify_tick: u64,
+    wake_nanos: u64,
+    last_notify_nanos: u64,
     notification_count: u32,
 }
 
@@ -91,8 +93,9 @@ static RTC_SLEEP_COUNT_HINT: AtomicUsize = AtomicUsize::new(0);
 struct SleepWaiterTable {
     slots: Vec<Option<SleepWaiter>>,
     len: usize,
-    /// Earliest tick at which any waiter needs a (re)notification; never later
-    /// than the true value. `u64::MAX` when nothing is armed.
+    /// Earliest monotonic instant (nanoseconds) at which any waiter needs a
+    /// (re)notification; never later than the true value. `u64::MAX` when
+    /// nothing is armed.
     next_due: u64,
 }
 
@@ -152,10 +155,10 @@ impl SleepWaiterTable {
     ) -> Result<Option<Vec<Option<SleepWaiter>>>, ()> {
         let mut evicted = None;
         if let Some(existing) = self.find_mut(waiter.task_id) {
-            existing.wake_tick = waiter.wake_tick;
-            existing.last_notify_tick = RTC_SLEEP_UNNOTIFIED_TICK;
+            existing.wake_nanos = waiter.wake_nanos;
+            existing.last_notify_nanos = RTC_SLEEP_UNNOTIFIED_NANOS;
             existing.notification_count = 0;
-            self.next_due = self.next_due.min(waiter.wake_tick);
+            self.next_due = self.next_due.min(waiter.wake_nanos);
             return Ok(None);
         }
         if self.needs_grow() {
@@ -174,7 +177,7 @@ impl SleepWaiterTable {
             if self.slots[index].is_none() {
                 self.slots[index] = Some(waiter);
                 self.len += 1;
-                self.next_due = self.next_due.min(waiter.wake_tick);
+                self.next_due = self.next_due.min(waiter.wake_nanos);
                 return Ok(evicted);
             }
         }
@@ -225,9 +228,9 @@ impl SleepWaiterTable {
             let Some(waiter) = slot.as_mut() else {
                 continue;
             };
-            let first_notification = waiter.last_notify_tick == RTC_SLEEP_UNNOTIFIED_TICK;
-            let retry_due = now.saturating_sub(waiter.last_notify_tick) >= RTC_SLEEP_RENOTIFY_TICKS;
-            if waiter.wake_tick <= now && (first_notification || retry_due) {
+            let first_notification = waiter.last_notify_nanos == RTC_SLEEP_UNNOTIFIED_NANOS;
+            let retry_due = now.saturating_sub(waiter.last_notify_nanos) >= RTC_SLEEP_RENOTIFY_NANOS;
+            if waiter.wake_nanos <= now && (first_notification || retry_due) {
                 if ready_len < ready.len() {
                     waiter.notification_count = waiter.notification_count.saturating_add(1);
                     ready[ready_len] = SleepWakeNotification {
@@ -235,15 +238,15 @@ impl SleepWaiterTable {
                         notification_count: waiter.notification_count,
                     };
                     ready_len += 1;
-                    waiter.last_notify_tick = now;
+                    waiter.last_notify_nanos = now;
                 } else {
                     saturated = true;
                 }
             }
-            let due = if waiter.last_notify_tick == RTC_SLEEP_UNNOTIFIED_TICK {
-                waiter.wake_tick
+            let due = if waiter.last_notify_nanos == RTC_SLEEP_UNNOTIFIED_NANOS {
+                waiter.wake_nanos
             } else {
-                waiter.last_notify_tick.saturating_add(RTC_SLEEP_RENOTIFY_TICKS)
+                waiter.last_notify_nanos.saturating_add(RTC_SLEEP_RENOTIFY_NANOS)
             };
             next_due = next_due.min(due);
         }
@@ -257,10 +260,10 @@ impl SleepWaiterTable {
         let Some(waiter) = self.find_mut(task_id) else {
             return false;
         };
-        waiter.wake_tick = waiter.wake_tick.min(now);
-        waiter.last_notify_tick = RTC_SLEEP_UNNOTIFIED_TICK;
-        let wake_tick = waiter.wake_tick;
-        self.next_due = self.next_due.min(wake_tick);
+        waiter.wake_nanos = waiter.wake_nanos.min(now);
+        waiter.last_notify_nanos = RTC_SLEEP_UNNOTIFIED_NANOS;
+        let wake_nanos = waiter.wake_nanos;
+        self.next_due = self.next_due.min(wake_nanos);
         true
     }
 
@@ -512,10 +515,9 @@ pub fn now() -> RtcDateTime {
 /// Elapsed time on the validated clocksource, in nanoseconds.
 ///
 /// This is the value `ticks()` is derived from, and the one a caller wants
-/// whenever it is reporting or comparing an instant rather than indexing the
-/// tick-numbered deadline wheel. Rounding to `RTC_TICKS_PER_SEC` throws away
-/// just under a millisecond, which is larger than most of the intervals the
-/// system measures.
+/// whenever it is reporting an instant. Rounding to `RTC_TICKS_PER_SEC` throws
+/// away just under a millisecond, which is larger than most of the intervals
+/// the system measures. Timeouts use [`Deadline`], which shares this base.
 ///
 /// Before the clocksource is admitted there is no counter to read, so the
 /// periodic interrupt count is the only elapsed-time evidence that exists;
@@ -526,13 +528,7 @@ pub fn now() -> RtcDateTime {
 pub fn monotonic_nanos() -> u64 {
     let nanos = crate::arch::clock::monotonic_nanos();
     if nanos == 0 && crate::arch::clock::current_source().is_none() {
-        // ORDERING: acquire matches the interrupt handler's release increment,
-        // so a reader that sees the count also sees the state that edge left.
-        return u64::try_from(
-            u128::from(RTC_TICKS.load(Ordering::Acquire)).saturating_mul(1_000_000_000_u128)
-                / u128::from(RTC_TICKS_PER_SEC),
-        )
-        .unwrap_or(u64::MAX);
+        return interrupt_count_nanos();
     }
     nanos
 }
@@ -551,6 +547,72 @@ const NANOS_TO_TICKS_MULT: u64 = {
     let numerator = (RTC_TICKS_PER_SEC as u128) << crate::arch::clock::NANOS_SHIFT;
     ((numerator + 1_000_000_000 - 1) / 1_000_000_000) as u64
 };
+
+/// An instant on the monotonic clocksource, in nanoseconds, for a timeout.
+///
+/// Timeouts and sleeps used to be tick numbers on the 1024 Hz wheel, so every
+/// wait was rounded up to a whole tick (nanosleep of 200 us took about two
+/// milliseconds). A deadline is now the clocksource reading itself: the sleeper
+/// registry orders it exactly and the BSP clockevent is programmed for it.
+/// `ticks()` stays the coarse accounting stamp that the scheduler and the
+/// profilers measure with; the two units are not interchangeable, which is why
+/// this is a distinct type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Deadline(u64);
+
+impl Deadline {
+    /// The clocksource reading deadlines are compared against. Unordered TSC
+    /// read, as `ticks()` has always used: a deadline is a bound, not a fence.
+    pub fn now() -> Self {
+        let nanos = crate::arch::clock::monotonic_nanos_coarse();
+        if nanos == 0 && crate::arch::clock::current_source().is_none() {
+            return Self(interrupt_count_nanos());
+        }
+        Self(nanos)
+    }
+
+    /// `timeout` from now, at least one nanosecond so that a zero timeout is
+    /// still strictly in the future of the reading that created it.
+    pub fn after_nanos(timeout: u64) -> Self {
+        Self(Self::now().0.saturating_add(timeout.max(1)))
+    }
+
+    pub fn after_millis(timeout: u64) -> Self {
+        Self::after_nanos(timeout.saturating_mul(1_000_000))
+    }
+
+    /// The deadline a caller computed on the same `CLOCK_MONOTONIC` base, such
+    /// as an absolute end instant carried in a request.
+    pub const fn at_monotonic_nanos(nanos: u64) -> Self {
+        Self(nanos)
+    }
+
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    pub fn reached(self) -> bool {
+        Self::now().0 >= self.0
+    }
+
+    /// Nanoseconds left, zero once reached.
+    pub fn remaining_nanos(self) -> u64 {
+        self.0.saturating_sub(Self::now().0)
+    }
+}
+
+/// The periodic-interrupt count scaled to nanoseconds: the only elapsed-time
+/// evidence before a clocksource is admitted.
+fn interrupt_count_nanos() -> u64 {
+    // ORDERING: acquire matches the interrupt handler's release increment,
+    // so a reader that sees the count also sees the state that edge left.
+    u64::try_from(
+        u128::from(RTC_TICKS.load(Ordering::Acquire)).saturating_mul(1_000_000_000_u128)
+            / u128::from(RTC_TICKS_PER_SEC),
+    )
+    .unwrap_or(u64::MAX)
+}
 
 pub fn ticks() -> u64 {
     let nanos = crate::arch::clock::monotonic_nanos_coarse();
@@ -590,6 +652,16 @@ pub const fn ticks_per_second() -> u64 {
     RTC_TICKS_PER_SEC
 }
 
+/// Monotonic nanoseconds at which the sleeper registry next needs service
+/// (a deadline or a renotification), or `None` while nothing is armed. The
+/// BSP clockevent programs its one-shot edge from this instant.
+pub(crate) fn next_service_nanos() -> Option<u64> {
+    // ORDERING: Acquire pairs with the Release publication under the lock; a
+    // stale (earlier) value only costs the BSP one extra edge.
+    let due = RTC_SLEEP_NEXT_DUE.load(Ordering::Acquire);
+    (due != u64::MAX).then_some(due)
+}
+
 pub fn is_initialized() -> bool {
     // ORDERING: Acquire pairs with the Release store in `init` (below): a caller
     // that sees `true` also sees the CMOS register programming that preceded it.
@@ -603,9 +675,9 @@ pub fn init() {
         // The RTC remains the battery-backed calendar source, but its periodic
         // interrupt is not a monotonic clockevent. Hypervisors are permitted to
         // coalesce those edges while a vCPU is descheduled; counting them made
-        // RustOS time run at less than half wall rate under UI load. PIT drives
-        // scheduling/deadline service and the invariant-TSC/HPET clocksource
-        // supplies elapsed time.
+        // RustOS time run at less than half wall rate under UI load. The per-CPU
+        // TSC-deadline clockevent drives scheduling/deadline service and the
+        // invariant-TSC/HPET clocksource supplies elapsed time.
         let prev_b = cmos_read(RTC_REG_B);
         cmos_write(RTC_REG_B, prev_b & !RTC_PERIODIC_INTERRUPT_ENABLE);
 
@@ -682,20 +754,19 @@ pub fn on_interrupt() {
     RTC_TICKS_COMPLETED.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Services the single global absolute-deadline base from its CPU0 owner. PIT
-/// calls this before each BSP scheduler pick; therefore a delayed or coalesced
+/// Services the single global absolute-deadline base from its CPU0 owner. The
+/// BSP clockevent calls this before each BSP scheduler pick; therefore a delayed or coalesced
 /// owner interrupt catches up all expired waiters from the clocksource rather
 /// than extending every timeout by the number of lost edges. AP LAPIC timers
 /// must not also expire this base: an expired waiter deliberately remains
 /// registered until its task acknowledges wakeup, so multi-CPU delivery would
 /// multiply the same notification and scheduler-lock acquisition by CPU count.
 pub fn service_clock_event() {
-    // Both callers are CPU0 hardware clockevent leaves (PIT scheduling and
-    // legacy RTC). Enter here rather than relying on one IDT wrapper so the
+    // Both callers are CPU0 hardware clockevent leaves (TSC-deadline
+    // scheduling and legacy RTC). Enter here rather than relying on one IDT wrapper so the
     // shared absolute deadline table is always treated as IRQ-owned.
     let _irq_context = nucleus_core::util::lockdep::enter_irq_context();
-    let now_ticks = ticks();
-    wake_ready_sleepers(now_ticks);
+    wake_ready_sleepers(Deadline::now().0);
     let current_second = crate::arch::clock::monotonic_nanos() / 1_000_000_000;
     // ORDERING: Acquire pairs with the AcqRel CAS in `drain_pending_heartbeat`,
     // the only writer, so a drained second is never re-marked as pending.
@@ -801,22 +872,32 @@ pub fn sleep_unless(milliseconds: u64, abort: impl Fn() -> bool) {
     sleep_unless_with_post_arm(milliseconds, abort, || false);
 }
 
-/// Like [`sleep_unless`], plus a lockless `post_arm_abort` check evaluated
-/// after the scheduler block arm and timer waiter are both published, closing
-/// the lost-wakeup window between `abort()` and `arm_block_current_task()`.
 pub fn sleep_unless_with_post_arm(
     milliseconds: u64,
     abort: impl Fn() -> bool,
     post_arm_abort: impl Fn() -> bool,
 ) {
-    if milliseconds == 0 {
+    sleep_nanos_unless_with_post_arm(milliseconds.saturating_mul(1_000_000), abort, post_arm_abort);
+}
+
+/// Like [`sleep_unless`], plus a lockless `post_arm_abort` check evaluated
+/// after the scheduler block arm and timer waiter are both published, closing
+/// the lost-wakeup window between `abort()` and `arm_block_current_task()`.
+/// The wait ends within the clockevent's minimum edge of `nanos`, not at the
+/// next millisecond.
+pub fn sleep_nanos_unless_with_post_arm(
+    nanos: u64,
+    abort: impl Fn() -> bool,
+    post_arm_abort: impl Fn() -> bool,
+) {
+    if nanos == 0 {
         return;
     }
 
-    let target = sleep_deadline_from_ticks(ticks(), milliseconds);
+    let target = Deadline::after_nanos(nanos);
 
     let restore_disabled = !interrupts::are_enabled();
-    while ticks() < target && !abort() {
+    while !target.reached() && !abort() {
         if !restore_disabled && block_current_user_until(target, &post_arm_abort) {
             continue;
         }
@@ -833,21 +914,7 @@ pub fn sleep_unless_with_post_arm(
     }
 }
 
-fn sleep_deadline_from_ticks(now: u64, milliseconds: u64) -> u64 {
-    let ticks_needed = milliseconds
-        .saturating_mul(RTC_TICKS_PER_SEC)
-        .div_ceil(1000);
-    let ticks_needed = core::cmp::max(1, ticks_needed);
-    // Sleepers and the PIT clockevent service must share one time domain.
-    // RTC periodic interrupts are deliberately disabled after clock-source
-    // initialization, so RTC_TICKS stops advancing there. Mixing that legacy
-    // counter with monotonic `ticks()` in block_current_user_until made every
-    // post-init sleep loop forever: the waiter was immediately past its
-    // monotonic deadline while the outer RTC_TICKS condition never changed.
-    now.saturating_add(ticks_needed)
-}
-
-fn block_current_user_until(target: u64, post_arm_abort: &impl Fn() -> bool) -> bool {
+fn block_current_user_until(target: Deadline, post_arm_abort: &impl Fn() -> bool) -> bool {
     if !crate::hooks::is_scheduler_initialized() {
         return false;
     }
@@ -861,7 +928,7 @@ fn block_current_user_until(target: u64, post_arm_abort: &impl Fn() -> bool) -> 
         return false;
     };
 
-    if ticks() >= target || post_arm_abort() {
+    if target.reached() || post_arm_abort() {
         return true;
     }
     if !crate::hooks::arm_block_current_task() {
@@ -871,10 +938,10 @@ fn block_current_user_until(target: u64, post_arm_abort: &impl Fn() -> bool) -> 
         let _ = crate::hooks::cancel_block_current_task();
         return false;
     }
-    // Recheck after both the scheduler arm and deadline registration. A PIT
+    // Recheck after both the scheduler arm and deadline registration. A clockevent
     // edge, signal arrival, or unrelated wake in either gap cancels the sleep
     // instead of missing the wakeup.
-    if ticks() >= target || post_arm_abort() {
+    if target.reached() || post_arm_abort() {
         disarm_sleep_waiter(task_id);
         let _ = crate::hooks::cancel_block_current_task();
         return true;
@@ -898,7 +965,7 @@ fn block_current_user_until(target: u64, post_arm_abort: &impl Fn() -> bool) -> 
     }
 }
 
-fn register_sleep_waiter(task_id: u64, wake_tick: u64) -> bool {
+fn register_sleep_waiter(task_id: u64, deadline: Deadline) -> bool {
     // RTC_SLEEP_WAITERS is consumed directly by the RTC interrupt handler.
     // Process context must therefore exclude that interrupt while holding the
     // spin lock; otherwise the IRQ can preempt this CPU and deadlock trying to
@@ -906,8 +973,8 @@ fn register_sleep_waiter(task_id: u64, wake_tick: u64) -> bool {
     // interrupt-disabled critical section.
     let waiter = SleepWaiter {
         task_id,
-        wake_tick,
-        last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+        wake_nanos: deadline.0,
+        last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
         notification_count: 0,
     };
     let mut backing: Option<Vec<Option<SleepWaiter>>> = None;
@@ -966,6 +1033,8 @@ fn register_sleep_waiter(task_id: u64, wake_tick: u64) -> bool {
             Ok(evicted) => {
                 drop(evicted);
                 drop(backing);
+                // Outside the table lock: the BSP edge may have to move.
+                crate::arch::timer::note_registry_deadline(deadline.0);
                 return true;
             }
             Err(()) => continue,
@@ -973,8 +1042,8 @@ fn register_sleep_waiter(task_id: u64, wake_tick: u64) -> bool {
     }
 }
 
-pub fn arm_sleep_waiter_until_tick(task_id: u64, wake_tick: u64) -> bool {
-    register_sleep_waiter(task_id, wake_tick)
+pub fn arm_sleep_waiter_until(task_id: u64, deadline: Deadline) -> bool {
+    register_sleep_waiter(task_id, deadline)
 }
 
 /// Makes the task's already-armed deadline due on the next clockevent, which
@@ -983,7 +1052,7 @@ pub fn arm_sleep_waiter_until_tick(task_id: u64, wake_tick: u64) -> bool {
 /// its condition on any wake, so an early one costs a re-poll, while a lost
 /// one cost the whole deadline. Never creates a waiter.
 pub fn expedite_sleep_waiter(task_id: u64) -> bool {
-    let now = ticks();
+    let now = Deadline::now().0;
     let expedite = || {
         let mut table = RTC_SLEEP_WAITERS.lock();
         let expedited = table.expedite(task_id, now);
@@ -992,13 +1061,13 @@ pub fn expedite_sleep_waiter(task_id: u64) -> bool {
         expedited
     };
     #[cfg(rustos_boot_image)]
-    {
-        interrupts::without_interrupts(expedite)
-    }
+    let expedited = interrupts::without_interrupts(expedite);
     #[cfg(not(rustos_boot_image))]
-    {
-        expedite()
+    let expedited = expedite();
+    if expedited {
+        crate::arch::timer::note_registry_deadline(now);
     }
+    expedited
 }
 
 /// Release the exact task's deadline record and report whether this call owned
@@ -1181,10 +1250,15 @@ mod tests {
     }
 
     #[test]
-    fn sleep_deadline_uses_monotonic_ticks_with_ceil_and_saturation() {
-        assert_eq!(sleep_deadline_from_ticks(10_000, 1), 10_002);
-        assert_eq!(sleep_deadline_from_ticks(10_000, 8), 10_009);
-        assert_eq!(sleep_deadline_from_ticks(u64::MAX - 1, 1), u64::MAX);
+    fn deadlines_are_exact_nanoseconds_and_never_in_the_past() {
+        let near = Deadline::at_monotonic_nanos(1_000_200_000);
+        let far = Deadline::at_monotonic_nanos(1_001_000_000);
+        // Not rounded to the 1/1024 s tick the registry used to be numbered in.
+        assert!(near < far);
+        assert_eq!(far.as_nanos() - near.as_nanos(), 800_000);
+        assert_eq!(Deadline::after_millis(u64::MAX).as_nanos(), u64::MAX);
+        assert_eq!(Deadline::at_monotonic_nanos(0).remaining_nanos(), 0);
+        assert!(Deadline::at_monotonic_nanos(0).reached());
     }
 
     #[test]
@@ -1196,20 +1270,20 @@ mod tests {
         }; RTC_SLEEP_READY_BATCH];
         assert!(waiters.insert_or_update(SleepWaiter {
             task_id: 41,
-            wake_tick: 10,
-            last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+            wake_nanos: 10,
+            last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
             notification_count: 0,
         }));
         assert!(waiters.insert_or_update(SleepWaiter {
             task_id: 42,
-            wake_tick: 5,
-            last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+            wake_nanos: 5,
+            last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
             notification_count: 0,
         }));
         assert!(waiters.insert_or_update(SleepWaiter {
             task_id: 41,
-            wake_tick: 3,
-            last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+            wake_nanos: 3,
+            last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
             notification_count: 0,
         }));
 
@@ -1220,7 +1294,7 @@ mod tests {
         assert_eq!(waiters.snapshot_ready(5, &mut ready), 1);
         assert_eq!(ready[0].task_id, 42);
         assert_eq!(
-            waiters.snapshot_ready(3 + RTC_SLEEP_RENOTIFY_TICKS, &mut ready),
+            waiters.snapshot_ready(3 + RTC_SLEEP_RENOTIFY_NANOS, &mut ready),
             1
         );
         assert_eq!(ready[0].task_id, 41);
@@ -1253,8 +1327,8 @@ mod tests {
         for task_id in colliders {
             assert!(waiters.insert_or_update(SleepWaiter {
                 task_id,
-                wake_tick: 10,
-                last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+                wake_nanos: 10,
+                last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
                 notification_count: 0,
             }));
         }
@@ -1271,8 +1345,8 @@ mod tests {
         for task_id in 0..count {
             assert!(waiters.insert_or_update(SleepWaiter {
                 task_id,
-                wake_tick: task_id,
-                last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+                wake_nanos: task_id,
+                last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
                 notification_count: 0,
             }));
         }
@@ -1280,8 +1354,8 @@ mod tests {
             assert!(waiters.remove_task(task_id));
             assert!(waiters.insert_or_update(SleepWaiter {
                 task_id: task_id + count,
-                wake_tick: task_id,
-                last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+                wake_nanos: task_id,
+                last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
                 notification_count: 0,
             }));
         }
@@ -1295,8 +1369,8 @@ mod tests {
         let waiters = RtcSleepWaiterLock::new(SleepWaiterTable::new());
         assert!(waiters.lock().insert_or_update(SleepWaiter {
             task_id: 77,
-            wake_tick: 4,
-            last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+            wake_nanos: 4,
+            last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
             notification_count: 0,
         }));
         let mut notifications = 0;
@@ -1310,20 +1384,20 @@ mod tests {
         // No busy polling between clockevents, and success is not an ACK either.
         assert!(notify_ready_sleepers(
             &waiters,
-            4 + RTC_SLEEP_RENOTIFY_TICKS - 1,
+            4 + RTC_SLEEP_RENOTIFY_NANOS - 1,
             &mut wake
         ));
         for retry in 1..=3 {
             assert!(notify_ready_sleepers(
                 &waiters,
-                4 + retry * RTC_SLEEP_RENOTIFY_TICKS,
+                4 + retry * RTC_SLEEP_RENOTIFY_NANOS,
                 &mut wake
             ));
         }
         assert_eq!(notifications, 4);
         let original = *waiters.lock().slots.iter().flatten().next().unwrap();
         assert_eq!(original.task_id, 77);
-        assert_eq!(original.wake_tick, 4);
+        assert_eq!(original.wake_nanos, 4);
         assert_eq!(original.notification_count, 4);
         assert!(waiters.lock().remove_task(77));
         assert!(notify_ready_sleepers(&waiters, 100, |_| panic!(
@@ -1342,8 +1416,8 @@ mod tests {
             let mut owner = waiters.lock();
             assert!(owner.insert_or_update(SleepWaiter {
                 task_id: 77,
-                wake_tick: 4,
-                last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+                wake_nanos: 4,
+                last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
                 notification_count: 0,
             }));
             assert_eq!(
@@ -1361,7 +1435,7 @@ mod tests {
             Some(0)
         );
         assert_eq!(
-            try_snapshot_ready_sleep_waiters(&waiters, 4 + RTC_SLEEP_RENOTIFY_TICKS, &mut ready),
+            try_snapshot_ready_sleep_waiters(&waiters, 4 + RTC_SLEEP_RENOTIFY_NANOS, &mut ready),
             Some(1)
         );
         waiters.lock().remove_task(77);
@@ -1401,8 +1475,8 @@ mod tests {
         assert!(!waiters.expedite(9, 5));
         assert!(waiters.insert_or_update(SleepWaiter {
             task_id: 9,
-            wake_tick: 500,
-            last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+            wake_nanos: 500,
+            last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
             notification_count: 0,
         }));
         assert!(waiters.expedite(9, 5));
@@ -1411,7 +1485,7 @@ mod tests {
         assert_eq!(ready[0].task_id, 9);
         // Never moves a deadline later.
         assert!(waiters.expedite(9, 50));
-        assert_eq!(waiters.slots.iter().flatten().next().unwrap().wake_tick, 5);
+        assert_eq!(waiters.slots.iter().flatten().next().unwrap().wake_nanos, 5);
     }
 
     #[test]
@@ -1422,11 +1496,11 @@ mod tests {
             notification_count: 0,
         }; RTC_SLEEP_READY_BATCH];
         assert_eq!(waiters.next_due, u64::MAX);
-        for (task_id, wake_tick) in [(1, 40), (2, 10)] {
+        for (task_id, wake_nanos) in [(1, 40 * RTC_SLEEP_RENOTIFY_NANOS), (2, 10)] {
             assert!(waiters.insert_or_update(SleepWaiter {
                 task_id,
-                wake_tick,
-                last_notify_tick: RTC_SLEEP_UNNOTIFIED_TICK,
+                wake_nanos,
+                last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
                 notification_count: 0,
             }));
         }
@@ -1434,10 +1508,10 @@ mod tests {
         assert_eq!(waiters.snapshot_ready(5, &mut ready), 0);
         assert_eq!(waiters.next_due, 10);
         assert_eq!(waiters.snapshot_ready(10, &mut ready), 1);
-        assert_eq!(waiters.next_due, 10 + RTC_SLEEP_RENOTIFY_TICKS);
+        assert_eq!(waiters.next_due, 10 + RTC_SLEEP_RENOTIFY_NANOS);
         assert!(waiters.remove_task(2));
         assert_eq!(waiters.snapshot_ready(11, &mut ready), 0);
-        assert_eq!(waiters.next_due, 40);
+        assert_eq!(waiters.next_due, 40 * RTC_SLEEP_RENOTIFY_NANOS);
         assert!(waiters.remove_task(1));
         assert_eq!(waiters.snapshot_ready(12, &mut ready), 0);
         assert_eq!(waiters.next_due, u64::MAX);

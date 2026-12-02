@@ -130,30 +130,36 @@ pub(super) fn packet_receive_mode() -> Result<PacketReceiveMode, i32> {
     )?)
 }
 
-/// Parks in the kernel until RX progress or a lease change; there is no timer.
-pub(super) fn packet_wait_rx() -> Result<(), i32> {
-    call_packet_broker(rustos_user_abi::syscall::NET_BROKER_OP_PACKET_WAIT_RX, 0, 0).map(|_| ())
+/// Bumped under the network state lock on every DVM session transition.
+/// An RX batch or retained TX suffix belongs to the old transport and must
+/// never be submitted to or consumed as part of the new session.
+static PACKET_BATCH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn packet_batch_generation() -> u64 {
+    PACKET_BATCH_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-pub(super) fn packet_tx(frame: &[u8]) -> Result<usize, i32> {
-    call_packet_broker(
-        NET_BROKER_OP_PACKET_TX,
-        frame.as_ptr() as u64,
-        frame.len() as u64,
-    )
-    .map(|value| value as usize)
+pub(super) fn retire_packet_batches() {
+    PACKET_BATCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-pub(super) fn packet_rx(frame: &mut [u8]) -> Result<usize, i32> {
-    call_packet_broker(
-        NET_BROKER_OP_PACKET_RX,
-        frame.as_mut_ptr() as u64,
-        frame.len() as u64,
-    )
-    .map(|value| value as usize)
+/// Queues `frames` batch records; returns how many the ring accepted.
+pub(super) fn packet_tx_batch(records: &[u8], frames: usize) -> Result<usize, i32> {
+    call_packet_broker_args(NET_BROKER_OP_PACKET_TX_BATCH, records.as_ptr() as u64, records.len() as u64, frames as u64)
+        .map(|value| value as usize)
+}
+
+/// Dequeues up to `max_frames` records into `out`; returns `(frames, bytes)`.
+pub(super) fn packet_rx_batch(out: &mut [u8], max_frames: usize) -> Result<(usize, usize), i32> {
+    call_packet_broker_args(NET_BROKER_OP_PACKET_RX_BATCH, out.as_mut_ptr() as u64, out.len() as u64, max_frames as u64)
+        .map(|value| ((value & 0xffff_ffff) as usize, (value >> 32) as usize))
 }
 
 pub(super) fn call_packet_broker(op: u16, arg0: u64, arg1: u64) -> Result<u64, i32> {
+    call_packet_broker_args(op, arg0, arg1, 0)
+}
+
+fn call_packet_broker_args(op: u16, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, i32> {
     let args = RustosNetBrokerArgs {
         process_id: 1,
         op,
@@ -161,7 +167,7 @@ pub(super) fn call_packet_broker(op: u16, arg0: u64, arg1: u64) -> Result<u64, i
         reserved1: 0,
         arg0,
         arg1,
-        arg2: 0,
+        arg2,
         arg3: 0,
         arg4: 0,
         arg5: 0,

@@ -2,8 +2,9 @@ use super::*;
 
 use rustos_user_abi::syscall::{
     NET_BROKER_OP_PACKET_LEASE_GRANT, NET_BROKER_OP_PACKET_LEASE_RESET,
-    NET_BROKER_OP_PACKET_LEASE_REVOKE, NET_BROKER_OP_PACKET_RX, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
-    NET_BROKER_OP_PACKET_TX, NET_BROKER_OP_PACKET_WAIT_RX, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
+    NET_BROKER_BATCH_BUFFER_BYTES, NET_BROKER_BATCH_MAX_FRAMES,
+    NET_BROKER_OP_PACKET_LEASE_REVOKE, NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
+    NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
     NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
     ServiceCapability, net_broker_socket_publication_shape_valid,
 };
@@ -23,9 +24,8 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     match args.op {
         NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION => broker_prepare_socket_publication(args),
         NET_BROKER_OP_PACKET_STATUS => broker_packet_status(),
-        NET_BROKER_OP_PACKET_TX => broker_packet_tx(args),
-        NET_BROKER_OP_PACKET_RX => broker_packet_rx(args),
-        NET_BROKER_OP_PACKET_WAIT_RX => broker_packet_wait_rx(args),
+        NET_BROKER_OP_PACKET_TX_BATCH => broker_packet_tx_batch(args),
+        NET_BROKER_OP_PACKET_RX_BATCH => broker_packet_rx_batch(args),
         NET_BROKER_OP_PACKET_RX_MODE => broker_packet_rx_mode(args),
         NET_BROKER_OP_PACKET_LEASE_GRANT => broker_packet_lease(args, true),
         NET_BROKER_OP_PACKET_LEASE_REVOKE => broker_packet_lease(args, false),
@@ -159,27 +159,19 @@ fn broker_packet_status() -> Result<u64, i64> {
         .map(|status| status as u64).map_err(packet_error_to_linux_errno)
 }
 
-fn broker_packet_tx(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
-    let len = usize::try_from(args.arg1).map_err(|_| LINUX_EINVAL)?;
-    if len > kernel_io_manager::api::network::PACKET_MTU {
-        return Err(LINUX_EMSGSIZE);
-    }
-    if len == 0 {
-        return Ok(0);
-    }
-    let mut frame = [0_u8; kernel_io_manager::api::network::PACKET_MTU];
-    read_user_bytes(args.arg0, &mut frame[..len])?;
-    kernel_io_manager::api::network::transmit_frame(&frame[..len], packet_authority()?)
-        .map(|count| count as u64)
-        .map_err(packet_error_to_linux_errno)
-}
-
-fn broker_packet_wait_rx(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
-    if [args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] != [0; 6] {
+fn broker_packet_tx_batch(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
+    if [args.arg3, args.arg4, args.arg5] != [0; 3] {
         return Err(LINUX_EINVAL);
     }
-    kernel_io_manager::api::network::wait_receive(packet_authority()?)
-        .map(|()| 0)
+    let bytes = usize::try_from(args.arg1).map_err(|_| LINUX_EINVAL)?;
+    let frames = usize::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?;
+    if bytes == 0 || bytes > NET_BROKER_BATCH_BUFFER_BYTES || frames == 0 || frames > NET_BROKER_BATCH_MAX_FRAMES {
+        return Err(LINUX_EINVAL);
+    }
+    let mut records = alloc::vec![0_u8; bytes];
+    read_user_bytes(args.arg0, &mut records)?;
+    kernel_io_manager::api::network::transmit_batch(&records, frames, packet_authority()?)
+        .map(|accepted| accepted as u64)
         .map_err(packet_error_to_linux_errno)
 }
 
@@ -192,22 +184,27 @@ fn broker_packet_rx_mode(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
         .map_err(packet_error_to_linux_errno)
 }
 
-fn broker_packet_rx(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
-    let cap = usize::try_from(args.arg1).map_err(|_| LINUX_EINVAL)?;
-    if cap == 0 || cap > kernel_io_manager::api::network::PACKET_MTU {
+fn broker_packet_rx_batch(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
+    if [args.arg3, args.arg4, args.arg5] != [0; 3] {
         return Err(LINUX_EINVAL);
     }
-    // receive_frame dequeues; refuse a bad destination before the frame is lost.
+    let cap = usize::try_from(args.arg1).map_err(|_| LINUX_EINVAL)?;
+    let max_frames = usize::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?;
+    if cap == 0 || cap > NET_BROKER_BATCH_BUFFER_BYTES || max_frames == 0 || max_frames > NET_BROKER_BATCH_MAX_FRAMES {
+        return Err(LINUX_EINVAL);
+    }
+    // receive_batch dequeues; refuse a bad destination before frames are lost.
     validate_user_write(args.arg0, cap)?;
-    let mut frame = [0_u8; kernel_io_manager::api::network::PACKET_MTU];
-    let count = kernel_io_manager::api::network::receive_frame(&mut frame[..cap], packet_authority()?)
+    let mut records = alloc::vec![0_u8; cap];
+    let (frames, used) = kernel_io_manager::api::network::receive_batch(&mut records, max_frames, packet_authority()?)
         .map_err(packet_error_to_linux_errno)?;
-    let received = frame.get(..count).ok_or(LINUX_EIO)?;
-    write_user_bytes(args.arg0, received)?;
-    Ok(count as u64)
+    write_user_bytes(args.arg0, records.get(..used).ok_or(LINUX_EIO)?)?;
+    Ok(((used as u64) << 32) | frames as u64)
 }
 
-fn packet_error_to_linux_errno(err: kernel_io_manager::api::network::PacketError) -> i64 {
+pub(in crate::user::syscall::linux) fn packet_error_to_linux_errno(
+    err: kernel_io_manager::api::network::PacketError,
+) -> i64 {
     match err {
         kernel_io_manager::api::network::PacketError::Unsupported => LINUX_EOPNOTSUPP,
         kernel_io_manager::api::network::PacketError::NoDevice => LINUX_ENODEV,

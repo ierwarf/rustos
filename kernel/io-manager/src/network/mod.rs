@@ -41,19 +41,17 @@ pub fn receive_mode(authorize: impl FnOnce() -> bool) -> Result<PacketReceiveMod
     crate::io::dvm_network::receive_mode(authorize)
 }
 
-pub fn transmit_frame(frame: &[u8], authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
-    if frame.is_empty() {
-        return Ok(0);
-    }
-    if frame.len() > PACKET_MTU {
-        return Err(PacketError::TooLarge);
-    }
-    crate::io::dvm_network::transmit(frame, authorize)
+pub fn transmit_batch(records: &[u8], frames: usize, authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
+    crate::io::dvm_network::transmit_batch(records, frames, authorize)
 }
 
-pub fn receive_frame(out: &mut [u8], authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
-    if out.is_empty() {
+pub fn receive_batch(
+    out: &mut [u8],
+    max_frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<(usize, usize), PacketError> {
+    if out.is_empty() || max_frames == 0 {
         return Err(PacketError::Invalid);
     }
-    crate::io::dvm_network::receive(out, authorize)
+    crate::io::dvm_network::receive_batch(out, max_frames, authorize)
 }

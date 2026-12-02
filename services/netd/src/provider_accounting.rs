@@ -17,7 +17,9 @@ use rustos_user_abi::syscall::IPC_SERVICE_NETD;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
-use crate::refund_wake::RefundWake;
+use crate::epoch_wake::EpochWake;
+
+type RefundWake = EpochWake<false>;
 use std::thread;
 use std::time::Duration;
 const RETRIES: usize = 3;

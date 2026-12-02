@@ -194,7 +194,8 @@ pub(super) fn handle_close(request: &NetdIpcRequest, response: &mut NetdIpcRespo
             } else {
                 stack.remove(socket.transport, immediate_abort);
             }
-            stack.poll_budget(8);
+            // The FIN or RST this owes the wire leaves on the owner's next
+            // turn: closing mutated state, so the guard drop publishes it.
         }
         drop(state);
         // No local socket lock crosses the rootd billing control IPC.

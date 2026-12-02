@@ -703,8 +703,10 @@ ordered(body(ipc_ops_text, 'call_queued_and_wait_payload'), ['preemption_disable
     'actual queued direct-switch IPC caller prepublication raw refusal and enqueue-before-wake/handoff')
 ordered(body(Path('kernel/compat/src/user/syscall/linux/ipc_call_admission.rs').read_text(),
     'refused_wake_can_keep_delivered_reply'), [
-    'endpoint_reply_custody_returned(reply, caller)', '|| (donation_admitted',
-    'endpoint::received_request_retains_custody(reply, caller)'],
+    '(donation_admitted', 'endpoint::queued_request_retains_custody(reply, caller)',
+    'endpoint::received_request_retains_custody(reply, caller)',
+    'endpoint::fast_request_owned_by_receiver(reply, caller)',
+    'endpoint_reply_custody_returned(reply, caller)'],
     'failed wake keeps only an independently completed reply or an admitted actually received request')
 ordered(body(Path('kernel/ipc-runtime/src/ipc/endpoint_receive.rs').read_text(),
     'received_request_retains_custody'), ['REPLIES.with(reply.raw()', 'object.message_id',

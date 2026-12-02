@@ -21,8 +21,8 @@ Concrete owners:
   * kernel/hal/src/hooks.rs
   * kernel/ps/src/multitask/{current.rs,scheduler.rs,irq.rs}
 
-Elapsed time is read from a validated invariant-TSC/HPET clocksource. PIT is a
-clockevent only: one delayed event services every absolute deadline at or below
+Elapsed time is read from a validated invariant-TSC/HPET clocksource. The one-shot
+TSC-deadline clockevent is a clockevent only: one delayed event services every absolute deadline at or below
 the current source time. Sleeper identity is the scheduler task id and remains
 independent from a process-table lock already held by the syscall path.
 The fixed clock/timespec ABI envelope is admitted locally without process-state
@@ -194,7 +194,7 @@ AdvanceSource(step) ==
                   localAdmission, processLockHeld, armEpoch, lastWakeEpoch>>
 
 (*******************************************************************************
-One PIT clockevent catches up every due absolute deadline, including deadlines
+One clockevent catches up every due absolute deadline, including deadlines
 crossed by a multi-unit source jump. The event count is observability only and
 never contributes to sourceTime.
 *******************************************************************************)

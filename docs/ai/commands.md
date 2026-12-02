@@ -404,6 +404,9 @@ reported as guest boot latency. Guest milestones remain a separate clock.
   only bounded Ethernet-frame ring access;
   Linux owns the virtio-net NIC and raw socket relay; `netd` retains socket/TCP
   policy. RustOS has no native virtio-net device in this topology.
+  The default QEMU backend is slirp. For explicit local comparisons, see
+  [the pinned patched passt helper](../../tools/kvm-passt/README.md); it
+  changes only the virtual DVM backend selected through `KVM_QEMU_BIN`.
 - `--exercise-network` requires both `--gui-dvm-surfaces` and
   `--dvm-network-shmem`; the GUI provider is required because runtimed admits
   the app catalog only after UI readiness. The option changes only the private

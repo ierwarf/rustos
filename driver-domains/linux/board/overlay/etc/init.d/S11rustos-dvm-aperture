@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+
+# Make the fixed RustOS ivshmem apertures real write-back mappings.
+#
+# The network, block and display adapters map BAR2 write-back (the ABI: both
+# sides share coherent RAM). Linux downgrades a WB request on non-RAM to UC-
+# whenever the guest MTRRs cover the range as uncachable, and the firmware
+# marks the whole 32-bit PCI hole uncachable. Every payload byte then costs a
+# ~100-200 ns uncached transaction: a 1440-byte frame took 38-70 us to read or
+# write, which capped the Ethernet relay near 30 MB/s regardless of anything
+# else in the data path.
+#
+# The guest MTRRs do not constrain real hardware here: a KVM guest without
+# non-coherent DMA runs with ignore-PAT write-back EPT entries, and with
+# non-coherent DMA KVM combines guest PAT with guest MTRR, where dropping the
+# uncachable entry leaves the default write-back type that these RAM-backed
+# apertures want. Device BARs keep their UC-/WC page attributes from PAT.
+#
+# This runs before any relay maps an aperture. Failure is not fatal: the
+# relays stay correct, only slow.
+
+mtrr=/proc/mtrr
+log() { echo "rustos-dvm-aperture: $*" >/dev/console 2>&1 || echo "rustos-dvm-aperture: $*"; }
+
+# ivshmem-plain/doorbell: 1af4:1110, BAR2 is the shared aperture.
+bar2_ranges() {
+    for device in /sys/bus/pci/devices/*; do
+        [ -r "$device/vendor" ] && [ -r "$device/device" ] && [ -r "$device/resource" ] || continue
+        [ "$(cat "$device/vendor")" = 0x1af4 ] && [ "$(cat "$device/device")" = 0x1110 ] || continue
+        # resource lines are BAR0..5: "start end flags" in hex.
+        sed -n '3p' "$device/resource"
+    done
+}
+
+uncachable_regs() {
+    # "reg00: base=0x0c0000000 ( 3072MB), size= 1024MB, count=1: uncachable"
+    sed -n 's/^reg\([0-9][0-9]*\): base=\(0x[0-9a-f]*\) .*size= *\([0-9][0-9]*\)\([KMG]\)B.*: uncachable$/\1 \2 \3 \4/p' "$mtrr"
+}
+
+start_aperture() {
+    [ -w "$mtrr" ] || { log "no writable $mtrr; apertures keep guest MTRR uncachable type"; return 0; }
+    bar2_ranges | while read -r start end flags; do
+        [ -n "$start" ] && [ "$start" != 0x0000000000000000 ] || continue
+        uncachable_regs | while read -r reg base size unit; do
+            case "$unit" in
+                K) bytes=$((size * 1024)) ;;
+                M) bytes=$((size * 1024 * 1024)) ;;
+                G) bytes=$((size * 1024 * 1024 * 1024)) ;;
+                *) continue ;;
+            esac
+            base_low=$((base))
+            base_high=$((base_low + bytes - 1))
+            aperture_low=$((start))
+            aperture_high=$((end))
+            # Overlap of [aperture_low,aperture_high] and [base_low,base_high].
+            if [ "$aperture_low" -le "$base_high" ] && [ "$aperture_high" -ge "$base_low" ]; then
+                number=$(expr "$reg" + 0)
+                if echo "disable=$number" >"$mtrr" 2>/dev/null; then
+                    log "released uncachable MTRR reg$reg covering ivshmem aperture $start"
+                else
+                    log "cannot release uncachable MTRR reg$reg covering ivshmem aperture $start; relay stays slow"
+                fi
+            fi
+        done
+    done
+    return 0
+}
+
+case "$1" in
+    start) start_aperture ;;
+    stop|restart|reload) ;;
+    *) echo "usage: $0 {start|stop|restart|reload}" >&2; exit 1 ;;
+esac

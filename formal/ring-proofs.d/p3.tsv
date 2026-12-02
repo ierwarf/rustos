@@ -1,5 +1,18 @@
 # lane_p3 registry rows (source/rule/mirror/proof); same format as ../ring-proofs.tsv
-source	p3_refund_wake	lane_p3	3	loom,shuttle	services/netd/src/refund_wake.rs	Refund worker condvar epoch
-rule	p3_refund_wake	use std::sync::{Condvar, Mutex};	use super::tool::sync::{Condvar, Mutex};
-rule	p3_refund_wake	pub(super)	pub(crate)
-proof	p3-refund-publication	loom+shuttle	p3_refund_wake	refund_publication_cannot_be_slept_through	Publisher after ledger release wakes the worker even if it has not parked yet
+source	p3_epoch_wake	lane_p3	3	loom,shuttle	services/netd/src/epoch_wake.rs	Netd refund and socket readiness condition epochs
+source	p3_stack_work	lane_p3	3	loom,shuttle	services/netd/src/work_signal.rs	Netd stack owner snapshot and IPC notification
+source	p3_worker_queue	lane_p3	3	loom,shuttle	services/netd/src/worker_queue.rs	Netd worker reply-capability queue
+source	p3_tx_staging	lane_p3	3	loom,shuttle	services/netd/src/tx_staging.rs	Netd bounded TX FIFO and transport epoch retirement
+rule	p3_epoch_wake	use std::sync::{Condvar, Mutex};	use super::tool::sync::{Condvar, Mutex};
+rule	p3_worker_queue	use std::sync::{Condvar, Mutex};	use super::tool::sync::{Condvar, Mutex};
+mirror	p3_stack_work	services/netd/src/main.rs	STACK_WORK.publish(IS_STACK_OWNER.with(std::cell::Cell::get), |endpoint| {
+mirror	p3_stack_work	services/netd/src/service_loop.rs	self.seq = inet_work_seq();
+mirror	p3_stack_work	services/netd/src/receive_turn.rs	if READINESS_GENERATION.snapshot() != generation_before {
+mirror	p3_tx_staging	services/netd/src/dispatch.rs	let state = lock_net_state_quiet();
+mirror	p3_tx_staging	services/netd/src/inet_stack.rs	self.tx.flush(packet_batch_generation(), submit_staged_frames);
+proof	p3-refund-publication	loom+shuttle	p3_epoch_wake	refund_publication_cannot_be_slept_through	Publisher after ledger release wakes the sole worker even if it has not parked yet
+proof	p3-readiness-broadcast	loom+shuttle	p3_epoch_wake	readiness_epoch_wakes_every_enrolled_waiter	The no-sleeper fast path and notification cover ready predicates before concurrent waits
+proof	p3-stack-owner-notification	loom+shuttle	p3_stack_work	owner_work_event_survives_snapshot_to_receive_race	A work publication racing owner enrollment is observed directly or through the coalescible IPC event
+proof	p3-local-poll-enrolment	loom+shuttle	p3_stack_work	local_poll_enrolment_races_commit_and_replies_once	Revision recheck and serialized pass preserve exactly one reply across registration and publication
+proof	p3-worker-custody	loom+shuttle	p3_worker_queue	two_worker_replies_have_exactly_one_custodian_each	Concurrent workers cannot lose or duplicate reply custody
+proof	p3-tx-generation	loom+shuttle	p3_tx_staging	tx_credit_racing_lease_retirement_never_replays_old_suffix	Partial TX and a racing DVM lease replacement never replay an old or accepted record

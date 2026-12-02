@@ -15,7 +15,7 @@
 //! - **Evidence:** actual dispatch/priority/claim/return witnesses; native ACK
 //!   and architecture are explicitly distinct from hardware execution.
 use super::{
-    boot_execution, context_validation_reason_code, current_identity, current_return::CurrentReturn,
+    context_validation_reason_code, current_identity, current_return::CurrentReturn,
     dispatch_claim::{self, DispatchFrame, FrameCapture, FrameCustody, FrameSelection, FrameSelectionError}, dispatch_policy,
     donation_ledger, frame_publication, handoff_queue::FirstTurnHandoff, local_dispatch,
     runqueue, runqueue_policy, runtime_profile, smp, sync_handoff, terminal_quarantine,
@@ -486,7 +486,7 @@ fn complete(outgoing: &CurrentReturn<'_>, urgency: Urgency) -> SchedulerDispatch
     nucleus_core::util::lockdep::record_scheduler_dispatch(cpu, outgoing.id(), receipt.id, previous, next,
         receipt.token.saved_rsp, runqueue::is_idle_slot(next), matches!(urgency, Urgency::Atomic));
     nucleus_core::util::lockdep::set_current_task_owner(receipt.id.checked_add(1).expect("task lock owner exhausted"));
-    SchedulerDispatch::new(receipt.token.saved_rsp, boot_execution::tick_divisor(), previous, next)
+    SchedulerDispatch::new(receipt.token.saved_rsp, previous, next)
 }
 
 pub(in crate::multitask) fn dispatch(outgoing: &mut CurrentReturn<'_>, rsp: usize, voluntary: bool) -> SchedulerDispatch {

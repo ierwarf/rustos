@@ -618,7 +618,7 @@ rg -Fq 'const INPUT_RING_RECOVERY_KICK_RECORDS: u64 = 2;' \
     echo "DVM input ring lost its bounded lost-edge producer recovery kick" >&2
     exit 1
 }
-rg -Fq 'arm_sleep_waiter_until_tick(task_id, watchdog_deadline)' \
+rg -Fq 'arm_sleep_waiter_until(task_id, watchdog_deadline)' \
     kernel/compat/src/user/syscall/linux/input_broker_ops.rs || {
     echo "inputd lost-interrupt watchdog is not part of the armed wait contract" >&2
     exit 1

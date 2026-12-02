@@ -14,6 +14,7 @@ fn queued_inline_copy_preserves_exact_bytes_padding_and_overflow() {
 #[test]
 fn inline_deadline_wins_before_and_during_take_without_polling_again() {
     use core::cell::Cell;
+    let at = Deadline::at_monotonic_nanos;
     let ticks = Cell::new(9);
     let takes = Cell::new(0);
     let take = || {
@@ -21,14 +22,15 @@ fn inline_deadline_wins_before_and_during_take_without_polling_again() {
         ticks.set(10);
         Ok(Some(42))
     };
-    assert_eq!(observe_inline_reply(9, || ticks.get(), take), Err(LINUX_ETIMEDOUT));
+    let now = || at(ticks.get());
+    assert_eq!(observe_inline_reply(at(9), now, take), Err(LINUX_ETIMEDOUT));
     assert_eq!(takes.get(), 0, "pre-expired calls must not consume a reply");
-    assert_eq!(observe_inline_reply(10, || ticks.get(), take), Err(LINUX_ETIMEDOUT));
+    assert_eq!(observe_inline_reply(at(10), now, take), Err(LINUX_ETIMEDOUT));
     assert_eq!(takes.get(), 1, "expiry during take must not publish the reply");
-    assert_eq!(observe_inline_reply(11, || ticks.get(), take), Ok(Some(42)));
+    assert_eq!(observe_inline_reply(at(11), now, take), Ok(Some(42)));
     assert_eq!(takes.get(), 2);
-    assert_eq!(observe_inline_reply::<u64>(11, || 10, || Ok(None)), Ok(None));
-    assert_eq!(observe_inline_reply::<u64>(11, || 10, || Err(LINUX_EINVAL)), Err(LINUX_EINVAL));
+    assert_eq!(observe_inline_reply::<u64>(at(11), || at(10), || Ok(None)), Ok(None));
+    assert_eq!(observe_inline_reply::<u64>(at(11), || at(10), || Err(LINUX_EINVAL)), Err(LINUX_EINVAL));
 }
 
 #[test]
@@ -38,7 +40,7 @@ fn inline_wait_has_two_polls_and_one_transport_independent_park() {
         .split("unsafe fn park_register_call(").next().unwrap();
     assert!(body.contains("for armed in [false, true]"));
     assert_eq!(body.matches("take_inline_reply::<N>(").count(), 1);
-    assert!(body.contains("observe_inline_reply(deadline_tick, crate::arch::rtc::ticks"));
+    assert!(body.contains("observe_inline_reply(deadline_at, Deadline::now"));
     let record = body.find("register_ipc_park_record(frame).write(").unwrap();
     let block = body.find("multitask::commit_block_current_task_direct(").unwrap();
     assert!(record < block);

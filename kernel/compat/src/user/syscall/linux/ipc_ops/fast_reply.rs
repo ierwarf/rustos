@@ -103,6 +103,7 @@ pub(in crate::user::syscall::linux) fn recv_with_sender_blocking_prepared_after_
             reply_cap_ptr,
             sender_pid_ptr,
             sender_tid_ptr,
+            net_wait: None,
         },
     )
 }

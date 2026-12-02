@@ -750,7 +750,10 @@ pub(crate) fn finalize_kernel_initialization() {
     flow_info(14, "kernel finalize: DVM-only driver topology active");
 
     if debug::background_debugcon_supported() {
-        ps_api::Thread::new(tasks::nucleus_debugcon_task, 100).start();
+        // Lowest useful fair share (load ~88 of 1024): every debugcon byte is a VM
+        // exit, so a full-weight drain took ~40% of a vCPU from the services it
+        // reports on. It still gets all idle time.
+        ps_api::Thread::new(tasks::nucleus_debugcon_task, 10).start();
     }
 
     // Fair class on purpose: a System-class housekeeping task starved thread

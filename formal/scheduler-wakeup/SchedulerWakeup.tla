@@ -186,7 +186,7 @@ CancelCurrentArm(task) ==
     /\ UNCHANGED framePublished
 
 (*******************************************************************************
-irq.rs invokes the PIT clockevent's monotonic deadline service before scheduler
+irq.rs invokes the BSP clockevent's monotonic deadline service before scheduler
 selection. Due waits are therefore made Ready in the same Tick transition,
 before Dispatch can be enabled from the resulting state.
 *******************************************************************************)

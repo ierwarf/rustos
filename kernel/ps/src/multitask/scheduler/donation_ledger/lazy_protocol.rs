@@ -125,7 +125,8 @@ pub trait Token {
 
 /// Reserve the donor's single edge without touching the ledger. `false` leaves
 /// the decision to the eager path.
-// Called only by `lazy::reserve`, which is compiled under `rustos_boot_image` or test.
+// TEST-HARNESS: only the boot and test configurations build the
+// `lazy::reserve` caller; the host library still builds the protocol.
 #[allow(dead_code)]
 pub fn reserve(edge: &Edge, slot: usize, id: u64, dirty: &Dirty<'_>) -> bool {
     if edge.state.load(Ordering::Relaxed) != IDLE {

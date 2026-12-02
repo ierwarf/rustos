@@ -159,15 +159,10 @@ impl NetState {
         // ORDERING: the counter is the only datum: the RMW hands out a unique, strictly
         // increasing generation, and AcqRel/Acquire keeps it ordered with the
         // readiness state published before the broker call that exposes it.
-        let generation = READINESS_GENERATION
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                old.checked_add(1)
-            })
-            .unwrap_or_else(|_| {
-                debug_line("netd: readiness generation exhausted");
-                std::process::exit(134);
-            })
-            + 1;
+        let generation = READINESS_GENERATION.advance().unwrap_or_else(|| {
+            debug_line("netd: readiness generation exhausted");
+            std::process::exit(134);
+        });
         for &token in &changed {
             if self.socket_exists(token) {
                 self.readiness_generations.insert(token, generation);

@@ -470,12 +470,35 @@ pub fn drain_scheduler_runtime_profile() -> usize {
             charged_ns,
         );
     }
+    // Divergences are the signal; they are never gated.
+    // A divergence here means a slot mutated its identity without
+    // republishing, which serves stale answers to syscall entry. It is
+    // reported rather than left to inspection of the write sites.
+    // arg0 = packed first edge (present bit, slot, from state/cpu, to
+    // state/cpu), arg1 = rejected edges this window. An empty window emits
+    // nothing, so any occurrence is the signal.
+    if let Some((first, count, task_id)) = profile.run_authority_divergence {
+        crate::debug::record_milestone(
+            crate::debug::LogCategory::Sched,
+            "kernel-scheduler-run-authority-mismatch",
+            first,
+            pack_u32_pair(task_id, count),
+        );
+    }
+    if profile.divergent_identity_slot != usize::MAX {
+        crate::debug::record_milestone(
+            crate::debug::LogCategory::Sched,
+            "kernel-scheduler-identity-divergence",
+            u64::try_from(profile.divergent_identity_slot).unwrap_or(u64::MAX),
+            0,
+        );
+    }
     // Dispatches that fell back to the CPU's idle task because neither a
     // selected task nor the outgoing one could be claimed. Ordinary blocking
     // with nothing else runnable lands here too, so the absolute rate is not a
     // stall signal; a stalled run with runnable work AND a high rate is.
     let fallback_idle = super::runqueue_policy::take_fallback_idle_dispatch_window();
-    if fallback_idle != 0 {
+    if fallback_idle != 0 && cfg!(rustos_scheduler_phase_profile) {
         crate::debug::record_milestone(
             crate::debug::LogCategory::Sched,
             "scheduler-fallback-idle",
@@ -506,6 +529,14 @@ pub fn drain_scheduler_runtime_profile() -> usize {
             refusals,
             last,
         );
+    }
+    // Everything below is a per-window statistic. Under KVM each debugcon byte
+    // is a VM exit (measured ~40-100 us per byte), so rendering ~30 rows every
+    // second consumed about 40% of a vCPU in every default boot, in competition
+    // with the services the numbers describe. The window is still drained
+    // above; it is rendered only when scheduler profiling is built in.
+    if !cfg!(rustos_scheduler_phase_profile) {
+        return 1;
     }
     let mut work = 0;
     for (budget, budget_name, refill_name) in [
@@ -841,28 +872,6 @@ pub fn drain_scheduler_runtime_profile() -> usize {
     // first; the dispatch total alone never showed them.
     let (mut census, overflow) = super::super::cpu_local::take_acquire_site_census();
     census.sort_unstable_by(|left, right| right.2.cmp(&left.2));
-    // A divergence here means a slot mutated its identity without
-    // republishing, which serves stale answers to syscall entry. It is
-    // reported rather than left to inspection of the write sites.
-    // arg0 = packed first edge (present bit, slot, from state/cpu, to
-    // state/cpu), arg1 = rejected edges this window. An empty window emits
-    // nothing, so any occurrence is the signal.
-    if let Some((first, count, task_id)) = profile.run_authority_divergence {
-        crate::debug::record_milestone(
-            crate::debug::LogCategory::Sched,
-            "kernel-scheduler-run-authority-mismatch",
-            first,
-            pack_u32_pair(task_id, count),
-        );
-    }
-    if profile.divergent_identity_slot != usize::MAX {
-        crate::debug::record_milestone(
-            crate::debug::LogCategory::Sched,
-            "kernel-scheduler-identity-divergence",
-            u64::try_from(profile.divergent_identity_slot).unwrap_or(u64::MAX),
-            0,
-        );
-    }
     #[cfg(rustos_scheduler_phase_profile)]
     {
         local_shadow::emit_milestones(&profile);

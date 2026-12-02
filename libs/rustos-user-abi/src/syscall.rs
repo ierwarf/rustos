@@ -256,6 +256,14 @@ pub const SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED: u64 = 0x5255_0045;
 /// QNX spells it `MsgReceive` under `TimerTimeout`. The endpoint is already a
 /// multi-sender object here, so the deadline was the only missing half.
 pub const SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED: u64 = 0x5255_004a;
+/// NetPolicy-only bounded receive on the exact published netd endpoint, with
+/// DVM progress as an additional wake source. The high bit of the timeout
+/// (`NET_RECV_WAIT_TX_SPACE`) selects TX space instead of RX. A queued IPC
+/// request still wins; its byte count carries `NET_RECV_EVENT_PENDING` if the
+/// network source is also ready. Without a request, progress returns EAGAIN.
+pub const SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED: u64 = 0x5255_006f;
+pub const NET_RECV_WAIT_TX_SPACE: u64 = 1 << 63;
+pub const NET_RECV_EVENT_PENDING: u64 = 1 << 32;
 /// Posts one coalescing wake to an endpoint the caller's process owns: `rdi` is
 /// the endpoint handle, the result is `0` or `-errno`, and no argument block is
 /// read.
@@ -1417,22 +1425,54 @@ pub struct NetdPollResultWire {
 pub const NETD_SENDMSG_PAYLOAD_HEADER_SIZE: usize = 16;
 pub const NETD_RECVMSG_PAYLOAD_HEADER_SIZE: usize = 16;
 pub const NET_BROKER_OP_PACKET_STATUS: u16 = 0x8001;
-pub const NET_BROKER_OP_PACKET_TX: u16 = 0x8002;
-pub const NET_BROKER_OP_PACKET_RX: u16 = 0x8003;
+/// Queue a batch of Ethernet frames for the DVM relay. `arg0` is a user buffer
+/// of `arg1` bytes holding `arg2` records (`NET_BROKER_BATCH_RECORD_HEADER`-byte
+/// little-endian length, then the frame, padded to 4 bytes). The kernel
+/// validates every frame, publishes the accepted prefix with one producer store
+/// and rings the doorbell once. Returns the number of frames accepted; a full
+/// ring accepts a prefix, or none (`EAGAIN`).
+pub const NET_BROKER_OP_PACKET_TX_BATCH: u16 = 0x8002;
+/// Dequeue up to `arg2` validated frames into the user buffer `arg0` of `arg1`
+/// bytes, in the record format of `NET_BROKER_OP_PACKET_TX_BATCH`. Returns
+/// `bytes_used << 32 | frame_count`; `EAGAIN` when the ring is empty. A frame
+/// that fails validation is consumed and dropped, never delivered.
+pub const NET_BROKER_OP_PACKET_RX_BATCH: u16 = 0x8003;
+/// Bytes of the little-endian length that starts every batch record.
+pub const NET_BROKER_BATCH_RECORD_HEADER: usize = 4;
+/// Most frames one batch call may carry.
+pub const NET_BROKER_BATCH_MAX_FRAMES: usize = 16;
+/// Bytes one record occupies in a batch buffer: header plus the frame padded
+/// to a 4-byte boundary, so every record starts 4-byte aligned.
+pub const fn net_broker_batch_record_len(frame_len: usize) -> usize {
+    NET_BROKER_BATCH_RECORD_HEADER + ((frame_len + 3) & !3)
+}
+/// Parses the batch record starting at `offset`: the frame's byte range and the
+/// offset of the next record. `None` for a truncated record, a zero or oversized
+/// frame, or a record that leaves `buf`.
+pub fn net_broker_batch_frame(buf: &[u8], offset: usize) -> Option<(core::ops::Range<usize>, usize)> {
+    let header_end = offset.checked_add(NET_BROKER_BATCH_RECORD_HEADER)?;
+    let len = u32::from_le_bytes(buf.get(offset..header_end)?.try_into().ok()?) as usize;
+    if len == 0 || len > NET_BROKER_PACKET_MTU {
+        return None;
+    }
+    let frame_end = header_end.checked_add(len)?;
+    let next = offset.checked_add(net_broker_batch_record_len(len))?;
+    (frame_end <= buf.len() && next <= buf.len()).then_some((header_end..frame_end, next))
+}
+/// Batch buffer size that always holds `NET_BROKER_BATCH_MAX_FRAMES` frames.
+pub const NET_BROKER_BATCH_BUFFER_BYTES: usize =
+    NET_BROKER_BATCH_MAX_FRAMES * net_broker_batch_record_len(NET_BROKER_PACKET_MTU);
 /// Grant or revoke the kernel-enforced generation lease for the bounded DVM
 /// Ethernet aperture. Only netd's service capability may invoke these broker
 /// operations; the lifecycle policy that chooses a generation stays in netd.
 pub const NET_BROKER_OP_PACKET_LEASE_GRANT: u16 = 0x8004;
 pub const NET_BROKER_OP_PACKET_LEASE_REVOKE: u16 = 0x8005;
 pub const NET_BROKER_OP_PACKET_LEASE_RESET: u16 = 0x8006;
-/// Park until RX progress, a doorbell, or a lease change (all arguments zero;
-/// no timer). A hint only: it does not consume a frame. A polling-only
-/// attachment returns `EOPNOTSUPP`; query `NET_BROKER_OP_PACKET_RX_MODE` first.
-pub const NET_BROKER_OP_PACKET_WAIT_RX: u16 = 0x8007;
+// 0x8007 was the standalone packet wait; do not reuse its wire number.
 /// Declare how the attachment signals receive progress (all arguments zero).
 /// Returns `NET_BROKER_PACKET_RX_MODE_*`; `NoDevice` while no aperture exists.
 pub const NET_BROKER_OP_PACKET_RX_MODE: u16 = 0x8008;
-/// Valid single-vector MSI-X and doorbell relay: `PACKET_WAIT_RX` is event-driven.
+/// Valid single-vector MSI-X and doorbell relay; bounded netd receive can opt in.
 pub const NET_BROKER_PACKET_RX_MODE_DOORBELL: u64 = 1;
 /// No receive interrupt: only a declared bounded polling cadence can drain RX.
 pub const NET_BROKER_PACKET_RX_MODE_POLLING_ONLY: u64 = 2;
@@ -4828,3 +4868,52 @@ crate::user_wire!(RustosMmMapBrokerResult { addr: u64, len: u64 });
 crate::user_wire!(RustosMmConflictBrokerResult { start: u64, end: u64 });
 crate::user_wire!(InputDvmRecordWire { transport_generation: u64, flags: u32, len: u16, reserved0: u16, bytes: [u8; INPUTD_DVM_RECORD_BYTES] });
 crate::user_wire!(VfsStatFsWire { f_type: i64, f_bsize: i64, f_blocks: u64, f_bfree: u64, f_bavail: u64, f_files: u64, f_ffree: u64, f_fsid: [i32; 2], f_namelen: i64, f_frsize: i64, f_flags: i64, f_spare: [i64; 4] });
+
+#[cfg(test)]
+mod net_broker_batch_tests {
+    extern crate alloc;
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    fn record(frame_len: usize) -> Vec<u8> {
+        let mut bytes = (frame_len as u32).to_le_bytes().to_vec();
+        bytes.resize(net_broker_batch_record_len(frame_len), 0xee);
+        bytes
+    }
+
+    #[test]
+    fn records_are_four_byte_aligned_and_walk_to_the_buffer_end() {
+        let mut buf = record(61);
+        buf.extend(record(60));
+        let (first, next) = net_broker_batch_frame(&buf, 0).unwrap();
+        assert_eq!((first.len(), next % 4), (61, 0));
+        let (second, end) = net_broker_batch_frame(&buf, next).unwrap();
+        assert_eq!(second.len(), 60);
+        assert_eq!(end, buf.len());
+    }
+
+    #[test]
+    fn malformed_records_are_refused() {
+        assert!(net_broker_batch_frame(&[], 0).is_none());
+        assert!(net_broker_batch_frame(&[1, 0, 0], 0).is_none());
+        let mut zero = record(60);
+        zero[..4].copy_from_slice(&0_u32.to_le_bytes());
+        assert!(net_broker_batch_frame(&zero, 0).is_none());
+        let mut huge = record(60);
+        huge[..4].copy_from_slice(&((NET_BROKER_PACKET_MTU + 1) as u32).to_le_bytes());
+        assert!(net_broker_batch_frame(&huge, 0).is_none());
+        let truncated = record(60);
+        assert!(net_broker_batch_frame(&truncated[..truncated.len() - 1], 0).is_none());
+        assert!(net_broker_batch_frame(&truncated, usize::MAX - 1).is_none());
+    }
+
+    #[test]
+    fn a_full_batch_buffer_holds_the_maximum_frame_count() {
+        let mut buf = Vec::new();
+        for _ in 0..NET_BROKER_BATCH_MAX_FRAMES {
+            buf.extend(record(NET_BROKER_PACKET_MTU));
+        }
+        assert_eq!(buf.len(), NET_BROKER_BATCH_BUFFER_BYTES);
+    }
+}

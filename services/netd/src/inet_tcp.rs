@@ -124,7 +124,9 @@ pub(super) fn begin_inet_connect_in_state(
         // the previous one must not be reported against it.
         forget_tcp_termination(tcp_handle);
     }
-    stack.poll_budget(8);
+    // A connect to this host finishes (accepted or refused) without the ring;
+    // an external SYN is flushed here and its reply is the owner's to read.
+    stack.settle_local(8);
     let now = StdInstant::now();
     if let Some(inet) = state.inet_sockets.get_mut(&token) {
         inet.connect_started = Some(now);
@@ -303,7 +305,6 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
     };
     let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
     let status = if socket.may_send() {
-        debug_line("netd: inet connect ok");
         settle_established_timeout(socket);
         0
     } else if !socket.is_open() {
@@ -342,11 +343,8 @@ pub(super) fn poll_inet_connect(request: &NetdIpcRequest) -> i32 {
     if !state.inet_sockets.contains_key(&request.socket_token) {
         return libc::EBADF;
     }
-    match state.inet_stack() {
-        Ok(stack) => {
-            stack.poll_budget(8);
-        }
-        Err(errno) => return errno,
+    if let Err(errno) = state.inet_stack() {
+        return errno;
     }
     inet_connect_status(&mut state, request.socket_token)
 }
@@ -374,14 +372,14 @@ pub(super) fn handle_inet_send_in_state(
         Ok(stack) => stack,
         Err(errno) => return errno,
     };
-    stack.poll_budget(4);
     let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
     if socket.can_send() {
         match socket.send_slice(bytes) {
             Ok(sent) => {
                 response.value = sent as u64;
+                // The segments leave on the stack owner's next turn, which the
+                // guard drop owes because this request mutated state.
                 let filled = !socket.can_send();
-                stack.poll_budget(16);
                 if filled {
                     state.inet_sockets.mark_dirty(request.socket_token);
                 }
@@ -429,7 +427,6 @@ pub(super) fn handle_inet_recv_in_state(
         Ok(stack) => stack,
         Err(errno) => return errno,
     };
-    stack.poll_budget(8);
     let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
     if socket.can_recv() {
         let flags = request_msg_flags(request);
@@ -451,8 +448,9 @@ pub(super) fn handle_inet_recv_in_state(
                 }
                 // A local drain can change readiness without any packet I/O.
                 // Record it before the next ingress can make the socket readable again.
+                // Draining opens the receive window; the update leaves on the
+                // owner's next turn.
                 let drained = !peek && !socket.can_recv();
-                stack.poll_budget(8);
                 if drained {
                     state.inet_sockets.mark_dirty(request.socket_token);
                 }
@@ -845,11 +843,8 @@ pub(super) fn pop_ready_tcp_accept_in_state(
     if !state.token_available(accepted_token) {
         return Err(libc::EAGAIN);
     }
-    {
-        let Some(stack) = state.inet.as_mut() else {
-            return Err(libc::ENODEV);
-        };
-        stack.poll_budget(8);
+    if state.inet.is_none() {
+        return Err(libc::ENODEV);
     }
     replenish_tcp_listener_in_state(state, listener_token);
     let Some(inet) = state.inet_sockets.get(&listener_token) else {

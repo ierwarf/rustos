@@ -1,16 +1,21 @@
-//! Run the shipped netd refund epoch over either scheduler's mutex/condvar.
+//! Run netd's shared synchronization code with both model schedulers.
 
-macro_rules! refund_concurrency {
+macro_rules! netd_concurrency {
     ($module:ident, $variant:ident, $tool:ident, $run:path) => {
         mod $module {
-            use crate::lane_p3::$variant::p3_refund_wake::RefundWake;
-            use $tool::sync::{Arc, Mutex};
+            use crate::lane_p3::$variant::{
+                p3_epoch_wake::EpochWake, p3_stack_work::{ReadinessRevision, StackWorkSignal},
+                p3_tx_staging::TxStaging, p3_worker_queue::WorkerQueue,
+            };
+            use crate::lane_r3::$variant::r3_serialized_pass::SerializedPass;
+            use $tool::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
             use $tool::thread;
+            use rustos_user_abi::syscall::net_broker_batch_frame;
 
             #[test]
             fn refund_publication_cannot_be_slept_through() {
                 $run(|| {
-                    let state = Arc::new((RefundWake::new(), Mutex::new(None)));
+                    let state = Arc::new((EpochWake::<false>::new(), Mutex::new(None)));
                     let producer = {
                         let state = state.clone();
                         thread::spawn(move || {
@@ -25,15 +30,172 @@ macro_rules! refund_concurrency {
                             assert_eq!(token, 42);
                             break;
                         }
-                        // No clock/backstop hides a lost notification.
                         state.0.wait(seen, None);
                     }
                     producer.join().unwrap();
+                });
+            }
+
+            #[test]
+            fn readiness_epoch_wakes_every_enrolled_waiter() {
+                $run(|| {
+                    let state = Arc::new((EpochWake::<true>::new(), Mutex::new(false)));
+                    let spawn = || {
+                        let state = state.clone();
+                        thread::spawn(move || {
+                            let seen = state.0.snapshot();
+                            if !*state.1.lock().unwrap() {
+                                state.0.wait(seen, None);
+                            }
+                            assert!(*state.1.lock().unwrap());
+                        })
+                    };
+                    let a = spawn();
+                    let b = spawn();
+                    *state.1.lock().unwrap() = true;
+                    state.0.signal();
+                    a.join().unwrap();
+                    b.join().unwrap();
+                });
+            }
+
+            #[test]
+            fn owner_work_event_survives_snapshot_to_receive_race() {
+                $run(|| {
+                    let shared = Arc::new((StackWorkSignal::new(), WorkerQueue::new(), AtomicBool::new(false)));
+                    // Model the kernel's stored one-shot event: it can reach
+                    // the queue before receive, or directly wake a receiver.
+                    shared.0.bind(51);
+                    let owner = {
+                        let shared = shared.clone();
+                        thread::spawn(move || {
+                            let seen = shared.0.snapshot();
+                            if !shared.2.load(Ordering::Acquire) && shared.0.snapshot() == seen {
+                                assert_eq!(shared.1.pop(), 51);
+                            }
+                            assert!(shared.2.load(Ordering::Acquire));
+                        })
+                    };
+                    shared.2.store(true, Ordering::Release);
+                    shared.0.publish(false, |id| shared.1.push(id).unwrap());
+                    owner.join().unwrap();
+                    let seen = shared.0.snapshot();
+                    shared.0.publish(true, |_| panic!("owner sent an IPC to itself"));
+                    assert_ne!(shared.0.snapshot(), seen);
+                });
+            }
+
+            #[test]
+            fn two_worker_replies_have_exactly_one_custodian_each() {
+                $run(|| {
+                    let q = Arc::new(WorkerQueue::new());
+                    let first = { let q = q.clone(); thread::spawn(move || q.pop()) };
+                    let second = { let q = q.clone(); thread::spawn(move || q.pop()) };
+                    q.push(41).unwrap();
+                    q.push(42).unwrap();
+                    let mut done = [first.join().unwrap(), second.join().unwrap()];
+                    done.sort_unstable();
+                    assert_eq!(done, [41, 42]);
+                    assert_eq!(q.queued(), 0);
+                });
+            }
+
+            #[test]
+            fn local_poll_enrolment_races_commit_and_replies_once() {
+                $run(|| {
+                    struct State {
+                        revision: ReadinessRevision,
+                        latch: SerializedPass,
+                        ready: Mutex<bool>,
+                        deferred: Mutex<Option<u64>>,
+                        replies: AtomicUsize,
+                    }
+                    fn pass(s: &State) {
+                        s.latch.run(|| {
+                            let job = s.deferred.lock().unwrap().take();
+                            if let Some(cap) = job {
+                                assert_eq!(cap, 47);
+                                if *s.ready.lock().unwrap() {
+                                    s.replies.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    *s.deferred.lock().unwrap() = Some(cap);
+                                }
+                            }
+                        });
+                    }
+                    let s = Arc::new(State {
+                        revision: ReadinessRevision::new(), latch: SerializedPass::new(),
+                        ready: Mutex::new(false), deferred: Mutex::new(None),
+                        replies: AtomicUsize::new(0),
+                    });
+                    let receiver = {
+                        let s = s.clone();
+                        thread::spawn(move || {
+                            let before = s.revision.snapshot();
+                            let ready = *s.ready.lock().unwrap();
+                            if ready {
+                                s.replies.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                *s.deferred.lock().unwrap() = Some(47);
+                                if s.revision.snapshot() != before { pass(&s); }
+                            }
+                        })
+                    };
+                    {
+                        let mut ready = s.ready.lock().unwrap();
+                        *ready = true;
+                        assert_eq!(s.revision.advance(), Some(2));
+                    }
+                    pass(&s);
+                    receiver.join().unwrap();
+                    assert_eq!(s.replies.load(Ordering::Relaxed), 1);
+                    assert!(s.deferred.lock().unwrap().is_none());
+                });
+            }
+
+            #[test]
+            fn tx_credit_racing_lease_retirement_never_replays_old_suffix() {
+                $run(|| {
+                    let state = Arc::new(Mutex::new((TxStaging::new(1), 1, Vec::new())));
+                    {
+                        let mut s = state.lock().unwrap();
+                        for byte in [11, 12, 13] {
+                            s.0.stage(64, |buf| { buf.fill(byte); ((), true) });
+                        }
+                        s.0.flush(1, |_, _| Some(1));
+                        assert!(!s.0.offer(1, |_, _| unreachable!()));
+                    }
+                    let credit = {
+                        let state = state.clone();
+                        thread::spawn(move || {
+                            let (batch, generation, sent) = &mut *state.lock().unwrap();
+                            batch.flush(*generation, |data, items| {
+                                let mut at = 0;
+                                for _ in 0..items {
+                                    let (range, next) = net_broker_batch_frame(data, at).unwrap();
+                                    sent.push((*generation, data[range.start]));
+                                    at = next;
+                                }
+                                Some(items)
+                            });
+                        })
+                    };
+                    {
+                        // This is the net state guard in production: a
+                        // replacement cannot pass a just-admitted write.
+                        let (batch, generation, _) = &mut *state.lock().unwrap();
+                        *generation = 2;
+                        assert!(batch.offer(*generation, |_, _| panic!("stale write")));
+                        batch.stage(64, |buf| { buf.fill(21); ((), true) });
+                    }
+                    credit.join().unwrap();
+                    let s = state.lock().unwrap();
+                    assert!(s.2 == [(1, 12), (1, 13)] || s.2 == [(2, 21)]);
                 });
             }
         }
     };
 }
 
-refund_concurrency!(loom_p3, lv, loom, crate::ring3_concurrency::loom_run);
-refund_concurrency!(shuttle_p3, sv, shuttle, crate::ring3_concurrency::shuttle_run);
+netd_concurrency!(loom_p3, lv, loom, crate::ring3_concurrency::loom_run);
+netd_concurrency!(shuttle_p3, sv, shuttle, crate::ring3_concurrency::shuttle_run);

@@ -17,6 +17,7 @@
 //!   `input-delivery-lifecycle`.
 use super::*;
 
+use crate::arch::rtc::Deadline;
 // Textually before the child modules so they can trace too.
 macro_rules! ipc_trace {
     ($($arg:tt)*) => {
@@ -249,6 +250,7 @@ pub(super) fn is_linux_rustos_ipc_syscall(syscall_number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_IPC_TRY_RECV_WITH_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED
+            | rustos_user_abi::syscall::SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED
             | linux_abi::SYS_RUSTOS_IPC_REPLY_RECV_WITH_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED
@@ -275,6 +277,7 @@ pub(super) fn consumes_deferred_fast_reply(number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_IPC_RECV
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED
+            | rustos_user_abi::syscall::SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED
     )
@@ -327,7 +330,10 @@ pub(super) fn dispatch_linux_rustos_ipc_syscall(frame: &mut SyscallFrame) -> u64
             frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
         ),
         linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED => {
-            syscall_linux_rustos_ipc_recv_with_sender_bounded(frame.rdi, frame.rsi)
+            syscall_linux_rustos_ipc_recv_with_sender_bounded(frame.rdi, frame.rsi, false)
+        }
+        rustos_user_abi::syscall::SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED => {
+            syscall_linux_rustos_ipc_recv_with_sender_bounded(frame.rdi, frame.rsi, true)
         }
         linux_abi::SYS_RUSTOS_IPC_REPLY_RECV_WITH_SENDER => {
             ipc_reply_recv::syscall_linux_rustos_ipc_reply_recv_with_sender(frame.rdi)
@@ -614,6 +620,10 @@ pub(crate) fn live_service_endpoint_owner_and_epoch(service_id: u64) -> Option<(
 /// before acquiring ProcBrokerRegistry; taking ProcessTable beneath that lock
 /// would create a reverse lifecycle dependency.
 pub(crate) fn published_service_endpoint_owner_and_epoch(service_id: u64) -> Option<(u64, u64)> {
+    service_publication(service_id).map(|(_, owner, epoch)| (owner, epoch))
+}
+
+fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
     let index = service_index(service_id)?;
     let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     // ORDERING: the registry mutation lock serializes compound publication;
@@ -623,7 +633,7 @@ pub(crate) fn published_service_endpoint_owner_and_epoch(service_id: u64) -> Opt
     let owner = SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire);
     // ORDERING: Acquire pairs with the epoch Release in advance_service_endpoint_epoch.
     let epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-    (endpoint != 0 && owner != 0 && epoch != 0).then_some((owner, epoch))
+    (endpoint != 0 && owner != 0 && epoch != 0).then_some((endpoint, owner, epoch))
 }
 
 fn next_service_endpoint_epoch(current: u64) -> Option<u64> {
@@ -1332,7 +1342,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
     let Some(task_id) = multitask::current_task_id() else {
         return linux_errno(LINUX_EINVAL);
     };
-    let deadline_tick = service_ipc_deadline_tick_after(args.timeout_ms);
+    let deadline_at = service_ipc_deadline_after(args.timeout_ms);
 
     loop {
         // This deadline must enclose the successful-registry / failed-grant
@@ -1344,7 +1354,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
             crate::arch::rtc::disarm_sleep_waiter(task_id);
             return linux_errno(LINUX_ESRCH);
         }
-        if crate::arch::rtc::ticks() >= deadline_tick {
+        if deadline_at.reached() {
             remove_service_endpoint_waiter(task_id);
             crate::arch::rtc::disarm_sleep_waiter(task_id);
             return linux_errno(LINUX_ETIMEDOUT);
@@ -1377,7 +1387,7 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
             crate::arch::rtc::disarm_sleep_waiter(task_id);
             return linux_errno(LINUX_ESRCH);
         }
-        if crate::arch::rtc::ticks() >= deadline_tick {
+        if deadline_at.reached() {
             remove_service_endpoint_waiter(task_id);
             crate::arch::rtc::disarm_sleep_waiter(task_id);
             return linux_errno(LINUX_ETIMEDOUT);
@@ -1413,12 +1423,12 @@ pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(args_ptr: u64) -> u
                 return linux_errno(errno);
             }
         }
-        if expected_exit() || crate::arch::rtc::ticks() >= deadline_tick {
+        if expected_exit() || deadline_at.reached() {
             remove_service_endpoint_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
             continue;
         }
-        if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline_tick) {
+        if !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline_at) {
             remove_service_endpoint_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
             return linux_errno(LINUX_EBUSY);
@@ -1638,7 +1648,7 @@ fn syscall_linux_rustos_ipc_call_with_timeout(
             reply_capacity
         );
         let mut cycle_mark = phase_mark();
-        let call_deadline = service_ipc_deadline_tick_after(timeout_ms);
+        let call_deadline = service_ipc_deadline_after(timeout_ms);
         // Bounded and ordinary calls use the same retained-MM validation and
         // absolute-deadline wait. A shorter budget is not a transport restriction.
         if IPC_FAST_CALL_LIVE
@@ -1684,7 +1694,7 @@ fn syscall_linux_rustos_ipc_call_with_timeout(
         // Sample the endpoint binding before enqueue. A provider restart after the
         // call is queued cannot replace the caller's wire end with a new relative
         // reply budget.
-        let reply_deadline = service_reply_deadline_tick_for_authorized_service(
+        let reply_deadline = service_reply_deadline_for_authorized_service(
             authorized_service_id,
             request.as_slice(),
             timeout_ms,
@@ -1732,7 +1742,7 @@ fn try_fast_ipc_call(
     reply_ptr: u64,
     reply_capacity: u64,
     timeout_ms: u64,
-    call_deadline: u64,
+    call_deadline: Deadline,
     retained_mm: &multitask::RetainedCurrentUserAddressSpace,
     authorized_service_id: Option<u64>,
 ) -> Result<Option<usize>, i64> {
@@ -1777,7 +1787,7 @@ fn try_fast_ipc_call(
             retained_mm.thread_id(),
             request,
             reply_capacity,
-            service_reply_deadline_tick_for_authorized_service(
+            service_reply_deadline_for_authorized_service(
                 authorized_service_id, request, timeout_ms,
             ).min(call_deadline),
             None,
@@ -1823,7 +1833,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     task_id: u64,
     request: &[u8],
     reply_capacity: usize,
-    deadline_tick: u64,
+    deadline_at: Deadline,
     direct_frame: Option<*mut SyscallFrame>,
 ) -> Result<Option<FastCallResponse<N>>, i64> {
     // Only the standard inline image can receive a spilled response; the register
@@ -1840,7 +1850,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     let mut fast_mark = phase_mark();
     // The deadline is fixed before transport selection, including rollback and
     // queued fallback. Neither a provider restart nor admission retries renew it.
-    if reply_deadline_expired(deadline_tick) {
+    if reply_deadline_expired(deadline_at) {
         return Err(LINUX_ETIMEDOUT);
     }
     fast_mark = charge_phase(IpcCallPhase::FastDeadline, fast_mark);
@@ -1887,7 +1897,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
         }
         return Err(LINUX_EINVAL);
     }
-    let handed_off = if !arm_reply_deadline_waiter(task_id, deadline_tick) {
+    let handed_off = if !arm_reply_deadline_waiter(task_id, deadline_at) {
         let _ = multitask::cancel_block_current_task();
         if rollback_fast_call(endpoint, reply, task_id, receiver_task_id)?
             == FastRollback::RolledBack
@@ -1906,7 +1916,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
             // this point (the SIMD marker is re-adopted by the resume entry); the
             // record is written first, and a committed handoff does not return.
             Some(frame) => unsafe {
-                park_register_call(frame, endpoint.raw(), reply.raw(), deadline_tick);
+                park_register_call(frame, endpoint.raw(), reply.raw(), deadline_at);
                 multitask::commit_fast_ipc_call_handoff_direct(
                     endpoint.raw(),
                     reply.raw(),
@@ -1950,7 +1960,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     }
 
     collect_inline_reply::<N>(
-        reply, task_id, deadline_tick, reply_capacity, fast_mark,
+        reply, task_id, deadline_at, reply_capacity, fast_mark,
         InlineReplyTransport::Rendezvous, direct_frame,
     ).map(Some)
 }
@@ -2017,15 +2027,15 @@ fn copy_inline_reply<const N: usize>(bytes: &[u8]) -> Result<FastCallResponse<N>
 /// witnessed with a clock that advances during the take. Never invoke a take
 /// after visible expiry and never publish bytes observed across expiry.
 fn observe_inline_reply<T>(
-    deadline_tick: u64,
-    mut now: impl FnMut() -> u64,
+    deadline_at: Deadline,
+    mut now: impl FnMut() -> Deadline,
     take: impl FnOnce() -> Result<Option<T>, i64>,
 ) -> Result<Option<T>, i64> {
-    if now() >= deadline_tick {
+    if now() >= deadline_at {
         return Err(LINUX_ETIMEDOUT);
     }
     let response = take();
-    if matches!(&response, Ok(Some(_))) && now() >= deadline_tick {
+    if matches!(&response, Ok(Some(_))) && now() >= deadline_at {
         diagnostics::note_ready_reply_discarded_at_expiry(0);
         Err(LINUX_ETIMEDOUT)
     } else {
@@ -2040,7 +2050,7 @@ fn observe_inline_reply<T>(
 fn collect_inline_reply<const N: usize>(
     reply: KernelReplyHandle,
     task_id: u64,
-    deadline_tick: u64,
+    deadline_at: Deadline,
     reply_capacity: usize,
     mut fast_mark: u64,
     transport: InlineReplyTransport,
@@ -2058,14 +2068,14 @@ fn collect_inline_reply<const N: usize>(
                     },
                     endpoint: 0,
                     reply: reply.raw(),
-                    deadline_tick,
+                    deadline_at,
                 },
             );
         }
     }
     loop {
         for armed in [false, true] {
-            let take = observe_inline_reply(deadline_tick, crate::arch::rtc::ticks, || {
+            let take = observe_inline_reply(deadline_at, Deadline::now, || {
                 let response = take_inline_reply::<N>(reply, task_id, reply_capacity, transport);
                 fast_mark = charge_phase(IpcCallPhase::FastTake, fast_mark);
                 response
@@ -2095,7 +2105,7 @@ fn collect_inline_reply<const N: usize>(
             if !armed {
                 if !multitask::arm_block_current_task_on_reply(reply.raw()) {
                     // Transient: see `wait_for_reply_with_deadline`.
-                    if let Err(errno) = reply_wait::retry_refused_reply_arm(task_id, deadline_tick) {
+                    if let Err(errno) = reply_wait::retry_refused_reply_arm(task_id, deadline_at) {
                         let reason = if errno == LINUX_ETIMEDOUT {
                             ReplyCancelReason::DeadlineBeforeArm
                         } else {
@@ -2106,7 +2116,7 @@ fn collect_inline_reply<const N: usize>(
                     }
                     break;
                 }
-                if !arm_reply_deadline_waiter(task_id, deadline_tick) {
+                if !arm_reply_deadline_waiter(task_id, deadline_at) {
                     let _ = multitask::cancel_block_current_task();
                     multitask::yield_now();
                     break;
@@ -2142,7 +2152,7 @@ unsafe fn park_register_call(
     frame: *mut SyscallFrame,
     endpoint: u64,
     reply: u64,
-    deadline_tick: u64,
+    deadline_at: Deadline,
 ) {
     // SAFETY: the caller contract above.
     unsafe {
@@ -2151,7 +2161,7 @@ unsafe fn park_register_call(
                 kind: crate::user::syscall::park_kind::CALL,
                 endpoint,
                 reply,
-                deadline_tick,
+                deadline_at,
             },
         );
     }
@@ -2174,7 +2184,7 @@ unsafe fn park_register_recv(frame: *mut SyscallFrame, endpoint: u64) {
                 },
                 endpoint,
                 reply: 0,
-                deadline_tick: 0,
+                deadline_at: Deadline::at_monotonic_nanos(0),
             },
         );
     }
@@ -2375,19 +2385,28 @@ pub(super) fn syscall_linux_rustos_ipc_recv_with_sender(
 /// grows a second "nothing happened" branch that is easy to get wrong.
 /// `ETIMEDOUT` stays reserved for the *call* side, where a deadline means a
 /// peer failed to answer and the reply identity had to be cancelled.
-pub(super) fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
+fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
     args_ptr: u64,
     timeout_ms: u64,
+    with_net: bool,
 ) -> u64 {
+    use kernel_io_manager::api::network::PacketProgress;
+    use rustos_user_abi::syscall::{NET_RECV_EVENT_PENDING, NET_RECV_WAIT_TX_SPACE};
+
     linux_result((|| {
+        let tx_space = with_net && timeout_ms & NET_RECV_WAIT_TX_SPACE != 0;
+        let timeout_ms = if tx_space { timeout_ms & !NET_RECV_WAIT_TX_SPACE } else { timeout_ms };
         if !bounded_ipc_call_timeout_is_valid(timeout_ms) {
             return Err(LINUX_EINVAL);
+        }
+        if with_net {
+            super::marshal::require_service_capability(rustos_user_abi::syscall::ServiceCapability::NetPolicy)?;
         }
         let retained_mm =
             usermem::current_user_address_space().map_err(address_space_error_to_linux_errno)?;
         let args: rustos_user_abi::syscall::IpcRecvWithSenderArgs =
             read_retained_user_struct_as(&retained_mm, args_ptr)?;
-        let (endpoint, task_id, _process_id, request_capacity, retained_mm) =
+        let (endpoint, task_id, process_id, request_capacity, retained_mm) =
             prepare_recv_with_sender_retained(
                 args.endpoint,
                 args.request_ptr,
@@ -2397,19 +2416,38 @@ pub(super) fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
                 args.sender_tid_ptr,
                 retained_mm,
             )?;
-        let deadline_tick = service_ipc_deadline_tick_after(timeout_ms);
-        recv_with_sender_blocking_prepared(
-            endpoint,
-            task_id,
-            &retained_mm,
-            args.request_ptr,
-            request_capacity,
-            args.reply_cap_ptr,
-            args.sender_pid_ptr,
-            args.sender_tid_ptr,
-            Some(deadline_tick),
+        let deadline_at = service_ipc_deadline_after(timeout_ms);
+        let net_wait = if with_net {
+            let expected = service_publication(linux_abi::IPC_SERVICE_NETD)
+                .filter(|&(raw, owner, _)| raw == endpoint.raw() && owner == process_id)
+                .ok_or(LINUX_EPERM)?;
+            let progress = if tx_space { PacketProgress::TransmitSpace } else { PacketProgress::Receive };
+            kernel_io_manager::api::network::prepare_endpoint_net_wait(progress, || {
+                service_publication(linux_abi::IPC_SERVICE_NETD) == Some(expected)
+                    && !multitask::is_user_process_exiting(process_id)
+            }).map_err(|err| match err {
+                // A live predecessor's claim is not a progress/expiry event.
+                kernel_io_manager::api::network::PacketError::Busy => LINUX_EBUSY,
+                _ => super::broker_ops::packet_error_to_linux_errno(err),
+            })?
+        } else {
+            None
+        };
+        recv_with_sender_blocking_prepared_inner::<{ kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES }>(
+            endpoint, task_id, request_capacity, Some(deadline_at), None,
+            ReceiveDestination::User {
+                retained_mm: &retained_mm,
+                request_ptr: args.request_ptr,
+                reply_cap_ptr: args.reply_cap_ptr,
+                sender_pid_ptr: args.sender_pid_ptr,
+                sender_tid_ptr: args.sender_tid_ptr,
+                net_wait: net_wait.as_ref(),
+            },
         )
-        .map(|(received, _yielded)| received as u64)
+        .map(|(received, _yielded)| {
+            let net_pending = net_wait.as_ref().is_some_and(|wait| wait.ready());
+            received as u64 | if net_pending { NET_RECV_EVENT_PENDING } else { 0 }
+        })
         .map_err(|(errno, _yielded)| errno)
     })())
 }
@@ -2519,13 +2557,13 @@ fn recv_with_sender_blocking_prepared(
     reply_cap_ptr: u64,
     sender_pid_ptr: u64,
     sender_tid_ptr: u64,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
 ) -> Result<(usize, bool), (i64, bool)> {
     recv_with_sender_blocking_prepared_inner::<{ kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES }>(
         endpoint,
         task_id,
         request_capacity,
-        deadline_tick,
+        deadline_at,
         None,
         ReceiveDestination::User {
             retained_mm,
@@ -2533,6 +2571,7 @@ fn recv_with_sender_blocking_prepared(
             reply_cap_ptr,
             sender_pid_ptr,
             sender_tid_ptr,
+            net_wait: None,
         },
     )
 }
@@ -2542,7 +2581,7 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
     endpoint: KernelEndpointHandle,
     task_id: u64,
     request_capacity: usize,
-    deadline_tick: Option<u64>,
+    deadline_at: Option<Deadline>,
     mut deferred_fast_reply: Option<fast_reply::DeferredFastReply>,
     mut destination: ReceiveDestination<'_>,
 ) -> Result<(usize, bool), (i64, bool)> {
@@ -2584,10 +2623,11 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
             yielded = true;
             continue;
         }
-        let may_wait = deadline_tick.is_none_or(|deadline| crate::arch::rtc::ticks() < deadline);
+        let may_wait = deadline_at.is_none_or(|deadline| !deadline.reached())
+            && !destination.net_wait().is_some_and(|wait| wait.arm_and_check());
         // Only a bounded receive can be ended early by an owner notification;
         // an unbounded one has no caller prepared for an `EAGAIN`.
-        let received = if deadline_tick.is_some() {
+        let received = if deadline_at.is_some() {
             kernel_ipc_runtime::api::endpoint::receive_or_wait_notifiable_inline_payload::<N>(
                 endpoint,
                 task_id,
@@ -2638,8 +2678,8 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
                 return Err((LINUX_EAGAIN, yielded));
             }
             Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Waiting) => {
-                if let Some(deadline) = deadline_tick {
-                    if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline) {
+                if let Some(deadline) = deadline_at {
+                    if !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline) {
                         // Leaving the receiver waiter published while abandoning
                         // the block would let a sender hand this endpoint's next
                         // request to a task that is not waiting for it, and no
@@ -2669,7 +2709,7 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
                     }
                     (Some(deferred), _) => deferred.commit_block_and_yield(),
                     (None, ReceiveDestination::Registers(frame)) => {
-                        assert!(deadline_tick.is_none(), "register receive park needs an unbounded receive");
+                        assert!(deadline_at.is_none(), "register receive park needs an unbounded receive");
                         let frame = core::ptr::from_ref::<SyscallFrame>(frame).cast_mut();
                         // SAFETY: register receive owns only scalar state here;
                         // the same record completes initial and spurious parks.
@@ -2686,7 +2726,7 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
                 // The commit consumed (or immediately settled) the deferred
                 // reply. A wake-before-commit retry must not consume it twice.
                 deferred_fast_reply = None;
-                if deadline_tick.is_some() {
+                if deadline_at.is_some() {
                     crate::arch::rtc::disarm_sleep_waiter(task_id);
                     // A sender that woke this task already popped it from the
                     // endpoint's receiver list; a timer wake did not. Withdraw
@@ -2695,7 +2735,12 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
                     kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
                 }
                 match committed {
-                    Some(true) => yielded = true,
+                    Some(true) => {
+                        yielded = true;
+                        if let Some(wait) = destination.net_wait() {
+                            wait.note_parked_wake();
+                        }
+                    }
                     Some(false) => {
                         kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'c', 0, task_id);
                         continue;
@@ -2966,7 +3011,7 @@ fn syscall_linux_rustos_ipc_call_with_handles_timeout(args_ptr: u64, timeout_ms:
         {
             return Err(LINUX_EINVAL);
         }
-        let call_deadline = service_ipc_deadline_tick_after(timeout_ms);
+        let call_deadline = service_ipc_deadline_after(timeout_ms);
         let start_ticks = crate::arch::rtc::ticks();
         let copy_mark = phase_mark();
         let request = copy_payload_from_user(args.request_ptr, args.request_len)?;
@@ -2992,7 +3037,7 @@ fn syscall_linux_rustos_ipc_call_with_handles_timeout(args_ptr: u64, timeout_ms:
         )
         .map_err(ipc_error_to_linux_errno)?;
         let export_mark = charge_phase(IpcCallPhase::CallValidateOutputs, val_mark);
-        let reply_deadline = service_reply_deadline_tick_for_authorized_service(
+        let reply_deadline = service_reply_deadline_for_authorized_service(
             authorized_service_id,
             request.as_slice(),
             timeout_ms,
@@ -3188,7 +3233,7 @@ pub(super) fn call_linux_syscall_endpoint(request: &[u8]) -> Result<Vec<u8>, i64
     let endpoint = linux_syscall_endpoint().ok_or(LINUX_ENOSYS)?;
     note_syscalld_call_from_vfsd(request);
     let start_ticks = crate::arch::rtc::ticks();
-    let reply_deadline = service_ipc_deadline_tick_after(SERVICE_IPC_TIMEOUT_MS);
+    let reply_deadline = service_ipc_deadline_after(SERVICE_IPC_TIMEOUT_MS);
     let payload = kernel_ipc_runtime::api::EndpointPayload::try_from_slice(request)
         .map_err(ipc_error_to_linux_errno)?;
     let (response, _) = call_queued_and_wait_payload(
@@ -3231,7 +3276,7 @@ pub(super) fn call_linux_syscall_fast_endpoint(
             caller_task_id,
             request,
             response_capacity,
-            service_reply_deadline_tick_for_authorized_service(
+            service_reply_deadline_for_authorized_service(
                 Some(linux_abi::IPC_SERVICE_LINUX_SYSCALLD), request, SERVICE_IPC_TIMEOUT_MS,
             ),
             None,
@@ -3425,7 +3470,7 @@ fn call_bound_service_endpoint_with_timeout(
     let start_ticks = log_slow.then(crate::arch::rtc::ticks);
     // One absolute end for the whole call, fixed before transport selection so
     // neither the rendezvous attempt nor its queued fallback renews it.
-    let reply_deadline = service_reply_deadline_tick_for_service(service_id, request, timeout_ms);
+    let reply_deadline = service_reply_deadline_for_service(service_id, request, timeout_ms);
     if let Some(response) =
         try_service_rendezvous_call(authority, endpoint, request, reply_deadline, timeout_ms)?
     {
@@ -3454,7 +3499,7 @@ fn call_bound_service_endpoint_with_timeout(
         reply_deadline,
     )?;
     let send_ticks = log_slow.then(crate::arch::rtc::ticks);
-    let response = wait_for_service_reply_with_deadline_tick(reply, reply_deadline, timeout_ms)?;
+    let response = wait_for_service_reply_with_deadline_at(reply, reply_deadline, timeout_ms)?;
     if let (Some(start), Some(send)) = (start_ticks, send_ticks) {
         let reply_ticks = crate::arch::rtc::ticks();
         log_slow_ipc_call(
@@ -3557,7 +3602,7 @@ fn try_service_rendezvous_call(
     authority: ReplyAuthority,
     endpoint: KernelEndpointHandle,
     request: &[u8],
-    deadline_tick: u64,
+    deadline_at: Deadline,
     timeout_ms: u64,
 ) -> Result<Option<Vec<u8>>, i64> {
     if !authority.admits_rendezvous() {
@@ -3582,7 +3627,7 @@ fn try_service_rendezvous_call(
         caller_task_id,
         request,
         kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES,
-        deadline_tick,
+        deadline_at,
         None,
     ) {
         Ok(Some(response)) => Ok(Some(response.into_vec())),
@@ -3634,7 +3679,7 @@ pub(super) fn call_service_endpoint_with_received_entries_with_timeout(
     handle_capacity: usize,
     timeout_ms: u64,
 ) -> Result<(Vec<u8>, Vec<multitask::TransferredHandleEntry>), i64> {
-    let reply_deadline = service_reply_deadline_tick_for_service(service_id, request, timeout_ms);
+    let reply_deadline = service_reply_deadline_for_service(service_id, request, timeout_ms);
     call_service_endpoint_with_received_entries_until(
         service_id,
         request,
@@ -3650,7 +3695,7 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
     service_id: u64,
     request: &[u8],
     handle_capacity: usize,
-    reply_deadline: u64,
+    reply_deadline: Deadline,
 ) -> Result<(Vec<u8>, Vec<multitask::TransferredHandleEntry>), i64> {
     let endpoint = service_endpoint(service_id).ok_or(LINUX_ENOSYS)?;
     let start_ticks = crate::arch::rtc::ticks();
@@ -3723,14 +3768,14 @@ pub(crate) fn enqueue_call_and_wake(
 
 /// Retries an endpoint call that failed with `ENOMEM` when the target
 /// endpoint's pending queue is transiently saturated, sleeping briefly until
-/// either queue space opens or `deadline_tick` expires. Permanent `ENOMEM`
+/// either queue space opens or `deadline_at` expires. Permanent `ENOMEM`
 /// failures (e.g. sender Job quota exhaustion) return `ENOMEM` immediately.
 fn call_queued_and_wait_payload(
     endpoint: KernelEndpointHandle,
     request: kernel_ipc_runtime::api::EndpointPayload,
     attached_handles: &[KernelTransferredHandle],
     handle_capacity: usize,
-    deadline_tick: u64,
+    deadline_at: Deadline,
     timeout_ms: u64,
     _wake_phase_mark: u64,
 ) -> Result<(kernel_ipc_runtime::api::EndpointPayload, Vec<KernelTransferredHandle>), i64> {
@@ -3774,8 +3819,8 @@ fn call_queued_and_wait_payload(
                     endpoint.raw(),
                     retries,
                 );
-                if (!queue_full && prior_hits.is_none()) || reply_deadline_expired(deadline_tick) {
-                    return Err(if reply_deadline_expired(deadline_tick) {
+                if (!queue_full && prior_hits.is_none()) || reply_deadline_expired(deadline_at) {
+                    return Err(if reply_deadline_expired(deadline_at) {
                         LINUX_ETIMEDOUT
                     } else {
                         LINUX_ENOMEM
@@ -3790,13 +3835,13 @@ fn call_queued_and_wait_payload(
                     None => multitask::yield_now(),
                     Some(prev) if queue_full || current_hits != prev => {
                         crate::arch::rtc::sleep_unless(1, || {
-                            reply_deadline_expired(deadline_tick)
+                            reply_deadline_expired(deadline_at)
                                 || !kernel_ipc_runtime::api::endpoint::pending_queue_full(endpoint)
                         });
                     }
                     Some(_) => return Err(LINUX_ENOMEM),
                 }
-                if reply_deadline_expired(deadline_tick) {
+                if reply_deadline_expired(deadline_at) {
                     return Err(LINUX_ETIMEDOUT);
                 }
                 prior_hits = kernel_ipc_runtime::api::endpoint::queue_full_hits(endpoint);
@@ -3819,11 +3864,11 @@ fn call_queued_and_wait_payload(
     // generic wakeup followed by a separate blocking yield.
     let mut receiver_to_wake = receiver_to_wake;
     if let Some(receiver_task_id) = receiver_to_wake.as_ref().map(|claim| claim.task_id())
-        && !reply_deadline_expired(deadline_tick)
+        && !reply_deadline_expired(deadline_at)
         && multitask::arm_block_current_task_on_reply(reply.raw())
     {
         if kernel_ipc_runtime::api::endpoint::reply_is_known_pending(reply)
-            && arm_reply_deadline_waiter(task_id, deadline_tick)
+            && arm_reply_deadline_waiter(task_id, deadline_at)
         {
             let handoff = multitask::commit_fast_ipc_call_handoff_and_yield(
                 endpoint.raw(),
@@ -3845,10 +3890,10 @@ fn call_queued_and_wait_payload(
                 {
                     return Ok(response);
                 }
-                return wait_for_service_reply_with_handles_and_deadline_tick_payload(
+                return wait_for_service_reply_with_handles_and_deadline_payload(
                     reply,
                     handle_capacity,
-                    deadline_tick,
+                    deadline_at,
                     timeout_ms,
                 );
             }
@@ -3865,10 +3910,10 @@ fn call_queued_and_wait_payload(
         receiver_owner_process,
         wake_mark,
     )?;
-    wait_for_service_reply_with_handles_and_deadline_tick_payload(
+    wait_for_service_reply_with_handles_and_deadline_payload(
         reply,
         handle_capacity,
-        deadline_tick,
+        deadline_at,
         timeout_ms,
     )
 }
@@ -3878,7 +3923,7 @@ pub(super) fn enqueue_call_and_wake_or_wait_queue(
     endpoint: KernelEndpointHandle,
     request: &[u8],
     attached_handles: &[KernelTransferredHandle],
-    deadline_tick: u64,
+    deadline_at: Deadline,
 ) -> Result<KernelReplyHandle, i64> {
     let mut result = first_attempt;
     let mut prior_hits: Option<u64> = None;
@@ -3896,7 +3941,7 @@ pub(super) fn enqueue_call_and_wake_or_wait_queue(
                     endpoint.raw(),
                     retries,
                 );
-                if reply_deadline_expired(deadline_tick) {
+                if reply_deadline_expired(deadline_at) {
                     return Err(LINUX_ETIMEDOUT);
                 }
                 let Some(current_hits) = kernel_ipc_runtime::api::endpoint::queue_full_hits(endpoint)
@@ -3913,7 +3958,7 @@ pub(super) fn enqueue_call_and_wake_or_wait_queue(
                         // Confirmed under the endpoint lock that this failure
                         // (or concurrent contention) hit the pending queue cap.
                         crate::arch::rtc::sleep_unless(1, || {
-                            reply_deadline_expired(deadline_tick)
+                            reply_deadline_expired(deadline_at)
                                 || !kernel_ipc_runtime::api::endpoint::pending_queue_full(endpoint)
                         });
                     }
@@ -3922,7 +3967,7 @@ pub(super) fn enqueue_call_and_wake_or_wait_queue(
                         return Err(LINUX_ENOMEM);
                     }
                 }
-                if reply_deadline_expired(deadline_tick) {
+                if reply_deadline_expired(deadline_at) {
                     return Err(LINUX_ETIMEDOUT);
                 }
                 prior_hits = kernel_ipc_runtime::api::endpoint::queue_full_hits(endpoint);
@@ -4206,12 +4251,12 @@ fn abort_unwoken_receiver(
     }
 }
 
-fn wait_for_service_reply_with_deadline_tick(
+fn wait_for_service_reply_with_deadline_at(
     reply: KernelReplyHandle,
-    deadline_tick: u64,
+    deadline_at: Deadline,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, i64> {
-    wait_for_service_reply_with_handles_and_deadline_tick(reply, 0, deadline_tick, timeout_ms)
+    wait_for_service_reply_with_handles_and_deadline(reply, 0, deadline_at, timeout_ms)
         .map(|(response, _)| response)
 }
 
@@ -4234,28 +4279,28 @@ fn record_service_reply_timeout(reply: KernelReplyHandle, timeout_ms: u64, errno
     );
 }
 
-fn wait_for_service_reply_with_handles_and_deadline_tick(
+fn wait_for_service_reply_with_handles_and_deadline(
     reply: KernelReplyHandle,
     handle_capacity: usize,
-    deadline_tick: u64,
+    deadline_at: Deadline,
     timeout_ms: u64,
 ) -> Result<(Vec<u8>, Vec<KernelTransferredHandle>), i64> {
-    wait_for_service_reply_with_handles_and_deadline_tick_payload(
+    wait_for_service_reply_with_handles_and_deadline_payload(
         reply,
         handle_capacity,
-        deadline_tick,
+        deadline_at,
         timeout_ms,
     )
     .map(|(payload, handles)| (payload.into_vec(), handles))
 }
 
-fn wait_for_service_reply_with_handles_and_deadline_tick_payload(
+fn wait_for_service_reply_with_handles_and_deadline_payload(
     reply: KernelReplyHandle,
     handle_capacity: usize,
-    deadline_tick: u64,
+    deadline_at: Deadline,
     timeout_ms: u64,
 ) -> Result<(kernel_ipc_runtime::api::EndpointPayload, Vec<KernelTransferredHandle>), i64> {
-    match reply_wait::wait_for_reply_with_deadline(reply, handle_capacity, deadline_tick) {
+    match reply_wait::wait_for_reply_with_deadline(reply, handle_capacity, deadline_at) {
         Ok(response) => Ok(response),
         Err(errno) => {
             // An abandoned reply capability is the start of a failure chain
@@ -4270,23 +4315,18 @@ fn wait_for_service_reply_with_handles_and_deadline_tick_payload(
     }
 }
 
-fn service_ipc_deadline_tick_after(timeout_ms: u64) -> u64 {
-    let ticks_per_second = u128::from(crate::arch::rtc::ticks_per_second().max(1));
-    let timeout_ticks = (u128::from(timeout_ms) * ticks_per_second)
-        .div_ceil(1000)
-        .clamp(1, u128::from(u64::MAX)) as u64;
-    crate::arch::rtc::ticks().saturating_add(timeout_ticks)
+fn service_ipc_deadline_after(timeout_ms: u64) -> crate::arch::rtc::Deadline {
+    crate::arch::rtc::Deadline::after_millis(timeout_ms)
 }
 
 /// A netd ABI v7 request carries the initiator's `CLOCK_MONOTONIC` end
-/// instant, which is reported at clocksource resolution and so does not land
-/// on a tick boundary. Flooring is what keeps that safe: the waiter is armed on
-/// the last tick at or before the advertised instant, so it can expire early by
-/// up to one tick but can never outlive the deadline its initiator published.
+/// instant. Deadlines are clocksource nanoseconds, so the waiter is armed on
+/// exactly that instant and can neither expire early nor outlive the deadline
+/// its initiator published.
 /// The wire value is clamped to the already-admitted relative class cap, so
 /// untrusted input cannot widen a caller's timeout. Other service requests
 /// retain their established relative behavior.
-fn netd_deadline_tick_from_request(request: &[u8], ticks_per_second: u64) -> Option<u64> {
+fn netd_deadline_from_request(request: &[u8]) -> Option<crate::arch::rtc::Deadline> {
     if request.len() < NETD_IPC_REQUEST_HEADER_SIZE {
         return None;
     }
@@ -4297,39 +4337,27 @@ fn netd_deadline_tick_from_request(request: &[u8], ticks_per_second: u64) -> Opt
     let offset = core::mem::offset_of!(NetdIpcRequest, deadline_ns);
     let bytes = request.get(offset..offset.checked_add(size_of::<u64>())?)?;
     let deadline_ns = u64::from_ne_bytes(bytes.try_into().ok()?);
-    (deadline_ns != 0).then(|| {
-        u64::try_from(
-            u128::from(deadline_ns)
-                .saturating_mul(u128::from(ticks_per_second.max(1)))
-                .saturating_div(u128::from(1_000_000_000_u64)),
-        )
-        .unwrap_or(u64::MAX)
-    })
+    (deadline_ns != 0).then(|| crate::arch::rtc::Deadline::at_monotonic_nanos(deadline_ns))
 }
 
-fn bounded_netd_reply_deadline_tick(
-    relative_deadline_tick: u64,
+fn bounded_netd_reply_deadline(
+    relative_deadline: crate::arch::rtc::Deadline,
     request: &[u8],
-    ticks_per_second: u64,
-) -> u64 {
-    netd_deadline_tick_from_request(request, ticks_per_second)
-        .map_or(relative_deadline_tick, |wire_deadline_tick| {
-            wire_deadline_tick.min(relative_deadline_tick)
+) -> crate::arch::rtc::Deadline {
+    netd_deadline_from_request(request)
+        .map_or(relative_deadline, |wire_deadline| {
+            wire_deadline.min(relative_deadline)
         })
 }
 
-pub(super) fn service_reply_deadline_tick_for_service(
+pub(super) fn service_reply_deadline_for_service(
     service_id: u64,
     request: &[u8],
     timeout_ms: u64,
-) -> u64 {
-    let relative_deadline = service_ipc_deadline_tick_after(timeout_ms);
+) -> crate::arch::rtc::Deadline {
+    let relative_deadline = service_ipc_deadline_after(timeout_ms);
     if service_id == linux_abi::IPC_SERVICE_NETD {
-        return bounded_netd_reply_deadline_tick(
-            relative_deadline,
-            request,
-            crate::arch::rtc::ticks_per_second(),
-        );
+        return bounded_netd_reply_deadline(relative_deadline, request);
     }
     relative_deadline
 }
@@ -4338,21 +4366,21 @@ pub(super) fn service_reply_deadline_tick_for_service(
 /// Re-reading the publication table here would both duplicate the hot-path lookup and
 /// risk classifying a different publication epoch than the one that granted the call.
 
-fn service_reply_deadline_tick_for_authorized_service(
+fn service_reply_deadline_for_authorized_service(
     service_id: Option<u64>,
     request: &[u8],
     timeout_ms: u64,
-) -> u64 {
+) -> crate::arch::rtc::Deadline {
     match service_id {
         Some(service_id) => {
-            service_reply_deadline_tick_for_service(service_id, request, timeout_ms)
+            service_reply_deadline_for_service(service_id, request, timeout_ms)
         }
-        None => service_ipc_deadline_tick_after(timeout_ms),
+        None => service_ipc_deadline_after(timeout_ms),
     }
 }
 
-pub(super) fn reply_deadline_expired(deadline_tick: u64) -> bool {
-    crate::arch::rtc::ticks() >= deadline_tick
+pub(super) fn reply_deadline_expired(deadline_at: crate::arch::rtc::Deadline) -> bool {
+    deadline_at.reached()
 }
 
 fn export_current_fds_for_ipc(

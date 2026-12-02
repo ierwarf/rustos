@@ -91,7 +91,7 @@ fi
 # syscall completed. Futex waiter-table cleanup must precede timer
 # acknowledgement so a stuck resume path remains observable and re-notified.
 futex_wait_body="$(
-    sed -n '/^fn futex_wait(/,/^fn futex_wait_deadline_tick(/p' \
+    sed -n '/^fn futex_wait(/,/^fn futex_wait_deadline(/p' \
         kernel/compat/src/user/syscall/linux/service_ops/futex_thread.rs
 )"
 cleanup_line="$(grep -n -m1 'let still_waiting = take_futex_waiter(task_id);' <<<"$futex_wait_body" | cut -d: -f1)"
@@ -515,16 +515,16 @@ ipc_fast_call_body="$(
         kernel/compat/src/user/syscall/linux/ipc_ops.rs
 )"
 ipc_deadline_body="$(
-    sed -n '/^fn service_reply_deadline_tick_for_authorized_service(/,/^fn /p' \
+    sed -n '/^fn service_reply_deadline_for_authorized_service(/,/^fn /p' \
         kernel/compat/src/user/syscall/linux/ipc_ops.rs
 )"
 if ! grep -Fq 'Ok(Some(index as u64))' <<<"$ipc_authorize_body" \
     || ! grep -Fq '.map(|_| None)' <<<"$ipc_authorize_body" \
     || ! grep -Fq 'authorize_ipc_call_for_process(endpoint, retained_mm.process_id())?' kernel/compat/src/user/syscall/linux/ipc_ops.rs \
     || ! grep -Fq 'authorize_ipc_call_for_process(raw, identity.process_id())?' kernel/compat/src/user/syscall/linux/ipc_ops/registers.rs \
-    || ! grep -Fq 'service_reply_deadline_tick_for_authorized_service(' <<<"$ipc_fast_call_body" \
+    || ! grep -Fq 'service_reply_deadline_for_authorized_service(' <<<"$ipc_fast_call_body" \
     || ! grep -Fq 'authorized_service_id,' <<<"$ipc_fast_call_body" \
-    || ! grep -Fq 'service_reply_deadline_tick_for_service(service_id, request, timeout_ms)' <<<"$ipc_deadline_body" \
+    || ! grep -Fq 'service_reply_deadline_for_service(service_id, request, timeout_ms)' <<<"$ipc_deadline_body" \
     || grep -Fq 'service_endpoint(' <<<"$ipc_deadline_body" \
     || rg -Fq 'service_reply_deadline_tick_for_endpoint' \
         kernel/compat/src/user/syscall/linux/ipc_ops.rs; then
@@ -559,7 +559,7 @@ bounded_recv_body="$(
     sed -n '/^fn recv_with_sender_blocking_prepared_inner[<(]/,/^}/p' \
         kernel/compat/src/user/syscall/linux/ipc_ops.rs
 )"
-if ! grep -Fq 'arm_sleep_waiter_until_tick' <<<"$bounded_recv_body" \
+if ! grep -Fq 'arm_sleep_waiter_until' <<<"$bounded_recv_body" \
     || ! grep -Fq 'remove_endpoint_waiter_for_task(endpoint, task_id)' <<<"$bounded_recv_body"; then
     echo 'the bounded endpoint receive must arm a deadline waiter and must withdraw its endpoint receiver waiter when it resumes' >&2
     static_failures=$((static_failures + 1))
@@ -902,7 +902,8 @@ if ! grep -Fq '!is_io && prefetchable && size == DVM_BLOCK_APERTURE_BYTES' <<<"$
     static_failures=$((static_failures + 1))
 fi
 if ! grep -Fq 'use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};' <<<"$network_ring_atomic_production" \
-    || ! grep -Fq 'publish_wait_arm(wait_arm(state.base, DVM_NET_RX_WAIT_ARMED_OFFSET))' <<<"$network_ring_atomic_production" \
+    || ! grep -Fq 'super::doorbell_arm::publish_wait_arm(self.armed);' <<<"$network_ring_atomic_production" \
+    || ! grep -Fq 'DVM_NET_TX_SPACE_ARMED_OFFSET, TX_CONSUMER_OFFSET, state.tx_producer' <<<"$network_ring_atomic_production" \
     || ! grep -Fq ').load(Ordering::Acquire)' <<<"$network_ring_atomic_production" \
     || ! grep -Fq ').store(u32::from_le(value), Ordering::Release)' <<<"$network_ring_atomic_production" \
     || ! grep -Fq 'for index in 0..36' <<<"$network_ring_atomic_production" \
@@ -1677,7 +1678,7 @@ syscall-scheduler-continuation/SyscallSchedulerContinuation|kernel-ps|multitask:
 syscall-scheduler-continuation/SyscallSchedulerContinuation|kernel-ps|multitask::scheduler::tests::raced_wake_never_validates_a_consumed_current_frame
 syscall-scheduler-continuation/SyscallSchedulerContinuation|kernel-compat|user::syscall::tests::scheduled_user_return_is_validated_before_context_publication
 clocksource-deadline/ClocksourceDeadline|kernel-hal|arch::acpi::tests::hpet_gas_requires_memory_qword_zero_offset_and_aligned_range
-clocksource-deadline/ClocksourceDeadline|kernel-hal|arch::rtc::tests::sleep_deadline_uses_monotonic_ticks_with_ceil_and_saturation
+clocksource-deadline/ClocksourceDeadline|kernel-hal|arch::rtc::tests::deadlines_are_exact_nanoseconds_and_never_in_the_past
 clocksource-deadline/ClocksourceDeadline|kernel-hal|arch::rtc::tests::sleep_waiter_update_expiry_and_cancel_preserve_exact_task_ownership
 clocksource-deadline/ClocksourceDeadline|kernel-hal|arch::rtc::tests::sleep_waiter_clockevent_collision_is_nonblocking_and_retryable
 clocksource-deadline/ClocksourceDeadline|kernel-hal|arch::rtc::tests::actual_clockevent_refusal_and_notification_keep_deadline_until_exact_ack
@@ -2357,9 +2358,9 @@ dvm-gpu-compositor/DvmGpuCompositor|uiserver|gpu_runtime::tests::slot_reconstruc
 dvm-gpu-compositor/DvmGpuCompositor|uiserver|gpu_runtime::tests::frame_deadline_is_spacing_from_submission_not_a_phase_grid
 dvm-gpu-compositor/DvmGpuCompositor|uiserver|gpu_runtime::tests::completion_timeout_separates_activation_from_steady_state
 dvm-gpu-admission/DvmGpuAdmission|uiserver|gpu_runtime::tests::completion_timeout_separates_activation_from_steady_state
-msi-vector-lifecycle/MsiVectorLifecycle|kernel-hal|arch::msi::tests::unallocated_vector_has_no_registration_authority
-msi-vector-lifecycle/MsiVectorLifecycle|kernel-hal|arch::msi::tests::failed_unpublished_vector_lease_revokes_exact_handler_and_slot
-msi-vector-lifecycle/MsiVectorLifecycle|kernel-hal|arch::msi::tests::committed_vector_remains_revocable_until_permanent_publication
+msi-vector-lifecycle/MsiVectorLifecycle|kernel-hal|arch::msi_vector_pool::tests::unallocated_vector_has_no_registration_authority
+msi-vector-lifecycle/MsiVectorLifecycle|kernel-hal|arch::msi_vector_pool::tests::failed_unpublished_vector_lease_revokes_exact_handler_and_slot
+msi-vector-lifecycle/MsiVectorLifecycle|kernel-hal|arch::msi_vector_pool::tests::committed_vector_remains_revocable_until_permanent_publication
 validator:acpi-table-admission|kernel-hal|arch::acpi::tests::root_sdt_requires_exact_signature_width_and_entry_alignment
 validator:acpi-table-admission|kernel-hal|arch::acpi::tests::mcfg_admission_is_atomic_bounded_aligned_and_nonoverlapping
 validator:acpi-table-admission|kernel-hal|arch::acpi::tests::ecam_region_range_and_config_address_are_checked_end_to_end
@@ -2713,7 +2714,6 @@ scheduler-cpu-distribution/SchedulerCpuDistribution|kernel-ps|multitask::schedul
 scheduler-cpu-distribution/SchedulerCpuDistribution|kernel-ps|multitask::scheduler::runtime_profile::owner::tests::busy_reporter_refuses_without_consuming_cpu_counters_or_reopening_custody
 scheduler-cpu-distribution/SchedulerCpuDistribution|kernel-ps|multitask::scheduler::runtime_profile::owner::tests::report_epoch_admits_one_due_consumer_and_preserves_partial_period_on_every_cpu
 scheduler-cpu-distribution/SchedulerCpuDistribution|kernel-ps|multitask::scheduler::runqueue::idle::admitted_tag_binds_fixed_ap_cpu_and_clear_removes_mapping_without_turning_root_into_ap
-scheduler-cpu-distribution/SchedulerCpuDistribution|kernel-ps|multitask::scheduler::boot_execution::boot_tick_roundtrips_raw_zero_and_full_pit_encoding_without_task_weight_state
 process-lifecycle-transaction/ProcessLifecycleTransaction|kernel-ps|multitask::scheduler::stack_resources::admission::tests::reservation_blocks_cold_binding_in_every_phase_even_when_descriptor_and_identity_are_complete
 process-lifecycle-transaction/ProcessLifecycleTransaction|kernel-ps|multitask::scheduler::stack_resources::admission::tests::borrowed_binding_and_exec_intent_refuse_reservation_before_any_nonce_or_storage_effect
 process-lifecycle-transaction/ProcessLifecycleTransaction|kernel-ps|multitask::scheduler::stack_resources::admission::tests::reserved_frame_bytes_require_exact_live_ticket_and_cannot_reenter_or_replay_generation

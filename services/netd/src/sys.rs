@@ -10,6 +10,7 @@ pub(super) fn syscall1(number: u64, arg0: u64) -> i64 {
     unsafe { libc::syscall(number as libc::c_long, arg0) as i64 }
 }
 
+#[cfg(not(test))]
 pub(super) fn syscall2(number: u64, arg0: u64, arg1: u64) -> i64 {
     // SAFETY: The bridge owns its descriptor; callers retain IPC buffers until return.
     if let Some(result) =
@@ -28,16 +29,6 @@ pub(super) fn syscall3(number: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
         return result;
     }
     unsafe { libc::syscall(number as libc::c_long, arg0, arg1, arg2) as i64 }
-}
-
-pub(super) fn syscall6(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
-    // SAFETY: The bridge owns its descriptor; callers retain IPC buffers until return.
-    if let Some(result) = unsafe {
-        rustos_svc_runtime::syscall::try_fast_ipc(number, [arg0, arg1, arg2, arg3, arg4, arg5])
-    } {
-        return result;
-    }
-    unsafe { libc::syscall(number as libc::c_long, arg0, arg1, arg2, arg3, arg4, arg5) as i64 }
 }
 
 pub(super) fn last_errno() -> i32 {

@@ -1,0 +1,33 @@
+diff --git a/tcp.c b/tcp.c
+index e279f8a..17761e6 100644
+--- a/tcp.c
++++ b/tcp.c
+@@ -1061,7 +1061,10 @@ static uint32_t tcp_wnd_from_sndbuf(int s, struct tcp_tap_conn *conn,
+ 		if (wmemq > sndbuf) {
+ 			limit = 0;
+ 		} else if (!sendq || !mss || wmemq <= sendq) {
+-			limit = SNDBUF_GET(conn) - wmemq;
++			uint32_t budget = SNDBUF_GET(conn);
++
++			/* The scaled budget can be lower than the socket limit. */
++			limit = budget > wmemq ? budget - wmemq : 0;
+ 		} else {
+ 			uint32_t used_segs = MAX(sendq / mss, 1);
+ 			uint32_t overhead = (wmemq - sendq) / used_segs;
+@@ -1214,10 +1217,12 @@ int tcp_update_seqack_wnd(const struct ctx *c, struct tcp_tap_conn *conn,
+ 		}
+ 	}
+ 
+-	if ((conn->flags & LOCAL) || tcp_rtt_dst_low(conn))
+-		new_wnd_to_tap = tinfo->tcpi_snd_wnd;
+-	else
+-		new_wnd_to_tap = tcp_wnd_from_sndbuf(s, conn, tinfo);
++	/* The host peer's receive window does not reserve space in our send
++	 * queue, even at low RTT or on loopback. Advertising it alone can
++	 * provoke a short sendmsg(): the guest's unforwarded suffix has to
++	 * be retransmitted although it fit within our advertised window.
++	 */
++	new_wnd_to_tap = tcp_wnd_from_sndbuf(s, conn, tinfo);
+ 
+ 	new_wnd_to_tap = MIN(new_wnd_to_tap, MAX_WINDOW);
+ 	if (!(conn->events & ESTABLISHED))

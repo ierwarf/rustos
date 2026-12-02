@@ -509,7 +509,7 @@ response length, and only for successful local data/event transfer or the one
 armed nonblocking-receive drain. It queues only ready User tasks in a bounded,
 deduplicated FIFO and requests a user-return reschedule edge. Unknown flags,
 foreign endpoints, System targets, stale tasks, and malformed replies cannot
-create scheduler authority. The 100 us PIT edge is an upper bound if the
+create scheduler authority. The quantum-end clockevent edge is an upper bound if the
 normal user-return scheduler check is missed; no handoff preempts an arbitrary
 kernel frame.
 

@@ -419,17 +419,16 @@ fn absolute_deadline_on_monotonic(mono_now: u64, clock_now: u64, target: u64) ->
 
 /// Sleeps until the monotonic instant `deadline_ns` or until a signal that
 /// will be delivered arrives. `Some(remaining_ns)` reports the interruption,
-/// `None` a completed sleep. The wait itself has the millisecond resolution
-/// of the timer substrate, so a short wake re-arms for the remainder.
+/// `None` a completed sleep. The wait is armed for the exact remaining
+/// nanoseconds; a wake that is not the deadline re-arms for what is left.
 fn sleep_until_monotonic_or_signal(deadline_ns: u64) -> Option<u64> {
     loop {
         let now = crate::arch::rtc::monotonic_nanos();
         if now >= deadline_ns {
             return None;
         }
-        let millis = (deadline_ns - now).saturating_add(999_999) / 1_000_000;
-        crate::arch::rtc::sleep_unless_with_post_arm(
-            millis.max(1),
+        crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+            deadline_ns - now,
             current_wait_interrupted,
             || {
                 multitask::current_linux_thread_state()
@@ -653,8 +652,7 @@ pub fn sleep_relative_timespec_substrate(ts: LinuxTimespecWire) {
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u64);
     if nanos != 0 {
-        let millis = nanos.saturating_add(999_999) / 1_000_000;
-        crate::arch::rtc::sleep(millis.max(1));
+        crate::arch::rtc::sleep_nanos_unless_with_post_arm(nanos, || false, || false);
     }
 }
 
@@ -674,8 +672,8 @@ pub fn current_clock_timespec_substrate(clock_id: u64) -> LinuxTimespecWire {
 /// millisecond is longer than most of what ring 3 measures: inputd reported
 /// `drain_us=0 decode_us=0` for work it had certainly done, and the transport
 /// turn it could see came back as a choice between 0, 977, and 1953
-/// microseconds. The tick domain remains the authority for *arming* a
-/// deadline; it was never the authority for reporting an instant.
+/// microseconds. Deadlines are armed in the same nanosecond domain
+/// (`rtc::Deadline`); the 1024 Hz tick is only an accounting stamp.
 pub fn monotonic_timespec() -> LinuxTimespecWire {
     timespec_from_nanos(crate::arch::rtc::monotonic_nanos())
 }

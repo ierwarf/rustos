@@ -8,7 +8,6 @@ pub mod msi;
 pub mod msi_vector_pool;
 pub mod pci;
 pub mod pic;
-pub mod pit;
 pub mod rtc;
 pub mod simd;
 pub mod smp;

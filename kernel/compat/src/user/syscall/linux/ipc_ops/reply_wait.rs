@@ -41,9 +41,9 @@ fn reply_arm_retry_admission(expired: bool, exact_caller: bool) -> Result<(), i6
     }
 }
 
-pub(super) fn retry_refused_reply_arm(caller_task_id: u64, deadline_tick: u64) -> Result<(), i64> {
+pub(super) fn retry_refused_reply_arm(caller_task_id: u64, deadline_at: crate::arch::rtc::Deadline) -> Result<(), i64> {
     reply_arm_retry_admission(
-        reply_deadline_expired(deadline_tick),
+        reply_deadline_expired(deadline_at),
         multitask::current_task_id() == Some(caller_task_id),
     )?;
     // Scheduler entry services the exact deferred publication that refused
@@ -55,7 +55,7 @@ pub(super) fn retry_refused_reply_arm(caller_task_id: u64, deadline_tick: u64) -
 pub(super) fn wait_for_reply_with_deadline(
     reply: KernelReplyHandle,
     handle_capacity: usize,
-    deadline_tick: u64,
+    deadline_at: Deadline,
 ) -> Result<(kernel_ipc_runtime::api::EndpointPayload, Vec<KernelTransferredHandle>), i64> {
     let caller_task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
     let mut cycle_mark = phase_mark();
@@ -70,7 +70,7 @@ pub(super) fn wait_for_reply_with_deadline(
         let mut polls = 0_u32;
         // Sample expiry on both sides of the queue take. A reply cannot win
         // if expiry was already visible or becomes visible during the take.
-        let expired_before_take = reply_deadline_expired(deadline_tick);
+        let expired_before_take = reply_deadline_expired(deadline_at);
         cycle_mark = charge_phase(IpcCallPhase::WaitDeadlineSample, cycle_mark);
         if !rustos_user_abi::deadline::reply_observation_allows_publication(
             expired_before_take,
@@ -86,7 +86,7 @@ pub(super) fn wait_for_reply_with_deadline(
             Ok(Some(response)) => {
                 if !rustos_user_abi::deadline::reply_observation_allows_publication(
                     expired_before_take,
-                    reply_deadline_expired(deadline_tick),
+                    reply_deadline_expired(deadline_at),
                 ) {
                     diagnostics::note_ready_reply_discarded_at_expiry(reply.raw());
                     disarm_reply_deadline_waiter(caller_task_id);
@@ -118,7 +118,7 @@ pub(super) fn wait_for_reply_with_deadline(
             // enqueued, so cancelling here turned a transient race into a
             // spurious EINVAL for the caller; yield so the publication
             // settles and let the deadline sample at the top bound the retry.
-            if let Err(errno) = retry_refused_reply_arm(caller_task_id, deadline_tick) {
+            if let Err(errno) = retry_refused_reply_arm(caller_task_id, deadline_at) {
                 let reason = if errno == LINUX_ETIMEDOUT {
                     ReplyCancelReason::DeadlineBeforeArm
                 } else {
@@ -129,7 +129,7 @@ pub(super) fn wait_for_reply_with_deadline(
             }
             continue;
         }
-        if !arm_reply_deadline_waiter(caller_task_id, deadline_tick) {
+        if !arm_reply_deadline_waiter(caller_task_id, deadline_at) {
             let _ = multitask::cancel_block_current_task();
             multitask::yield_now();
             continue;
@@ -139,7 +139,7 @@ pub(super) fn wait_for_reply_with_deadline(
         // first take and arming, the exact reply wake landed before arm_block, so
         // wake_armed would be set but no further wake arrives; re-checking the
         // queue here picks up that response without sleeping.
-        let expired_before_take = reply_deadline_expired(deadline_tick);
+        let expired_before_take = reply_deadline_expired(deadline_at);
         cycle_mark = charge_phase(IpcCallPhase::WaitDeadlineSample, cycle_mark);
         if !rustos_user_abi::deadline::reply_observation_allows_publication(
             expired_before_take,
@@ -161,7 +161,7 @@ pub(super) fn wait_for_reply_with_deadline(
             Ok(Some(response)) => {
                 if !rustos_user_abi::deadline::reply_observation_allows_publication(
                     expired_before_take,
-                    reply_deadline_expired(deadline_tick),
+                    reply_deadline_expired(deadline_at),
                 ) {
                     diagnostics::note_ready_reply_discarded_at_expiry(reply.raw());
                     disarm_reply_deadline_waiter(caller_task_id);
@@ -187,7 +187,7 @@ pub(super) fn wait_for_reply_with_deadline(
                 return Err(errno);
             }
         }
-        if reply_deadline_expired(deadline_tick) {
+        if reply_deadline_expired(deadline_at) {
             disarm_reply_deadline_waiter(caller_task_id);
             let _ = multitask::wake_task(caller_task_id);
             cancel_reply_wait(reply, caller_task_id, ReplyCancelReason::DeadlineAfterArm);
@@ -199,7 +199,7 @@ pub(super) fn wait_for_reply_with_deadline(
             polls as u8,
             caller_task_id as u32,
             reply.raw(),
-            deadline_tick,
+            deadline_at.as_nanos(),
         );
         let committed = multitask::commit_block_current_task_and_yield();
         cycle_mark = charge_phase(IpcCallPhase::WaitBlocked, cycle_mark);
@@ -324,7 +324,7 @@ mod tests {
 
         assert!(!body.contains("MAX_TRANSIENT_ARM_REFUSALS"),
             "scheduler speed is not authority to cancel a live reply");
-        let retry = body.find("retry_refused_reply_arm(caller_task_id, deadline_tick)")
+        let retry = body.find("retry_refused_reply_arm(caller_task_id, deadline_at)")
             .expect("refusal retains the exact original caller and deadline");
         let timer_arm = body.find("if !arm_reply_deadline_waiter(").expect("deadline arm");
         assert!(arm < retry && retry < timer_arm);
@@ -340,8 +340,8 @@ mod tests {
     }
 }
 
-pub(super) fn arm_reply_deadline_waiter(task_id: u64, deadline_tick: u64) -> bool {
-    crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, deadline_tick)
+pub(super) fn arm_reply_deadline_waiter(task_id: u64, deadline_at: crate::arch::rtc::Deadline) -> bool {
+    crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline_at)
 }
 
 pub(super) fn disarm_reply_deadline_waiter(task_id: u64) {

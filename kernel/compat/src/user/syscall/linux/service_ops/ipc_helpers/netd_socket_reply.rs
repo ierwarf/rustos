@@ -36,7 +36,7 @@ pub(super) fn call_netd_socket_ipc_request_impl(
         Some(timeout_ms) => deadline::netd_timeout_class(request.op).cap_timeout_ms(timeout_ms),
         None => deadline::netd_timeout_class(request.op).timeout_ms(),
     };
-    let reply_deadline = ipc_ops::service_reply_deadline_tick_for_service(
+    let reply_deadline = ipc_ops::service_reply_deadline_for_service(
         IPC_SERVICE_NETD,
         request_bytes,
         class_timeout_ms,

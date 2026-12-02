@@ -30,10 +30,6 @@ pub mod arch {
         pub use crate::arch::pic::*;
     }
 
-    pub mod pit {
-        pub use crate::arch::pit::*;
-    }
-
     pub mod rtc {
         pub use crate::arch::rtc::*;
     }
@@ -60,7 +56,7 @@ pub mod arch {
     }
 
     pub mod timer {
-        pub use crate::arch::timer::{arm_next_tick, init_current_cpu};
+        pub use crate::arch::timer::{QUANTUM_NANOS, arm_next_edge, init_current_cpu};
     }
 }
 
@@ -327,7 +323,7 @@ pub use time::init_rtc;
 extern "C" fn timer_interrupt_default_dispatch(
     context_ptr: *mut SavedContext,
 ) -> *mut SavedContext {
-    crate::arch::pic::send_eoi(crate::arch::pic::PIC_1_OFFSET);
+    crate::arch::msi::local_apic_eoi();
     context_ptr
 }
 

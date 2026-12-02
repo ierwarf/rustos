@@ -94,9 +94,8 @@ pub(super) fn defer_local_poll_request_at(
 /// repeats until no request is outstanding, so every commit that precedes a
 /// call is observed by a pass that starts after it.
 pub(super) fn service_local_poll_waiters() {
-    static PASS_REQUESTED: AtomicBool = AtomicBool::new(false);
-    static PASS_RUNNING: AtomicBool = AtomicBool::new(false);
-    run_serialized_passes(&PASS_REQUESTED, &PASS_RUNNING, service_local_poll_waiters_pass);
+    static PASS: SerializedPass = SerializedPass::new();
+    PASS.run(service_local_poll_waiters_pass);
 }
 
 pub(super) fn service_local_poll_waiters_pass() {

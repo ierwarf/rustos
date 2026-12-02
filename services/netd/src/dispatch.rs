@@ -93,7 +93,7 @@ pub(super) fn dispatch_request(
         SYSCALL_OFFLOAD_OP_LINUX_SHUTDOWN => handle_shutdown(request),
         _ => libc::EINVAL,
     };
-    if status != 0 && status != libc::EAGAIN {
+    if status != 0 && !matches!(status, libc::EAGAIN | libc::EINPROGRESS) {
         static ERRORS: AtomicUsize = AtomicUsize::new(0);
         let count = ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
         if count <= 16 || count.is_power_of_two() {
@@ -121,10 +121,14 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
     {
         return libc::EINVAL;
     }
+    // Serialize both the kernel lease change and local batch retirement
+    // with workers that can flush staged frames while driving loopback.
+    let state = lock_net_state_quiet();
     let Ok(mut active) = dvm_session_epoch().lock() else {
         return libc::EIO;
     };
-    let result = match admit_dvm_session_transition(*active, epoch, request.arg1) {
+    let previous = *active;
+    let result = match admit_dvm_session_transition(previous, epoch, request.arg1) {
         Ok(DvmSessionTransition::Grant) => {
             match call_packet_broker(NET_BROKER_OP_PACKET_LEASE_GRANT, u64::from(epoch), 0) {
                 Ok(_) => {
@@ -145,10 +149,15 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
         }
         Err(errno) => errno,
     };
+    let changed = *active != previous;
+    if changed {
+        retire_packet_batches();
+    }
     drop(active);
+    drop(state);
     if result == 0 {
-        // The broker lease and local policy are published before wakeup.
-        notify_packet_authority();
+        // A successful repeat grant can also discover a late aperture. Wake
+        // waiters without retiring valid frames from the unchanged session.
         notify_state_waiters();
         notify_inet_worker();
     }

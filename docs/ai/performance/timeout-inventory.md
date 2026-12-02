@@ -16,18 +16,18 @@ and kernel-side compat timers.
 | initd | 7 | 9 | 2 | 9 | 9 |
 | inputd | 4 | 2 | 4 | 3 | 7 |
 | loaderd | 0 | 0 | 1 | 0 | 1 |
-| netd | 3 | 14 | 2 | 12 | 7 |
+| netd | 3 | 13 | 1 | 9 | 8 |
 | pagerd | 4 | 0 | 3 | 2 | 5 |
 | procd | 1 | 0 | 0 | 0 | 1 |
 | rootd | 8 | 0 | 14 | 12 | 10 |
-| runtimed | 5 | 12 | 5 | 1 | 21 |
-| rustos-svc-runtime | 5 | 0 | 3 | 0 | 8 |
+| runtimed | 4 | 12 | 5 | 1 | 20 |
+| rustos-svc-runtime | 6 | 0 | 3 | 0 | 9 |
 | sessiond | 2 | 4 | 0 | 3 | 3 |
 | storaged | 4 | 1 | 4 | 0 | 9 |
 | syscalld | 1 | 0 | 0 | 0 | 1 |
-| uiserver | 18 | 51 | 13 | 56 | 26 |
+| uiserver | 18 | 52 | 13 | 53 | 30 |
 | vfsd | 2 | 0 | 14 | 1 | 15 |
-| **total** | 67 | 97 | 66 | 103 | 127 |
+| **total** | 67 | 97 | 65 | 97 | 132 |
 
 ## Justified sites
 
@@ -37,10 +37,11 @@ and kernel-side compat timers.
 | `libs/rustos-svc-runtime/src/allocator.rs:305` | const | park |
 | `libs/rustos-svc-runtime/src/completion_wait.rs:205` | sleep | backoff |
 | `libs/rustos-svc-runtime/src/heartbeat.rs:223` | sleep | heartbeat |
-| `libs/rustos-svc-runtime/src/ipc.rs:657` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/ipc.rs:646` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/ipc.rs:676` | sleep | backoff |
 | `libs/rustos-svc-runtime/src/loader_client.rs:12` | const | backoff |
 | `libs/rustos-svc-runtime/src/loader_client.rs:150` | sleep | backoff |
-| `libs/rustos-svc-runtime/src/mount_ready.rs:44` | const | park |
+| `libs/rustos-svc-runtime/src/mount_ready.rs:47` | const | park |
 | `services/devmgrd/src/app_buffer.rs:31` | literal | backoff |
 | `services/devmgrd/src/main.rs:132` | sleep | heartbeat |
 | `services/devmgrd/src/main.rs:275` | sleep | backoff |
@@ -63,17 +64,18 @@ and kernel-side compat timers.
 | `services/inputd/src/service_loop.rs:84` | sleep | backoff |
 | `services/loaderd/src/snapshot_client.rs:136` | const | backoff |
 | `services/netd/src/main.rs:120` | literal | backoff |
-| `services/netd/src/main.rs:217` | literal | hardware |
-| `services/netd/src/main.rs:222` | literal | backoff |
+| `services/netd/src/main.rs:211` | literal | hardware |
+| `services/netd/src/main.rs:216` | literal | backoff |
 | `services/netd/src/provider_accounting.rs:30` | literal | backoff |
 | `services/netd/src/provider_accounting.rs:32` | literal | backoff |
 | `services/netd/src/service_loop.rs:51` | sleep | heartbeat |
-| `services/netd/src/service_loop.rs:347` | sleep | backoff |
+| `services/netd/src/service_loop.rs:233` | literal | pace |
+| `services/netd/src/service_loop.rs:428` | sleep | backoff |
 | `services/pagerd/src/main.rs:438` | const | pace |
 | `services/pagerd/src/main.rs:442` | const | heartbeat |
 | `services/pagerd/src/main.rs:578` | sleep | backoff |
 | `services/pagerd/src/main.rs:659` | sleep | backoff |
-| `services/pagerd/src/main.rs:774` | sleep | backoff |
+| `services/pagerd/src/main.rs:784` | sleep | backoff |
 | `services/procd/src/main.rs:156` | sleep | backoff |
 | `services/rootd/src/main.rs:142` | const | expiry |
 | `services/rootd/src/main.rs:147` | const | pace |
@@ -102,10 +104,9 @@ and kernel-side compat timers.
 | `services/runtimed/src/main.rs:590` | literal | pace |
 | `services/runtimed/src/session.rs:788` | const | expiry |
 | `services/runtimed/src/spawn.rs:266` | literal | backoff |
-| `services/runtimed/src/spawn.rs:948` | literal | backoff |
+| `services/runtimed/src/spawn.rs:956` | literal | backoff |
 | `services/runtimed/src/volume_ready.rs:29` | const | backoff |
 | `services/runtimed/src/volume_ready.rs:31` | const | backoff |
-| `services/runtimed/src/volume_ready.rs:159` | sleep | backoff |
 | `services/sessiond/src/main.rs:17` | literal | park |
 | `services/sessiond/src/main.rs:183` | sleep | backoff |
 | `services/sessiond/src/main.rs:254` | sleep | backoff |
@@ -122,6 +123,10 @@ and kernel-side compat timers.
 | `services/uiserver/src/app/bootstrap.rs:176` | sleep | backoff |
 | `services/uiserver/src/app/launch.rs:64` | literal | backoff |
 | `services/uiserver/src/app/launch.rs:97` | sleep | backoff |
+| `services/uiserver/src/app/launch.rs:134` | literal | expiry |
+| `services/uiserver/src/app/launch.rs:136` | literal | park |
+| `services/uiserver/src/app/launch.rs:138` | const | expiry |
+| `services/uiserver/src/app/launch.rs:238` | sleep | backoff |
 | `services/uiserver/src/app/runtime.rs:342` | sleep | backoff |
 | `services/uiserver/src/app/runtime.rs:359` | sleep | backoff |
 | `services/uiserver/src/gpu_runtime.rs:84` | literal | expiry |

@@ -1,14 +1,12 @@
 //! Serialized rerun protocol and pending-slot counters shared by netd's deferred waiters.
 //!
 //! - **Owner:** `local_poll` runs the passes; `blocking` reserves and releases the counters.
-//! - **Boundary:** the flags and counters are caller-owned atomics, so the protocol
-//!   runs unmodified under the Kani/loom/shuttle ring-proof lane (`formal/ring-proofs.tsv`).
-//! - **Lifecycle:** a request flag is set before every call; one runner at a time
-//!   consumes it and repeats the pass until no request is outstanding.
-//! - **Concurrency:** the request/running pair is a store-buffering (Dekker) shape:
-//!   the requester stores `requested` then reads `running`; the runner stores
-//!   `running = false` then reads `requested`. Acquire/Release alone lets both
-//!   read the stale value, so every one of those four accesses is SeqCst.
+//! - **Boundary:** the latch and counters are caller-owned atomics and run
+//!   under the Kani/loom/shuttle ring-proof lane (`formal/ring-proofs.tsv`).
+//! - **Lifecycle:** a caller either claims an idle latch or posts a rerun for
+//!   the current owner. The owner releases only if no rerun is pending.
+//! - **Concurrency:** election, rerun and release use one atomic word. No
+//!   store/load cross-check between separate flags or global SC is needed.
 //! - **Failure:** a refused reservation changes nothing; a release past zero is a
 //!   defect caught by `debug_assert!` and never wraps.
 //! - **Forbidden:** a pass concurrent with itself, a returned call whose request no
@@ -16,37 +14,47 @@
 //! - **Evidence:** `lane_r3` proofs `r3-pass-*` and `r3-pending-*` in
 //!   `formal/ring-proofs.d/r3.tsv`, plus `hardening_tests`.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Runs `pass` at least once after every call, never concurrently with itself.
-pub(crate) fn run_serialized_passes(requested: &AtomicBool, running: &AtomicBool, mut pass: impl FnMut()) {
-    // ORDERING: SeqCst. The request flag publishes "state changed before this
-    // call", and the CAS below is this caller's read of `running`; together with
-    // the runner's `running` store and `requested` re-check they form a
-    // store-buffering pair that needs the single total order (Acquire/Release
-    // lets both sides miss each other and strand the request).
-    requested.store(true, Ordering::SeqCst);
-    loop {
-        // ORDERING: SeqCst on success and failure: see the store above.
-        if running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
+const RUNNING: usize = 1;
+const RERUN: usize = 2;
+
+pub(crate) struct SerializedPass(AtomicUsize);
+
+impl SerializedPass {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Runs a pass after each publication, but never overlaps two passes.
+    pub(crate) fn run(&self, mut pass: impl FnMut()) {
+        let mut word = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = if word == 0 { RUNNING } else { RUNNING | RERUN };
+            // ORDERING: the RMW releases the caller's state publication and
+            // acquires the prior owner's release on a successful election.
+            match self.0.compare_exchange(word, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) if word == 0 => break,
+                Ok(_) => return,
+                Err(current) => word = current,
+            }
         }
-        // ORDERING: AcqRel consumes the requester's store and orders the pass after it.
-        while requested.swap(false, Ordering::AcqRel) {
+        loop {
             pass();
+            // ORDERING: release only RUNNING. A racing request either writes
+            // RERUN into this ownership (CAS fails) or elects a new owner.
+            if self.0.compare_exchange(RUNNING, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return;
+            }
+            // ORDERING: acquire every published rerun before evaluating the
+            // next pass. A request after this RMW remains pending for later.
+            self.0.fetch_and(RUNNING, Ordering::AcqRel);
         }
-        // ORDERING: SeqCst: the store half of the runner's store-buffering pair.
-        running.store(false, Ordering::SeqCst);
-        // A request that raced with the release above found the pass running
-        // and returned; take it over rather than strand it.
-        // ORDERING: SeqCst: the load half of the pair; it must not read a value
-        // older than a requester whose CAS saw `running == true`.
-        if !requested.load(Ordering::SeqCst) {
-            return;
-        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
     }
 }
 

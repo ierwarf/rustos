@@ -373,6 +373,12 @@ pub extern "x86-interrupt" fn tlb_shootdown_interrupt_handler(_stack_frame: Inte
     crate::arch::tlb_shootdown::on_interrupt();
 }
 
+pub extern "x86-interrupt" fn timer_kick_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    let _irq_context = nucleus_core::util::lockdep::enter_irq_context();
+    crate::arch::timer::on_kick_interrupt();
+    crate::arch::msi::local_apic_eoi();
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

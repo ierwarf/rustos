@@ -80,7 +80,8 @@ fn public_ipc_calls_share_the_finite_service_deadline() {
 }
 
 #[test]
-fn netd_wire_deadline_maps_to_the_same_monotonic_reply_tick() {
+fn netd_wire_deadline_is_the_same_monotonic_reply_instant() {
+    let at = Deadline::at_monotonic_nanos;
     let request = NetdIpcRequest {
         version: NETD_IPC_ABI_VERSION,
         deadline_ns: 19_999_999_999,
@@ -88,43 +89,33 @@ fn netd_wire_deadline_maps_to_the_same_monotonic_reply_tick() {
     };
     let request_bytes = as_bytes(&request);
 
+    // The wire instant is the clocksource reading itself: no tick rounding.
     assert_eq!(
-        netd_deadline_tick_from_request(request_bytes, 1_000),
-        Some(19_999)
-    );
-    assert_eq!(
-        netd_deadline_tick_from_request(request_bytes, 2_000),
-        Some(39_999)
+        netd_deadline_from_request(request_bytes),
+        Some(at(19_999_999_999))
     );
     // A caller-controlled wire end is an upper bound on the kernel's
     // existing service class, never authority to widen it.
-    assert_eq!(bounded_netd_reply_deadline_tick(7, request_bytes, 1_000), 7);
+    assert_eq!(bounded_netd_reply_deadline(at(7), request_bytes), at(7));
     assert_eq!(
-        bounded_netd_reply_deadline_tick(30_000, request_bytes, 1_000),
-        19_999
+        bounded_netd_reply_deadline(at(30_000_000_000), request_bytes),
+        at(19_999_999_999)
     );
 
     let zero = NetdIpcRequest::default();
-    assert_eq!(
-        netd_deadline_tick_from_request(as_bytes(&zero), 1_000),
-        None
-    );
-    assert_eq!(
-        bounded_netd_reply_deadline_tick(7, as_bytes(&zero), 1_000),
-        7
-    );
+    assert_eq!(netd_deadline_from_request(as_bytes(&zero)), None);
+    assert_eq!(bounded_netd_reply_deadline(at(7), as_bytes(&zero)), at(7));
     let v6 = NetdIpcRequest {
         version: NETD_IPC_ABI_VERSION - 1,
         ..request
     };
-    assert_eq!(bounded_netd_reply_deadline_tick(7, as_bytes(&v6), 1_000), 7);
+    assert_eq!(bounded_netd_reply_deadline(at(7), as_bytes(&v6)), at(7));
     assert_eq!(
-        bounded_netd_reply_deadline_tick(
-            7,
+        bounded_netd_reply_deadline(
+            at(7),
             &request_bytes[..core::mem::offset_of!(NetdIpcRequest, deadline_ns)],
-            1_000,
         ),
-        7
+        at(7)
     );
 }
 
@@ -261,7 +252,7 @@ fn service_endpoint_wait_budget_encloses_grant_race_retries() {
         .0;
     let loop_body = wait.split_once("    loop {").expect("wait retry loop").1;
     let deadline = loop_body
-        .find("if crate::arch::rtc::ticks() >= deadline_tick")
+        .find("if deadline_at.reached()")
         .expect("deadline on each retry");
     let grant = loop_body
         .find("grant_current_process_service_call(")
@@ -430,7 +421,7 @@ fn generic_service_call_tries_the_rendezvous_before_the_queued_transport() {
         .nth(1)
         .and_then(|rest| rest.split("pub(super) fn call_service_endpoint_with_received_entries(").next())
         .expect("generic call body");
-    let deadline = body.find("service_reply_deadline_tick_for_service").expect("deadline");
+    let deadline = body.find("service_reply_deadline_for_service").expect("deadline");
     let fast = body.find("try_service_rendezvous_call(").expect("rendezvous attempt");
     let queued = body.find("enqueue_call_and_wake(endpoint, request)").expect("queued fallback");
     assert!(deadline < fast && fast < queued);
@@ -456,7 +447,7 @@ fn detachable_calls_never_attempt_the_rendezvous_and_receive_thread_calls_still_
     assert!(!ReplyAuthority::Detachable.admits_rendezvous());
     let endpoint = KernelEndpointHandle::from_raw(1);
     assert_eq!(
-        try_service_rendezvous_call(ReplyAuthority::Detachable, endpoint, &[1_u8; 64], 0, 5_000),
+        try_service_rendezvous_call(ReplyAuthority::Detachable, endpoint, &[1_u8; 64], Deadline::at_monotonic_nanos(0), 5_000),
         Ok(None)
     );
     // The authority gate precedes every other admission check, and a

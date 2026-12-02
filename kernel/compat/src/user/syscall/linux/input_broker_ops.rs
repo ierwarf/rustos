@@ -196,11 +196,6 @@ fn admission_epoch_moved(snapshot: u64, current: u64) -> bool {
     snapshot != current
 }
 
-fn admission_deadline_tick(timeout_ns: u64) -> u64 {
-    let ticks_per_second = crate::arch::rtc::ticks_per_second().max(1);
-    let ticks = (u128::from(timeout_ns) * u128::from(ticks_per_second)).div_ceil(1_000_000_000);
-    crate::arch::rtc::ticks().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX).max(1))
-}
 
 /// Sleep the inputd-owned ingestion worker until either a decoded ingress
 /// record or a raw DVM ring record is available. The MSI-X leaf only wakes the
@@ -220,7 +215,7 @@ pub(super) fn syscall_linux_rustos_input_wait_broker(admission_timeout_ns: u64) 
     if admission_timeout_ns == 0 || admission_timeout_ns > INPUT_ADMISSION_TIMEOUT_MAX_NS {
         return linux_errno(LINUX_EINVAL);
     }
-    let admission_deadline = admission_deadline_tick(admission_timeout_ns);
+    let admission_deadline = crate::arch::rtc::Deadline::after_nanos(admission_timeout_ns);
 
     loop {
         // Snapshot BEFORE inspecting any admission state.
@@ -259,7 +254,7 @@ pub(super) fn syscall_linux_rustos_input_wait_broker(admission_timeout_ns: u64) 
             if slot_held {
                 kernel_io_manager::api::input::transport::disarm_inputd_ingestion_waiter(task_id);
             }
-            if crate::arch::rtc::ticks() >= admission_deadline {
+            if admission_deadline.reached() {
                 let _ = multitask::cancel_block_current_task();
                 return linux_errno(LINUX_ETIMEDOUT);
             }
@@ -281,7 +276,7 @@ pub(super) fn syscall_linux_rustos_input_wait_broker(admission_timeout_ns: u64) 
                 let _ = multitask::cancel_block_current_task();
                 continue;
             }
-            if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, admission_deadline) {
+            if !crate::arch::rtc::arm_sleep_waiter_until(task_id, admission_deadline) {
                 kernel_io_manager::api::input::transport::disarm_input_waiter(task_id);
                 let _ = multitask::cancel_block_current_task();
                 return linux_errno(LINUX_EBUSY);
@@ -302,13 +297,8 @@ pub(super) fn syscall_linux_rustos_input_wait_broker(admission_timeout_ns: u64) 
             let _ = multitask::cancel_block_current_task();
             continue;
         }
-        let ticks_per_second = crate::arch::rtc::ticks_per_second().max(1);
-        let watchdog_ticks = INPUT_INGESTION_WATCHDOG_MS
-            .saturating_mul(ticks_per_second)
-            .div_ceil(1000)
-            .max(1);
-        let watchdog_deadline = crate::arch::rtc::ticks().saturating_add(watchdog_ticks);
-        if !crate::arch::rtc::arm_sleep_waiter_until_tick(task_id, watchdog_deadline) {
+        let watchdog_deadline = crate::arch::rtc::Deadline::after_millis(INPUT_INGESTION_WATCHDOG_MS);
+        if !crate::arch::rtc::arm_sleep_waiter_until(task_id, watchdog_deadline) {
             kernel_io_manager::api::input::transport::disarm_inputd_ingestion_waiter(task_id);
             let _ = multitask::cancel_block_current_task();
             return linux_errno(LINUX_EBUSY);

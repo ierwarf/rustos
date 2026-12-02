@@ -3,9 +3,9 @@ use x86_64::instructions::interrupts;
 use kernel_hal::api::cpu;
 
 use super::{
-    allocate_task_id, cancel_process_spawn, checked_thread_pit_divisor, initial_task_rflags,
+    allocate_task_id, cancel_process_spawn, checked_thread_weight_code, initial_task_rflags,
     kernel_task_entry_trampoline_addr, SchedulingContextAdmission, SpawnReservation,
-    SpawnTaskError, UserTaskBootstrap, MAIN_THREAD_SLICE_MICROS, NEXT_TASK_ID,
+    SpawnTaskError, UserTaskBootstrap, MAIN_THREAD_WEIGHT_MICROS, NEXT_TASK_ID,
 };
 use crate::memory::paging::ProcessAddressSpace;
 use crate::user::process_state::UserProcessState;
@@ -77,7 +77,7 @@ fn spawn_user_process_inner(
     scheduling_context: Option<SchedulingContextAdmission>,
     spawn_reservation: SpawnReservation,
 ) -> Result<u64, SpawnTaskError> {
-    let (id, pit_divisor) =
+    let (id, weight_code) =
         match prepare_user_spawn(weight_micros, process_spawn_faulted(), allocate_task_id) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -93,7 +93,7 @@ fn spawn_user_process_inner(
         super::scheduler::root_creation::Input::AddressSpace(address_space),
         bootstrap,
         parent_process_id,
-        pit_divisor,
+        weight_code,
         user_cs,
         user_ss,
         rflags,
@@ -150,9 +150,9 @@ fn prepare_user_spawn(
 ) -> Result<(u64, u16), SpawnTaskError> {
     // Validate the request before consuming a non-reusable task identity.  An
     // invalid userspace weight must be a side-effect-free admission failure.
-    let pit_divisor = checked_thread_pit_divisor(weight_micros)?;
+    let weight_code = checked_thread_weight_code(weight_micros)?;
     let id = allocate_task_id_after_fault_gate(faulted, allocate)?;
-    Ok((id, pit_divisor))
+    Ok((id, weight_code))
 }
 
 /// Publish one already-reserved process birth after its fallible address-space
@@ -184,7 +184,7 @@ pub fn spawn_user_process_vfork_suspended_with_parent_reservation(
     weight_micros: u64,
     reservation: SpawnReservation,
 ) -> Result<u64, SpawnTaskError> {
-    let (id, pit_divisor) =
+    let (id, weight_code) =
         match prepare_user_spawn(weight_micros, process_spawn_faulted(), allocate_task_id) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -221,7 +221,7 @@ pub fn spawn_user_process_vfork_suspended_with_parent_reservation(
         },
         bootstrap,
         Some(parent_process_id),
-        pit_divisor,
+        weight_code,
         user_cs,
         user_ss,
         rflags,
@@ -245,7 +245,7 @@ fn spawn_user_process_state_inner(
     start_suspended: bool,
     spawn_reservation: SpawnReservation,
 ) -> Result<u64, SpawnTaskError> {
-    let (id, pit_divisor) =
+    let (id, weight_code) =
         match prepare_user_spawn(weight_micros, process_spawn_faulted(), allocate_task_id) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -261,7 +261,7 @@ fn spawn_user_process_state_inner(
         super::scheduler::root_creation::Input::State(process_state),
         bootstrap,
         parent_process_id,
-        pit_divisor,
+        weight_code,
         user_cs,
         user_ss,
         rflags,
@@ -347,7 +347,8 @@ pub fn start(entry: fn(u64)) -> ! {
         let mut image = super::scheduler::bootstrap::Bootstrap::begin();
         NEXT_TASK_ID.store(1, core::sync::atomic::Ordering::Relaxed);
         image.reset_root(
-            crate::arch::pit::divisor_from_micros(MAIN_THREAD_SLICE_MICROS),
+            super::scheduler::weight_code_from_micros(MAIN_THREAD_WEIGHT_MICROS)
+                .expect("main thread weight satisfies the weight code"),
             entry,
             crate::arch::gdt::kernel_code_selector().0 as u64,
             crate::arch::gdt::kernel_data_selector().0 as u64,
@@ -360,11 +361,14 @@ pub fn start(entry: fn(u64)) -> ! {
         }
         image.prepare_and_publish()
     });
-    crate::arch::pit::start_micros(0, MAIN_THREAD_SLICE_MICROS);
+    assert!(
+        interrupts::without_interrupts(crate::arch::timer::init_current_cpu),
+        "BSP clockevent unavailable"
+    );
     crate::debug::info!(
         sched,
-        "scheduler initialized slice_micros={}",
-        MAIN_THREAD_SLICE_MICROS
+        "scheduler initialized quantum_nanos={}",
+        crate::arch::timer::QUANTUM_NANOS
     );
     unsafe {
         kernel_hal::api::restore_kernel_saved_context(

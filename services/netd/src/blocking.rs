@@ -21,8 +21,7 @@ pub(super) fn per_client_limit(pool_limit: usize) -> usize {
 impl BlockingRequestQueue {
     pub(super) fn new() -> Self {
         Self {
-            requests: Mutex::new(VecDeque::new()),
-            available: Condvar::new(),
+            requests: worker_queue::WorkerQueue::new(),
             clients: ClientSlots::new(),
         }
     }
@@ -65,13 +64,9 @@ impl ClientSlots {
     }
 }
 
-pub(super) fn blocking_retry_backoff(attempt: usize) -> Duration {
-    BLOCKING_RETRY_BACKOFF
-        * (1_u32
-            << u32::try_from(attempt)
-                .unwrap_or(u32::MAX)
-                .min(BLOCKING_RETRY_MAX_DOUBLINGS))
-}
+/// A blocked request waits for a state-epoch change with no service-local cap:
+/// `capped_request_wait` still bounds the wait by the caller's absolute end.
+pub(super) const WAIT_FOR_STATE_CHANGE: Duration = Duration::MAX;
 
 pub(super) fn blocking_provider_started() {
     #[cfg(test)]
@@ -170,7 +165,6 @@ pub(super) fn enqueue_lifecycle_request(
 
 pub(super) fn start_blocking_workers() {
     start_lifecycle_workers();
-    let queue = blocking_request_queue();
     let mut last_error = None;
     for index in 0..BLOCKING_WORKER_COUNT {
         match thread::Builder::new()
@@ -187,8 +181,7 @@ pub(super) fn start_blocking_workers() {
         }
     }
     // ORDERING: worker-spawn increments produce pool availability; this
-    // startup-status consumer acquires the count before deciding whether to
-    // publish the queue's initial wake-up.
+    // startup-status consumer acquires the count before reporting admission.
     let active = ACTIVE_BLOCKING_WORKERS.load(Ordering::Acquire);
     if active == 0 {
         debug_line(&format!(
@@ -197,14 +190,11 @@ pub(super) fn start_blocking_workers() {
                 .as_ref()
                 .map_or_else(|| "unknown".to_owned(), ToString::to_string)
         ));
-    } else {
-        if let Some(error) = last_error {
-            debug_line(&format!(
-                "netd: blocking worker pool partially admitted active={} requested={} error={error}",
-                active, BLOCKING_WORKER_COUNT,
-            ));
-        }
-        queue.available.notify_all();
+    } else if let Some(error) = last_error {
+        debug_line(&format!(
+            "netd: blocking worker pool partially admitted active={} requested={} error={error}",
+            active, BLOCKING_WORKER_COUNT,
+        ));
     }
 }
 
@@ -267,20 +257,11 @@ pub(super) fn enqueue_to_pool(
         queue.clients.release(pid);
         return Err(libc::EAGAIN);
     }
-    let Ok(mut requests) = queue.requests.lock() else {
-        // ORDERING: failed queue insertion produces no request; later
-        // admission consumes this released slot, so the rollback must publish
-        // the decrement before another bounded reservation succeeds.
-        pending_counter.fetch_sub(1, Ordering::AcqRel);
+    if queue.requests.push(BlockingRequest { request: Box::new(request), reply_cap }).is_err() {
+        release_pending_slot(pending_counter);
         queue.clients.release(pid);
         return Err(libc::EAGAIN);
-    };
-    requests.push_back(BlockingRequest {
-        request: Box::new(request),
-        reply_cap,
-    });
-    drop(requests);
-    queue.available.notify_one();
+    }
     Ok(())
 }
 
@@ -293,15 +274,7 @@ pub(super) fn worker_loop(
     pending_counter: &AtomicUsize,
 ) -> ! {
     loop {
-        let job = {
-            let mut requests = queue.requests.lock().unwrap();
-            while requests.is_empty() {
-                requests = queue.available.wait(requests).unwrap();
-            }
-            requests
-                .pop_front()
-                .expect("blocking request queue was nonempty")
-        };
+        let job = queue.requests.pop();
         let mut response = NetdIpcResponse {
             version: NETD_IPC_ABI_VERSION,
             op: job.request.op,
@@ -352,21 +325,23 @@ pub(super) fn run_blocking_request_at(
     if request.op == SYSCALL_OFFLOAD_OP_LINUX_CONNECT {
         let mut epoch = state_waiter_epoch();
         let mut status = handle_inet_connect(request);
-        let mut attempt = 0_usize;
         while status == libc::EINPROGRESS {
-            if let Err(errno) =
-                wait_state_within_request_deadline(epoch, request, blocking_retry_backoff(attempt))
-            {
+            if let Err(errno) = wait_state_within_request_deadline(epoch, request, WAIT_FOR_STATE_CHANGE) {
                 return errno;
             }
-            attempt = attempt.saturating_add(1);
             epoch = state_waiter_epoch();
             status = poll_inet_connect(request);
         }
         return status;
     }
 
-    for attempt in 0..INET_IO_POLL_BUDGET {
+    // Retry only when the state epoch moves (a readiness change, or ingress
+    // that may have added bytes to a socket that was already readable) or the
+    // caller's own deadline ends the wait. No retry cadence exists: each
+    // iteration is caused by an event, so a flood of events is bounded by the
+    // work it carries, not by an attempt count that would hand a blocking
+    // caller a spurious EAGAIN.
+    loop {
         if let Err(errno) = request_deadline_remaining_ns(request) {
             return errno;
         }
@@ -375,11 +350,8 @@ pub(super) fn run_blocking_request_at(
         if status != libc::EAGAIN {
             return status;
         }
-        if let Err(errno) =
-            wait_state_within_request_deadline(epoch, request, blocking_retry_backoff(attempt))
-        {
+        if let Err(errno) = wait_state_within_request_deadline(epoch, request, WAIT_FOR_STATE_CHANGE) {
             return errno;
         }
     }
-    libc::EAGAIN
 }

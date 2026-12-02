@@ -58,6 +58,10 @@ const MILESTONE_CAPACITY: usize = 128;
 const REQUIRED_MILESTONE_OUTPUT_ATTEMPTS: usize = 8;
 #[cfg(rustos_debug_print_enabled)]
 const DEFERRED_DRAIN_RECORDS: usize = 8;
+// The preemptible worker can drain four batches per dispatch without raising
+// the boot/terminal synchronous drain budget or growing its stack buffer.
+#[cfg(rustos_debug_print_enabled)]
+const BACKGROUND_DRAIN_RECORDS: usize = 32;
 // An oversize line is discarded whole, rather than becoming partial evidence.
 #[cfg(rustos_debug_print_enabled)]
 const SERIALIZED_DEBUGCON_LINE_CAPACITY: usize = deferred::DEFERRED_LINE_BYTES;
@@ -349,11 +353,9 @@ fn print_bytes_unlocked(bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        // KVM treats each `outb` as a VMExit, so a per-byte loop turns a
-        // 1KB log line into ~1000 VMExits. `rep outsb` lets the CPU push the
-        // entire run with a single instruction; KVM still amortizes the I/O
-        // emulation but the host-side overhead drops by 3-5×, removing the
-        // visible 700-byte stall that was producing per-second stutter.
+        // Avoid a guest-side instruction loop. QEMU's isa-debugcon still
+        // forwards characters individually; a guest batch does not turn the
+        // chardev's byte stream into one bulk host write.
         // SAFETY: `rsi`/`rcx` describe a live byte slice, DF is clear under the
         // SysV ABI, and port 0xE9 is the debug console.
         unsafe {
@@ -778,7 +780,7 @@ fn try_emit_synchronously(attempts: usize, terminal: bool, emit: impl FnOnce()) 
                 if deferred_output_active() {
                     return false;
                 }
-                drain_deferred_records(print_bytes_unlocked);
+                drain_deferred_records(DEFERRED_DRAIN_RECORDS, print_bytes_unlocked);
             }
             emit();
             return true;
@@ -791,8 +793,8 @@ fn try_emit_synchronously(attempts: usize, terminal: bool, emit: impl FnOnce()) 
 /// Only the sink owner renders milestone output sequences. Producers carry
 /// the original timestamp and identity but never number rendered records.
 #[cfg(rustos_debug_print_enabled)]
-fn drain_deferred_records(mut emit: impl FnMut(&[u8])) -> usize {
-    deferred::drain(DEFERRED_DRAIN_RECORDS, |record| match record {
+fn drain_deferred_records(limit: usize, mut emit: impl FnMut(&[u8])) -> usize {
+    deferred::drain(limit, |record| match record {
         deferred::ReadyRecord::Line(bytes) => emit(bytes),
         deferred::ReadyRecord::Milestone(parked) => {
             let line = render_milestone_debugcon_line(
@@ -843,7 +845,7 @@ impl DebugconConsumer {
                 let _ = batch.try_append(b"debugcon: background writer active\n");
                 self.announced = true;
             }
-            let drained = drain_deferred_records(|bytes| {
+            let drained = drain_deferred_records(BACKGROUND_DRAIN_RECORDS, |bytes| {
                 if batch.try_append(bytes).is_err() {
                     print_bytes_unlocked(batch.bytes());
                     batch.len = 0;

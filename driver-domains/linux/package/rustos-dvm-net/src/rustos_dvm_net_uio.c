@@ -2,7 +2,7 @@
 /*
  * Fixed RustOS network-DVM ivshmem adapter.
  *
- * The adapter admits the fixed RSDVMNT1 WB aperture. In MSI-X mode UIO
+ * The adapter admits the fixed RSDVMNT2 WB aperture. In MSI-X mode UIO
  * exposes interrupt counts and a fixed peer-0/vector-0 kick, not BAR0.
  */
 
@@ -23,7 +23,7 @@
 #define RUSTOS_IVSHMEM_DOORBELL_OFFSET 12U
 #define RUSTOS_DVM_NET_UIO_NAME "rustos-dvm-net"
 
-#define RUSTOS_DVM_NET_VERSION 1U
+#define RUSTOS_DVM_NET_VERSION 2U
 #define RUSTOS_DVM_NET_HEADER_BYTES 4096U
 #define RUSTOS_DVM_NET_RECORD_BYTES 64U
 #define RUSTOS_DVM_NET_SLOT_COUNT 64U
@@ -42,7 +42,7 @@ static_assert((RUSTOS_DVM_NET_APERTURE_BYTES &
 	      (RUSTOS_DVM_NET_APERTURE_BYTES - 1ULL)) == 0ULL);
 
 static const u8 rustos_dvm_net_magic[8] = {
-	'R', 'S', 'D', 'V', 'M', 'N', 'T', '1'
+	'R', 'S', 'D', 'V', 'M', 'N', 'T', '2'
 };
 
 struct rustos_dvm_net_uio {
