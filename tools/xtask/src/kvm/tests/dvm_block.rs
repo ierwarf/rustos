@@ -247,7 +247,7 @@ pub(super) fn dvm_block_recovery_readiness_tracks_the_exact_successor_generation
 
 #[test]
 pub(super) fn dvm_writable_block_header_omits_read_only_and_sets_flush_fua() {
-    use driver_domain_protocol::DVM_BLOCK_FEATURE_FUA;
+    use driver_domain_protocol::{DVM_BLOCK_FEATURE_FUA, DVM_BLOCK_FEATURE_WRITEBACK};
 
     let header = super::super::dvm_writable_block_header(1, 8192, 512, 4096, 0);
     assert_eq!(header.generation, 1);
@@ -260,8 +260,8 @@ pub(super) fn dvm_writable_block_header_omits_read_only_and_sets_flush_fua() {
         0
     );
     assert_eq!(
-        header.features & (DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA),
-        DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA
+        header.features & (DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA | DVM_BLOCK_FEATURE_WRITEBACK),
+        DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA | DVM_BLOCK_FEATURE_WRITEBACK
     );
     assert!(header.with_epoch_signature([1; 64]).is_valid());
 }
@@ -269,7 +269,8 @@ pub(super) fn dvm_writable_block_header_omits_read_only_and_sets_flush_fua() {
 #[test]
 pub(super) fn create_writable_dvm_block_aperture_signs_512_writable_header() {
     use driver_domain_protocol::{
-        DVM_BLOCK_FEATURE_FUA, DVM_BLOCK_HEADER_RECORD_BYTES, DvmBlockHeader,
+        DVM_BLOCK_FEATURE_FUA, DVM_BLOCK_FEATURE_WRITEBACK, DVM_BLOCK_HEADER_RECORD_BYTES,
+        DvmBlockHeader,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -301,7 +302,7 @@ pub(super) fn create_writable_dvm_block_aperture_signs_512_writable_header() {
     assert_eq!(header.physical_block_size, 512);
     assert_eq!(header.flags & DVM_BLOCK_FLAG_READ_ONLY, 0);
     assert_eq!(
-        header.features & (DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA),
-        DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA
+        header.features & (DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA | DVM_BLOCK_FEATURE_WRITEBACK),
+        DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA | DVM_BLOCK_FEATURE_WRITEBACK
     );
 }

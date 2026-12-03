@@ -56,6 +56,18 @@ pub(crate) fn next_executable_snapshot_request_id() -> Result<u64, i32> {
 /// namespace-only request never has to wait behind a bulk read.
 pub(crate) use vfsd::lru::LruIndex;
 
+pub(crate) struct ReadResolveEntry {
+    pub(crate) mount_id: u64,
+    pub(crate) path: String,
+    pub(crate) rel_path: String,
+    pub(crate) key: CacheKey,
+    pub(crate) parent_key: Option<CacheKey>,
+    pub(crate) caps: storage_core::fs::FsCapabilities,
+    pub(crate) is_immutable: bool,
+    pub(crate) volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    pub(crate) read_map_source: Option<alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>>,
+}
+
 pub(crate) struct VfsStorage {
     pub(crate) mounts: MountTable,
     /// Positive + negative metadata cache. `Ok(_)` is a resolved entry;
@@ -71,9 +83,10 @@ pub(crate) struct VfsStorage {
     pub(crate) file_bytes_cache: BTreeMap<CacheKey, Vec<u8>>,
     pub(crate) file_bytes_cache_lru: LruIndex<CacheKey>,
     pub(crate) file_bytes_cache_bytes: usize,
-    pub(crate) read_maps: BTreeMap<CacheKey, storage_core::file_io::FileReadMap>,
+    pub(crate) read_maps: BTreeMap<CacheKey, alloc::sync::Arc<storage_core::file_io::FileReadMap>>,
     pub(crate) read_maps_lru: LruIndex<CacheKey>,
     pub(crate) read_map_bytes: usize,
+    pub(crate) write_maps: BTreeMap<CacheKey, alloc::sync::Arc<storage_core::file_io::FileReadMap>>,
     /// Terminally sealed executable images owned by the current mount
     /// generation. Handle transfer duplicates the descriptor into loaderd;
     /// keeping one vfsd reference lets common interpreters/DLLs be reused
@@ -87,9 +100,18 @@ pub(crate) struct VfsStorage {
     pub(crate) mount_generation: u64,
     /// Exact storaged DVM block-provider generation that backs `mounts`.
     pub(crate) dvm_storage_epoch: u64,
+    pub(crate) dvm_cache_proof: Option<u64>,
     pub(crate) cache_generation: u64,
     /// Whether the boot-time memory filesystems are mounted.
     pub(crate) tmpfs_ready: bool,
+    pub(crate) read_resolve_cache: [Option<alloc::sync::Arc<ReadResolveEntry>>; 16],
+    pub(crate) read_resolve_next: usize,
+    pub(crate) last_read_map_key: Option<CacheKey>,
+    pub(crate) readahead_buf: Vec<u8>,
+    pub(crate) dirty_drain_buf: Vec<u8>,
+    /// `(volume, object) -> (mount_id, rel_path, key)` for draining Ring 0 dirty pages.
+    pub(crate) dirty_targets: BTreeMap<(u64, u64), (u64, String, CacheKey)>,
+    pub(crate) dirty_keys: BTreeMap<CacheKey, (u64, u64)>,
 }
 
 impl VfsStorage {
@@ -106,14 +128,23 @@ impl VfsStorage {
             read_maps: BTreeMap::new(),
             read_maps_lru: LruIndex::new(),
             read_map_bytes: 0,
+            write_maps: BTreeMap::new(),
             executable_snapshot_cache: BTreeMap::new(),
             executable_snapshot_cache_bytes: 0,
             executable_snapshot_cache_seq: 0,
             open_nodes: BTreeMap::new(),
             mount_generation: 1,
             dvm_storage_epoch: 0,
+            dvm_cache_proof: None,
             cache_generation: 1,
             tmpfs_ready: false,
+            read_resolve_cache: [const { None }; 16],
+            read_resolve_next: 0,
+            last_read_map_key: None,
+            readahead_buf: Vec::new(),
+            dirty_drain_buf: Vec::new(),
+            dirty_targets: BTreeMap::new(),
+            dirty_keys: BTreeMap::new(),
         }
     }
 }

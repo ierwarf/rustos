@@ -2,7 +2,7 @@ use super::session_accounting::SessionLedger;
 use super::provider_billing::ProviderBilling;
 use super::service_health::HealthBook;
 use super::service_updates::UpdateBook;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use rustos_user_abi::syscall::{
     ServiceCheckpointRecordWire, SERVICE_CHECKPOINT_ABI_VERSION, SERVICE_CHECKPOINT_FLAG_TOMBSTONE,
@@ -31,9 +31,11 @@ struct StoredRecord {
 pub(crate) struct ServiceCheckpointStore {
     records: Vec<StoredRecord>,
     /// Index from `(service_id, key_hi, key_lo)` to index in `records`.
-    /// Maintained on every insert and remapped in place on compaction so `find`,
-    /// `find_key`, and `descendant_mask` avoid O(n) linear scans.
+    /// Maintained on insert and remapped in place on compaction.
     key_index: BTreeMap<(u64, u64, u64), usize>,
+    /// `(service, parent, child)` edges, indexed independently of the scan
+    /// order. A leaf tombstone needs only a single empty range lookup.
+    child_index: BTreeSet<(u64, (u64, u64), (u64, u64))>,
     /// Per-service record counts, matching `records.iter().filter(|r| r.service_id == id).count()`.
     service_counts: BTreeMap<u64, usize>,
     /// Supervisor control state: session accounts are independent of the
@@ -69,7 +71,7 @@ pub(crate) struct BatchFailure {
 
 pub(crate) struct MutatePlan {
     existing_index: Option<usize>,
-    descendants: Option<Vec<bool>>,
+    descendants: Vec<usize>,
     duplicate: bool,
 }
 
@@ -81,6 +83,7 @@ impl ServiceCheckpointStore {
         Self {
             records: Vec::new(),
             key_index: BTreeMap::new(),
+            child_index: BTreeSet::new(),
             service_counts: BTreeMap::new(),
             sessions: SessionLedger::new(),
             providers: ProviderBilling::new(),
@@ -216,23 +219,23 @@ impl ServiceCheckpointStore {
                 });
                 self.key_index
                     .insert((service_id, incoming.key_hi, incoming.key_lo), new_index);
+                let parent = (incoming.parent_hi, incoming.parent_lo);
+                if parent != (0, 0) {
+                    self.child_index.insert((service_id, parent, (incoming.key_hi, incoming.key_lo)));
+                }
                 *self.service_counts.entry(service_id).or_insert(0) += 1;
             }
         }
 
-        if let Some(descendants) = descendants {
-            for (index, selected) in descendants.into_iter().enumerate() {
-                if selected
-                    && self.records[index].wire.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0
-                {
-                    let child = &mut self.records[index].wire;
-                    child.flags = SERVICE_CHECKPOINT_FLAG_TOMBSTONE;
-                    child.value_len = 0;
-                    child.value.fill(0);
-                    child.operation_hi = incoming.operation_hi;
-                    child.operation_lo = incoming.operation_lo;
-                    child.revision += 1;
-                }
+        for index in descendants {
+            let child = &mut self.records[index].wire;
+            if child.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0 {
+                child.flags = SERVICE_CHECKPOINT_FLAG_TOMBSTONE;
+                child.value_len = 0;
+                child.value.fill(0);
+                child.operation_hi = incoming.operation_hi;
+                child.operation_lo = incoming.operation_lo;
+                child.revision += 1;
             }
         }
         Ok(false)
@@ -259,7 +262,7 @@ impl ServiceCheckpointStore {
                 && current.operation_lo == incoming.operation_lo
             {
                 return if current == incoming {
-                    Ok(MutatePlan { existing_index, descendants: None, duplicate: true })
+                    Ok(MutatePlan { existing_index, descendants: Vec::new(), duplicate: true })
                 } else {
                     Err(EPROTO)
                 };
@@ -298,26 +301,21 @@ impl ServiceCheckpointStore {
             }
         }
 
-        // A single fallible, parent-before-child pass computes a bounded
-        // descendant bitmap. Reuse that exact snapshot both for the revision
-        // preflight and for the final commit, never re-traverse the changed
-        // tree after publishing the parent tombstone.
+        // Plan and validate the affected subtree before publishing anything.
         let descendants = if incoming.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE != 0 {
-            let mask = self.descendant_mask(service_id, (incoming.key_hi, incoming.key_lo))?;
-            for (index, &selected) in mask.iter().enumerate() {
-                if selected
-                    && self.records[index].wire.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0
-                {
-                    self.records[index]
-                        .wire
-                        .revision
-                        .checked_add(1)
-                        .ok_or(ESTALE)?;
+            let indices = match existing_index {
+                Some(index) => self.collect_descendants(service_id, index)?,
+                None => Vec::new(), // An absent key cannot have children.
+            };
+            for &index in &indices {
+                let record = &self.records[index].wire;
+                if record.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0 {
+                    record.revision.checked_add(1).ok_or(ESTALE)?;
                 }
             }
-            Some(mask)
+            indices
         } else {
-            None
+            Vec::new()
         };
         Ok(MutatePlan { existing_index, descendants, duplicate: false })
     }
@@ -373,16 +371,18 @@ impl ServiceCheckpointStore {
         Ok(self.apply_compact(service_id, remove))
     }
 
-    fn apply_compact(&mut self, service_id: u64, remove: Option<Vec<bool>>) -> bool {
+    fn apply_compact(&mut self, service_id: u64, remove: Option<Vec<usize>>) -> bool {
         let Some(remove) = remove else {
             return true;
         };
         let key_index = &mut self.key_index;
+        let child_index = &mut self.child_index;
         let old_len = self.records.len();
         let mut cursor = 0;
         let mut retained = 0;
+        let mut remove = remove.into_iter().peekable();
         self.records.retain(|record| {
-            let keep = !remove[cursor];
+            let keep = remove.peek() != Some(&cursor);
             let key = (record.service_id, record.wire.key_hi, record.wire.key_lo);
             if keep {
                 if retained != cursor {
@@ -390,7 +390,12 @@ impl ServiceCheckpointStore {
                 }
                 retained += 1;
             } else {
+                remove.next();
                 key_index.remove(&key);
+                let parent = (record.wire.parent_hi, record.wire.parent_lo);
+                if parent != (0, 0) {
+                    child_index.remove(&(record.service_id, parent, (record.wire.key_hi, record.wire.key_lo)));
+                }
             }
             cursor += 1;
             keep
@@ -407,13 +412,13 @@ impl ServiceCheckpointStore {
     }
 
     /// Read-only validation of one compaction. `None` means the key is
-    /// already absent. The subtree is collected as a stable per-record bitmap
-    /// *before* any mutation, so an allocation failure consumes nothing.
+    /// already absent. Collect stable record indices *before* any mutation,
+    /// so an allocation failure consumes nothing.
     fn plan_compact(
         &self,
         service_id: u64,
         proof: ServiceCheckpointRecordWire,
-    ) -> Result<Option<Vec<bool>>, i32> {
+    ) -> Result<Option<Vec<usize>>, i32> {
         validate_wire(&proof)?;
         if proof.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0 {
             return Err(EINVAL);
@@ -424,13 +429,13 @@ impl ServiceCheckpointStore {
         if self.records[index].wire != proof {
             return Err(ESTALE);
         }
-        let mut remove = self.descendant_mask(service_id, (proof.key_hi, proof.key_lo))?;
-        for (i, selected) in remove.iter_mut().enumerate() {
-            *selected |= i == index;
-            if *selected && self.records[i].wire.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0 {
-                return Err(ESTALE);
-            }
+        let mut remove = self.collect_descendants(service_id, index)?;
+        if remove.iter().any(|&i| self.records[i].wire.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0) {
+            return Err(ESTALE);
         }
+        remove.try_reserve(1).map_err(|_| ENOMEM)?;
+        remove.push(index);
+        remove.sort_unstable();
         Ok(Some(remove))
     }
 
@@ -440,43 +445,31 @@ impl ServiceCheckpointStore {
         self.key_index.get(&(service_id, key_hi, key_lo)).copied()
     }
 
-    /// A bounded ancestry walk, without recursion or a kernel call. The caller
-    /// uses it only for slow checkpoint mutation and compaction, never for IPC
-    /// transport or scheduler hot paths.
-    /// Parent-before-child insertion is the index invariant. This one-pass
-    /// closure is bounded by service checkpoint count; unlike repeated
-    /// ancestry searches it cannot explode with pathological tree depth.
-    /// The bitmap is allocated before any state mutation and recycled by
-    /// the caller for either revocation or compaction.
-    fn descendant_mask(&self, service_id: u64, ancestor_key: (u64, u64)) -> Result<Vec<bool>, i32> {
+    /// Traverse just this subtree. Every key has one immutable parent and
+    /// parent indices precede child indices, so no visited map is needed.
+    fn collect_descendants(&self, service_id: u64, root: usize) -> Result<Vec<usize>, i32> {
         let mut descendants = Vec::new();
-        descendants
-            .try_reserve_exact(self.records.len())
-            .map_err(|_| ENOMEM)?;
-        for (index, record) in self.records.iter().enumerate() {
-            if record.service_id != service_id {
-                descendants.push(false);
-                continue;
-            }
-            let parent = (record.wire.parent_hi, record.wire.parent_lo);
-            let selected = if parent == (0, 0) {
-                false
-            } else if parent == ancestor_key {
-                true
-            } else {
-                let parent_index = self
-                    .key_index
-                    .get(&(service_id, parent.0, parent.1))
-                    .copied()
-                    .ok_or(ESTALE)?;
-                if parent_index >= index {
+        let mut parent = root;
+        let mut cursor = 0;
+        loop {
+            let wire = &self.records[parent].wire;
+            let key = (wire.key_hi, wire.key_lo);
+            let first = (service_id, key, (0, 0));
+            let last = (service_id, key, (u64::MAX, u64::MAX));
+            for &(_, _, (hi, lo)) in self.child_index.range(first..=last) {
+                let child = self.find_key(service_id, hi, lo).ok_or(EPROTO)?;
+                if child <= parent {
                     return Err(EPROTO);
                 }
-                descendants[parent_index]
+                descendants.try_reserve(1).map_err(|_| ENOMEM)?;
+                descendants.push(child);
+            }
+            let Some(&next) = descendants.get(cursor) else {
+                return Ok(descendants);
             };
-            descendants.push(selected);
+            parent = next;
+            cursor += 1;
         }
-        Ok(descendants)
     }
 
     fn find(

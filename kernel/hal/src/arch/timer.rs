@@ -19,11 +19,10 @@
 //!   rounded up to a multiple of an unrelated period.
 //! - **Evidence:** `per-cpu-clockevent-lifecycle`.
 //!
-//! The next edge of a CPU is the earlier of two independent instants: the end
-//! of its scheduler quantum (an absolute deadline measured from the previous
-//! quantum edge, never a grid) and, on the BSP only, the next instant the
-//! sleeper registry needs service. A registry-only edge therefore leaves the
-//! quantum untouched.
+//! The next edge is the earliest of the local quantum end, the BSP sleeper
+//! deadline (BSP only), and a coalesced local device-wake edge requested by
+//! kernel-ps. Neither a registry nor a device-wake edge resets the quantum
+//! unless the quantum has actually expired.
 
 use core::arch::x86_64::{__cpuid, _mm_mfence, _rdtsc};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +51,11 @@ const MIN_EDGE_NANOS: u64 = 50_000;
 
 /// TSC value at which each CPU's current scheduler quantum ends.
 static QUANTUM_END: [AtomicU64; MAX_SUPPORTED_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_SUPPORTED_CPUS];
+
+/// Optional earlier edge, written and cleared only by the owning CPU while
+/// interrupts are masked. Registry reprogramming also observes this instant.
+static DEVICE_WAKE_EDGE: [AtomicU64; MAX_SUPPORTED_CPUS] =
     [const { AtomicU64::new(0) }; MAX_SUPPORTED_CPUS];
 
 /// Monotonic-nanosecond instant of the BSP's programmed edge, or zero while
@@ -102,6 +106,7 @@ pub fn init_current_cpu() -> bool {
     // ORDERING: Release publishes the first quantum end after the fenced LVT
     // configuration and before this CPU can publish Online.
     QUANTUM_END[logical_index].store(end, Ordering::Release);
+    DEVICE_WAKE_EDGE[logical_index].store(0, Ordering::Relaxed);
     program_next_edge(logical_index, now, tsc_hz);
     true
 }
@@ -138,7 +143,30 @@ pub fn arm_next_edge() {
         // deadline MSR is armed.
         QUANTUM_END[logical_index].store(next, Ordering::Release);
     }
+    // A clockevent has provided the requested safe point. If the scheduler
+    // could not run here, kernel-ps still owns its durable reschedule request.
+    DEVICE_WAKE_EDGE[logical_index].store(0, Ordering::Relaxed);
     program_next_edge(logical_index, now, tsc_hz);
+}
+
+/// Bring the next ordinary local clockevent forward. Kernel-ps calls this
+/// after it has published a local reschedule; this never switches context in
+/// a device interrupt or shortens the scheduler's quantum accounting.
+pub fn request_local_device_wake_edge() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = nucleus_core::util::lockdep::current_cpu_index();
+        let Some(edge) = DEVICE_WAKE_EDGE.get(cpu) else { return };
+        if edge.load(Ordering::Relaxed) != 0 || QUANTUM_END[cpu].load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(hz) = super::clock::invariant_tsc_frequency_hz() else { return };
+        // SAFETY: this CPU initialized its calibrated TSC-deadline clockevent.
+        let now = unsafe { _rdtsc() };
+        if let Some(due) = cycles_for_nanos(MIN_EDGE_NANOS, hz).and_then(|cycles| now.checked_add(cycles)) {
+            edge.store(due, Ordering::Relaxed);
+            program_next_edge(cpu, now, hz);
+        }
+    });
 }
 
 /// Tells the BSP that the sleeper registry now needs service at `due_nanos`
@@ -186,14 +214,15 @@ fn rearm_bsp_for_registry() {
 fn program_next_edge(logical_index: usize, now: u64, tsc_hz: u64) {
     // ORDERING: Acquire observes the quantum end published for this CPU.
     let quantum_end = QUANTUM_END[logical_index].load(Ordering::Acquire);
-    let mut deadline = quantum_end;
+    let expedited = DEVICE_WAKE_EDGE[logical_index].load(Ordering::Relaxed);
+    let mut deadline = choose_device_wake_edge(quantum_end, expedited);
     if logical_index == 0 {
         let now_nanos = super::rtc::monotonic_nanos();
         let registry = super::rtc::next_service_nanos().and_then(|due| {
             let wait = due.saturating_sub(now_nanos).max(MIN_EDGE_NANOS);
             Some((wait, now.checked_add(cycles_for_nanos(wait, tsc_hz)?)?))
         });
-        let mut edge_nanos = quantum_remaining_nanos(quantum_end, now, tsc_hz);
+        let mut edge_nanos = quantum_remaining_nanos(deadline, now, tsc_hz);
         if let Some((wait, registry_deadline)) = registry {
             if registry_deadline < deadline {
                 deadline = registry_deadline;
@@ -208,6 +237,10 @@ fn program_next_edge(logical_index: usize, now: u64, tsc_hz: u64) {
     let deadline = strictly_future_deadline(deadline, now, min_edge_cycles)
         .unwrap_or_else(|| panic!("local timer invariant: TSC deadline exhausted"));
     write_deadline(deadline);
+}
+
+fn choose_device_wake_edge(ordinary: u64, wake: u64) -> u64 {
+    if wake == 0 { ordinary } else { ordinary.min(wake) }
 }
 
 /// The deadline to write for an edge that wanted `deadline`: itself while it is
@@ -253,7 +286,15 @@ fn nanos_for_cycles(cycles: u64, tsc_hz: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cycles_for_nanos, nanos_for_cycles, strictly_future_deadline};
+    use super::{choose_device_wake_edge, cycles_for_nanos, nanos_for_cycles, strictly_future_deadline};
+
+    #[test]
+    fn a_local_device_wake_never_postpones_an_ordinary_clockevent() {
+        assert_eq!(choose_device_wake_edge(100, 0), 100);
+        assert_eq!(choose_device_wake_edge(100, 40), 40);
+        assert_eq!(choose_device_wake_edge(30, 40), 30);
+        assert_eq!(choose_device_wake_edge(30, 30), 30);
+    }
 
     #[test]
     fn deadline_cycles_round_up_and_stay_strictly_positive() {

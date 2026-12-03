@@ -161,6 +161,15 @@ pub use self::task_capacity::{
     TaskCapacitySnapshot,
 };
 
+pub(crate) fn expedite_pending_device_irq_reschedule() {
+    let cpu = nucleus_core::util::lockdep::current_cpu_index();
+    if nucleus_core::util::lockdep::irq_context_depth() != 0
+        && reschedule_observation::request_pending(cpu)
+    {
+        crate::arch::timer::request_local_device_wake_edge();
+    }
+}
+
 pub(crate) use self::irq::{
     claim_interruptible_syscall_reschedule, cond_resched, request_deferred_reschedule,
     request_user_return_reschedule, request_yield_reschedule, reschedule_if_requested,

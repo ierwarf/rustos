@@ -27,6 +27,10 @@
 
 #include <linux/fs.h>
 
+#if defined(__x86_64__)
+#include <smmintrin.h>
+#endif
+
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "RustOS DVM block ABI v2 requires a little-endian relay"
 #endif
@@ -1136,6 +1140,43 @@ static uint8_t read_bounce[DVM_BLOCK_DATA_SLOT_BYTES]
 static uint8_t write_bounce[DVM_BLOCK_DATA_SLOT_BYTES]
     __attribute__((aligned(4096)));
 
+#if defined(__x86_64__)
+/* Load a complete WC line in order. Ordinary memcpy may fetch the same WC
+ * line separately for each scalar/vector load. Keep SSE4.1 local to this
+ * function so the appliance still runs on x86-64 CPUs without that feature. */
+__attribute__((target("sse4.1"), noinline))
+static void copy_wc_lines_sse41(uint8_t *dst, const volatile uint8_t *src,
+                                size_t bytes)
+{
+    /* The shared producer publishes with release ordering. WC streaming
+     * loads require a hardware fence as well; do not let them cross the
+     * observed publication or a subsequent slot hand-back. */
+    _mm_mfence();
+    for (size_t i = 0; i < bytes; i += 64U) {
+        __m128i x0 = _mm_stream_load_si128((__m128i *)(src + i));
+        __m128i x1 = _mm_stream_load_si128((__m128i *)(src + i + 16U));
+        __m128i x2 = _mm_stream_load_si128((__m128i *)(src + i + 32U));
+        __m128i x3 = _mm_stream_load_si128((__m128i *)(src + i + 48U));
+        _mm_storeu_si128((__m128i *)(dst + i), x0);
+        _mm_storeu_si128((__m128i *)(dst + i + 16U), x1);
+        _mm_storeu_si128((__m128i *)(dst + i + 32U), x2);
+        _mm_storeu_si128((__m128i *)(dst + i + 48U), x3);
+    }
+    _mm_mfence();
+}
+#endif
+
+static void copy_from_wc(uint8_t *dst, const volatile uint8_t *src, size_t bytes)
+{
+#if defined(__x86_64__)
+    if ((((uintptr_t)src | bytes) & 63U) == 0U && __builtin_cpu_supports("sse4.1")) {
+        copy_wc_lines_sse41(dst, src, bytes);
+        return;
+    }
+#endif
+    memcpy(dst, (const void *)src, bytes);
+}
+
 static int execute_request(struct relay_state *state,
                            const struct block_request *request,
                            struct block_completion *completion)
@@ -1177,7 +1218,7 @@ static int execute_request(struct relay_state *state,
                 errno = EINVAL;
                 result = -1;
             } else {
-                memcpy(write_bounce, (const void *)slot, request->data_len);
+                copy_from_wc(write_bounce, slot, request->data_len);
                 result = pwrite_full(state->device.fd, write_bounce,
                                      request->data_len, offset);
             }
@@ -1437,6 +1478,14 @@ static void account_read(struct relay_state *state, uint32_t bytes,
     stats->pread_ns_max = 0U;
 }
 
+static uint64_t extended_write_snapshot(uint64_t consumer, uint64_t snapshot,
+                                        uint64_t observed, uint64_t limit)
+{
+    if (snapshot >= limit || observed <= snapshot || !valid_cursor_pair(observed, consumer))
+        return snapshot;
+    return observed < limit ? observed : limit;
+}
+
 static int drain_requests(struct relay_state *state)
 {
     uint64_t completion_producer;
@@ -1465,6 +1514,9 @@ static int drain_requests(struct relay_state *state)
         completion_producer =
             load_cursor(state->transport.base, COMPLETION_PRODUCER_OFFSET,
                         __ATOMIC_ACQUIRE);
+        const uint64_t batch_limit = request_consumer +
+            ((UINT64_MAX - request_consumer < DVM_BLOCK_QUEUE_DEPTH) ?
+             UINT64_MAX - request_consumer : DVM_BLOCK_QUEUE_DEPTH);
         while (request_consumer < request_producer) {
             uint64_t completion_consumer =
                 load_cursor(state->transport.base,
@@ -1514,6 +1566,17 @@ static int drain_requests(struct relay_state *state)
             if (atomic_load_explicit(state->quarantined, memory_order_acquire)) {
                 errno = EIO;
                 return -1;
+            }
+            if (request.operation == DVM_BLOCK_OP_WRITE &&
+                request_consumer + 1U == request_producer && request_producer < batch_limit) {
+                // A submitting peer may have filled more slots while this
+                // one ran. Avoid an ACK rendezvous for a stale one-entry
+                // snapshot, but bound the extension and still ACK before
+                // stopping or returning to doorbell wait.
+                uint64_t producer = load_cursor(state->transport.base,
+                    REQUEST_PRODUCER_OFFSET, __ATOMIC_ACQUIRE);
+                request_producer = extended_write_snapshot(request_consumer,
+                    request_producer, producer, batch_limit);
             }
             event.begin = (request_consumer + 1U < request_producer) ? 2U : 0U;
             event.request_consumer = request_consumer;
@@ -2264,6 +2327,29 @@ static int selftest_geometry_and_read_only(void)
     return 0;
 }
 
+static int selftest_write_fast_paths(void)
+{
+    _Alignas(64) uint8_t src[128];
+    uint8_t dst[130];
+    for (size_t i = 0; i < sizeof(src); ++i)
+        src[i] = (uint8_t)(17U * i);
+    memset(dst, 0xa5, sizeof(dst));
+    copy_from_wc(dst + 1, src, sizeof(src));
+    if (memcmp(dst + 1, src, sizeof(src)) != 0 || dst[0] != 0xa5 || dst[129] != 0xa5)
+        return -1;
+    memset(dst, 0xa5, sizeof(dst));
+    copy_from_wc(dst + 1, src + 1, sizeof(src) - 1);
+    if (memcmp(dst + 1, src + 1, sizeof(src) - 1) != 0 || dst[0] != 0xa5 || dst[128] != 0xa5)
+        return -1;
+    if (extended_write_snapshot(7, 8, 12, 10) != 10 ||
+        extended_write_snapshot(7, 8, 9, 10) != 9 ||
+        extended_write_snapshot(7, 8, 72, 10) != 8 ||
+        extended_write_snapshot(7, 8, 6, 10) != 8 ||
+        extended_write_snapshot(7, 8, 9, 8) != 8)
+        return -1;
+    return 0;
+}
+
 static int selftest(void)
 {
     struct relay_state state;
@@ -2279,6 +2365,8 @@ static int selftest(void)
     size_t index;
     int result = 1;
 
+    if (selftest_write_fast_paths() != 0)
+        return 1;
     memset(&state, 0, sizeof(state));
     state.transport.base = calloc(1U, DVM_BLOCK_APERTURE_BYTES);
     state.transport.bytes = DVM_BLOCK_APERTURE_BYTES;

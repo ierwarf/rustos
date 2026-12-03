@@ -33,7 +33,10 @@ pub(crate) fn dvm_writable_block_header(
         capacity_sectors,
         logical_block_size,
         physical_block_size,
-        features | DVM_BLOCK_FEATURE_FLUSH | driver_domain_protocol::DVM_BLOCK_FEATURE_FUA,
+        features
+            | DVM_BLOCK_FEATURE_FLUSH
+            | driver_domain_protocol::DVM_BLOCK_FEATURE_FUA
+            | driver_domain_protocol::DVM_BLOCK_FEATURE_WRITEBACK,
     );
     header.flags = 0;
     header
@@ -95,7 +98,9 @@ pub(crate) fn create_writable_dvm_block_aperture(
             capacity_sectors,
             DVM_STORAGE_LOGICAL_BLOCK_BYTES,
             DVM_STORAGE_PHYSICAL_BLOCK_BYTES,
-            DVM_BLOCK_FEATURE_FLUSH | driver_domain_protocol::DVM_BLOCK_FEATURE_FUA,
+            DVM_BLOCK_FEATURE_FLUSH
+                | driver_domain_protocol::DVM_BLOCK_FEATURE_FUA
+                | driver_domain_protocol::DVM_BLOCK_FEATURE_WRITEBACK,
         ),
     )
 }

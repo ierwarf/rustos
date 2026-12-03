@@ -102,6 +102,12 @@ pub mod block {
         crate::storage::boot_volume::file_len(path)
     }
 
+    /// Test only an already-installed signed transport epoch. This is not a
+    /// probe or recovery operation; a cache miss must use the normal I/O path.
+    pub fn dvm_generation_is_live(expected: u64) -> bool {
+        crate::io::dvm_block::generation_is_live(expected)
+    }
+
     pub fn dvm_info() -> Result<DvmBlockTransportInfo, DvmBlockError> {
         crate::io::dvm_block::info()
             .map(|info| DvmBlockTransportInfo {

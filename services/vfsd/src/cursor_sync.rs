@@ -633,16 +633,22 @@ mod tests {
             candidate.last_mutation = VFSD_OPEN_MUTATION_STABLE;
             candidate.last_start = start;
             candidate.last_result = len as u64;
-            self.rootd.mutate(
-                req.remote_id,
-                &candidate,
-                VFSD_OPEN_MUTATION_STABLE,
-                start,
-                len as u64,
-                req.operation_hi,
-                req.operation_lo,
-            );
-            self.ops.insert(req.remote_id, (req.operation_hi, req.operation_lo));
+            if !candidate.append && sync_cursor {
+                self.ops
+                    .insert(req.remote_id, (req.operation_hi, req.operation_lo));
+            } else {
+                self.rootd.mutate(
+                    req.remote_id,
+                    &candidate,
+                    VFSD_OPEN_MUTATION_STABLE,
+                    start,
+                    len as u64,
+                    req.operation_hi,
+                    req.operation_lo,
+                );
+                self.ops
+                    .insert(req.remote_id, (req.operation_hi, req.operation_lo));
+            }
             resp.value = len as u64;
             resp.aux = candidate.cursor;
             self.handles.insert(req.remote_id, candidate);
@@ -874,7 +880,9 @@ mod tests {
         assert_eq!(set_resp.value, 2);
 
         // Non-O_APPEND write with VFS_WRITE_FLAG_CURSOR_SYNC writes at arg0=5
-        // (even though handle.cursor is 2) and returns written in value, new cursor in aux.
+        // (even though handle.cursor is 2), returns written in value, new cursor in aux,
+        // and skips per-chunk rootd checkpoint IPC while keeping in-session replay exact.
+        let before_sync_write = vfs.rootd.mutate_calls;
         let mut write_req = req(VFS_IPC_OP_WRITE, 7, 7);
         write_req.flags = VFS_WRITE_FLAG_CURSOR_SYNC;
         write_req.arg0 = 5;
@@ -886,6 +894,12 @@ mod tests {
         assert_eq!(write_resp.aux, 8);
         assert_eq!(vfs.files.get("/rw.bin").unwrap().as_slice(), b"01234XYZ89");
         assert_eq!(vfs.handles.get(&7).unwrap().cursor, 8);
+        assert_eq!(vfs.rootd.mutate_calls, before_sync_write);
+        let write_replay = vfs.dispatch_write(&write_req);
+        assert_eq!(write_replay.status, 0);
+        assert_eq!(write_replay.value, 3);
+        assert_eq!(write_replay.aux, 8);
+        assert_eq!(vfs.rootd.mutate_calls, before_sync_write);
 
         // Zero-byte write with VFS_WRITE_FLAG_CURSOR_SYNC preserves arg0 in aux and rootd.
         let mut zero_write = req(VFS_IPC_OP_WRITE, 7, 8);
@@ -897,10 +911,12 @@ mod tests {
         assert_eq!(zero_resp.value, 0);
         assert_eq!(zero_resp.aux, 9);
         assert_eq!(vfs.handles.get(&7).unwrap().cursor, 9);
+        assert_eq!(vfs.rootd.mutate_calls, before_sync_write + 1);
 
         // O_APPEND write with VFS_WRITE_FLAG_CURSOR_SYNC writes at live EOF atomically,
-        // ignoring arg0 as write offset, and sets response.aux = eof + written.
+        // checkpoints durably to rootd, ignores arg0 as write offset, and sets response.aux = eof + written.
         vfs.open_file(11, "/append.bin", b"hello".to_vec(), true, true);
+        let before_append = vfs.rootd.mutate_calls;
         let mut append_req = req(VFS_IPC_OP_WRITE, 11, 9);
         append_req.flags = VFS_WRITE_FLAG_CURSOR_SYNC;
         append_req.arg0 = 2; // live kernel cursor before O_APPEND write
@@ -910,6 +926,7 @@ mod tests {
         assert_eq!(append_resp.status, 0);
         assert_eq!(append_resp.value, 6);
         assert_eq!(append_resp.aux, 11);
+        assert_eq!(vfs.rootd.mutate_calls, before_append + 1);
         assert_eq!(
             vfs.files.get("/append.bin").unwrap().as_slice(),
             b"hello_world"
@@ -925,5 +942,33 @@ mod tests {
             vfs.files.get("/append.bin").unwrap().as_slice(),
             b"hello_world"
         );
+
+        // Simulated vfsd restart after non-O_APPEND CURSOR_SYNC writes:
+        // Ring 0 still retains live kernelCursor=4 and supplies arg0=4 on the
+        // next write even though rootd only has an earlier durableCursor=0.
+        let mut restart_vfs = TestVfs::new();
+        restart_vfs.open_file(21, "/seq.bin", Vec::new(), true, false);
+        let before_restart_writes = restart_vfs.rootd.mutate_calls;
+        let mut seq1 = req(VFS_IPC_OP_WRITE, 21, 1);
+        seq1.flags = VFS_WRITE_FLAG_CURSOR_SYNC;
+        seq1.arg0 = 0;
+        seq1.payload_len = 4;
+        seq1.payload[..4].copy_from_slice(b"ABCD");
+        let r1 = restart_vfs.dispatch_write(&seq1);
+        assert_eq!(r1.status, 0);
+        assert_eq!(r1.aux, 4);
+        assert_eq!(restart_vfs.rootd.mutate_calls, before_restart_writes);
+
+        let mut recovered = restart_vfs.restart_from_rootd();
+        assert_eq!(recovered.handles.get(&21).unwrap().cursor, 0);
+        let mut seq2 = req(VFS_IPC_OP_WRITE, 21, 2);
+        seq2.flags = VFS_WRITE_FLAG_CURSOR_SYNC;
+        seq2.arg0 = 4; // Ring 0 retained cursor across vfsd restart
+        seq2.payload_len = 2;
+        seq2.payload[..2].copy_from_slice(b"EF");
+        let r2 = recovered.dispatch_write(&seq2);
+        assert_eq!(r2.status, 0);
+        assert_eq!(r2.aux, 6);
+        assert_eq!(recovered.files.get("/seq.bin").unwrap().as_slice(), b"ABCDEF");
     }
 }

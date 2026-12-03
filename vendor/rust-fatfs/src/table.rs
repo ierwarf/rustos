@@ -119,6 +119,8 @@ where
     }
 }
 
+pub(crate) const MAX_CONTIG_ALLOC_CLUSTERS: usize = 256;
+
 pub(crate) fn alloc_cluster<S, E>(
     fat: &mut S,
     fat_type: FatType,
@@ -149,6 +151,95 @@ where
     }
     trace!("allocated cluster {}", new_cluster);
     Ok(new_cluster)
+}
+
+pub(crate) fn alloc_contiguous_clusters<S, E>(
+    fat: &mut S,
+    fat_type: FatType,
+    prev_cluster: Option<u32>,
+    hint: Option<u32>,
+    total_clusters: u32,
+    max_clusters: u32,
+) -> Result<(u32, u32), Error<E>>
+where
+    S: Read + Write + Seek,
+    E: IoError,
+    Error<E>: From<S::Error>,
+{
+    if fat_type != FatType::Fat32 || max_clusters <= 1 {
+        return alloc_cluster(fat, fat_type, prev_cluster, hint, total_clusters).map(|c| (c, 1));
+    }
+    let end_cluster = total_clusters + RESERVED_FAT_ENTRIES;
+    let start_cluster = match hint {
+        Some(n) if n >= RESERVED_FAT_ENTRIES && n < end_cluster => n,
+        _ => RESERVED_FAT_ENTRIES,
+    };
+    let (first_free, search_end) = match find_free_cluster(fat, fat_type, start_cluster, end_cluster) {
+        Ok(n) => (n, end_cluster),
+        Err(_) if start_cluster > RESERVED_FAT_ENTRIES => (
+            find_free_cluster(fat, fat_type, RESERVED_FAT_ENTRIES, start_cluster)?,
+            start_cluster,
+        ),
+        Err(e) => return Err(e),
+    };
+    let want_clusters = max_clusters
+        .min(MAX_CONTIG_ALLOC_CLUSTERS as u32)
+        .min(search_end - first_free);
+    if want_clusters <= 1 {
+        write_fat(fat, fat_type, first_free, FatValue::EndOfChain)?;
+        if let Some(n) = prev_cluster {
+            write_fat(fat, fat_type, n, FatValue::Data(first_free))?;
+        }
+        return Ok((first_free, 1));
+    }
+    let want_bytes = (want_clusters as usize) * 4;
+    let mut buf = [0_u8; MAX_CONTIG_ALLOC_CLUSTERS * 4];
+    fat.seek(io::SeekFrom::Start(u64::from(first_free) * 4))?;
+    let mut got = 0usize;
+    while got < want_bytes {
+        match fat.read(&mut buf[got..want_bytes])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    let got_entries = got / 4;
+    let mut count = 0usize;
+    while count < got_entries {
+        let cluster = first_free + count as u32;
+        if (0x0FFF_FFF7..=0x0FFF_FFFF).contains(&cluster) {
+            break;
+        }
+        let raw = u32::from_le_bytes([buf[count * 4], buf[count * 4 + 1], buf[count * 4 + 2], buf[count * 4 + 3]]);
+        if raw & 0x0FFF_FFFF != 0 {
+            break;
+        }
+        count += 1;
+    }
+    if count <= 1 {
+        write_fat(fat, fat_type, first_free, FatValue::EndOfChain)?;
+        if let Some(n) = prev_cluster {
+            write_fat(fat, fat_type, n, FatValue::Data(first_free))?;
+        }
+        trace!("allocated cluster {}", first_free);
+        return Ok((first_free, 1));
+    }
+    for i in 0..count {
+        let raw = u32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]]);
+        let reserved = raw & 0xF000_0000;
+        let next_val = if i + 1 < count {
+            first_free + i as u32 + 1
+        } else {
+            0x0FFF_FFFF
+        };
+        buf[i * 4..i * 4 + 4].copy_from_slice(&(reserved | next_val).to_le_bytes());
+    }
+    fat.seek(io::SeekFrom::Start(u64::from(first_free) * 4))?;
+    fat.write_all(&buf[..count * 4])?;
+    if let Some(n) = prev_cluster {
+        write_fat(fat, fat_type, n, FatValue::Data(first_free))?;
+    }
+    trace!("allocated {} contiguous clusters starting at {}", count, first_free);
+    Ok((first_free, count as u32))
 }
 
 pub(crate) fn read_fat_flags<S, E>(fat: &mut S, fat_type: FatType) -> Result<FsStatusFlags, Error<E>>
@@ -549,13 +640,35 @@ impl FatTrait for Fat32 {
         Error<E>: From<S::Error>,
     {
         let mut cluster = start_cluster;
-        fat.seek(io::SeekFrom::Start(u64::from(cluster * 4)))?;
+        let mut buf = [0_u8; 512];
+        fat.seek(io::SeekFrom::Start(u64::from(cluster) * 4))?;
         while cluster < end_cluster {
-            let val = fat.read_u32_le()? & 0x0FFF_FFFF;
-            if val == 0 {
-                return Ok(cluster);
+            let remaining = (end_cluster - cluster) as usize;
+            let want = remaining.min(buf.len() / 4) * 4;
+            let n = fat.read(&mut buf[..want])?;
+            let entries = n / 4;
+            if entries == 0 {
+                if n != 0 {
+                    fat.seek(io::SeekFrom::Start(u64::from(cluster) * 4))?;
+                }
+                let val = fat.read_u32_le()? & 0x0FFF_FFFF;
+                if val == 0 {
+                    return Ok(cluster);
+                }
+                cluster += 1;
+                continue;
             }
-            cluster += 1;
+            for i in 0..entries {
+                let val = u32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]])
+                    & 0x0FFF_FFFF;
+                if val == 0 {
+                    return Ok(cluster + i as u32);
+                }
+            }
+            cluster += entries as u32;
+            if n % 4 != 0 {
+                fat.seek(io::SeekFrom::Start(u64::from(cluster) * 4))?;
+            }
         }
         Err(Error::NotEnoughSpace)
     }
@@ -764,5 +877,32 @@ mod tests {
             0x00, 0x00,
         ];
         test_fat(FatType::Fat32, StdIoWrapper::new(Cursor::<Vec<u8>>::new(fat)));
+    }
+
+    #[test]
+    fn test_fat32_alloc_contiguous_clusters() {
+        let mut fat = vec![0_u8; 16 * 4];
+        // Reserved clusters 0..2 + occupied cluster 5 (preserve high reserved nibble 0xA on cluster 3).
+        fat[0..4].copy_from_slice(&0x0FFF_FFF0_u32.to_le_bytes());
+        fat[4..8].copy_from_slice(&0x0FFF_FFFF_u32.to_le_bytes());
+        fat[3 * 4..4 * 4].copy_from_slice(&0xA000_0000_u32.to_le_bytes());
+        fat[5 * 4..6 * 4].copy_from_slice(&0x0FFF_FFFF_u32.to_le_bytes());
+        let mut cur = StdIoWrapper::new(Cursor::new(fat));
+
+        // Clusters 2, 3, 4 are contiguous and stop before occupied cluster 5.
+        let (first, count) =
+            alloc_contiguous_clusters(&mut cur, FatType::Fat32, None, Some(2), 14, 8).unwrap();
+        assert_eq!((first, count), (2, 3));
+        assert_eq!(read_fat(&mut cur, FatType::Fat32, 2).unwrap(), FatValue::Data(3));
+        assert_eq!(Fat32::get_raw(&mut cur, 3).unwrap(), 0xA000_0004);
+        assert_eq!(read_fat(&mut cur, FatType::Fat32, 4).unwrap(), FatValue::EndOfChain);
+
+        // Chaining from prev_cluster 4 skips occupied 5 and allocates 6..9.
+        let (next, next_count) =
+            alloc_contiguous_clusters(&mut cur, FatType::Fat32, Some(4), Some(5), 14, 4).unwrap();
+        assert_eq!((next, next_count), (6, 4));
+        assert_eq!(read_fat(&mut cur, FatType::Fat32, 4).unwrap(), FatValue::Data(6));
+        assert_eq!(read_fat(&mut cur, FatType::Fat32, 6).unwrap(), FatValue::Data(7));
+        assert_eq!(read_fat(&mut cur, FatType::Fat32, 9).unwrap(), FatValue::EndOfChain);
     }
 }

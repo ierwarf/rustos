@@ -8,8 +8,7 @@ impl VfsState {
             handles: BTreeMap::new(),
             inotify: vfsd::inotify::InotifyRegistry::new(),
             locks: vfsd::locks::LockTable::new(),
-            checkpoint_revisions: BTreeMap::new(),
-            checkpoint_operations: BTreeMap::new(),
+            volatile_checkpoint_operations: BTreeMap::new(),
             checkpoint_records: BTreeMap::new(),
             readiness_generation: 1,
             next_handle: 1,
@@ -48,14 +47,6 @@ impl VfsState {
             for record in page {
                 let key = checkpoint_revision_key(&record);
                 if !valid_checkpoint_record(&record)
-                    || candidate
-                        .checkpoint_revisions
-                        .insert(key, record.revision)
-                        .is_some()
-                    || candidate
-                        .checkpoint_operations
-                        .insert(key, (record.operation_hi, record.operation_lo))
-                        .is_some()
                     || candidate.checkpoint_records.insert(key, record).is_some()
                 {
                     return Err(EIO);
@@ -189,8 +180,7 @@ impl VfsState {
     fn forget_compacted_record(&mut self, proof: ServiceCheckpointRecordWire) {
         let parent_key = checkpoint_revision_key(&proof);
         self.forget_checkpoint_key(parent_key);
-        // The three mirrors publish and retire the same keys. Restrict lookup
-        // to this parent's contiguous child range, without scanning unrelated
+        // Restrict lookup to this parent's contiguous child range, without scanning unrelated
         // descriptions or allocating a temporary list of their keys.
         let first = (proof.key_hi, proof.key_lo, 0, 0);
         let last = (proof.key_hi, proof.key_lo, u64::MAX, u64::MAX);
@@ -202,8 +192,7 @@ impl VfsState {
     }
 
     fn forget_checkpoint_key(&mut self, key: CheckpointRevisionKey) {
-        self.checkpoint_revisions.remove(&key);
-        self.checkpoint_operations.remove(&key);
+        self.volatile_checkpoint_operations.remove(&key);
         self.checkpoint_records.remove(&key);
     }
 
@@ -215,41 +204,57 @@ impl VfsState {
         self.checkpoint_mutate_with_operation(record, request.operation_hi, request.operation_lo)
     }
 
-    fn checkpoint_mutate_with_operation(
-        &mut self,
+    fn prepare_checkpoint_mutate(
+        &self,
         mut record: ServiceCheckpointRecordWire,
         operation_hi: u64,
         operation_lo: u64,
-    ) -> Result<bool, i32> {
+    ) -> Result<Result<ServiceCheckpointRecordWire, bool>, i32> {
         let key = checkpoint_revision_key(&record);
-        if let Some(current) = self.checkpoint_records.get(&key).copied() {
+        let current = self.checkpoint_records.get(&key).copied();
+        if let Some(current) = current {
             if (current.operation_hi, current.operation_lo) == (operation_hi, operation_lo) {
                 record.revision = current.revision;
                 record.operation_hi = operation_hi;
                 record.operation_lo = operation_lo;
                 return if record == current {
-                    Ok(true)
+                    Ok(Err(true))
                 } else {
                     Err(EIO)
                 };
             }
         }
-        let current = self.checkpoint_revisions.get(&key).copied().unwrap_or(0);
-        record.revision = current.checked_add(1).ok_or(EOVERFLOW)?;
+        record.revision = current.map_or(0, |r| r.revision).checked_add(1).ok_or(EOVERFLOW)?;
         record.operation_hi = operation_hi;
         record.operation_lo = operation_lo;
+        Ok(Ok(record))
+    }
+
+    fn publish_checkpoint_record(&mut self, record: ServiceCheckpointRecordWire) {
+        let key = checkpoint_revision_key(&record);
+        self.volatile_checkpoint_operations.remove(&key);
+        self.checkpoint_records.insert(key, record);
+    }
+
+    fn checkpoint_mutate_with_operation(
+        &mut self,
+        record: ServiceCheckpointRecordWire,
+        operation_hi: u64,
+        operation_lo: u64,
+    ) -> Result<bool, i32> {
+        let prepared = match self.prepare_checkpoint_mutate(record, operation_hi, operation_lo)? {
+            Ok(prepared) => prepared,
+            Err(replayed) => return Ok(replayed),
+        };
         let response = call_rootd_checkpoint(
             COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
             0,
-            Some(&record),
+            Some(&prepared),
         )?;
-        if response.payload_len != 0 || response.value0 != record.revision || response.value1 > 1 {
+        if response.payload_len != 0 || response.value0 != prepared.revision || response.value1 > 1 {
             return Err(EIO);
         }
-        self.checkpoint_revisions.insert(key, record.revision);
-        self.checkpoint_operations
-            .insert(key, (record.operation_hi, record.operation_lo));
-        self.checkpoint_records.insert(key, record);
+        self.publish_checkpoint_record(prepared);
         Ok(response.value1 == 1)
     }
 
@@ -258,16 +263,21 @@ impl VfsState {
         request: &VfsIpcRequest,
         key: CheckpointRevisionKey,
     ) -> bool {
-        self.checkpoint_operations.get(&key).copied()
-            == Some((request.operation_hi, request.operation_lo))
+        self.checkpoint_operation(key) == Some((request.operation_hi, request.operation_lo))
     }
 
-    fn checkpoint_open_description(
-        &mut self,
+    fn checkpoint_operation(&self, key: CheckpointRevisionKey) -> Option<(u64, u64)> {
+        self.volatile_checkpoint_operations.get(&key).copied().or_else(|| {
+            self.checkpoint_records.get(&key).map(|r| (r.operation_hi, r.operation_lo))
+        })
+    }
+
+    fn checkpoint_open_items(
+        &self,
         request: &VfsIpcRequest,
         remote_id: u64,
         handle: &RemoteHandle,
-    ) -> Result<(), i32> {
+    ) -> Result<Vec<vfsd::checkpoint_batch::BatchItem>, i32> {
         let path_bytes = handle.path.as_bytes();
         if path_bytes.is_empty() || path_bytes.len() > VFS_IPC_PATH_CAPACITY {
             return Err(EINVAL);
@@ -281,20 +291,28 @@ impl VfsState {
         )?;
         let final_record =
             checkpoint_handle_record(remote_id, handle, VFSD_OPEN_MUTATION_OPEN, request.arg0, 0)?;
-        // Staging parent, every path chunk and the final handle record go to
-        // rootd as ordered MUTATE_BATCH requests (normally exactly one IPC)
-        // with the same per-record DAG validation and journal order as
-        // sequential single mutations. See `vfsd::checkpoint_batch`.
-        let items = vfsd::checkpoint_batch::open_description_items(
+        vfsd::checkpoint_batch::open_description_items(
             remote_id,
             path_bytes,
             staging,
             final_record,
             |ordinal| checkpoint_suboperation(request, ordinal),
-        )?;
+        )
+    }
+
+    fn checkpoint_open_description(
+        &mut self,
+        request: &VfsIpcRequest,
+        remote_id: u64,
+        handle: &RemoteHandle,
+    ) -> Result<(), i32> {
+        // Staging parent, every path chunk and the final handle record go to
+        // rootd as ordered MUTATE_BATCH requests (normally exactly one IPC)
+        // with the same per-record DAG validation and journal order as
+        // sequential single mutations. See `vfsd::checkpoint_batch`.
+        let items = self.checkpoint_open_items(request, remote_id, handle)?;
         let mut mirror = VfsCheckpointMirror {
-            revisions: &mut self.checkpoint_revisions,
-            operations: &mut self.checkpoint_operations,
+            volatile_operations: &mut self.volatile_checkpoint_operations,
             records: &mut self.checkpoint_records,
         };
         vfsd::checkpoint_batch::commit_ordered(&mut mirror, &mut RootdCheckpointTransport, &items)
@@ -330,8 +348,7 @@ impl VfsState {
 /// vfsd's acknowledged-checkpoint mirror, advanced only by rootd-confirmed
 /// records (see `vfsd::checkpoint_batch`).
 struct VfsCheckpointMirror<'a> {
-    revisions: &'a mut BTreeMap<CheckpointRevisionKey, u64>,
-    operations: &'a mut BTreeMap<CheckpointRevisionKey, (u64, u64)>,
+    volatile_operations: &'a mut BTreeMap<CheckpointRevisionKey, (u64, u64)>,
     records: &'a mut BTreeMap<CheckpointRevisionKey, ServiceCheckpointRecordWire>,
 }
 
@@ -342,9 +359,7 @@ impl vfsd::checkpoint_batch::CheckpointMirror for VfsCheckpointMirror<'_> {
 
     fn publish(&mut self, record: ServiceCheckpointRecordWire) {
         let key = checkpoint_revision_key(&record);
-        self.revisions.insert(key, record.revision);
-        self.operations
-            .insert(key, (record.operation_hi, record.operation_lo));
+        self.volatile_operations.remove(&key);
         self.records.insert(key, record);
     }
 }
@@ -362,11 +377,15 @@ impl VfsStorage {
             self.read_maps.clear();
             self.read_maps_lru.clear();
             self.read_map_bytes = 0;
+            self.write_maps.clear();
             for snapshot in self.executable_snapshot_cache.values() {
                 close_fd(snapshot.fd);
             }
             self.executable_snapshot_cache.clear();
             self.executable_snapshot_cache_bytes = 0;
+            self.read_resolve_cache = [const { None }; 16];
+            self.read_resolve_next = 0;
+            self.last_read_map_key = None;
             self.cache_generation = self.mount_generation;
         }
     }

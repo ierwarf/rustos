@@ -189,7 +189,8 @@ impl WaiterTable {
         removed
     }
 
-    fn wake_all(&self) {
+    fn wake_all(&self) -> bool {
+        let mut woke = false;
         for idx in 0..self.chunk_count() {
             let Some(chunk) = self.chunk(idx) else {
                 continue;
@@ -198,10 +199,11 @@ impl WaiterTable {
                 // ORDERING: AcqRel swap takes each waiter registration once.
                 let task_id = slot.swap(0, Ordering::AcqRel);
                 if task_id != 0 {
-                    let _ = crate::multitask::wake_task(task_id);
+                    woke |= crate::multitask::wake_task(task_id);
                 }
             }
         }
+        woke
     }
 }
 
@@ -301,6 +303,11 @@ impl DvmBlockState {
     }
 
     fn current_header(&mut self) -> Result<DvmBlockHeader, DvmBlockError> {
+        let flags = self.check_live_flags()?;
+        Ok(DvmBlockHeader { flags, ..self.geometry })
+    }
+
+    fn check_live_flags(&mut self) -> Result<u32, DvmBlockError> {
         if self.revoked {
             return Err(DvmBlockError::Revoked);
         }
@@ -366,9 +373,7 @@ impl DvmBlockState {
             report_peer_ready_observation(self.geometry.generation);
         }
         self.ready_observed = true;
-        let mut header = self.geometry;
-        header.flags = flags;
-        Ok(header)
+        Ok(flags)
     }
 
     fn submit(
@@ -1138,6 +1143,21 @@ fn verify_epoch_signature_with_key(header: DvmBlockHeader, key_bytes: [u8; 32]) 
 }
 
 fn epoch_signature_matches(base: *mut u8, expected: &[u8; 64]) -> bool {
+    let sig_ptr = unsafe { base.add(EPOCH_SIGNATURE_OFFSET) };
+    if (sig_ptr as usize).is_multiple_of(8) {
+        let words = sig_ptr.cast::<u64>();
+        for (idx, chunk) in expected.chunks_exact(8).enumerate() {
+            let expected_word = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            // SAFETY: `EPOCH_SIGNATURE_OFFSET + 64 <= header size`, pointer is 8-byte aligned,
+            // and `words.add(idx)` is valid for one 8-byte volatile read across the DVM aperture.
+            if (unsafe { core::ptr::read_volatile(words.add(idx)) }) != expected_word {
+                return false;
+            }
+        }
+        return true;
+    }
     expected.iter().enumerate().all(|(offset, expected)| {
         // SAFETY: `offset < 64` lies inside the header (EPOCH_SIGNATURE_OFFSET + 64 <= header size) of the admitted aperture;
         // the bytes are DVM-writable, so the read is volatile and compared, never trusted.
@@ -1170,6 +1190,16 @@ pub(crate) fn submit_read(expected_generation: u64, sector: u64, data_len: u32) 
         wake_waiters();
     }
     result
+}
+
+/// Cache admission is a read of the installed transport, not a driver probe.
+/// Keep the same shared header/signature checks and sticky revoke as I/O.
+fn generation_is_live_for_state(state: &mut DvmBlockState, expected: u64) -> bool {
+    expected != 0 && state.geometry.generation == expected && state.check_live_flags().is_ok()
+}
+
+pub(crate) fn generation_is_live(expected: u64) -> bool {
+    STATE.lock().as_mut().is_some_and(|state| generation_is_live_for_state(state, expected))
 }
 
 pub(crate) fn info() -> Result<DvmBlockInfo, DvmBlockError> {
@@ -1322,7 +1352,9 @@ fn block_ring_interrupt(_vector: u8) {
     IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     // ORDERING: Release sets the interrupt hint; see arm_waiter for the check-arm-recheck pairing.
     IRQ_PENDING.store(true, Ordering::Release);
-    wake_waiters();
+    if WAITERS.wake_all() {
+        crate::multitask::expedite_pending_device_irq_reschedule();
+    }
 }
 
 fn request_record(state: &DvmBlockState, sequence: u64) -> Option<*mut u8> {

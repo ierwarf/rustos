@@ -80,6 +80,19 @@ fn test_state() -> (alloc::vec::Vec<u64>, alloc::vec::Vec<u32>, DvmBlockState) {
 }
 
 #[test]
+fn cache_generation_refuses_stale_epoch_and_preserves_sticky_revoke() {
+    let (mut aperture, _registers, mut state) = test_state();
+    assert!(!generation_is_live_for_state(&mut state, 0));
+    assert!(!generation_is_live_for_state(&mut state, 6));
+    assert!(generation_is_live_for_state(&mut state, 7));
+    aperture_bytes(&mut aperture)[EPOCH_SIGNATURE_OFFSET] ^= 1;
+    assert!(!generation_is_live_for_state(&mut state, 7));
+    aperture_bytes(&mut aperture)[EPOCH_SIGNATURE_OFFSET] ^= 1;
+    assert!(state.revoked);
+    assert!(!generation_is_live_for_state(&mut state, 7));
+}
+
+#[test]
 fn readiness_predicate_ignores_completion_and_reports_ready_and_revoke() {
     let (_aperture, _registers, mut state) = test_state();
     assert_eq!(readiness_changed_for_state(&mut state, 0), Ok(true));

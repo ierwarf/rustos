@@ -29,6 +29,13 @@ use rustos_user_abi::syscall::{ServiceCapability,
     RustosBlockBrokerArgs,
 };
 
+pub(in crate::user::syscall::linux) mod read_proof;
+
+use rustos_user_abi::syscall::{
+    BLOCK_BROKER_FLAG_CACHE_QUARANTINE, BLOCK_BROKER_OP_DVM_CACHE_CHECK,
+    BLOCK_BROKER_OP_DVM_CACHE_PUBLISH, BLOCK_BROKER_OP_DVM_CACHE_WITHDRAW,
+};
+
 static BLOCK_BROKER_REJECTION_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
@@ -81,6 +88,21 @@ pub(super) fn syscall_linux_rustos_block_broker(args_ptr: u64) -> u64 {
         }
 
         match args.op {
+            BLOCK_BROKER_OP_DVM_CACHE_CHECK | BLOCK_BROKER_OP_DVM_CACHE_PUBLISH
+            | BLOCK_BROKER_OP_DVM_CACHE_WITHDRAW => {
+                if args.ticket != DvmBlockTicketWire::default()
+                    || args.out_ticket_ptr != 0 || args.out_info_ptr != 0
+                    || args.buffer_ptr != 0 || args.buffer_len != 0
+                    || args.lba != 0 || args.block_count != 0 || args.timeout_ms != 0
+                { return Err(LINUX_EINVAL); }
+                match args.op {
+                    BLOCK_BROKER_OP_DVM_CACHE_CHECK if args.flags == 0 => read_proof::check(args.expected_generation),
+                    BLOCK_BROKER_OP_DVM_CACHE_PUBLISH if args.flags == 0 => read_proof::change(args.expected_generation, true, false),
+                    BLOCK_BROKER_OP_DVM_CACHE_WITHDRAW if args.flags & !BLOCK_BROKER_FLAG_CACHE_QUARANTINE == 0 =>
+                        read_proof::change(args.expected_generation, false, args.flags != 0),
+                    _ => Err(LINUX_EINVAL),
+                }
+            }
             BLOCK_BROKER_OP_DVM_INFO
             | BLOCK_BROKER_OP_DVM_SUBMIT_READ
             | BLOCK_BROKER_OP_DVM_SUBMIT_WRITE
@@ -120,7 +142,8 @@ fn submission_generation_shape_valid(op: u16, expected_generation: u64) -> bool 
     match op {
         BLOCK_BROKER_OP_DVM_WAIT_READY => true,
         BLOCK_BROKER_OP_DVM_SUBMIT_READ | BLOCK_BROKER_OP_DVM_SUBMIT_WRITE
-        | BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH => expected_generation != 0,
+        | BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH | BLOCK_BROKER_OP_DVM_CACHE_CHECK
+        | BLOCK_BROKER_OP_DVM_CACHE_PUBLISH | BLOCK_BROKER_OP_DVM_CACHE_WITHDRAW => expected_generation != 0,
         BLOCK_BROKER_OP_DVM_INFO | BLOCK_BROKER_OP_DVM_COLLECT
         | BLOCK_BROKER_OP_DVM_CANCEL | BLOCK_BROKER_OP_DVM_WAIT
         | BLOCK_BROKER_OP_DVM_WAIT_TICKET | BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET => expected_generation == 0,

@@ -41,11 +41,11 @@ use rustos_user_abi::syscall::{
     IpcReplyWithHandlesArgs, VfsBulkReadResponse, SYS_RUSTOS_IPC_REPLY_WITH_HANDLES,
     VFS_IPC_ABI_VERSION, VFS_IPC_OP_BULK_READ,
 };
-use storage_core::file_io::{FileReadMap, RangeError, ReadAt};
+use storage_core::file_io::FileReadMap;
 
 use super::{
-    close_fd, early_system, lock_vfs_storage, map_range_error, snapshot_cache, EAGAIN, EINVAL, EIO,
-    ENOMEM, EOVERFLOW,
+    clean_cache, close_fd, early_system, lock_vfs_storage, map_range_error, snapshot_cache,
+    EAGAIN, EINVAL, EIO, ENOMEM, EOVERFLOW,
 };
 
 /// Maximum concurrent bulk-read workers (zero resident once idle past grace).
@@ -178,7 +178,8 @@ pub(super) enum BulkReadSource {
     Mapped {
         mount_id: u64,
         read_map: Arc<FileReadMap>,
-        source: Box<dyn ReadAt<Error = RangeError> + Send>,
+        rms: Arc<dyn vfsd::mount_table::ReadMapSupport>,
+        remote_id: u64,
         mount_generation: u64,
         storage_epoch: u64,
     },
@@ -451,7 +452,8 @@ fn read_source_chunk(source: &mut BulkReadSource, pos: u64, out: &mut [u8]) -> R
         BulkReadSource::Mapped {
             mount_id,
             read_map,
-            source,
+            rms,
+            remote_id,
             mount_generation,
             storage_epoch,
         } => {
@@ -467,13 +469,32 @@ fn read_source_chunk(source: &mut BulkReadSource, pos: u64, out: &mut [u8]) -> R
                     .mounts
                     .by_id(*mount_id)
                     .and_then(|mount| mount.read_map_source.as_ref())
-                    .is_some_and(|rms| rms.read_map_is_current(read_map));
+                    .is_some_and(|mounted_rms| mounted_rms.read_map_is_current(read_map));
                 if !is_current {
                     return Err(EAGAIN);
                 }
             }
             // Detached device read runs completely outside `VFS_STORAGE`.
-            source.read_at(pos, out).map_err(map_range_error)
+            let outcome = rms
+                .read_mapped_at_tracked(read_map, pos, out)
+                .map_err(map_range_error)?;
+            if let Some(proof_serial) = outcome.proof_serial {
+                if !outcome.from_local_cache {
+                    let id = read_map.identity();
+                    clean_cache::supply(
+                        id.volume,
+                        id.object,
+                        id.generation,
+                        *storage_epoch,
+                        proof_serial,
+                        read_map.len(),
+                        pos,
+                        &out[..outcome.bytes],
+                        *remote_id,
+                    );
+                }
+            }
+            Ok(outcome.bytes)
         }
         BulkReadSource::EarlySystem { path } => {
             early_system::read(path.as_str(), pos, out)?.ok_or(EIO)

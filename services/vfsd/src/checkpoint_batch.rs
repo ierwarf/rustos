@@ -139,18 +139,22 @@ pub fn open_description_items(
 /// earlier in this call) is an exact replay: it must be identical and is not
 /// resent. Later records see earlier ones' revisions, so a staging record and
 /// the final record sharing one key get revisions n and n+1 in order.
-pub fn commit_ordered<M: CheckpointMirror, T: CheckpointTransport>(
-    mirror: &mut M,
-    transport: &mut T,
+pub fn prepare_ordered<M: CheckpointMirror>(
+    mirror: &M,
     items: &[BatchItem],
-) -> Result<(), i32> {
-    let mut overlay: BTreeMap<CheckpointKey, ServiceCheckpointRecordWire> = BTreeMap::new();
+) -> Result<Vec<ServiceCheckpointRecordWire>, i32> {
+    // Most opens are staging + one path chunk + final. Their pending records
+    // already provide the overlay; only larger batches need the tree index.
+    let mut overlay = (items.len() > 8).then(BTreeMap::new);
     let mut pending: Vec<ServiceCheckpointRecordWire> = Vec::new();
     pending.try_reserve(items.len()).map_err(|_| ENOMEM)?;
     for item in items {
         let mut record = item.record;
         let key = checkpoint_key(&record);
-        let current = overlay.get(&key).copied().or_else(|| mirror.current(key));
+        let current = match &overlay {
+            Some(index) => index.get(&key),
+            None => pending.iter().rev().find(|record| checkpoint_key(record) == key),
+        }.copied().or_else(|| mirror.current(key));
         if let Some(current) = current {
             if (current.operation_hi, current.operation_lo)
                 == (item.operation_hi, item.operation_lo)
@@ -170,27 +174,43 @@ pub fn commit_ordered<M: CheckpointMirror, T: CheckpointTransport>(
             .ok_or(EOVERFLOW)?;
         record.operation_hi = item.operation_hi;
         record.operation_lo = item.operation_lo;
-        overlay.insert(key, record);
+        if let Some(index) = &mut overlay {
+            index.insert(key, record);
+        }
         pending.push(record);
     }
+    Ok(pending)
+}
 
-    let mut rest = pending.as_slice();
+pub fn take_chunk_for_limit(
+    pending: &[ServiceCheckpointRecordWire],
+    max_payload_bytes: usize,
+) -> Result<(Vec<u8>, usize), i32> {
     let mut framed = Vec::new();
+    let mut count = 0;
+    for record in pending.iter().take(SERVICE_CHECKPOINT_BATCH_MAX_RECORDS) {
+        let before = framed.len();
+        checkpoint_idl::append_framed(&mut framed, record).map_err(|_| EIO)?;
+        if framed.len() > max_payload_bytes {
+            framed.truncate(before);
+            break;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err(EIO);
+    }
+    Ok((framed, count))
+}
+
+pub fn commit_prepared<M: CheckpointMirror, T: CheckpointTransport>(
+    mirror: &mut M,
+    transport: &mut T,
+    mut rest: &[ServiceCheckpointRecordWire],
+) -> Result<(), i32> {
     while !rest.is_empty() {
-        framed.clear();
-        let mut count = 0;
-        for record in rest.iter().take(SERVICE_CHECKPOINT_BATCH_MAX_RECORDS) {
-            let before = framed.len();
-            checkpoint_idl::append_framed(&mut framed, record).map_err(|_| EIO)?;
-            if framed.len() > COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY {
-                framed.truncate(before);
-                break;
-            }
-            count += 1;
-        }
-        if count == 0 {
-            return Err(EIO);
-        }
+        let (framed, count) =
+            take_chunk_for_limit(rest, COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY)?;
         let (chunk, tail) = rest.split_at(count);
         let reply = transport.mutate_batch(count, &framed)?;
         let applied = usize::try_from(reply.applied).map_err(|_| EIO)?;
@@ -208,6 +228,15 @@ pub fn commit_ordered<M: CheckpointMirror, T: CheckpointTransport>(
         rest = tail;
     }
     Ok(())
+}
+
+pub fn commit_ordered<M: CheckpointMirror, T: CheckpointTransport>(
+    mirror: &mut M,
+    transport: &mut T,
+    items: &[BatchItem],
+) -> Result<(), i32> {
+    let pending = prepare_ordered(mirror, items)?;
+    commit_prepared(mirror, transport, &pending)
 }
 
 #[cfg(test)]

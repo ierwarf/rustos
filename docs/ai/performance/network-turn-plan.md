@@ -107,8 +107,8 @@ DVM의 raw 링을 앱에 노출하자는 뜻은 아니다.
 
 - 첫 후보는 사용자 매핑 대신 kernel-owned FIFO로 동기 응답만 분리한다. 동일
   open description의 `dup`/`fork`/fd 전달은 같은 FIFO를 쓰고, 커널이 커밋을
-  직렬화한다. [ABI 계약](../abi/policy-display.md#experimental-reply-free-tcp-tx)의
-  선택형 이미지로 기존 IPC와 비교한다. 추가 복사는 아직 제거하지 않았다.
+  직렬화한다. [FIFO 실험 기록](../session-handoff.md#network-speed-reply-free-tcp-send-experiment-2026-12-03)에
+  선택형 이미지와 기존 IPC의 비교가 있다. 추가 복사는 제거하지 않았다.
 - 짧은 송수신, `O_NONBLOCK`, EOF/RST, `poll`/`epoll`, half-close 및 종료와 revoke
   경합을 기존 동작과 대조한다. 데이터 경로를 분리하더라도 netd가 TCP 정책을 계속
   집행한다. 새 경로가 실제 왕복과 복사를 줄였는지는 호출·바이트·CPU로 검증한다.

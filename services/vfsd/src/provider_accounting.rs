@@ -46,6 +46,19 @@ impl VfsState {
         }
         self.billing.as_mut().ok_or(12)
     }
+    pub(super) fn prepare_open_charge(
+        &mut self,
+        remote_id: u64,
+        client_pid: u64,
+    ) -> Result<Result<(), Frame>, i32> {
+        match self.billing_mut()?.prepare_open(remote_id, client_pid)? {
+            Ok(_) => Ok(Ok(())),
+            Err(frame) => Ok(Err(frame)),
+        }
+    }
+    pub(super) fn commit_open_charge(&mut self, remote_id: u64, ack: Frame) -> Result<(), i32> {
+        self.billing_mut()?.commit_open_ack(remote_id, ack).map(|_| ())
+    }
     pub(super) fn bill_open_description(
         &mut self,
         remote_id: u64,
@@ -54,6 +67,21 @@ impl VfsState {
         self.billing_mut()?
             .ensure_open(remote_id, client_pid)
             .map(|_| ())
+    }
+    pub(super) fn prepare_close_refund(
+        &mut self,
+        remote_id: u64,
+    ) -> Result<Option<Frame>, i32> {
+        match self.billing.as_mut() {
+            Some(billing) => billing.prepare_close(remote_id),
+            None => Ok(None),
+        }
+    }
+    pub(super) fn commit_close_refund(&mut self, remote_id: u64, ack: Frame) -> Result<(), i32> {
+        match self.billing.as_mut() {
+            Some(billing) => billing.commit_close_ack(remote_id, ack),
+            None => Ok(()),
+        }
     }
     pub(super) fn cancel_unpublished_open_description(
         &mut self,

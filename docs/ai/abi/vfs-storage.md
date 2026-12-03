@@ -91,8 +91,11 @@
   durably in `vfsd`/`rootd` at explicit settle points: `lseek` passes
   `arg2 = desc.cursor()` with `VFS_LSEEK_FLAG_SYNC_CURSOR`; `write` passes
   `arg0 = desc.cursor()` with `VFS_WRITE_FLAG_CURSOR_SYNC` and updates the
-  kernel cursor from `response.aux`; and `fsync`/`fdatasync` flushes a dirty
-  cursor via `VFS_IPC_OP_CURSOR_SETTLE` (`VFS_CURSOR_SETTLE_SYNC = 3`) before
+  kernel cursor from `response.aux` (with non-`O_APPEND`, non-empty
+  `VFS_WRITE_FLAG_CURSOR_SYNC` skipping synchronous per-chunk `rootd`
+  checkpoints because Ring 0 already retains the live `kernelCursor`, while
+  `O_APPEND` and zero-byte writes still checkpoint durably); and `fsync`/`fdatasync`
+  flushes a dirty cursor via `VFS_IPC_OP_CURSOR_SETTLE` (`VFS_CURSOR_SETTLE_SYNC = 3`) before
   `VFS_IPC_OP_FSYNC`. Directory `getdents64` retains `vfsd`-owned opaque
   cookies and the `COMMIT`/`CANCEL` prepare/settle protocol.
   Cursor-using foreground syscalls (`read`, `write`, `lseek`, `fsync`,
@@ -346,6 +349,17 @@ namespace borrow or a second filesystem/cache. Runtime-supplied sleeping device
 waits and per-device response storage preserve progress across blocking IPC and
 old/new mounts. A write that overlaps a map's spans revokes it before media I/O.
 
+The FAT positional write adapter retains at most one flushed end-of-file
+cursor per mounted volume. An extending write can resume it without walking
+from the head of the chain only under the filesystem lock and after matching
+the exact directory slot, first cluster, and file length. Any intervening disk
+write invalidates it before the write can change media, including uncertain
+writes and namespace mutations. This is a seek hint, not a durability claim;
+`fsync` still issues the volume's device barrier. A partial-sector write can
+retain the exact sector read for its read-modify-write in the existing bounded
+windows. Future overlapping writes update that window, and uncertain writes
+invalidate it; a write never depends on speculative reads of other sectors.
+
 FAT path identity: the volume matches names ASCII-case-insensitively (and the
 engine resolves a long name and its 8.3 alias to one entry), so `/BIN/Ls` and
 `/bin/ls` are one file. Vfsd's `path_inode`/checkpoint `content_identity` hash
@@ -398,6 +412,11 @@ the read-only accelerator; TmpFs has it (next section).
   early-system sources. A source's full admitted chunk must not be mistaken
   for EOF merely because a larger outer buffer was offered. The storage-hold
   bound, exact returned prefix, cancellation and reply ownership are unchanged.
+  Compat can try this transport at 128 KiB for regular files. Below the
+  ordinary 256-KiB cutoff vfsd admits only a checked FAT read map and no active
+  inotify watches; unsupported turns fall back to inline reads. Detached
+  readers share the bounded map cache with inline reads and still validate the
+  map and storage epoch. The mmap threshold is unchanged.
 - **New VFS ops** (`VFS_IPC_ABI_VERSION` stays 5): `MKNOD`=34 (dirfd+path,
   `arg0`=st_mode; regular, socket and FIFO kinds are admitted where the volume supports them; device nodes are refused; used by Linux `mknod`/`mknodat` and netd bind), `CHMOD`=35,
   `FCHMOD`=36, `FALLOCATE`=37 (mode 0 and KEEP_SIZE), `FILE_LOCK`=38,
@@ -863,8 +882,12 @@ the read-only accelerator; TmpFs has it (next section).
   carries it in `StoragedBulkWriteRequest.end_ns` (formerly `reserved0`, which
   was required zero); storaged drops each at dequeue with `ETIMEDOUT` when the
   instant has passed, so a write the requester abandoned never executes late.
-  Control operations and writes retain the generic 4-KiB commercial payload. Reads additionally use
-  operation 12 and one dedicated exact 64-KiB response: an 80-byte fixed
+  Control operations and legacy small-write callers retain the generic 4-KiB
+  commercial payload. Vfsd uses `WRITE_BULK` for contiguous writeback of any
+  block-aligned size. Its reply is a 64-byte `StoragedBulkWriteResponse` with
+  the echoed full request header, status, reserved zero, generation and
+  completion count; it carries no payload. Reads additionally use operation 12 and one dedicated
+  exact 64-KiB response: an 80-byte fixed
   header plus at most 65,456 payload bytes. `vfsd` chooses only a
   block-aligned prefix of that payload (60 KiB for a 4-KiB logical block) and
   validates the echoed complete request header, generation, LBA, block count,
@@ -873,6 +896,33 @@ the read-only accelerator; TmpFs has it (next section).
   wider authority. `vfsd` still obtains geometry and performs FAT
   reads/writes/flushes only through storaged and never calls a physical
   boot-block broker.
+- **FAT writeback groups.** Dirty data lives in a bounded 8 MiB FAT writeback
+  cache indexed by 4 KiB windows with per-logical-block validity. Partially
+  written blocks are filled before publication; clean holes are never flushed.
+  A flush coalesces up to 32 disjoint, ordered runs, constrained by the 63 KiB
+  FAT staging limit and the bulk wire budget. The bulk envelope's group flag
+  changes `block_count` to run count, requires `lba=0` and no FUA, and carries
+  interleaved LE `lba:u64` / `blocks:u64` descriptors and their data. Storaged
+  validates every run before submitting, then pipelines disjoint runs while
+  reporting only the confirmed prefix. A lost or malformed reply (single or
+  grouped) does not authorize replay on this mount: further writes and barriers
+  fail until a remount establishes a new owner. `fsync` still sends the real
+  device barrier.
+- **Writable-device clean caches.** Vfsd's shared block owner may retain up to
+  32 MiB of clean physical blocks and the FAT volume up to 32 MiB of clean,
+  logical file pages. Storaged publishes a non-reusable read-proof token after
+  its device barrier. The kernel binds it to the live service publication and
+  the signed DVM generation. Vfsd checks the mount's exact proof before and
+  after staging cached data, without storage IPC. Ring 0 cache admission tests
+  only the already-installed transport for the expected generation, without
+  probing or materializing a geometry reply. It retains the transport lock,
+  full immutable header/signature checks and sticky revoke. An unavailable or
+  different proof fails closed; a new proof requires a remount even at the same media
+  generation. Writes revoke overlapping blocks and FAT map dependencies before
+  submission. File pages key on volume, object, map generation and offset;
+  buffered reads and mmap fills reuse them. Live writable shared mappings
+  still use the separate vfsd memfd backing. See [the read-path contract and
+  measurement lanes](../performance/file-read-path.md).
 - Storaged startup performs one generation-bound, non-mutating FLUSH and emits
   its storage E2E proof only after the request crosses the block broker and
   shared ring, the Linux DVM completes the read-only media barrier, and
@@ -1048,9 +1098,10 @@ the read-only accelerator; TmpFs has it (next section).
   plus exactly `payload_len` bytes, and the receiver validates the exact length
   (`StoragedBulkReadResponse::payload_of_reply`, `StoragedBulkWriteRequest::
   payload_of_request`); no tail is zero-filled and no byte past the received
-  length is read. Vfsd caches the storaged endpoint and pid, drops the cache on
-  any IPC error or envelope failure and retries once only when the endpoint id
-  changed, so a restarted storaged is found without a per-call lookup.
+  length is read. `WRITE_BULK` gets the fixed 64-byte completion reply.
+  Vfsd caches the storaged endpoint and pid and invalidates the binding on an
+  IPC or envelope failure. Reads can retry after a changed endpoint; writes
+  never retry an uncertain outcome.
 - Large IPC replies cost one validated copy into a reserved (unzeroed) buffer that
   becomes the frame spill by move (`complete_fast_reply_moving`), and one copy
   to the caller; the request direction uses the same direct copy. Storaged
@@ -1088,7 +1139,14 @@ the read-only accelerator; TmpFs has it (next section).
   acknowledged, after the supervisor has published it and rung the doorbell, so
   the worker never sleeps on the doorbell with an unpublished completion. The
   supervisor also rings the doorbell every eight unacknowledged completions so
-  RustOS can consume a long batch while it is still running. A cursor mismatch,
+  RustOS can consume a long batch while it is still running. At the end of a
+  write snapshot the worker rechecks the acquire-loaded producer and may
+  extend the snapshot up to one ring's worth of commands from its starting
+  cursor. It still requires the final publish/doorbell/ACK before sleeping.
+  The data-slot write copy uses fenced SSE4.1 streaming loads on supported
+  x86-64 CPUs for whole aligned WC cache lines, and exact-length `memcpy`
+  otherwise. Neither optimization changes command order, slot custody,
+  FUA, or barrier completion. A cursor mismatch,
   a missed deadline or an event out of order still quarantines the generation.
 - Sequential-read diagnostics (bounded, aggregate): the relay logs
   `rustos-dvm-block: read-stats` every 256 reads (`pread_us`, `pread_max_us`,

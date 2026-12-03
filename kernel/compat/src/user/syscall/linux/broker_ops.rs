@@ -7,6 +7,8 @@ use super::*;
 mod app_buffer_broker_ops;
 use app_buffer_broker_ops::*;
 
+#[path = "clean_cache_ops.rs"]
+mod clean_cache_ops;
 #[path = "device_broker_ops.rs"]
 mod device_broker_ops;
 #[path = "early_system_broker_ops.rs"]
@@ -33,6 +35,7 @@ pub(super) use net_broker_ops::packet_error_to_linux_errno;
 #[path = "waitset_broker_ops.rs"]
 pub(crate) mod waitset_broker_ops;
 
+use clean_cache_ops::*;
 use device_broker_ops::*;
 use early_system_broker_ops::*;
 use entropy_broker_ops::*;
@@ -80,6 +83,7 @@ pub(super) fn is_linux_rustos_broker_syscall(syscall_number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_ENTROPY_BROKER
             | linux_abi::SYS_RUSTOS_EARLY_SYSTEM_BROKER
             | rustos_user_abi::syscall::SYS_RUSTOS_PROC_FACTS_BROKER
+            | rustos_user_abi::syscall::SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER
     )
 }
 
@@ -136,6 +140,9 @@ pub(super) fn dispatch_linux_rustos_broker_syscall(frame: &SyscallFrame) -> u64 
         }
         rustos_user_abi::syscall::SYS_RUSTOS_PROC_FACTS_BROKER => {
             super::service_ops::proc_identity::syscall_linux_rustos_proc_facts_broker(frame.rdi)
+        }
+        rustos_user_abi::syscall::SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER => {
+            syscall_linux_rustos_vfs_clean_cache_broker(frame.rdi)
         }
         _ => linux_errno(LINUX_ENOSYS),
     }

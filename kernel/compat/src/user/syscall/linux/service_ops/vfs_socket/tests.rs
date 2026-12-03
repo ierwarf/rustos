@@ -96,6 +96,17 @@ fn remote_vfs_refs_are_local_and_provider_close_is_final_only() {
 }
 
 #[test]
+fn remote_vfs_guard_keeps_final_release_in_the_registry() {
+    let id = u64::MAX - 0x5f6;
+    register_remote_vfs_open_description(id).unwrap();
+    let slot = pin_remote_vfs_descriptor_ref(id).unwrap();
+    drop(RemoteVfsRefGuard { remote_id: id, slot: Some(slot) });
+    // The common guard drop consumed only its own pin, not the fd's ref.
+    assert_eq!(release_remote_vfs_descriptor_ref(id), Ok(true));
+    assert_eq!(release_remote_vfs_descriptor_ref(id), Err(LINUX_EBADF));
+}
+
+#[test]
 fn remote_vfs_registry_preserves_collision_chains_across_tombstones() {
     let first = 0xfedc_ba98_7654_0001;
     let bucket = RemoteVfsRefRegistry::probe_start(first);
@@ -320,31 +331,31 @@ fn regular_file_read_mid_transfer_fault_advances_cursor_by_exact_copied_chunks()
         Some(remote.description().as_ref()),
         remote.cursor(),
         0x2000,
-        150_000,
+        2 * INLINE_ALIGNED_READ_BYTES,
         &mut transport,
         |dest, bytes| {
             chunk_index += 1;
             if chunk_index == 1 {
                 assert_eq!(dest, 0x2000);
-                assert_eq!(bytes.len(), VFS_IPC_PAYLOAD_CAPACITY);
+                assert_eq!(bytes.len(), INLINE_ALIGNED_READ_BYTES);
                 Ok(())
             } else {
                 Err(LINUX_EFAULT)
             }
         },
     );
-    assert_eq!(result, VFS_IPC_PAYLOAD_CAPACITY as u64);
-    assert_eq!(remote.cursor(), VFS_IPC_PAYLOAD_CAPACITY as u64);
+    assert_eq!(result, INLINE_ALIGNED_READ_BYTES as u64);
+    assert_eq!(remote.cursor(), INLINE_ALIGNED_READ_BYTES as u64);
     assert_eq!(remote.durable_cursor(), 0);
     assert!(remote.is_dirty(4));
     assert_eq!(
         transport.ops,
         alloc::vec![
-            (VFS_IPC_OP_PREAD64, 0, VFS_IPC_PAYLOAD_CAPACITY),
+            (VFS_IPC_OP_PREAD64, 0, INLINE_ALIGNED_READ_BYTES),
             (
                 VFS_IPC_OP_PREAD64,
-                VFS_IPC_PAYLOAD_CAPACITY as u64,
-                VFS_IPC_PAYLOAD_CAPACITY
+                INLINE_ALIGNED_READ_BYTES as u64,
+                INLINE_ALIGNED_READ_BYTES
             ),
         ]
     );
@@ -352,6 +363,8 @@ fn regular_file_read_mid_transfer_fault_advances_cursor_by_exact_copied_chunks()
 
 #[test]
 fn regular_file_bulk_read_partial_fault_and_eopnotsupp_fallback_keep_exact_cursor() {
+    use rustos_user_abi::syscall::VFS_BULK_READ_MIN_BYTES;
+
     let bulk_remote = multitask::RemoteVfsHandle::new_with_epoch(
         79,
         multitask::RemoteVfsHandleKind::File,
@@ -386,30 +399,28 @@ fn regular_file_bulk_read_partial_fault_and_eopnotsupp_fallback_keep_exact_curso
         alloc::vec![(VFS_IPC_OP_BULK_READ, 0, VFS_BULK_READ_MIN_BYTES)]
     );
 
+    let subthreshold_len = MAPPED_FILE_BULK_READ_MIN_BYTES;
     let fallback_remote = multitask::RemoteVfsHandle::new_with_epoch(
         80,
         multitask::RemoteVfsHandleKind::File,
         alloc::string::String::from("/proc/1/stat"),
-        (VFS_BULK_READ_MIN_BYTES + 128) as u64,
+        subthreshold_len as u64,
         0,
         2,
     )
     .expect("remote handle");
-    let mut fallback_transport = MockRegularFileReadTransport::new(VFS_BULK_READ_MIN_BYTES + 128);
+    let mut fallback_transport = MockRegularFileReadTransport::new(subthreshold_len);
     fallback_transport.bulk_error = Some(LINUX_EOPNOTSUPP);
     let fallback_read = read_remote_vfs_file_loop(
         Some(fallback_remote.description().as_ref()),
         fallback_remote.cursor(),
         0x8000,
-        VFS_BULK_READ_MIN_BYTES + 128,
+        subthreshold_len,
         &mut fallback_transport,
         |_, _| Ok(()),
     );
-    assert_eq!(fallback_read, (VFS_BULK_READ_MIN_BYTES + 128) as u64);
-    assert_eq!(
-        fallback_remote.cursor(),
-        (VFS_BULK_READ_MIN_BYTES + 128) as u64
-    );
+    assert_eq!(fallback_read, subthreshold_len as u64);
+    assert_eq!(fallback_remote.cursor(), subthreshold_len as u64);
     assert_eq!(fallback_transport.ops[0].0, VFS_IPC_OP_BULK_READ);
     assert!(
         fallback_transport.ops[1..]

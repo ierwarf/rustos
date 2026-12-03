@@ -26,6 +26,16 @@ pub struct File<'a, IO: ReadWriteSeek, TP, OCC> {
     dirty: bool,
 }
 
+/// Position at the end of a flushed regular file. Only reuse this hint while
+/// the caller can prove that no disk write has occurred since it was captured.
+#[derive(Clone, Copy)]
+pub struct FileAppendCursor {
+    entry_offset: u64,
+    first_cluster: u32,
+    tail_cluster: u32,
+    end: u32,
+}
+
 /// An extent containing a file's data on disk.
 ///
 /// This is created by the `extents` method on `File`, and represents
@@ -43,6 +53,40 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
     /// mutation generation, not treat a reusable slot as a persistent inode.
     pub fn directory_entry_offset(&self) -> Option<u64> {
         self.entry.as_ref().map(DirEntryEditor::position)
+    }
+
+    /// Captures the cursor after the file's data and entry have been flushed.
+    pub fn append_cursor(&self) -> Option<FileAppendCursor> {
+        let end = self.size()?;
+        if self.dirty || self.is_dir() || end == 0 || self.offset != end {
+            return None;
+        }
+        Some(FileAppendCursor {
+            entry_offset: self.directory_entry_offset()?,
+            first_cluster: self.first_cluster?,
+            tail_cluster: self.current_cluster?,
+            end,
+        })
+    }
+
+    /// Resumes a cursor captured from this mounted filesystem. The caller
+    /// must invalidate the hint on any intervening disk write (including an
+    /// unsuccessful one), or dismount. Entry equality alone cannot detect
+    /// cluster reuse. On mismatch the current seek position is untouched.
+    pub fn try_resume_append(&mut self, cursor: FileAppendCursor) -> bool {
+        if self.dirty
+            || self.is_dir()
+            || self.directory_entry_offset() != Some(cursor.entry_offset)
+            || self.first_cluster != Some(cursor.first_cluster)
+            || self.size() != Some(cursor.end)
+            || !self.fs.valid_data_cluster(cursor.first_cluster)
+            || !self.fs.valid_data_cluster(cursor.tail_cluster)
+        {
+            return false;
+        }
+        self.offset = cursor.end;
+        self.current_cluster = Some(cursor.tail_cluster);
+        true
     }
 
     pub(crate) fn new(
@@ -378,7 +422,37 @@ impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Write for File<'_, IO, TP, OCC> {
             if let Some(n) = next_cluster {
                 n
             } else {
-                // end of chain reached - allocate new cluster
+                // end of chain reached - allocate batch of contiguous clusters when appending multiple full clusters
+                let full_clusters = (buf.len().min(bytes_left_until_max_file_size)) / (cluster_size as usize);
+                if full_clusters > 1
+                    && self.fs.fat_type() == crate::fs::FatType::Fat32
+                    && !self.is_dir()
+                {
+                    let max_batch = u32::try_from(full_clusters).unwrap_or(u32::MAX);
+                    let (first_new, allocated) =
+                        self.fs.alloc_contiguous_clusters(self.current_cluster, max_batch, false)?;
+                    if self.first_cluster.is_none() {
+                        self.set_first_cluster(first_new);
+                    }
+                    if !self.fs.valid_data_cluster(first_new)
+                        || allocated == 0
+                        || !self.fs.valid_data_cluster(first_new + allocated - 1)
+                    {
+                        return Err(Error::CorruptedFileSystem);
+                    }
+                    let total_bytes = (allocated as usize) * (cluster_size as usize);
+                    let offset_in_fs = self.fs.offset_from_cluster(first_new);
+                    {
+                        let mut disk = self.fs.disk.borrow_mut();
+                        disk.seek(SeekFrom::Start(offset_in_fs))?;
+                        disk.write_all(&buf[..total_bytes])?;
+                    }
+                    self.dirty = true;
+                    self.offset += total_bytes as u32;
+                    self.current_cluster = Some(first_new + allocated - 1);
+                    self.update_dir_entry_after_write();
+                    return Ok(total_bytes);
+                }
                 let new_cluster = self.fs.alloc_cluster(self.current_cluster, self.is_dir())?;
                 trace!("allocated cluster {}", new_cluster);
                 if self.first_cluster.is_none() {

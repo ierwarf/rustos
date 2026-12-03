@@ -146,6 +146,12 @@ pub fn request_deferred_reschedule() {
     crate::multitask::request_deferred_reschedule();
 }
 
+/// Give an existing local IRQ wake request an earlier scheduler safe point.
+/// Does not publish a request, grant priority, or reschedule a remote CPU.
+pub fn expedite_pending_device_irq_reschedule() {
+    crate::multitask::expedite_pending_device_irq_reschedule();
+}
+
 pub use crate::multitask::{
     housekeeping_kicked, kick_housekeeping, kick_service_cleanup, register_housekeeping_task,
     register_service_cleanup_task, service_cleanup_kicked, take_housekeeping_kick,

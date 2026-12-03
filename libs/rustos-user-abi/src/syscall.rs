@@ -319,6 +319,55 @@ pub const SYS_RUSTOS_PRODUCT_MILESTONE: u64 = 0x5255_0046;
 pub const SYS_RUSTOS_PROC_FACTS_BROKER: u64 = 0x5255_0066;
 /// InputPolicy-only proof of the received READ request's live subject and fd.
 pub const SYS_RUSTOS_INPUT_READ_CHECK_BROKER: u64 = 0x5255_0068;
+/// VfsPolicy-only custody of the Ring 0 clean file-page cache data plane.
+///
+/// Ring 3 `vfsd` owns namespace resolution, permissions, FAT extent maps,
+/// writes, and invalidation policy. Ring 0 stores only clean DVM-proof-bound
+/// 4 KiB frames and copies exact hits to callers without a `vfsd` IPC hop.
+pub const SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER: u64 = 0x5255_0070;
+pub const VFS_CLEAN_CACHE_ABI_VERSION: u32 = 1;
+pub const VFS_CLEAN_CACHE_OP_SUPPLY: u32 = 1;
+pub const VFS_CLEAN_CACHE_OP_BIND: u32 = 2;
+pub const VFS_CLEAN_CACHE_OP_RETIRE: u32 = 3;
+pub const VFS_CLEAN_CACHE_OP_SET_FLAGS: u32 = 4;
+pub const VFS_CLEAN_CACHE_OP_PREWARM: u32 = 5;
+pub const VFS_CLEAN_CACHE_OP_DRAIN_DIRTY: u32 = 6;
+pub const VFS_CLEAN_CACHE_OP_ACK_DIRTY: u32 = 7;
+pub const VFS_CLEAN_CACHE_FLAG_INOTIFY_ACTIVE: u64 = 1 << 0;
+pub const VFS_CLEAN_CACHE_FLAG_WRITABLE: u64 = 1 << 1;
+pub const VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES: usize = 512 * 1024;
+pub const VFS_CLEAN_CACHE_MAX_DRAIN_PAGES: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RustosVfsCleanCacheArgs {
+    pub abi_version: u32,
+    pub op: u32,
+    pub volume: u64,
+    pub object: u64,
+    pub generation: u64,
+    pub dvm_generation: u64,
+    pub proof_serial: u64,
+    pub file_len: u64,
+    pub offset: u64,
+    pub data_ptr: u64,
+    pub data_len: u64,
+    pub remote_id: u64,
+    pub flags: u64,
+}
+const _: () = assert!(core::mem::size_of::<RustosVfsCleanCacheArgs>() == 96);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RustosVfsCleanDirtyEntry {
+    pub volume: u64,
+    pub object: u64,
+    pub page_index: u64,
+    pub write_seq: u64,
+    pub valid_bytes: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<RustosVfsCleanDirtyEntry>() == 40);
 pub const PROC_FACTS_BROKER_ABI_VERSION: u16 = 1;
 pub const PROC_FACTS_OP_PROCESS: u16 = 1;
 pub const PROC_FACTS_OP_THREAD: u16 = 2;
@@ -1060,6 +1109,10 @@ pub const VFS_LSEEK_FLAG_SYNC_CURSOR: u32 = 1 << 0;
 /// kernel cursor for non-`O_APPEND` writes and `response.aux` returns the
 /// updated durable cursor.
 pub const VFS_WRITE_FLAG_CURSOR_SYNC: u32 = 1 << 0;
+/// Stateless `PREAD64` reads up to `VFS_IPC_PAYLOAD_CAPACITY` can request a
+/// header followed by exact payload instead of a zero-padded 64 KiB reply.
+pub const VFS_PREAD_FLAG_SMALL_REPLY: u32 = 1 << 0;
+pub const VFS_SMALL_READ_MAX_BYTES: usize = VFS_IPC_PAYLOAD_CAPACITY;
 /// Batched fd readiness: `payload_len` is `n * size_of::<LinuxPollFd>()` for
 /// `1 <= n <= VFS_POLL_BATCH_MAX` and the reply echoes the same array with
 /// `revents` filled in. `value` is the number of ready entries. The bound is
@@ -1328,6 +1381,21 @@ mod waitset_interest_verification {
 }
 pub const VFS_IPC_PATH_CAPACITY: usize = 512;
 pub const VFS_IPC_REQUEST_PAYLOAD_CAPACITY: usize = 512;
+/// Large regular-file WRITE/PWRITE64: one ordinary request with empty inline
+/// payload, followed by exactly `arg1` data bytes in whole 512-byte granules.
+/// Vfsd statically checks that no fixed request length is in this sized family.
+pub const VFS_LARGE_WRITE_MIN_BYTES: usize = 1024;
+pub const VFS_LARGE_WRITE_MAX_BYTES: usize = 60 * 1024;
+pub const VFS_LARGE_WRITE_GRANULE_BYTES: usize = 512;
+pub const VFS_LARGE_WRITE_MAX_WIRE: usize =
+    core::mem::size_of::<VfsIpcRequest>() + VFS_LARGE_WRITE_MAX_BYTES;
+
+pub const fn vfs_large_write_wire_len(len: usize) -> bool {
+    let header = core::mem::size_of::<VfsIpcRequest>();
+    len >= header + VFS_LARGE_WRITE_MIN_BYTES
+        && len <= VFS_LARGE_WRITE_MAX_WIRE
+        && (len - header).is_multiple_of(VFS_LARGE_WRITE_GRANULE_BYTES)
+}
 /// Fixed bytes preceding `VfsIpcResponse::payload` in the version-4 wire ABI.
 ///
 /// Keeping the response exactly one maximum inline IPC message lets a remote
@@ -1602,12 +1670,19 @@ pub const BLOCK_BROKER_OP_DVM_WAIT_TICKET: u16 = 8;
 pub const BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET: u16 = 9;
 /// Wait for the ready generation to differ from expected_generation (zero means unready).
 pub const BLOCK_BROKER_OP_DVM_WAIT_READY: u16 = 10;
+/// Publish/withdraw a storaged cache proof; a flagged withdrawal permanently
+/// fences that media generation. The VFS check exposes only the proof token.
+pub const BLOCK_BROKER_OP_DVM_CACHE_PUBLISH: u16 = 11;
+pub const BLOCK_BROKER_OP_DVM_CACHE_WITHDRAW: u16 = 12;
+pub const BLOCK_BROKER_OP_DVM_CACHE_CHECK: u16 = 13;
 pub const BLOCK_BROKER_WAIT_TICKET_SET_MAX: usize = 64;
 pub const BLOCK_BROKER_FLAG_FUA: u32 = 1 << 0;
 /// For WAIT_TICKET_SET: also return on a newer live read in the same
 /// generation so the pump can collect it into a fresh snapshot.
 pub const BLOCK_BROKER_FLAG_WATCH_NEW_READS: u32 = 1 << 1;
-pub const BLOCK_BROKER_KNOWN_FLAGS: u32 = BLOCK_BROKER_FLAG_FUA | BLOCK_BROKER_FLAG_WATCH_NEW_READS;
+pub const BLOCK_BROKER_FLAG_CACHE_QUARANTINE: u32 = 1 << 2;
+pub const BLOCK_BROKER_KNOWN_FLAGS: u32 = BLOCK_BROKER_FLAG_FUA
+    | BLOCK_BROKER_FLAG_WATCH_NEW_READS | BLOCK_BROKER_FLAG_CACHE_QUARANTINE;
 pub const BLOCK_BROKER_INFO_FLAG_READ_ONLY: u32 = 1 << 0;
 pub const BLOCK_BROKER_MAX_IO_BYTES: usize = 64 * 1024;
 pub const EARLY_SYSTEM_BROKER_ABI_VERSION: u16 = 1;
@@ -2068,6 +2143,18 @@ pub const COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH: u16 = 30;
 /// Upper bound on records per MUTATE_BATCH request (also bounded by the
 /// 4 KiB request payload).
 pub const SERVICE_CHECKPOINT_BATCH_MAX_RECORDS: usize = 16;
+/// Combined open-description commit: `PROVIDER_SESSION_CHARGE` followed by
+/// `SERVICE_CHECKPOINT_MUTATE_BATCH` in one rootd IPC.
+/// Request: `arg0 = service`, `payload = [provider_wire Frame] || [framed records]`.
+/// Reply carries the encoded CHARGE `ack` Frame in `payload` whenever CHARGE
+/// succeeded (even if the checkpoint batch returned a partial-prefix error).
+pub const COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH: u16 = 33;
+/// Combined close-description commit: `SERVICE_CHECKPOINT_MUTATE` (tombstone)
+/// followed by `PROVIDER_SESSION_RELEASE`/`CANCEL` in one rootd IPC.
+/// Request: `arg0 = service`, `payload = [provider_wire Frame] || [encoded record]`.
+/// Reply carries `value0 = record.revision`, and if checkpoint committed while
+/// RELEASE/CANCEL failed, sets `value1 = 1` on error so caller does not replay close.
+pub const COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE: u16 = 34;
 pub const SERVICE_CHECKPOINT_ABI_VERSION: u16 = 1;
 pub const SERVICE_CHECKPOINT_FLAG_TOMBSTONE: u16 = 1 << 0;
 pub const SERVICE_CHECKPOINT_VALUE_CAPACITY: usize = 64;
@@ -2147,6 +2234,9 @@ pub const COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK: u16 = 13;
 /// recovery is distinguishable from no change. Valid while unready.
 pub const COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH: u16 = 14;
 pub const COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA: u64 = 1 << 0;
+/// Grouped non-FUA writeback uses the bulk envelope, `lba=0`, `block_count`
+/// as run count, and an interleaved descriptor/data payload.
+pub mod storage_write_batch;
 /// Fixed bytes preceding `StoragedBulkReadResponse::payload`.
 pub const STORAGED_BULK_READ_RESPONSE_HEADER_BYTES: usize = 80;
 /// The largest block-aligned read reply that fits in one inline IPC message.
@@ -2520,6 +2610,119 @@ impl CommercialMaxProtocolResponse {
     }
 }
 
+/// Short rootd checkpoint frames are distinguished from the legacy envelope
+/// by their exact wire length. They carry no path, descriptors or capabilities.
+/// Only the prefix through the declared payload is transmitted.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RootdCheckpointRequestPrefix {
+    pub header: CommercialMaxProtocolHeader,
+    pub service: u64,
+    pub cursor: u64,
+    pub payload_len: u32,
+    pub reserved: u32,
+}
+
+impl RootdCheckpointRequestPrefix {
+    pub fn allows(header: CommercialMaxProtocolHeader) -> bool {
+        header.protocol == COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR
+            && matches!(header.op,
+                COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE
+                | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH
+                | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT
+                | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN
+                | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH
+                | COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let payload = bytes.get(core::mem::size_of::<Self>()..)?;
+        // SAFETY: The preceding length check covers the prefix. Its fields
+        // are all integers (any bit pattern is valid); alignment is not required.
+        let prefix = unsafe { bytes.as_ptr().cast::<Self>().read_unaligned() };
+        (Self::allows(prefix.header)
+            && prefix.reserved == 0
+            && checkpoint_frame_len(core::mem::size_of::<Self>(), prefix.payload_len)
+                == Some(bytes.len()))
+            .then_some((prefix, payload))
+    }
+}
+
+#[repr(C)]
+pub struct RootdCheckpointRequest {
+    pub prefix: RootdCheckpointRequestPrefix,
+    pub payload: [u8; COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY],
+}
+
+impl RootdCheckpointRequest {
+    pub fn new(header: CommercialMaxProtocolHeader, service: u64) -> Self {
+        Self {
+            prefix: RootdCheckpointRequestPrefix {
+                header, service, cursor: 0, payload_len: 0, reserved: 0,
+            },
+            payload: [0; COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY],
+        }
+    }
+
+    pub fn wire_len(&self) -> Option<usize> {
+        checkpoint_frame_len(core::mem::offset_of!(Self, payload), self.prefix.payload_len)
+    }
+}
+
+#[repr(C)]
+pub struct RootdCheckpointResponse {
+    pub header: CommercialMaxProtocolHeader,
+    pub status: i32,
+    pub payload_len: u32,
+    pub value0: u64,
+    pub value1: u64,
+    pub payload: [u8; COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY],
+}
+
+impl RootdCheckpointResponse {
+    pub const PREFIX_LEN: usize = core::mem::offset_of!(Self, payload);
+
+    pub fn new(header: CommercialMaxProtocolHeader) -> Self {
+        Self {
+            header, status: 0, payload_len: 0, value0: 0, value1: 0,
+            payload: [0; COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY],
+        }
+    }
+
+    pub fn wire_len(&self) -> Option<usize> {
+        checkpoint_frame_len(Self::PREFIX_LEN, self.payload_len)
+    }
+}
+
+fn checkpoint_frame_len(prefix_len: usize, payload_len: u32) -> Option<usize> {
+    let payload_len = payload_len as usize;
+    (payload_len <= COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY).then(|| prefix_len + payload_len)
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<CommercialMaxProtocolHeader>() == 40);
+    assert!(size_of::<RootdCheckpointRequestPrefix>() == 64);
+    assert!(offset_of!(RootdCheckpointRequest, payload) == 64);
+    assert!(RootdCheckpointResponse::PREFIX_LEN == 64);
+    assert!(size_of::<RootdCheckpointRequest>() < size_of::<CommercialMaxProtocolRequest>());
+};
+
+/// Fixed, payload-free ACK for `DVM_BLOCK_WRITE_BULK`, including grouped
+/// writes. `value0` is the admitted generation; `value1` is the confirmed
+/// byte count (single write) or committed run prefix (group).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StoragedBulkWriteResponse {
+    pub header: CommercialMaxProtocolHeader,
+    pub status: i32,
+    pub reserved: u32,
+    pub value0: u64,
+    pub value1: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<StoragedBulkWriteResponse>() == 64);
+
 /// Dedicated large reply for storaged reads.
 ///
 /// The request keeps using `CommercialMaxProtocolRequest`; only the response
@@ -2657,7 +2860,11 @@ impl StoragedBulkWriteRequest {
         self.header.version == COMMERCIAL_MAX_PROTOCOL_ABI_VERSION
             && self.header.protocol == COMMERCIAL_MAX_PROTOCOL_STORAGED
             && self.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK
-            && (self.flags as u64) & !COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA == 0
+            && (if self.flags == storage_write_batch::FLAG {
+                self.lba == 0 && (2..=storage_write_batch::MAX_RUNS as u64).contains(&self.block_count)
+            } else {
+                (self.flags as u64) & !COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA == 0
+            })
             && self.generation != 0
             && self.block_count != 0
             && self.payload_len != 0
@@ -3068,6 +3275,26 @@ pub struct VfsIpcRequest {
     pub payload: [u8; VFS_IPC_REQUEST_PAYLOAD_CAPACITY],
 }
 
+impl VfsIpcRequest {
+    pub fn wants_small_read_reply(&self) -> bool {
+        self.op == VFS_IPC_OP_PREAD64
+            && self.flags == VFS_PREAD_FLAG_SMALL_REPLY
+            && (1..=VFS_SMALL_READ_MAX_BYTES as u64).contains(&self.arg1)
+    }
+
+    /// Checks only the additional framing; the normal VFS request and sender
+    /// validation still applies before any side effect.
+    pub fn large_write_shape(&self, data_len: usize) -> bool {
+        ((self.op == VFS_IPC_OP_WRITE && self.flags == VFS_WRITE_FLAG_CURSOR_SYNC)
+            || (self.op == VFS_IPC_OP_PWRITE64 && self.flags == 0))
+            && self.path_len == 0
+            && self.payload_len == 0
+            && self.arg1 == data_len as u64
+            && (VFS_LARGE_WRITE_MIN_BYTES..=VFS_LARGE_WRITE_MAX_BYTES).contains(&data_len)
+            && data_len.is_multiple_of(VFS_LARGE_WRITE_GRANULE_BYTES)
+    }
+}
+
 impl Default for VfsIpcRequest {
     fn default() -> Self {
         Self {
@@ -3111,6 +3338,39 @@ pub struct VfsIpcResponse {
     pub value: u64,
     pub aux: u64,
     pub payload: [u8; VFS_IPC_PAYLOAD_CAPACITY],
+}
+
+/// These control replies use the ordinary header and only their declared
+/// payload. OPENAT carries its resolved path; the other ops carry no data.
+pub const fn vfs_uses_exact_control_reply(op: u16) -> bool {
+    matches!(op, VFS_IPC_OP_OPENAT | VFS_IPC_OP_CLOSE | VFS_IPC_OP_CHECKPOINT_ACK
+        | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64 | VFS_IPC_OP_FSYNC)
+}
+
+pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<usize> {
+    let max_data = if op == VFS_IPC_OP_OPENAT { VFS_IPC_PATH_CAPACITY } else { 0 };
+    if vfs_uses_exact_control_reply(op) && payload_len as usize <= max_data {
+        Some(VFS_IPC_RESPONSE_HEADER_BYTES + payload_len as usize)
+    } else {
+        None
+    }
+}
+
+/// Borrow a small read's actual bytes directly from the IPC receive buffer.
+pub fn decode_vfs_small_read(bytes: &[u8], wanted: u64) -> Option<(i32, &[u8])> {
+    use core::mem::offset_of;
+    let (head, data) = bytes.split_at_checked(VFS_IPC_RESPONSE_HEADER_BYTES)?;
+    let field = |offset: usize, n: usize| &head[offset..offset + n];
+    let version = u16::from_ne_bytes(field(offset_of!(VfsIpcResponse, version), 2).try_into().ok()?);
+    let op = u16::from_ne_bytes(field(offset_of!(VfsIpcResponse, op), 2).try_into().ok()?);
+    let status = i32::from_ne_bytes(field(offset_of!(VfsIpcResponse, status), 4).try_into().ok()?);
+    let reserved = u16::from_ne_bytes(field(offset_of!(VfsIpcResponse, reserved0), 2).try_into().ok()?);
+    let len = u32::from_ne_bytes(field(offset_of!(VfsIpcResponse, payload_len), 4).try_into().ok()?) as usize;
+    let value = u64::from_ne_bytes(field(offset_of!(VfsIpcResponse, value), 8).try_into().ok()?);
+    (version == VFS_IPC_ABI_VERSION && op == VFS_IPC_OP_PREAD64 && reserved == 0
+        && len == data.len() && len <= VFS_SMALL_READ_MAX_BYTES && len as u64 <= wanted
+        && if status == 0 { value == len as u64 } else { data.is_empty() })
+        .then_some((status, data))
 }
 
 impl Default for VfsIpcResponse {
@@ -4925,6 +5185,8 @@ crate::user_wire!(RustosMmFdBrokerResult { kind: u16, reserved0: u16, path_len: 
 crate::user_wire!(RustosMmMapBrokerResult { addr: u64, len: u64 });
 crate::user_wire!(RustosMmConflictBrokerResult { start: u64, end: u64 });
 crate::user_wire!(InputDvmRecordWire { transport_generation: u64, flags: u32, len: u16, reserved0: u16, bytes: [u8; INPUTD_DVM_RECORD_BYTES] });
+crate::user_wire!(RustosVfsCleanCacheArgs { abi_version: u32, op: u32, volume: u64, object: u64, generation: u64, dvm_generation: u64, proof_serial: u64, file_len: u64, offset: u64, data_ptr: u64, data_len: u64, remote_id: u64, flags: u64 });
+crate::user_wire!(RustosVfsCleanDirtyEntry { volume: u64, object: u64, page_index: u64, write_seq: u64, valid_bytes: u32, flags: u32 });
 crate::user_wire!(VfsStatFsWire { f_type: i64, f_bsize: i64, f_blocks: u64, f_bfree: u64, f_bavail: u64, f_files: u64, f_ffree: u64, f_fsid: [i32; 2], f_namelen: i64, f_frsize: i64, f_flags: i64, f_spare: [i64; 4] });
 
 #[cfg(test)]

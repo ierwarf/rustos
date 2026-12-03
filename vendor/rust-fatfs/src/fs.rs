@@ -525,6 +525,36 @@ impl<IO: Read + Write + Seek, TP, OCC> FileSystem<IO, TP, OCC> {
         Ok(cluster)
     }
 
+    pub(crate) fn alloc_contiguous_clusters(
+        &self,
+        prev_cluster: Option<u32>,
+        max_clusters: u32,
+        zero: bool,
+    ) -> Result<(u32, u32), Error<IO::Error>> {
+        trace!("alloc_contiguous_clusters max={}", max_clusters);
+        let hint = self.fs_info.borrow().next_free_cluster;
+        let (cluster, count) = {
+            let mut fat = self.fat_slice();
+            crate::table::alloc_contiguous_clusters(
+                &mut fat,
+                self.fat_type,
+                prev_cluster,
+                hint,
+                self.total_clusters,
+                max_clusters,
+            )?
+        };
+        if zero {
+            let mut disk = self.disk.borrow_mut();
+            disk.seek(SeekFrom::Start(self.offset_from_cluster(cluster)))?;
+            write_zeros(&mut *disk, u64::from(count) * u64::from(self.cluster_size()))?;
+        }
+        let mut fs_info = self.fs_info.borrow_mut();
+        fs_info.set_next_free_cluster(cluster + count);
+        fs_info.map_free_clusters(|n| n.saturating_sub(count));
+        Ok((cluster, count))
+    }
+
     /// Returns status flags for this volume.
     ///
     /// # Errors
@@ -647,6 +677,16 @@ impl<IO: Read + Write + Seek, TP, OCC> FileSystem<IO, TP, OCC> {
             }
         };
         Dir::new(root_rdr, self)
+    }
+
+    /// Returns a directory starting at an already-resolved data cluster.
+    #[must_use]
+    pub fn dir_from_cluster(&self, first_cluster: u32) -> Option<Dir<'_, IO, TP, OCC>> {
+        if !self.valid_data_cluster(first_cluster) {
+            return None;
+        }
+        let rdr = DirRawStream::File(File::new(Some(first_cluster), None, self));
+        Some(Dir::new(rdr, self))
     }
 }
 

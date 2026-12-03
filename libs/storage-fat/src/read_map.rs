@@ -23,7 +23,6 @@ use storage_core::file_io::{FileCapabilities, FileIdentity, FileRange, FileReadM
 pub struct FatReadView<'a, D: BlockDevice> {
     volume: &'a FatVolume<D>,
     map: &'a FileReadMap,
-    scratch: &'a mut [u8],
 }
 
 /// Owns only a checked map and the serialized device, not the FAT namespace.
@@ -31,17 +30,131 @@ pub struct FatReadView<'a, D: BlockDevice> {
 pub struct FatReadSource<D: BlockDevice> {
     device: Arc<DeviceCell<D>>,
     map: Arc<FileReadMap>,
-    scratch: Vec<u8>,
+}
+
+fn map_is_current_in(identity: u64, maps: &map_registry::MapRegistry, map: &FileReadMap) -> bool {
+    let id = map.identity();
+    id.volume == identity && maps.is_current(id.object, id.generation)
 }
 
 fn map_is_current<D>(dev: &SharedDevice<D>, map: &FileReadMap) -> bool {
+    map_is_current_in(dev.identity, &dev.maps, map)
+}
+
+struct SharedDeviceOverlay<'a, D: BlockDevice> {
+    dev: &'a mut SharedDevice<D>,
+    touched_dirty: bool,
+}
+
+impl<D: BlockDevice> BlockDevice for SharedDeviceOverlay<'_, D> {
+    fn logical_block_size(&self) -> usize {
+        self.dev.block_size
+    }
+
+    fn block_count(&self) -> u64 {
+        self.dev.device.block_count()
+    }
+
+    fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
+        if self.dev.read_blocks_overlay(lba, out)? {
+            self.touched_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, _lba: u64, _input: &[u8]) -> IoResult<()> {
+        Err(StorageError::Unsupported)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MappedReadOutcome {
+    pub bytes: usize,
+    pub proof_serial: Option<u64>,
+    pub from_local_cache: bool,
+}
+
+fn read_mapped<D: BlockDevice>(
+    dev: &mut SharedDevice<D>, map: &FileReadMap, offset: u64, out: &mut [u8],
+) -> Result<usize, RangeError> {
+    read_mapped_tracked(dev, map, offset, out).map(|outcome| outcome.bytes)
+}
+
+fn read_mapped_tracked<D: BlockDevice>(
+    dev: &mut SharedDevice<D>, map: &FileReadMap, offset: u64, out: &mut [u8],
+) -> Result<MappedReadOutcome, RangeError> {
+    if !map_is_current_in(dev.identity, &dev.maps, map) { return Err(RangeError::Stale); }
+    let want = out.len().min(usize::try_from(map.len().saturating_sub(offset)).unwrap_or(usize::MAX));
+    let page = file_pages::PAGE_BYTES as u64;
+    let cacheable_shape = want > 0
+        && want <= 512 * 1024
+        && offset.is_multiple_of(page)
+        && (want.is_multiple_of(file_pages::PAGE_BYTES) || offset + want as u64 == map.len());
+    let Some(proof) = dev.device.read_cache_proof().map_err(RangeError::Io)? else {
+        let mut scratch = core::mem::take(&mut dev.scratch);
+        let mut overlay = SharedDeviceOverlay { dev, touched_dirty: false };
+        let res = map.read_at(&mut overlay, offset, out, &mut scratch);
+        overlay.dev.scratch = scratch;
+        let bytes = res?;
+        return Ok(MappedReadOutcome { bytes, proof_serial: None, from_local_cache: false });
+    };
+    let mut scratch = core::mem::take(&mut dev.scratch);
+    let mut read_via_overlay = |dev: &mut SharedDevice<D>, slice: &mut [u8]| -> Result<(usize, bool), RangeError> {
+        let mut overlay = SharedDeviceOverlay { dev, touched_dirty: false };
+        let res = map.read_at(&mut overlay, offset, slice, &mut scratch);
+        res.map(|n| (n, overlay.touched_dirty))
+    };
+    if !cacheable_shape {
+        let res = read_via_overlay(dev, out);
+        dev.scratch = scratch;
+        let (bytes, _) = res?;
+        return Ok(MappedReadOutcome { bytes, proof_serial: None, from_local_cache: false });
+    }
+    let out = &mut out[..want];
     let id = map.identity();
-    id.volume == dev.identity && dev.maps.is_current(id.object, id.generation)
+    if !dev.use_local_file_pages {
+        let res = read_via_overlay(dev, out);
+        dev.scratch = scratch;
+        let (read, touched_dirty) = res?;
+        if dev.device.read_cache_proof() != Ok(Some(proof)) {
+            return Err(RangeError::Stale);
+        }
+        return Ok(MappedReadOutcome {
+            bytes: read,
+            proof_serial: (!touched_dirty).then_some(proof),
+            from_local_cache: false,
+        });
+    }
+    dev.file_pages.observe(proof);
+    let hit = want >= file_pages::PAGE_BYTES && dev.file_pages.read(id, offset, out);
+    let (read, touched_dirty) = if hit {
+        dev.scratch = scratch;
+        (want, false)
+    } else {
+        let res = read_via_overlay(dev, out);
+        dev.scratch = scratch;
+        res?
+    };
+    // The device lock also excludes FAT mutations and slot reuse. Reject a
+    // DVM/provider transition during the copy or fill, before publishing bytes.
+    if dev.device.read_cache_proof() != Ok(Some(proof)) {
+        dev.file_pages.observe(0);
+        return Err(RangeError::Stale);
+    }
+    if !hit && want >= file_pages::PAGE_BYTES {
+        dev.file_pages.insert(id, offset, &out[..read], map.len());
+    }
+    Ok(MappedReadOutcome {
+        bytes: read,
+        proof_serial: (!touched_dirty).then_some(proof),
+        from_local_cache: hit,
+    })
 }
 
 /// On-media layout needed to turn data extents into the FAT entries that link
 /// them. Parsed from the boot sector and cross-checked against fatfs.
-struct FatGeometry {
+#[derive(Clone)]
+pub(crate) struct FatGeometry {
     fat_type: fatfs::FatType,
     cluster_bytes: u64,
     data_start: u64,
@@ -59,6 +172,24 @@ impl FatGeometry {
         };
         if end > self.fat_bytes { return None; }
         Some((fat_start.checked_add(start)?, fat_start.checked_add(end)?))
+    }
+
+    fn metadata_dependencies(&self, physical: &[Span], entry_offset: u64) -> Result<Vec<Span>, RangeError> {
+        let mut deps = Vec::new();
+        let count = physical.len() * self.fat_starts.len() + 1;
+        deps.try_reserve_exact(count).map_err(|_| RangeError::NoMemory)?;
+        for &(start, end) in physical {
+            let rel = start.checked_sub(self.data_start).ok_or(RangeError::Invalid)?;
+            if rel % self.cluster_bytes != 0 { return Err(RangeError::Invalid); }
+            let first = rel / self.cluster_bytes + 2;
+            let last = first + (end - start).div_ceil(self.cluster_bytes) - 1;
+            for &fat_start in &self.fat_starts {
+                deps.push(self.entry_span(fat_start, first, last).ok_or(RangeError::Invalid)?);
+            }
+        }
+        deps.push((entry_offset, entry_offset.checked_add(32).ok_or(RangeError::Invalid)?));
+        normalize(&mut deps);
+        Ok(deps)
     }
 
     /// Everything that determines the extents in `physical` (sorted, disjoint
@@ -93,13 +224,16 @@ fn range_error(error: FatError) -> RangeError {
 
 impl<D: BlockDevice> FatVolume<D> {
     fn fat_geometry(&self, fs: &FatFs<D>) -> Result<FatGeometry, RangeError> {
+        if let Some(cached) = self.device.lock().cached_geometry.clone() {
+            return Ok(cached);
+        }
         let mut block = Vec::new();
         {
             let mut dev = self.device.lock();
-            let size = dev.device.logical_block_size();
+            let size = dev.block_size;
             block.try_reserve_exact(size).map_err(|_| RangeError::NoMemory)?;
             block.resize(size, 0);
-            dev.device.read_blocks(0, &mut block).map_err(RangeError::Io)?;
+            dev.read_blocks_overlay(0, &mut block).map_err(RangeError::Io)?;
         }
         let u16_at = |at: usize| u64::from(u16::from_le_bytes([block[at], block[at + 1]]));
         let u32_at = |at: usize| u64::from(u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]));
@@ -123,25 +257,25 @@ impl<D: BlockDevice> FatVolume<D> {
             fat_starts.push((reserved + fat * fat_sectors) * sector);
         }
         let data_start = (reserved + fats * fat_sectors + root_sectors) * sector;
-        Ok(FatGeometry { fat_type: fs.fat_type(), cluster_bytes, data_start, fat_starts, fat_bytes })
+        let geom = FatGeometry { fat_type: fs.fat_type(), cluster_bytes, data_start, fat_starts, fat_bytes };
+        self.device.lock().cached_geometry = Some(geom.clone());
+        Ok(geom)
     }
 
     pub fn read_capabilities(&self) -> FileCapabilities {
         FileCapabilities { max_file_bytes: u32::MAX as u64, writable: false, sparse: false }
     }
 
-    /// Walk the FAT chain exactly once. Adjacent cluster ranges coalesce before
-    /// admission, so a contiguous large file needs one range rather than a map
-    /// entry per cluster. Temporary overlap-validation memory is also budgeted.
-    pub fn plan_read(&self, path: &str, metadata_budget: usize) -> Result<FileReadMap, RangeError> {
+    fn build_extent_map(
+        &self,
+        path: &str,
+        metadata_budget: usize,
+        for_write: bool,
+    ) -> Result<(FileReadMap, Vec<Span>, u64, FatGeometry), RangeError> {
         let fs = self.lock_fs();
-        // Maps read the device directly, so staged FAT-layer blocks must have
-        // reached it before the map can be called current. The namespace lock
-        // is held until registration, so no write can intervene afterwards.
-        fs.flush_disk().map_err(range_error)?;
         let geometry = self.fat_geometry(&fs)?;
         let (mut file, len) =
-            Self::open_file_with_len_in(&fs, self.max_dir_entries(), path).map_err(range_error)?;
+            self.open_file_with_len_indexed_in(&fs, path).map_err(range_error)?;
         let entry_offset = file.0.directory_entry_offset().ok_or(RangeError::Invalid)?;
         let object = entry_offset.checked_add(1).ok_or(RangeError::Invalid)?;
         if len > self.device_bytes || len > self.read_capabilities().max_file_bytes {
@@ -149,7 +283,12 @@ impl<D: BlockDevice> FatVolume<D> {
         }
         let (identity, generation) = {
             let dev = self.device.lock();
-            (dev.identity, dev.maps.expected_generation(object))
+            let gen_num = if for_write {
+                dev.write_maps.expected_generation(object)
+            } else {
+                dev.maps.expected_generation(object)
+            };
+            (dev.identity, gen_num)
         };
         let per_range = core::mem::size_of::<FileRange>() + core::mem::size_of::<(u64, u64)>();
         let limit = metadata_budget / per_range;
@@ -166,7 +305,6 @@ impl<D: BlockDevice> FatVolume<D> {
             map.push(size, RangeKind::Data { device_offset: extent.offset })?;
             left -= size;
         }
-        // Do not follow any unneeded tail of an untrusted cyclic cluster chain.
         drop(extents);
         drop(file);
         let map = map.finish()?;
@@ -181,9 +319,124 @@ impl<D: BlockDevice> FatVolume<D> {
         if physical.windows(2).any(|pair| pair[0].1 > pair[1].0) {
             return Err(RangeError::Invalid);
         }
+        Ok((map, physical, entry_offset, geometry))
+    }
+
+    /// Walk the FAT chain exactly once. Adjacent cluster ranges coalesce before
+    /// admission, so a contiguous large file needs one range rather than a map
+    /// entry per cluster. Temporary overlap-validation memory is also budgeted.
+    pub fn plan_read(&self, path: &str, metadata_budget: usize) -> Result<FileReadMap, RangeError> {
+        let (map, physical, entry_offset, geometry) =
+            self.build_extent_map(path, metadata_budget, false)?;
+        let object = map.identity().object;
+        let generation = map.identity().generation;
         let deps = geometry.dependencies(&physical, entry_offset)?;
-        self.device.lock().maps.admit(object, generation, deps)?;
+        let (identity, hook, evicted) = {
+            let mut dev = self.device.lock();
+            let hook = dev.clean_cache_retire;
+            let mut evicted = Vec::new();
+            dev.maps.admit_into(object, generation, deps, hook.is_some().then_some(&mut evicted))?;
+            (dev.identity, hook, evicted)
+        };
+        if let Some(hook) = hook {
+            for (ev_obj, ev_gen) in evicted {
+                hook(identity, ev_obj, ev_gen);
+            }
+        }
         Ok(map)
+    }
+
+    pub fn plan_write_map(&self, path: &str, metadata_budget: usize) -> Result<FileReadMap, RangeError> {
+        if self.read_only {
+            return Err(RangeError::Invalid);
+        }
+        let (map, physical, entry_offset, geometry) =
+            self.build_extent_map(path, metadata_budget, true)?;
+        let object = map.identity().object;
+        let generation = map.identity().generation;
+        let deps = geometry.metadata_dependencies(&physical, entry_offset)?;
+        self.device.lock().write_maps.admit_into(object, generation, deps, None)?;
+        Ok(map)
+    }
+
+    pub fn write_mapped_at(&self, map: &FileReadMap, offset: u64, data: &[u8]) -> Result<usize, RangeError> {
+        self.write_mapped_at_inner(map, offset, data, true)
+    }
+
+    pub fn write_mapped_at_drained(&self, map: &FileReadMap, offset: u64, data: &[u8]) -> Result<usize, RangeError> {
+        self.write_mapped_at_inner(map, offset, data, false)
+    }
+
+    fn write_mapped_at_inner(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        data: &[u8],
+        retire_self_clean_cache: bool,
+    ) -> Result<usize, RangeError> {
+        if self.read_only {
+            return Err(RangeError::Invalid);
+        }
+        let end = offset.checked_add(data.len() as u64).ok_or(RangeError::Invalid)?;
+        if end > map.len() {
+            return Err(RangeError::Invalid);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let id = map.identity();
+        let (hook, retired_obj, revoked_overlap) = {
+            let mut dev = self.device.lock();
+            if dev.identity != id.volume || !dev.write_maps.is_current(id.object, id.generation) {
+                return Err(RangeError::Stale);
+            }
+            let hook = dev.clean_cache_retire;
+            let retired_obj = dev.maps.remove_object(id.object);
+            let mut revoked_overlap = Vec::new();
+            let ranges = map.ranges();
+            let mut index = ranges.partition_point(|r| r.offset <= offset).saturating_sub(1);
+            let mut done = 0usize;
+            while done < data.len() {
+                let position = offset + done as u64;
+                let range = ranges.get(index).ok_or(RangeError::Invalid)?;
+                let delta = position.checked_sub(range.offset).ok_or(RangeError::Invalid)?;
+                let remaining = range.len.checked_sub(delta).ok_or(RangeError::Invalid)?;
+                let take = (data.len() - done)
+                    .min(usize::try_from(remaining.min(usize::MAX as u64)).map_err(|_| RangeError::Invalid)?);
+                if take == 0 {
+                    return Err(RangeError::Invalid);
+                }
+                let RangeKind::Data { device_offset } = range.kind else {
+                    return Err(RangeError::Invalid);
+                };
+                let dev_pos = device_offset.checked_add(delta).ok_or(RangeError::Invalid)?;
+                if !dev.maps.is_empty() {
+                    dev.maps.revoke_into(
+                        dev_pos,
+                        dev_pos + take as u64,
+                        hook.is_some().then_some(&mut revoked_overlap),
+                    );
+                }
+                dev.write_span(dev_pos, &data[done..done + take], None)
+                    .map_err(RangeError::Io)?;
+                done += take;
+                index += 1;
+            }
+            dev.append_cursor = None;
+            dev.file_pages.observe(0);
+            (hook, retired_obj, revoked_overlap)
+        };
+        if let Some(hook) = hook {
+            if retire_self_clean_cache
+                && let Some(gen_num) = retired_obj
+            {
+                hook(id.volume, id.object, gen_num);
+            }
+            for (obj, gen_num) in revoked_overlap {
+                hook(id.volume, obj, gen_num);
+            }
+        }
+        Ok(data.len())
     }
 
     pub fn read_map_is_current(&self, map: &FileReadMap) -> bool {
@@ -191,22 +444,37 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn read_source(&self, map: Arc<FileReadMap>) -> Result<FatReadSource<D>, RangeError> {
-        let block_bytes = {
+        {
             let dev = self.device.lock();
             if !map_is_current(&dev, &map) { return Err(RangeError::Stale); }
-            dev.device.logical_block_size()
-        };
-        let mut scratch = Vec::new();
-        scratch.try_reserve_exact(block_bytes).map_err(|_| RangeError::NoMemory)?;
-        scratch.resize(block_bytes, 0);
-        Ok(FatReadSource { device: self.device.clone(), map, scratch })
+        }
+        Ok(FatReadSource { device: self.device.clone(), map })
+    }
+
+    pub fn read_mapped_at(&self, map: &FileReadMap, offset: u64, output: &mut [u8]) -> Result<usize, RangeError> {
+        let mut dev = self.device.lock();
+        read_mapped(&mut dev, map, offset, output)
+    }
+
+    pub fn read_mapped_at_tracked(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<MappedReadOutcome, RangeError> {
+        let mut dev = self.device.lock();
+        read_mapped_tracked(&mut dev, map, offset, output)
+    }
+
+    pub fn current_cache_proof(&self) -> Result<Option<u64>, RangeError> {
+        self.device.lock().device.read_cache_proof().map_err(RangeError::Io)
     }
 
     pub fn read_view<'a>(&'a self, map: &'a FileReadMap, scratch: &'a mut [u8]) -> Result<FatReadView<'a, D>, RangeError> {
         let dev = self.device.lock();
         if !map_is_current(&dev, map) { return Err(RangeError::Stale); }
         if scratch.len() < dev.device.logical_block_size() { return Err(RangeError::Budget); }
-        Ok(FatReadView { volume: self, map, scratch })
+        Ok(FatReadView { volume: self, map })
     }
 }
 
@@ -216,8 +484,7 @@ impl<D: BlockDevice> ReadAt for FatReadView<'_, D> {
     fn len(&self) -> u64 { self.map.len() }
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, RangeError> {
         let mut dev = self.volume.device.lock();
-        if !map_is_current(&dev, &self.map) { return Err(RangeError::Stale); }
-        self.map.read_at(&mut dev.device, offset, output, self.scratch)
+        read_mapped(&mut dev, self.map, offset, output)
     }
 }
 
@@ -227,8 +494,7 @@ impl<D: BlockDevice> ReadAt for FatReadSource<D> {
     fn len(&self) -> u64 { self.map.len() }
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, RangeError> {
         let mut dev = self.device.lock();
-        if !map_is_current(&dev, &self.map) { return Err(RangeError::Stale); }
-        self.map.read_at(&mut dev.device, offset, output, &mut self.scratch)
+        read_mapped(&mut dev, &self.map, offset, output)
     }
 }
 
@@ -236,6 +502,48 @@ impl<D: BlockDevice> ReadAt for FatReadSource<D> {
 mod tests {
     use super::*;
     use crate::tests::{format_disk, CountingBlockDevice};
+
+    #[test]
+    fn detached_and_inline_file_pages_share_data_and_refuse_a_changed_proof() {
+        struct Device { disk: CountingBlockDevice, proof: u64, change_on_check: bool }
+        impl BlockDevice for Device {
+            fn logical_block_size(&self) -> usize { self.disk.logical_block_size() }
+            fn block_count(&self) -> u64 { self.disk.block_count() }
+            fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> { self.disk.read_blocks(lba, out) }
+            fn write_blocks(&mut self, lba: u64, data: &[u8]) -> IoResult<()> { self.disk.write_blocks(lba, data) }
+            fn read_cache_proof(&mut self) -> IoResult<Option<u64>> {
+                let proof = self.proof;
+                if self.change_on_check { self.proof += 1; }
+                Ok(Some(proof))
+            }
+        }
+        let disk = CountingBlockDevice { inner: format_disk(512, 32768, 42), reads: 0 };
+        let mut volume = FatVolume::new(Device { disk, proof: 5, change_on_check: false }).unwrap();
+        {
+            let mut file = volume.create_file("same.bin").unwrap();
+            let bytes = [0x63; 8192];
+            let mut n = 0;
+            while n < bytes.len() { n += file.write(&bytes[n..]).unwrap(); }
+            file.flush().unwrap();
+        }
+        let map = Arc::new(volume.plan_read("same.bin", 4096).unwrap());
+        let mut detached = volume.read_source(map.clone()).unwrap();
+        let mut out = [0; 4096];
+        assert_eq!(detached.read_at(0, &mut out), Ok(4096));
+        let before = volume.device.lock().device.disk.reads;
+        let mut scratch = [0; 512];
+        assert_eq!(volume.read_view(&map, &mut scratch).unwrap().read_at(0, &mut out), Ok(4096));
+        assert_eq!(out, [0x63; 4096]);
+        assert_eq!(volume.device.lock().device.disk.reads, before);
+        volume.device.lock().device.change_on_check = true;
+        assert_eq!(detached.read_at(0, &mut out), Err(RangeError::Stale));
+        {
+            let mut file = volume.open_file("same.bin").unwrap();
+            file.write(b"changed").unwrap();
+            file.flush().unwrap();
+        }
+        assert!(!volume.read_map_is_current(&map));
+    }
 
     #[test]
     fn owned_map_reads_large_file_without_rewalking_fat_and_rejects_mutation() {
@@ -509,5 +817,41 @@ mod tests {
         let mut scratch = [0; 512];
         assert!(matches!(b.read_view(&map, &mut scratch), Err(RangeError::Stale)));
         assert!(matches!(a.plan_read("a", 0), Err(RangeError::Budget)));
+    }
+
+    #[test]
+    fn mapped_write_overlays_reads_revokes_read_map_and_invalidates_on_truncate() {
+        use storage_core::fs::{FsOpenOptions, FsVolume};
+        let vol = FatVolume::new(format_disk(512, 16384, 9)).unwrap();
+        vol.open_prepare("big.bin", FsOpenOptions { create: true, write: true, ..Default::default() }).unwrap();
+        let init = alloc::vec![0x11_u8; 8192];
+        assert_eq!(vol.write_at("big.bin", 0, &init).unwrap(), (8192, 8192));
+
+        let rmap = vol.plan_read("big.bin", 65536).unwrap();
+        let wmap = vol.plan_write_map("big.bin", 65536).unwrap();
+        assert_eq!(vol.write_mapped_at(&wmap, 4096, &[0x5a; 4096]), Ok(4096));
+        assert!(!vol.read_map_is_current(&rmap));
+
+        // Replanning reads overlays dirty writeback blocks without requiring flush.
+        let rmap2 = vol.plan_read("big.bin", 65536).unwrap();
+        let mut out = [0_u8; 8192];
+        let outcome = vol.read_mapped_at_tracked(&rmap2, 0, &mut out).unwrap();
+        assert_eq!(outcome.bytes, 8192);
+        assert_eq!(&out[..4096], &[0x11; 4096]);
+        assert_eq!(&out[4096..], &[0x5a; 4096]);
+
+        // Subsequent mapped writes revoke rmap2 too, while wmap stays valid across overwrites.
+        assert_eq!(vol.write_mapped_at(&wmap, 0, &[0x77; 128]), Ok(128));
+        assert!(!vol.read_map_is_current(&rmap2));
+
+        // Structural metadata mutation (`truncate`) invalidates `wmap`.
+        vol.truncate("big.bin", 4096).unwrap();
+        assert_eq!(vol.write_mapped_at(&wmap, 0, &[0x22; 64]), Err(RangeError::Stale));
+
+        vol.flush().unwrap();
+        let mut read_back = [0_u8; 4096];
+        assert_eq!(vol.read_at("big.bin", 0, &mut read_back).unwrap(), 4096);
+        assert_eq!(&read_back[..128], &[0x77; 128]);
+        assert_eq!(&read_back[128..], &[0x11; 4096 - 128]);
     }
 }

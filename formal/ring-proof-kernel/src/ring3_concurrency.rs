@@ -11,6 +11,7 @@ macro_rules! ring3_concurrency {
         mod $name {
             use crate::$src::bulk_plan::ChunkCursor;
             use crate::$src::class_limit::ClassLimit;
+            use crate::$src::remote_vfs_ref_count::RefCount;
             use crate::$src::slot_pool::{claim_slot, release_slot};
             use crate::$src::snapshot_signal::{SnapshotWorkerAdmission, SnapshotWorkerSignal};
             use crate::$src::storage_gate::Gate;
@@ -18,6 +19,54 @@ macro_rules! ring3_concurrency {
             use $tool::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
             use $tool::sync::{Arc, Condvar, Mutex};
             use $tool::thread;
+
+            #[test]
+            fn remote_vfs_fast_unpin_leaves_a_single_final_retirement() {
+                $run(|| {
+                    struct Shared {
+                        count: RefCount,
+                        registry: Mutex<()>,
+                        published: [AtomicUsize; 3],
+                        finals: AtomicUsize,
+                    }
+                    impl Shared {
+                        fn drop_ref(&self, holder: usize, fast: bool) {
+                            self.published[holder].store(1, Ordering::Relaxed);
+                            if fast && self.count.try_release_nonfinal() {
+                                return;
+                            }
+                            let _guard = self.registry.lock().unwrap();
+                            if self.count.release_locked().expect("owns a reference") {
+                                for visible in &self.published {
+                                    assert_eq!(visible.load(Ordering::Relaxed), 1);
+                                }
+                                assert_eq!(self.finals.fetch_add(1, Ordering::Relaxed), 0);
+                            }
+                        }
+                    }
+                    let shared = Arc::new(Shared {
+                        count: RefCount::new(),
+                        registry: Mutex::new(()),
+                        published: core::array::from_fn(|_| AtomicUsize::new(0)),
+                        finals: AtomicUsize::new(0),
+                    });
+                    // Publish one descriptor plus two pins before racing release.
+                    shared.count.initialize_locked();
+                    assert!(shared.count.acquire_locked());
+                    assert!(shared.count.acquire_locked());
+                    let a = shared.clone();
+                    let b = shared.clone();
+                    let a = thread::spawn(move || a.drop_ref(0, true));
+                    let b = thread::spawn(move || b.drop_ref(1, true));
+                    shared.drop_ref(2, false);
+                    a.join().unwrap();
+                    b.join().unwrap();
+                    assert_eq!(shared.finals.load(Ordering::Relaxed), 1);
+                    assert!(!shared.count.acquire_locked());
+                    shared.count.initialize_locked();
+                    assert_eq!(shared.count.release_locked(), Some(true));
+                });
+            }
 
             struct Futex {
                 lock: Mutex<()>,

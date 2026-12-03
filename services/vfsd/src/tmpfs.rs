@@ -1508,6 +1508,24 @@ impl<K: Ord + Clone> SharedPathStore<K> {
         writable: bool,
         mount_generation: u64,
     ) -> Result<FsSharedBacking, FsError> {
+        self.ensure_shared_with_reader(key, rel_path, volume, factory, writable, mount_generation,
+            |offset, output| volume.read_at(rel_path, offset, output))
+    }
+
+    /// The backing uses the caller's authoritative read path to seed the same
+    /// bytes as read()/private mapping fills, before becoming the live shared
+    /// backing. Never publish a partially populated memfd.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_shared_with_reader(
+        &mut self,
+        key: K,
+        rel_path: &str,
+        volume: &dyn FsVolume,
+        factory: SharedFramesFactory,
+        writable: bool,
+        mount_generation: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, FsError>,
+    ) -> Result<FsSharedBacking, FsError> {
         self.sync_generation(mount_generation);
         let caps = volume.capabilities();
         if writable && caps.read_only {
@@ -1534,7 +1552,7 @@ impl<K: Ord + Clone> SharedPathStore<K> {
         let mut offset = 0u64;
         while offset < meta.len {
             let want = (meta.len - offset).min(CHUNK as u64) as usize;
-            let n = volume.read_at(rel_path, offset, &mut buf[..want])?;
+            let n = read(offset, &mut buf[..want])?;
             if n == 0 || n > want {
                 // Do not publish a partially initialized mapping as a
                 // complete snapshot of the metadata's declared file size.

@@ -166,10 +166,22 @@ fn run(endpoint: u64) -> ! {
         match block::readiness_watch(endpoint) {
             Ok((generation, sequence)) => {
                 waited_for_storaged = false;
+                let local = block::uses_local_cache_proof();
+                let (generation, sequence) = if local && generation == 0 {
+                    (0, 0)
+                } else if local {
+                    // The storaged process-local sequence can repeat on owner
+                    // restart even at the same media generation. Kernel proof
+                    // tokens never do. A missing proof admits no old mount.
+                    match block::query_cache_proof(generation) {
+                        Ok(proof) => (generation, proof),
+                        Err(_) => (0, 0),
+                    }
+                } else { (generation, sequence) };
                 match reconciler.observe(generation, sequence) {
                     Observation::Unchanged => {}
                     Observation::Reconcile { generation, first } => {
-                        if !reconcile(generation, first) {
+                        if !reconcile(generation, first, (local && sequence != 0).then_some(sequence)) {
                             reconciler.forget();
                             failed = true;
                         }
@@ -217,12 +229,13 @@ fn fan_out() {
 /// Returns false when the result must be retried.
 // TEST-HARNESS: reachable only from the non-test watcher entry thread.
 #[cfg_attr(test, allow(dead_code))]
-fn reconcile(generation: u64, first: bool) -> bool {
+fn reconcile(generation: u64, first: bool, proof: Option<u64>) -> bool {
     let (ok, changed, published) = {
         let mut storage = lock_vfs_storage();
         let adopt = first
             && generation != 0
             && storage.dvm_storage_epoch == generation
+            && storage.dvm_cache_proof == proof
             && storage.mounts.has_root();
         if !adopt {
             storage.invalidate_volume_mounts();
@@ -230,7 +243,7 @@ fn reconcile(generation: u64, first: bool) -> bool {
         let mut ok = true;
         if generation != 0 {
             match storage.ensure_mounted() {
-                Ok(()) if storage.dvm_storage_epoch == generation => {}
+                Ok(()) if storage.dvm_storage_epoch == generation && storage.dvm_cache_proof == proof => {}
                 Ok(()) => {
                     // The mount landed on a newer provider than the proof this
                     // pass observed; storaged's pending notification re-runs

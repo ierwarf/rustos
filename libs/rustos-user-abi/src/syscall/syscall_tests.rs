@@ -1,5 +1,48 @@
 use core::mem::size_of;
 
+#[test]
+fn compact_rootd_checkpoint_requires_exact_payload_length_and_allowed_op() {
+    use super::{
+        COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
+        COMMERCIAL_MAX_ROOTD_OP_BOOTSTRAP_MANIFEST, COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
+        CommercialMaxProtocolHeader, RootdCheckpointRequest, RootdCheckpointRequestPrefix,
+        RootdCheckpointResponse,
+    };
+    let header = CommercialMaxProtocolHeader {
+        version: COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+        protocol: COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
+        op: COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
+        ..CommercialMaxProtocolHeader::default()
+    };
+    let mut request = RootdCheckpointRequest::new(header, 42);
+    request.prefix.payload_len = 3;
+    request.payload[..3].copy_from_slice(b"abc");
+    let raw = |req: &RootdCheckpointRequest, len| {
+        // SAFETY: The compact frame has no padding and is fully initialized;
+        // `len` in this test never exceeds the object. Keep no borrowed copy.
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(req).cast::<u8>(), len) }.to_vec()
+    };
+    let len = request.wire_len().unwrap();
+    let bytes = raw(&request, len);
+    let (prefix, payload) = RootdCheckpointRequestPrefix::decode(&bytes).unwrap();
+    assert_eq!(prefix.header, header);
+    assert_eq!(prefix.service, 42);
+    assert_eq!(payload, b"abc");
+    assert!(RootdCheckpointRequestPrefix::decode(&bytes[..len - 1]).is_none());
+    assert!(RootdCheckpointRequestPrefix::decode(&raw(&request, len + 1)).is_none());
+    request.prefix.reserved = 1;
+    assert!(RootdCheckpointRequestPrefix::decode(&raw(&request, len)).is_none());
+    request.prefix.reserved = 0;
+    request.prefix.header.op = COMMERCIAL_MAX_ROOTD_OP_BOOTSTRAP_MANIFEST;
+    assert!(RootdCheckpointRequestPrefix::decode(&raw(&request, len)).is_none());
+    request.prefix.payload_len = u32::MAX;
+    assert_eq!(request.wire_len(), None);
+    let mut reply = RootdCheckpointResponse::new(header);
+    assert_eq!(reply.wire_len(), Some(64));
+    reply.payload_len = u32::MAX;
+    assert_eq!(reply.wire_len(), None);
+}
+
 use super::{
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, IPC_ABI_VERSION,
     IPC_MAX_INLINE_BYTES, IPC_SERVICE_DEVMGRD, IPC_SERVICE_INITD, IPC_SERVICE_PROCD,
@@ -34,6 +77,77 @@ use super::{
     product_executable_snapshot_evidence_shape_valid, waitset_interest_shape_valid,
     waitset_signal_shape_valid,
 };
+
+#[test]
+fn large_vfs_write_requires_exact_bounded_file_cursor_envelope() {
+    use super::{VFS_IPC_OP_PWRITE64, VFS_IPC_OP_WRITE, VFS_LARGE_WRITE_MAX_BYTES,
+        VFS_LARGE_WRITE_MAX_WIRE, VFS_LARGE_WRITE_MIN_BYTES, VFS_WRITE_FLAG_CURSOR_SYNC,
+        vfs_large_write_wire_len};
+
+    assert!(VFS_LARGE_WRITE_MAX_WIRE <= IPC_MAX_INLINE_BYTES);
+    for len in [VFS_LARGE_WRITE_MIN_BYTES, VFS_LARGE_WRITE_MAX_BYTES] {
+        let request = VfsIpcRequest {
+            op: VFS_IPC_OP_WRITE,
+            flags: VFS_WRITE_FLAG_CURSOR_SYNC,
+            arg1: len as u64,
+            ..VfsIpcRequest::default()
+        };
+        assert!(request.large_write_shape(len));
+        assert!(vfs_large_write_wire_len(size_of::<VfsIpcRequest>() + len));
+        assert!(!vfs_large_write_wire_len(size_of::<VfsIpcRequest>() + len + 1));
+        assert!(!request.large_write_shape(len + 1));
+        let positioned = VfsIpcRequest { op: VFS_IPC_OP_PWRITE64, flags: 0, ..request };
+        assert!(positioned.large_write_shape(len));
+        let wrong_flags = VfsIpcRequest { flags: VFS_WRITE_FLAG_CURSOR_SYNC, ..positioned };
+        assert!(!wrong_flags.large_write_shape(len));
+        for invalid in [
+            VfsIpcRequest { flags: 0, ..request },
+            VfsIpcRequest { op: VFS_IPC_OP_OPENAT, ..request },
+            VfsIpcRequest { path_len: 1, ..request },
+            VfsIpcRequest { payload_len: 1, ..request },
+        ] {
+            assert!(!invalid.large_write_shape(len));
+        }
+    }
+    for len in [VFS_LARGE_WRITE_MIN_BYTES - 1, VFS_LARGE_WRITE_MAX_BYTES + 1] {
+        let request = VfsIpcRequest {
+            op: VFS_IPC_OP_WRITE,
+            flags: VFS_WRITE_FLAG_CURSOR_SYNC,
+            arg1: len as u64,
+            ..VfsIpcRequest::default()
+        };
+        assert!(!request.large_write_shape(len));
+    }
+}
+
+#[test]
+fn small_read_reply_is_exact_and_cannot_export_bytes_on_error() {
+    use super::{
+        VFS_IPC_OP_PREAD64, VFS_PREAD_FLAG_SMALL_REPLY, VFS_SMALL_READ_MAX_BYTES,
+        decode_vfs_small_read,
+    };
+    let mut request = VfsIpcRequest { op: VFS_IPC_OP_PREAD64,
+        flags: VFS_PREAD_FLAG_SMALL_REPLY, arg1: VFS_SMALL_READ_MAX_BYTES as u64, ..VfsIpcRequest::default() };
+    assert!(request.wants_small_read_reply());
+    request.arg1 = VFS_SMALL_READ_MAX_BYTES as u64 + 1;
+    assert!(!request.wants_small_read_reply());
+    let start = VFS_IPC_RESPONSE_HEADER_BYTES;
+    assert_eq!(start, core::mem::offset_of!(VfsIpcResponse, payload));
+    let mut wire = [0; VFS_IPC_RESPONSE_HEADER_BYTES + 3];
+    wire[..2].copy_from_slice(&VFS_IPC_ABI_VERSION.to_ne_bytes());
+    wire[2..4].copy_from_slice(&VFS_IPC_OP_PREAD64.to_ne_bytes());
+    assert_eq!(decode_vfs_small_read(&wire[..start], 4096), Some((0, &[][..])));
+    wire[12..16].copy_from_slice(&3_u32.to_ne_bytes());
+    wire[24..32].copy_from_slice(&3_u64.to_ne_bytes());
+    wire[start..].copy_from_slice(b"abc");
+    assert_eq!(decode_vfs_small_read(&wire, 3), Some((0, &b"abc"[..])));
+    assert!(decode_vfs_small_read(&wire, 2).is_none());
+    assert!(decode_vfs_small_read(&wire[..start + 1], 3).is_none());
+    wire[4..8].copy_from_slice(&5_i32.to_ne_bytes());
+    assert!(decode_vfs_small_read(&wire, 3).is_none());
+    wire[12..16].fill(0);
+    assert_eq!(decode_vfs_small_read(&wire[..start], 4096), Some((5, &[][..])));
+}
 
 #[test]
 fn process_prepare_job_authority_layout_is_explicit() {
@@ -873,4 +987,36 @@ fn vfs_cursor_sync_constants_are_distinct_and_nonzero() {
     assert_eq!(VFS_CURSOR_SETTLE_SYNC, 3);
     assert_eq!(VFS_LSEEK_FLAG_SYNC_CURSOR, 1);
     assert_eq!(VFS_WRITE_FLAG_CURSOR_SYNC, 1);
+}
+
+#[test]
+fn vfs_clean_cache_broker_abi_layout_and_ops_are_stable() {
+    use super::{
+        RustosVfsCleanCacheArgs, RustosVfsCleanDirtyEntry, SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER,
+        VFS_CLEAN_CACHE_ABI_VERSION, VFS_CLEAN_CACHE_FLAG_INOTIFY_ACTIVE,
+        VFS_CLEAN_CACHE_FLAG_WRITABLE, VFS_CLEAN_CACHE_MAX_DRAIN_PAGES,
+        VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES, VFS_CLEAN_CACHE_OP_ACK_DIRTY, VFS_CLEAN_CACHE_OP_BIND,
+        VFS_CLEAN_CACHE_OP_DRAIN_DIRTY, VFS_CLEAN_CACHE_OP_PREWARM, VFS_CLEAN_CACHE_OP_RETIRE,
+        VFS_CLEAN_CACHE_OP_SET_FLAGS, VFS_CLEAN_CACHE_OP_SUPPLY,
+    };
+    assert_eq!(SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER, 0x5255_0070);
+    assert_eq!(VFS_CLEAN_CACHE_ABI_VERSION, 1);
+    assert_eq!(core::mem::size_of::<RustosVfsCleanCacheArgs>(), 96);
+    assert_eq!(core::mem::size_of::<RustosVfsCleanDirtyEntry>(), 40);
+    assert_eq!(VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES, 512 * 1024);
+    assert_eq!(VFS_CLEAN_CACHE_MAX_DRAIN_PAGES, 64);
+    assert_eq!(VFS_CLEAN_CACHE_FLAG_INOTIFY_ACTIVE, 1);
+    assert_eq!(VFS_CLEAN_CACHE_FLAG_WRITABLE, 2);
+    assert_eq!(
+        [
+            VFS_CLEAN_CACHE_OP_SUPPLY,
+            VFS_CLEAN_CACHE_OP_BIND,
+            VFS_CLEAN_CACHE_OP_RETIRE,
+            VFS_CLEAN_CACHE_OP_SET_FLAGS,
+            VFS_CLEAN_CACHE_OP_PREWARM,
+            VFS_CLEAN_CACHE_OP_DRAIN_DIRTY,
+            VFS_CLEAN_CACHE_OP_ACK_DIRTY,
+        ],
+        [1, 2, 3, 4, 5, 6, 7]
+    );
 }

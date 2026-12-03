@@ -1,4 +1,4 @@
-#[cfg(all(not(feature = "std"), feature = "alloc", feature = "lfn"))]
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::vec::Vec;
 use core::num;
 use core::str;
@@ -126,9 +126,145 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> Dir<'a, IO, TP, OCC> {
     pub fn iter(&self) -> DirIter<'a, IO, TP, OCC> {
         DirIter::new(self.stream.clone(), self.fs, true)
     }
+
+    /// Stable directory identifier within this filesystem: first cluster for
+    /// cluster-backed directories (and FAT32 root), `0` for fixed root dirs.
+    #[must_use]
+    pub fn dir_cluster_key(&self) -> u32 {
+        self.stream.first_cluster().unwrap_or(0)
+    }
 }
 
 impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, TP, OCC> {
+    /// Reads the single directory entry starting at byte `offset` in this directory stream.
+    pub fn entry_at(&self, offset: u64) -> Result<Option<DirEntry<'a, IO, TP, OCC>>, Error<IO::Error>> {
+        let mut stream = self.stream.clone();
+        stream.seek(SeekFrom::Start(offset))?;
+        DirIter::new(stream, self.fs, true).read_dir_entry()
+    }
+
+    /// Walks raw directory slots once, yielding each live non-volume `DirEntry`,
+    /// contiguous deleted runs `(byte_offset, slot_count)`, and end-of-dir offset.
+    #[cfg(feature = "alloc")]
+    pub fn scan_slots(
+        &self,
+        max_raw_slots: u64,
+        mut on_entry: impl FnMut(&DirEntry<'a, IO, TP, OCC>) -> Result<(), Error<IO::Error>>,
+    ) -> Result<(Vec<(u64, u32)>, u64), Error<IO::Error>> {
+        let mut stream = self.stream.clone();
+        let mut lfn_builder = LongNameBuilder::new();
+        let mut offset = 0_u64;
+        let mut begin_offset = 0_u64;
+        let mut del_start = 0_u64;
+        let mut del_count = 0_u32;
+        let mut free_runs = Vec::new();
+        let mut seen_raw = 0_u64;
+        loop {
+            let slot_offset = offset;
+            let raw_entry = DirEntryData::deserialize(&mut stream)?;
+            offset += u64::from(DIR_ENTRY_SIZE);
+            seen_raw += 1;
+            if seen_raw > max_raw_slots {
+                return Err(Error::CorruptedFileSystem);
+            }
+            if raw_entry.is_end() {
+                let end_pos = if del_count > 0 { del_start } else { slot_offset };
+                return Ok((free_runs, end_pos));
+            }
+            if raw_entry.is_deleted() {
+                if del_count == 0 {
+                    del_start = slot_offset;
+                }
+                del_count = del_count.saturating_add(1);
+                lfn_builder.clear();
+                begin_offset = offset;
+                continue;
+            }
+            if del_count > 0 {
+                free_runs.push((del_start, del_count));
+                del_count = 0;
+            }
+            match raw_entry {
+                DirEntryData::File(data) if data.is_volume() => {
+                    lfn_builder.clear();
+                    begin_offset = offset;
+                }
+                DirEntryData::File(data) => {
+                    let end_abs_pos = stream.abs_pos().unwrap();
+                    let abs_pos = end_abs_pos - u64::from(DIR_ENTRY_SIZE);
+                    lfn_builder.validate_chksum(data.name());
+                    let short_name = ShortName::new(data.name());
+                    let entry = DirEntry {
+                        data,
+                        short_name,
+                        #[cfg(feature = "lfn")]
+                        lfn_utf16: lfn_builder.into_buf(),
+                        fs: self.fs,
+                        entry_pos: abs_pos,
+                        offset_range: (begin_offset, offset),
+                    };
+                    on_entry(&entry)?;
+                    lfn_builder = LongNameBuilder::new();
+                    begin_offset = offset;
+                }
+                DirEntryData::Lfn(data) => {
+                    lfn_builder.process(&data);
+                }
+            }
+        }
+    }
+
+    /// Generates an unused 8.3 short name against a directory-index membership predicate.
+    pub fn generate_short_name_with(
+        &self,
+        name: &str,
+        mut exists: impl FnMut(&[u8; SFN_SIZE]) -> bool,
+    ) -> Result<[u8; SFN_SIZE], Error<IO::Error>> {
+        validate_long_name(name)?;
+        let mut short_name_gen = ShortNameGenerator::new(name);
+        if !short_name_gen.lossy_conv && short_name_gen.name_fits && !exists(&short_name_gen.short_name) {
+            return Ok(short_name_gen.short_name);
+        }
+        for _ in 0..64 {
+            for i in 1..5 {
+                let cand = short_name_gen.build_prefixed_name(i, false);
+                if !exists(&cand) {
+                    return Ok(cand);
+                }
+            }
+            for i in 1..10 {
+                let cand = short_name_gen.build_prefixed_name(i, true);
+                if !exists(&cand) {
+                    return Ok(cand);
+                }
+            }
+            short_name_gen.next_iteration();
+        }
+        Err(Error::AlreadyExists)
+    }
+
+    /// Writes a new empty regular file directly at a pre-located free directory slot `start_pos`.
+    pub fn write_new_file_at(
+        &self,
+        name: &str,
+        short_name: [u8; SFN_SIZE],
+        start_pos: u64,
+    ) -> Result<DirEntry<'a, IO, TP, OCC>, Error<IO::Error>> {
+        validate_long_name(name)?;
+        let lfn_utf16 = Self::encode_lfn_utf16(name);
+        let raw_entry = self.create_sfn_entry(short_name, FileAttributes::from_bits_truncate(0), None);
+        let mut stream = self.stream.clone();
+        stream.seek(io::SeekFrom::Start(start_pos))?;
+        #[cfg(feature = "lfn")]
+        {
+            let lfn_chsum = lfn_checksum(raw_entry.name());
+            for lfn_entry in LfnEntriesGenerator::new(lfn_utf16.as_ucs2_units(), lfn_chsum) {
+                lfn_entry.serialize(&mut stream)?;
+            }
+        }
+        Self::finish_write_entry(&self.fs, stream, start_pos, raw_entry, lfn_utf16)
+    }
+
     fn find_entry(
         &self,
         name: &str,
@@ -559,11 +695,21 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         let lfn_utf16 = Self::encode_lfn_utf16(name);
         // write LFN entries, except for . and .., which need to be at
         // the first two slots and don't need LFNs anyway
-        let (mut stream, start_pos) = if name == "." || name == ".." {
+        let (stream, start_pos) = if name == "." || name == ".." {
             self.alloc_sfn_entry()?
         } else {
             self.alloc_and_write_lfn_entries(&lfn_utf16, raw_entry.name())?
         };
+        Self::finish_write_entry(&self.fs, stream, start_pos, raw_entry, lfn_utf16)
+    }
+
+    fn finish_write_entry(
+        fs: &'a FileSystem<IO, TP, OCC>,
+        mut stream: DirRawStream<'a, IO, TP, OCC>,
+        start_pos: u64,
+        raw_entry: DirFileEntryData,
+        lfn_utf16: LfnBuffer,
+    ) -> Result<DirEntry<'a, IO, TP, OCC>, Error<IO::Error>> {
         // write short name entry
         raw_entry.serialize(&mut stream)?;
         // Get position directory stream after entries were written
@@ -583,7 +729,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             short_name,
             #[cfg(feature = "lfn")]
             lfn_utf16,
-            fs: self.fs,
+            fs,
             entry_pos: start_abs_pos,
             offset_range: (start_pos, end_pos),
         })

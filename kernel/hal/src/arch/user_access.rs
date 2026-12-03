@@ -32,9 +32,38 @@ core::arch::global_asm!(
     .type rustos_user_copy_from, @function
 rustos_user_copy_from:
     endbr64
+    cmp rdx, 128
+    jb 30f
     mov rcx, rdx
 1:  rep movsb
     xor eax, eax
+    ret
+30: cmp rdx, 8
+    jb 32f
+31: mov rax, [rsi]
+    mov [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    sub rdx, 8
+    cmp rdx, 8
+    jae 31b
+32: test edx, 4
+    jz 34f
+33: mov eax, [rsi]
+    mov [rdi], eax
+    add rsi, 4
+    add rdi, 4
+34: test edx, 2
+    jz 36f
+35: mov ax, [rsi]
+    mov [rdi], ax
+    add rsi, 2
+    add rdi, 2
+36: test edx, 1
+    jz 38f
+37: mov al, [rsi]
+    mov [rdi], al
+38: xor eax, eax
     ret
 2:  mov eax, 1
     ret
@@ -44,9 +73,38 @@ rustos_user_copy_from:
     .type rustos_user_copy_to, @function
 rustos_user_copy_to:
     endbr64
+    cmp rdx, 128
+    jb 50f
     mov rcx, rdx
 3:  rep movsb
     xor eax, eax
+    ret
+50: cmp rdx, 8
+    jb 52f
+51: mov rax, [rsi]
+61: mov [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    sub rdx, 8
+    cmp rdx, 8
+    jae 51b
+52: test edx, 4
+    jz 54f
+    mov eax, [rsi]
+63: mov [rdi], eax
+    add rsi, 4
+    add rdi, 4
+54: test edx, 2
+    jz 56f
+    mov ax, [rsi]
+65: mov [rdi], ax
+    add rsi, 2
+    add rdi, 2
+56: test edx, 1
+    jz 58f
+    mov al, [rsi]
+67: mov [rdi], al
+58: xor eax, eax
     ret
 4:  mov eax, 1
     ret
@@ -74,7 +132,15 @@ rustos_user_probe_write:
     .global RUSTOS_USER_EXTABLE
 RUSTOS_USER_EXTABLE:
     .long 1b - ., 2b - .
+    .long 31b - ., 2b - .
+    .long 33b - ., 2b - .
+    .long 35b - ., 2b - .
+    .long 37b - ., 2b - .
     .long 3b - ., 4b - .
+    .long 61b - ., 4b - .
+    .long 63b - ., 4b - .
+    .long 65b - ., 4b - .
+    .long 67b - ., 4b - .
     .long 5b - ., 6b - .
     .global RUSTOS_USER_EXTABLE_END
 RUSTOS_USER_EXTABLE_END:

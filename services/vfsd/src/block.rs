@@ -5,16 +5,17 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rustos_user_abi::syscall::{
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, DvmBlockInfoWire,
-    StoragedBulkReadResponse, StoragedBulkWriteRequest, BLOCK_BROKER_INFO_FLAG_READ_ONLY,
+    StoragedBulkReadResponse, StoragedBulkWriteRequest, StoragedBulkWriteResponse,
+    BLOCK_BROKER_INFO_FLAG_READ_ONLY,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_STORAGED,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK, IPC_SERVICE_STORAGED,
     STORAGED_BULK_READ_PAYLOAD_CAPACITY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
     STORAGED_BULK_WRITE_PAYLOAD_CAPACITY, SYS_RUSTOS_IPC_CALL,
     SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
 };
-use storage_core::{BlockDevice, IoResult, StorageError};
+use storage_core::{BlockDevice, BlockWrite, IoResult, StorageError, WriteBatchError, validate_write_batch};
 
 use super::{EAGAIN, EINVAL, EIO, ENODEV, ENOMEM, ENOSYS, ETIMEDOUT};
 use vfsd::{
@@ -98,6 +99,11 @@ pub(super) struct BootBlockDevice {
     bulk_bytes_since_yield: usize,
     bulk_response: alloc::vec::Vec<u64>,
     bulk_write_request: alloc::vec::Vec<u64>,
+    pages: Option<vfsd::block_page_cache::BlockPageCache>,
+    page_endpoint: u64,
+    page_proof: u64,
+    pub(super) mount_cache_proof: Option<u64>,
+    uncertain_batch: bool,
 }
 
 impl BootBlockDevice {
@@ -134,7 +140,7 @@ impl BootBlockDevice {
             .try_reserve_exact(write_words)
             .map_err(|_| ENOMEM)?;
         bulk_write_request.resize(write_words, 0);
-        Ok(Self {
+        let mut device = Self {
             generation: info.generation,
             block_size,
             block_count,
@@ -142,7 +148,148 @@ impl BootBlockDevice {
             bulk_bytes_since_yield: 0,
             bulk_response,
             bulk_write_request,
-        })
+            pages: if read_only { None } else { vfsd::block_page_cache::BlockPageCache::new(block_size) },
+            page_endpoint: 0,
+            page_proof: 0,
+            mount_cache_proof: None,
+            uncertain_batch: false,
+        };
+        if uses_local_cache_proof() {
+            device.mount_cache_proof = Some(query_cache_proof(info.generation).map_err(|error| {
+                if error == StorageError::WouldBlock { EAGAIN } else { EIO }
+            })?);
+        }
+        Ok(device)
+    }
+
+    fn read_cached(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
+        validate_dvm_block_range(self.block_size, self.block_count, lba, out.len())?;
+        // Executable snapshots and other very large transfers already have
+        // their own pipeline; don't sweep the small hot working set for them.
+        if self.pages.is_none() || out.len() > 512 * 1024 {
+            if !self.read_only && self.mount_cache_proof.is_some() {
+                let proof = self.local_read_proof()?;
+                self.read_transfer(lba, out)?;
+                if self.local_read_proof() != Ok(proof) { return Err(StorageError::WouldBlock); }
+                return Ok(());
+            }
+            return self.read_transfer(lba, out);
+        }
+        if uses_local_cache_proof() {
+            return self.read_with_local_proof(lba, out);
+        }
+        let pages = self.pages.as_mut().unwrap();
+        let endpoint = match lookup_storaged_endpoint() {
+            Ok(endpoint) => endpoint,
+            Err(errno) => {
+                pages.clear();
+                self.page_proof = 0;
+                return Err(storage_error_from_linux_status(-(errno as i64)));
+            }
+        };
+        if endpoint != self.page_endpoint {
+            pages.clear();
+            self.page_endpoint = endpoint;
+            self.page_proof = 0;
+        }
+        let covered = pages.covers(lba, out.len());
+        static SMALL_HITS: AtomicU64 = AtomicU64::new(0);
+        let sample = option_env!("RUSTOS_VFS_READ_PROFILE").is_some() && covered && out.len() == 4096
+            && SMALL_HITS.fetch_add(1, Ordering::Relaxed).is_multiple_of(32);
+        let start = if sample { rustos_svc_runtime::syscall::monotonic_nanos() } else { 0 };
+        if covered || self.page_proof == 0 {
+            let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO);
+            request.arg0 = self.generation;
+            request.arg3 = stamped_end_ns(request.header.subject_tid);
+            let checked = call_storaged_at(endpoint, &request).and_then(|response| {
+                if response.status != 0 {
+                    return Err(response.status);
+                }
+                let info = read_block_info(&response.payload).ok_or(EIO)?;
+                if response.value0 != self.generation || info.generation != self.generation
+                    || response.value1 == 0
+                    || response.payload_len as usize != size_of::<DvmBlockInfoWire>()
+                    || info.logical_block_size as usize != self.block_size
+                    || info.capacity_sectors != self.block_count * (self.block_size as u64 / 512)
+                    || info.reserved0 != 0 || info.flags != 0
+                {
+                    return Err(EIO);
+                }
+                Ok(response.value1)
+            });
+            match checked {
+                Ok(proof) if proof == self.page_proof && covered => {
+                    // The proof observation and copy are under the same block
+                    // owner lock. Writes cannot intervene between them.
+                    let proved = if sample { rustos_svc_runtime::syscall::monotonic_nanos() } else { 0 };
+                    pages.read(lba, out);
+                    if sample {
+                        let copied = rustos_svc_runtime::syscall::monotonic_nanos();
+                        super::debug_line(&format!("vfs-block-profile: bytes={} info_ns={} block_copy_ns={}",
+                            out.len(), proved.saturating_sub(start), copied.saturating_sub(proved)));
+                    }
+                    return Ok(());
+                }
+                Ok(proof) => {
+                    pages.clear();
+                    self.page_proof = proof;
+                }
+                Err(errno) => {
+                    pages.clear();
+                    self.page_proof = 0;
+                    return Err(storage_error_from_linux_status(-(errno as i64)));
+                }
+            }
+        }
+        self.read_transfer(lba, out)?;
+        // A fresh endpoint may have accepted a safe retry of this miss. Do
+        // not put its data in the previous endpoint's cache.
+        if STORAGED_ENDPOINT.load(Ordering::Relaxed) == endpoint {
+            self.pages.as_mut().unwrap().insert(lba, out);
+        }
+        Ok(())
+    }
+
+    fn local_read_proof(&self) -> IoResult<u64> {
+        let actual = query_cache_proof(self.generation)?;
+        // A new token (even for the same generation) requires a new mount.
+        // The old FAT geometry and extent registry were admitted with the
+        // old token, so don't refill them from a replacement owner/media.
+        if self.mount_cache_proof == Some(actual) { Ok(actual) }
+        else { Err(StorageError::WouldBlock) }
+    }
+
+    fn read_with_local_proof(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
+        let proof = match self.local_read_proof() {
+            Ok(proof) => proof,
+            Err(error) => {
+                self.pages.as_mut().unwrap().clear();
+                self.page_proof = 0;
+                return Err(error);
+            }
+        };
+        let pages = self.pages.as_mut().unwrap();
+        if self.page_proof != proof {
+            pages.clear();
+            self.page_proof = proof;
+        }
+        if pages.covers(lba, out.len()) {
+            pages.read(lba, out);
+            if self.local_read_proof() == Ok(proof) { return Ok(()); }
+            self.pages.as_mut().unwrap().clear();
+            self.page_proof = 0;
+            // The destination here is private staging, not the user buffer.
+            return Err(StorageError::WouldBlock);
+        }
+        self.read_transfer(lba, out)?;
+        if self.local_read_proof() == Ok(proof) {
+            self.pages.as_mut().unwrap().insert(lba, out);
+            Ok(())
+        } else {
+            self.pages.as_mut().unwrap().clear();
+            self.page_proof = 0;
+            Err(StorageError::WouldBlock)
+        }
     }
 
     fn read_transfer(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
@@ -206,9 +353,8 @@ impl BootBlockDevice {
 
     fn write_transfer_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
         validate_dvm_block_range(self.block_size, self.block_count, lba, input.len())?;
-        let small_max_blocks = (IPC_BLOCK_PAYLOAD_BYTES / self.block_size) as u64;
         let bulk_max_blocks = (STORAGED_BULK_WRITE_PAYLOAD_CAPACITY / self.block_size) as u64;
-        if small_max_blocks == 0 || bulk_max_blocks == 0 {
+        if bulk_max_blocks == 0 {
             return Err(StorageError::Unsupported);
         }
         let mut done = 0usize;
@@ -218,49 +364,43 @@ impl BootBlockDevice {
             let chunk_lba = lba
                 .checked_add((done / self.block_size) as u64)
                 .ok_or(StorageError::InvalidInput)?;
-            let (block_count, byte_len, response) = if remaining > IPC_BLOCK_PAYLOAD_BYTES {
-                let block_count = remaining_blocks.min(bulk_max_blocks);
-                let byte_len = block_count as usize * self.block_size;
-                let response = call_storaged_bulk_write(
-                    self.generation,
-                    chunk_lba,
-                    block_count,
-                    &input[done..done + byte_len],
-                    &mut self.bulk_write_request,
-                )
-                .map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
-                (block_count, byte_len, response)
-            } else {
-                let block_count = remaining_blocks.min(small_max_blocks);
-                let byte_len = block_count as usize * self.block_size;
-                let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE);
-                request.arg0 = self.generation;
-                request.arg1 = chunk_lba;
-                request.arg2 = block_count;
-                request.payload_len = byte_len as u32;
-                request.payload[..byte_len].copy_from_slice(&input[done..done + byte_len]);
-                let response = call_storaged(&request)
-                    .map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
-                (block_count, byte_len, response)
+            let block_count = remaining_blocks.min(bulk_max_blocks);
+            let byte_len = block_count as usize * self.block_size;
+            let response = match call_storaged_bulk_write(
+                self.generation,
+                chunk_lba,
+                block_count,
+                0,
+                &input[done..done + byte_len],
+                &mut self.bulk_write_request,
+            ) {
+                Ok(response) => response,
+                Err(_) => return Err(self.quarantine_uncertain_write()),
             };
-            let _ = block_count;
+            if response.status != 0
+                && response.value1 == 0
+                && (response.value0 == 0 || response.value0 == self.generation)
+            {
+                return Err(storage_error_from_linux_status(-(response.status as i64)));
+            }
             if response.status != 0
                 || response.value0 != self.generation
                 || response.value1 != byte_len as u64
-                || response.payload_len != 0
             {
-                return Err(storage_error_from_linux_status(
-                    -(if response.status != 0 {
-                        response.status
-                    } else {
-                        EIO
-                    } as i64),
-                ));
+                return Err(self.quarantine_uncertain_write());
             }
             self.account_bulk_progress(byte_len);
             done += byte_len;
         }
         Ok(())
+    }
+
+    fn quarantine_uncertain_write(&mut self) -> StorageError {
+        self.uncertain_batch = true;
+        if let Some(pages) = &mut self.pages {
+            pages.clear();
+        }
+        StorageError::DeviceFault
     }
 
     fn account_bulk_progress(&mut self, completed_bytes: usize) {
@@ -286,17 +426,84 @@ impl BlockDevice for BootBlockDevice {
     }
 
     fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
-        self.read_transfer(lba, out)
+        self.read_cached(lba, out)
     }
 
     fn write_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
         if self.read_only {
             return Err(StorageError::Unsupported);
         }
+        if self.uncertain_batch {
+            return Err(StorageError::DeviceFault);
+        }
+        validate_dvm_block_range(self.block_size, self.block_count, lba, input.len())?;
+        if let Some(pages) = &mut self.pages {
+            pages.invalidate(lba, input.len());
+        }
         self.write_transfer(lba, input)
     }
 
+    fn read_cache_proof(&mut self) -> IoResult<Option<u64>> {
+        if self.read_only || !uses_file_pages() {
+            return Ok(None);
+        }
+        self.local_read_proof().map(Some)
+    }
+
+    fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+        use rustos_user_abi::syscall::storage_write_batch as batch;
+        const _: () = assert!(storage_core::MAX_WRITE_RUNS == batch::MAX_RUNS);
+
+        if self.read_only { return Err(StorageError::Unsupported.into()); }
+        if self.uncertain_batch { return Err(StorageError::DeviceFault.into()); }
+        validate_write_batch(self.block_size, self.block_count, group)?;
+        let size = group.iter().try_fold(0_usize, |len, run| {
+            len.checked_add(batch::RUN_HEADER_BYTES)?.checked_add(run.bytes.len())
+        }).ok_or(StorageError::InvalidInput)?;
+        let mut frame = alloc::vec::Vec::new();
+        if group.len() < 2 || size > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY
+            || frame.try_reserve_exact(size).is_err()
+        {
+            // This is pre-submission only; no write can be replayed here.
+            for (completed, run) in group.iter().enumerate() {
+                self.write_blocks(run.lba, run.bytes)
+                    .map_err(|error| WriteBatchError { completed, error })?;
+            }
+            return Ok(());
+        }
+        for run in group {
+            if let Some(pages) = &mut self.pages { pages.invalidate(run.lba, run.bytes.len()); }
+            frame.extend_from_slice(&batch::header(run.lba, (run.bytes.len() / self.block_size) as u64));
+            frame.extend_from_slice(run.bytes);
+        }
+        let response = call_storaged_bulk_write(
+            self.generation, 0, group.len() as u64, batch::FLAG, &frame, &mut self.bulk_write_request,
+        );
+        if let Ok(response) = response {
+            let completed = response.value1 as usize;
+            let rejection = response.status != 0 && completed < group.len();
+            if response.value1 <= group.len() as u64 && (
+                response.value0 == self.generation || (rejection && completed == 0 && response.value0 == 0)
+            ) {
+                if rejection {
+                    return Err(WriteBatchError {
+                        completed,
+                        error: storage_error_from_linux_status(-(response.status as i64)),
+                    });
+                }
+                if response.status == 0 && completed == group.len() {
+                    self.account_bulk_progress(size);
+                    return Ok(());
+                }
+            }
+        }
+        // A lost or malformed reply proves nothing about the accepted prefix.
+        // Keep this mount from replaying any of it, even on an explicit fsync.
+        Err(self.quarantine_uncertain_write().into())
+    }
+
     fn flush(&mut self) -> IoResult<()> {
+        if self.uncertain_batch { return Err(StorageError::DeviceFault); }
         if self.read_only {
             return Ok(());
         }
@@ -320,6 +527,32 @@ impl BlockDevice for BootBlockDevice {
         }
         Ok(())
     }
+}
+
+pub(super) fn uses_local_cache_proof() -> bool {
+    option_env!("RUSTOS_VFS_RPC_READ_PROOF").is_none()
+}
+
+pub(super) fn uses_file_pages() -> bool {
+    uses_local_cache_proof() && option_env!("RUSTOS_VFS_BLOCK_PAGES_ONLY").is_none()
+}
+
+pub(super) fn query_cache_proof(generation: u64) -> IoResult<u64> {
+    use rustos_user_abi::syscall::{BLOCK_BROKER_ABI_VERSION,
+        BLOCK_BROKER_OP_DVM_CACHE_CHECK, RustosBlockBrokerArgs, SYS_RUSTOS_BLOCK_BROKER};
+    let request = RustosBlockBrokerArgs {
+        abi_version: BLOCK_BROKER_ABI_VERSION,
+        op: BLOCK_BROKER_OP_DVM_CACHE_CHECK,
+        expected_generation: generation,
+        ..RustosBlockBrokerArgs::default()
+    };
+    // The operation returns only a read attestation, no block capability.
+    let result = unsafe { rustos_svc_runtime::syscall::syscall1(
+        SYS_RUSTOS_BLOCK_BROKER, (&request as *const RustosBlockBrokerArgs) as u64,
+    ) };
+    if result > 0 { Ok(result as u64) }
+    else if result == -(super::ESTALE as i64) { Err(StorageError::WouldBlock) }
+    else { Err(storage_error_from_linux_status(result)) }
 }
 
 /// The instant a storaged call made now by thread `tid` stops waiting: the
@@ -431,16 +664,32 @@ fn call_storaged(
             return Err(errno);
         }
     };
+    call_storaged_at(endpoint, request)
+}
+
+fn call_storaged_at(
+    endpoint: u64,
+    request: &CommercialMaxProtocolRequest,
+) -> Result<CommercialMaxProtocolResponse, i32> {
     let mut response = CommercialMaxProtocolResponse::default();
-    let received = unsafe {
-        rustos_svc_runtime::syscall::syscall5(
-            SYS_RUSTOS_IPC_CALL,
-            endpoint,
-            (request as *const CommercialMaxProtocolRequest) as u64,
-            size_of::<CommercialMaxProtocolRequest>() as u64,
-            (&mut response as *mut CommercialMaxProtocolResponse) as u64,
-            size_of::<CommercialMaxProtocolResponse>() as u64,
-        )
+    let args = (
+        endpoint,
+        (request as *const CommercialMaxProtocolRequest) as u64,
+        size_of::<CommercialMaxProtocolRequest>() as u64,
+        (&mut response as *mut CommercialMaxProtocolResponse) as u64,
+        size_of::<CommercialMaxProtocolResponse>() as u64,
+    );
+    let received = if request.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO && request.arg0 != 0 {
+        let remaining = request.arg3.saturating_sub(rustos_svc_runtime::syscall::monotonic_nanos());
+        if remaining == 0 { return Err(ETIMEDOUT); }
+        unsafe {
+            rustos_svc_runtime::syscall::syscall6(
+                rustos_user_abi::syscall::SYS_RUSTOS_IPC_CALL_BOUNDED,
+                args.0, args.1, args.2, args.3, args.4, remaining.div_ceil(1_000_000),
+            )
+        }
+    } else {
+        unsafe { rustos_svc_runtime::syscall::syscall5(SYS_RUSTOS_IPC_CALL, args.0, args.1, args.2, args.3, args.4) }
     };
     if received < 0 {
         STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
@@ -662,9 +911,10 @@ fn call_storaged_bulk_write(
     generation: u64,
     lba: u64,
     block_count: u64,
+    flags: u32,
     bytes: &[u8],
     request_words: &mut [u64],
-) -> Result<CommercialMaxProtocolResponse, i32> {
+) -> Result<StoragedBulkWriteResponse, i32> {
     let request_len = StoragedBulkWriteRequest::request_len_for(bytes.len()).ok_or(EINVAL)?;
     if bytes.is_empty()
         || request_words.len() < size_of::<StoragedBulkWriteRequest>().div_ceil(size_of::<u64>())
@@ -692,7 +942,7 @@ fn call_storaged_bulk_write(
     // is required by the single-buffer IPC ABI.
     unsafe {
         (*req_ptr).header = base.header;
-        (*req_ptr).flags = 0;
+        (*req_ptr).flags = flags;
         (*req_ptr).payload_len = bytes.len() as u32;
         (*req_ptr).generation = generation;
         (*req_ptr).lba = lba;
@@ -704,7 +954,7 @@ fn call_storaged_bulk_write(
             bytes.len(),
         );
     }
-    let mut response = CommercialMaxProtocolResponse::default();
+    let mut response = StoragedBulkWriteResponse::default();
     let received = submit_storage_mutation_once(&STORAGED_ENDPOINT, endpoint, || {
         // SAFETY: request and response buffers are disjoint and live for the call.
         unsafe { rustos_svc_runtime::syscall::syscall5(
@@ -712,8 +962,8 @@ fn call_storaged_bulk_write(
             endpoint,
             req_ptr as u64,
             request_len as u64,
-            (&mut response as *mut CommercialMaxProtocolResponse) as u64,
-            size_of::<CommercialMaxProtocolResponse>() as u64,
+            (&mut response as *mut StoragedBulkWriteResponse) as u64,
+            size_of::<StoragedBulkWriteResponse>() as u64,
         ) }
     }).inspect_err(|&errno| {
         if should_log_storage_failure(errno) {
@@ -722,8 +972,9 @@ fn call_storaged_bulk_write(
             ));
         }
     })?;
-    if received != size_of::<CommercialMaxProtocolResponse>()
+    if received != size_of::<StoragedBulkWriteResponse>()
         || response.header != base.header
+        || response.reserved != 0
     {
         STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
         super::debug_line("vfsd: storaged bulk write rejected stage=response-envelope errno=5");

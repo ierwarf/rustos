@@ -56,11 +56,43 @@ impl IoError for StorageError {
     }
 }
 
+pub const MAX_WRITE_RUNS: usize = 32;
+
+#[derive(Clone, Copy)]
+pub struct BlockWrite<'a> {
+    pub lba: u64,
+    pub bytes: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteBatchError {
+    /// Prefix completed before failure. The next (unconfirmed) run may have landed.
+    pub completed: usize,
+    pub error: StorageError,
+}
+
+impl From<StorageError> for WriteBatchError {
+    fn from(error: StorageError) -> Self { Self { completed: 0, error } }
+}
+
 pub trait BlockDevice: Send {
     fn logical_block_size(&self) -> usize;
     fn block_count(&self) -> u64;
     fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()>;
     fn write_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()>;
+    /// An optional live proof for clean file-cache pages. `None` refuses
+    /// retention without changing the device's ordinary read path.
+    fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { Ok(None) }
+    /// Write a bounded group in order, stopping after the first failure.
+    /// Success is transport completion of all writes, not an implicit barrier.
+    fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+        validate_write_batch(self.logical_block_size(), self.block_count(), group)?;
+        for (completed, run) in group.iter().enumerate() {
+            self.write_blocks(run.lba, run.bytes)
+                .map_err(|error| WriteBatchError { completed, error })?;
+        }
+        Ok(())
+    }
     fn flush(&mut self) -> IoResult<()> {
         Ok(())
     }
@@ -82,6 +114,12 @@ impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
     fn write_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
         (**self).write_blocks(lba, input)
     }
+
+    fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+        (**self).write_batch(group)
+    }
+
+    fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { (**self).read_cache_proof() }
 
     fn flush(&mut self) -> IoResult<()> {
         (**self).flush()
@@ -105,9 +143,28 @@ impl<T: BlockDevice + ?Sized> BlockDevice for &mut T {
         (**self).write_blocks(lba, input)
     }
 
+    fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+        (**self).write_batch(group)
+    }
+
+    fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { (**self).read_cache_proof() }
+
     fn flush(&mut self) -> IoResult<()> {
         (**self).flush()
     }
+}
+
+pub fn validate_write_batch(block_size: usize, blocks: u64, group: &[BlockWrite<'_>]) -> IoResult<()> {
+    if group.is_empty() || group.len() > MAX_WRITE_RUNS {
+        return Err(StorageError::InvalidInput);
+    }
+    let mut end = 0;
+    for run in group {
+        if run.lba < end || run.bytes.is_empty() { return Err(StorageError::InvalidInput); }
+        validate_block_io(block_size, run.lba, blocks, run.bytes.len())?;
+        end = run.lba + (run.bytes.len() / block_size) as u64;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,6 +224,17 @@ impl<D: BlockDevice> BlockDevice for BlockSlice<D> {
             input.len(),
         )?;
         self.inner.write_blocks(self.start_lba + lba, input)
+    }
+
+    fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { self.inner.read_cache_proof() }
+
+    fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+        validate_write_batch(self.logical_block_size(), self.block_count, group)?;
+        let mut translated = [BlockWrite { lba: 0, bytes: &[] }; MAX_WRITE_RUNS];
+        for (out, run) in translated.iter_mut().zip(group) {
+            *out = BlockWrite { lba: self.start_lba + run.lba, bytes: run.bytes };
+        }
+        self.inner.write_batch(&translated[..group.len()])
     }
 
     fn flush(&mut self) -> IoResult<()> {

@@ -180,13 +180,13 @@ fn vfs_response_envelope_rejects_oversized_payload_before_slice_use() {
         ..VfsIpcResponse::default()
     };
     assert_eq!(
-        validate_vfs_response_envelope(VFS_IPC_OP_OPENAT, &response),
+        decode_vfs_reply_header(VFS_IPC_OP_OPENAT, as_bytes(&response)).map(|_| ()),
         Ok(())
     );
 
     response.payload_len = response.payload.len() as u32 + 1;
     assert_eq!(
-        validate_vfs_response_envelope(VFS_IPC_OP_OPENAT, &response),
+        decode_vfs_reply_header(VFS_IPC_OP_OPENAT, as_bytes(&response)).map(|_| ()),
         Err(LINUX_EINVAL)
     );
 }
@@ -296,16 +296,13 @@ fn vfs_cursor_and_checkpoint_mutations_are_control_not_readiness_work() {
 fn a_prepared_cursor_cannot_orphan_a_rejected_final_close() {
     let mut request = VfsIpcRequest { op: VFS_IPC_OP_CLOSE, ..VfsIpcRequest::default() };
     for status in [LINUX_EBUSY as i32, -(LINUX_EBUSY as i32)] {
-        let response = VfsIpcResponse { status, ..VfsIpcResponse::default() };
-        assert!(vfs_response_needs_reconciliation(&request, &response));
+        assert!(vfs_response_needs_reconciliation(&request, status));
     }
     for status in [0, LINUX_EBADF as i32, LINUX_EINVAL as i32] {
-        let response = VfsIpcResponse { status, ..VfsIpcResponse::default() };
-        assert!(!vfs_response_needs_reconciliation(&request, &response));
+        assert!(!vfs_response_needs_reconciliation(&request, status));
     }
     request.op = VFS_IPC_OP_PREAD64;
-    let response = VfsIpcResponse { status: LINUX_EBUSY as i32, ..VfsIpcResponse::default() };
-    assert!(!vfs_response_needs_reconciliation(&request, &response));
+    assert!(!vfs_response_needs_reconciliation(&request, LINUX_EBUSY as i32));
 }
 
 #[test]

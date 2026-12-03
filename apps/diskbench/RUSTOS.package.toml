@@ -1,0 +1,19 @@
+id = "diskbench"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "c-demo"
+source = "diskbench.c"
+extra_args = ["-O2", "-Wall", "-Wextra", "-Werror"]
+
+[install]
+path = "apps/diskbench/diskbench.elf"
+
+[[desktop.entries]]
+display_name = "Disk throughput probe"
+weight_micros = 100
+logical_admin = false
+console_hosted = false
+launch = "new-session"

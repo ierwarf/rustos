@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 
 use storage_core::file_io::{FileReadMap, RangeError, ReadAt};
 use storage_core::fs::{CasePolicy, FsCreateAttrs, FsError, FsTimestamp, FsVolume};
-use storage_core::{detect_partitions, BlockDevice, BlockSlice, IoResult};
-use storage_fat::{FatError, FatVolume, FnPark, ParkMutex};
+use storage_core::{detect_partitions, BlockDevice, BlockSlice, BlockWrite, IoResult, WriteBatchError};
+use storage_fat::{FatError, FatVolume, FnPark, MappedReadOutcome, ParkMutex};
 
 use crate::tmpfs::{
     SharedFramesFactory, TmpFs, TmpFsConfig, DEV_SHM_MAX_INODES, DEV_SHM_QUOTA_BYTES, RUN_MAX_INODES,
@@ -152,6 +152,12 @@ impl<D: BlockDevice> BlockDevice for SharedBlockDevice<D> {
         self.inner.lock().write_blocks(lba, input)
     }
 
+    fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { self.inner.lock().read_cache_proof() }
+
+    fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+        self.inner.lock().write_batch(group)
+    }
+
     fn flush(&mut self) -> IoResult<()> {
         self.inner.lock().flush()
     }
@@ -170,6 +176,31 @@ pub trait ReadMapSupport: Send + Sync {
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize, RangeError>;
+    fn read_mapped_at_tracked(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<MappedReadOutcome, RangeError>;
+    fn plan_write_map(&self, path: &str, max_map_bytes: usize) -> Result<FileReadMap, RangeError>;
+    fn write_mapped_at(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, RangeError>;
+    fn write_mapped_at_drained(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, RangeError>;
+    fn current_cache_proof(&self) -> Result<Option<u64>, RangeError>;
+    fn configure_clean_cache(
+        &self,
+        retire_hook: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+    );
 }
 
 impl<D: BlockDevice + Send + 'static> ReadMapSupport for FatVolume<D> {
@@ -194,9 +225,50 @@ impl<D: BlockDevice + Send + 'static> ReadMapSupport for FatVolume<D> {
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize, RangeError> {
-        let mut scratch = [0_u8; 4096];
-        let mut view = FatVolume::read_view(self, map, &mut scratch)?;
-        view.read_at(offset, output)
+        FatVolume::read_mapped_at(self, map, offset, output)
+    }
+
+    fn read_mapped_at_tracked(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<MappedReadOutcome, RangeError> {
+        FatVolume::read_mapped_at_tracked(self, map, offset, output)
+    }
+
+    fn plan_write_map(&self, path: &str, max_map_bytes: usize) -> Result<FileReadMap, RangeError> {
+        FatVolume::plan_write_map(self, path, max_map_bytes)
+    }
+
+    fn write_mapped_at(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, RangeError> {
+        FatVolume::write_mapped_at(self, map, offset, data)
+    }
+
+    fn write_mapped_at_drained(
+        &self,
+        map: &FileReadMap,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, RangeError> {
+        FatVolume::write_mapped_at_drained(self, map, offset, data)
+    }
+
+    fn current_cache_proof(&self) -> Result<Option<u64>, RangeError> {
+        FatVolume::current_cache_proof(self)
+    }
+
+    fn configure_clean_cache(
+        &self,
+        retire_hook: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+    ) {
+        FatVolume::configure_clean_cache(self, retire_hook, use_local_file_pages);
     }
 }
 
@@ -410,9 +482,26 @@ impl MountTable {
     /// present (the memory filesystems exist before the disk does).
     pub fn mount_fat_disk_into<D: BlockDevice + Send + 'static>(
         &mut self,
+        shared_dev: SharedBlockDevice<D>,
+        device_read_only: bool,
+        storage_epoch: u64,
+    ) -> Result<DataMountStatus, i32> {
+        self.mount_fat_disk_with_clean_cache(
+            shared_dev,
+            device_read_only,
+            storage_epoch,
+            None,
+            true,
+        )
+    }
+
+    pub fn mount_fat_disk_with_clean_cache<D: BlockDevice + Send + 'static>(
+        &mut self,
         mut shared_dev: SharedBlockDevice<D>,
         device_read_only: bool,
         storage_epoch: u64,
+        clean_cache_retire: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
     ) -> Result<DataMountStatus, i32> {
         let park = shared_dev.park();
         let total_blocks = shared_dev.block_count();
@@ -422,29 +511,29 @@ impl MountTable {
         if partitions.is_empty() {
             let slice =
                 BlockSlice::new(shared_dev, 0, total_blocks).map_err(map_storage_error)?;
-            let vol = Arc::new(
-                FatVolume::new_with_park_and_mode(slice, park, device_read_only)
-                    .map_err(map_fat_err_to_errno)?,
-            );
+            let vol = FatVolume::new_with_park_and_mode(slice, park, device_read_only)
+                .map_err(map_fat_err_to_errno)?;
+            vol.configure_clean_cache(clean_cache_retire, use_local_file_pages);
+            let vol = Arc::new(vol);
             table.mount("/", vol.clone(), Some(vol), storage_epoch);
         } else if partitions.len() == 1 {
             let p0 = partitions[0];
             let slice = BlockSlice::new(shared_dev, p0.start_lba, p0.block_count)
                 .map_err(map_storage_error)?;
-            let vol = Arc::new(
-                FatVolume::new_with_park_and_mode(slice, park, device_read_only)
-                    .map_err(map_fat_err_to_errno)?,
-            );
+            let vol = FatVolume::new_with_park_and_mode(slice, park, device_read_only)
+                .map_err(map_fat_err_to_errno)?;
+            vol.configure_clean_cache(clean_cache_retire, use_local_file_pages);
+            let vol = Arc::new(vol);
             table.mount("/", vol.clone(), Some(vol), storage_epoch);
         } else {
             let p0 = partitions[0];
             let slice0 = BlockSlice::new(shared_dev.clone(), p0.start_lba, p0.block_count)
                 .map_err(map_storage_error)?;
             // Force read-only on partition 0 when a second partition exists for /data.
-            let vol0 = Arc::new(
-                FatVolume::new_with_park_and_mode(slice0, park, true)
-                    .map_err(map_fat_err_to_errno)?,
-            );
+            let vol0 = FatVolume::new_with_park_and_mode(slice0, park, true)
+                .map_err(map_fat_err_to_errno)?;
+            vol0.configure_clean_cache(clean_cache_retire, use_local_file_pages);
+            let vol0 = Arc::new(vol0);
             table.mount("/", vol0.clone(), Some(vol0), storage_epoch);
 
             let p1 = partitions[1];
@@ -454,6 +543,10 @@ impl MountTable {
                     .map_err(map_fat_err_to_errno));
             data = match volume {
                 Ok(volume) => {
+                    volume.configure_clean_cache(clean_cache_retire, use_local_file_pages);
+                    if !device_read_only && use_local_file_pages {
+                        volume.prewarm_file_pages();
+                    }
                     let volume = Arc::new(volume);
                     table.mount("/data", volume.clone(), Some(volume), storage_epoch);
                     DataMountStatus::Mounted

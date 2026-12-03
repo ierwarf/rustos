@@ -2,12 +2,12 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `608994d81411e6436f6a644cad191f98a58e8a9210e953dd0a92d9a212e89edf`
+- Registry SHA-256: `d1dff27a64557e2e908b2179282fb90ff2200109a4786405fbd37b5dc94795ce`
 - Models: `161`
 - Whole flows: `84`
 - Transitions: `1032`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1587`
+- Exact source witnesses: `1588`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`
@@ -15,7 +15,7 @@
 - Cyclic strongly connected components: `59`
 - Supporting model bindings: `139`
 - Explicit critical/high risk surfaces: `273`
-- Additional source mappings: `419`
+- Additional source mappings: `422`
 
 | Flow | Severity | Owners | Models | Requirements | Hazards | Sinks |
 | --- | --- | --- | --- | ---: | ---: | --- |

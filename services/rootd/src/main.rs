@@ -73,7 +73,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rustos_user_abi::syscall::{
     CommercialMaxCapabilityLeaseWire, CommercialMaxProtocolDescriptorWire,
-    CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, CoreServiceLeaseWire,
+    CommercialMaxProtocolHeader, CommercialMaxProtocolRequest, CommercialMaxProtocolResponse,
+    CoreServiceLeaseWire, RootdCheckpointRequestPrefix, RootdCheckpointResponse,
     IpcRecvWithSenderArgs, LifecycleDrainBrokerArgs, LifecycleEventWire, LoaderSpawnRequest,
     LoaderSpawnResponse, RustosProcValidateDeferredSpawnBrokerArgs, RustosRootdTerminateBrokerArgs,
     RustosSchedulingContextAuthority, RustosSchedulingContextGrantBrokerArgs,
@@ -95,6 +96,8 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CHARGE, COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_RELEASE,
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CANCEL, COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK,
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH, PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES,
+    COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH,
+    COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_HEARTBEAT,
     COMMERCIAL_MAX_ROOTD_OP_UPDATE_STAGE, COMMERCIAL_MAX_ROOTD_OP_UPDATE_ARM,
     COMMERCIAL_MAX_ROOTD_OP_UPDATE_ROLLBACK, COMMERCIAL_MAX_ROOTD_OP_UPDATE_SEAL,
@@ -1223,7 +1226,7 @@ fn serve_rootd_once(
     if endpoint == 0 {
         fail_closed(b"rootd: fatal missing supervisor endpoint\n");
     }
-    let mut request = CommercialMaxProtocolRequest::default();
+    let mut request = core::mem::MaybeUninit::<CommercialMaxProtocolRequest>::uninit();
     let mut reply_cap = 0_u64;
     let mut sender_pid = 0_u64;
     let mut sender_tid = 0_u64;
@@ -1231,7 +1234,7 @@ fn serve_rootd_once(
         Some(timeout_ms) => {
             let args = IpcRecvWithSenderArgs {
                 endpoint,
-                request_ptr: (&mut request as *mut CommercialMaxProtocolRequest) as u64,
+                request_ptr: request.as_mut_ptr() as u64,
                 request_capacity: size_of::<CommercialMaxProtocolRequest>() as u64,
                 reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
                 sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
@@ -1252,7 +1255,7 @@ fn serve_rootd_once(
             syscall6(
                 recv_syscall,
                 endpoint,
-                (&mut request as *mut CommercialMaxProtocolRequest) as u64,
+                request.as_mut_ptr() as u64,
                 size_of::<CommercialMaxProtocolRequest>() as u64,
                 (&mut reply_cap as *mut u64) as u64,
                 (&mut sender_pid as *mut u64) as u64,
@@ -1266,13 +1269,50 @@ fn serve_rootd_once(
         }
         return false;
     }
-    if received as usize != size_of::<CommercialMaxProtocolRequest>() {
-        reply_commercial_max_error(reply_cap, &request, 22);
-        return true;
-    }
+    let received = received as usize;
+    let mut expanded;
+    let (request, compact) = if received == size_of::<CommercialMaxProtocolRequest>() {
+        // SAFETY: A successful receive of the full length initialized all
+        // fields; the wire struct contains only integers and byte arrays.
+        (unsafe { request.assume_init_ref() }, false)
+    } else {
+        if received > size_of::<CommercialMaxProtocolRequest>() {
+            reply_commercial_max_error(reply_cap, CommercialMaxProtocolHeader::default(), 22);
+            return true;
+        }
+        // SAFETY: Receive wrote exactly this prefix of the live slot. Do
+        // not form a reference to the uninitialized tail.
+        let bytes = unsafe { core::slice::from_raw_parts(request.as_ptr().cast::<u8>(), received) };
+        let Some((prefix, payload)) = RootdCheckpointRequestPrefix::decode(bytes) else {
+            let header = if received >= size_of::<CommercialMaxProtocolHeader>() {
+                // SAFETY: The initialized bytes cover the integer-only header.
+                unsafe { bytes.as_ptr().cast::<CommercialMaxProtocolHeader>().read_unaligned() }
+            } else {
+                CommercialMaxProtocolHeader::default()
+            };
+            if RootdCheckpointRequestPrefix::allows(header) {
+                let mut reply = RootdCheckpointResponse::new(header);
+                reply.status = 22;
+                send_checkpoint_response(reply_cap, &reply);
+            } else {
+                reply_commercial_max_error(reply_cap, header, 22);
+            }
+            return true;
+        };
+        expanded = CommercialMaxProtocolRequest {
+            header: prefix.header,
+            arg0: prefix.service,
+            arg1: prefix.cursor,
+            payload_len: prefix.payload_len,
+            ..CommercialMaxProtocolRequest::default()
+        };
+        expanded.payload[..payload.len()].copy_from_slice(payload);
+        (&expanded, true)
+    };
     reply_commercial_max_request(
         reply_cap,
-        &request,
+        request,
+        compact,
         leases,
         post_init_leases,
         service_checkpoints,
@@ -1285,9 +1325,19 @@ fn serve_rootd_once(
     true
 }
 
-fn reply_commercial_max_error(reply_cap: u64, request: &CommercialMaxProtocolRequest, status: i32) {
+fn send_checkpoint_response(reply_cap: u64, response: &RootdCheckpointResponse) -> i64 {
+    let len = response.wire_len().expect("bounded checkpoint reply");
+    syscall3(
+        SYS_RUSTOS_IPC_REPLY,
+        reply_cap,
+        (response as *const RootdCheckpointResponse) as u64,
+        len as u64,
+    )
+}
+
+fn reply_commercial_max_error(reply_cap: u64, header: CommercialMaxProtocolHeader, status: i32) {
     let mut response = CommercialMaxProtocolResponse {
-        header: request.header,
+        header,
         status,
         ..CommercialMaxProtocolResponse::default()
     };
@@ -1304,7 +1354,12 @@ fn reply_commercial_max_error(reply_cap: u64, request: &CommercialMaxProtocolReq
 /// refused before its handler runs (envelope, sender, protocol) must carry
 /// exactly zero there, not the lease-count preamble every other reply seeds.
 fn reply_preamble_value0(op: u16, lease_count: usize) -> u64 {
-    if op == COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH {
+    if matches!(
+        op,
+        COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH
+            | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH
+            | COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE
+    ) {
         0
     } else {
         lease_count as u64
@@ -1314,6 +1369,7 @@ fn reply_preamble_value0(op: u16, lease_count: usize) -> u64 {
 fn reply_commercial_max_request(
     reply_cap: u64,
     request: &CommercialMaxProtocolRequest,
+    compact: bool,
     leases: &[Lease],
     post_init_leases: &mut [PostInitLease],
     service_checkpoints: &mut ServiceCheckpointStore,
@@ -1343,24 +1399,46 @@ fn reply_commercial_max_request(
         Err(errno) => errno,
     };
     if response.status != 0 {
-        // MUTATE_BATCH reports its committed prefix length in value0/value1
-        // even on failure; every other failed reply carries no values.
-        if request.header.op != COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH {
+        let keep_partial_charge_batch = request.header.op
+            == COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH
+            && response.payload_len as usize == rustos_component_model::provider_wire::BYTES;
+        let keep_partial_close = request.header.op
+            == COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE
+            && response.value1 == 1;
+        // MUTATE_BATCH (and combined partial commits) report their committed
+        // progress on failure; every other failed reply carries no values.
+        if request.header.op != COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH
+            && !keep_partial_charge_batch
+            && !keep_partial_close
+        {
             response.value0 = 0;
             response.value1 = 0;
         }
         response.descriptor_count = 0;
-        response.payload_len = 0;
+        if !keep_partial_charge_batch {
+            response.payload_len = 0;
+        }
     }
     if request.header.op == COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL && response.status != 0 {
         debug_line(b"rootd: readiness denied\n");
     }
-    let replied = syscall3(
-        SYS_RUSTOS_IPC_REPLY,
-        reply_cap,
-        (&response as *const CommercialMaxProtocolResponse) as u64,
-        size_of::<CommercialMaxProtocolResponse>() as u64,
-    );
+    let replied = if compact {
+        let mut short = RootdCheckpointResponse::new(response.header);
+        short.status = response.status;
+        short.value0 = response.value0;
+        short.value1 = response.value1;
+        short.payload_len = response.payload_len;
+        let len = response.payload_len as usize;
+        short.payload[..len].copy_from_slice(&response.payload[..len]);
+        send_checkpoint_response(reply_cap, &short)
+    } else {
+        syscall3(
+            SYS_RUSTOS_IPC_REPLY,
+            reply_cap,
+            (&response as *const CommercialMaxProtocolResponse) as u64,
+            size_of::<CommercialMaxProtocolResponse>() as u64,
+        )
+    };
     if request.header.op == COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL && replied < 0 {
         debug_line(b"rootd: readiness reply failed\n");
     }
@@ -1404,6 +1482,8 @@ fn validate_commercial_max_request(
             | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CANCEL
             | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK
             | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH
+            | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH
+            | COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE
             | COMMERCIAL_MAX_ROOTD_OP_SERVICE_HEARTBEAT
             | COMMERCIAL_MAX_ROOTD_OP_UPDATE_STAGE
             | COMMERCIAL_MAX_ROOTD_OP_UPDATE_ARM
@@ -2017,6 +2097,174 @@ fn fill_commercial_max_response(
                     response.value0 = failure.applied as u64;
                     response.value1 = failure.duplicates as u64;
                     Err(failure.errno)
+                }
+            }
+        }
+        COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH => {
+            use rustos_component_model::provider_wire::{self, Operation, Phase};
+            response.value0 = 0;
+            response.value1 = 0;
+            response.payload_len = 0;
+            if request.path_len != 0
+                || request.arg1 != 0
+                || request.arg2 != 0
+                || request.arg3 != 0
+            {
+                return Err(22);
+            }
+            let payload_len = request.payload_len as usize;
+            if payload_len <= provider_wire::BYTES || payload_len > request.payload.len() {
+                return Err(22);
+            }
+            let frame = provider_wire::decode(&request.payload[..provider_wire::BYTES])
+                .map_err(|_| 22)?;
+            if frame.operation != Operation::Charge
+                || frame.phase != Phase::Request
+                || frame.kernel_receipt != 0
+                || frame.status != 0
+            {
+                return Err(22);
+            }
+            let records = rustos_svc_runtime::checkpoint_idl::decode_framed(
+                &request.payload[provider_wire::BYTES..payload_len],
+            )
+            .map_err(|_| 22)?;
+            if records.is_empty()
+                || records.len() > rustos_user_abi::syscall::SERVICE_CHECKPOINT_BATCH_MAX_RECORDS
+            {
+                return Err(22);
+            }
+            let (service, kind) = provider_control::authorize_provider_kind(
+                sender, leases, post_init_leases,
+            )?;
+            if request.arg0 != service {
+                return Err(13);
+            }
+            authorize_service_slow_grant(
+                leases,
+                post_init_leases,
+                service,
+                sender,
+                rustos_component_model::policy_ops::SlowBrokerOperation::WriteRecoveryCheckpoint,
+            )?;
+            provider_control::validate_control_frame(frame, sender.pid, service)?;
+            let ack = provider_control::execute_authorized_frame(
+                frame,
+                sender.pid,
+                service,
+                kind,
+                &mut service_checkpoints.providers,
+            )?;
+            let encoded_ack = provider_wire::encode(ack).map_err(|_| 12)?;
+            if encoded_ack.len() != provider_wire::BYTES || encoded_ack.len() > response.payload.len() {
+                return Err(75);
+            }
+            response.payload[..encoded_ack.len()].copy_from_slice(&encoded_ack);
+            response.payload_len = encoded_ack.len() as u32;
+            match service_checkpoints.mutate_batch(service, &records, |record| {
+                checkpoint_journal::append(
+                    service,
+                    rustos_user_abi::syscall::CHECKPOINT_JOURNAL_RECORD_MUTATE,
+                    record,
+                )
+                .map(|_| ())
+            }) {
+                Ok(commit) => {
+                    response.value0 = commit.applied as u64;
+                    response.value1 = commit.duplicates as u64;
+                    Ok(())
+                }
+                Err(failure) => {
+                    if failure.after_journal {
+                        fail_closed(b"rootd: fatal journaled checkpoint apply failed\n");
+                    }
+                    response.value0 = failure.applied as u64;
+                    response.value1 = failure.duplicates as u64;
+                    Err(failure.errno)
+                }
+            }
+        }
+        COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE => {
+            use rustos_component_model::provider_wire::{self, Operation, Phase};
+            response.value0 = 0;
+            response.value1 = 0;
+            response.payload_len = 0;
+            if request.path_len != 0
+                || request.arg1 != 0
+                || request.arg2 != 0
+                || request.arg3 != 0
+            {
+                return Err(22);
+            }
+            let payload_len = request.payload_len as usize;
+            if payload_len <= provider_wire::BYTES || payload_len > request.payload.len() {
+                return Err(22);
+            }
+            let frame = provider_wire::decode(&request.payload[..provider_wire::BYTES])
+                .map_err(|_| 22)?;
+            if !matches!(frame.operation, Operation::Release | Operation::Cancel)
+                || frame.phase != Phase::Request
+                || frame.kernel_receipt != 0
+                || frame.status != 0
+            {
+                return Err(22);
+            }
+            let record = rustos_svc_runtime::checkpoint_idl::decode(
+                &request.payload[provider_wire::BYTES..payload_len],
+            )
+            .map_err(|_| 22)?;
+            let (service, kind) = provider_control::authorize_provider_kind(
+                sender, leases, post_init_leases,
+            )?;
+            if request.arg0 != service {
+                return Err(13);
+            }
+            authorize_service_slow_grant(
+                leases,
+                post_init_leases,
+                service,
+                sender,
+                rustos_component_model::policy_ops::SlowBrokerOperation::WriteRecoveryCheckpoint,
+            )?;
+            provider_control::validate_control_frame(frame, sender.pid, service)?;
+            let commit = match service_checkpoints.mutate_batch(service, &[record], |record| {
+                checkpoint_journal::append(
+                    service,
+                    rustos_user_abi::syscall::CHECKPOINT_JOURNAL_RECORD_MUTATE,
+                    record,
+                )
+                .map(|_| ())
+            }) {
+                Ok(commit) => commit,
+                Err(failure) => {
+                    if failure.after_journal {
+                        fail_closed(b"rootd: fatal journaled checkpoint apply failed\n");
+                    }
+                    return Err(failure.errno);
+                }
+            };
+            response.value0 = record.revision;
+            match provider_control::execute_authorized_frame(
+                frame,
+                sender.pid,
+                service,
+                kind,
+                &mut service_checkpoints.providers,
+            ) {
+                Ok(ack) => {
+                    let encoded_ack = provider_wire::encode(ack).map_err(|_| 12)?;
+                    if encoded_ack.len() > response.payload.len() {
+                        response.value1 = 1;
+                        return Err(75);
+                    }
+                    response.payload[..encoded_ack.len()].copy_from_slice(&encoded_ack);
+                    response.payload_len = encoded_ack.len() as u32;
+                    response.value1 = commit.duplicates as u64;
+                    Ok(())
+                }
+                Err(errno) => {
+                    response.value1 = 1;
+                    Err(errno)
                 }
             }
         }
@@ -4005,6 +4253,8 @@ mod tests {
     #[test]
     fn refused_mutate_batch_reports_zero_committed_records() {
         assert_eq!(reply_preamble_value0(COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH, 6), 0);
+        assert_eq!(reply_preamble_value0(COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH, 6), 0);
+        assert_eq!(reply_preamble_value0(COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE, 6), 0);
         assert_eq!(reply_preamble_value0(COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE, 6), 6);
     }
 

@@ -51,6 +51,7 @@ useful failure diagnostic; keep full logs outside model context.
 | `cargo xtask kvm-smoke --oom-hog [--rustos-vcpus N]` | memory-pressure proof: arms `apps/oomhog` (it touches memory from four threads until the allocator refuses them), then requires `rootd` to terminate exactly that pid once (`rootd: oom killed`), at least half its pages to return (`rootd: oom recovered`), and no panic, stall, or relay failure; the smoke's ordinary readiness still applies | `build/kvm/` | `oomhog survived` (governor did not act), `killed pid X, not the hog` (wrong victim), `no eligible victim`, or a runtime failure marker |
 | `cargo xtask kvm-smoke --oom-hog-job-limit --gui-dvm-surfaces --dvm-block-shmem --expect "ipcbench: end" --timeout 30 --no-build --no-auto-verify` | opt-in 128 MiB application quota proof. First build with `RUSTOS_LOADERD_LIMIT_PROBE=1 RUSTOS_ROOTD_APP_LIMIT_PROBE=1 cargo xtask build`, then seal before SMP. Requires exact hog job/limit, near-limit accounting with physical headroom, four distinct checksum-framed vector-14 worker faults (SIGSEGV class), and no process objects/pages in the retired job. Both build flags are off by default; the mode cannot combine with watchdog proof | `build/kvm/` | missing/corrupt worker fault, wrong job/limit, physical OOM substitution, protected cleanup, or incomplete drain |
 | `RUSTOS_FAULTS='rootd.memory.census=fail' cargo xtask kvm-smoke --oom-hog-watchdog` | ring0 OOM fallback proof: the injected `EIO` blinds `rootd`'s memory census, so the kernel watchdog (`oom-watchdog-kill`) must end exactly the hog after 3 s of sustained refusals, `oom-watchdog-recovered` must show 256 MiB or more back, and `rootd` must kill nothing; refuses to run without the fault rule | `build/kvm/` | `needs rootd blinded` (rule missing), `rootd killed a process although its census was supposed to be blind`, `watchdog refused ... service endpoint`, `oomhog survived` |
+| `bash tools/bench/run-disk-bench.sh <seed\|rustos\|linux> <new-dir> [seed-image]` | [FAT32 disk suite](#fat32-disk-benchmark-suite) on isolated KVM images: sequential I/O, 4 KiB random I/O, and small-file copies. Checks the data and `fsync` results before accepting a sample. | `<new-dir>/sample.txt` plus guest logs | wrong filesystem, incorrect bytes, failed boot, timeout, or missing result |
 | `cargo xtask bench` | boot the ordinary interactive topology with a 25s guest-readiness/end-marker limit starting after both guests spawn (build and host launch preparation excluded), then measure the full syscall/IPC probe table; compare only against a same-session control whose `vmexit_cpuid` anchor stays within 3% | `build/kvm/` | boot/readiness failure, missing `ipcbench: end`, or an unanchored comparison |
 | `cargo xtask bench-components --rustos-vcpus <1\|8>` | diagnostic-only syscall/IPC component suite with a shared closed app/host contract, exact semantic checks, private source/ELF-bound archives and bounded linked disassembly; retain only completed component windows, explicitly defer UI investigation, never claim shipping acceptance | `build/bench-components/vcpu-<N>-<nonce>/report.json` | guest faults/exits, stale or changed source/images, malformed/partial samples or incomplete suite; a later UI readiness timeout is recorded separately and cannot produce product/HECS evidence |
 | `cargo xtask bench --isolate-probe <name>` | run one probe with the mid-boot phase-counter drain and verify once-per-call IPC attribution | `build/kvm/` | unknown probe, missing phase evidence, or isolation ratio outside 0.95..=1.05 |
@@ -88,6 +89,47 @@ bypass group/BDF reservations. Raw `release --activate` is refused: use admitted
 quiescence. Initial provisioning trusts the administrator's persistent-backing
 choice; total loss of every record needs independent recovery, not automatic
 reinitialization. See [DVM timeout recovery](dvm-timeout-recovery.md).
+
+### FAT32 disk benchmark suite
+
+Run from the repository root after `cargo xtask build`, with verified Linux
+DVM artifacts and no concurrent `kvm-smoke`. Make a fresh seed; the earlier
+4 MiB sequential-only seed is not compatible with this suite.
+
+```sh
+root=build/disk-bench-suite
+mkdir -p "$root"
+runner=tools/bench/run-disk-bench.sh
+bash "$runner" seed "$root/seed"
+for n in 1 2 3; do
+    bash "$runner" linux "$root/linux-$n" "$root/seed/disk.img"
+    bash "$runner" rustos "$root/rustos-$n" "$root/seed/disk.img"
+done
+python3 tools/bench/summarize-disk-bench.py "$root" linux rustos
+```
+
+RustOS runs only with the exact private KVM launch contract. Each sample
+uses an independent copy of the seed's FAT32 data partition. Both guests use
+one application vCPU and raw `virtio-blk` (`cache=none,aio=threads`, 512-byte
+sectors) on the same host backing filesystem. Direct Linux boots the DVM
+kernel in a 512 MiB guest; RustOS uses its normal two-vCPU storage DVM.
+
+- **Sequential:** 16 MiB, 128 KiB `read`/`write` calls. The first read in a
+  fresh guest and immediate repeat are separate. The new-file write rate
+  includes the final `fsync`, but excludes open, close, and verification.
+- **Random:** 512 unique, deterministic 4 KiB offsets, queue depth one.
+  `pread` follows the sequential passes (not cold); `pwrite` overwrites the
+  allocated output. Report loop IOPS and per-operation p99, plus write IOPS
+  with the final `fsync` included; p99 itself excludes that barrier.
+- **Small copy:** 1,024 files, 512 B to 4 KiB, spread across 16 directories.
+  Includes directory creation, opens, read/write, and close, but not a
+  per-file `fsync` or post-copy checks. It is a buffered workload, not a
+  durability measurement.
+
+All data checks (including `diskbench: mmap-coherent` for private COW,
+shared writes, `msync` and truncate) are outside timed windows. The first read does not purge
+physical SSD caches. These are KVM filesystem rather than bare-metal speeds
+or power-loss results.
 
 ## VS Code F5 contract
 

@@ -55,6 +55,13 @@ Invariants:
 - **Sharing across `dup` / `fork` / `SCM_RIGHTS`:** Cloning a `RemoteVfsHandle` clones the `Arc<RemoteVfsOpenDescription>`. All descriptors referring to the same open file description—within one process (`dup`/`dup2`/`dup3`/`F_DUPFD*`), across `fork()`, or passed via `SCM_RIGHTS`—share one `RemoteVfsOpenDescription` instance. Independent `openat` / `VFS_FCNTL_REOPEN` calls allocate a new `Arc`.
 - **Locking discipline:** `cursor_state` is a bounded leaf lock (no allocation, no IPC, no user copy while held). Serialization of concurrent sequential operations (`read`, `write`, `lseek`, `fsync`, `sendfile`, `copy_file_range`, cursor settle) on one open description continues to use the existing per-description cursor gate (`acquire_vfs_cursor_gate(remote_id)` in `kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers.rs`).
 - **Zero-round-trip copy-out fault preservation:** Under the cursor gate, sequential `read()` reads `start = desc.cursor()`, fetches bytes via stateless positioned read, copies them to user memory via `usermem::write_current_user_bytes`, and advances `desc.cursor` **only after `copy_to_user` succeeds**. If `copy_to_user` faults (`EFAULT`), `desc.cursor` is untouched (or advances only by already-copied preceding chunks when `copied > 0`, returning `copied` per Linux `read(2)`). No `prepare`, `commit`, or `cancel` IPC to `vfsd` or `rootd` is ever needed.
+- **Reference lifetime:** Pin admission checks the fd under the process
+  handle-table lock and increments the registry slot's count. A guard which
+  owns a reference can drop it via a nonfinal CAS, without allocating a worklist
+  or taking the registry lock. Only the locked release can take the count to
+  zero, retire the slot, unbind cached pages, and trigger the final provider
+  close. A live holder prevents slot reuse; a lost CAS takes the same locked
+  path. The final release acquires prior holders' release updates.
 - **No policy moved to Ring0:** Ring0 holds only the numeric byte offset of an already-admitted open description (identical to `MemfdHandle`). Path resolution, permissions, file length, `O_APPEND` EOF placement, and storage backing remain 100% in `vfsd`.
 
 ---
@@ -111,6 +118,51 @@ Extend `VFS_IPC_OP_CURSOR_SETTLE` (op 24, `VFS_IPC_ABI_VERSION` stays 5) with a 
 | **`vfsd` restart / reattach** | `vfsd` replays `rootd` checkpoints (`restore_open_descriptions`), restoring handles at `durable_cursor`. Because Ring0 retained `desc.cursor`: (1) subsequent sequential `read()` immediately uses `PREAD64`/`BULK_READ` at `desc.cursor` without waiting for a resync; (2) the first `lseek`, `write`, `fsync`, or explicit reconcile observes `current_vfsd_epoch != durable_epoch` and syncs `desc.cursor` to the new `vfsd` instance via `VFS_CURSOR_SETTLE_SYNC` (or the inline `LSEEK`/`WRITE` cursor-sync flag). No stop-the-world fd-table sweep is needed on restart. | **0 on restart**; lazy on next sync/mutating op |
 | **`fork` / `dup` / `SCM_RIGHTS`** | All duplicates share the same `Arc<RemoteVfsOpenDescription>`. No `vfsd` IPC is required. Concurrent operations across parent/child/threads serialize on `acquire_vfs_cursor_gate(remote_id)`. | **0 IPCs** |
 
+Regular-file `WRITE` and `PWRITE64` may carry a 1–60 KiB (`VFS_LARGE_WRITE_MAX_BYTES`)
+data suffix after the fixed `VfsIpcRequest`, in 512-byte granules. `arg1` is the exact suffix length;
+inline payload and path lengths are zero. `WRITE` requires exactly
+`VFS_WRITE_FLAG_CURSOR_SYNC`, and `PWRITE64` requires zero flags and leaves the
+open-description cursor alone. This sized wire family is disjoint from all
+fixed request lengths. Both forms preserve sender/description admission and
+FAT or tmpfs writes, and `WRITE` retains its cursor checkpoint. Compat may
+fall back to 512-byte inline writes only **before** submission (scratch
+allocation or copyin failure), preserving the confirmed prefix if a later
+user page faults. It never resends a submitted mutation with a different
+envelope. Device writes retain the inline format.
+
+Ring0 may set `VFS_PREAD_FLAG_SMALL_REPLY` on stateless `PREAD64` requests
+of `1..=VFS_SMALL_READ_MAX_BYTES` (`VFS_IPC_PAYLOAD_CAPACITY`). Vfsd replies with the ordinary 40-byte header and exact
+payload, with no payload on EOF or error. The transport borrows the validated
+bytes for copyout; neither reply framing nor a failed copy advances the file
+cursor. Larger requests and existing fixed-reply read callers are unchanged.
+
+`OPENAT`, `CLOSE`, `CHECKPOINT_ACK`, `WRITE`, `PWRITE64`, and `FSYNC` use
+exact control replies: the same 40-byte response header, plus the resolved
+path for successful `OPENAT`. All others in this set are header-only, as are
+errors. Compat checks length, operation, version and reserved fields before
+publishing anything; fixed legacy replies remain decodable. Compat retains
+only the received allocation and exposes at most the validated payload, so a
+short completion is not expanded into a 64 KiB object. Retry and maintenance
+ownership do not depend on the chosen response length.
+
+For the same bounded checkpoint operations, `vfsd` uses short `rootd` frames:
+64-byte request and reply prefixes followed by exactly the declared payload
+(up to 4 KiB). The short request carries only header, service, and cursor;
+its length is disjoint from the fixed commercial envelope. Rootd admits this
+shape only for checkpoint mutate, mutate batch, scan, compact and the two
+combined billing operations. Both forms pass the same sender, lease, operation
+and DAG checks. Short replies echo the full header and carry no descriptor
+or capability data. Partial commits and billing acknowledgments are unchanged.
+
+Rootd indexes parent-to-child edges so tombstone preflight visits only the
+affected subtree, not every live or unrelated checkpoint. The kernel journal
+keeps an operation index under its existing lock; an index hit still compares
+the complete identity and record to distinguish exact replay from conflict.
+Journal ordering, the per-record append commit point, capacity and rootd-only
+admission are unchanged. Vfsd keeps its durable revision and operation ID in
+one record index; only unjournaled cursor-synchronized writes override the
+in-process replay ID separately.
+
 ---
 
 ## 4. Crash / Restart Recovery Invariants and TLA+ Diff
@@ -126,7 +178,7 @@ Let $C_k$ be the kernel's `RemoteVfsOpenDescription.cursor`, $C_d$ be `rootd`'s 
    - If the next syscall is `read()`, the kernel issues `PREAD64`/`BULK_READ` at $C_k$ — `vfsd` ignores its lagging `handle.cursor` and serves $[C_k, C_k + n)$ directly. Zero duplicates, zero skips.
    - If the next syscall is `lseek(SEEK_CUR)` or `write()`, the kernel supplies $C_k$ via `VFS_LSEEK_FLAG_SYNC_CURSOR` / `VFS_WRITE_FLAG_CURSOR_SYNC`, so `vfsd` never operates on the lagging $C_d$.
    - If the next syscall is `fsync()`, the kernel settles $C_d \leftarrow C_k$ via `VFS_CURSOR_SETTLE_SYNC` before `FSYNC`.
-5. **Reply loss on `VFS_CURSOR_SETTLE_SYNC` / `LSEEK` / `WRITE`:** Every mutating op carries a unique `(operation_hi, operation_lo)` identity. If `vfsd` committed the checkpoint before reply loss or restart, replaying the exact `(operation_hi, operation_lo)` matches `checkpoint_operations` in `vfsd` and returns the committed `handle.cursor` without re-applying the mutation.
+5. **Reply loss on `VFS_CURSOR_SETTLE_SYNC` / `LSEEK` / `WRITE`:** Every mutating op carries a unique `(operation_hi, operation_lo)` identity. If `vfsd` committed the checkpoint before reply loss or restart, replaying the exact `(operation_hi, operation_lo)` matches the active checkpoint operation identity in `vfsd` and returns the committed `handle.cursor` without re-applying the mutation.
 
 ### Exact `VfsOpenDescriptionRecovery.tla` State-Machine Diff
 

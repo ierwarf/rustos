@@ -10,7 +10,7 @@ use storage_core::fs::{
 use storage_core::{BlockDevice, StorageError};
 
 use crate::{
-    check_dir_walk, find_entry_case_insensitive, normalize_fat_path_cow, split_parent_child,
+    check_dir_walk, normalize_fat_path_cow, split_parent_child,
     FatError, FatFs, FatVolume, InnerDir, FILE_READ_CHUNK_CAP,
 };
 
@@ -233,19 +233,42 @@ impl<D: BlockDevice> FatVolume<D> {
         fs: &'a FatFs<D>,
         normalized_dir: &str,
     ) -> Result<(InnerDir<'a, D>, String), FsError> {
+        if normalized_dir.is_empty() {
+            return Ok((fs.root_dir(), String::new()));
+        }
+        let key = normalized_dir.to_ascii_lowercase();
+        let cached = self.device.lock().dir_cache.get(&key).cloned();
+        if let Some((cluster, canon)) = cached
+            && let Some(dir) = fs.dir_from_cluster(cluster)
+        {
+            return Ok((dir, canon));
+        }
         let mut dir = fs.root_dir();
         let mut canonical = String::new();
+        let mut cur_lower = String::new();
         let limit = self.max_dir_entries();
         for component in normalized_dir.split('/').filter(|c| !c.is_empty()) {
+            check_dir_walk(0, limit).map_err(map_fat_error)?;
             let entry =
-                find_entry_case_insensitive(&dir, component, limit).map_err(map_fat_error)?;
+                self.lookup_entry_in_dir(&dir, component).map_err(map_fat_error)?;
             if !entry.is_dir() {
                 return Err(FsError::NotADirectory);
             }
             if !canonical.is_empty() {
                 canonical.push('/');
+                cur_lower.push('/');
             }
-            canonical.push_str(&entry.file_name());
+            let exact = entry.file_name();
+            canonical.push_str(&exact);
+            cur_lower.push_str(&exact.to_ascii_lowercase());
+            if let Some(cluster) = entry.dir_cluster() {
+                let mut dev = self.device.lock();
+                if dev.dir_cache.len() >= 256 {
+                    dev.dir_cache.clear();
+                }
+                dev.dir_cache
+                    .insert(cur_lower.clone(), (cluster, canonical.clone()));
+            }
             dir = entry.to_dir();
         }
         Ok((dir, canonical))
@@ -311,7 +334,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let fs = self.lock_fs();
         let cluster_size = u64::from(fs.cluster_size());
         let (dir, parent_canon) = self.open_dir_checked(&fs, parent)?;
-        let entry = find_entry_case_insensitive(&dir, child, self.max_dir_entries())
+        let entry = self
+            .lookup_entry_in_dir(&dir, child)
             .map_err(map_fat_error)?;
         let canon = append_canonical(&parent_canon, &entry.file_name());
         Ok(entry_to_metadata(&entry, &canon, cluster_size, self.read_only))
@@ -392,7 +416,7 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let cluster_size = u64::from(fs.cluster_size());
         let (dir, parent_canon) = self.open_dir_checked(&fs, parent)?;
         let limit = self.max_dir_entries();
-        match find_entry_case_insensitive(&dir, child, limit) {
+        match self.lookup_entry_in_dir(&dir, child) {
             Ok(entry) => {
                 if opts.create_new {
                     return Err(FsError::AlreadyExists);
@@ -424,13 +448,24 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
                 if !(opts.create || opts.create_new) {
                     return Err(FsError::NotFound);
                 }
-                let mut file = dir.create_file(child).map_err(map_fat_error)?;
-                file.flush().map_err(map_fat_error)?;
-                drop(file);
-                let entry = find_entry_case_insensitive(&dir, child, limit)
-                    .map_err(map_fat_error)?;
-                let canon = append_canonical(&parent_canon, &entry.file_name());
-                Ok(entry_to_metadata(&entry, &canon, cluster_size, self.read_only))
+                let _ = limit;
+                self.create_file_in_dir(&dir, child).map_err(map_fat_error)?;
+                let canon = append_canonical(&parent_canon, child);
+                Ok(FsMetadata {
+                    node_id: node_id_for_canonical(&canon),
+                    kind: FsNodeKind::File,
+                    len: 0,
+                    allocation_size: 0,
+                    nlink: 1,
+                    mode: if self.read_only { 0o100444 } else { 0o100644 },
+                    uid: 0,
+                    gid: 0,
+                    dos_attrs: 0,
+                    atime: FsTimestamp::default(),
+                    mtime: FsTimestamp::default(),
+                    ctime: FsTimestamp::default(),
+                    crtime: FsTimestamp::default(),
+                })
             }
             Err(err) => Err(map_fat_error(err)),
         }
@@ -444,7 +479,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
         let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = find_entry_case_insensitive(&dir, child, self.max_dir_entries())
+        let entry = self
+            .lookup_entry_in_dir(&dir, child)
             .map_err(map_fat_error)?;
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
@@ -484,7 +520,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
         let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = find_entry_case_insensitive(&dir, child, self.max_dir_entries())
+        let entry = self
+            .lookup_entry_in_dir(&dir, child)
             .map_err(map_fat_error)?;
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
@@ -494,14 +531,19 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         }
         let current_len = entry.len();
         let mut file = entry.to_file();
+        let start = offset.min(current_len);
+        // No other FAT operation can mutate the volume between resumption
+        // and use of the tail: this method still owns the filesystem lock.
+        let resumed = start == current_len
+            && self.device.lock().append_cursor.is_some_and(|tail| file.try_resume_append(tail));
+        if !resumed {
+            file.seek(SeekFrom::Start(start)).map_err(map_fat_error)?;
+        }
         if offset > current_len {
-            file.seek(SeekFrom::Start(current_len)).map_err(map_fat_error)?;
             if let Err(error) = Self::zero_fill(&mut file, offset - current_len) {
                 Self::rollback_growth(&mut file, current_len);
                 return Err(error);
             }
-        } else {
-            file.seek(SeekFrom::Start(offset)).map_err(map_fat_error)?;
         }
         let mut written = 0usize;
         let mut failure = None;
@@ -534,6 +576,9 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
             }
         }
         file.flush().map_err(map_fat_error)?;
+        if written != 0 {
+            self.device.lock().append_cursor = file.append_cursor();
+        }
         let new_len = current_len.max(offset + written as u64);
         Ok((written, new_len))
     }
@@ -552,7 +597,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
         let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = find_entry_case_insensitive(&dir, child, self.max_dir_entries())
+        let entry = self
+            .lookup_entry_in_dir(&dir, child)
             .map_err(map_fat_error)?;
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
@@ -589,12 +635,13 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
         let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        match find_entry_case_insensitive(&dir, child, self.max_dir_entries()) {
+        match self.lookup_entry_in_dir(&dir, child) {
             Ok(_) => return Err(FsError::AlreadyExists),
             Err(fatfs::Error::NotFound) => {}
             Err(err) => return Err(map_fat_error(err)),
         }
         dir.create_dir(child).map_err(map_fat_error)?;
+        self.device.lock().dir_index.remove(&dir.dir_cluster_key());
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -610,13 +657,20 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
         let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = find_entry_case_insensitive(&dir, child, self.max_dir_entries())
+        let entry = self
+            .lookup_entry_in_dir(&dir, child)
             .map_err(map_fat_error)?;
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
         }
+        let start_off = entry.dir_stream_start();
+        let end_off = entry.dir_stream_end();
+        let short_name = entry.short_name_raw();
+        let cluster_key = dir.dir_cluster_key();
         drop(entry);
         dir.remove(child).map_err(map_fat_error)?;
+        self.remove_indexed_entry(cluster_key, child, start_off, end_off, short_name);
+        self.device.lock().dir_cache.clear();
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -632,13 +686,19 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
         let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = find_entry_case_insensitive(&dir, child, self.max_dir_entries())
+        let entry = self
+            .lookup_entry_in_dir(&dir, child)
             .map_err(map_fat_error)?;
         if !entry.is_dir() {
             return Err(FsError::NotADirectory);
         }
         drop(entry);
         dir.remove(child).map_err(map_fat_error)?;
+        {
+            let mut dev = self.device.lock();
+            dev.dir_cache.clear();
+            dev.dir_index.clear();
+        }
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -663,9 +723,9 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (dst_parent, dst_name) =
             split_parent_child(dst_norm.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let limit = self.max_dir_entries();
         let (src_dir, src_parent_canon) = self.open_dir_checked(&fs, src_parent)?;
-        let src_entry = find_entry_case_insensitive(&src_dir, src_name, limit)
+        let src_entry = self
+            .lookup_entry_in_dir(&src_dir, src_name)
             .map_err(map_fat_error)?;
         let src_is_dir = src_entry.is_dir();
         let src_canon = append_canonical(&src_parent_canon, &src_entry.file_name());
@@ -682,7 +742,7 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         {
             return Err(FsError::InvalidInput);
         }
-        match find_entry_case_insensitive(&dst_dir, dst_name, limit) {
+        match self.lookup_entry_in_dir(&dst_dir, dst_name) {
             Ok(dst_entry) => {
                 let dst_canon = append_canonical(&dst_parent_canon, &dst_entry.file_name());
                 if dst_canon == src_canon {
@@ -712,6 +772,11 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         src_dir
             .rename(src_name, &dst_dir, dst_name)
             .map_err(map_fat_error)?;
+        {
+            let mut dev = self.device.lock();
+            dev.dir_cache.clear();
+            dev.dir_index.clear();
+        }
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -733,7 +798,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
         let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = find_entry_case_insensitive(&dir, child, self.max_dir_entries())
+        let entry = self
+            .lookup_entry_in_dir(&dir, child)
             .map_err(map_fat_error)?;
         if entry.is_dir() {
             return Err(FsError::Unsupported);
@@ -762,7 +828,9 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
     fn flush(&self) -> Result<(), FsError> {
         let fs = self.lock_fs();
         fs.flush_disk().map_err(map_fat_error)?;
-        self.device.lock().device.flush().map_err(FsError::Io)
+        let mut dev = self.device.lock();
+        dev.flush_dirty().map_err(FsError::Io)?;
+        dev.device.flush().map_err(FsError::Io)
     }
 }
 
@@ -1145,6 +1213,36 @@ mod tests {
     }
 
     #[test]
+    fn append_tail_is_reused_only_until_an_intervening_mutation() {
+        let vol = FatVolume::new(format_disk(512, 4096, 0x517e_0001)).unwrap();
+        let create = FsOpenOptions { create: true, write: true, ..Default::default() };
+        vol.open_prepare("tail.dat", create).unwrap();
+        vol.open_prepare("other.dat", create).unwrap();
+        vol.write_at("tail.dat", 0, &[0x12; 513]).unwrap();
+        let tail = vol.device.lock().append_cursor.unwrap();
+        {
+            let fs = vol.lock_fs();
+            let root = fs.root_dir();
+            let mut other = root.open_file("other.dat").unwrap();
+            assert!(!other.try_resume_append(tail));
+            let mut file = root.open_file("tail.dat").unwrap();
+            assert!(file.try_resume_append(tail));
+            assert_eq!(file.seek(SeekFrom::Current(0)).unwrap(), 513);
+        }
+        assert_eq!(vol.write_at("TAIL.DAT", 513, &[0x34; 1023]), Ok((1023, 1536)));
+        assert!(vol.device.lock().append_cursor.is_some());
+        assert_eq!(vol.truncate("tail.dat", 512), Ok(512));
+        assert!(vol.device.lock().append_cursor.is_none());
+        vol.write_at("tail.dat", 512, b"new").unwrap();
+        let mut bytes = [0; 515];
+        assert_eq!(vol.read_at("tail.dat", 0, &mut bytes), Ok(bytes.len()));
+        assert_eq!(&bytes[..512], &[0x12; 512]);
+        assert_eq!(&bytes[512..], b"new");
+        vol.unlink("tail.dat").unwrap();
+        assert!(vol.device.lock().append_cursor.is_none());
+    }
+
+    #[test]
     fn rename_directory_below_itself_is_rejected_and_tree_survives() {
         let vol = FatVolume::new(format_disk(512, 4096, 0x0c0f_fee1)).unwrap();
         vol.mkdir("a").unwrap();
@@ -1283,5 +1381,47 @@ mod tests {
         let high_days = days_from_civil(2204, 2, 29);
         let high = timestamp_to_date(FsTimestamp { secs: high_days * 86_400, nanos: 0 });
         assert_eq!((high.year, high.month, high.day), (2107, 12, 31));
+    }
+
+    #[test]
+    fn dir_index_creates_colliding_lfn_names_reuses_deleted_slots_and_persists() {
+        use alloc::format;
+        let vol = FatVolume::new(format_disk(512, 8192, 0x3141_5926)).unwrap();
+        vol.mkdir("batch").unwrap();
+        let create = FsOpenOptions {
+            create: true,
+            create_new: true,
+            write: true,
+            ..Default::default()
+        };
+        for i in 0..40u32 {
+            let path = format!("batch/long_colliding_prefix_file_{i:03}.dat");
+            vol.open_prepare(&path, create).unwrap();
+            let data = [i as u8; 192];
+            assert_eq!(vol.write_at(&path, 0, &data).unwrap(), (192, 192));
+        }
+        // Delete some middle LFN files and recreate longer/shorter names reusing slots.
+        vol.unlink("batch/long_colliding_prefix_file_005.dat").unwrap();
+        vol.unlink("batch/long_colliding_prefix_file_006.dat").unwrap();
+        vol.open_prepare("batch/reused_slot.txt", create).unwrap();
+        assert_eq!(vol.write_at("batch/reused_slot.txt", 0, b"ok").unwrap(), (2, 2));
+
+        // Force dropping dir_index and re-reading from disk via read_dir & metadata.
+        vol.device.lock().dir_index.clear();
+        let entries = FsVolume::read_dir(&vol, "batch").unwrap();
+        assert_eq!(entries.len(), 39);
+        for i in 0..40u32 {
+            let path = format!("batch/long_colliding_prefix_file_{i:03}.dat");
+            if i == 5 || i == 6 {
+                assert_eq!(FsVolume::metadata(&vol, &path), Err(FsError::NotFound));
+            } else {
+                let mut out = [0_u8; 192];
+                assert_eq!(vol.read_at(&path, 0, &mut out).unwrap(), 192);
+                assert!(out.iter().all(|&b| b == i as u8));
+            }
+        }
+        let mut short_out = [0_u8; 2];
+        assert_eq!(vol.read_at("batch/reused_slot.txt", 0, &mut short_out).unwrap(), 2);
+        assert_eq!(&short_out, b"ok");
     }
 }

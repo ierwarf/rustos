@@ -26,6 +26,7 @@ use rustos_user_abi::syscall::{
     VFS_IPC_OP_CHOWN, VFS_IPC_OP_FSYNC, VFS_IPC_OP_INOTIFY_ADD_WATCH, VFS_IPC_OP_INOTIFY_INIT,
     VFS_IPC_OP_INOTIFY_RM_WATCH, VFS_IPC_OP_LINKAT, VFS_IPC_OP_MKNOD, VFS_IPC_OP_PWRITE64,
     VFS_IPC_OP_RENAMEAT2, VFS_IPC_OP_SET_ATTRS, VFS_IPC_OP_SYMLINKAT,
+    VFS_LARGE_WRITE_GRANULE_BYTES, VFS_LARGE_WRITE_MAX_BYTES, VFS_LARGE_WRITE_MIN_BYTES,
     VFS_LINKAT_FLAG_SOURCE_DESCRIPTION,
 };
 
@@ -37,6 +38,8 @@ const VFS_DEVICE_ACCESS_FULL: u16 = VFS_DEVICE_ACCESS_DRM_COMPAT + 4;
 const REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY: usize = 32 * 1024;
 
 mod netd_refs;
+mod ref_count;
+use ref_count::RefCount;
 pub(super) use netd_refs::{pin as pin_netd_socket_ref, release as release_netd_socket_ref};
 pub(in crate::user::syscall::linux) use netd_refs::{
     cancel_initial as cancel_initial_netd_socket_ref,
@@ -47,14 +50,12 @@ pub(in crate::user::syscall::linux) use netd_refs::{
 #[derive(Clone, Copy)]
 struct RemoteVfsRefSlot {
     remote_id: u64,
-    references: u64,
     state: u8,
 }
 
 impl RemoteVfsRefSlot {
     const EMPTY: Self = Self {
         remote_id: 0,
-        references: 0,
         state: 0,
     };
 
@@ -122,48 +123,34 @@ impl RemoteVfsRefRegistry {
                 first_tombstone.get_or_insert(index);
                 continue;
             }
-            let target = first_tombstone.unwrap_or(index);
-            self.slots[target] = RemoteVfsRefSlot {
-                remote_id,
-                references: 1,
-                state: RemoteVfsRefSlot::OCCUPIED,
-            };
-            self.len += 1;
+            self.publish_slot(first_tombstone.unwrap_or(index), remote_id);
             return Ok(());
         }
 
         if let Some(target) = first_tombstone {
-            self.slots[target] = RemoteVfsRefSlot {
-                remote_id,
-                references: 1,
-                state: RemoteVfsRefSlot::OCCUPIED,
-            };
-            self.len += 1;
+            self.publish_slot(target, remote_id);
             return Ok(());
         }
         Err(LINUX_ENOSPC)
     }
 
-    fn acquire(&mut self, remote_id: u64) -> Result<(), i64> {
+    fn publish_slot(&mut self, index: usize, remote_id: u64) {
+        REMOTE_VFS_REF_COUNTS[index].initialize_locked();
+        self.slots[index] = RemoteVfsRefSlot { remote_id, state: RemoteVfsRefSlot::OCCUPIED };
+        self.len += 1;
+    }
+
+    fn acquire(&self, remote_id: u64) -> Result<usize, i64> {
         let index = self.find_index(remote_id).ok_or(LINUX_EBADF)?;
-        self.slots[index].references = self.slots[index]
-            .references
-            .checked_add(1)
-            .ok_or(LINUX_EOVERFLOW)?;
-        Ok(())
+        REMOTE_VFS_REF_COUNTS[index].acquire_locked().then_some(index).ok_or(LINUX_EOVERFLOW)
     }
 
     fn release(&mut self, remote_id: u64) -> Result<bool, i64> {
         let index = self.find_index(remote_id).ok_or(LINUX_EBADF)?;
-        let slot = &mut self.slots[index];
-        if slot.references == 0 {
-            return Err(LINUX_ESTALE);
-        }
-        slot.references -= 1;
-        if slot.references != 0 {
+        if !REMOTE_VFS_REF_COUNTS[index].release_locked().ok_or(LINUX_ESTALE)? {
             return Ok(false);
         }
-        *slot = RemoteVfsRefSlot {
+        self.slots[index] = RemoteVfsRefSlot {
             state: RemoteVfsRefSlot::TOMBSTONE,
             ..RemoteVfsRefSlot::EMPTY
         };
@@ -171,6 +158,11 @@ impl RemoteVfsRefRegistry {
         Ok(true)
     }
 }
+
+// Atomic counters live outside the locked mutable metadata; a fast drop
+// can borrow a counter concurrently with an exclusive registry operation.
+static REMOTE_VFS_REF_COUNTS: [RefCount; REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY] =
+    [const { RefCount::new() }; REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY];
 
 /// Kernel fd tables are authoritative for descriptor references. vfsd owns
 /// open-file state, but sees only initial open and final release.
@@ -187,17 +179,25 @@ fn register_remote_vfs_open_description(remote_id: u64) -> Result<(), i64> {
 }
 
 fn acquire_remote_vfs_descriptor_ref(remote_id: u64) -> Result<(), i64> {
+    pin_remote_vfs_descriptor_ref(remote_id).map(|_| ())
+}
+
+fn pin_remote_vfs_descriptor_ref(remote_id: u64) -> Result<usize, i64> {
     REMOTE_VFS_DESCRIPTOR_REFS.lock().acquire(remote_id)
 }
 
 fn release_remote_vfs_descriptor_ref(remote_id: u64) -> Result<bool, i64> {
-    REMOTE_VFS_DESCRIPTOR_REFS.lock().release(remote_id)
+    let released = REMOTE_VFS_DESCRIPTOR_REFS.lock().release(remote_id)?;
+    if released {
+        crate::vfs_clean_cache::unbind_remote(remote_id);
+    }
+    Ok(released)
 }
 
 fn call_remote_vfs_open_and_check(
     request: &VfsIpcRequest,
     minted_id: u64,
-) -> LinuxResult<alloc::boxed::Box<VfsIpcResponse>> {
+) -> LinuxResult<VfsServiceResponse> {
     match call_vfs_checked(request) {
         Ok(response) => Ok(response),
         Err(errno) => {
@@ -246,7 +246,7 @@ pub fn syscall_linux_vfs_openat_str(
 }
 
 fn install_remote_vfs_response(
-    response: alloc::boxed::Box<VfsIpcResponse>,
+    response: VfsServiceResponse,
     expected_id: u64,
     flags: u64,
     allow_device_handoff: bool,
@@ -543,13 +543,14 @@ pub fn syscall_linux_vfs_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 {
 /// operations and releases the bounded descriptor reference on drop.
 pub(super) struct RemoteVfsRefGuard {
     remote_id: u64,
+    slot: Option<usize>,
 }
 
 impl RemoteVfsRefGuard {
     /// Atomically verifies `fd` still names `remote_id` and pins a reference.
     pub(super) fn acquire(fd: u64, remote_id: u64) -> LinuxResult<Self> {
-        acquire_current_remote_vfs_ref(fd, remote_id)?;
-        Ok(Self { remote_id })
+        let slot = pin_current_remote_vfs_ref(fd, remote_id)?;
+        Ok(Self { remote_id, slot: Some(slot) })
     }
 
     /// Resolves `fd` to a `RemoteVfsHandle` and pins its open description.
@@ -562,7 +563,7 @@ impl RemoteVfsRefGuard {
     /// Adopts a freshly registered open-description reference; drops it unless
     /// [`Self::commit`] transfers custody to the descriptor table.
     const fn from_registered(remote_id: u64) -> Self {
-        Self { remote_id }
+        Self { remote_id, slot: None }
     }
 
     fn commit(self) {
@@ -572,7 +573,12 @@ impl RemoteVfsRefGuard {
 
 impl Drop for RemoteVfsRefGuard {
     fn drop(&mut self) {
-        release_service_handle_refs_bounded(&[ServiceHandleRef::RemoteVfs(self.remote_id)]);
+        if let Some(slot) = self.slot
+            && REMOTE_VFS_REF_COUNTS[slot].try_release_nonfinal()
+        {
+            return;
+        }
+        release_remote_vfs_handle(self.remote_id, true);
     }
 }
 
@@ -601,7 +607,7 @@ fn pinned_remote_vfs_fd(request: &VfsIpcRequest) -> u64 {
 
 pub fn call_pinned_remote_vfs_request(
     request: &VfsIpcRequest,
-) -> Result<alloc::boxed::Box<VfsIpcResponse>, i64> {
+) -> Result<VfsServiceResponse, i64> {
     if request.remote_id == 0 {
         return call_vfs_ipc_request(request);
     }
@@ -613,7 +619,7 @@ pub fn call_pinned_remote_vfs_request(
 /// Atomically resolves an fd and pins its exact open description. Holding the
 /// process handle-table lock across the reference increment closes the fdget
 /// versus concurrent-close gap; a cloned handle value alone is not a pin.
-pub fn acquire_current_remote_vfs_ref(fd: u64, expected_remote_id: u64) -> Result<(), i64> {
+fn pin_current_remote_vfs_ref(fd: u64, expected_remote_id: u64) -> Result<usize, i64> {
     multitask::with_current_user_process_state(|_, _, process_state| {
         let remote = match process_state.handles().get(fd) {
             Some(multitask::KernelHandle::RemoteVfs(remote))
@@ -623,7 +629,7 @@ pub fn acquire_current_remote_vfs_ref(fd: u64, expected_remote_id: u64) -> Resul
             }
             _ => return Err(LINUX_EBADF),
         };
-        acquire_remote_vfs_descriptor_ref(remote.remote_id())
+        pin_remote_vfs_descriptor_ref(remote.remote_id())
     })
     .ok_or(LINUX_EBADF)?
 }
@@ -737,6 +743,47 @@ fn partial_or_err(completed: usize, errno: i64) -> LinuxResult<u64> {
     }
 }
 
+fn current_handle_and_rights_pinned(
+    fd: u64,
+    need_read: bool,
+    need_write: bool,
+) -> Result<
+    (
+        multitask::KernelHandle,
+        kernel_object::api::HandleRights,
+        u64,
+        Option<RemoteVfsRefGuard>,
+    ),
+    i64,
+> {
+    multitask::with_current_user_process_state(|_, _, process_state| {
+        let entry = process_state.handles().get_entry(fd).ok_or(LINUX_EBADF)?;
+        let handle = entry.handle().clone();
+        let rights = entry.rights();
+        let status_flags = entry.status_flags();
+        if let multitask::KernelHandle::RemoteVfs(ref remote) = handle {
+            if need_read && !rights.allows_read() {
+                return Err(LINUX_EBADF);
+            }
+            if need_write && !rights.allows_write() {
+                return Err(LINUX_EBADF);
+            }
+            if remote.kind() != multitask::RemoteVfsHandleKind::Inotify {
+                let remote_id = remote.remote_id();
+                let slot = pin_remote_vfs_descriptor_ref(remote_id)?;
+                return Ok((
+                    handle,
+                    rights,
+                    status_flags,
+                    Some(RemoteVfsRefGuard { remote_id, slot: Some(slot) }),
+                ));
+            }
+        }
+        Ok((handle, rights, status_flags, None))
+    })
+    .ok_or(LINUX_EBADF)?
+}
+
 fn current_handle_and_rights(
     fd: u64,
 ) -> Option<(multitask::KernelHandle, kernel_object::api::HandleRights, u64)> {
@@ -799,7 +846,7 @@ pub fn syscall_linux_vfs_read(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
         return result;
     }
     linux_result((|| {
-        let (handle, rights, status_flags) = current_handle_and_rights(fd).ok_or(LINUX_EBADF)?;
+        let (handle, rights, status_flags, pin) = current_handle_and_rights_pinned(fd, true, false)?;
         match handle {
             multitask::KernelHandle::Console(console) => {
                 read_console_fd(&console, status_flags, user_ptr, user_len)
@@ -869,7 +916,7 @@ pub fn syscall_linux_vfs_read(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
                 if remote.kind() == multitask::RemoteVfsHandleKind::Inotify {
                     return read_inotify_vfs(fd, remote.remote_id(), user_ptr, user_len);
                 }
-                read_remote_vfs(fd, &remote, user_ptr, user_len, None)
+                read_remote_vfs_with_pin(fd, &remote, user_ptr, user_len, None, pin)
             }
             _ => Err(LINUX_EBADF),
         }
@@ -960,7 +1007,7 @@ pub fn syscall_linux_vfs_pread64(fd: u64, user_ptr: u64, user_len: u64, offset: 
         if let Some(result) = super::local_fd::not_seekable(fd) {
             return kernel_vfs_result(result);
         }
-        let (handle, rights, _) = current_handle_and_rights(fd).ok_or(LINUX_EBADF)?;
+        let (handle, rights, _, pin) = current_handle_and_rights_pinned(fd, true, false)?;
         validate_handle_entry_for_io(&handle, rights, false, true)?;
         match handle {
             multitask::KernelHandle::Memfd(memfd) => {
@@ -979,7 +1026,7 @@ pub fn syscall_linux_vfs_pread64(fd: u64, user_ptr: u64, user_len: u64, offset: 
                 {
                     return result;
                 }
-                read_remote_vfs(fd, &remote, user_ptr, user_len, Some(offset))
+                read_remote_vfs_with_pin(fd, &remote, user_ptr, user_len, Some(offset), pin)
             }
             _ => Err(LINUX_EBADF),
         }
@@ -1116,7 +1163,7 @@ pub fn syscall_linux_vfs_write(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
         return result;
     }
     linux_result((|| {
-        let (handle, rights, _) = current_handle_and_rights(fd).ok_or(LINUX_EBADF)?;
+        let (handle, rights, _, pin) = current_handle_and_rights_pinned(fd, false, true)?;
         match handle {
             multitask::KernelHandle::Console(console) => {
                 write_console_fd(&console, user_ptr, user_len)
@@ -1157,7 +1204,7 @@ pub fn syscall_linux_vfs_write(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
                 {
                     return result;
                 }
-                write_remote_vfs(fd, &remote, user_ptr, user_len)
+                write_remote_vfs_with_pin(fd, &remote, user_ptr, user_len, pin)
             }
             _ => Err(LINUX_EBADF),
         }
@@ -1172,7 +1219,7 @@ pub fn syscall_linux_vfs_pwrite64(fd: u64, user_ptr: u64, user_len: u64, offset:
         if let Some(result) = super::local_fd::not_seekable(fd) {
             return kernel_vfs_result(result);
         }
-        let (handle, rights, _) = current_handle_and_rights(fd).ok_or(LINUX_EBADF)?;
+        let (handle, rights, _, pin) = current_handle_and_rights_pinned(fd, false, true)?;
         validate_handle_entry_for_io(&handle, rights, true, true)?;
         match handle {
             multitask::KernelHandle::Memfd(memfd) => kernel_vfs_result(
@@ -1190,12 +1237,47 @@ pub fn syscall_linux_vfs_pwrite64(fd: u64, user_ptr: u64, user_len: u64, offset:
                     return Ok(0);
                 }
                 let remote_id = remote.remote_id();
-                let _pin = RemoteVfsRefGuard::acquire(fd, remote_id)?;
-                pwrite_remote_vfs_pinned(fd, remote_id, user_ptr, len, offset)
+                let _pin = match pin {
+                    Some(guard) => guard,
+                    None => RemoteVfsRefGuard::acquire(fd, remote_id)?,
+                };
+                pwrite_remote_vfs_pinned(
+                    fd, remote_id, user_ptr, len, offset,
+                    remote.kind() == multitask::RemoteVfsHandleKind::File,
+                )
             }
             _ => Err(LINUX_EBADF),
         }
     })())
+}
+
+/// Use exactly one WRITE/PWRITE request. If the initial large copy faults,
+/// smaller inline copies can still report a writable prefix; a submitted
+/// mutation is never retried through a different envelope.
+fn send_vfs_write_chunk(
+    request: &mut VfsIpcRequest,
+    wire: &mut Option<Vec<u8>>,
+    user_ptr: u64,
+    remaining: usize,
+) -> LinuxResult<(usize, VfsServiceResponse)> {
+    let large_len = remaining.min(VFS_LARGE_WRITE_MAX_BYTES)
+        / VFS_LARGE_WRITE_GRANULE_BYTES * VFS_LARGE_WRITE_GRANULE_BYTES;
+    if let Some(bytes) = wire.as_mut().filter(|_| large_len >= VFS_LARGE_WRITE_MIN_BYTES) {
+        request.arg1 = large_len as u64;
+        if prepare_vfs_large_write(request, bytes, user_ptr, large_len).is_ok() {
+            let response = call_prepared_vfs_large_write(request, bytes)?;
+            ensure_vfs_status(&response)?;
+            return Ok((large_len, response));
+        }
+        *wire = None;
+    }
+    let len = remaining.min(VFS_IPC_REQUEST_PAYLOAD_CAPACITY);
+    request.arg1 = if request.op == VFS_IPC_OP_PWRITE64 { len as u64 } else { 0 };
+    request.payload_len = len as u32;
+    read_user_bytes_as(user_ptr, &mut request.payload[..len])?;
+    let response = call_vfs_ipc_request(request)?;
+    ensure_vfs_status(&response)?;
+    Ok((len, response))
 }
 
 fn pwrite_remote_vfs_pinned(
@@ -1204,10 +1286,30 @@ fn pwrite_remote_vfs_pinned(
     user_ptr: u64,
     len: usize,
     offset: u64,
+    is_file: bool,
 ) -> LinuxResult<u64> {
     let mut written = 0usize;
+    if is_file {
+        if let crate::vfs_clean_cache::CacheWriteOutcome::Hit { written: n } =
+            crate::vfs_clean_cache::try_write_range(
+                remote_id,
+                offset,
+                len,
+                block_broker_ops::read_proof::verify_live_clean_cache,
+                |src_off, dst| {
+                    let src = user_ptr.checked_add(src_off as u64).ok_or(LINUX_EFAULT)?;
+                    read_user_bytes_uninit_as(src, dst)
+                },
+            )?
+        {
+            written = n;
+            if written >= len {
+                return Ok(written as u64);
+            }
+        }
+    }
+    let mut wire = is_file.then(Vec::new);
     while written < len {
-        let chunk_len = (len - written).min(VFS_IPC_REQUEST_PAYLOAD_CAPACITY);
         let Some(chunk_offset) = offset.checked_add(written as u64) else {
             return partial_or_err(written, LINUX_EOVERFLOW);
         };
@@ -1221,16 +1323,8 @@ fn pwrite_remote_vfs_pinned(
         request.fd = fd;
         request.remote_id = remote_id;
         request.arg0 = chunk_offset;
-        request.arg1 = chunk_len as u64;
-        request.payload_len = chunk_len as u32;
-        if let Err(errno) = read_user_bytes_as(chunk_user_ptr, &mut request.payload[..chunk_len]) {
-            return partial_or_err(written, errno);
-        }
-        let response = match call_vfs_ipc_request(&request).and_then(|response| {
-            ensure_vfs_status(&response)?;
-            Ok(response)
-        }) {
-            Ok(response) => response,
+        let (chunk_len, response) = match send_vfs_write_chunk(&mut request, &mut wire, chunk_user_ptr, len - written) {
+            Ok(result) => result,
             Err(errno) => return partial_or_err(written, errno),
         };
         let chunk_written = response.value as usize;
@@ -1768,14 +1862,18 @@ pub(super) fn call_vfs_remote_close_bounded(remote_id: u64) -> Result<(), i64> {
         .and_then(|response| ensure_vfs_status(&response))
 }
 
-fn read_remote_vfs(
+fn read_remote_vfs_with_pin(
     fd: u64,
     remote: &multitask::RemoteVfsHandle,
     user_ptr: u64,
     user_len: u64,
     offset: Option<u64>,
+    pin: Option<RemoteVfsRefGuard>,
 ) -> LinuxResult<u64> {
-    let _pin = RemoteVfsRefGuard::acquire(fd, remote.remote_id())?;
+    let _pin = match pin {
+        Some(guard) => guard,
+        None => RemoteVfsRefGuard::acquire(fd, remote.remote_id())?,
+    };
     read_remote_vfs_pinned(fd, remote, user_ptr, user_len, offset)
 }
 
@@ -1797,6 +1895,10 @@ trait RegularFileReadTransport {
     ) -> Result<usize, i64>;
 
     fn yield_between_chunks(&mut self);
+
+    fn cache_remote_id(&self) -> u64 {
+        0
+    }
 }
 
 struct VfsRemoteFileReadTransport {
@@ -1805,6 +1907,9 @@ struct VfsRemoteFileReadTransport {
 }
 
 impl RegularFileReadTransport for VfsRemoteFileReadTransport {
+    fn cache_remote_id(&self) -> u64 {
+        self.remote_id
+    }
     fn bulk_read(
         &mut self,
         offset: u64,
@@ -1883,22 +1988,57 @@ impl RegularFileReadTransport for VfsRemoteFileReadTransport {
         request.remote_id = self.remote_id;
         request.arg0 = offset;
         request.arg1 = want as u64;
+        use rustos_user_abi::syscall::{VFS_PREAD_FLAG_SMALL_REPLY, VFS_SMALL_READ_MAX_BYTES, decode_vfs_small_read};
+        let profiled = profile_small_read(want);
+        let start = if profiled { crate::arch::rtc::monotonic_nanos() } else { 0 };
+        if want <= VFS_SMALL_READ_MAX_BYTES && option_env!("RUSTOS_VFS_FIXED_READ_REPLY").is_none() {
+            request.flags = VFS_PREAD_FLAG_SMALL_REPLY;
+            let response = call_vfs_small_read(&request)?;
+            let (status, data) = decode_vfs_small_read(&response, request.arg1).ok_or(LINUX_EINVAL)?;
+            check_ipc_status(status)?;
+            return deliver_profiled_read(data, response.len(), start, deliver);
+        }
         let response = call_vfs_ipc_request(&request)?;
         ensure_vfs_status(&response)?;
         let read = response.payload_len as usize;
         if read > want || read > response.payload.len() {
             return Err(LINUX_EINVAL);
         }
-        if read > 0 {
-            deliver(&response.payload[..read])?;
-        }
-        Ok(read)
+        deliver_profiled_read(&response.payload[..read], size_of::<VfsIpcResponse>(), start, deliver)
     }
 
     fn yield_between_chunks(&mut self) {
         multitask::cond_resched();
     }
 }
+
+fn profile_small_read(want: usize) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static READS: AtomicU64 = AtomicU64::new(0);
+    option_env!("RUSTOS_VFS_READ_PROFILE").is_some() && want == 4096
+        && READS.fetch_add(1, Ordering::Relaxed).is_multiple_of(32)
+}
+
+fn deliver_profiled_read(
+    data: &[u8], wire: usize, start: u64,
+    deliver: &mut dyn FnMut(&[u8]) -> LinuxResult<()>,
+) -> LinuxResult<usize> {
+    let received = if start != 0 { crate::arch::rtc::monotonic_nanos() } else { 0 };
+    if !data.is_empty() { deliver(data)?; }
+    if start != 0 {
+        let copied = crate::arch::rtc::monotonic_nanos();
+        nucleus_core::debug::write_debugcon_only_line(alloc::format!(
+            "vfs-read-profile: wire={} bytes={} rpc_decode_ns={} user_copy_ns={}",
+            wire, data.len(), received.saturating_sub(start), copied.saturating_sub(received),
+        ).as_bytes());
+    }
+    Ok(data.len())
+}
+
+// Keep inline PREAD64 aligned to 4 KiB pages so FilePages stays hit-eligible,
+// and reserve memfd-backed BULK_READ for >= VFS_BULK_READ_MIN_BYTES (256 KiB).
+const MAPPED_FILE_BULK_READ_MIN_BYTES: usize = rustos_user_abi::syscall::VFS_BULK_READ_MIN_BYTES;
+const INLINE_ALIGNED_READ_BYTES: usize = (VFS_IPC_PAYLOAD_CAPACITY / 4096) * 4096;
 
 fn read_remote_vfs_file_loop_inner(
     cursor_desc: Option<&crate::user::handles::RemoteVfsOpenDescription>,
@@ -1910,6 +2050,7 @@ fn read_remote_vfs_file_loop_inner(
 ) -> LinuxResult<u64> {
     let mut copied = 0usize;
     let mut bulk_eligible = true;
+    let cache_remote_id = transport.cache_remote_id();
     while copied < user_len {
         let remaining = user_len - copied;
         let Some(chunk_offset) = start.checked_add(copied as u64) else {
@@ -1918,8 +2059,44 @@ fn read_remote_vfs_file_loop_inner(
         if chunk_offset > i64::MAX as u64 {
             return partial_or_err(copied, LINUX_EOVERFLOW);
         }
+        if copied > 0 && cache_remote_id != 0 {
+            let chunk_ptr = match user_ptr.checked_add(copied as u64) {
+                Some(ptr) => ptr,
+                None => return partial_or_err(copied, LINUX_EINVAL),
+            };
+            let hit = match crate::vfs_clean_cache::try_read_range(
+                cache_remote_id,
+                chunk_offset,
+                remaining,
+                block_broker_ops::read_proof::verify_live_clean_cache,
+                |hit_off, bytes| {
+                    let dest = chunk_ptr.checked_add(hit_off as u64).ok_or(LINUX_EINVAL)?;
+                    copy_to_user(dest, bytes)?;
+                    copied += bytes.len();
+                    if let Some(desc) = cursor_desc {
+                        desc.advance_cursor(bytes.len());
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(outcome) => outcome,
+                Err(errno) => return partial_or_err(copied, errno),
+            };
+            if let crate::vfs_clean_cache::CacheReadOutcome::Hit { copied: n, eof } = hit {
+                if eof || copied >= user_len {
+                    break;
+                }
+                if n > 0 {
+                    continue;
+                }
+            }
+        }
         let bulk_want = remaining.min(VFS_BULK_READ_MAX_BYTES);
-        let inline_want = remaining.min(VFS_IPC_PAYLOAD_CAPACITY);
+        let inline_want = if remaining > INLINE_ALIGNED_READ_BYTES {
+            INLINE_ALIGNED_READ_BYTES
+        } else {
+            remaining
+        };
         let outcome = {
             let mut deliver = |bytes: &[u8]| -> Result<(), i64> {
                 let dest = user_ptr.checked_add(copied as u64).ok_or(LINUX_EINVAL)?;
@@ -1930,7 +2107,7 @@ fn read_remote_vfs_file_loop_inner(
                 }
                 Ok(())
             };
-            if bulk_eligible && remaining >= VFS_BULK_READ_MIN_BYTES {
+            if bulk_eligible && remaining >= MAPPED_FILE_BULK_READ_MIN_BYTES {
                 match transport.bulk_read(chunk_offset, bulk_want, &mut deliver) {
                     Ok(read) => Ok((read, bulk_want)),
                     Err(LINUX_EOPNOTSUPP) => {
@@ -1993,7 +2170,10 @@ fn read_remote_vfs_pinned(
     if user_len == 0 {
         return Ok(0);
     }
-    validate_user_write_as(user_ptr, user_len)?;
+    let direct_copy = direct_user_access_enabled();
+    if !direct_copy {
+        validate_user_write_as(user_ptr, user_len)?;
+    }
     let remote_id = remote.remote_id();
     let _cursor = offset
         .is_none()
@@ -2004,15 +2184,54 @@ fn read_remote_vfs_pinned(
             Some(explicit) => (explicit, None),
             None => (remote.cursor(), Some(remote.description().as_ref())),
         };
-        let mut transport = VfsRemoteFileReadTransport { fd, remote_id };
-        return read_remote_vfs_file_loop_inner(
-            cursor_desc,
+        let cache_hit = crate::vfs_clean_cache::try_read_range(
+            remote_id,
             start,
-            user_ptr,
             user_len,
+            block_broker_ops::read_proof::verify_live_clean_cache,
+            |copied_so_far, bytes| {
+                let dest = user_ptr.checked_add(copied_so_far as u64).ok_or(LINUX_EINVAL)?;
+                write_user_bytes_as(dest, bytes)?;
+                if let Some(desc) = cursor_desc {
+                    desc.advance_cursor(bytes.len());
+                }
+                Ok(())
+            },
+        )?;
+        let cache_copied = match cache_hit {
+            crate::vfs_clean_cache::CacheReadOutcome::Miss => 0,
+            crate::vfs_clean_cache::CacheReadOutcome::Hit { copied, eof } => {
+                if eof || copied >= user_len {
+                    if direct_copy && copied < user_len {
+                        let tail_ptr = user_ptr.checked_add(copied as u64).ok_or(LINUX_EINVAL)?;
+                        validate_user_write_as(tail_ptr, user_len - copied)?;
+                    }
+                    return Ok(copied as u64);
+                }
+                copied
+            }
+        };
+        let tail_start = start.checked_add(cache_copied as u64).ok_or(LINUX_EOVERFLOW)?;
+        let tail_ptr = user_ptr.checked_add(cache_copied as u64).ok_or(LINUX_EINVAL)?;
+        let tail_len = user_len - cache_copied;
+        if direct_copy {
+            validate_user_write_as(tail_ptr, tail_len)?;
+        }
+        let mut transport = VfsRemoteFileReadTransport { fd, remote_id };
+        return match read_remote_vfs_file_loop_inner(
+            cursor_desc,
+            tail_start,
+            tail_ptr,
+            tail_len,
             &mut transport,
             write_user_bytes_as,
-        );
+        ) {
+            Ok(tail) => Ok((cache_copied as u64).saturating_add(tail)),
+            Err(errno) => partial_or_err(cache_copied, errno),
+        };
+    }
+    if direct_copy {
+        validate_user_write_as(user_ptr, user_len)?;
     }
     // Non-regular remote descriptors (devices/directories) issue inline
     // `VFS_IPC_OP_READ` / `VFS_IPC_OP_PREAD64` without prepared cursor mutations.
@@ -2023,23 +2242,49 @@ fn read_remote_vfs_pinned(
     .map(|copied| copied as u64)
 }
 
-fn write_remote_vfs(
+fn write_remote_vfs_with_pin(
     fd: u64,
     remote: &multitask::RemoteVfsHandle,
     user_ptr: u64,
     user_len: u64,
+    pin: Option<RemoteVfsRefGuard>,
 ) -> LinuxResult<u64> {
     let user_len = usize::try_from(user_len).map_err(|_| LINUX_EINVAL)?;
     if user_len == 0 {
         return Ok(0);
     }
     let remote_id = remote.remote_id();
-    let _pin = RemoteVfsRefGuard::acquire(fd, remote_id)?;
+    let _pin = match pin {
+        Some(guard) => guard,
+        None => RemoteVfsRefGuard::acquire(fd, remote_id)?,
+    };
     let _cursor = acquire_vfs_cursor_gate(remote_id)?;
     let is_file = remote.kind() == multitask::RemoteVfsHandleKind::File;
     let mut written = 0_usize;
+    if is_file {
+        let start = remote.cursor();
+        if let crate::vfs_clean_cache::CacheWriteOutcome::Hit { written: n } =
+            crate::vfs_clean_cache::try_write_range(
+                remote_id,
+                start,
+                user_len,
+                block_broker_ops::read_proof::verify_live_clean_cache,
+                |src_off, dst| {
+                    let src = user_ptr.checked_add(src_off as u64).ok_or(LINUX_EFAULT)?;
+                    read_user_bytes_uninit_as(src, dst)
+                },
+            )?
+        {
+            remote.description().advance_cursor(n);
+            written = n;
+            if written >= user_len {
+                return Ok(written as u64);
+            }
+        }
+    }
+    let mut wire = is_file.then(Vec::new);
     while written < user_len {
-        let chunk_len = (user_len - written).min(VFS_IPC_REQUEST_PAYLOAD_CAPACITY);
+        let remaining = user_len - written;
         let Some(chunk_user_ptr) = user_ptr.checked_add(written as u64) else {
             return partial_or_err(written, LINUX_EFAULT);
         };
@@ -2051,19 +2296,12 @@ fn write_remote_vfs(
         let mut request = new_vfs_request(VFS_IPC_OP_WRITE);
         request.fd = fd;
         request.remote_id = remote_id;
-        request.payload_len = chunk_len as u32;
         if is_file {
             request.flags |= VFS_WRITE_FLAG_CURSOR_SYNC;
             request.arg0 = remote.cursor();
         }
-        if let Err(errno) = read_user_bytes_as(chunk_user_ptr, &mut request.payload[..chunk_len]) {
-            return partial_or_err(written, errno);
-        }
-        let response = match call_vfs_ipc_request(&request).and_then(|response| {
-            ensure_vfs_status(&response)?;
-            Ok(response)
-        }) {
-            Ok(response) => response,
+        let (chunk_len, response) = match send_vfs_write_chunk(&mut request, &mut wire, chunk_user_ptr, remaining) {
+            Ok(result) => result,
             Err(errno) => return partial_or_err(written, errno),
         };
         // A provider cannot have accepted more than it was offered.
@@ -2345,6 +2583,17 @@ pub fn purge_closed_console_handles(handles: Vec<multitask::ConsoleHandle>, _bou
     }
 }
 
+fn release_remote_vfs_handle(remote_id: u64, bounded: bool) {
+    if release_remote_vfs_descriptor_ref(remote_id) == Ok(true) {
+        let _ = if bounded {
+            call_vfs_remote_close_bounded(remote_id)
+        } else {
+            call_vfs_remote_close(remote_id)
+        };
+        purge_kernel_epoll_object(WAITSET_PROVIDER_VFSD, remote_id);
+    }
+}
+
 fn release_service_handle_refs_inner(refs: &[ServiceHandleRef], bounded: bool) {
     let mut worklist: Vec<ServiceHandleRef> = refs.to_vec();
     while let Some(handle_ref) = worklist.pop() {
@@ -2352,16 +2601,7 @@ fn release_service_handle_refs_inner(refs: &[ServiceHandleRef], bounded: bool) {
             ServiceHandleRef::Socket(token) => {
                 netd_refs::release(token);
             }
-            ServiceHandleRef::RemoteVfs(remote_id) => {
-                if release_remote_vfs_descriptor_ref(remote_id) == Ok(true) {
-                    let _ = if bounded {
-                        call_vfs_remote_close_bounded(remote_id)
-                    } else {
-                        call_vfs_remote_close(remote_id)
-                    };
-                    purge_kernel_epoll_object(WAITSET_PROVIDER_VFSD, remote_id);
-                }
-            }
+            ServiceHandleRef::RemoteVfs(remote_id) => release_remote_vfs_handle(remote_id, bounded),
             ServiceHandleRef::Epoll(epoll) => {
                 if epoll.release_descriptor_reference() {
                     retire_kernel_epoll(epoll.token_id());
@@ -2612,14 +2852,14 @@ fn read_inotify_vfs_pinned(
     }
     validate_user_write_as(user_ptr, user_len)?;
     let chunk_len = user_len.min(VFS_IPC_PAYLOAD_CAPACITY);
-    let issue_read = || -> LinuxResult<alloc::boxed::Box<VfsIpcResponse>> {
+    let issue_read = || -> LinuxResult<VfsServiceResponse> {
         let mut request = new_vfs_request(VFS_IPC_OP_READ);
         request.fd = fd;
         request.remote_id = remote_id;
         request.arg1 = chunk_len as u64;
         call_vfs_ipc_request(&request)
     };
-    let copy_events = |response: &VfsIpcResponse| -> LinuxResult<u64> {
+    let copy_events = |response: &VfsServiceResponse| -> LinuxResult<u64> {
         let count = response.payload_len as usize;
         if count == 0 || count > chunk_len || count > response.payload.len() {
             return Err(LINUX_EINVAL);

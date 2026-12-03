@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod block_page_cache;
 pub mod bulk_plan;
 pub mod checkpoint_batch;
 pub mod checkpoint_wire;

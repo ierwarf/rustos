@@ -14,6 +14,11 @@ use rustos_user_abi::syscall::{ServiceCapability,
     };
 
 const MAX_JOURNAL_ENTRIES: usize = 32_768;
+const JOURNAL_INDEX_SLOTS: usize = MAX_JOURNAL_ENTRIES * 2;
+const _: () = {
+    assert!(MAX_JOURNAL_ENTRIES <= u16::MAX as usize);
+    assert!(JOURNAL_INDEX_SLOTS.is_power_of_two());
+};
 const ENOSPC: i64 = 28;
 const EPROTO: i64 = 71;
 
@@ -26,41 +31,68 @@ struct JournalEntry {
 
 struct Journal {
     entries: [Option<JournalEntry>; MAX_JOURNAL_ENTRIES],
+    /// Open-addressed operation index: each nonzero slot is a one-based
+    /// journal position. Published under the same lock as the ordered log.
+    index: [u16; JOURNAL_INDEX_SLOTS],
     len: usize,
 }
 
 impl Journal {
     const fn new() -> Self {
-        Self { entries: [const { None }; MAX_JOURNAL_ENTRIES], len: 0 }
+        Self {
+            entries: [const { None }; MAX_JOURNAL_ENTRIES],
+            index: [0; JOURNAL_INDEX_SLOTS],
+            len: 0,
+        }
     }
 
     fn append(&mut self, service: u64, kind: u16, record: ServiceCheckpointRecordWire)
         -> Result<u64, i64>
     {
-        // Untrusted user records never change a previously published journal
-        // operation. A duplicate retry after copyout failure is idempotent.
-        if let Some((position, older)) = self.entries[..self.len].iter()
-            .enumerate()
-            .filter_map(|(position, value)| value.as_ref().map(|entry| (position, entry)))
-            .find(|(_, entry)| entry.service == service
-                && entry.kind == kind
-                && entry.record.key_hi == record.key_hi
-                && entry.record.key_lo == record.key_lo
-                && entry.record.operation_hi == record.operation_hi
-                && entry.record.operation_lo == record.operation_lo)
-        {
-            return if older.record == record {
-                Ok((position + 1) as u64)
-            } else {
-                Err(EPROTO)
-            };
+        // Untrusted records never change an earlier operation. Hashes only
+        // select a search position; identity and content match exactly.
+        let start = Self::bucket(service, kind, &record);
+        for probe in 0..JOURNAL_INDEX_SLOTS {
+            let cell = (start + probe) & (JOURNAL_INDEX_SLOTS - 1);
+            let cursor = self.index[cell] as usize;
+            if cursor == 0 {
+                if self.len >= self.entries.len() {
+                    return Err(ENOSPC);
+                }
+                self.entries[self.len] = Some(JournalEntry { service, kind, record });
+                self.len += 1;
+                self.index[cell] = self.len as u16;
+                return Ok(self.len as u64);
+            }
+            let older = self.entries[cursor - 1].as_ref().ok_or(EPROTO)?;
+            if older.service == service
+                && older.kind == kind
+                && older.record.key_hi == record.key_hi
+                && older.record.key_lo == record.key_lo
+                && older.record.operation_hi == record.operation_hi
+                && older.record.operation_lo == record.operation_lo
+            {
+                return if older.record == record { Ok(cursor as u64) } else { Err(EPROTO) };
+            }
         }
-        if self.len >= self.entries.len() {
-            return Err(ENOSPC);
+        // Cannot occur in a consistent index: the log caps load at 50%.
+        Err(EPROTO)
+    }
+
+    fn bucket(service: u64, kind: u16, record: &ServiceCheckpointRecordWire) -> usize {
+        // Mix whole identities before combining: vfsd uses correlated key and
+        // operation words, and simple XOR would cluster those sequences.
+        fn mix(mut x: u64) -> u64 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
         }
-        self.entries[self.len] = Some(JournalEntry { service, kind, record });
-        self.len += 1;
-        Ok(self.len as u64)
+        let hash = mix(service ^ u64::from(kind).rotate_left(32))
+            ^ mix(record.key_hi).rotate_left(13)
+            ^ mix(record.key_lo).rotate_left(23)
+            ^ mix(record.operation_hi).rotate_left(37)
+            ^ mix(record.operation_lo).rotate_left(51);
+        hash as usize & (JOURNAL_INDEX_SLOTS - 1)
     }
 
     fn read(&self, cursor: u64) -> Result<Option<(u64, JournalEntry)>, i64> {
@@ -173,7 +205,15 @@ mod tests {
         let (_, first) = log.read(0).unwrap().unwrap();
         assert_eq!(first.record, record);
         assert_eq!(log.read(1), Ok(None));
+        let mut colliding = record;
+        colliding.operation_lo = 13_704;
+        assert_eq!(Journal::bucket(2, CHECKPOINT_JOURNAL_RECORD_MUTATE, &colliding),
+            Journal::bucket(2, CHECKPOINT_JOURNAL_RECORD_MUTATE, &record));
+        assert_eq!(log.append(2, CHECKPOINT_JOURNAL_RECORD_MUTATE, colliding), Ok(2));
+        assert_eq!(log.append(2, CHECKPOINT_JOURNAL_RECORD_MUTATE, colliding), Ok(2));
+        assert_eq!(log.read(1).unwrap().unwrap().1.record, colliding);
         record.revision = 2;
         assert_eq!(log.append(2, CHECKPOINT_JOURNAL_RECORD_MUTATE, record), Err(EPROTO));
+        assert_eq!(log.read(2), Ok(None));
     }
 }

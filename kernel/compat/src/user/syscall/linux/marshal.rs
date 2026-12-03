@@ -102,8 +102,21 @@ pub(super) fn write_user_struct_as<T: UserWire>(ptr: u64, value: &T) -> LinuxRes
 }
 
 #[inline]
+pub(super) fn direct_user_access_enabled() -> bool {
+    usermem::direct_user_access_enabled()
+}
+
+#[inline]
 pub(super) fn read_user_bytes_as(ptr: u64, dest: &mut [u8]) -> LinuxResult<()> {
     usermem::copy_from_current_user_exact(ptr, dest).map_err(address_space_error_to_linux_errno)
+}
+
+#[inline]
+pub(super) fn read_user_bytes_uninit_as(
+    ptr: u64,
+    dest: &mut [core::mem::MaybeUninit<u8>],
+) -> LinuxResult<()> {
+    usermem::copy_from_current_user_uninit(ptr, dest).map_err(address_space_error_to_linux_errno)
 }
 
 #[inline]

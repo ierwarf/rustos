@@ -1961,6 +1961,7 @@ robust-futex-owner-death/RobustFutexOwnerDeath|kernel-mm|memory::address_space::
 robust-futex-owner-death/RobustFutexOwnerDeath|kernel-compat|user::syscall::linux::service_ops::futex_thread::tests::robust_owner_death_preserves_waiters_and_rejects_foreign_owner
 robust-futex-owner-death/RobustFutexOwnerDeath|kernel-compat|user::syscall::linux::service_ops::futex_thread::tests::retired_task_cleanup_is_exact_and_idempotent
 per-cpu-clockevent-lifecycle/PerCpuClockeventLifecycle|kernel-hal|arch::timer::tests::tsc_deadline_interval_and_catchup_are_strictly_future_bounded
+per-cpu-clockevent-lifecycle/PerCpuClockeventLifecycle|kernel-hal|arch::timer::tests::a_local_device_wake_never_postpones_an_ordinary_clockevent
 per-cpu-clockevent-lifecycle/PerCpuClockeventLifecycle|kernel-hal|arch::smp::tests::cpu_lifecycle_publication_is_dense_generation_bound_and_ordered
 per-cpu-clockevent-lifecycle/PerCpuClockeventLifecycle|kernel-ps|multitask::irq::tests::syscall_tail_consumes_every_deferred_or_handoff_request_exactly_once
 per-cpu-clockevent-lifecycle/PerCpuClockeventLifecycle|kernel-ps|multitask::irq::tests::periodic_idle_tick_stays_local_only_without_any_queue_or_request

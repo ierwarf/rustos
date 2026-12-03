@@ -29,6 +29,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::mem::{size_of, MaybeUninit};
+use rustos_user_abi::syscall::{vfs_exact_control_reply_len, vfs_uses_exact_control_reply};
 #[cfg(all(not(test), not(clippy)))]
 use core::panic::PanicInfo;
 use core::str;
@@ -44,13 +45,16 @@ use rustos_user_abi::syscall::{
     LIFECYCLE_DRAIN_MAX_EVENTS, PROC_FACTS_BROKER_ABI_VERSION, SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER,
     SYS_RUSTOS_PROC_FACTS_BROKER, CommercialMaxCapabilityLeaseWire,
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
-    CommercialMaxProtocolResponse, IpcReplyWithHandlesArgs, ServiceCheckpointRecordWire,
+    CommercialMaxProtocolHeader, CommercialMaxProtocolResponse, IpcReplyWithHandlesArgs,
+    RootdCheckpointRequest, RootdCheckpointResponse, ServiceCheckpointRecordWire,
     VfsExecutableSnapshotRequest, VfsExecutableSnapshotResponse, VfsIpcRequest, VfsIpcResponse,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
     COMMERCIAL_MAX_PROTOCOL_MAX_DESCRIPTORS, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
     COMMERCIAL_MAX_PROTOCOL_VFSD, COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH,
+    COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH,
+    COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN, COMMERCIAL_MAX_VFSD_OP_DIRECTORY_CURSOR,
     COMMERCIAL_MAX_VFSD_OP_FD_TABLE_PLAN, COMMERCIAL_MAX_VFSD_OP_FILE_CURSOR,
     COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY, COMMERCIAL_MAX_VFSD_OP_MOUNT_GRAPH,
@@ -115,6 +119,7 @@ use vfsd::{
 mod block;
 mod bulk_lanes;
 mod bulk_read_worker;
+mod clean_cache;
 mod futex_park;
 mod devmgrd;
 mod early_system;
@@ -168,6 +173,7 @@ pub(crate) const EMFILE: i32 = 24;
 pub(crate) const ENOSYS: i32 = 38;
 pub(crate) const EOVERFLOW: i32 = 75;
 pub(crate) const EOPNOTSUPP: i32 = 95;
+pub(crate) const EPROTO: i32 = 71;
 pub(crate) const EPERM: i32 = 1;
 pub(crate) const ENXIO: i32 = 6;
 pub(crate) const ELOOP: i32 = vfsd::ELOOP;
@@ -186,24 +192,20 @@ fn tmpfs_clock() -> FsTimestamp {
     FsTimestamp { secs: ts.tv_sec, nanos: ts.tv_nsec as u32 }
 }
 
-const fn max_usize(a: usize, b: usize) -> usize {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
+use rustos_user_abi::syscall::vfs_large_write_wire_len;
 
-const VFS_RECV_BYTES: usize = max_usize(
-    size_of::<VfsIpcRequest>(),
-    max_usize(
-        size_of::<VfsExecutableSnapshotRequest>(),
-        max_usize(
-            size_of::<CommercialMaxProtocolRequest>(),
-            size_of::<LinuxSyscallOffloadRequest>(),
-        ),
-    ),
-);
+const VFS_RECV_BYTES: usize = rustos_user_abi::syscall::VFS_LARGE_WRITE_MAX_WIRE;
+const _: () = {
+    assert!(fixed_vfs_request_size_valid(size_of::<VfsIpcRequest>()));
+    assert!(fixed_vfs_request_size_valid(size_of::<VfsExecutableSnapshotRequest>()));
+    assert!(fixed_vfs_request_size_valid(size_of::<CommercialMaxProtocolRequest>()));
+    assert!(fixed_vfs_request_size_valid(size_of::<LinuxSyscallOffloadRequest>()));
+    assert!(VFS_RECV_BYTES <= rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES);
+};
+
+const fn fixed_vfs_request_size_valid(len: usize) -> bool {
+    len <= VFS_RECV_BYTES && !vfs_large_write_wire_len(len)
+}
 
 #[repr(align(8))]
 // Tuple storage is accessed through raw IPC buffers; the wrapper's alignment
@@ -288,7 +290,7 @@ fn netd_namespace_request_admitted(request: &VfsIpcRequest) -> bool {
     vfsd::netd_namespace_admission(request, sender_is_netd).is_ok()
 }
 
-fn reset_vfs_response_slot(op: u16) -> *mut VfsIpcResponse {
+fn reset_vfs_response_slot(op: u16, small: bool) -> *mut VfsIpcResponse {
     let response = core::ptr::addr_of_mut!(VFS_RESPONSE_SLOT);
     let ptr = response.cast::<u8>();
     // SAFETY: `VFS_RESPONSE_SLOT` is touched only here, from `serve`, which runs on
@@ -296,7 +298,12 @@ fn reset_vfs_response_slot(op: u16) -> *mut VfsIpcResponse {
     // request was received, so no other reference to the slot is live. The write
     // stays inside the slot (size_of::<VfsIpcResponse>()).
     unsafe {
-        core::ptr::write_bytes(ptr, 0, size_of::<VfsIpcResponse>());
+        let len = if small {
+            rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES
+        } else {
+            size_of::<VfsIpcResponse>()
+        };
+        core::ptr::write_bytes(ptr, 0, len);
         (*response).version = VFS_IPC_ABI_VERSION;
         (*response).op = op;
     }
@@ -477,11 +484,20 @@ fn serve(endpoint: u64, mut state: VfsState) {
                         continue_executable_snapshot(reply_cap, sender_pid, sender_tid, request)
                     },
                 )
-            } else if received as usize == size_of::<VfsIpcRequest>() {
-                // SAFETY: `received` equals size_of VfsIpcRequest exactly; same 8-aligned
-                // receive buffer and all-integer `repr(C)` layout as above.
+            } else if request.len() == size_of::<VfsIpcRequest>()
+                || vfs_large_write_wire_len(request.len())
+            {
+                let extra = &request[size_of::<VfsIpcRequest>()..];
+                // SAFETY: the complete all-integer header is initialized and
+                // lives in the 8-aligned receive buffer. The suffix is separate.
                 let request = unsafe { &*request.as_ptr().cast::<VfsIpcRequest>() };
-                if request.op == VFS_IPC_OP_BULK_READ {
+                if !extra.is_empty() && !request.large_write_shape(extra.len()) {
+                    let len = vfs_exact_control_reply_len(request.op, 0);
+                    let response = reset_vfs_response_slot(request.op, len.is_some());
+                    // SAFETY: only this receive owner uses the response slot.
+                    unsafe { (*response).status = EINVAL };
+                    Served::Reply(response.cast::<u8>(), len.unwrap_or(size_of::<VfsIpcResponse>()))
+                } else if request.op == VFS_IPC_OP_BULK_READ {
                     // Bulk reads offload to a transient worker and reply with a
                     // transferred memfd handle, so they never join the fused turn.
                     Served::Settled(
@@ -494,7 +510,9 @@ fn serve(endpoint: u64, mut state: VfsState) {
                         },
                     )
                 } else {
-                    let response = reset_vfs_response_slot(request.op);
+                    let small_read = request.wants_small_read_reply();
+                    let exact_control = vfs_uses_exact_control_reply(request.op);
+                    let response = reset_vfs_response_slot(request.op, small_read || exact_control);
                     if !vfs_request_identity_admitted(request, sender_pid, sender_tid)
                         || !netd_namespace_request_admitted(request)
                     {
@@ -504,9 +522,35 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     } else {
                         // SAFETY: `response` is the exclusive static slot just reset on this receive-owner
                         // thread; no other reference to it exists while the handler runs.
-                        state.handle_vfs_request(request, unsafe { &mut *response });
+                        state.handle_vfs_request(
+                            request,
+                            (!extra.is_empty()).then_some(extra),
+                            unsafe { &mut *response },
+                        );
                     }
-                    Served::Reply(response.cast::<u8>(), size_of::<VfsIpcResponse>())
+                    let len = if small_read {
+                        // SAFETY: the receive owner still holds the only slot borrow.
+                        let reply = unsafe { &mut *response };
+                        if u64::from(reply.payload_len) > request.arg1 {
+                            reply.status = EIO;
+                        }
+                        if reply.status != 0 { reply.payload_len = 0; }
+                        rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES + reply.payload_len as usize
+                    } else if exact_control {
+                        // SAFETY: the receive owner still holds the only slot borrow.
+                        let reply = unsafe { &mut *response };
+                        if reply.status != 0 {
+                            reply.payload_len = 0;
+                        }
+                        vfs_exact_control_reply_len(request.op, reply.payload_len).unwrap_or_else(|| {
+                            reply.status = EIO;
+                            reply.payload_len = 0;
+                            rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES
+                        })
+                    } else {
+                        size_of::<VfsIpcResponse>()
+                    };
+                    Served::Reply(response.cast::<u8>(), len)
                 }
             } else if received as usize == size_of::<CommercialMaxProtocolRequest>() {
                 // SAFETY: `received` equals size_of CommercialMaxProtocolRequest exactly; same
@@ -926,8 +970,9 @@ struct VfsState {
     /// die with a vfsd restart exactly as the kernel would drop them with the
     /// descriptions, and clients re-take them after reopening.
     locks: vfsd::locks::LockTable,
-    checkpoint_revisions: BTreeMap<CheckpointRevisionKey, u64>,
-    checkpoint_operations: BTreeMap<CheckpointRevisionKey, (u64, u64)>,
+    /// Non-durable overrides from cursor-synchronized writes only. Durable
+    /// revision and operation identity live in `checkpoint_records`.
+    volatile_checkpoint_operations: BTreeMap<CheckpointRevisionKey, (u64, u64)>,
     checkpoint_records: BTreeMap<CheckpointRevisionKey, ServiceCheckpointRecordWire>,
     readiness_generation: u64,
     next_handle: u64,
@@ -1018,7 +1063,7 @@ impl Metadata {
 
 use storage_owner::{
     lock_vfs_storage, next_executable_snapshot_request_id, open_executable_snapshot,
-    ExecutableSnapshotAdmission, ExecutableSnapshotPlan, VfsStorage,
+    ExecutableSnapshotAdmission, ExecutableSnapshotPlan, ReadResolveEntry, VfsStorage,
 };
 
 mod provider_accounting;
@@ -1104,7 +1149,7 @@ fn rootd_subject_pid() -> Result<u64, i32> {
     Ok(pid as u64)
 }
 
-fn rootd_checkpoint_request(op: u16) -> Result<CommercialMaxProtocolRequest, i32> {
+fn rootd_checkpoint_request(op: u16) -> Result<RootdCheckpointRequest, i32> {
     let pid = rootd_subject_pid()?;
     // SAFETY: raw `gettid` syscall with no arguments and no memory access. The
     // TID is per thread, so it is never cached.
@@ -1112,14 +1157,17 @@ fn rootd_checkpoint_request(op: u16) -> Result<CommercialMaxProtocolRequest, i32
     if tid <= 0 {
         return Err(EIO);
     }
-    let mut request = CommercialMaxProtocolRequest::default();
-    request.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
-    request.header.protocol = COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR;
-    request.header.op = op;
-    request.header.subject_pid = pid;
-    request.header.subject_tid = tid as u64;
-    request.arg0 = IPC_SERVICE_VFSD;
-    Ok(request)
+    Ok(RootdCheckpointRequest::new(
+        CommercialMaxProtocolHeader {
+            version: COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+            protocol: COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
+            op,
+            subject_pid: pid,
+            subject_tid: tid as u64,
+            ..CommercialMaxProtocolHeader::default()
+        },
+        IPC_SERVICE_VFSD,
+    ))
 }
 
 /// One synchronous rootd call. `Ok` means a well-formed reply envelope arrived
@@ -1128,28 +1176,40 @@ fn rootd_checkpoint_request(op: u16) -> Result<CommercialMaxProtocolRequest, i32
 /// call on a *cached* endpoint (typically a restarted rootd) is retried once
 /// with a fresh lookup; every checkpoint op is idempotent by operation id.
 fn rootd_checkpoint_transact(
-    request: &CommercialMaxProtocolRequest,
-) -> Result<CommercialMaxProtocolResponse, i32> {
-    let op = request.header.op;
+    request: &RootdCheckpointRequest,
+) -> Result<RootdCheckpointResponse, i32> {
+    use rustos_user_abi::syscall::COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY;
+
+    let header = request.prefix.header;
+    let op = header.op;
+    let request_len = request.wire_len().ok_or(EIO)?;
+    let payload_capacity = match op {
+        COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN => COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY,
+        COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH
+        | COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE => {
+            rustos_component_model::provider_wire::BYTES
+        }
+        _ => 0,
+    };
+    let reply_capacity = RootdCheckpointResponse::PREFIX_LEN + payload_capacity;
     for attempt in 0..2 {
         let (endpoint, cached) = rootd_endpoint()?;
-        let mut response = CommercialMaxProtocolResponse::default();
-        // SAFETY: `request` is readable for its exact size and `response` is writable for
-        // its exact size, both live across the synchronous call; the kernel keeps
-        // no pointer after it returns.
+        let mut response = RootdCheckpointResponse::new(CommercialMaxProtocolHeader::default());
+        // SAFETY: Both buffers cover their advertised lengths and remain live
+        // across the synchronous call; the kernel retains neither pointer.
         let received = unsafe {
             ipc::call(
                 endpoint,
-                (request as *const CommercialMaxProtocolRequest).cast::<u8>(),
-                size_of::<CommercialMaxProtocolRequest>(),
-                (&mut response as *mut CommercialMaxProtocolResponse).cast::<u8>(),
-                size_of::<CommercialMaxProtocolResponse>(),
+                (request as *const RootdCheckpointRequest).cast::<u8>(),
+                request_len,
+                (&mut response as *mut RootdCheckpointResponse).cast::<u8>(),
+                reply_capacity,
             )
         };
-        let valid_envelope = response.is_valid_envelope_for(request);
-        if received as usize == size_of::<CommercialMaxProtocolResponse>()
-            && valid_envelope
-            && response.descriptor_count == 0
+        if received >= RootdCheckpointResponse::PREFIX_LEN as i64
+            && received as usize <= reply_capacity
+            && response.header == header
+            && response.wire_len() == Some(received as usize)
         {
             return Ok(response);
         }
@@ -1161,10 +1221,7 @@ fn rootd_checkpoint_transact(
             continue;
         }
         debug_line(&format!(
-            "vfsd: checkpoint transport failed op={op} received={received} expected={} envelope={} descriptors={}",
-            size_of::<CommercialMaxProtocolResponse>(),
-            u8::from(valid_envelope),
-            response.descriptor_count
+            "vfsd: checkpoint transport failed op={op} received={received} capacity={reply_capacity}"
         ));
         return Err(EIO);
     }
@@ -1175,15 +1232,15 @@ fn call_rootd_checkpoint(
     op: u16,
     cursor: u64,
     record: Option<&ServiceCheckpointRecordWire>,
-) -> Result<CommercialMaxProtocolResponse, i32> {
+) -> Result<RootdCheckpointResponse, i32> {
     let mut request = rootd_checkpoint_request(op)?;
-    request.arg1 = cursor;
+    request.prefix.cursor = cursor;
     if let Some(record) = record {
         let bytes = rustos_svc_runtime::checkpoint_idl::encode(record).map_err(|_| EIO)?;
         if bytes.len() > request.payload.len() {
             return Err(EIO);
         }
-        request.payload_len = bytes.len() as u32;
+        request.prefix.payload_len = bytes.len() as u32;
         request.payload[..bytes.len()].copy_from_slice(&bytes);
     }
     let response = rootd_checkpoint_transact(&request)?;
@@ -1213,7 +1270,7 @@ impl vfsd::checkpoint_batch::CheckpointTransport for RootdCheckpointTransport {
         if payload.is_empty() || payload.len() > request.payload.len() {
             return Err(EIO);
         }
-        request.payload_len = payload.len() as u32;
+        request.prefix.payload_len = payload.len() as u32;
         request.payload[..payload.len()].copy_from_slice(payload);
         let response = rootd_checkpoint_transact(&request)?;
         if response.status != 0 {
@@ -1228,6 +1285,98 @@ impl vfsd::checkpoint_batch::CheckpointTransport for RootdCheckpointTransport {
             duplicates: response.value1,
         })
     }
+}
+
+fn call_rootd_charge_and_checkpoint_batch(
+    frame: rustos_component_model::provider_wire::Frame,
+    checkpoint_payload: &[u8],
+) -> Result<(Option<rustos_component_model::provider_wire::Frame>, vfsd::checkpoint_batch::BatchReply), i32> {
+    use rustos_component_model::provider_wire::{self, Operation, Phase};
+    if !frame.valid() || frame.operation != Operation::Charge || frame.phase != Phase::Request {
+        return Err(EINVAL);
+    }
+    let encoded_frame = provider_wire::encode(frame).map_err(|_| EINVAL)?;
+    let mut request =
+        rootd_checkpoint_request(COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH)?;
+    let total = encoded_frame.len().checked_add(checkpoint_payload.len()).ok_or(EIO)?;
+    if checkpoint_payload.is_empty() || total > request.payload.len() {
+        return Err(EIO);
+    }
+    request.payload[..encoded_frame.len()].copy_from_slice(&encoded_frame);
+    request.payload[encoded_frame.len()..total].copy_from_slice(checkpoint_payload);
+    request.prefix.payload_len = total as u32;
+    let mut latest = EAGAIN;
+    for _ in 0..3 {
+        match rootd_checkpoint_transact(&request) {
+            Ok(response) => {
+                if response.payload_len as usize == provider_wire::BYTES {
+                    let ack = provider_wire::decode(&response.payload[..provider_wire::BYTES])
+                        .map_err(|_| EPROTO)?;
+                    ack.validate_ack(frame).map_err(|_| EPROTO)?;
+                    return Ok((
+                        Some(ack),
+                        vfsd::checkpoint_batch::BatchReply {
+                            status: response.status,
+                            applied: response.value0,
+                            duplicates: response.value1,
+                        },
+                    ));
+                }
+                if response.status != 0 && response.payload_len == 0 {
+                    if matches!(response.status, 11 | 12 | 4 | 71 | 110) {
+                        latest = response.status;
+                        continue;
+                    }
+                    return Err(response.status);
+                }
+                return Err(EPROTO);
+            }
+            Err(err) if matches!(err, 11 | 12 | 4 | 71 | 110) => latest = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(latest)
+}
+
+fn call_rootd_checkpoint_mutate_and_release(
+    record: &ServiceCheckpointRecordWire,
+    frame: rustos_component_model::provider_wire::Frame,
+) -> Result<(u64, u64, Option<rustos_component_model::provider_wire::Frame>, i32), i32> {
+    use rustos_component_model::provider_wire::{self, Operation, Phase};
+    if !frame.valid()
+        || !matches!(frame.operation, Operation::Release | Operation::Cancel)
+        || frame.phase != Phase::Request
+    {
+        return Err(EINVAL);
+    }
+    let encoded_frame = provider_wire::encode(frame).map_err(|_| EINVAL)?;
+    let encoded_record = rustos_svc_runtime::checkpoint_idl::encode(record).map_err(|_| EIO)?;
+    let mut request =
+        rootd_checkpoint_request(COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE)?;
+    let total = encoded_frame.len().checked_add(encoded_record.len()).ok_or(EIO)?;
+    if total > request.payload.len() {
+        return Err(EIO);
+    }
+    request.payload[..encoded_frame.len()].copy_from_slice(&encoded_frame);
+    request.payload[encoded_frame.len()..total].copy_from_slice(&encoded_record);
+    request.prefix.payload_len = total as u32;
+    let response = rootd_checkpoint_transact(&request)?;
+    if response.status == 0 {
+        if response.payload_len as usize != provider_wire::BYTES
+            || response.value0 != record.revision
+            || response.value1 > 1
+        {
+            return Err(EPROTO);
+        }
+        let ack = provider_wire::decode(&response.payload[..provider_wire::BYTES])
+            .map_err(|_| EPROTO)?;
+        ack.validate_ack(frame).map_err(|_| EPROTO)?;
+        return Ok((record.revision, response.value1, Some(ack), 0));
+    }
+    if response.value1 == 1 && response.value0 == record.revision && response.payload_len == 0 {
+        return Ok((record.revision, 0, None, response.status));
+    }
+    Err(response.status)
 }
 
 fn debug_line(message: &str) {

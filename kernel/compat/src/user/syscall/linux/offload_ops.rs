@@ -40,7 +40,7 @@ pub(super) fn call_remote_vfs_file_identity(
 fn call_vfs_ipc_request_within(
     request: &VfsIpcRequest,
     deadline: CallerDeadline,
-) -> Result<alloc::boxed::Box<VfsIpcResponse>, i64> {
+) -> Result<VfsServiceResponse, i64> {
     if !deadline.is_bounded() {
         return call_vfs_ipc_request(request);
     }

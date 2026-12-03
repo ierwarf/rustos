@@ -142,7 +142,10 @@ impl VfsState {
             }
         };
         match self.inotify.add_watch(request.remote_id, target, mask) {
-            Ok(wd) => response.value = wd as u64,
+            Ok(wd) => {
+                clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
+                response.value = wd as u64;
+            }
             Err(errno) => response.status = errno,
         }
     }
@@ -159,6 +162,7 @@ impl VfsState {
         let wd = request.arg0 as u32 as i32;
         match self.inotify.rm_watch(request.remote_id, wd) {
             Ok(changed) => {
+                clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
                 if changed {
                     self.advance_readiness_generation(&[request.remote_id]);
                 }
@@ -278,33 +282,55 @@ impl VfsState {
             response.status = EBUSY;
             return;
         }
-        match self.checkpoint_close_description(request, request.remote_id) {
-            Ok(_) => {
-                if let Some(closed) = self.handles.remove(&request.remote_id) {
-                    let had_proc_snap = has_proc_snapshot(request.remote_id);
-                    remove_proc_snapshot(request.remote_id);
-                    // Final close of the description: its OFD and flock locks.
-                    self.locks.release_description(request.remote_id);
-                    if closed.kind == RemoteKind::Inotify {
-                        self.inotify.remove_instance(request.remote_id);
-                    } else if matches!(closed.kind, RemoteKind::File | RemoteKind::Directory)
-                        && !had_proc_snap
-                        && self.inotify.total_watch_count() > 0
-                    {
-                        let is_dir = closed.kind == RemoteKind::Directory;
-                        let mask = if !is_dir && closed.writable {
-                            linux_abi::IN_CLOSE_WRITE
-                        } else {
-                            linux_abi::IN_CLOSE_NOWRITE
-                        };
-                        self.emit_inotify(closed.path.as_str(), mask, is_dir);
+        let tombstone = match checkpoint_handle_tombstone(request.remote_id)
+            .and_then(|rec| self.prepare_checkpoint_mutate(rec, request.operation_hi, request.operation_lo))
+        {
+            Ok(Ok(prepared)) => Some(prepared),
+            Ok(Err(_replayed)) => None,
+            Err(errno) => {
+                response.status = errno;
+                return;
+            }
+        };
+        let combined = match (tombstone, self.prepare_close_refund(request.remote_id)) {
+            (Some(prepared), Ok(Some(release_frame))) => {
+                match call_rootd_checkpoint_mutate_and_release(&prepared, release_frame) {
+                    Ok((_, _, Some(ack), 0)) => {
+                        self.publish_checkpoint_record(prepared);
+                        self.retire_closed_handle(request.remote_id);
+                        if let Err(errno) = self.commit_close_refund(request.remote_id, ack) {
+                            response.status = errno;
+                        }
+                        return;
                     }
-                    if closed.node != 0 {
-                        lock_vfs_storage().unpin_node(closed.mount_id, closed.node);
-                    } else if closed.mount_id != 0 {
-                        lock_vfs_storage().note_close_node(closed.path.as_str());
+                    Ok((_, _, None, errno)) => {
+                        self.publish_checkpoint_record(prepared);
+                        self.retire_closed_handle(request.remote_id);
+                        response.status = errno;
+                        return;
+                    }
+                    Ok((_, _, Some(_), _)) => {
+                        response.status = EPROTO;
+                        return;
+                    }
+                    Err(errno) => {
+                        response.status = errno;
+                        return;
                     }
                 }
+            }
+            (Some(_), Ok(None)) | (None, Ok(_)) => false,
+            (_, Err(errno)) => {
+                // Checkpoint tombstone must still happen before surfacing release prep error?
+                // Wait: `refund_open_description` ran after checkpoint previously, so fall back to sequential order.
+                let _ = errno;
+                true
+            }
+        };
+        let _ = combined;
+        match self.checkpoint_close_description(request, request.remote_id) {
+            Ok(_) => {
+                self.retire_closed_handle(request.remote_id);
                 // A committed tombstone is a final reference, not just a
                 // request to close. The rootd receipt remains replayable.
                 if let Err(errno)=self.refund_open_description(request.remote_id){
@@ -312,6 +338,35 @@ impl VfsState {
                 }
             }
             Err(errno) => response.status = errno,
+        }
+    }
+
+    fn retire_closed_handle(&mut self, remote_id: u64) {
+        if let Some(closed) = self.handles.remove(&remote_id) {
+            let had_proc_snap = has_proc_snapshot(remote_id);
+            remove_proc_snapshot(remote_id);
+            // Final close of the description: its OFD and flock locks.
+            self.locks.release_description(remote_id);
+            if closed.kind == RemoteKind::Inotify {
+                self.inotify.remove_instance(remote_id);
+                clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
+            } else if matches!(closed.kind, RemoteKind::File | RemoteKind::Directory)
+                && !had_proc_snap
+                && self.inotify.total_watch_count() > 0
+            {
+                let is_dir = closed.kind == RemoteKind::Directory;
+                let mask = if !is_dir && closed.writable {
+                    linux_abi::IN_CLOSE_WRITE
+                } else {
+                    linux_abi::IN_CLOSE_NOWRITE
+                };
+                self.emit_inotify(closed.path.as_str(), mask, is_dir);
+            }
+            if closed.node != 0 {
+                lock_vfs_storage().unpin_node(closed.mount_id, closed.node);
+            } else if closed.mount_id != 0 {
+                lock_vfs_storage().note_close_node(closed.path.as_str());
+            }
         }
     }
 
@@ -358,7 +413,13 @@ impl VfsState {
                     }
                 }
             }
-            Err(errno) => response.status = errno,
+            Err(errno) => {
+                // A revoked proof or I/O error can be detected after a
+                // backend wrote private staging. Never send those bytes in
+                // the padded legacy reply, even to a raw IPC caller.
+                response.payload[..len].fill(0);
+                response.status = errno;
+            }
         }
     }
 
@@ -380,6 +441,11 @@ impl VfsState {
             });
         }
         if has_proc_snapshot(id) {
+            return Err(EOPNOTSUPP);
+        }
+        let subthreshold = request.arg1 < rustos_user_abi::syscall::VFS_BULK_READ_MIN_BYTES as u64;
+        if subthreshold && self.inotify.total_watch_count() != 0 {
+            // Newly eligible requests must retain the inline IN_ACCESS path.
             return Err(EOPNOTSUPP);
         }
         let path = handle.path.clone();
@@ -430,23 +496,22 @@ impl VfsState {
                 && storage.dvm_storage_epoch != 0
             {
                 if let Some(rms) = read_map_source {
-                    match rms.plan_read(
-                        rel_path.as_str(),
-                        vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES,
-                    ) {
-                        Ok(map) if map.len() == file_len => {
-                            let read_map = alloc::sync::Arc::new(map);
-                            let detached =
-                                rms.read_source(read_map.clone()).map_err(map_range_error)?;
-                            Some(bulk_read_worker::BulkReadSource::Mapped {
-                                mount_id: resolved_mount_id,
-                                read_map,
-                                source: detached,
-                                mount_generation,
-                                storage_epoch: storage.dvm_storage_epoch,
-                            })
-                        }
-                        _ => None,
+                    let cached = storage.ensure_read_map(&rel_path, &key, &*rms, file_len)
+                        .ok()
+                        .and_then(|()| storage.read_maps.get(&key))
+                        .filter(|map| map.len() == file_len)
+                        .cloned();
+                    if let Some(read_map) = cached {
+                        Some(bulk_read_worker::BulkReadSource::Mapped {
+                            mount_id: resolved_mount_id,
+                            read_map,
+                            rms,
+                            remote_id: id,
+                            mount_generation,
+                            storage_epoch: storage.dvm_storage_epoch,
+                        })
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -462,6 +527,9 @@ impl VfsState {
             })
         };
 
+        if subthreshold && !matches!(&source, bulk_read_worker::BulkReadSource::Mapped { .. }) {
+            return Err(EOPNOTSUPP);
+        }
         Ok(bulk_read_worker::BulkReadPlan::Job(
             bulk_read_worker::BulkReadJob {
                 reply_cap,
@@ -1070,11 +1138,7 @@ impl VfsState {
             return;
         }
         if !cursor_mutation_prepared(&handle)
-            || self
-                .checkpoint_operations
-                .get(&key)
-                .copied()
-                != Some((request.arg0, request.arg1))
+            || self.checkpoint_operation(key) != Some((request.arg0, request.arg1))
             || !matches!(
                 request.arg2,
                 VFS_CURSOR_SETTLE_COMMIT | VFS_CURSOR_SETTLE_CANCEL
@@ -1515,7 +1579,12 @@ impl VfsState {
         }
     }
 
-    fn vfs_write(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    fn vfs_write(
+        &mut self,
+        request: &VfsIpcRequest,
+        large_data: Option<&[u8]>,
+        response: &mut VfsIpcResponse,
+    ) {
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
             return;
@@ -1526,6 +1595,10 @@ impl VfsState {
             return;
         }
         if handle.kind == RemoteKind::Device {
+            if large_data.is_some() {
+                response.status = EINVAL;
+                return;
+            }
             match handle.path.as_str() {
                 "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random" => {
                     response.value = u64::from(request.payload_len);
@@ -1570,7 +1643,8 @@ impl VfsState {
             response.status = EBUSY;
             return;
         }
-        let len = (request.payload_len as usize).min(request.payload.len());
+        let data = large_data.unwrap_or(&request.payload[..request.payload_len as usize]);
+        let len = data.len();
         if len == 0 {
             if sync_cursor {
                 let mut candidate = handle;
@@ -1598,7 +1672,6 @@ impl VfsState {
             }
             return;
         }
-        let data = &request.payload[..len];
         let (start, written, new_len) = {
             let mut storage = lock_vfs_storage();
             if handle.node != 0 {
@@ -1645,10 +1718,17 @@ impl VfsState {
             }
         };
         let mut candidate = handle;
-        candidate.cursor = match vfsd::cursor_after_write(base_cursor, start, len, written) {
-            Some(c) => c,
-            None => {
-                response.status = EOVERFLOW;
+        candidate.cursor = match vfsd::cursor_sync::resolve_write_base_cursor(
+            request.flags,
+            request.arg0,
+            candidate.cursor,
+        )
+        .and_then(|base| {
+            vfsd::cursor_after_write(base, start, len, written).ok_or(EOVERFLOW)
+        }) {
+            Ok(c) => c,
+            Err(errno) => {
+                response.status = errno;
                 return;
             }
         };
@@ -1656,7 +1736,15 @@ impl VfsState {
         candidate.last_mutation = VFSD_OPEN_MUTATION_STABLE;
         candidate.last_start = start;
         candidate.last_result = written as u64;
-        if let Err(errno) = self.checkpoint_handle_state(
+        // For non-O_APPEND regular-file writes driven by kernel-owned cursor sync,
+        // Ring 0 already retains `kernelCursor` and passes `arg0` on every write/seek/settle.
+        // Only O_APPEND (server-selected EOF) and legacy callers checkpoint every chunk to rootd.
+        if !candidate.append && sync_cursor {
+            self.volatile_checkpoint_operations.insert(
+                checkpoint_handle_key(request.remote_id),
+                (request.operation_hi, request.operation_lo),
+            );
+        } else if let Err(errno) = self.checkpoint_handle_state(
             request,
             request.remote_id,
             &candidate,
@@ -1677,7 +1765,12 @@ impl VfsState {
         }
     }
 
-    fn vfs_pwrite64(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    fn vfs_pwrite64(
+        &mut self,
+        request: &VfsIpcRequest,
+        large_data: Option<&[u8]>,
+        response: &mut VfsIpcResponse,
+    ) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -1688,6 +1781,10 @@ impl VfsState {
             return;
         }
         if handle.kind == RemoteKind::Device {
+            if large_data.is_some() {
+                response.status = EINVAL;
+                return;
+            }
             match handle.path.as_str() {
                 "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random" => {
                     response.value = u64::from(request.payload_len);
@@ -1715,7 +1812,7 @@ impl VfsState {
         let len = (request.arg1 as usize)
             .min(request.payload_len as usize)
             .min(request.payload.len());
-        let data = &request.payload[..len];
+        let data = large_data.unwrap_or(&request.payload[..len]);
         let event_path = (self.inotify.total_watch_count() != 0).then(|| handle.path.clone());
         let result = if handle.node != 0 {
             lock_vfs_storage()

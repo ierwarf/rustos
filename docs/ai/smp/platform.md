@@ -221,7 +221,13 @@ Scheduling quantum is time-based and does not shrink as CPU count increases.
 Invariant-TSC capability establishes rate stability, not cross-CPU offset.
 A one-CPU topology may therefore publish raw TSC directly, while a
 multiprocessor topology starts on the validated 64-bit HPET. TSC frequency
-remains available for local TSC-deadline clockevents in both cases.
+remains available for local TSC-deadline clockevents in both cases. After a
+block MSI wakes a waiter, kernel-ps can expedite an **already pending** local
+reschedule to a coalesced 50 µs clockevent. This is a third candidate for the
+local edge, not a new quantum or a device-context switch. The timer still
+honors an earlier quantum or BSP sleeper edge, and the normal interrupt
+scheduler gate retains any request it cannot safely dispatch. Remote wakes
+keep their existing directed notification; the device path never broadcasts.
 
 Timeouts and sleeps are `rtc::Deadline` values: monotonic clocksource
 nanoseconds, not ticks. The sleeper registry orders them exactly, the BSP

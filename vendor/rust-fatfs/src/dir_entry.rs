@@ -544,9 +544,19 @@ pub struct DirEntry<'a, IO: ReadWriteSeek, TP, OCC> {
 }
 
 impl<IO: ReadWriteSeek, TP, OCC> DirEntry<'_, IO, TP, OCC> {
+    /// Byte position of the first slot (LFN or SFN) of this entry in its parent directory stream.
+    pub fn dir_stream_start(&self) -> u64 {
+        self.offset_range.0
+    }
+
     /// Byte position immediately after this entry in its parent directory stream.
     pub fn dir_stream_end(&self) -> u64 {
         self.offset_range.1
+    }
+
+    /// Raw 8.3 short name bytes `[8 + 3]` for collision-free index checks.
+    pub fn short_name_raw(&self) -> [u8; SFN_SIZE] {
+        self.data.name
     }
 }
 
@@ -652,6 +662,15 @@ impl<'a, IO: ReadWriteSeek, TP, OCC: OemCpConverter> DirEntry<'a, IO, TP, OCC> {
                 Dir::new(DirRawStream::File(file), self.fs)
             }
             None => self.fs.root_dir(),
+        }
+    }
+
+    #[must_use]
+    pub fn dir_cluster(&self) -> Option<u32> {
+        if self.is_dir() {
+            self.first_cluster()
+        } else {
+            None
         }
     }
 

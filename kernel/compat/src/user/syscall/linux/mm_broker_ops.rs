@@ -1983,6 +1983,27 @@ fn read_source_range(
                 ) {
                     Ok(Some(read)) => read,
                     Ok(None) => {
+                        let cache_hit = crate::vfs_clean_cache::try_read_range(
+                            *remote_id,
+                            file_offset,
+                            count,
+                            block_broker_ops::read_proof::verify_live_clean_cache,
+                            |copied_so_far, bytes| {
+                                buf[filled + copied_so_far..filled + copied_so_far + bytes.len()]
+                                    .copy_from_slice(bytes);
+                                Ok(())
+                            },
+                        )?;
+                        match cache_hit {
+                            crate::vfs_clean_cache::CacheReadOutcome::Hit { copied, eof } => {
+                                filled += copied;
+                                if eof || filled >= buf.len() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            crate::vfs_clean_cache::CacheReadOutcome::Miss => {}
+                        }
                         let bulk = if count >= VFS_BULK_READ_MIN_BYTES {
                             match call_remote_vfs_bulk_read(
                                 *remote_id,

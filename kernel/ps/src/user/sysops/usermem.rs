@@ -91,6 +91,11 @@ fn populate_anonymous_range(
     populate_anonymous_ranges(&[(user_ptr, len)], write)
 }
 
+#[inline]
+pub fn direct_user_access_enabled() -> bool {
+    user_access::enabled()
+}
+
 pub fn copy_from_current_user_exact(
     user_ptr: u64,
     dest: &mut [u8],
@@ -153,7 +158,7 @@ pub fn copy_from_current_user_to_vec(
 }
 
 /// On `Ok` every byte of `dest` is initialized; on `Err` none may be assumed.
-fn copy_from_current_user_uninit(
+pub fn copy_from_current_user_uninit(
     user_ptr: u64,
     dest: &mut [core::mem::MaybeUninit<u8>],
 ) -> Result<(), paging::AddressSpaceError> {
@@ -469,6 +474,12 @@ pub fn validate_current_user_write_buffer(
     user_ptr: u64,
     len: usize,
 ) -> Result<(), paging::AddressSpaceError> {
+    if user_access::enabled()
+        && let Ok(start) = user_virt_addr(user_ptr, len)
+        && user_access::probe_write(start.as_u64(), len)
+    {
+        return Ok(());
+    }
     let run = || {
         with_current_write_address_space(|address_space| {
             address_space.validate_user_write_buffer(user_virt_addr(user_ptr, len)?, len)

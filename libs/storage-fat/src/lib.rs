@@ -5,17 +5,19 @@ extern crate alloc;
 extern crate std;
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+mod dirty_cache;
+mod file_pages;
 mod fs_volume;
 mod map_registry;
 mod park_mutex;
 pub use park_mutex::{FnPark, Park, ParkGuard, ParkMutex};
 mod read_map;
-pub use read_map::{FatReadView, FatReadSource};
+pub use read_map::{FatReadView, FatReadSource, MappedReadOutcome};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::min;
@@ -27,6 +29,46 @@ use storage_core::{BlockDevice, BlockSlice, IoResult, StorageError};
 pub type FatError = fatfs::Error<StorageError>;
 const FILE_READ_CHUNK_CAP: usize = 256 * 1024;
 const FAT_LOGICAL_BLOCK_SIZES: [usize; 4] = [512, 1024, 2048, 4096];
+const MAX_DIR_INDEX_DIRS: usize = 32;
+const MAX_DIR_INDEX_ENTRIES_PER_DIR: usize = 16_384;
+
+#[derive(Clone)]
+struct IndexedDirEntry {
+    begin_offset: u64,
+}
+
+#[derive(Default)]
+struct CachedDirIndex {
+    entries: BTreeMap<String, IndexedDirEntry>,
+    short_aliases: BTreeMap<String, String>,
+    short_names: BTreeSet<[u8; 11]>,
+    free_runs: Vec<(u64, u32)>,
+    end_pos: u64,
+    oversized: bool,
+}
+
+impl CachedDirIndex {
+    fn insert_entry(
+        &mut self,
+        file_name: &str,
+        short_name_str: &str,
+        short_name: [u8; 11],
+        begin_offset: u64,
+    ) {
+        self.short_names.insert(short_name);
+        if !file_name.is_ascii() {
+            return;
+        }
+        let lower = file_name.to_ascii_lowercase();
+        if short_name_str.is_ascii() {
+            let short_lower = short_name_str.to_ascii_lowercase();
+            if short_lower != lower {
+                self.short_aliases.insert(short_lower, lower.clone());
+            }
+        }
+        self.entries.insert(lower, IndexedDirEntry { begin_offset });
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FatNodeKind {
@@ -64,7 +106,7 @@ const READ_WINDOW_BYTES: usize = 60 * 1024;
 /// Resident read windows (LRU). Path resolution touches the FAT, a few
 /// directory clusters per component and the file data; two windows made every
 /// `openat` of a deep path re-fetch metadata over storaged IPC.
-const READ_WINDOW_COUNT: usize = 8;
+const READ_WINDOW_COUNT: usize = 32;
 
 struct ReadWindow {
     start_lba: u64,
@@ -91,78 +133,69 @@ impl ReadWindow {
 struct SharedDevice<D> {
     device: D,
     identity: u64,
+    block_size: usize,
+    bytes_len: u64,
     /// Registered read-map dependencies. A write revokes exactly the maps whose
     /// extents, FAT entries or directory entry it overlaps.
     maps: map_registry::MapRegistry,
-}
-
-/// The park strategy belongs to the embedding runtime. A Ring3 filesystem
-/// supplies a futex park/wake pair because a holder may be blocked in device
-/// IPC: contended waiters sleep until the release instead of polling, and busy
-/// spinning at a higher scheduling class would prevent the holder's progress.
-struct DeviceCell<D> {
-    inner: ParkMutex<SharedDevice<D>, FnPark>,
-    park: FnPark,
-}
-impl<D> DeviceCell<D> {
-    fn lock(&self) -> ParkGuard<'_, SharedDevice<D>, FnPark> {
-        self.inner.lock()
-    }
-    fn into_inner(self) -> SharedDevice<D> { self.inner.into_inner() }
-}
-
-static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Bounded dirty-block coalescing buffer flushed in contiguous multi-block
-/// runs on `flush()` or capacity pressure. Turns thousands of small FAT1/FAT2
-/// updates into a handful of bulk block writes while preserving durability at
-/// every `FatVolume` operation boundary.
-const DIRTY_CACHE_BYTES: usize = 256 * 1024;
-
-pub struct FatDisk<D: BlockDevice> {
-    dev: Arc<DeviceCell<D>>,
-    pos: u64,
-    block_size: usize,
-    bytes_len: u64,
+    /// Metadata-only dependencies (`FAT + dir entry`) for in-place mapped writes.
+    write_maps: map_registry::MapRegistry,
+    cached_geometry: Option<read_map::FatGeometry>,
+    /// Bounded directory path -> `(first_cluster, canonical)` cache.
+    dir_cache: BTreeMap<String, (u32, String)>,
+    /// Per-directory child name -> byte offset index & free-slot tracker.
+    dir_index: BTreeMap<u32, CachedDirIndex>,
+    /// Coalesced dirty blocks shared by `FatDisk` and mapped reads/writes.
+    dirty: dirty_cache::DirtyCache,
     windows: [ReadWindow; READ_WINDOW_COUNT],
     tick: u64,
-    dirty: BTreeMap<u64, Vec<u8>>,
-    writeback_no_barrier: bool,
+    /// One flushed file tail, protected by the same volume lock as namespace
+    /// changes. FatDisk invalidates it even before an uncertain mutation.
+    append_cursor: Option<fatfs::FileAppendCursor>,
+    file_pages: file_pages::FilePages,
+    scratch: Vec<u8>,
+    clean_cache_retire: Option<fn(u64, u64, u64)>,
+    use_local_file_pages: bool,
 }
 
-impl<D: BlockDevice> FatDisk<D> {
-    pub fn new(dev: D) -> IoResult<Self> {
-        Self::new_with_park(dev, FnPark::SPIN)
-    }
-
-    pub fn new_with_park(dev: D, park: FnPark) -> IoResult<Self> {
-        let block_size = dev.logical_block_size();
-        let block_count = dev.block_count();
-        if !FAT_LOGICAL_BLOCK_SIZES.contains(&block_size) || block_count == 0 {
-            return Err(StorageError::InvalidInput);
-        }
-        let bytes_len = block_count
-            .checked_mul(block_size as u64)
-            .ok_or(StorageError::InvalidInput)?;
-        let identity = NEXT_DEVICE_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-            |next| next.checked_add(1)).map_err(|_| StorageError::InvalidInput)?;
-        Ok(Self {
-            dev: Arc::new(DeviceCell { inner: ParkMutex::new(SharedDevice { device: dev, identity, maps: map_registry::MapRegistry::new() }, park), park }),
-            pos: 0,
-            block_size,
-            bytes_len,
-            windows: core::array::from_fn(|_| ReadWindow::empty()),
-            tick: 0,
-            dirty: BTreeMap::new(),
-            writeback_no_barrier: false,
-        })
-    }
-
+impl<D: BlockDevice> SharedDevice<D> {
+    #[inline]
     fn window_index(&self, lba: u64) -> Option<usize> {
         self.windows.iter().position(|window| window.contains(lba))
     }
 
-    /// Loads a window starting at `lba`, replacing the least recently used one.
+    fn read_blocks_overlay(&mut self, lba: u64, out: &mut [u8]) -> IoResult<bool> {
+        let block_size = self.block_size;
+        let blocks = out.len() / block_size;
+        if blocks == 0 || self.dirty.is_empty() {
+            self.device.read_blocks(lba, out)?;
+            return Ok(false);
+        }
+        let end_lba = lba.saturating_add(blocks as u64);
+        if self.dirty.first_in(lba..end_lba).is_none() {
+            self.device.read_blocks(lba, out)?;
+            return Ok(false);
+        }
+        let mut cursor = 0usize;
+        while cursor < blocks {
+            let cur_lba = lba + cursor as u64;
+            if let Some((dirty_lba, bytes)) = self.dirty.runs(cur_lba..end_lba).next()
+                && dirty_lba == cur_lba
+            {
+                let start = cursor * block_size;
+                out[start..start + bytes.len()].copy_from_slice(bytes);
+                cursor += bytes.len() / block_size;
+                continue;
+            }
+            let next_dirty = self.dirty.first_in(cur_lba..end_lba).unwrap_or(end_lba);
+            let clean_blocks = (next_dirty - cur_lba) as usize;
+            let dst = &mut out[cursor * block_size..(cursor + clean_blocks) * block_size];
+            self.device.read_blocks(cur_lba, dst)?;
+            cursor += clean_blocks;
+        }
+        Ok(true)
+    }
+
     fn fill_window(&mut self, lba: u64, need_blocks: usize) -> IoResult<()> {
         let window_blocks = (READ_WINDOW_BYTES / self.block_size).max(1);
         let total_blocks = self.bytes_len / self.block_size as u64;
@@ -170,9 +203,6 @@ impl<D: BlockDevice> FatDisk<D> {
             .windows
             .iter()
             .any(|window| window.blocks != 0 && window.start_lba + window.blocks as u64 == lba);
-        // A sequential refill continues exactly at `lba`; any other miss reads
-        // around `lba` from its window-aligned start so the neighbouring
-        // directory entries and FAT sectors of the next lookups are resident.
         let (start, span) = if sequential {
             (lba, window_blocks)
         } else {
@@ -184,7 +214,10 @@ impl<D: BlockDevice> FatDisk<D> {
         if span == 0 || start + span as u64 <= lba {
             return Err(StorageError::InvalidInput);
         }
-        let lba = start;
+        self.load_window(start, span).map(|_| ())
+    }
+
+    fn load_window(&mut self, lba: u64, span: usize) -> IoResult<usize> {
         let victim = self
             .windows
             .iter()
@@ -192,22 +225,23 @@ impl<D: BlockDevice> FatDisk<D> {
             .min_by_key(|(_, window)| (window.blocks != 0, window.stamp))
             .map_or(0, |(index, _)| index);
         let block_size = self.block_size;
-        let window = &mut self.windows[victim];
-        window.blocks = 0;
-        window.data.resize(span * block_size, 0);
-        self.dev.lock().device.read_blocks(lba, &mut window.data)?;
-        for (&dirty_lba, dirty_block) in self.dirty.range(lba..(lba + span as u64)) {
-            let offset = (dirty_lba - lba) as usize * block_size;
-            window.data[offset..offset + block_size].copy_from_slice(dirty_block);
+        let want_bytes = span * block_size;
+        let mut buf = core::mem::take(&mut self.windows[victim].data);
+        self.windows[victim].blocks = 0;
+        buf.resize(want_bytes, 0);
+        if let Err(err) = self.read_blocks_overlay(lba, &mut buf) {
+            self.windows[victim].data = buf;
+            return Err(err);
         }
         self.tick += 1;
+        let window = &mut self.windows[victim];
+        window.data = buf;
         window.start_lba = lba;
         window.blocks = span;
         window.stamp = self.tick;
-        Ok(())
+        Ok(victim)
     }
 
-    /// Write-through: keeps every cached window byte-identical to the device.
     fn update_windows(&mut self, byte_pos: u64, bytes: &[u8]) {
         let block_size = self.block_size as u64;
         for window in &mut self.windows {
@@ -231,8 +265,210 @@ impl<D: BlockDevice> FatDisk<D> {
         }
     }
 
-    pub fn into_inner(mut self) -> D {
-        let _ = self.flush_dirty();
+    fn stage_dirty_write(&mut self, lba: u64, off: usize, bytes: &[u8]) -> IoResult<()> {
+        let block_size = self.block_size;
+        if let Some(block) = self.dirty.get_mut(lba) {
+            block[off..off + bytes.len()].copy_from_slice(bytes);
+            return Ok(());
+        }
+        let index = match self.window_index(lba) {
+            Some(index) => index,
+            None => self.load_window(lba, 1)?,
+        };
+        self.tick += 1;
+        let window = &mut self.windows[index];
+        window.stamp = self.tick;
+        let start = (lba - window.start_lba) as usize * block_size;
+        self.dirty.store(lba, &window.data[start..start + block_size]);
+        self.dirty.get_mut(lba).expect("staged block")[off..off + bytes.len()]
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_span(
+        &mut self,
+        start_pos: u64,
+        buf: &[u8],
+        direct_threshold: Option<usize>,
+    ) -> IoResult<()> {
+        let block_size = self.block_size;
+        let mut pos = start_pos;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let lba = pos / block_size as u64;
+            let off = (pos as usize) % block_size;
+            let remaining = buf.len() - done;
+            if let Some(threshold) = direct_threshold
+                && off == 0
+                && remaining >= threshold
+            {
+                let n = (remaining / block_size) * block_size;
+                let end_lba = lba + (n / block_size) as u64;
+                self.dirty.discard(lba..end_lba);
+                if let Err(error) = self.device.write_blocks(lba, &buf[done..done + n]) {
+                    self.dirty.clear();
+                    self.drop_windows();
+                    return Err(error);
+                }
+                pos += n as u64;
+                done += n;
+                continue;
+            }
+            let n = if off == 0 && remaining >= block_size {
+                let blocks = (remaining / block_size).min(self.dirty.blocks_to_boundary(lba));
+                let n = blocks * block_size;
+                self.dirty.store(lba, &buf[done..done + n]);
+                n
+            } else {
+                let n = min(block_size - off, remaining);
+                if let Err(error) = self.stage_dirty_write(lba, off, &buf[done..done + n]) {
+                    self.dirty.clear();
+                    self.drop_windows();
+                    return Err(error);
+                }
+                n
+            };
+            pos += n as u64;
+            done += n;
+            if self.dirty.resident_bytes() >= DIRTY_CACHE_BYTES {
+                self.flush_dirty()?;
+            }
+        }
+        self.update_windows(start_pos, buf);
+        Ok(())
+    }
+
+    fn flush_dirty(&mut self) -> IoResult<()> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        use storage_core::{BlockWrite, MAX_WRITE_RUNS};
+
+        let block_size = self.block_size;
+        let max_bytes = FLUSH_BATCH_BYTES.max(block_size);
+        let mut bytes = Vec::with_capacity(max_bytes);
+        while !self.dirty.is_empty() {
+            let mut runs = [(0_u64, 0_usize, 0_usize); MAX_WRITE_RUNS];
+            let mut count = 0;
+            bytes.clear();
+            for (lba, data) in self.dirty.runs(0..u64::MAX) {
+                let available = (max_bytes - bytes.len()) / block_size * block_size;
+                if available == 0 {
+                    break;
+                }
+                if count == 0 || runs[count - 1].0 + runs[count - 1].2 as u64 != lba {
+                    if count == MAX_WRITE_RUNS {
+                        break;
+                    }
+                    runs[count] = (lba, bytes.len(), 0);
+                    count += 1;
+                }
+                let n = data.len().min(available);
+                runs[count - 1].2 += n / block_size;
+                bytes.extend_from_slice(&data[..n]);
+            }
+            let mut group = [BlockWrite { lba: 0, bytes: &[] }; MAX_WRITE_RUNS];
+            for (out, &(lba, start, blocks)) in group.iter_mut().zip(&runs[..count]) {
+                *out = BlockWrite {
+                    lba,
+                    bytes: &bytes[start..start + blocks * block_size],
+                };
+            }
+            let result = self.device.write_batch(&group[..count]);
+            let completed = match result {
+                Ok(()) => count,
+                Err(error) if error.completed < count => error.completed,
+                Err(_) => 0,
+            };
+            let pop_count: usize = runs[..completed].iter().map(|&(_, _, blocks)| blocks).sum();
+            self.dirty.discard_prefix(pop_count);
+            if let Err(error) = result {
+                self.drop_windows();
+                return Err(error.error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The park strategy belongs to the embedding runtime. A Ring3 filesystem
+/// supplies a futex park/wake pair because a holder may be blocked in device
+/// IPC: contended waiters sleep until the release instead of polling, and busy
+/// spinning at a higher scheduling class would prevent the holder's progress.
+struct DeviceCell<D> {
+    inner: ParkMutex<SharedDevice<D>, FnPark>,
+    park: FnPark,
+}
+impl<D> DeviceCell<D> {
+    fn lock(&self) -> ParkGuard<'_, SharedDevice<D>, FnPark> {
+        self.inner.lock()
+    }
+    fn into_inner(self) -> SharedDevice<D> { self.inner.into_inner() }
+}
+
+static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded dirty-block writeback buffer drained on explicit `flush()` or
+/// capacity pressure in contiguous multi-block bulk batches.
+const DIRTY_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const FLUSH_BATCH_BYTES: usize = 63 * 1024;
+
+pub struct FatDisk<D: BlockDevice> {
+    dev: Arc<DeviceCell<D>>,
+    pos: u64,
+    block_size: usize,
+    bytes_len: u64,
+    writeback_no_barrier: bool,
+}
+
+impl<D: BlockDevice> FatDisk<D> {
+    pub fn new(dev: D) -> IoResult<Self> {
+        Self::new_with_park(dev, FnPark::SPIN)
+    }
+
+    pub fn new_with_park(dev: D, park: FnPark) -> IoResult<Self> {
+        let block_size = dev.logical_block_size();
+        let block_count = dev.block_count();
+        if !FAT_LOGICAL_BLOCK_SIZES.contains(&block_size) || block_count == 0 {
+            return Err(StorageError::InvalidInput);
+        }
+        let bytes_len = block_count
+            .checked_mul(block_size as u64)
+            .ok_or(StorageError::InvalidInput)?;
+        let identity = NEXT_DEVICE_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |next| next.checked_add(1)).map_err(|_| StorageError::InvalidInput)?;
+        Ok(Self {
+            dev: Arc::new(DeviceCell {
+                inner: ParkMutex::new(SharedDevice {
+                    device: dev,
+                    identity,
+                    block_size,
+                    bytes_len,
+                    maps: map_registry::MapRegistry::new(),
+                    write_maps: map_registry::MapRegistry::new(),
+                    cached_geometry: None,
+                    dir_cache: BTreeMap::new(),
+                    dir_index: BTreeMap::new(),
+                    dirty: dirty_cache::DirtyCache::new(block_size),
+                    windows: core::array::from_fn(|_| ReadWindow::empty()),
+                    tick: 0,
+                    append_cursor: None,
+                    file_pages: file_pages::FilePages::new(),
+                    scratch: vec![0_u8; block_size],
+                    clean_cache_retire: None,
+                    use_local_file_pages: true,
+                }, park),
+                park,
+            }),
+            pos: 0,
+            block_size,
+            bytes_len,
+            writeback_no_barrier: false,
+        })
+    }
+
+    pub fn into_inner(self) -> D {
+        let _ = self.dev.lock().flush_dirty();
         // The only extra device reference belongs to a FatVolume, which never
         // exposes its internal FatDisk. A standalone disk is uniquely owned.
         Arc::try_unwrap(self.dev).ok().expect("standalone FAT disk").into_inner().device
@@ -267,12 +503,13 @@ impl<D: BlockDevice> Read for FatDisk<D> {
         }
 
         let max_read = min(buf.len() as u64, disk_len - self.pos) as usize;
+        let block_size = self.block_size;
+        let mut dev = self.dev.lock();
         let mut done = 0usize;
         while done < max_read {
-            let block_size = self.block_size;
             let lba = self.pos / block_size as u64;
             let off = (self.pos as usize) % block_size;
-            if let Some(dirty_block) = self.dirty.get(&lba) {
+            if let Some(dirty_block) = dev.dirty.get(lba) {
                 let n = min(block_size - off, max_read - done);
                 buf[done..done + n].copy_from_slice(&dirty_block[off..off + n]);
                 self.pos += n as u64;
@@ -280,20 +517,20 @@ impl<D: BlockDevice> Read for FatDisk<D> {
                 continue;
             }
             let remaining = max_read - done;
-            let clean_until_lba = self
+            let clean_until_lba = dev
                 .dirty
-                .range((lba + 1)..)
-                .next()
-                .map_or(u64::MAX, |(&dirty_lba, _)| dirty_lba);
+                .first_in((lba + 1)..u64::MAX)
+                .unwrap_or(u64::MAX);
             let max_clean_bytes = usize::try_from(clean_until_lba.saturating_sub(lba))
                 .ok()
                 .and_then(|blocks| blocks.checked_mul(block_size))
                 .map_or(usize::MAX, |span| span.saturating_sub(off));
             let clean_cap = remaining.min(max_clean_bytes);
-            if let Some(index) = self.window_index(lba) {
-                self.tick += 1;
-                let window = &mut self.windows[index];
-                window.stamp = self.tick;
+            if let Some(index) = dev.window_index(lba) {
+                dev.tick += 1;
+                let stamp = dev.tick;
+                let window = &mut dev.windows[index];
+                window.stamp = stamp;
                 let start = (lba - window.start_lba) as usize * block_size + off;
                 let n = min(window.data.len() - start, clean_cap);
                 buf[done..done + n].copy_from_slice(&window.data[start..start + n]);
@@ -304,14 +541,14 @@ impl<D: BlockDevice> Read for FatDisk<D> {
             if off == 0 {
                 let direct_len = (clean_cap / block_size) * block_size;
                 if direct_len >= READ_WINDOW_BYTES {
-                    self.dev.lock().device
+                    dev.device
                         .read_blocks(lba, &mut buf[done..done + direct_len])?;
                     self.pos += direct_len as u64;
                     done += direct_len;
                     continue;
                 }
             }
-            self.fill_window(lba, (off + clean_cap).div_ceil(block_size))?;
+            dev.fill_window(lba, (off + clean_cap).div_ceil(block_size))?;
         }
 
         Ok(done)
@@ -332,118 +569,44 @@ impl<D: BlockDevice> Write for FatDisk<D> {
         // Revoke every read map that depends on the touched bytes before any
         // potentially partial mutation reaches the media.
         let max_write = min(buf.len() as u64, disk_len - self.pos) as usize;
-        self.dev.lock().maps.revoke(self.pos, self.pos + max_write as u64);
-        let max_dirty_blocks = (DIRTY_CACHE_BYTES / self.block_size).max(1);
-        let direct_threshold = READ_WINDOW_BYTES.max(self.block_size);
-        let mut done = 0usize;
-        while done < max_write {
-            let block_size = self.block_size;
-            let lba = self.pos / block_size as u64;
-            let off = (self.pos as usize) % block_size;
-            let remaining = max_write - done;
-            if off == 0 && remaining >= direct_threshold {
-                let n = (remaining / block_size) * block_size;
-                let end_lba = lba + (n / block_size) as u64;
-                let stale: Vec<u64> = self.dirty.range(lba..end_lba).map(|(&k, _)| k).collect();
-                for k in stale {
-                    self.dirty.remove(&k);
-                }
-                let write_res = self.dev.lock().device.write_blocks(lba, &buf[done..done + n]);
-                if let Err(error) = write_res {
-                    self.dirty.clear();
-                    self.drop_windows();
-                    return Err(error);
-                }
-                self.update_windows(self.pos, &buf[done..done + n]);
-                self.pos += n as u64;
-                done += n;
-                continue;
+        let direct_threshold = if self.writeback_no_barrier {
+            Some(256 * 1024)
+        } else {
+            Some(READ_WINDOW_BYTES.max(self.block_size))
+        };
+        let mut dev = self.dev.lock();
+        dev.append_cursor = None;
+        dev.write_maps.revoke_into(self.pos, self.pos + max_write as u64, None);
+        let hook = dev.clean_cache_retire;
+        let mut revoked = Vec::new();
+        dev.maps.revoke_into(
+            self.pos,
+            self.pos + max_write as u64,
+            hook.is_some().then_some(&mut revoked),
+        );
+        if let Some(hook) = hook && !revoked.is_empty() {
+            let identity = dev.identity;
+            drop(dev);
+            for (obj, generation) in revoked {
+                hook(identity, obj, generation);
             }
-            let n = min(block_size - off, remaining);
-            if let Err(error) = self.stage_dirty_write(lba, off, &buf[done..done + n]) {
-                self.dirty.clear();
-                self.drop_windows();
-                return Err(error);
-            }
-            self.update_windows(self.pos, &buf[done..done + n]);
-            self.pos += n as u64;
-            done += n;
-            if self.dirty.len() >= max_dirty_blocks {
-                self.flush_dirty()?;
-            }
+            self.dev
+                .lock()
+                .write_span(self.pos, &buf[..max_write], direct_threshold)?;
+        } else {
+            dev.write_span(self.pos, &buf[..max_write], direct_threshold)?;
         }
-        Ok(done)
+        self.pos += max_write as u64;
+        Ok(max_write)
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        self.flush_dirty()?;
-        if !self.writeback_no_barrier {
-            self.dev.lock().device.flush()?;
-        }
-        Ok(())
-    }
-}
-
-impl<D: BlockDevice> FatDisk<D> {
-    /// Buffers a single-block update into the dirty cache, fetching the base
-    /// block bytes from a cached window or the device when only part of the
-    /// block is overwritten.
-    fn stage_dirty_write(&mut self, lba: u64, off: usize, bytes: &[u8]) -> IoResult<()> {
-        let block_size = self.block_size;
-        if let Some(existing) = self.dirty.get_mut(&lba) {
-            existing[off..off + bytes.len()].copy_from_slice(bytes);
+        if self.writeback_no_barrier {
             return Ok(());
         }
-        let mut block = vec![0_u8; block_size];
-        if off != 0 || bytes.len() < block_size {
-            if let Some(index) = self.window_index(lba) {
-                let window = &self.windows[index];
-                let start = (lba - window.start_lba) as usize * block_size;
-                block.copy_from_slice(&window.data[start..start + block_size]);
-            } else {
-                self.dev.lock().device.read_blocks(lba, &mut block)?;
-            }
-        }
-        block[off..off + bytes.len()].copy_from_slice(bytes);
-        self.dirty.insert(lba, block);
-        Ok(())
-    }
-
-    /// Writes all buffered dirty blocks to the underlying block device in
-    /// sorted, contiguous multi-block batches.
-    fn flush_dirty(&mut self) -> IoResult<()> {
-        if self.dirty.is_empty() {
-            return Ok(());
-        }
-        let block_size = self.block_size;
-        let max_run_blocks = (READ_WINDOW_BYTES / block_size).max(1);
-        let mut run_bytes = Vec::new();
-        while !self.dirty.is_empty() {
-            let mut run_start = 0_u64;
-            let mut run_blocks = 0_usize;
-            run_bytes.clear();
-            for (&lba, block) in &self.dirty {
-                if run_blocks == 0 {
-                    run_start = lba;
-                } else if lba != run_start + run_blocks as u64 || run_blocks >= max_run_blocks {
-                    break;
-                }
-                run_bytes.extend_from_slice(block);
-                run_blocks += 1;
-            }
-            if run_blocks == 0 {
-                break;
-            }
-            let write_res = self.dev.lock().device.write_blocks(run_start, &run_bytes);
-            if let Err(error) = write_res {
-                self.drop_windows();
-                return Err(error);
-            }
-            for idx in 0..run_blocks {
-                self.dirty.remove(&(run_start + idx as u64));
-            }
-        }
-        Ok(())
+        let mut dev = self.dev.lock();
+        dev.flush_dirty()?;
+        dev.device.flush()
     }
 }
 
@@ -533,6 +696,26 @@ impl<D: BlockDevice> FatVolume<D> {
         self.read_only
     }
 
+    pub fn prewarm_file_pages(&self) {
+        let mut dev = self.device.lock();
+        if dev.use_local_file_pages {
+            dev.file_pages.prewarm();
+        }
+    }
+
+    pub fn configure_clean_cache(
+        &self,
+        retire_hook: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+    ) {
+        let mut dev = self.device.lock();
+        dev.clean_cache_retire = retire_hook;
+        dev.use_local_file_pages = use_local_file_pages;
+        if !use_local_file_pages {
+            dev.file_pages.observe(0);
+        }
+    }
+
     fn lock_fs(&self) -> ParkGuard<'_, FatFs<D>, FnPark> {
         self.fs.lock()
     }
@@ -562,6 +745,230 @@ impl<D: BlockDevice> FatVolume<D> {
     pub fn open_file_with_len(&mut self, path: &str) -> Result<(FatFile<'_, D>, u64), FatError> {
         let limit = self.max_dir_entries();
         Self::open_file_with_len_in(self.fs.get_mut(), limit, path)
+    }
+
+    pub(crate) fn ensure_dir_indexed(&self, dir: &InnerDir<'_, D>, cluster_key: u32) -> Result<(), FatError> {
+        if self.device.lock().dir_index.contains_key(&cluster_key) {
+            return Ok(());
+        }
+        let limit = self.max_dir_entries();
+        let max_raw_slots = limit.saturating_mul(21).max(65_536);
+        let mut index = CachedDirIndex::default();
+        let mut seen = 0usize;
+        let (free_runs, end_pos) = dir.scan_slots(max_raw_slots, |entry| {
+            check_dir_walk(seen, limit)?;
+            seen += 1;
+            if !index.oversized {
+                if index.entries.len() >= MAX_DIR_INDEX_ENTRIES_PER_DIR {
+                    index.oversized = true;
+                    index.entries.clear();
+                    index.short_aliases.clear();
+                    index.short_names.clear();
+                } else {
+                    let name = entry.file_name();
+                    let short_str = entry.short_file_name();
+                    index.insert_entry(
+                        &name,
+                        &short_str,
+                        entry.short_name_raw(),
+                        entry.dir_stream_start(),
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        if !index.oversized {
+            index.free_runs = free_runs;
+            index.end_pos = end_pos;
+        }
+        let mut dev = self.device.lock();
+        if dev.dir_index.len() >= MAX_DIR_INDEX_DIRS {
+            dev.dir_index.clear();
+        }
+        dev.dir_index.insert(cluster_key, index);
+        Ok(())
+    }
+
+    pub(crate) fn lookup_entry_in_dir<'a>(
+        &self,
+        dir: &InnerDir<'a, D>,
+        name: &str,
+    ) -> Result<
+        fatfs::DirEntry<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>,
+        FatError,
+    > {
+        if !name.is_ascii() {
+            return find_entry_case_insensitive(dir, name, self.max_dir_entries());
+        }
+        let cluster_key = dir.dir_cluster_key();
+        self.ensure_dir_indexed(dir, cluster_key)?;
+        let lower = name.to_ascii_lowercase();
+        let loc = {
+            let dev = self.device.lock();
+            match dev.dir_index.get(&cluster_key) {
+                Some(index) if !index.oversized => {
+                    if let Some(entry) = index.entries.get(&lower) {
+                        Some(Some(entry.begin_offset))
+                    } else if let Some(canon_lower) = index.short_aliases.get(&lower) {
+                        Some(index.entries.get(canon_lower).map(|e| e.begin_offset))
+                    } else {
+                        Some(None)
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(begin_opt) = loc else {
+            return find_entry_case_insensitive(dir, name, self.max_dir_entries());
+        };
+        let Some(begin_offset) = begin_opt else {
+            return Err(fatfs::Error::NotFound);
+        };
+        if let Some(entry) = dir.entry_at(begin_offset)? {
+            if entry_matches(&entry, name) {
+                return Ok(entry);
+            }
+        }
+        self.device.lock().dir_index.remove(&cluster_key);
+        find_entry_case_insensitive(dir, name, self.max_dir_entries())
+    }
+
+    pub(crate) fn create_file_in_dir<'a>(
+        &self,
+        dir: &InnerDir<'a, D>,
+        child: &str,
+    ) -> Result<(), FatError> {
+        let cluster_key = dir.dir_cluster_key();
+        if !child.is_ascii() {
+            let mut file = dir.create_file(child)?;
+            file.flush()?;
+            self.device.lock().dir_index.remove(&cluster_key);
+            return Ok(());
+        }
+        self.ensure_dir_indexed(dir, cluster_key)?;
+        let needed_slots = (child.encode_utf16().count().div_ceil(13) as u32).saturating_add(1);
+        let plan = {
+            let dev = self.device.lock();
+            match dev.dir_index.get(&cluster_key) {
+                Some(index) if !index.oversized && index.entries.len() < MAX_DIR_INDEX_ENTRIES_PER_DIR => {
+                    let sfn = dir.generate_short_name_with(child, |cand| index.short_names.contains(cand))?;
+                    let free_run_idx = index
+                        .free_runs
+                        .iter()
+                        .position(|&(_, count)| count >= needed_slots);
+                    let start_pos = match free_run_idx {
+                        Some(idx) => index.free_runs[idx].0,
+                        None => index.end_pos,
+                    };
+                    Some((sfn, free_run_idx, start_pos))
+                }
+                _ => None,
+            }
+        };
+        let Some((short_name, free_run_idx, start_pos)) = plan else {
+            let mut file = dir.create_file(child)?;
+            file.flush()?;
+            self.device.lock().dir_index.remove(&cluster_key);
+            return Ok(());
+        };
+        let entry = match dir.write_new_file_at(child, short_name, start_pos) {
+            Ok(entry) => entry,
+            Err(err) => {
+                self.device.lock().dir_index.remove(&cluster_key);
+                return Err(err);
+            }
+        };
+        let mut dev = self.device.lock();
+        if let Some(index) = dev.dir_index.get_mut(&cluster_key) {
+            match free_run_idx {
+                Some(idx) if idx < index.free_runs.len() => {
+                    let (run_off, run_count) = index.free_runs[idx];
+                    if run_count == needed_slots {
+                        index.free_runs.swap_remove(idx);
+                    } else {
+                        index.free_runs[idx] = (
+                            run_off + u64::from(needed_slots) * 32,
+                            run_count - needed_slots,
+                        );
+                    }
+                }
+                _ => {
+                    index.end_pos = entry.dir_stream_end();
+                }
+            }
+            let exact_name = entry.file_name();
+            let short_str = entry.short_file_name();
+            index.insert_entry(
+                &exact_name,
+                &short_str,
+                entry.short_name_raw(),
+                entry.dir_stream_start(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_indexed_entry(
+        &self,
+        cluster_key: u32,
+        child: &str,
+        start_offset: u64,
+        end_offset: u64,
+        short_name: [u8; 11],
+    ) {
+        let mut dev = self.device.lock();
+        let Some(index) = dev.dir_index.get_mut(&cluster_key) else {
+            return;
+        };
+        if index.oversized {
+            dev.dir_index.remove(&cluster_key);
+            return;
+        }
+        let lower = child.to_ascii_lowercase();
+        let removed_key = if index.entries.contains_key(&lower) {
+            Some(lower)
+        } else {
+            index.short_aliases.remove(&lower)
+        };
+        if let Some(canon_lower) = removed_key {
+            index.entries.remove(&canon_lower);
+            index.short_aliases.retain(|_, v| v != &canon_lower);
+        }
+        index.short_names.remove(&short_name);
+        let slots = ((end_offset.saturating_sub(start_offset)) / 32) as u32;
+        if slots > 0 {
+            if end_offset == index.end_pos {
+                index.end_pos = start_offset;
+            } else {
+                index.free_runs.push((start_offset, slots));
+            }
+        }
+    }
+
+    pub(crate) fn open_file_with_len_indexed_in<'a>(
+        &self,
+        fs: &'a FatFs<D>,
+        path: &str,
+    ) -> Result<(FatFile<'a, D>, u64), FatError> {
+        let normalized = normalize_fat_path_cow(path);
+        let (parent, child) =
+            split_parent_child(normalized.as_ref()).ok_or(fatfs::Error::InvalidInput)?;
+        let limit = self.max_dir_entries();
+        let mut dir = fs.root_dir();
+        for component in parent.split('/').filter(|c| !c.is_empty()) {
+            check_dir_walk(0, limit)?;
+            let entry = self.lookup_entry_in_dir(&dir, component)?;
+            if !entry.is_dir() {
+                return Err(fatfs::Error::InvalidInput);
+            }
+            dir = entry.to_dir();
+        }
+        let entry = self.lookup_entry_in_dir(&dir, child)?;
+        if entry.is_dir() {
+            return Err(fatfs::Error::InvalidInput);
+        }
+        let len = entry.len();
+        Ok((FatFile(entry.to_file()), len))
     }
 
     pub(crate) fn open_file_with_len_in<'a>(
@@ -601,6 +1008,7 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn create_file(&mut self, path: &str) -> Result<FatFile<'_, D>, FatError> {
+        self.device.lock().dir_index.clear();
         let normalized = normalize_fat_path_cow(path);
         self.fs
             .get_mut()
@@ -620,27 +1028,25 @@ impl<D: BlockDevice> FatVolume<D> {
         let (parent, child) =
             split_parent_child(normalized.as_ref()).ok_or(fatfs::Error::InvalidInput)?;
         let fs = self.lock_fs();
-        let dir = Self::open_dir_by_path_in(&fs, parent)?;
         let limit = self.max_dir_entries();
-        for (seen, entry_result) in dir.iter().enumerate() {
-            check_dir_walk(seen, limit)?;
-            let entry = entry_result?;
-            // Lookup is case-insensitive and accepts the 8.3 alias everywhere
-            // else (open/create), so stat must agree or a file could open but
-            // not stat.
-            if !entry_matches(&entry, child) {
-                continue;
+        let mut dir = fs.root_dir();
+        for component in parent.split('/').filter(|c| !c.is_empty()) {
+            check_dir_walk(0, limit)?;
+            let entry = self.lookup_entry_in_dir(&dir, component)?;
+            if !entry.is_dir() {
+                return Err(fatfs::Error::InvalidInput);
             }
-            return Ok(FatMetadata {
-                kind: if entry.is_dir() {
-                    FatNodeKind::Directory
-                } else {
-                    FatNodeKind::File
-                },
-                len: if entry.is_dir() { 0 } else { entry.len() },
-            });
+            dir = entry.to_dir();
         }
-        Err(fatfs::Error::NotFound)
+        let entry = self.lookup_entry_in_dir(&dir, child)?;
+        Ok(FatMetadata {
+            kind: if entry.is_dir() {
+                FatNodeKind::Directory
+            } else {
+                FatNodeKind::File
+            },
+            len: if entry.is_dir() { 0 } else { entry.len() },
+        })
     }
 
     /// Resolves `path` to the one spelling the volume stores: every component
@@ -655,7 +1061,7 @@ impl<D: BlockDevice> FatVolume<D> {
         let mut dir = fs.root_dir();
         let mut components = normalized.split('/').filter(|c| !c.is_empty()).peekable();
         while let Some(component) = components.next() {
-            let entry = find_entry_case_insensitive(&dir, component, self.max_dir_entries())?;
+            let entry = self.lookup_entry_in_dir(&dir, component)?;
             if !canonical.is_empty() {
                 canonical.push('/');
             }
@@ -701,12 +1107,14 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn create_dir(&self, path: &str) -> Result<(), FatError> {
+        self.device.lock().dir_index.clear();
         let normalized = normalize_fat_path_cow(path);
         self.lock_fs().root_dir().create_dir(normalized.as_ref())?;
         Ok(())
     }
 
     pub fn remove_file(&self, path: &str) -> Result<(), FatError> {
+        self.device.lock().dir_index.clear();
         let normalized = normalize_fat_path_cow(path);
         let fs = self.lock_fs();
         let root = fs.root_dir();
@@ -716,6 +1124,7 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn remove_dir(&self, path: &str) -> Result<(), FatError> {
+        self.device.lock().dir_index.clear();
         let normalized = normalize_fat_path_cow(path);
         let fs = self.lock_fs();
         let root = fs.root_dir();
@@ -725,6 +1134,7 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn rename(&self, src: &str, dst: &str) -> Result<(), FatError> {
+        self.device.lock().dir_index.clear();
         let src = normalize_fat_path_cow(src);
         let dst = normalize_fat_path_cow(dst);
         let (dst_parent, dst_name) =
@@ -741,7 +1151,7 @@ impl<D: BlockDevice> FatVolume<D> {
 
     pub fn read_file_to_vec(&self, path: &str) -> Result<Vec<u8>, FatError> {
         let fs = self.lock_fs();
-        let (mut file, len) = Self::open_file_with_len_in(&fs, self.max_dir_entries(), path)?;
+        let (mut file, len) = self.open_file_with_len_indexed_in(&fs, path)?;
         // The directory-entry size is untrusted (up to 4 GiB); a file cannot
         // exceed the device, so refuse before allocating.
         if len > self.device_bytes {
@@ -771,7 +1181,7 @@ impl<D: BlockDevice> FatVolume<D> {
         let fs = self.lock_fs();
         // Bounded walk: fatfs's own path lookup follows a cyclic directory
         // cluster chain forever when the name is absent.
-        let (mut file, _) = Self::open_file_with_len_in(&fs, self.max_dir_entries(), path)?;
+        let (mut file, _) = self.open_file_with_len_indexed_in(&fs, path)?;
         let mut done = 0usize;
         while done < dest.len() {
             let chunk_len = (dest.len() - done).min(FILE_READ_CHUNK_CAP);
@@ -791,7 +1201,7 @@ impl<D: BlockDevice> FatVolume<D> {
         dest: &mut [u8],
     ) -> Result<usize, FatError> {
         let fs = self.lock_fs();
-        let (mut file, _) = Self::open_file_with_len_in(&fs, self.max_dir_entries(), path)?;
+        let (mut file, _) = self.open_file_with_len_indexed_in(&fs, path)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut done = 0usize;
         while done < dest.len() {
@@ -808,9 +1218,11 @@ impl<D: BlockDevice> FatVolume<D> {
     pub fn unmount(self) -> Result<(), FatError> {
         let device = self.device.clone();
         self.fs.into_inner().unmount()?;
-        // The disk runs without per-operation barriers, so unmount is the
-        // last point that can make the final metadata flush durable.
-        device.lock().device.flush().map_err(fatfs::Error::Io)
+        // The disk runs without per-operation barriers, so unmount flushes any
+        // buffered dirty blocks and issues the final device barrier.
+        let mut dev = device.lock();
+        dev.flush_dirty().map_err(fatfs::Error::Io)?;
+        dev.device.flush().map_err(fatfs::Error::Io)
     }
 
     fn open_dir_by_path_in<'a>(
@@ -1040,6 +1452,58 @@ mod tests {
     }
 
     #[test]
+    fn fat_flush_groups_disjoint_runs_in_order_and_retires_only_confirmed_sectors() {
+        use storage_core::{BlockWrite, WriteBatchError};
+
+        struct Recorder(Vec<Vec<(u64, usize)>>);
+        impl BlockDevice for Recorder {
+            fn logical_block_size(&self) -> usize { 512 }
+            fn block_count(&self) -> u64 { 24 }
+            fn read_blocks(&mut self, _: u64, _: &mut [u8]) -> IoResult<()> { unreachable!() }
+            fn write_blocks(&mut self, _: u64, _: &[u8]) -> IoResult<()> { unreachable!() }
+            fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+                self.0.push(group.iter().map(|run| (run.lba, run.bytes.len())).collect());
+                if self.0.len() == 1 {
+                    return Err(WriteBatchError { completed: 1, error: StorageError::DeviceFault });
+                }
+                Ok(())
+            }
+        }
+        let mut disk = FatDisk::new(Recorder(Vec::new())).unwrap();
+        for (sector, blocks) in [(12, 1), (2, 2), (8, 1)] {
+            disk.seek(SeekFrom::Start(sector * 512)).unwrap();
+            disk.write(&alloc::vec![0x55; blocks * 512]).unwrap();
+        }
+        assert_eq!(disk.flush(), Err(StorageError::DeviceFault));
+        assert_eq!(disk.dev.lock().dirty.runs(0..u64::MAX).map(|(lba, _)| lba).collect::<Vec<_>>(), [8, 12]);
+        disk.flush().unwrap();
+        assert_eq!(disk.into_inner().0, [alloc::vec![(2, 1024), (8, 512), (12, 512)],
+            alloc::vec![(8, 512), (12, 512)]]);
+    }
+
+    #[test]
+    fn partial_writes_reuse_one_exact_sector_after_each_flush() {
+        let inner = MemBlockDevice::new_zeroed(512, 512);
+        let mut disk = FatDisk::new(CountingBlockDevice { inner, reads: 0 }).unwrap();
+        for (offset, data) in [(515, &b"first"[..]), (525, &b"second"[..])] {
+            disk.seek(SeekFrom::Start(offset)).unwrap();
+            assert_eq!(disk.write(data).unwrap(), data.len());
+            disk.flush().unwrap();
+        }
+        {
+            let dev = disk.dev.lock();
+            let window = &dev.windows[dev.window_index(1).unwrap()];
+            assert_eq!(window.blocks, 1);
+            assert_eq!(dev.device.reads, 1);
+        }
+        let mut block = [0; 512];
+        disk.into_inner().inner.read_blocks(1, &mut block).unwrap();
+        assert_eq!(&block[3..8], b"first");
+        assert_eq!(&block[13..19], b"second");
+        assert_eq!(block[12], 0);
+    }
+
+    #[test]
     fn fat_disk_reuses_one_block_for_small_reads_and_keeps_writes_coherent() {
         let mut inner = MemBlockDevice::new_zeroed(512, 8);
         let initial = (0..512)
@@ -1180,7 +1644,7 @@ mod tests {
         let disk = format_disk(512, 4096, 0x0BAD_C0DE);
         let volume = FatVolume::new(disk).expect("open FAT volume");
         volume.create_dir("d").expect("create dir");
-        volume.lock_fs().flush_disk().expect("flush");
+        volume.device.lock().flush_dirty().expect("flush");
         let mut bytes = volume.device.lock().device.as_bytes().to_vec();
         drop(volume);
         let reserved = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;

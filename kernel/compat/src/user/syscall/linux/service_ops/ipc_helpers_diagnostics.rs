@@ -34,6 +34,18 @@ pub(super) fn log_slow_service_call(
     status_or_len: i64,
     detail: Option<&str>,
 ) {
+    log_slow_service_call_lazy(service, op, elapsed_ms, pid, tid, status_or_len, || detail);
+}
+
+pub(super) fn log_slow_service_call_lazy<T: AsRef<str>>(
+    service: &str,
+    op: u16,
+    elapsed_ms: u64,
+    pid: u64,
+    tid: u64,
+    status_or_len: i64,
+    detail: impl FnOnce() -> Option<T>,
+) {
     let sample_index = SERVICE_CALL_SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed);
     if sample_index >= EARLY_SERVICE_CALL_SAMPLES && elapsed_ms < SLOW_SERVICE_CALL_THRESHOLD_MS {
         return;
@@ -49,7 +61,7 @@ pub(super) fn log_slow_service_call(
         pid,
         tid,
         status_or_len,
-        detail,
+        detail().as_ref().map(AsRef::as_ref),
     );
 }
 

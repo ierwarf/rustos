@@ -27,6 +27,7 @@ source	kmem_charge	mm	0	kani	kernel/mm/src/memory/kmem_charge.rs	hierarchical ke
 source	bulk_plan	root	3	kani,loom,shuttle	services/vfsd/src/bulk_plan.rs	vfsd parallel read lane sizing and chunk claim cursor
 source	locks	root	3	kani	services/vfsd/src/locks.rs	vfsd POSIX/OFD/flock record lock table
 source	transport_lifecycle	root	0	kani,loom,shuttle	kernel/io-manager/src/transport_lifecycle.rs	cross-domain transport claim/revoke epoch word
+source	remote_vfs_ref_count	root	0	loom,shuttle	kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/ref_count.rs	remote VFS pin count and final retirement
 rule	charge	pub const CHARGE_GROUPS: usize = 64;	pub const CHARGE_GROUPS: usize = 4;
 rule	storage_gate	pub const SPINS_BEFORE_PARK: u32 = 4_096;	pub const SPINS_BEFORE_PARK: u32 = 2;
 # mirror <id> <file> <text>: text the crate copies by hand (a constant or a
@@ -55,6 +56,7 @@ proof	gate-mutex	loom+shuttle	storage_gate	storage_gate_is_a_mutex_without_lost_
 proof	slot-last-claimant	loom+shuttle	slot_pool	slot_pool_hands_the_last_slot_to_exactly_one_claimant	two racing claimants of the last slot: exactly one wins
 proof	slot-publication	loom+shuttle	slot_pool	slot_pool_never_shares_a_slot_and_publishes_the_previous_holders_stores	a slot is never shared and the previous holder's stores are visible to the next
 proof	class-limit-race	loom+shuttle	class_limit	class_limit_admits_one_at_a_time_and_counts_every_refusal	a limit-1 class admits one execution at a time; admitted plus refused equals attempts
+proof	remote-vfs-final-drop	loom+shuttle	remote_vfs_ref_count	remote_vfs_fast_unpin_leaves_a_single_final_retirement	racing guard drops never retire the ID; the locked final release sees all holders' writes
 proof	snapshot-handoff	loom+shuttle	snapshot_signal	snapshot_handoff_never_strands_a_published_job	a published job is never slept on, its payload is visible to the worker, the slot is reusable
 proof	endpoint-claim-leak	loom+shuttle	endpoint_priority	two_senders_and_a_re_registering_receiver_never_leak_a_claim	no interleaving of two senders and a re-registering receiver leaves a claim behind
 proof	endpoint-claim-token	loom+shuttle	endpoint_priority	token_addressed_settles_never_leak_a_claim_either	token-addressed settles never leave a claim behind

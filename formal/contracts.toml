@@ -2848,6 +2848,26 @@ models = [
 ]
 
 [[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/clean_cache_ops.rs"
+models = [
+    "service-call-authority/ServiceCallAuthority",
+    "vfs-open-description-recovery/VfsOpenDescriptionRecovery",
+]
+
+[[source_mappings]]
+path = "kernel/compat/src/vfs_clean_cache.rs"
+models = [
+    "physical-frame-lifecycle/PhysicalFrameLifecycle",
+    "vfs-open-description-recovery/VfsOpenDescriptionRecovery",
+]
+
+[[source_mappings]]
+path = "services/vfsd/src/clean_cache.rs"
+models = [
+    "vfs-open-description-recovery/VfsOpenDescriptionRecovery",
+]
+
+[[source_mappings]]
 path = "kernel/compat/src/user/syscall/linux/library_map_probe_ops.rs"
 models = [
     "commercial-service-envelope/CommercialServiceEnvelope",

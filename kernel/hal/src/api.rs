@@ -56,7 +56,7 @@ pub mod arch {
     }
 
     pub mod timer {
-        pub use crate::arch::timer::{QUANTUM_NANOS, arm_next_edge, init_current_cpu};
+        pub use crate::arch::timer::{QUANTUM_NANOS, arm_next_edge, init_current_cpu, request_local_device_wake_edge};
     }
 }
 

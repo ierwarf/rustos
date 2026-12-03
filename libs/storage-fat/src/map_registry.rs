@@ -28,7 +28,7 @@ use storage_core::file_io::RangeError;
 /// Half-open device byte range `[start, end)`.
 pub(crate) type Span = (u64, u64);
 
-pub(crate) const MAX_REGISTERED_MAPS: usize = 128;
+pub(crate) const MAX_REGISTERED_MAPS: usize = 1024;
 pub(crate) const MAX_REGISTERED_BYTES: usize = 16 * 1024 * 1024;
 
 struct Entry {
@@ -71,15 +71,28 @@ impl MapRegistry {
     }
 
     /// Revokes every registration whose dependencies intersect `[start, end)`.
+    #[cfg(test)]
     pub(crate) fn revoke(&mut self, start: u64, end: u64) {
+        self.revoke_into(start, end, None);
+    }
+
+    pub(crate) fn revoke_into(
+        &mut self,
+        start: u64,
+        end: u64,
+        mut out: Option<&mut Vec<(u64, u64)>>,
+    ) {
         if self.entries.is_empty() || start >= end {
             return;
         }
         let mut freed = 0;
-        self.entries.retain(|_, entry| {
+        self.entries.retain(|&object, entry| {
             let hit = overlaps(&entry.deps, start, end);
             if hit {
                 freed += entry.deps.len() * core::mem::size_of::<Span>();
+                if let Some(ref mut revoked) = out {
+                    revoked.push((object, entry.generation));
+                }
             }
             !hit
         });
@@ -93,8 +106,16 @@ impl MapRegistry {
         self.entries.get(&object).map_or(self.next_generation, |entry| entry.generation)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn is_current(&self, object: u64, generation: u64) -> bool {
         self.entries.get(&object).is_some_and(|entry| entry.generation == generation)
+    }
+
+    pub(crate) fn remove_object(&mut self, object: u64) -> Option<u64> {
+        self.remove(object).map(|(_, generation)| generation)
     }
 
     /// Registers `deps` (normalized) for `object` under `generation`, which
@@ -102,12 +123,27 @@ impl MapRegistry {
     /// with different dependencies means the media changed behind the
     /// registry; it is dropped and the plan reports `Stale` so the caller
     /// replans under a fresh generation.
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, object: u64, generation: u64, deps: Vec<Span>) -> Result<(), RangeError> {
+        self.admit_into(object, generation, deps, None)
+    }
+
+    pub(crate) fn admit_into(
+        &mut self,
+        object: u64,
+        generation: u64,
+        deps: Vec<Span>,
+        mut evicted: Option<&mut Vec<(u64, u64)>>,
+    ) -> Result<(), RangeError> {
         if let Some(entry) = self.entries.get(&object) {
             if entry.generation == generation && entry.deps == deps {
                 return Ok(());
             }
-            self.remove(object);
+            if let Some(removed) = self.remove(object)
+                && let Some(ref mut out) = evicted
+            {
+                out.push(removed);
+            }
             return Err(RangeError::Stale);
         }
         if generation != self.next_generation {
@@ -121,7 +157,13 @@ impl MapRegistry {
         while self.entries.len() >= MAX_REGISTERED_MAPS || self.bytes + cost > MAX_REGISTERED_BYTES {
             let oldest = self.entries.iter().min_by_key(|(_, entry)| entry.generation).map(|(object, _)| *object);
             match oldest {
-                Some(object) => self.remove(object),
+                Some(object) => {
+                    if let Some(removed) = self.remove(object)
+                        && let Some(ref mut out) = evicted
+                    {
+                        out.push(removed);
+                    }
+                }
                 None => break,
             }
         }
@@ -131,9 +173,12 @@ impl MapRegistry {
         Ok(())
     }
 
-    fn remove(&mut self, object: u64) {
+    fn remove(&mut self, object: u64) -> Option<(u64, u64)> {
         if let Some(entry) = self.entries.remove(&object) {
             self.bytes -= entry.deps.len() * core::mem::size_of::<Span>();
+            Some((object, entry.generation))
+        } else {
+            None
         }
     }
 }

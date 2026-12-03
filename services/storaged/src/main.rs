@@ -16,6 +16,7 @@ use rustos_user_abi::syscall::{
     CommercialMaxProtocolHeader, CommercialMaxProtocolRequest, CommercialMaxProtocolResponse,
     DvmBlockInfoWire,
     StorageBlockDescriptorWire, StoragedBulkReadResponse, StoragedBulkWriteRequest,
+    StoragedBulkWriteResponse, STORAGED_BULK_WRITE_REQUEST_HEADER_BYTES,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_MAX_DESCRIPTORS,
     COMMERCIAL_MAX_PROTOCOL_STORAGED, COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA,
     COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH,
@@ -175,6 +176,10 @@ fn supervise_dvm_block_readiness() {
             Ok(info) => {
                 let generation = info.generation;
                 if generation != proven_generation {
+                    if let Err(errno) = block::cache_proof(generation, true, false) {
+                        back_off_readiness_error(errno, &mut retry);
+                        continue;
+                    }
                     if let Ok(mut slot) = PROVEN_BLOCK_INFO.write() {
                         *slot = Some(info);
                     }
@@ -214,6 +219,10 @@ fn back_off_readiness_error(errno: i32, retry: &mut rustos_svc_runtime::retry_ba
 }
 
 fn invalidate_dvm_readiness(published: &AtomicU64, proven_generation: &mut u64) {
+    #[cfg(not(test))]
+    if block::cache_proof(*proven_generation, false, false).is_err() {
+        std::process::exit(125);
+    }
     published.store(0, Ordering::Release);
     PROVEN_BLOCK_INFO_SEQ.fetch_add(1, Ordering::Release);
     if let Ok(mut slot) = PROVEN_BLOCK_INFO.write() {
@@ -468,25 +477,11 @@ fn reply_bulk_write_error(
     header: rustos_user_abi::syscall::CommercialMaxProtocolHeader,
     status: i32,
 ) {
-    let mut response = CommercialMaxProtocolResponse {
+    send_bulk_write_reply(reply_cap, StoragedBulkWriteResponse {
         header,
         status,
-        ..CommercialMaxProtocolResponse::default()
-    };
-    response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
-    let reply = syscall3(
-        SYS_RUSTOS_IPC_REPLY,
-        reply_cap,
-        (&response as *const CommercialMaxProtocolResponse) as u64,
-        size_of::<CommercialMaxProtocolResponse>() as u64,
-    );
-    if reply < 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "storaged: bulk write reply failed errno={}",
-            -reply
-        );
-    }
+        ..StoragedBulkWriteResponse::default()
+    });
 }
 
 fn reply_bulk_write_request(
@@ -495,12 +490,11 @@ fn reply_bulk_write_request(
     received: usize,
     cached_info: &mut Option<(u64, block::BlockInfo)>,
 ) {
-    let mut response = CommercialMaxProtocolResponse {
+    let mut response = StoragedBulkWriteResponse {
         header: request.header,
-        ..CommercialMaxProtocolResponse::default()
+        ..StoragedBulkWriteResponse::default()
     };
-    response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
-    response.status = if !request.has_valid_shape() {
+    response.status = if received < STORAGED_BULK_WRITE_REQUEST_HEADER_BYTES || !request.has_valid_shape() {
         libc::EINVAL
     } else {
         match dvm_e2e_ready_cached(cached_info).and_then(|info| {
@@ -510,18 +504,22 @@ fn reply_bulk_write_request(
             let payload = request.payload_of_request(received).ok_or(libc::EINVAL)?;
             // A write is never started for a requester that stopped waiting.
             reject_if_late(request.end_ns)?;
-            let fua = u64::from(request.flags) & COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA != 0;
-            block::write_with_info(
-                info,
-                request.generation,
-                request.lba,
-                request.block_count,
-                payload,
-                fua,
-            )?;
             response.value0 = request.generation;
-            response.value1 = request.payload_len as u64;
-            Ok(())
+            if request.flags == rustos_user_abi::syscall::storage_write_batch::FLAG {
+                write_ordered_group_pipelined(request, info, payload, &mut response.value1)
+            } else {
+                let fua = u64::from(request.flags) & COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA != 0;
+                block::write_with_info(
+                    info,
+                    request.generation,
+                    request.lba,
+                    request.block_count,
+                    payload,
+                    fua,
+                )?;
+                response.value1 = request.payload_len as u64;
+                Ok(())
+            }
         }) {
             Ok(()) => {
                 note_dvm_request_ready();
@@ -533,11 +531,16 @@ fn reply_bulk_write_request(
             }
         }
     };
+    send_bulk_write_reply(reply_cap, response);
+}
+
+fn send_bulk_write_reply(reply_cap: u64, mut response: StoragedBulkWriteResponse) {
+    response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
     let reply = syscall3(
         SYS_RUSTOS_IPC_REPLY,
         reply_cap,
-        (&response as *const CommercialMaxProtocolResponse) as u64,
-        size_of::<CommercialMaxProtocolResponse>() as u64,
+        (&response as *const StoragedBulkWriteResponse) as u64,
+        size_of::<StoragedBulkWriteResponse>() as u64,
     );
     if reply < 0 {
         let _ = writeln!(
@@ -546,6 +549,62 @@ fn reply_bulk_write_request(
             -reply
         );
     }
+}
+
+fn parse_ordered_group<'a>(
+    request: &StoragedBulkWriteRequest,
+    info: block::BlockInfo,
+    payload: &'a [u8],
+) -> Result<impl Iterator<Item = rustos_user_abi::syscall::storage_write_batch::Run<'a>>, i32> {
+    if info.flags & rustos_user_abi::syscall::BLOCK_BROKER_INFO_FLAG_READ_ONLY != 0 {
+        return Err(libc::EROFS);
+    }
+    let sectors_per_block = u64::from(info.logical_block_size / 512);
+    if sectors_per_block == 0 || !info.capacity_sectors.is_multiple_of(sectors_per_block) {
+        return Err(libc::EINVAL);
+    }
+    rustos_user_abi::syscall::storage_write_batch::parse(
+        payload,
+        request.block_count,
+        info.logical_block_size as usize,
+        info.capacity_sectors / sectors_per_block,
+    )
+    .ok_or(libc::EINVAL)
+}
+
+fn write_ordered_group_pipelined(
+    request: &StoragedBulkWriteRequest,
+    info: block::BlockInfo,
+    payload: &[u8],
+    completed: &mut u64,
+) -> Result<(), i32> {
+    use rustos_user_abi::syscall::storage_write_batch::{self, Run};
+    let parsed = parse_ordered_group(request, info, payload)?;
+    let mut runs = [Run { lba: 0, blocks: 0, bytes: &[] }; storage_write_batch::MAX_RUNS];
+    let mut count = 0;
+    for run in parsed {
+        runs[count] = run;
+        count += 1;
+    }
+    block::write_group_pipelined(info, request.generation, &runs[..count], completed, || {
+        reject_if_late(request.end_ns).is_err()
+    })
+}
+
+fn write_ordered_group(
+    request: &StoragedBulkWriteRequest,
+    info: block::BlockInfo,
+    payload: &[u8],
+    completed: &mut u64,
+    mut write: impl FnMut(rustos_user_abi::syscall::storage_write_batch::Run<'_>) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let runs = parse_ordered_group(request, info, payload)?;
+    for run in runs {
+        reject_if_late(request.end_ns)?;
+        write(run)?;
+        *completed += 1;
+    }
+    Ok(())
 }
 
 fn reply_commercial_error(reply_cap: u64, request: &CommercialMaxProtocolRequest, status: i32) {
@@ -790,8 +849,25 @@ fn dispatch_commercial(
         }
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO => {
             reject_if_late(request.arg3)?;
+            if request.arg0 != 0 {
+                // Cache revalidation is not a mount lookup. A proof cached
+                // by a receive thread cannot authorize a hit after transport
+                // withdrawal or quarantine, even before the watcher reacts.
+                let proof_seq = PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire);
+                check_cache_read_proof(request, info, block::info)?;
+                if proof_seq == 0
+                    || DVM_E2E_READY_GENERATION.load(Ordering::Acquire) != info.generation
+                    || PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire) != proof_seq
+                {
+                    return Err(libc::EAGAIN);
+                }
+                reject_if_late(request.arg3)?;
+                // Same-generation reproof must not revive the old clean cache.
+                response.value1 = proof_seq;
+            } else {
+                response.value1 = info.capacity_sectors;
+            }
             response.value0 = info.generation;
-            response.value1 = info.capacity_sectors;
             let wire = DvmBlockInfoWire {
                 generation: info.generation,
                 capacity_sectors: info.capacity_sectors,
@@ -843,6 +919,18 @@ fn dispatch_commercial(
         }
         _ => Err(libc::EINVAL),
     }
+}
+
+fn check_cache_read_proof(
+    request: &CommercialMaxProtocolRequest,
+    proven: block::BlockInfo,
+    live: impl FnOnce() -> Result<block::BlockInfo, i32>,
+) -> Result<(), i32> {
+    require_request_generation(request, proven)?;
+    if live()? != proven {
+        return Err(libc::EAGAIN);
+    }
+    Ok(())
 }
 
 fn require_request_generation(
@@ -904,11 +992,11 @@ fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result
         {
             Ok(())
         }
-        // `arg3` is the requester's end instant on INFO, FLUSH and the bulk read.
+        // INFO arg0=0 discovers a mount; nonzero revalidates that exact
+        // live generation. arg3 is the requester's existing deadline.
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO
             if request.path_len == 0
                 && request.payload_len == 0
-                && request.arg0 == 0
                 && request.arg1 == 0
                 && request.arg2 == 0 =>
         {
@@ -1050,6 +1138,8 @@ mod tests {
 
         let mut info = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO);
         info.arg0 = 1;
+        assert_eq!(validate_commercial_request(&info), Ok(()));
+        info.arg1 = 1;
         assert_eq!(validate_commercial_request(&info), Err(libc::EINVAL));
 
         let mut bulk = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
@@ -1059,6 +1149,55 @@ mod tests {
         assert_eq!(validate_commercial_request(&bulk), Ok(()));
         bulk.payload_len = 1;
         assert_eq!(validate_commercial_request(&bulk), Err(libc::EINVAL));
+    }
+
+    #[test]
+    fn read_cache_proof_requires_current_unquarantined_geometry() {
+        let mut guard = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO);
+        guard.arg0 = 7;
+        let info = block::BlockInfo {
+            generation: 7, capacity_sectors: 1024, logical_block_size: 512,
+            physical_block_size: 512, features: 0, flags: 0,
+        };
+        assert_eq!(check_cache_read_proof(&guard, info, || Ok(info)), Ok(()));
+        assert_eq!(check_cache_read_proof(&guard, info, || Err(libc::EIO)), Err(libc::EIO));
+        assert_eq!(check_cache_read_proof(&guard, info, || Ok(block::BlockInfo { generation: 8, ..info })), Err(libc::EAGAIN));
+        assert_eq!(check_cache_read_proof(&guard, info, || Ok(block::BlockInfo { capacity_sectors: 512, ..info })), Err(libc::EAGAIN));
+        guard.arg0 = 8;
+        assert_eq!(check_cache_read_proof(&guard, info, || panic!("stale guard must not query live state")), Err(libc::EAGAIN));
+    }
+
+    #[test]
+    fn grouped_write_validates_the_whole_plan_and_confirms_only_the_prefix() {
+        use rustos_user_abi::syscall::storage_write_batch;
+        let mut request = StoragedBulkWriteRequest::default();
+        request.generation = 8;
+        request.block_count = 3;
+        request.flags = storage_write_batch::FLAG;
+        let mut data = Vec::new();
+        for lba in [2, 4, 6] {
+            data.extend_from_slice(&storage_write_batch::header(lba, 1));
+            data.extend_from_slice(&[lba as u8; 512]);
+        }
+        request.payload_len = data.len() as u32;
+        assert!(request.has_valid_shape());
+        let info = block::BlockInfo {
+            generation: 8, capacity_sectors: 8, logical_block_size: 512,
+            physical_block_size: 512, features: 0, flags: 0,
+        };
+        let mut completed = 0;
+        let mut touched = Vec::new();
+        assert_eq!(write_ordered_group(&request, info, &data, &mut completed, |run| {
+            touched.push(run.lba);
+            if run.lba == 4 { Err(libc::EIO) } else { Ok(()) }
+        }), Err(libc::EIO));
+        assert_eq!(completed, 1);
+        assert_eq!(touched, [2, 4]);
+        let mut rejected = 0;
+        assert_eq!(write_ordered_group(&request, info, &data[..data.len() - 1], &mut rejected, |_| {
+            panic!("a malformed third run must refuse before the first write")
+        }), Err(libc::EINVAL));
+        assert_eq!(rejected, 0);
     }
 
     #[test]

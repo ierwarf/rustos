@@ -6,6 +6,366 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## `wb17`: storage IRQ wake latency and DVM WC copy (2026-12-03)
+
+- No alternating A/B boots. Joined three-boot phase counters by FLUSH request
+  ID and matched 2 MiB / 467 random write requests through FAT, storaged and
+  the DVM. FAT packing/retirement was 0.42–0.46 ms and `pwrite` 0.94–1.16 ms;
+  after bounding the relay work, 107/107 measured parks saw an IRQ, with
+  13.13–20.77 ms per flush from last IRQ to resume.
+- `kernel-hal` / `kernel-ps` / DVM block IRQ now bring the existing local
+  clockevent forward only for an already pending local scheduler request
+  after waking a waiter. No scheduling policy, raw-lock gate, normal quantum,
+  or remote notification change. Instrumented IRQ-to-resume fell to
+  0.61–1.96 ms and app random fsync to 12.98–17.11 ms. The clockevent model
+  covers an earlier device-wake edge without resetting the quantum.
+- Linux DVM block relay uses fenced SSE4.1 WC streaming loads when aligned and
+  supported, falling back to exact `memcpy`. Sequential DVM copy reduced
+  from 13.68–14.90 ms to 0.85–1.26 ms. A bounded producer recheck eliminates
+  stale snapshot ACKs (random ACKs 41–65 to 33–34) while keeping the final
+  ACK, watchdog deadlines, publication ownership, and media barrier.
+- Raw evidence and matching checks: `build/read-path/wb17-probe/` and
+  [measurement contract](performance/file-read-path.md#wb17-writeback-wait-attribution-and-fixes).
+  Temporary kernel, service, app and DVM probes are removed from production.
+- Clean `wb17` three-boot medians: sequential write+sync 138.11 MiB/s
+  (`wb16` 66.03, recorded Linux 78.92); random write+sync 26,627 IOPS
+  (`wb16` 14,536, `wb11` 28,220, Linux 51,157). First/repeat read and random
+  read p99 regress vs `wb16`. Cached-read tails and small-file copy still
+  need their own attribution, not conjecture from aggregate timing.
+- Passed native relay selftest and signed DVM verification, host tests for
+  `kernel-hal`, `kernel-ps`, `kernel-io-manager` and `kernel-compat`, signed
+  `cargo xtask check`/`build`, three verified uninstrumented boots,
+  two-vCPU storage smoke, GUI recovery-all and Chrome smoke. TLC for
+  `PerCpuClockeventLifecycle` passed (3271 generated, 1636 distinct, depth
+  35); regenerated the contract witness index and passed static conformance
+  (1588 checks), docs, and diff checks. See `build/read-path/wb17-checks/`.
+  Full PR/nightly seal and loaded-host latency were not qualified.
+
+## `diskbench` short control replies, indexed checkpoints and dirty windows (2026-12-03)
+
+- Kept the `wb10`–`wb11` user-copy extable, FAT32 contiguous allocation,
+  proof-publication, pin-batch and cache fixes. The Antigravity session
+  `724ec4ba-d45f-4a83-b863-1e9e929974fa` confirms `wb11` used the same
+  `build/disk-bench-suite/seed/disk.img` as these runs. No `Cargo.toml` changes.
+- `wb12`: exact short checkpoint frames between `vfsd` and `rootd` (legacy
+  commercial frames still supported); copy large-write suffixes into
+  uninitialized spare capacity and publish only a fully copied suffix.
+  Corrected the output probe once and then removed all temporary probes/log
+  dirs. See [performance notes](performance/file-read-path.md) for the timing.
+- `wb13`: replaced per-sector tree entries with 4 KiB dirty windows and exact
+  sector validity in `storage-fat`; send a 64-byte storaged write ACK;
+  preserve confirmed write prefix and quarantine unknown outcomes. Rootd
+  tracks only affected checkpoint descendants, vfsd no longer mirrors
+  durable revision/operation in separate trees, and clean hits check the live
+  DVM epoch without constructing a geometry reply.
+- `wb14`: kernel↔vfsd exact control replies, lazy diagnostic formatting and
+  a preallocated operation index for the kernel checkpoint journal. `wb15`
+  additionally removes the global registry lock and allocation from nonfinal
+  remote-VFS guard drops; final close remains serialized. The Loom and
+  Shuttle test checks the unique final release and publication by prior
+  holders. No journal batching: the existing per-record commit point and
+  partial-prefix replay behavior are unchanged.
+- `wb16`: compat parses a common reply header and reuses the received IPC
+  allocation instead of expanding a short control reply into a zero-filled
+  fixed wire struct. It rejects lengths before exposing payload bytes. The
+  remote-VFS counter uses checked RMWs on locked paths and retains the
+  nonfinal CAS/locked-final split.
+- Evidence directories: `build/read-path/wb15-checks/` and
+  `build/read-path/wb16-checks/`. The workload and seed were unchanged;
+  `linux-wb15-{1,2,3}` is a new Linux control interleaved with `wb15`.
+  `wb15` reached 78.83 MiB/s sequential write+sync vs that control at
+  78.92 MiB/s. `wb14` reached 71.19 MiB/s vs the older Linux 71.28 MiB/s.
+  Final `wb16` medians vs this Linux control: repeat read 9874.42/10503.82
+  MiB/s; seq write+sync 66.03/78.92 MiB/s; random read 360942/1071641 IOPS;
+  random write 561112/589473 IOPS; random write+sync 14536/51157 IOPS;
+  small-file copy 987/10414 files/s. All three `wb16` boots verified data
+  and mmap coherence, but the requested performance target is not met.
+  Random read and random write+sync regressed against `wb11`; do not treat
+  the one `wb15` sequential parity cohort as a repeatable parity claim.
+- On `wb15`, passed the signed check/build, requested host crate tests
+  (fatfs 31, rootd 200), both refcount proofs, 3 RustOS and 3 Linux boots,
+  all three requested smoke scenarios, docs, contract registry, static
+  source conformance, and whitespace checks. `wb16` re-passed the changed
+  compat crate tests (611), Loom/Shuttle, signed check/build, three KVM
+  benchmark boots, storage-only, GUI/all-recovery and Chrome smoke, docs,
+  contract registry, static source conformance (1587 checks), and diff check.
+  The pre-existing modified recovery model also passed TLC (`generated=547
+  distinct=214 depth=15`). Full PR/nightly formal seals were not run.
+
+## Ring 0 dirty cache, pipelined storaged writes, O(1) FAT dir index, and combined rootd open/close (2026-12-03)
+
+- **Ring 0 clean+dirty unified page cache & `dvm_generation` proof fix (`wb6`):**
+  - Fixed `vfsd` passing `MapRegistry` `id.generation` instead of `dvm_generation` in `RustosVfsCleanCacheArgs` (`libs/rustos-user-abi`, `kernel/compat`, `services/vfsd`), which caused `verify_live_clean_cache` `ESTALE` on non-first files.
+  - Added `SlotState::Dirty` (`MAX_DIRTY_PAGES = 2048` = 8 MiB, `try_write_range`, `OP_DRAIN_DIRTY`/`OP_ACK_DIRTY`, epoch migration across `vfsd` restarts) in `kernel/compat/src/vfs_clean_cache.rs` + `vfs_socket.rs`, wired `drain_dirty` / `write_mapped_at_drained` in `services/vfsd/src/state_storage.rs` & `libs/storage-fat/src/read_map.rs`, raised `storage_write_batch::MAX_RUNS` to 32, and hoisted `update_windows` per write in `libs/storage-fat/src/lib.rs`.
+- **Pipelined DVM block writes in `storaged` (`wb7`):**
+  - Added `write_group_pipelined` in `services/storaged/src/block.rs` & `write_ordered_group_pipelined` in `services/storaged/src/main.rs` (submitting up to 32 disjoint batch runs concurrently with `DVM_WAIT_TICKET_SET`, handling `EAGAIN` ring backpressure, and quarantining uncertain failures).
+- **FAT directory indexing & `rootd` combined open/close IPCs (`wb8`–`wb9`):**
+  - Added `dir_cluster_key`, `entry_at`, `scan_slots`, `generate_short_name_with`, and `write_new_file_at` in `vendor/rust-fatfs/src/{dir.rs,dir_entry.rs}`, and cached `dir_index` (`CachedDirIndex`) across `libs/storage-fat/src/{lib.rs,fs_volume.rs,read_map.rs}` so lookup and create are O(1).
+  - Added `COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH` (`33`) and `COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE` (`34`) across `libs/rustos-user-abi`, `services/rootd`, and `services/vfsd` (`open_billing.rs`, `checkpoint_batch.rs`, `provider_accounting.rs`, `state_checkpoint.rs`, `state_storage.rs`, `state_files.rs`), cutting steady-state open/close `rootd` IPCs in half while preserving `VfsOpenDescriptionRecovery` and `ProviderBilling` semantics.
+  - Added `DATA_FAT_MOUNTED` fast path in `services/vfsd/src/state_storage.rs` to skip redundant `tmpfs_owns`, `early_system` syscalls, and symlink walks on clean `/data/...` paths, and widened `read_maps` capacity from 512 to 4,096.
+- **Three-boot medians (`wb4` → `wb9` / `linux`, same 16 MiB signed seed in `build/read-path/`):**
+  - `First read`: `284.32 → 465.22 / 476.45 MiB/s` (`97.6%` Linux parity)
+  - `Repeat read`: `7866.36 → 8053.88 / 9652.24 MiB/s` (`wb6` median `9638.70 MiB/s`)
+  - `Seq write+fsync`: `53.06 → 55.71 / 71.28 MiB/s`
+  - `Rand read`: `533043.49 → 469268.85 / 921629.12 IOPS`, p99 `2.44 → 2.48 / 1.63 us`
+  - `Rand write`: `34718.70 → 477278.47 / 515976.63 IOPS`, p99 `96.08 → 3.31 / 2.99 us` (`+1,275%` vs `wb4`)
+  - `Rand write+fsync`: `9896.23 → 14480.62 / 48395.36 IOPS` (`wb6` `5618.00 → wb9` `14480.62`)
+  - `Small-file copy`: `1.43 → 1.28 s` (`718.57 → 798.95` files/s; `wb8` `1.19 s`, vs Linux `0.10 s`)
+- **Verified on this build:** `cargo xtask check`, host unit tests (`kernel-compat` 610, `rustos-user-abi` 158, `vfsd` 284, `storaged` 54, `rootd --features host-test` 200, `storage-core`, `storage-fat` 56+1 doctest, `xtask`), signed `cargo xtask build`, 3x KVM `diskbench` (`wb9-{1,2,3}`, all `diskbench: verified`), `--storage-dvm-only --timeout 120`, `--gui-dvm-surfaces --recovery-probe all --timeout 180`, `--chrome-compat-probe --timeout 180`, `check-doc-layout.py`, `cargo xtask formal-contracts check`, `formal/run-source-conformance.sh --static-only`, TLC `VfsOpenDescriptionRecovery` (`generated=547 distinct=214 depth=15`), and `git diff --check`. Remaining architectural floor / unrun: `Small-file copy` and `Rand write+fsync` remain bounded by microkernel IPC hops (`kernel <-> vfsd <-> rootd`) and single-threaded synchronous `pwrite` in `rustos-dvm-block.c`; full `formal/verify-all.sh --profile pr` / `--profile nightly` not run.
+
+## Ring 0 clean-cache prewarm/readahead and cursor-synced write optimization (2026-12-03)
+
+- **First read optimization (`VFS_CLEAN_CACHE_OP_PREWARM` + 512 KiB readahead):**
+  - Added `VFS_CLEAN_CACHE_OP_PREWARM` (`5`) in `libs/rustos-user-abi/src/syscall.rs`,
+    `ensure_pool_frames` / `prewarm` in `kernel/compat/src/vfs_clean_cache.rs`, and
+    `broker_prewarm` in `kernel/compat/src/user/syscall/linux/clean_cache_ops.rs`
+    (called from `services/vfsd/src/state_storage.rs::ensure_mounted` when writable
+    `/data` mounts), and removed the redundant pre-copy `verify_live_clean_cache` check
+    in `broker_supply` (retaining post-publish proof validation + retire).
+  - Added `512 KiB` (`VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES`) sequential readahead on
+    page-aligned `>= 32 KiB` mapped misses in
+    `services/vfsd/src/state_storage.rs::read_mapped_with_readahead` (reusing
+    `VfsStorage::readahead_buf` in `storage_owner.rs`), plus intra-loop
+    `vfs_clean_cache::try_read_range` hits on subsequent chunks in
+    `kernel/compat/src/user/syscall/linux/service_ops/vfs_socket.rs::read_remote_vfs_file_loop_inner`
+    (`First read` 16 MiB reduced from 384 `PREAD64`+supply round trips to 32).
+- **Sequential write / small-copy IPC optimization (`VFS_WRITE_FLAG_CURSOR_SYNC`):**
+  - Skipped per-chunk synchronous `rootd` `checkpoint_handle_state` IPCs for non-`O_APPEND`,
+    non-empty regular-file writes with `VFS_WRITE_FLAG_CURSOR_SYNC` in
+    `services/vfsd/src/state_files.rs::vfs_write` while keeping in-memory
+    `checkpoint_operations` replay and Ring 0 `RemoteVfsOpenDescription` live cursors;
+    retained durable `rootd` checkpoints for `O_APPEND`, zero-byte, and legacy writes.
+  - Updated `services/vfsd/src/cursor_sync.rs` unit tests,
+    `docs/ai/abi/vfs-storage.md`, `docs/ai/performance/file-read-path.md`,
+    `formal/CONFORMANCE.md`, and `formal/vfs-open-description-recovery/VfsOpenDescriptionRecovery.tla`.
+- **Three-boot medians (`wb2` → `wb4` / `linux`, same 16 MiB signed seed in `build/read-path/`):**
+  - `First read`: `235.98 → 284.32 / 476.45 MiB/s`
+  - `Repeat read`: `8650.99 → 7866.36 / 9652.24 MiB/s`
+  - `Seq write+fsync`: `45.12 → 53.06 / 71.28 MiB/s`
+  - `Rand read`: `415889.24 → 533043.49 / 921629.12 IOPS`, p99 `2.50 → 2.44 / 1.63 us`
+  - `Rand write`: `50213.01 → 34718.70 / 515976.63 IOPS`, p99 `46.53 → 96.08 / 2.99 us`
+  - `Rand write+fsync`: `12275.33 → 9896.23 / 48395.36 IOPS`
+  - `Small-file copy`: `1.50 → 1.43 / 0.10 s` (`680.65 → 718.57` vs `10269.55` files/s)
+- **Verified on this build:** `cargo xtask check`, host unit tests
+  (`kernel-compat` 609, `rustos-user-abi` 158, `vfsd` 284, `storage-core` 15,
+  `storage-fat` 55+1 doctest, `xtask` 431 passed / 2 ignored), signed
+  `cargo xtask build`, 3x KVM `diskbench` (`wb4-{1,2,3}`, all `diskbench: verified`),
+  `--storage-dvm-only --timeout 120`, `--gui-dvm-surfaces --recovery-probe all --timeout 180`,
+  `--chrome-compat-probe --timeout 180`, `check-doc-layout.py`,
+  `cargo xtask formal-contracts check`, `formal/run-source-conformance.sh --static-only`,
+  TLC `VfsOpenDescriptionRecovery` (`generated=547 distinct=214 depth=15`), and
+  `git diff --check`. Not run: full `formal/verify-all.sh --profile pr` / `--profile nightly`.
+
+## Buffered writeback, in-place mapped writes, and directory cluster cache (2026-12-03)
+
+- Moved `FatDisk` dirty blocks (`DirtyBlock::S512` inline 512 B values, 8 MiB
+  capacity, `63 KiB` coalesced `write_batch` drain) and 32x 60 KiB read
+  windows into `SharedDevice` (`libs/storage-fat/src/lib.rs`), deferred implicit
+  `FatDisk::flush()` drains when `writeback_no_barrier` is enabled (flushing on
+  8 MiB watermark, `FatVolume::flush` / `fsync`, or `unmount`), overlaid dirty
+  blocks seamlessly in `SharedDeviceOverlay` (`read_map.rs`) without flushing
+  inside `plan_read`, and cached `FatGeometry`.
+- Added metadata-only `write_maps` (`FAT + dir entry` deps) and O(1) in-place
+  `FatVolume::write_mapped_at` + `plan_write_map` (`read_map.rs`), bypassing
+  directory walks and O(file_size) FAT cluster walks on in-place overwrites
+  while revoking overlapping read maps / Ring 0 clean cache entries cleanly.
+- Added `FileSystem::dir_from_cluster` + `DirEntry::dir_cluster` in
+  `vendor/rust-fatfs` with a 256-entry `dir_cache` in `FatVolume` (cleared on
+  `rmdir`/`rename`), removed the duplicate post-create scan in
+  `FatVolume::open_prepare`, added `write_maps` + `invalidate_write_data_caches`
+  in `services/vfsd/src/state_storage.rs`, and widened `ReadResolveEntry` cache
+  to 16 slots shared across `open_on_mount`, `note_open_node_and_bind`,
+  `write_at_path`, `note_close_node`, and `read_mounted_path_into`.
+- Three-boot medians (`ring0-cache` → `wb2` / `linux`, same 16 MiB signed seed
+  in `build/read-path/`):
+  - `Repeat read`: `7622.35 → 8650.99 / 9652.24 MiB/s`
+  - `Rand read`: `485036.80 → 415889.24 / 921629.12 IOPS`, p99 `3.47 → 2.50 / 1.63 us`
+  - `Rand write`: `1798.65 → 50213.01 / 515976.63 IOPS` (p99 `1058.81 → 46.53 / 2.99 us`)
+  - `Rand write+fsync`: `1711.90 → 12275.33 / 48395.36 IOPS`
+  - `Seq write+fsync`: `33.75 → 45.12 / 71.28 MiB/s`
+  - `Small-file copy`: `2.70 → 1.50 / 0.10 s` (680.65 vs 379.18 files/s)
+  - `First read`: `237.72 → 235.98 / 476.45 MiB/s`
+- Verified on this build: `cargo xtask check`, host unit tests (`kernel-compat` 609,
+  `rustos-user-abi` 158+1, `storage-core` 15, `storage-fat` 55+1, `vfsd` 284),
+  signed `cargo xtask build`, 3x KVM diskbench (`wb2-{1,2,3}`, all
+  `diskbench: verified`), `--storage-dvm-only --timeout 120`,
+  `--gui-dvm-surfaces --recovery-probe all --timeout 180`, and
+  `--chrome-compat-probe --timeout 180`, plus `git diff --check`,
+  `check-doc-layout.py`, `cargo xtask formal-contracts check`, and
+  `formal/run-source-conformance.sh --static-only`.
+
+## Ring 0 clean file-page data plane and DVM writeback (2026-12-03)
+
+- Enabled `DVM_BLOCK_FEATURE_WRITEBACK` on writable DVM block headers in
+  `tools/xtask/src/kvm/layout/block_transport.rs` (avoiding per-write
+  `fdatasync` in `rustos-dvm-block.c` while keeping explicit FUA/`fsync` barriers).
+- Added a `VfsPolicy`-gated Ring 0 clean file-page cache data plane
+  (`SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER` = `0x5255_0070` in `libs/rustos-user-abi`,
+  8,192-slot 32 MiB bounded pool in `kernel/compat/src/vfs_clean_cache.rs`,
+  `clean_cache_ops.rs` custody handler, `read_proof::verify_live_clean_cache`,
+  and read/close/private-map hooks in `vfs_socket.rs` and `mm_broker_ops.rs`)
+  while keeping all policy, namespace lookup, permissions, FAT extent planning,
+  writes, and invalidation in Ring 3 `vfsd` (`services/vfsd/src/clean_cache.rs`,
+  `state_storage.rs`, `state_files.rs`, `bulk_read_worker.rs`, `mount_table.rs`).
+- Updated `libs/storage-fat` (`map_registry.rs`, `read_map.rs`, `lib.rs`): raised
+  `MAX_REGISTERED_MAPS` to `1024`, added revocation/eviction collection hooks
+  (`revoke_into` / `admit_into`) firing on writes, renames, unlinks, truncates,
+  and map evictions, added `read_mapped_at_tracked` returning proof serials, and
+  disabled redundant Ring 3 `FilePages` buffering when Ring 0 clean cache is active.
+- `vfsd` supplies pages on mapped DVM reads (`OP_SUPPLY`), eagerly binds
+  `remote_id` when reopening cached maps (`OP_BIND`), retires identities on
+  `MapRegistry` revocations/evictions, `SHARED_PATH_FILES` promotion, or remount
+  (`OP_RETIRE`), and toggles `VFS_CLEAN_CACHE_FLAG_INOTIFY_ACTIVE` when watches
+  exist (`OP_SET_FLAGS`).
+- Three-boot medians (`batch2` → `ring0-cache` / `linux`, same 16 MiB signed seed
+  in `build/read-path/`):
+  - `Repeat read`: `1284.01 → 7622.35 / 9652.24 MiB/s` (+493.6%, 5.94x)
+  - `Rand read`: `73141.39 → 485036.80 / 921629.12 IOPS`, p99 `116.96 → 3.47 / 1.63 us` (6.63x IOPS, 33.7x lower p99)
+  - `Seq write+fsync`: `8.29 → 33.75 / 71.28 MiB/s` (4.07x)
+  - `Rand write+fsync`: `938.74 → 1711.90 / 48395.36 IOPS`, p99 `1613.45 → 1058.81 / 2.99 us` (1.82x IOPS)
+  - `Small-file copy`: `8.04 → 2.70 / 0.10 s` (379.18 vs 127.44 files/s, 2.98x faster)
+  - `First read`: `300.35 → 237.72 / 476.45 MiB/s`
+- Verified: `cargo xtask check`, host tests (`kernel-compat` 609, `rustos-user-abi` 158+1,
+  `storage-core` 15, `storage-fat` 54, `vfsd` 284, `xtask` 431 passed / 2 ignored),
+  signed `cargo xtask build` (including SIMD custody pass), 3x KVM diskbench
+  boots (`ring0-cache-{1,2,3}`, all `diskbench: verified`),
+  `cargo xtask kvm-smoke --no-build --storage-dvm-only --timeout 120`,
+  `--gui-dvm-surfaces --recovery-probe all --timeout 180`, and
+  `--chrome-compat-probe --timeout 180`.
+- Not run: full `bash formal/verify-all.sh --profile pr` / `--profile nightly`
+  and multi-vCPU SMP qualification boots.
+
+## FAT32 file-page slab, single-lock reads, and inline chunking (2026-12-03)
+
+- Reverted the earlier `fill` trial (`read_file_cache_blocks` bypassing
+  `BlockPageCache`), which regressed both first and repeat reads
+  (`226.90 / 399.45 MiB/s` in `build/read-path/fill-*`), and continued from the
+  three-step read-path work (`compact` → `local` → `shipping`).
+- Replaced per-page `Vec<u8>` allocations in `libs/storage-fat/src/file_pages.rs`
+  with a 256 KiB-slabbed 32 MiB clean file-page pool pre-warmed on writable
+  `/data` mount admission (`mount_table.rs`, `FatVolume::prewarm_file_pages`),
+  moved scratch into `SharedDevice` so `FatVolume::read_mapped_at` takes a
+  single device lock, merged `VfsState::read_remote_into` into one `VFS_STORAGE`
+  hold with a 4-entry `ReadResolveEntry` path cache and `last_read_map_key`
+  fast path, widened `VFS_PREAD_FLAG_SMALL_REPLY` up to
+  `VFS_IPC_PAYLOAD_CAPACITY` while keeping inline `PREAD64` 4 KiB-aligned
+  (`61,440 B`) up to `VFS_BULK_READ_MIN_BYTES` (256 KiB), and bumped
+  `VFS_LARGE_WRITE_MAX_BYTES` from 32 KiB to 60 KiB (`61,440 B`).
+- Three-boot medians (`shipping` → `batch1` → `batch2` / `linux`, same 16 MiB
+  signed seed in `build/read-path/`): first read `274.65 → 283.88 → 300.35 /
+  476.45 MiB/s`; repeat read `931.56 → 1327.38 → 1284.01 / 9652.24 MiB/s`;
+  random read `49409.60 → 73127.90 → 73141.39 / 921629.12 IOPS` (p99
+  `142.38 → 121.65 → 116.96 / 1.63 us`); seq write+fsync `7.61 → 8.17 → 8.29 /
+  71.28 MiB/s`; random write+fsync `876.87 → 973.73 → 938.74 / 48395.36 IOPS`;
+  small-file copy `8.83 → 7.66 → 8.04 / 0.10 s`. Evidence:
+  `build/read-path/results.tsv` and `build/read-path/{batch1,batch2}-{1,2,3}/`.
+- Root cause identified for the remaining write / small-copy gap (~8.3 MiB/s,
+  ~8 s): `tools/xtask/src/kvm/layout/block_transport.rs` leaves
+  `DVM_BLOCK_FEATURE_WRITEBACK` unset (`features=0x9`), so
+  `rustos-dvm-block.c` calls `fdatasync(state->device.fd)` on every single
+  `DVM_BLOCK_OP_WRITE` even though `FatVolume` sets `writeback_no_barrier = true`
+  and `storaged` passes `fua = false` on ordered write groups. Left unchanged to
+  preserve write-through durability semantics unless explicitly authorized.
+- No full PR gate (`formal/verify-all.sh --profile pr`), SMP, or writable-DVM
+  live replacement bench run yet.
+
+## FAT32 write-through groups and clean block cache (2026-12-03)
+
+- Reused the same signed 16 MiB disk suite and immutable fixture from
+  `build/disk-bench-suite/seed/`. Three fresh unmodified control boots in
+  `build/disk-bench-cache/control-*`; lazy-cache and grouped-write trial
+  cohorts are `page-*` and `group-*`.
+- Added a 32 MiB clean, writable-device-only block pool in vfsd. A hit needs
+  exact sector coverage, the live storaged endpoint, and a guarded INFO
+  which validates current non-quarantined geometry and proof sequence. An
+  overlapping mutation removes validity before submission. Stale proofs
+  clear the pool; fresh data always comes through storaged.
+- FAT emits bounded ordered write-through groups rather than accumulating
+  acknowledged dirty data in vfsd across API calls. Storaged validates the
+  whole group before any write, stops at the first failure, and acknowledges
+  only a complete prefix. A group with unknown reply outcome fences future
+  writes/barriers on that mount; `fsync` remains a device barrier.
+- Follow-up fault/recovery gap outside the grouped path: the pre-existing
+  single-run FatDisk path can retain the dirty run when the transport reply
+  is lost. `vendor/rust-fatfs/src/file.rs` calls `flush` again in `Drop`, and
+  vfsd's ordinary (non-group) write RPC invalidates only its endpoint binding
+  on an ambiguous reply. A KVM turn that kills the storaged owner between
+  submission and reply is needed to exercise that end-to-end before applying
+  the group-style fence to ordinary writes; it was not injected here.
+- Final medians (`control` → `final` / interleaved direct `linux`, three
+  accepted boots each): first read 384.62 → 354.43 / 564.72 MiB/s;
+  repeat read 382.67 → 751.51 / 8454.41 MiB/s; random read 11227 → 26163 /
+  974494 IOPS; random write+fsync 925 → 882 / 48685 IOPS; small-file copy
+  8.02 → 7.66 / 0.099 s. The clean cache trades some first-pass speed for
+  reuse; sequential write+fsync is essentially flat (7.68 → 7.44 MiB/s).
+  All guest checks and process exits passed, as did workspace check, native
+  storage/ABI suites, and source conformance. Evidence: `build/disk-bench-cache/summary.tsv`.
+- The stock recovery scenario disallows `--writable-storage`, so guarded
+  cache behavior on live writable DVM replacement remains bench-unverified
+  (native proof, invalidation and malformed-group tests passed). No full PR
+  gate, raw SSD bandwidth, cold-random, SMP or power-loss result.
+
+## FAT32 disk suite: sequential, random, and small-file copies (2026-12-03)
+
+- Expanded `apps/diskbench` to 16 MiB sequential (128 KiB calls), 512
+  deterministic 4 KiB QD1 positional reads/writes, and buffered copy of 1,024
+  files (512 B–4 KiB). A fresh FAT32 fixture is cloned for every boot; all
+  bytes are checked outside timed windows. `tools/bench/summarize-disk-bench.py`
+  reports medians plus random p99 and write rates with/without the final barrier.
+- First candidate: one invalidation-bound FAT tail cursor and 1–32 KiB
+  regular-file `WRITE`/`PWRITE64` turns. Three accepted boots vs baseline:
+  sequential write+fsync 6.76 → 7.37 MiB/s, random write+fsync 79 → 880 IOPS,
+  small copy 13.19 → 8.71 s. Direct Linux control: 276.58 MiB/s, 48,723 IOPS,
+  0.111 s respectively. This 16 MiB suite is a new control, not an extension
+  of the older 4 MiB rates. First/read repeat and random reads did not match
+  Linux's page-cache rates. Evidence: `build/disk-bench-suite/write-summary.tsv`.
+- Final candidate: retain exact RMW sectors in existing bounded FAT windows,
+  share checked FAT read maps with detached bulk workers, and admit 128 KiB
+  mapped reads without changing the mmap cutoff. Three signed `final-*` boots
+  and three interleaved direct Linux `linux-final-*` boots verified every byte.
+  Baseline → final / Linux medians: first read 277.43 → 352.25 / 619.85 MiB/s;
+  repeat read 269.43 → 397.62 / 10671.79 MiB/s; seq write+fsync 6.76 → 7.57 /
+  76.47 MiB/s; random read 11163 → 10588 / 1054676 IOPS; random write+fsync
+  79 → 897 / 50931 IOPS; small copy 13.19 → 8.39 / 0.098 s. Random-read
+  throughput did not improve. Linux sequential write+fsync was variable
+  across control cohorts (76–277 MiB/s); the guest's final fsync ranged from
+  about 8 to 185 ms. Do not interpret the comparison as a bare-media rate.
+- Evidence: `build/disk-bench-suite/summary.tsv` and per-boot logs with the
+  same RustOS probe ELF. Workspace check, relevant native suites, source
+  conformance and cached open-description TLC evidence passed. No full PR
+  gate, raw/direct I/O, cold random, SMP or power-loss test.
+
+## Sequential FAT32 disk throughput (2026-12-03)
+
+- Added the opt-in `apps/diskbench` guest and `tools/bench/run-disk-bench.sh`;
+  both KVM workloads clone the same `/data` FAT32 fixture and verify all bytes.
+- Baseline artifacts and samples: `build/disk-bench/{before,control}-{1,2,3}/`.
+  A 16 MiB seed timed out at 90 s with 9,632,768 bytes written; the comparison
+  uses a 4 MiB file with 128 KiB app calls. The last periodic read counter
+  reached 544 MiB including boot and verification, with ~0.15 s in DVM
+  `pread`: compat fragmented writes into 512-byte VFS mutations, each
+  restarting the FAT walk and flushing small FAT updates.
+- Bounded 4–32 KiB sequential regular-file write suffix keeps VFS admission,
+  mutation/cursor checkpoint and `fsync` behavior. The first candidate wrote
+  in ~0.63 s vs 36.04 s baseline, but its read-alignment change regressed
+  first reads (21.16 ms vs 15.88 ms median) and was dropped. An exact-length
+  `PREAD64` that skipped a copy also regressed first reads (17.37 ms median)
+  and was dropped. Both trial results are retained in `after-final-*` and
+  `compact-*` respectively.
+- Final medians (MiB/s, three independent KVM boots each), in first-read /
+  immediate-repeat / write-plus-`fsync` order: before `251.82 / 301.14 / 0.111`,
+  write-only `247.64 / 273.19 / 6.50`, Linux 6.12.94 direct FAT32 control
+  `555.10 / 7450.00 / 22.29`. Write wall time fell `36.045 s -> 0.615 s`
+  (~59×); read throughput did not improve. The Linux repeat sample includes
+  its warm page-cache path, not physical SSD bandwidth.
+- Evidence: `build/disk-bench/{summary.txt,write-only-*,control-accepted-*}`.
+  Each RustOS boot reached the authenticated KVM acceptance line and all
+  guest byte checks passed. The retained first write-batching image also
+  matched both complete files in independent FAT32 readback after QEMU exit
+  (separate cluster chains; `persistence-readback.txt`). Workspace check,
+  relevant native suites, source conformance and the open-description TLC
+  model passed. No full PR formal gate, random I/O, or power-loss test.
+
 ## Network speed: DVM/netd/kernel stream + zero-copy packet optimization (Batch 1–9, 2026-12-03)
 
 - **Measured 1 GB isolated medians (`batch9`, 3 reps per VM run)**:

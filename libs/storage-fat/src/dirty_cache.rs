@@ -1,0 +1,186 @@
+//! Bounded filesystem writeback cache. A tree entry covers a 4 KiB window;
+//! validity remains per logical sector so sparse writes never flush clean data.
+use alloc::{boxed::Box, collections::BTreeMap};
+use core::{mem::MaybeUninit, ops::Range};
+
+const WINDOW_BYTES: usize = 4096;
+
+struct DirtyWindow {
+    bytes: Box<[MaybeUninit<u8>]>,
+    valid: u8,
+}
+
+pub(super) struct DirtyCache {
+    windows: BTreeMap<u64, DirtyWindow>,
+    block_size: usize,
+    blocks_per_window: usize,
+}
+
+impl DirtyCache {
+    pub(super) fn new(block_size: usize) -> Self {
+        debug_assert!(block_size >= 512 && block_size <= WINDOW_BYTES);
+        Self {
+            windows: BTreeMap::new(),
+            block_size,
+            blocks_per_window: WINDOW_BYTES / block_size,
+        }
+    }
+
+    fn window_slot(&self, lba: u64) -> (u64, usize) {
+        let blocks = self.blocks_per_window as u64;
+        let slot = lba % blocks;
+        (lba - slot, slot as usize)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.windows.len() * WINDOW_BYTES
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.windows.clear();
+    }
+
+    pub(super) fn blocks_to_boundary(&self, lba: u64) -> usize {
+        self.blocks_per_window - self.window_slot(lba).1
+    }
+
+    /// Store one or more full blocks inside the same window. Copy first,
+    /// then make the copied blocks observable to reads and flushes.
+    pub(super) fn store(&mut self, lba: u64, bytes: &[u8]) {
+        let (base, slot) = self.window_slot(lba);
+        debug_assert!(!bytes.is_empty() && bytes.len().is_multiple_of(self.block_size));
+        let blocks = bytes.len() / self.block_size;
+        let dst = slot * self.block_size;
+        let window = self.windows.entry(base).or_insert_with(|| DirtyWindow {
+            bytes: Box::new_uninit_slice(WINDOW_BYTES),
+            valid: 0,
+        });
+        window.bytes[dst..dst + bytes.len()].write_copy_of_slice(bytes);
+        window.valid |= slot_mask(slot, slot + blocks);
+    }
+
+    pub(super) fn get(&self, lba: u64) -> Option<&[u8]> {
+        let (base, slot) = self.window_slot(lba);
+        let window = self.windows.get(&base)?;
+        if window.valid & (1 << slot) == 0 {
+            return None;
+        }
+        let start = slot * self.block_size;
+        // SAFETY: A valid slot was fully initialized before setting its bit.
+        Some(unsafe { window.bytes[start..start + self.block_size].assume_init_ref() })
+    }
+
+    pub(super) fn get_mut(&mut self, lba: u64) -> Option<&mut [u8]> {
+        let (base, slot) = self.window_slot(lba);
+        let window = self.windows.get_mut(&base)?;
+        if window.valid & (1 << slot) == 0 {
+            return None;
+        }
+        let start = slot * self.block_size;
+        // SAFETY: The slot is initialized, and `window` is exclusively borrowed.
+        Some(unsafe { window.bytes[start..start + self.block_size].assume_init_mut() })
+    }
+
+    /// Dirty runs in ascending LBA order, clipped to the range and to each
+    /// window. Adjacent runs from different windows may be merged by flush.
+    pub(super) fn runs(&self, range: Range<u64>) -> impl Iterator<Item = (u64, &[u8])> {
+        let start = range.start;
+        let end = range.end.max(start);
+        let first = self.window_slot(start).0;
+        self.windows.range(first..end).flat_map(move |(&base, window)| {
+            let lo = start.saturating_sub(base) as usize;
+            let hi = (end - base).min(self.blocks_per_window as u64) as usize;
+            let mut valid = window.valid & slot_mask(lo, hi);
+            core::iter::from_fn(move || {
+                if valid == 0 {
+                    return None;
+                }
+                let slot = valid.trailing_zeros() as usize;
+                let blocks = (valid >> slot).trailing_ones() as usize;
+                valid &= !slot_mask(slot, slot + blocks);
+                let start = slot * self.block_size;
+                let end = start + blocks * self.block_size;
+                // SAFETY: The run covers exclusively initialized slots, proven
+                // by the contiguous set bits in `window.valid`.
+                let bytes = unsafe { window.bytes[start..end].assume_init_ref() };
+                Some((base + slot as u64, bytes))
+            })
+        })
+    }
+
+    pub(super) fn first_in(&self, range: Range<u64>) -> Option<u64> {
+        self.runs(range).next().map(|(lba, _)| lba)
+    }
+
+    pub(super) fn discard(&mut self, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut cursor = self.window_slot(range.start).0;
+        while let Some((&base, _)) = self.windows.range(cursor..range.end).next() {
+            let lo = range.start.saturating_sub(base) as usize;
+            let hi = (range.end - base).min(self.blocks_per_window as u64) as usize;
+            let window = self.windows.get_mut(&base).expect("dirty window");
+            window.valid &= !slot_mask(lo, hi);
+            if window.valid == 0 {
+                self.windows.remove(&base);
+            }
+            cursor = base + 1;
+        }
+    }
+
+    /// Retire only the device-confirmed prefix, even when its final run ends
+    /// in the middle of a window or the next run failed ambiguously.
+    pub(super) fn discard_prefix(&mut self, mut blocks: usize) {
+        while blocks != 0 {
+            let mut first = self.windows.first_entry().expect("submitted dirty prefix");
+            let valid = &mut first.get_mut().valid;
+            let count = valid.count_ones() as usize;
+            if count <= blocks {
+                blocks -= count;
+                first.remove();
+            } else {
+                for _ in 0..blocks {
+                    *valid &= *valid - 1;
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn slot_mask(lo: usize, hi: usize) -> u8 {
+    debug_assert!(lo <= hi && hi <= 8);
+    (((1_u16 << hi) - 1) ^ ((1_u16 << lo) - 1)) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn sparse_windows_overlay_and_retire_exact_prefix() {
+        let mut cache = DirtyCache::new(512);
+        cache.store(6, &[1; 1024]);
+        cache.store(8, &[2; 1024]);
+        cache.store(13, &[3; 512]);
+        assert_eq!(cache.resident_bytes(), 8192);
+        assert_eq!(cache.get(10), None);
+        cache.get_mut(9).unwrap()[3] = 7;
+        assert_eq!(cache.get(9).unwrap()[3], 7);
+        assert_eq!(cache.runs(7..13).map(|(l, b)| (l, b.len())).collect::<Vec<_>>(),
+            [(7, 512), (8, 1024)]);
+        cache.discard_prefix(3);
+        assert_eq!(cache.resident_bytes(), 4096);
+        assert_eq!(cache.first_in(0..u64::MAX), Some(9));
+        cache.discard(9..13);
+        assert_eq!(cache.first_in(0..u64::MAX), Some(13));
+        cache.discard_prefix(1);
+        assert!(cache.is_empty());
+    }
+}

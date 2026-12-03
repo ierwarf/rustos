@@ -177,7 +177,7 @@ pub(crate) fn kernel_vfs_getdents_raw(fd: u64, dest: &mut [u8]) -> Result<usize,
 
 /// EIO may be a prepared replay whose directory page changed. Exact cancel
 /// is harmless for a fresh error and prevents wedging a prepared cursor.
-fn vfs_getdents_status(request: &VfsIpcRequest, response: &VfsIpcResponse) -> Result<(), i64> {
+fn vfs_getdents_status(request: &VfsIpcRequest, response: &VfsServiceResponse) -> Result<(), i64> {
     let status = ensure_vfs_status(response);
     if status == Err(LINUX_EIO) {
         let _ = settle_vfs_cursor_mutation(request, false);
@@ -747,7 +747,7 @@ pub fn syscall_linux_vfs_symlinkat(
     })())
 }
 
-fn decode_vfs_statfs_response(response: &VfsIpcResponse) -> Result<rustos_user_abi::syscall::VfsStatFsWire, i64> {
+fn decode_vfs_statfs_response(response: &VfsServiceResponse) -> Result<rustos_user_abi::syscall::VfsStatFsWire, i64> {
     let bytes = response
         .payload
         .get(..response.payload_len as usize)
@@ -761,7 +761,7 @@ pub(crate) fn kernel_vfs_statfs_path(
     let mut request = new_vfs_request(VFS_IPC_OP_STATFS);
     request.arg0 = 0;
     populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, path)?;
-    decode_vfs_statfs_response(&*call_vfs_checked(&request)?)
+    decode_vfs_statfs_response(&call_vfs_checked(&request)?)
 }
 
 pub(crate) fn kernel_vfs_fstatfs(
@@ -772,7 +772,7 @@ pub(crate) fn kernel_vfs_fstatfs(
         request.arg0 = 1;
         request.fd = fd;
         request.remote_id = remote.remote_id();
-        return decode_vfs_statfs_response(&*call_vfs_checked(&request)?);
+        return decode_vfs_statfs_response(&call_vfs_checked(&request)?);
     }
     if current_fd_exists(fd) {
         return Ok(rustos_user_abi::syscall::VfsStatFsWire {

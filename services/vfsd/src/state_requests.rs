@@ -176,7 +176,12 @@ impl VfsState {
         }
     }
 
-    fn handle_vfs_request(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    fn handle_vfs_request(
+        &mut self,
+        request: &VfsIpcRequest,
+        large_write_data: Option<&[u8]>,
+        response: &mut VfsIpcResponse,
+    ) {
         if let Err(errno) = validate_vfs_request(request) {
             response.status = errno;
             return;
@@ -213,8 +218,8 @@ impl VfsState {
             VFS_IPC_OP_DUP => response.status = EOPNOTSUPP,
             VFS_IPC_OP_READ => self.vfs_read(request, response, None),
             VFS_IPC_OP_PREAD64 => self.vfs_read(request, response, Some(request.arg0)),
-            VFS_IPC_OP_WRITE => self.vfs_write(request, response),
-            VFS_IPC_OP_PWRITE64 => self.vfs_pwrite64(request, response),
+            VFS_IPC_OP_WRITE => self.vfs_write(request, large_write_data, response),
+            VFS_IPC_OP_PWRITE64 => self.vfs_pwrite64(request, large_write_data, response),
             VFS_IPC_OP_LSEEK => self.vfs_lseek(request, response),
             VFS_IPC_OP_FSTAT => self.vfs_fstat(request, response),
             VFS_IPC_OP_FILE_IDENTITY => self.vfs_file_identity(request, response),

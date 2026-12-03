@@ -19,7 +19,7 @@ use nucleus_core::util::{
     lockdep::{LockClass, TrackedSpinLock},
     ring::RingBuffer,
 };
-use rustos_user_abi::syscall::COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY;
+use rustos_user_abi::syscall::{COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY, VFS_IPC_RESPONSE_HEADER_BYTES};
 use rustos_user_abi::wire::UserWire;
 
 #[path = "ipc_helpers/bootstrap_spawn.rs"]
@@ -773,6 +773,20 @@ mod ipc_helpers_audit_tests {
         resp.version = VFS_IPC_ABI_VERSION;
         resp.op = VFS_IPC_OP_CLOSE;
         assert_eq!(decode_and_check_vfs_reply(VFS_IPC_OP_CLOSE, as_bytes(&*resp)), Ok(()));
+        let prefix = rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES;
+        assert_eq!(decode_and_check_vfs_reply(VFS_IPC_OP_CLOSE, &as_bytes(&*resp)[..prefix]), Ok(()));
+        assert_eq!(decode_and_check_vfs_reply(VFS_IPC_OP_CLOSE, &as_bytes(&*resp)[..prefix + 1]), Err(LINUX_EINVAL));
+        resp.op = VFS_IPC_OP_OPENAT;
+        resp.payload_len = 3;
+        resp.payload[..3].copy_from_slice(b"/ok");
+        let wire = as_bytes(&*resp)[..prefix + 3].to_vec();
+        let payload_start = wire[prefix..].as_ptr();
+        let opened = decode_vfs_reply(VFS_IPC_OP_OPENAT, wire).unwrap();
+        assert_eq!(&opened.payload[..], b"/ok");
+        assert_eq!(opened.payload.as_ptr(), payload_start);
+        assert!(decode_vfs_reply_header(VFS_IPC_OP_OPENAT, &as_bytes(&*resp)[..prefix + 2]).is_err());
+        resp.op = VFS_IPC_OP_CLOSE;
+        resp.payload_len = 0;
 
         resp.status = -(LINUX_EBUSY as i32);
         assert_eq!(
@@ -795,18 +809,49 @@ pub(super) fn is_linux_at_fdcwd_for_vfs(dirfd: u64) -> bool {
     dirfd == AT_FDCWD_I64 || dirfd == AT_FDCWD_I32 || dirfd == linux_abi::AT_FDCWD as u64
 }
 
-pub fn call_vfs_ipc_request(request: &VfsIpcRequest) -> Result<alloc::boxed::Box<VfsIpcResponse>, i64> {
-    call_vfs_ipc_request_impl(request, None)
+pub fn call_vfs_ipc_request(request: &VfsIpcRequest) -> Result<VfsServiceResponse, i64> {
+    call_vfs_ipc_request_impl(request, as_bytes(request), None)
+}
+
+/// Build the ordinary WRITE envelope plus a bounded data suffix. Copyin
+/// happens before the I/O begins; callers may fall back to smaller writes
+/// only when this step fails, never after submission.
+pub(super) fn prepare_vfs_large_write(
+    request: &VfsIpcRequest,
+    wire: &mut Vec<u8>,
+    user_ptr: u64,
+    len: usize,
+) -> LinuxResult<()> {
+    if !request.large_write_shape(len) {
+        return Err(LINUX_EINVAL);
+    }
+    wire.clear();
+    let header = as_bytes(request);
+    let wire_len = header.len() + len;
+    wire.try_reserve_exact(wire_len).map_err(|_| LINUX_ENOMEM)?;
+    wire.extend_from_slice(header);
+    read_user_bytes_uninit_as(user_ptr, &mut wire.spare_capacity_mut()[..len])?;
+    // SAFETY: The header and the entire copied suffix are initialized. A
+    // partial/faulting copy returns above without publishing any suffix.
+    unsafe { wire.set_len(wire_len) };
+    Ok(())
+}
+
+pub(super) fn call_prepared_vfs_large_write(
+    request: &VfsIpcRequest,
+    wire: &[u8],
+) -> LinuxResult<VfsServiceResponse> {
+    call_vfs_ipc_request_impl(request, wire, None)
 }
 
 pub fn call_vfs_ipc_request_with_timeout(
     request: &VfsIpcRequest,
     timeout_ms: u64,
-) -> Result<alloc::boxed::Box<VfsIpcResponse>, i64> {
-    call_vfs_ipc_request_impl(request, Some(timeout_ms.max(1)))
+) -> Result<VfsServiceResponse, i64> {
+    call_vfs_ipc_request_impl(request, as_bytes(request), Some(timeout_ms.max(1)))
 }
 
-pub fn call_vfs_checked(request: &VfsIpcRequest) -> LinuxResult<alloc::boxed::Box<VfsIpcResponse>> {
+pub fn call_vfs_checked(request: &VfsIpcRequest) -> LinuxResult<VfsServiceResponse> {
     let response = call_pinned_remote_vfs_request(request)?;
     ensure_vfs_status(&response)?;
     Ok(response)
@@ -895,11 +940,11 @@ fn vfs_request_service_class(request: &VfsIpcRequest) -> ipc_ops::ServiceIpcClas
     }
 }
 
-fn vfs_response_needs_reconciliation(request: &VfsIpcRequest, response: &VfsIpcResponse) -> bool {
+fn vfs_response_needs_reconciliation(request: &VfsIpcRequest, status: i32) -> bool {
     // The local final fd reference is already gone. A prepared cursor can
     // reject provider close with EBUSY; that rejection must retain the exact
     // close owner until the preceding settlement permits retirement.
-    request.op == VFS_IPC_OP_CLOSE && response.status.unsigned_abs() == LINUX_EBUSY as u32
+    request.op == VFS_IPC_OP_CLOSE && status.unsigned_abs() == LINUX_EBUSY as u32
 }
 
 fn call_service_bytes_with_optional_deadline(
@@ -952,10 +997,79 @@ fn call_checked_service_rpc_boxed<Req, Resp>(
     Ok(response)
 }
 
+#[repr(C)]
+struct VfsReplyHeader {
+    version: u16,
+    op: u16,
+    status: i32,
+    handle_kind: u16,
+    reserved0: u16,
+    payload_len: u32,
+    remote_id: u64,
+    value: u64,
+    aux: u64,
+}
+
+const _: () = assert!(size_of::<VfsReplyHeader>() == VFS_IPC_RESPONSE_HEADER_BYTES);
+
+/// A parsed kernel reply, retaining the receive allocation rather than
+/// expanding a 40-byte completion to a zero-filled 64 KiB wire struct.
+pub struct VfsServiceResponse {
+    pub status: i32,
+    pub handle_kind: u16,
+    pub payload_len: u32,
+    pub remote_id: u64,
+    pub value: u64,
+    pub aux: u64,
+    pub payload: VfsReplyPayload,
+}
+
+pub struct VfsReplyPayload(Vec<u8>);
+
+impl core::ops::Deref for VfsReplyPayload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[VFS_IPC_RESPONSE_HEADER_BYTES..]
+    }
+}
+
+fn decode_vfs_reply_header(op: u16, bytes: &[u8]) -> LinuxResult<VfsReplyHeader> {
+    use rustos_user_abi::syscall::vfs_exact_control_reply_len;
+    let prefix = bytes.get(..VFS_IPC_RESPONSE_HEADER_BYTES).ok_or(LINUX_EINVAL)?;
+    // SAFETY: The slice covers the entire header and every field is an integer.
+    let header = unsafe { prefix.as_ptr().cast::<VfsReplyHeader>().read_unaligned() };
+    if header.version != VFS_IPC_ABI_VERSION
+        || header.op != op
+        || header.reserved0 != 0
+        || header.payload_len as usize > bytes.len() - prefix.len()
+    {
+        return Err(LINUX_EINVAL);
+    }
+    let exact = vfs_exact_control_reply_len(op, header.payload_len) == Some(bytes.len())
+        && (header.status == 0 || header.payload_len == 0);
+    if bytes.len() != size_of::<VfsIpcResponse>() && !exact {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(header)
+}
+
+fn decode_vfs_reply(op: u16, mut bytes: Vec<u8>) -> LinuxResult<VfsServiceResponse> {
+    let header = decode_vfs_reply_header(op, &bytes)?;
+    bytes.truncate(VFS_IPC_RESPONSE_HEADER_BYTES + header.payload_len as usize);
+    Ok(VfsServiceResponse {
+        status: header.status,
+        handle_kind: header.handle_kind,
+        payload_len: header.payload_len,
+        remote_id: header.remote_id,
+        value: header.value,
+        aux: header.aux,
+        payload: VfsReplyPayload(bytes),
+    })
+}
+
 fn decode_and_check_vfs_reply(op: u16, bytes: &[u8]) -> LinuxResult<()> {
-    let response = decode_fixed_response_boxed::<VfsIpcResponse>(bytes)?;
-    validate_vfs_response_envelope(op, &response)?;
-    check_ipc_status(response.status)
+    check_ipc_status(decode_vfs_reply_header(op, bytes)?.status)
 }
 
 fn vfs_log_detail(request: &VfsIpcRequest) -> Option<String> {
@@ -970,8 +1084,9 @@ fn vfs_log_detail(request: &VfsIpcRequest) -> Option<String> {
 
 fn call_vfs_ipc_request_impl(
     request: &VfsIpcRequest,
+    request_bytes: &[u8],
     timeout_ms: Option<u64>,
-) -> Result<alloc::boxed::Box<VfsIpcResponse>, i64> {
+) -> Result<VfsServiceResponse, i64> {
     let start_ticks = crate::arch::rtc::ticks();
     let replay_safe_request = vfs_request_is_replay_safe(request);
     let deferred_reconcile = matches!(
@@ -985,6 +1100,41 @@ fn call_vfs_ipc_request_impl(
                 | VFS_POLL_QUERY_EPOLL_RETIRE
                 | VFS_POLL_QUERY_EPOLL_PURGE_OBJECT
         );
+    let response = exchange_vfs(request, request_bytes, timeout_ms, start_ticks, deferred_reconcile, replay_safe_request)?;
+    let response = match decode_vfs_reply(request.op, response) {
+        Ok(decoded) => decoded,
+        Err(errno) => {
+            if deferred_reconcile { enqueue_pending_vfs_mutation(request)?; }
+            return Err(errno);
+        }
+    };
+    if vfs_response_needs_reconciliation(request, response.status) {
+        enqueue_pending_vfs_mutation(request)?;
+    }
+    if response.status.unsigned_abs() == LINUX_EBUSY as u32 {
+        diagnostics::log_failed_service_call("vfsd", request.op,
+            ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks()), request.pid,
+            request.tid, LINUX_EBUSY, vfs_log_detail(request).as_deref());
+    }
+    if response.status == 0 && vfs_checkpoint_ack_required(request) {
+        let _ = acknowledge_vfs_checkpoint_mutation(request);
+    }
+    Ok(response)
+}
+
+pub(super) fn call_vfs_small_read(request: &VfsIpcRequest) -> LinuxResult<Vec<u8>> {
+    debug_assert!(request.wants_small_read_reply());
+    exchange_vfs(request, as_bytes(request), None, crate::arch::rtc::ticks(), false, true)
+}
+
+fn exchange_vfs(
+    request: &VfsIpcRequest,
+    request_bytes: &[u8],
+    timeout_ms: Option<u64>,
+    start_ticks: u64,
+    deferred_reconcile: bool,
+    replay_safe_request: bool,
+) -> LinuxResult<Vec<u8>> {
     let service_class = vfs_request_service_class(request);
     let control_timeout_ms = matches!(service_class, ipc_ops::ServiceIpcClass::StateMutation)
         .then_some(rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS);
@@ -1015,7 +1165,7 @@ fn call_vfs_ipc_request_impl(
         };
         match call_service_bytes_with_optional_deadline(
             IPC_SERVICE_VFSD,
-            as_bytes(request),
+            request_bytes,
             service_class,
             attempt_timeout_ms,
         ) {
@@ -1036,7 +1186,6 @@ fn call_vfs_ipc_request_impl(
             }
         }
     }
-    let detail = vfs_log_detail(request);
     let response = match response {
         Some(response) => response,
         None => {
@@ -1047,7 +1196,7 @@ fn call_vfs_ipc_request_impl(
                 request.pid,
                 request.tid,
                 last_errno,
-                detail.as_deref(),
+                vfs_log_detail(request).as_deref(),
             );
             if deferred_reconcile {
                 enqueue_pending_vfs_mutation(request)?;
@@ -1055,39 +1204,15 @@ fn call_vfs_ipc_request_impl(
             return Err(last_errno);
         }
     };
-    diagnostics::log_slow_service_call(
+    diagnostics::log_slow_service_call_lazy(
         "vfsd",
         request.op,
         ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks()),
         request.pid,
         request.tid,
         response.len() as i64,
-        detail.as_deref(),
+        || vfs_log_detail(request),
     );
-    let response = match decode_fixed_response_boxed::<VfsIpcResponse>(response.as_slice())
-        .and_then(|decoded| {
-            validate_vfs_response_envelope(request.op, &decoded)?;
-            Ok(decoded)
-        }) {
-        Ok(decoded) => decoded,
-        Err(errno) => {
-            if deferred_reconcile {
-                enqueue_pending_vfs_mutation(request)?;
-            }
-            return Err(errno);
-        }
-    };
-    if vfs_response_needs_reconciliation(request, &response) {
-        enqueue_pending_vfs_mutation(request)?;
-    }
-    if response.status.unsigned_abs() == LINUX_EBUSY as u32 {
-        diagnostics::log_failed_service_call("vfsd", request.op,
-            ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks()), request.pid,
-            request.tid, LINUX_EBUSY, detail.as_deref());
-    }
-    if response.status == 0 && vfs_checkpoint_ack_required(request) {
-        let _ = acknowledge_vfs_checkpoint_mutation(request);
-    }
     Ok(response)
 }
 
@@ -1336,17 +1461,6 @@ pub(super) fn acquire_vfs_cursor_gate(remote_id: u64) -> Result<VfsCursorGate, i
             multitask::cond_resched();
         }
     }
-}
-
-fn validate_vfs_response_envelope(request_op: u16, response: &VfsIpcResponse) -> Result<(), i64> {
-    if response.version != VFS_IPC_ABI_VERSION
-        || response.op != request_op
-        || response.reserved0 != 0
-        || response.payload_len as usize > response.payload.len()
-    {
-        return Err(LINUX_EINVAL);
-    }
-    Ok(())
 }
 
 pub fn current_input_device_description(fd: u64) -> Option<(u64, u16, u64)> {
@@ -2436,7 +2550,7 @@ fn decode_netd_ipc_response(
     Ok(decoded)
 }
 
-pub fn ensure_vfs_status(response: &VfsIpcResponse) -> Result<(), i64> {
+pub fn ensure_vfs_status(response: &VfsServiceResponse) -> Result<(), i64> {
     check_ipc_status(response.status)
 }
 

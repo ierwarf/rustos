@@ -135,6 +135,28 @@ static SERVICE_ENDPOINT_REGISTRY_MUTATION: TrackedSpinLock<
     (),
     { LockClass::ServiceEndpointRegistry as u8 },
 > = TrackedSpinLock::new(());
+// Even = idle, odd = registry publication mutation in progress under `SERVICE_ENDPOINT_REGISTRY_MUTATION`.
+static SERVICE_PUBLICATION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct PublicationSeqWriteGuard;
+
+impl PublicationSeqWriteGuard {
+    #[inline]
+    fn begin() -> Self {
+        let prev = SERVICE_PUBLICATION_SEQ.load(Ordering::Relaxed);
+        SERVICE_PUBLICATION_SEQ.store(prev + 1, Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for PublicationSeqWriteGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = SERVICE_PUBLICATION_SEQ.load(Ordering::Relaxed);
+        SERVICE_PUBLICATION_SEQ.store(prev + 1, Ordering::Release);
+    }
+}
 static SERVICE_CALL_GRANTS: TrackedSpinLock<
     [ServiceCallGrant; MAX_SERVICE_CALL_GRANTS],
     { LockClass::ServiceCallGrant as u8 },
@@ -424,6 +446,7 @@ pub(crate) fn cleanup_service_endpoints_for_process(process_id: u64) {
     let mut revoked_epochs = [0_u64; MAX_SERVICE_ENDPOINTS];
     let mut revoked_count = 0usize;
     let registry_mutation = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
+    let pub_seq_guard = PublicationSeqWriteGuard::begin();
     {
         let mut grants = SERVICE_CALL_GRANTS.lock();
         clear_service_call_grants(grants.as_mut_slice(), process_id);
@@ -464,6 +487,7 @@ pub(crate) fn cleanup_service_endpoints_for_process(process_id: u64) {
             revoked_count += 1;
         }
     }
+    drop(pub_seq_guard);
     drop(registry_mutation);
     for (service_id, epoch) in revoked_services.into_iter().zip(revoked_epochs).take(revoked_count) {
         withdraw_frame_source_owner(service_id, epoch);
@@ -643,6 +667,67 @@ pub(super) fn with_service_publication<T>(service_id: u64, f: impl FnOnce(Option
     // ORDERING: Acquire pairs with the epoch Release in advance_service_endpoint_epoch.
     let epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
     f((endpoint != 0 && owner != 0 && epoch != 0).then_some((endpoint, owner, epoch)))
+}
+
+/// Verifies two service publications under one registry lock without holding
+/// the process table lock beneath it; returns the owner PIDs on success so
+/// the caller can verify process liveness after releasing the registry lock.
+pub(crate) fn verify_two_service_publications_with(
+    service_a: u64,
+    expected_epoch_a: u64,
+    service_b: u64,
+    check_b: impl FnOnce(u64, u64) -> bool,
+) -> Option<(u64, u64)> {
+    let idx_a = service_index(service_a)?;
+    let idx_b = service_index(service_b)?;
+    let mut check_b = Some(check_b);
+    let seq1 = SERVICE_PUBLICATION_SEQ.load(Ordering::Acquire);
+    let owner_pair = if seq1 & 1 == 0 {
+        let ep_a = SERVICE_ENDPOINTS[idx_a].load(Ordering::Acquire);
+        let owner_a = SERVICE_ENDPOINT_OWNERS[idx_a].load(Ordering::Acquire);
+        let epoch_a = SERVICE_ENDPOINT_EPOCHS[idx_a].load(Ordering::Acquire);
+        let ep_b = SERVICE_ENDPOINTS[idx_b].load(Ordering::Acquire);
+        let owner_b = SERVICE_ENDPOINT_OWNERS[idx_b].load(Ordering::Acquire);
+        let epoch_b = SERVICE_ENDPOINT_EPOCHS[idx_b].load(Ordering::Acquire);
+        core::sync::atomic::compiler_fence(Ordering::AcqRel);
+        if SERVICE_PUBLICATION_SEQ.load(Ordering::Acquire) == seq1 {
+            if ep_a == 0 || owner_a == 0 || epoch_a != expected_epoch_a || ep_b == 0 || owner_b == 0 || epoch_b == 0 {
+                return None;
+            }
+            let cb = check_b.take()?;
+            if !cb(owner_b, epoch_b) {
+                return None;
+            }
+            Some((owner_a, owner_b))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (owner_a, owner_b) = match owner_pair {
+        Some(pair) => pair,
+        None => {
+            let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
+            let ep_a = SERVICE_ENDPOINTS[idx_a].load(Ordering::Acquire);
+            let owner_a = SERVICE_ENDPOINT_OWNERS[idx_a].load(Ordering::Acquire);
+            let epoch_a = SERVICE_ENDPOINT_EPOCHS[idx_a].load(Ordering::Acquire);
+            if ep_a == 0 || owner_a == 0 || epoch_a != expected_epoch_a {
+                return None;
+            }
+            let ep_b = SERVICE_ENDPOINTS[idx_b].load(Ordering::Acquire);
+            let owner_b = SERVICE_ENDPOINT_OWNERS[idx_b].load(Ordering::Acquire);
+            let epoch_b = SERVICE_ENDPOINT_EPOCHS[idx_b].load(Ordering::Acquire);
+            let cb = check_b.take()?;
+            if ep_b == 0 || owner_b == 0 || epoch_b == 0 || !cb(owner_b, epoch_b) {
+                return None;
+            }
+            (owner_a, owner_b)
+        }
+    };
+    (!multitask::is_user_process_exiting(owner_a)
+        && !multitask::is_user_process_exiting(owner_b))
+        .then_some((owner_a, owner_b))
 }
 
 fn next_service_endpoint_epoch(current: u64) -> Option<u64> {
@@ -1145,6 +1230,7 @@ fn revoke_service_endpoint_publication(service_id: u64) -> LinuxResult<()> {
         return Err(LINUX_EPERM);
     }
     // ORDERING: epoch read first, then Release clears endpoint -> owner -> caps.
+    let pub_seq_guard = PublicationSeqWriteGuard::begin();
     let retired_epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
     SERVICE_ENDPOINTS[index].store(0, Ordering::Release);
     SERVICE_ENDPOINT_OWNERS[index].store(0, Ordering::Release);
@@ -1155,6 +1241,7 @@ fn revoke_service_endpoint_publication(service_id: u64) -> LinuxResult<()> {
     }
     withdraw_pager_policy_owner(owner);
     advance_service_endpoint_epoch(index).expect("service endpoint epoch exhausted");
+    drop(pub_seq_guard);
     drop(registry_mutation);
     withdraw_frame_source_owner(service_id, retired_epoch);
     super::broker_ops::waitset_broker_ops::revoke_waitset_provider(service_id);
@@ -1216,6 +1303,7 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
     if !service_authorization_is_current(authorization) {
         return Err(LINUX_EAGAIN);
     }
+    let pub_seq_guard = PublicationSeqWriteGuard::begin();
     // ORDERING: lock held; Acquire pairs with the Release seal store below, whose
     // only writer is this serialized path.
     let sealed_rootd_owner = ROOTD_BOOTSTRAP_OWNER.load(Ordering::Acquire);
@@ -1249,6 +1337,7 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
         // ORDERING: Release mirror pairs with the Acquire fallback in linux_syscall_endpoint.
         LINUX_SYSCALL_ENDPOINT.store(endpoint, Ordering::Release);
     }
+    drop(pub_seq_guard);
     drop(registry_mutation);
     // No packet operation can use the new owner with the predecessor lease.
     drop(network_publication);

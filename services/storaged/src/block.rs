@@ -31,6 +31,7 @@ use rustos_user_abi::syscall::{
 };
 
 const WAIT_SLICE_MILLIS: u64 = 1_000;
+const WRITE_PIPELINE_DEPTH: usize = 32;
 // Windowed read cache, in-flight tracking and stream read-ahead live in
 // `read_engine`; this module is its DVM transport and the write/flush policy.
 static ENGINE: Engine = Engine::new();
@@ -61,7 +62,28 @@ pub(super) fn clear_quarantine_for_new_generation(new_generation: u64) {
     }
 }
 
+pub(super) fn cache_proof(generation: u64, publish: bool, quarantine: bool) -> Result<(), i32> {
+    use rustos_user_abi::syscall::{BLOCK_BROKER_FLAG_CACHE_QUARANTINE,
+        BLOCK_BROKER_OP_DVM_CACHE_PUBLISH, BLOCK_BROKER_OP_DVM_CACHE_WITHDRAW};
+    if generation == 0 { return Ok(()); }
+    syscall_block(&RustosBlockBrokerArgs {
+        abi_version: BLOCK_BROKER_ABI_VERSION,
+        op: if publish { BLOCK_BROKER_OP_DVM_CACHE_PUBLISH } else { BLOCK_BROKER_OP_DVM_CACHE_WITHDRAW },
+        expected_generation: generation,
+        flags: if quarantine { BLOCK_BROKER_FLAG_CACHE_QUARANTINE } else { 0 },
+        ..RustosBlockBrokerArgs::default()
+    }).map(|_| ())
+}
+
 fn quarantine_provider(ticket: DvmBlockTicketWire, cause: &str) {
+    // Withdraw the cache proof before announcing local quarantine. If the
+    // owner lease has gone away, no consumer can validate that proof either.
+    if cache_proof(ticket.generation, false, true).is_err() {
+        // The publisher must not stay alive with an unverifiable withdrawal.
+        // Unit tests do not issue real broker mutations.
+        #[cfg(not(test))]
+        std::process::exit(125);
+    }
     latch_quarantine(&QUARANTINED_GENERATION, ticket.generation);
     clear_read_cache();
     eprintln!(
@@ -162,15 +184,29 @@ pub(super) fn wait_for_readiness_change(expected_generation: u64, deadline: Inst
 }
 
 fn wait_for_ticket_set(tickets: &[DvmBlockTicketWire], deadline: Instant) -> Result<(), i32> {
+    wait_for_ticket_set_with_flags(
+        tickets,
+        BLOCK_BROKER_FLAG_WATCH_NEW_READS,
+        deadline,
+        BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS,
+    )
+}
+
+fn wait_for_ticket_set_with_flags(
+    tickets: &[DvmBlockTicketWire],
+    flags: u32,
+    deadline: Instant,
+    max_slice_ms: u64,
+) -> Result<(), i32> {
     if tickets.is_empty() || tickets.len() > BLOCK_BROKER_WAIT_TICKET_SET_MAX {
         return Err(libc::EINVAL);
     }
-    let timeout_ms = wait_timeout_ms(deadline.saturating_duration_since(Instant::now()), BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS)
+    let timeout_ms = wait_timeout_ms(deadline.saturating_duration_since(Instant::now()), max_slice_ms)
         .ok_or(libc::ETIMEDOUT)?;
     let wait = RustosBlockBrokerArgs {
         abi_version: BLOCK_BROKER_ABI_VERSION,
         op: BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET,
-        flags: BLOCK_BROKER_FLAG_WATCH_NEW_READS,
+        flags,
         buffer_ptr: tickets.as_ptr() as u64,
         buffer_len: tickets.len() as u64,
         timeout_ms,
@@ -374,6 +410,253 @@ pub(super) fn write_with_info(
         }
         result
     })
+}
+
+trait WritePipelineTransport {
+    fn invalidate_range(&self, generation: u64, lba: u64, block_count: u64);
+    fn clear_cache(&self);
+    fn submit_write(
+        &self,
+        expected_generation: u64,
+        lba: u64,
+        block_count: u64,
+        bytes: &[u8],
+    ) -> Result<DvmBlockTicketWire, i32>;
+    fn try_collect_write(&self, ticket: DvmBlockTicketWire) -> Result<bool, i32>;
+    fn wait_ticket_set(&self, tickets: &[DvmBlockTicketWire], deadline: Instant) -> Result<(), i32>;
+    fn cancel(&self, ticket: DvmBlockTicketWire);
+    fn quarantine(&self, ticket: DvmBlockTicketWire, cause: &str);
+}
+
+struct DvmWritePipelineTransport;
+
+impl WritePipelineTransport for DvmWritePipelineTransport {
+    fn invalidate_range(&self, generation: u64, lba: u64, block_count: u64) {
+        invalidate_read_cache_range(generation, lba, block_count);
+    }
+
+    fn clear_cache(&self) {
+        clear_read_cache();
+    }
+
+    fn submit_write(
+        &self,
+        expected_generation: u64,
+        lba: u64,
+        block_count: u64,
+        bytes: &[u8],
+    ) -> Result<DvmBlockTicketWire, i32> {
+        submit(
+            expected_generation,
+            BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
+            lba,
+            block_count,
+            0,
+            bytes.as_ptr(),
+            bytes.len(),
+        )
+    }
+
+    fn try_collect_write(&self, ticket: DvmBlockTicketWire) -> Result<bool, i32> {
+        try_collect(ticket, None)
+    }
+
+    fn wait_ticket_set(&self, tickets: &[DvmBlockTicketWire], deadline: Instant) -> Result<(), i32> {
+        wait_for_ticket_set_with_flags(tickets, 0, deadline, WAIT_SLICE_MILLIS)
+    }
+
+    fn cancel(&self, ticket: DvmBlockTicketWire) {
+        cancel_best_effort(ticket);
+    }
+
+    fn quarantine(&self, ticket: DvmBlockTicketWire, cause: &str) {
+        quarantine_provider(ticket, cause);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingPipelineWrite {
+    index: usize,
+    lba: u64,
+    block_count: u64,
+    ticket: DvmBlockTicketWire,
+}
+
+pub(super) fn write_group_pipelined(
+    info: BlockInfo,
+    expected_generation: u64,
+    runs: &[rustos_user_abi::syscall::storage_write_batch::Run<'_>],
+    completed: &mut u64,
+    is_late: impl Fn() -> bool,
+) -> Result<(), i32> {
+    write_group_pipelined_with(
+        &DvmWritePipelineTransport,
+        info,
+        expected_generation,
+        runs,
+        completed,
+        is_late,
+    )
+}
+
+fn write_group_pipelined_with(
+    transport: &dyn WritePipelineTransport,
+    info: BlockInfo,
+    expected_generation: u64,
+    runs: &[rustos_user_abi::syscall::storage_write_batch::Run<'_>],
+    completed: &mut u64,
+    is_late: impl Fn() -> bool,
+) -> Result<(), i32> {
+    const MAX_RUNS: usize = rustos_user_abi::syscall::storage_write_batch::MAX_RUNS;
+    require_generation(info, expected_generation)?;
+    if info.flags & BLOCK_BROKER_INFO_FLAG_READ_ONLY != 0 {
+        return Err(libc::EROFS);
+    }
+    if runs.is_empty() || runs.len() > MAX_RUNS {
+        return Err(libc::EINVAL);
+    }
+    for run in runs {
+        validate_write_extent(info, run.lba, run.blocks, run.bytes.len())?;
+    }
+
+    let mut in_flight = Vec::with_capacity(runs.len().min(WRITE_PIPELINE_DEPTH));
+    let mut done = [false; MAX_RUNS];
+    let mut confirmed_prefix = 0usize;
+    let mut next_to_submit = 0usize;
+    let mut submission_stop_err: Option<i32> = None;
+    let deadline = Instant::now() + COMPLETION_TIMEOUT;
+
+    while (next_to_submit < runs.len() && submission_stop_err.is_none()) || !in_flight.is_empty() {
+        while submission_stop_err.is_none()
+            && next_to_submit < runs.len()
+            && in_flight.len() < WRITE_PIPELINE_DEPTH
+        {
+            if is_late() {
+                submission_stop_err = Some(libc::ETIMEDOUT);
+                break;
+            }
+            let run = runs[next_to_submit];
+            transport.invalidate_range(expected_generation, run.lba, run.blocks);
+            match transport.submit_write(expected_generation, run.lba, run.blocks, run.bytes) {
+                Ok(ticket) => {
+                    in_flight.push(PendingPipelineWrite {
+                        index: next_to_submit,
+                        lba: run.lba,
+                        block_count: run.blocks,
+                        ticket,
+                    });
+                    next_to_submit += 1;
+                }
+                Err(libc::EAGAIN) if !in_flight.is_empty() => {
+                    // DVM ring slots are temporarily full; collect completed
+                    // writes to free slots before submitting more runs.
+                    break;
+                }
+                Err(err) => {
+                    submission_stop_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if in_flight.is_empty() {
+            if let Some(err) = submission_stop_err {
+                return Err(err);
+            }
+            continue;
+        }
+
+        let mut made_progress = false;
+        let mut idx = 0;
+        while idx < in_flight.len() {
+            let item = in_flight[idx];
+            match transport.try_collect_write(item.ticket) {
+                Ok(true) => {
+                    transport.invalidate_range(expected_generation, item.lba, item.block_count);
+                    done[item.index] = true;
+                    while confirmed_prefix < runs.len() && done[confirmed_prefix] {
+                        confirmed_prefix += 1;
+                    }
+                    *completed = confirmed_prefix as u64;
+                    in_flight.swap_remove(idx);
+                    made_progress = true;
+                }
+                Ok(false) => {
+                    idx += 1;
+                }
+                Err(err) => {
+                    return fail_in_flight_writes(
+                        transport,
+                        item.ticket,
+                        &in_flight,
+                        runs.len(),
+                        confirmed_prefix,
+                        completed,
+                        "write-outcome-unknown",
+                        err,
+                    );
+                }
+            }
+        }
+
+        if !in_flight.is_empty() && !made_progress {
+            let mut wait_tickets = [DvmBlockTicketWire::default(); WRITE_PIPELINE_DEPTH];
+            let count = in_flight.len();
+            for (dst, item) in wait_tickets[..count].iter_mut().zip(in_flight.iter()) {
+                *dst = item.ticket;
+            }
+            match transport.wait_ticket_set(&wait_tickets[..count], deadline) {
+                Ok(()) | Err(libc::EINTR) => {}
+                Err(libc::ETIMEDOUT) if Instant::now() < deadline => {}
+                Err(err) => {
+                    let cause = if err == libc::ETIMEDOUT {
+                        "completion-timeout"
+                    } else {
+                        "write-outcome-unknown"
+                    };
+                    return fail_in_flight_writes(
+                        transport,
+                        in_flight[0].ticket,
+                        &in_flight,
+                        runs.len(),
+                        confirmed_prefix,
+                        completed,
+                        cause,
+                        err,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(err) = submission_stop_err {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
+fn fail_in_flight_writes(
+    transport: &dyn WritePipelineTransport,
+    failed_ticket: DvmBlockTicketWire,
+    in_flight: &[PendingPipelineWrite],
+    total_runs: usize,
+    confirmed_prefix: usize,
+    completed: &mut u64,
+    cause: &str,
+    err: i32,
+) -> Result<(), i32> {
+    transport.quarantine(failed_ticket, cause);
+    transport.clear_cache();
+    for item in in_flight {
+        transport.cancel(item.ticket);
+    }
+    *completed = if in_flight.len() > 1 || in_flight.iter().any(|item| item.index > confirmed_prefix) {
+        total_runs as u64
+    } else {
+        confirmed_prefix as u64
+    };
+    Err(err)
 }
 
 fn write_admitted_with(
@@ -830,5 +1113,126 @@ mod tests {
             Ok(())
         );
         assert!(submitted);
+    }
+
+    #[test]
+    fn pipelined_write_submits_concurrently_handles_eagain_and_tracks_prefix() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        struct MockTransport {
+            ring_cap: usize,
+            next_id: RefCell<u64>,
+            ring: RefCell<BTreeMap<u64, u64>>,
+            max_concurrent: RefCell<usize>,
+            fail_request_id: Option<u64>,
+            quarantined: RefCell<Vec<(u64, &'static str)>>,
+            cancelled: RefCell<Vec<u64>>,
+            cleared: RefCell<bool>,
+        }
+
+        impl WritePipelineTransport for MockTransport {
+            fn invalidate_range(&self, _: u64, _: u64, _: u64) {}
+            fn clear_cache(&self) { *self.cleared.borrow_mut() = true; }
+            fn submit_write(
+                &self,
+                expected_generation: u64,
+                lba: u64,
+                _: u64,
+                _: &[u8],
+            ) -> Result<DvmBlockTicketWire, i32> {
+                let mut ring = self.ring.borrow_mut();
+                if ring.len() >= self.ring_cap {
+                    return Err(libc::EAGAIN);
+                }
+                let mut next = self.next_id.borrow_mut();
+                *next += 1;
+                let id = *next;
+                ring.insert(id, lba);
+                let mut max = self.max_concurrent.borrow_mut();
+                *max = (*max).max(ring.len());
+                Ok(DvmBlockTicketWire {
+                    generation: expected_generation,
+                    request_id: id,
+                    data_slot: id as u32,
+                    reserved0: 0,
+                })
+            }
+            fn try_collect_write(&self, ticket: DvmBlockTicketWire) -> Result<bool, i32> {
+                let mut ring = self.ring.borrow_mut();
+                if self.fail_request_id == Some(ticket.request_id) {
+                    ring.remove(&ticket.request_id);
+                    return Err(libc::EIO);
+                }
+                // Complete in reverse order of submission to exercise out-of-order completion.
+                if let Some((&highest_id, _)) = ring.last_key_value() {
+                    if highest_id == ticket.request_id {
+                        ring.remove(&ticket.request_id);
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            fn wait_ticket_set(&self, _: &[DvmBlockTicketWire], _: Instant) -> Result<(), i32> {
+                Ok(())
+            }
+            fn cancel(&self, ticket: DvmBlockTicketWire) {
+                self.cancelled.borrow_mut().push(ticket.request_id);
+            }
+            fn quarantine(&self, ticket: DvmBlockTicketWire, cause: &str) {
+                let msg = if cause == "completion-timeout" { "completion-timeout" } else { "write-outcome-unknown" };
+                self.quarantined.borrow_mut().push((ticket.request_id, msg));
+            }
+        }
+
+        let rw_info = BlockInfo { flags: 0, logical_block_size: 512, ..info() };
+        let buf = [0_u8; 512];
+        let runs: Vec<_> = (0..6u64)
+            .map(|i| rustos_user_abi::syscall::storage_write_batch::Run {
+                lba: i * 2,
+                blocks: 1,
+                bytes: &buf,
+            })
+            .collect();
+
+        let mock = MockTransport {
+            ring_cap: 3,
+            next_id: RefCell::new(0),
+            ring: RefCell::new(BTreeMap::new()),
+            max_concurrent: RefCell::new(0),
+            fail_request_id: None,
+            quarantined: RefCell::new(Vec::new()),
+            cancelled: RefCell::new(Vec::new()),
+            cleared: RefCell::new(false),
+        };
+        let mut completed = 0;
+        assert_eq!(
+            write_group_pipelined_with(&mock, rw_info, rw_info.generation, &runs, &mut completed, || false),
+            Ok(())
+        );
+        assert_eq!(completed, 6);
+        assert_eq!(*mock.max_concurrent.borrow(), 3);
+        assert!(!*mock.cleared.borrow());
+
+        // Mid-window error quarantines and marks uncertain batch rather than underreporting.
+        let failing_mock = MockTransport {
+            ring_cap: 4,
+            next_id: RefCell::new(0),
+            ring: RefCell::new(BTreeMap::new()),
+            max_concurrent: RefCell::new(0),
+            fail_request_id: Some(3),
+            quarantined: RefCell::new(Vec::new()),
+            cancelled: RefCell::new(Vec::new()),
+            cleared: RefCell::new(false),
+        };
+        let mut failed_completed = 0;
+        assert_eq!(
+            write_group_pipelined_with(&failing_mock, rw_info, rw_info.generation, &runs, &mut failed_completed, || false),
+            Err(libc::EIO)
+        );
+        assert_eq!(failed_completed, runs.len() as u64);
+        assert_eq!(failing_mock.quarantined.borrow().as_slice(), &[(3, "write-outcome-unknown")]);
+        assert!(*failing_mock.cleared.borrow());
+        assert_eq!(failing_mock.cancelled.borrow().len(), 4);
     }
 }

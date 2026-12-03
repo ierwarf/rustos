@@ -5,9 +5,10 @@ EXTENDS Integers, TLC
 Finite refinement of the rootd-retained vfsd open-description protocol.
 An OPEN is published only after every path chunk is durable.
 For regular files (kind = "file"), the kernel owns the live sequential cursor
-(kernelCursor), issues stateless positioned reads, advances kernelCursor only
-after user-copy succeeds, and flushes durableCursor at explicit settle points
-(lseek/write/fsync/CURSOR_SETTLE_SYNC). For directories (kind = "dir"),
+(kernelCursor), issues stateless positioned reads and cursor-synced non-O_APPEND
+writes, advances kernelCursor only after user-copy/write succeeds, and flushes
+durableCursor at explicit settle points (lseek/O_APPEND or zero-byte write/
+fsync/CURSOR_SETTLE_SYNC). For directories (kind = "dir"),
 getdents64 retains prepared/commit/cancel. CLOSE retains a tombstone through
 response loss and only an explicit visibility ACK permits compaction.
 ***************************************************************************)

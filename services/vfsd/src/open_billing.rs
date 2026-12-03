@@ -88,7 +88,7 @@ impl<T: RootdLink> OpenDescriptionBilling<T> {
         }
         Err(latest)
     }
-    pub fn ensure_open(&mut self, remote_id: u64, client_pid: u64) -> Result<Receipt, i32> {
+    pub fn prepare_open(&mut self, remote_id: u64, client_pid: u64) -> Result<Result<Receipt, Frame>, i32> {
         if remote_id == 0 || client_pid == 0 {
             return Err(22);
         }
@@ -101,7 +101,7 @@ impl<T: RootdLink> OpenDescriptionBilling<T> {
                     return Err(13);
                 }
                 if state == State::Funded {
-                    return self.ledger.receipt(remote_id).map_err(errno);
+                    return self.ledger.receipt(remote_id).map_err(errno).map(Ok);
                 }
                 if !matches!(state, State::ChargePrepared | State::ChargeInFlight) {
                     return Err(EBUSY);
@@ -109,11 +109,20 @@ impl<T: RootdLink> OpenDescriptionBilling<T> {
             }
             Err(err) => return Err(errno(err)),
         }
-        // The only cross-service IPC is between state transitions. There is
-        // no borrowed BTreeMap or storage lock in the call itself.
         let request = self.ledger.dispatch_charge(remote_id).map_err(errno)?;
-        let ack = self.control_retry(request)?;
+        Ok(Err(request))
+    }
+    pub fn commit_open_ack(&mut self, remote_id: u64, ack: Frame) -> Result<Receipt, i32> {
         self.ledger.charged(remote_id, ack).map_err(errno)
+    }
+    pub fn ensure_open(&mut self, remote_id: u64, client_pid: u64) -> Result<Receipt, i32> {
+        match self.prepare_open(remote_id, client_pid)? {
+            Ok(receipt) => Ok(receipt),
+            Err(request) => {
+                let ack = self.control_retry(request)?;
+                self.commit_open_ack(remote_id, ack)
+            }
+        }
     }
     /// Deferred, batched receipt-ACK drain: a no-op below `ACK_LOW_WATER`
     /// queued receipts, otherwise at most `ACK_MAX_CALLS` batched IPCs. There
@@ -145,11 +154,11 @@ impl<T: RootdLink> OpenDescriptionBilling<T> {
         self.flush_acks();
         Ok(())
     }
-    pub fn ensure_release(&mut self, remote_id: u64) -> Result<(), i32> {
+    pub fn prepare_close(&mut self, remote_id: u64) -> Result<Option<Frame>, i32> {
         let state = match self.ledger.pending(remote_id) {
             Ok((state, _)) => state,
             // A replayed legacy handle is not automatically a client debit.
-            Err(Error::Missing) => return Ok(()),
+            Err(Error::Missing) => return Ok(None),
             Err(err) => return Err(errno(err)),
         };
         if matches!(
@@ -159,16 +168,29 @@ impl<T: RootdLink> OpenDescriptionBilling<T> {
                 | State::CancelPrepared
                 | State::CancelInFlight
         ) {
-            return self.ensure_cancel(remote_id);
+            self.ledger.begin_cancel(remote_id).map_err(errno)?;
+            return self.ledger.dispatch_cancel(remote_id).map_err(errno).map(Some);
         }
-        if self.ledger.pending(remote_id).map_err(errno)?.0 == State::Funded {
+        if state == State::Funded {
             self.ledger.begin_release(remote_id).map_err(errno)?;
         }
-        let request = self.ledger.dispatch_release(remote_id).map_err(errno)?;
-        let ack = self.control_retry(request)?;
-        self.ledger.released(remote_id, ack).map_err(errno)?;
+        self.ledger.dispatch_release(remote_id).map_err(errno).map(Some)
+    }
+    pub fn commit_close_ack(&mut self, remote_id: u64, ack: Frame) -> Result<(), i32> {
+        if ack.operation == rustos_component_model::provider_wire::Operation::Cancel {
+            self.ledger.cancelled(remote_id, ack).map_err(errno)?;
+        } else {
+            self.ledger.released(remote_id, ack).map_err(errno)?;
+        }
         self.flush_acks();
         Ok(())
+    }
+    pub fn ensure_release(&mut self, remote_id: u64) -> Result<(), i32> {
+        let Some(request) = self.prepare_close(remote_id)? else {
+            return Ok(());
+        };
+        let ack = self.control_retry(request)?;
+        self.commit_close_ack(remote_id, ack)
     }
     pub fn is_funded(&self, remote_id: u64) -> bool {
         self.ledger

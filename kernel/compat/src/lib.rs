@@ -111,5 +111,6 @@ pub(crate) mod memory_pressure;
 pub(crate) mod library_cache;
 pub(crate) mod pager;
 pub(crate) mod pager_policy;
+pub(crate) mod vfs_clean_cache;
 
 pub mod api;
