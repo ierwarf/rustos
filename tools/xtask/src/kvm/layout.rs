@@ -26,23 +26,25 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
             config.boot_disk_image.display()
         );
     }
-    if !config.ovmf_path.is_file() {
+    if !config.cloud_hypervisor_firmware.is_file() {
         bail!(
-            "missing pinned OVMF firmware {}",
-            config.ovmf_path.display()
+            "missing Cloud Hypervisor firmware {}; run `tools/build-cloud-hypervisor.sh`",
+            config.cloud_hypervisor_firmware.display()
         );
     }
 
     let run_dir = config.build_dir.join("kvm");
-    // Every QEMU option below embeds paths under these roots; a ',' would split
-    // the option value and let path text inject QEMU properties.
-    for path in [&run_dir, &config.boot_disk_image, &config.ovmf_path] {
-        if path.to_string_lossy().contains(',') {
-            bail!(
-                "KVM path contains an unsupported QEMU option separator: {}",
-                path.display()
-            );
-        }
+    // Every Cloud Hypervisor option below embeds paths under these roots;
+    // option delimiters would split the option value and inject properties.
+    for path in [
+        &run_dir,
+        &config.boot_disk_image,
+        &config.cloud_hypervisor_firmware,
+        &config.cloud_hypervisor_bin,
+    ] {
+        ch_option_path(path).with_context(|| {
+            format!("KVM path contains an unsupported option delimiter: {}", path.display())
+        })?;
     }
     fs::create_dir_all(&run_dir)?;
     fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).with_context(|| {
@@ -256,17 +258,42 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
     let debugcon_log = run_dir.join("rustos-debugcon.log");
     let rustos_serial_log = run_dir.join("rustos-serial.log");
     let dvm_serial_log = run_dir.join("linux-dvm-serial.log");
-    let rustos_stderr_log = run_dir.join("rustos-qemu.stderr.log");
-    let dvm_stderr_log = run_dir.join("linux-dvm-qemu.stderr.log");
+    let rustos_stderr_log = run_dir.join("rustos-vmm.stderr.log");
+    let dvm_stderr_log = run_dir.join("linux-dvm-vmm.stderr.log");
+    let dvm_passt_log = run_dir.join("linux-dvm-passt.stderr.log");
+    let dvm_display_log = run_dir.join("linux-dvm-display.stderr.log");
+    let rustos_fault_injection_file = run_dir.join("rustos-fault-injection.spec");
     let dvm_input_ring = run_dir.join("dvm-input.ivshmem");
     let dvm_input_doorbell = run_dir.join("dvm-input-doorbell.sock");
     let rustos_monitor = run_dir.join("rustos-monitor.sock");
     if rustos_monitor.exists() {
         fs::remove_file(&rustos_monitor)?;
     }
-    let dvm_monitor = run_dir.join("dvm-monitor.sock");
-    if dvm_monitor.exists() {
-        fs::remove_file(&dvm_monitor)?;
+    let dvm_net_passt_socket = run_dir.join("dvm-net-passt.sock");
+    let dvm_gpu_scanout_socket = run_dir.join("dvm-gpu-scanout.sock");
+    let dvm_gpu_screendump_socket = run_dir.join("dvm-gpu-screendump.sock");
+    let dvm_kbd_socket = run_dir.join("dvm-kbd.sock");
+    let dvm_tablet_socket = run_dir.join("dvm-tablet.sock");
+    for sock in [
+        &dvm_net_passt_socket,
+        &dvm_gpu_scanout_socket,
+        &dvm_gpu_screendump_socket,
+        &dvm_kbd_socket,
+        &dvm_tablet_socket,
+        &rustos_fault_injection_file,
+    ] {
+        if sock.exists() {
+            fs::remove_file(sock)?;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&run_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with("dvm-vsock-")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
     let dvm_control_secret = run_dir.join("linux-dvm-control.secret");
     let control_secret = ControlSecret::random()?;
@@ -278,6 +305,8 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
         &dvm_serial_log,
         &rustos_stderr_log,
         &dvm_stderr_log,
+        &dvm_passt_log,
+        &dvm_display_log,
     ] {
         prepare_runtime_log(log, !options.dry_run)?;
     }
@@ -292,10 +321,18 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
         dvm_serial_log,
         rustos_stderr_log,
         dvm_stderr_log,
+        dvm_passt_log,
+        dvm_display_log,
+        rustos_fault_injection_file,
         dvm_input_ring,
         dvm_input_doorbell,
         rustos_monitor,
-        dvm_monitor,
+        dvm_net_passt_socket,
+        dvm_gpu_scanout_socket,
+        dvm_gpu_screendump_socket,
+        dvm_kbd_socket,
+        dvm_tablet_socket,
+        dvm_vsock_generation: AtomicU32::new(0),
         dvm_control_secret,
         _display_backing_dir: display_backing_dir,
         gui_dvm_surfaces,
@@ -880,7 +917,7 @@ fn write_private_kvm_contracts(
 /// Copies a raw disk image while preserving zero-filled regions as filesystem
 /// sparse holes so repeated 1+ GiB boot copies do not bloat on-disk blocks.
 fn copy_sparse_file(src_path: &Path, dst_path: &Path) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::Write;
 
     let mut src = std::fs::File::open(src_path)?;
     let len = src.metadata()?.len();
@@ -890,21 +927,120 @@ fn copy_sparse_file(src_path: &Path, dst_path: &Path) -> Result<()> {
         .truncate(true)
         .open(dst_path)?;
     dst.set_len(len)?;
-    let mut buf = vec![0_u8; 64 * 1024];
+    #[cfg(target_os = "linux")]
+    if try_copy_sparse_file_linux(&src, &dst, len)? {
+        dst.flush()?;
+        return Ok(());
+    }
+    copy_sparse_data(&mut src, &mut dst, len)?;
+    dst.flush()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_copy_sparse_file_linux(src: &std::fs::File, dst: &std::fs::File, len: u64) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let src_fd = src.as_raw_fd();
+    let dst_fd = dst.as_raw_fd();
     let mut offset = 0_u64;
+    let mut copied_any = false;
     while offset < len {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
+        // SAFETY: `src_fd` is a valid open descriptor owned by `src` for this call.
+        let data_start = unsafe { libc::lseek64(src_fd, offset as libc::off64_t, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            if !copied_any
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                )
+            {
+                return Ok(false);
+            }
+            return Err(err.into());
+        }
+        let data_start = (data_start as u64).min(len);
+        if data_start >= len {
             break;
         }
+        // SAFETY: `src_fd` is a valid open descriptor owned by `src` for this call.
+        let hole_start =
+            unsafe { libc::lseek64(src_fd, data_start as libc::off64_t, libc::SEEK_HOLE) };
+        if hole_start < 0 {
+            let err = std::io::Error::last_os_error();
+            if !copied_any
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                )
+            {
+                return Ok(false);
+            }
+            return Err(err.into());
+        }
+        let data_end = (hole_start as u64).min(len);
+        let mut in_off = data_start as libc::off64_t;
+        let mut out_off = data_start as libc::off64_t;
+        while (in_off as u64) < data_end {
+            let remaining = (data_end - in_off as u64) as usize;
+            // SAFETY: `src_fd` and `dst_fd` are open regular-file descriptors, and `in_off`/`out_off` are valid aligned pointers.
+            let written = unsafe {
+                libc::copy_file_range(src_fd, &mut in_off, dst_fd, &mut out_off, remaining, 0)
+            };
+            if written < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if !copied_any
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL)
+                    )
+                {
+                    return Ok(false);
+                }
+                return Err(err.into());
+            }
+            if written == 0 {
+                bail!("source shortened during sparse snapshot");
+            }
+            copied_any = true;
+        }
+        offset = data_end;
+    }
+    Ok(true)
+}
+
+fn chunk_has_nonzero_byte(chunk: &[u8]) -> bool {
+    let mut chunks = chunk.chunks_exact(16);
+    if chunks.any(|c| c != [0_u8; 16]) {
+        return true;
+    }
+    chunks.remainder().iter().any(|&b| b != 0)
+}
+
+fn copy_sparse_data(src: &mut impl std::io::Read, dst: &mut (impl std::io::Write + std::io::Seek), len: u64) -> Result<()> {
+    use std::io::SeekFrom;
+    let mut buf = vec![0_u8; 1024 * 1024];
+    let mut offset = 0_u64;
+    while offset < len {
+        // The original length is the snapshot geometry. A premature EOF must
+        // not turn the missing suffix into sparse zeroes, and a concurrently
+        // growing source must not extend this fixed-size destination.
+        let n = usize::try_from((len - offset).min(buf.len() as u64))?;
+        src.read_exact(&mut buf[..n]).context("source shortened during sparse snapshot")?;
         let chunk = &buf[..n];
-        if chunk.iter().any(|&b| b != 0) {
+        if chunk_has_nonzero_byte(chunk) {
             dst.seek(SeekFrom::Start(offset))?;
             dst.write_all(chunk)?;
         }
         offset += n as u64;
     }
-    dst.flush()?;
     Ok(())
 }
 
@@ -936,12 +1072,53 @@ fn read_private_kvm_file(runtime_disk: &Path, path: &str) -> Result<Vec<u8>> {
     Ok(contents)
 }
 
-fn require_qemu(config: &Config) -> Result<PathBuf> {
-    resolve_command_path(&config.kvm_qemu_bin).with_context(|| {
-        format!(
-            "missing KVM QEMU command {}; install qemu-system-x86 or set KVM_QEMU_BIN",
-            Path::new(&config.kvm_qemu_bin).display()
-        )
+struct CloudHypervisorBins {
+    vmm: PathBuf,
+    firmware: PathBuf,
+    display_viewer: Option<PathBuf>,
+    passt: Option<PathBuf>,
+}
+
+fn require_cloud_hypervisor(config: &Config, display: GuestDisplay) -> Result<CloudHypervisorBins> {
+    if !config.cloud_hypervisor_bin.is_file() {
+        bail!(
+            "missing Cloud Hypervisor binary {}; run `tools/build-cloud-hypervisor.sh`",
+            config.cloud_hypervisor_bin.display()
+        );
+    }
+    if !config.cloud_hypervisor_firmware.is_file() {
+        bail!(
+            "missing Cloud Hypervisor firmware {}; run `tools/build-cloud-hypervisor.sh`",
+            config.cloud_hypervisor_firmware.display()
+        );
+    }
+    let display_viewer = if display == GuestDisplay::DvmGtk {
+        if !config.cloud_hypervisor_display_bin.is_file() {
+            bail!(
+                "missing Cloud Hypervisor display viewer {}; run `tools/build-cloud-hypervisor.sh`",
+                config.cloud_hypervisor_display_bin.display()
+            );
+        }
+        Some(config.cloud_hypervisor_display_bin.clone())
+    } else {
+        None
+    };
+    let passt = if display != GuestDisplay::Physical {
+        if !config.kvm_passt_bin.is_file() {
+            bail!(
+                "missing DVM passt binary {}; run `tools/kvm-passt/build.sh`",
+                config.kvm_passt_bin.display()
+            );
+        }
+        Some(config.kvm_passt_bin.clone())
+    } else {
+        None
+    };
+    Ok(CloudHypervisorBins {
+        vmm: config.cloud_hypervisor_bin.clone(),
+        firmware: config.cloud_hypervisor_firmware.clone(),
+        display_viewer,
+        passt,
     })
 }
 
@@ -1437,23 +1614,34 @@ fn mesa_dri_prime_for_pci_bdf(bdf: &str) -> Result<String> {
     ))
 }
 
-fn require_vhost_vsock() -> Result<()> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(VHOST_VSOCK_DEVICE)
-        .with_context(|| {
-            format!(
-                "KVM DVM control requires read/write access to {VHOST_VSOCK_DEVICE}; grant the launch user access before running kvm-smoke"
-            )
-        })?;
-    Ok(())
+fn wait_for_expected_dvm_pid(expected_pid: &AtomicI32, timeout: Duration) -> Result<libc::pid_t> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .context("DVM PID wait deadline overflow")?;
+    loop {
+        let pid = expected_pid.load(Ordering::Acquire);
+        if pid > 0 {
+            return Ok(pid);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for Cloud Hypervisor DVM child PID");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
+fn next_dvm_vsock_base(layout: &KvmLayout) -> PathBuf {
+    let seq = layout.dvm_vsock_generation.fetch_add(1, Ordering::AcqRel);
+    layout.run_dir.join(format!("dvm-vsock-{seq}"))
+}
+
+#[expect(clippy::too_many_arguments)]
 fn start_dvm_input_relay(
     config: &Config,
     timeout: Duration,
     guest_cid: u32,
+    vsock_base: PathBuf,
+    expected_dvm_pid: Arc<AtomicI32>,
     input_doorbell: PathBuf,
     input_ring: PathBuf,
     control_secret_path: PathBuf,
@@ -1462,7 +1650,8 @@ fn start_dvm_input_relay(
     let contract_path = dvm_dir(config).join(DVM_CONTROL_CONTRACT);
     let contract = HostControlContract::from_env_file(&contract_path)?;
     let control_secret = ControlSecret::from_hex_file(&control_secret_path)?;
-    let listener = HostControlListener::bind(guest_cid, contract, control_secret)?;
+    let listener =
+        CloudHypervisorControlListener::bind(&vsock_base, guest_cid, contract, control_secret)?;
     // Preserve both the one-time readiness proof and a terminal relay error.
     // A one-slot channel can otherwise drop an error that races immediately
     // after readiness, turning a broken input stream into an unrelated timeout.
@@ -1472,7 +1661,9 @@ fn start_dvm_input_relay(
         let result = (|| {
             wait_for_input_relay_gate(&gate, timeout)?;
             let mut sink = InputRingSink::connect(&input_doorbell, &input_ring, timeout)?;
+            let pid = wait_for_expected_dvm_pid(&expected_dvm_pid, timeout)?;
             listener.relay_input_once_with_ready(
+                pid,
                 timeout,
                 DVM_INPUT_POLICY_READY_TIMEOUT,
                 &mut sink,
@@ -1493,6 +1684,8 @@ fn start_dvm_input_relay(
 fn start_dvm_input_relay_unbounded(
     config: &Config,
     guest_cid: u32,
+    vsock_base: PathBuf,
+    expected_dvm_pid: Arc<AtomicI32>,
     input_doorbell: PathBuf,
     input_ring: PathBuf,
     control_secret_path: PathBuf,
@@ -1501,15 +1694,23 @@ fn start_dvm_input_relay_unbounded(
     let contract_path = dvm_dir(config).join(DVM_CONTROL_CONTRACT);
     let contract = HostControlContract::from_env_file(&contract_path)?;
     let control_secret = ControlSecret::from_hex_file(&control_secret_path)?;
-    let listener = HostControlListener::bind(guest_cid, contract, control_secret)?;
+    let listener =
+        CloudHypervisorControlListener::bind(&vsock_base, guest_cid, contract, control_secret)?;
     thread::spawn(move || {
         while !gate.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(1));
         }
+        let pid = loop {
+            let pid = expected_dvm_pid.load(Ordering::Acquire);
+            if pid > 0 {
+                break pid;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
         // The input ivshmem broker deliberately tears down the whole fixed
         // topology when either peer disconnects. Keep peer 1 alive across
         // bounded vsock setup failures; otherwise a DVM that becomes ready
-        // just after the first ten-second accept deadline can never reconnect.
+        // just after the first accept deadline can never reconnect.
         let mut sink = loop {
             match InputRingSink::connect(&input_doorbell, &input_ring, Duration::from_secs(1)) {
                 Ok(sink) => break sink,
@@ -1522,7 +1723,7 @@ fn start_dvm_input_relay_unbounded(
             }
         };
         loop {
-            if let Err(error) = listener.relay_input_once_unbounded(&mut sink) {
+            if let Err(error) = listener.relay_input_once_unbounded(pid, &mut sink) {
                 eprintln!("xtask: interactive DVM input relay disconnected: {error:#}");
                 thread::sleep(Duration::from_millis(100));
             }
@@ -1782,6 +1983,16 @@ mod run_archive_tests {
         let serial = names.iter().find(|name| name.ends_with(".dvm.txt")).unwrap();
         assert_eq!(fs::read_to_string(history.join(serial)).unwrap(), "dvm");
         assert!(names.iter().any(|name| name.ends_with(".log")));
+    }
+
+    #[test]
+    fn sparse_snapshot_rejects_short_source_and_does_not_copy_growth() {
+        use std::io::Cursor;
+        let mut dst = Cursor::new(vec![0; 4]);
+        assert!(super::copy_sparse_data(&mut Cursor::new(vec![1, 2]), &mut dst, 4).is_err());
+        let mut dst = Cursor::new(vec![0; 2]);
+        super::copy_sparse_data(&mut Cursor::new(vec![1, 2, 3, 4]), &mut dst, 2).unwrap();
+        assert_eq!(dst.into_inner(), vec![1, 2]);
     }
 
     #[test]

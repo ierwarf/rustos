@@ -143,7 +143,7 @@ fn start_service_health_worker() -> Result<(), std::io::Error> {
                 let now = rustos_svc_runtime::syscall::monotonic_nanos();
                 let _ = health.poll(now);
                 // timing(heartbeat): the supervisor times this service out when pulses stop, so the pulse is the clock, not a poll of any condition
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(1_000));
             }
         })
         .map(|_| ())

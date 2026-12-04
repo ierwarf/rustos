@@ -625,9 +625,9 @@ impl<D> Backend<D> {
         self.backend.dispatch_client_limited(data, client_id.id, max_requests)
     }
 
-    /// RustOS patch: the clients the poll fd currently reports readable (at most `max`),
-    /// without consuming anything. Level-triggered: a client with unread kernel bytes is
-    /// reported again until dispatched to `WouldBlock`.
+    /// RustOS patch: retry blocked output when writable, and return the clients
+    /// needing input dispatch (at most `max`). Unread kernel bytes stay level-ready;
+    /// a writable-only client is not dispatched for input.
     ///
     /// **Note:** only the rust backend on epoll platforms provides this.
     #[cfg(all(

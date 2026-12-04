@@ -38,7 +38,7 @@ pub(crate) const THREAD_STALE_NS: u64 = 1_000_000_000;
 /// way a crossing is found.
 // timing(heartbeat): the liveness beat read by the supervisor watchdog; a crossing is
 // found by the kernel's endpoint latch, not by this bound.
-pub(crate) const HEARTBEAT_MS: u64 = 250;
+pub(crate) const HEARTBEAT_MS: u64 = 500;
 const _: () = assert!(HEARTBEAT_MS * 2 * 1_000_000 <= THREAD_STALE_NS);
 
 /// How long the pressure thread parks after a pass. While pressure is engaged

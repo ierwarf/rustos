@@ -82,6 +82,8 @@ impl PointerSurface {
 
 struct InputQueue {
     events: VecDeque<input_evdev::InputEvent>,
+    // Remaining evdev records from one native event on a short read.
+    evdev_tail: VecDeque<input_evdev::LinuxInputEvent>,
     dvm_keyboard: KeyboardDriver,
     dvm_keyboard_observed: bool,
     dvm_pointer_observed: bool,
@@ -98,6 +100,7 @@ impl Default for InputQueue {
     fn default() -> Self {
         Self {
             events: VecDeque::new(),
+            evdev_tail: VecDeque::new(),
             dvm_keyboard: KeyboardDriver::default(),
             dvm_keyboard_observed: false,
             dvm_pointer_observed: false,
@@ -152,7 +155,44 @@ impl DvmIngressLogState {
     }
 }
 
-fn lock_input_queue(queue: &SharedInputQueue) -> MutexGuard<'_, InputQueue> {
+struct InputQueueGuard<'a> {
+    inner: Option<MutexGuard<'a, InputQueue>>,
+    before: [bool; 2],
+}
+
+impl<'a> InputQueueGuard<'a> {
+    fn new(inner: MutexGuard<'a, InputQueue>) -> Self {
+        let before = inner.levels();
+        Self { inner: Some(inner), before }
+    }
+}
+
+impl std::ops::Deref for InputQueueGuard<'_> {
+    type Target = InputQueue;
+
+    fn deref(&self) -> &InputQueue { self.inner.as_deref().unwrap() }
+}
+
+impl std::ops::DerefMut for InputQueueGuard<'_> {
+    fn deref_mut(&mut self) -> &mut InputQueue { self.inner.as_deref_mut().unwrap() }
+}
+
+impl Drop for InputQueueGuard<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.inner.take().unwrap();
+        let after = queue.levels();
+        if self.before == after { return; }
+        queue.readiness_generation = queue.readiness_generation.checked_add(1)
+            .expect("inputd readiness generation exhausted");
+        let generation = queue.readiness_generation;
+        // Wait-set wake fan-out must not hold the policy queue lock. The
+        // broker refuses out-of-order local generations for each access ABI.
+        drop(queue);
+        publish_readiness(generation, self.before, after);
+    }
+}
+
+fn lock_input_queue(queue: &SharedInputQueue) -> InputQueueGuard<'_> {
     loop {
         let mut handoff = queue.handoff.lock().unwrap_or_else(|_| {
             debug_line("inputd: input queue handoff synchronization failed");
@@ -174,14 +214,14 @@ fn lock_input_queue(queue: &SharedInputQueue) -> MutexGuard<'_, InputQueue> {
             std::process::exit(134);
         });
         if !handoff.ingestion_waiting {
-            return guard;
+            return InputQueueGuard::new(guard);
         }
         drop(handoff);
         drop(guard);
     }
 }
 
-fn lock_input_queue_for_ingestion(queue: &SharedInputQueue) -> MutexGuard<'_, InputQueue> {
+fn lock_input_queue_for_ingestion(queue: &SharedInputQueue) -> InputQueueGuard<'_> {
     {
         let mut handoff = queue.handoff.lock().unwrap_or_else(|_| {
             debug_line("inputd: input queue handoff synchronization failed");
@@ -205,7 +245,7 @@ fn lock_input_queue_for_ingestion(queue: &SharedInputQueue) -> MutexGuard<'_, In
         handoff.ingestion_waiting = false;
         queue.handoff_changed.notify_all();
     }
-    guard
+    InputQueueGuard::new(guard)
 }
 
 impl InputQueue {
@@ -227,11 +267,8 @@ impl InputQueue {
         if !self.make_room_for(event) {
             return;
         }
-        let was_empty = self.events.is_empty();
+        // Readiness is published once from the enclosing queue transaction.
         self.events.push_back(event);
-        if was_empty {
-            self.advance_readiness_generation();
-        }
     }
 
     /// Overflow policy for a full queue. Returns whether `event` may be queued.
@@ -330,11 +367,7 @@ impl InputQueue {
 
     #[cfg(test)]
     fn pop_front(&mut self) -> Option<input_evdev::InputEvent> {
-        let event = self.events.pop_front();
-        if event.is_some() && self.events.is_empty() {
-            self.advance_readiness_generation();
-        }
-        event
+        self.events.pop_front()
     }
 
     fn consume_prefix(&mut self, count: usize) {
@@ -342,25 +375,11 @@ impl InputQueue {
             return;
         }
         drop(self.events.drain(..count));
-        if self.events.is_empty() {
-            self.advance_readiness_generation();
-        }
     }
 
-    /// Publish every readiness transition, in both directions.
-    ///
-    /// Only the arrival edge used to be published, so ring0 knew when the
-    /// queue filled but never when it drained, and could not answer a
-    /// readiness question from what it already held - it had to ask over IPC.
-    /// A queue that goes empty is a readiness fact of exactly the same kind as
-    /// one that goes non-empty, and publishing both is what lets the waitset
-    /// answer locally.
-    fn advance_readiness_generation(&mut self) {
-        self.readiness_generation = self
-            .readiness_generation
-            .checked_add(1)
-            .expect("inputd readiness generation exhausted");
-        publish_readiness(self.readiness_generation, !self.events.is_empty());
+    fn levels(&self) -> [bool; 2] {
+        let native = !self.events.is_empty();
+        [native, native || !self.evdev_tail.is_empty()]
     }
 
     fn set_pointer_surface(&mut self, width: u32, height: u32, generation: u64) -> Result<(), i32> {
@@ -777,14 +796,14 @@ mod tests {
 
     #[test]
     fn readiness_generation_closes_empty_queue_lost_wake_window() {
-        let mut queue = InputQueue::default();
-        let initial = queue.readiness_generation;
-        queue.push(pointer_motion(1, 0));
-        assert_eq!(queue.readiness_generation, initial + 1);
-        queue.push(pointer_motion(2, 0));
-        assert_eq!(queue.readiness_generation, initial + 1);
-        assert!(queue.pop_front().is_some());
-        assert_eq!(queue.readiness_generation, initial + 2);
+        let queue = Arc::new(SharedInputQueueState::new());
+        let initial = lock_input_queue(&queue).readiness_generation;
+        lock_input_queue(&queue).push(pointer_motion(1, 0));
+        assert_eq!(lock_input_queue(&queue).readiness_generation, initial + 1);
+        lock_input_queue(&queue).push(pointer_motion(2, 0));
+        assert_eq!(lock_input_queue(&queue).readiness_generation, initial + 1);
+        assert!(lock_input_queue(&queue).pop_front().is_some());
+        assert_eq!(lock_input_queue(&queue).readiness_generation, initial + 2);
     }
 
     fn pointer_packet(buttons: u8, dx: i16, dy: i16) -> InputPointerPacketWire {
@@ -1006,6 +1025,26 @@ mod tests {
         assert!(queue.is_empty());
     }
 
+    #[test]
+    fn single_record_evdev_reads_keep_packet_suffix_readable() {
+        use input_evdev::*;
+        let queue = Arc::new(SharedInputQueueState::new());
+        let mut payload = [0u8; super::INPUTD_READ_PAYLOAD_CAPACITY];
+        let record = size_of::<LinuxInputEvent>();
+        let motion = pointer_motion(1, 2);
+        let mut packet = [LinuxInputEvent::default(); MAX_EVDEV_EVENTS_PER_INPUT_EVENT];
+        let count = translate_input_events_to_evdev(&[motion], &mut packet).unwrap();
+        lock_input_queue(&queue).push(motion);
+        for (index, expected) in packet[..count].iter().enumerate() {
+            let mut shared = lock_input_queue(&queue);
+            assert_eq!(super::fill_evdev_payload(&mut shared, &mut payload, record - 1), Err(libc::EINVAL));
+            assert_eq!(super::fill_evdev_payload(&mut shared, &mut payload, record), Ok(record));
+            assert_eq!(super::read_unaligned::<LinuxInputEvent>(&payload[..record]), *expected);
+            assert_eq!(shared.levels(), [false, index + 1 < count]);
+        }
+        assert_eq!(lock_input_queue(&queue).levels(), [false, false]);
+    }
+
     fn wrapped_read_queue() -> InputQueue {
         use input_evdev::*;
         let mut queue = InputQueue::default();
@@ -1036,7 +1075,9 @@ mod tests {
 
     #[test]
     fn native_bulk_read_preserves_wrapped_order_partial_drain_and_padding() {
-        let mut queue = wrapped_read_queue();
+        let shared = Arc::new(SharedInputQueueState::new());
+        *lock_input_queue(&shared) = wrapped_read_queue();
+        let mut queue = lock_input_queue(&shared);
         let mut expected = Vec::new();
         for event in &queue.events {
             expected.extend_from_slice(&event.kind.to_ne_bytes());
@@ -1061,13 +1102,16 @@ mod tests {
         assert_eq!(&payload[..rest], &expected[first_bytes..]);
         assert!(payload[rest..].iter().all(|&byte| byte == 0xa5));
         assert!(queue.is_empty());
-        assert_eq!(queue.readiness_generation, generation + 1);
+        drop(queue);
+        assert_eq!(lock_input_queue(&shared).readiness_generation, generation + 1);
     }
 
     #[test]
     fn evdev_bulk_read_matches_contiguous_translation_across_deque_wrap() {
         use input_evdev::*;
-        let mut queue = wrapped_read_queue();
+        let shared = Arc::new(SharedInputQueueState::new());
+        *lock_input_queue(&shared) = wrapped_read_queue();
+        let mut queue = lock_input_queue(&shared);
         let input: Vec<_> = queue.events.iter().copied().collect();
         let capacity = input.len() * MAX_EVDEV_EVENTS_PER_INPUT_EVENT;
         let mut expected = vec![LinuxInputEvent::default(); capacity];
@@ -1083,7 +1127,8 @@ mod tests {
         }
         assert!(payload[written..].iter().all(|&byte| byte == 0xa5));
         assert!(queue.is_empty());
-        assert_eq!(queue.readiness_generation, generation + 1);
+        drop(queue);
+        assert_eq!(lock_input_queue(&shared).readiness_generation, generation + 1);
     }
 
     #[test]
@@ -1229,7 +1274,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=heartbeat.poll(now);
                 // timing(heartbeat): watchdog liveness proof at a fixed cadence independent of input traffic
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(1_000));
             }
         }).map(|_|())
 }
@@ -1756,6 +1801,7 @@ fn fill_native_payload(
     requested: usize,
 ) -> Result<usize, i32> {
     let event_size = size_of::<input_evdev::InputEvent>();
+    if requested != 0 && requested < event_size { return Err(libc::EINVAL); }
     let capacity = (requested.min(payload.len()) / event_size).min(queue.len());
     if capacity == 0 {
         return Ok(0);
@@ -1787,9 +1833,8 @@ fn fill_evdev_payload(
     }
     let event_size = size_of::<input_evdev::LinuxInputEvent>();
     let output_capacity = requested.min(payload.len()) / event_size;
-    if output_capacity < input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT || queue.is_empty() {
-        return Ok(0);
-    }
+    if requested != 0 && output_capacity == 0 { return Err(libc::EINVAL); }
+    if output_capacity == 0 || !queue.levels()[1] { return Ok(0); }
     EVDEV_SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         // Keep the high-water initialized length. Alternating small and large
@@ -1798,12 +1843,30 @@ fn fill_evdev_payload(
             scratch.resize(output_capacity, input_evdev::LinuxInputEvent::default());
         }
         let output = &mut scratch[..output_capacity];
+        let mut written_events = 0;
+        // A short read may leave a packet suffix. Its records (including
+        // SYN_REPORT) must precede translation of any later native event.
+        while written_events < output.len() {
+            let Some(event) = queue.evdev_tail.pop_front() else { break; };
+            output[written_events] = event;
+            written_events += 1;
+        }
         // Events with no evdev representation translate to nothing. An empty
         // result for a non-empty queue must not look like "no data" (EOF or
         // would-block) to the reader, so keep draining until something maps or
         // the queue is empty.
-        let mut written_events = 0usize;
         while written_events == 0 && !queue.is_empty() {
+            if output_capacity < input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT {
+                let mut packet = [input_evdev::LinuxInputEvent::default(); input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT];
+                let count = input_evdev::translate_input_events_to_evdev(
+                    std::slice::from_ref(queue.events.front().unwrap()), &mut packet,
+                ).map_err(|_| libc::EINVAL)?;
+                queue.consume_prefix(1);
+                written_events = count.min(output_capacity);
+                output[..written_events].copy_from_slice(&packet[..written_events]);
+                queue.evdev_tail.extend(&packet[written_events..count]);
+                continue;
+            }
             let max_input = (output_capacity / input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT)
                 .min(queue.len())
                 .min(input_evdev::MAX_INPUT_EVENTS_PER_READ);
@@ -1872,16 +1935,16 @@ fn merge_queue_stats(stats: &mut InputStatsWire, queue: &InputQueue) {
     stats.readiness_generation = queue.readiness_generation;
 }
 
-fn publish_readiness(generation: u64, ready: bool) {
+fn publish_readiness(generation: u64, before: [bool; 2], after: [bool; 2]) {
     #[cfg(test)]
-    let _ = (generation, ready);
+    let _ = (generation, before, after);
     #[cfg(not(test))]
     {
-        let flags = if ready { WAITSET_SIGNAL_FLAG_READY } else { 0 };
-        for object_id in [
-            WAITSET_INPUT_NATIVE_OBJECT_ID,
-            WAITSET_INPUT_EVDEV_OBJECT_ID,
-        ] {
+        for (index, object_id) in [WAITSET_INPUT_NATIVE_OBJECT_ID, WAITSET_INPUT_EVDEV_OBJECT_ID]
+            .into_iter().enumerate()
+        {
+            if before[index] == after[index] { continue; }
+            let flags = if after[index] { WAITSET_SIGNAL_FLAG_READY } else { 0 };
             let args = WaitSetSignalBrokerArgs {
                 abi_version: WAITSET_ABI_VERSION,
                 provider: WAITSET_PROVIDER_INPUTD,

@@ -1490,6 +1490,30 @@ pub fn current_fd_status_flags(fd: u64) -> Option<u64> {
     .flatten()
 }
 
+fn input_read_identity(fd: u64, access: u16) -> Option<(bool, u64)> {
+    multitask::with_current_user_process_state(|_, _, state| {
+        let entry = state.handles().get_entry(fd)?;
+        if !entry.rights().allows_read() { return None; }
+        match entry.handle() {
+            multitask::KernelHandle::Device(device)
+                if device.device_id() == kernel_object::api::device::DeviceId::Input =>
+            {
+                let kind = match device.access_kind() {
+                    kernel_object::api::device::DeviceAccessKind::Native => INPUTD_ACCESS_NATIVE,
+                    kernel_object::api::device::DeviceAccessKind::Evdev => INPUTD_ACCESS_EVDEV,
+                };
+                (kind == access).then_some((false, device.token_id()))
+            }
+            multitask::KernelHandle::RemoteVfs(remote)
+                if remote.kind() == multitask::RemoteVfsHandleKind::Device && remote.device_access() == access =>
+            {
+                Some((true, remote.remote_id()))
+            }
+            _ => None,
+        }
+    }).flatten()
+}
+
 pub fn read_input_device_via_inputd(
     fd: u64,
     user_ptr: u64,
@@ -1502,32 +1526,43 @@ pub fn read_input_device_via_inputd(
         if user_len == 0 {
             return Ok(0);
         }
+        let nonblocking = status_flags & linux_abi::O_NONBLOCK != 0;
+        let binding = if nonblocking { None } else {
+            Some((input_read_identity(fd, inputd_access).ok_or(LINUX_EBADF)?,
+                ipc_ops::service_endpoint_epoch(IPC_SERVICE_INPUTD).ok_or(LINUX_ENODEV)?))
+        };
         let mut request = new_inputd_request(INPUTD_IPC_OP_READ, inputd_access);
-        request.flags = ((status_flags & linux_abi::O_NONBLOCK != 0) as u32)
-            * INPUTD_READ_FLAG_NONBLOCK;
+        // Inputd always performs one bounded, nonblocking queue operation.
+        // Only the caller may park on input readiness, never the service.
+        request.flags = INPUTD_READ_FLAG_NONBLOCK;
         request.fd = fd;
         request.requested_len = user_len.min(INPUTD_READ_PAYLOAD_CAPACITY) as u64;
-        // A timeout here is NOT reported as `EAGAIN`, unlike the socket halves.
-        // The difference is measured, not stylistic: mapping it made the reader
-        // treat "inputd did not answer" as "nothing to read", so it returned
-        // immediately to an epoll that reports ready from inputd's published state
-        // and issues another non-idempotent read. Preserve timeout separately
-        // from a validated empty data reply.
-        let response = call_inputd_read_request(&request)?;
-        let payload = decode_inputd_read(&request, &response)?;
-        let read = payload.len();
-        if read == 0 {
-            return if status_flags & linux_abi::O_NONBLOCK != 0 {
-                Err(LINUX_EAGAIN)
+        loop {
+            // A consuming timeout must propagate: only an acknowledged empty
+            // reply is safe to repeat after a readiness wait.
+            let response = if let Some((identity, epoch)) = binding {
+                if input_read_identity(fd, inputd_access) != Some(identity) {
+                    return Err(LINUX_EBADF);
+                }
+                ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+                    IPC_SERVICE_INPUTD, epoch, as_bytes(&request),
+                    ipc_ops::ServiceIpcClass::InteractiveControl,
+                    rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS,
+                )?
             } else {
-                Ok(0)
+                call_inputd_read_request(&request)?
             };
+            let payload = decode_inputd_read(&request, &response)?;
+            if !payload.is_empty() {
+                user_ptr.checked_add(payload.len() as u64).ok_or(LINUX_EINVAL)?;
+                write_user_bytes_as(user_ptr, payload)?;
+                return Ok(payload.len() as u64);
+            }
+            let Some((identity, epoch)) = binding else { return Err(LINUX_EAGAIN); };
+            super::poll_epoll::wait_input_readable(inputd_access, epoch, || {
+                input_read_identity(fd, inputd_access) == Some(identity)
+            })?;
         }
-        if user_ptr.checked_add(read as u64).is_none() {
-            return Err(LINUX_EINVAL);
-        }
-        write_user_bytes_as(user_ptr, payload)?;
-        Ok(read as u64)
     })())
 }
 
@@ -1536,55 +1571,6 @@ fn validate_inputd_header(version: u16, op: u16, flags: u32, expected_op: u16) -
         return Err(LINUX_EINVAL);
     }
     Ok(())
-}
-
-fn call_inputd_ipc_request_fixed(
-    request: &InputdIpcRequest,
-    class: ipc_ops::ServiceIpcClass,
-    timeout_ms: Option<u64>,
-) -> LinuxResult<InputdIpcResponse> {
-    call_checked_service_rpc_boxed::<InputdIpcRequest, InputdIpcResponse>(
-        "inputd",
-        IPC_SERVICE_INPUTD,
-        request.op,
-        request.pid,
-        request.tid,
-        request,
-        class,
-        timeout_ms,
-        false,
-        None,
-        |response: &InputdIpcResponse| {
-            validate_inputd_header(response.version, response.op, response.flags, request.op)?;
-            Ok(response.status)
-        },
-    )
-    .map(|boxed| *boxed)
-}
-
-pub fn input_device_readiness_for_access_with_timeout(
-    access: u16,
-    timeout_ms: u64,
-) -> Result<(bool, u64), i64> {
-    if !matches!(access, INPUTD_ACCESS_NATIVE | INPUTD_ACCESS_EVDEV) {
-        return Err(LINUX_EINVAL);
-    }
-    let mut request = new_inputd_request(INPUTD_IPC_OP_STATS, access);
-    request.requested_len = 1;
-    let response = call_inputd_ipc_request_fixed(
-        &request,
-        ipc_ops::ServiceIpcClass::ReadinessQuery,
-        Some(timeout_ms),
-    )?;
-    if response.stats.readiness_generation == 0 {
-        return Err(LINUX_EINVAL);
-    }
-    let pending_flags =
-        INPUT_STATS_FLAG_PENDING_COALESCED | INPUT_STATS_FLAG_PENDING_POINTER_POSITION;
-    Ok((
-        response.stats.queued != 0 || response.stats.flags & pending_flags != 0,
-        response.stats.readiness_generation,
-    ))
 }
 
 pub fn current_console_session_is_system() -> bool {
@@ -2374,14 +2360,9 @@ fn call_inputd_read_request(request: &InputdIpcRequest) -> Result<Vec<u8>, i64> 
     // read_attempts=507 completed_reads=506" - and the compositor teardown that
     // followed ended the FPS proof at ten windows.
     //
-    // Preserve the existing blocking-read budget. Neither path retries a
-    // consumed read on transport failure.
-    let class = if request.flags & INPUTD_READ_FLAG_NONBLOCK != 0 {
-        ipc_ops::ServiceIpcClass::InteractiveControl
-    } else {
-        ipc_ops::ServiceIpcClass::BulkData
-    };
-    ipc_ops::call_service_endpoint_with_class(IPC_SERVICE_INPUTD, as_bytes(request), class)
+    ipc_ops::call_service_endpoint_with_class(
+        IPC_SERVICE_INPUTD, as_bytes(request), ipc_ops::ServiceIpcClass::InteractiveControl,
+    )
 }
 
 fn decode_inputd_read<'a>(request: &InputdIpcRequest, bytes: &'a [u8]) -> LinuxResult<&'a [u8]> {

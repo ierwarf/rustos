@@ -27,18 +27,9 @@ pub(super) struct Key {
     nonce: u64,
     task_id: Option<u64>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
-    Reserved,
-    WaitingExecutor,
-    Effects,
-    Deferred,
-    /// A stop parked behind another CPU's in-flight dispatch claim: nothing has
-    /// been withdrawn, so the lifecycle is still live (unlike `Deferred`).
-    Parked,
-    Claimed,
-    Poisoned,
-}
+mod handoff;
+use handoff::{Admission, Handoff, Phase};
+
 /// Where a claimed or retained producer came from, and therefore what it has
 /// already done. Exactly one origin is restored when an untouched claimant
 /// rolls back, so a resumed stop can never be mistaken for another kind.
@@ -77,7 +68,7 @@ impl Origin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Record {
     key: Key,
-    phase: Phase,
+    handoff: Handoff,
     reason: TaskRetireReason,
     detach: bool,
     turn: Option<Credential>,
@@ -94,6 +85,12 @@ pub(in crate::multitask::scheduler) struct Producer {
     effects: bool,
     live: bool,
 }
+pub(in crate::multitask::scheduler) enum CurrentStop {
+    Owner(Producer),
+    Joined,
+    Refused,
+}
+
 impl Producer {
     pub(in crate::multitask::scheduler) fn begin(
         slot: usize,
@@ -101,49 +98,62 @@ impl Producer {
         reason: TaskRetireReason,
         detach: bool,
     ) -> Option<Self> {
+        match Self::reserve(slot, task_id, reason, detach, false) {
+            CurrentStop::Owner(owner) => Some(owner),
+            CurrentStop::Refused => None,
+            CurrentStop::Joined => unreachable!("non-Current reservation joined a stop"),
+        }
+    }
+
+    /// The caller still owns the original Current lifetime and is committing
+    /// to never resume its user/kernel continuation. Only that caller may
+    /// convert a competing reservation into a durable stop obligation.
+    pub(in crate::multitask::scheduler) fn begin_current(
+        slot: usize, id: u64, reason: TaskRetireReason,
+    ) -> CurrentStop {
+        Self::reserve(slot, Some(id), reason, false, true)
+    }
+
+    fn reserve(
+        slot: usize, task_id: Option<u64>, reason: TaskRetireReason, detach: bool,
+        join_current: bool,
+    ) -> CurrentStop {
+        let Some(cell) = try_cell(slot) else { return CurrentStop::Refused; };
         let key = {
-            let mut row = try_cell(slot)?.state.lock();
-            if row.reset_seal.is_some()
-                || row.producer.is_some()
-                || row.producing
-                || row.deferred.is_some()
-                || row.reason.is_some()
-                || row.cleanup != CleanupState::Vacant
-                || row.kernel != KernelState::Vacant
-                || (row.task_id.is_some() && row.task_id != task_id)
-            {
-                return None;
+            let mut row = cell.state.lock();
+            let available = row.reset_seal.is_none()
+                && row.cleanup == CleanupState::Vacant
+                && row.kernel == KernelState::Vacant;
+            let exact_current = join_current && available && task_id.is_some()
+                && row.task_id == task_id && row.producer.is_some_and(|record| {
+                    record.key.task_id == task_id && record.key.generation == row.generation
+                        && record.key.nonce == row.producer_nonce
+                });
+            let vacant = available && !row.producing && row.deferred.is_none()
+                && row.reason.is_none() && (row.task_id.is_none() || row.task_id == task_id);
+            match Handoff::admit(row.producer.as_mut().map(|r| &mut r.handoff), exact_current, vacant) {
+                Admission::Joined => {
+                    drop(row);
+                    mark_reap_pending();
+                    crate::multitask::kick_housekeeping_executor();
+                    return CurrentStop::Joined;
+                }
+                Admission::Refused => return CurrentStop::Refused,
+                Admission::Reserve => {}
             }
-            let generation = row.generation.checked_add(1)?;
-            let nonce = row.producer_nonce.checked_add(1)?;
-            let key = Key {
-                generation,
-                nonce,
-                task_id,
-            };
+            let Some(generation) = row.generation.checked_add(1) else { return CurrentStop::Refused; };
+            let Some(nonce) = row.producer_nonce.checked_add(1) else { return CurrentStop::Refused; };
+            let key = Key { generation, nonce, task_id };
             row.generation = generation;
             row.producer_nonce = nonce;
             row.task_id = task_id;
             row.producing = true;
-            row.producer = Some(Record {
-                key,
-                phase: Phase::Reserved,
-                reason,
-                detach,
-                turn: None,
-            });
+            row.producer = Some(Record { key, handoff: Handoff::reserved(), reason, detach, turn: None });
             key
         };
         crate::multitask::kick_housekeeping();
-        Some(Self {
-            slot,
-            key,
-            reason,
-            detach,
-            turn: None,
-            origin: None,
-            effects: false,
-            live: true,
+        CurrentStop::Owner(Self {
+            slot, key, reason, detach, turn: None, origin: None, effects: false, live: true,
         })
     }
     pub(in crate::multitask::scheduler) fn claim(
@@ -153,7 +163,7 @@ impl Producer {
         let record = {
             let mut row = try_cell(slot)?.state.lock();
             let record = row.producer?;
-            let origin = Origin::of(record.phase)?;
+            let origin = Origin::of(record.handoff.phase)?;
             if row.reset_seal.is_some()
                 || record.key.task_id != task_id
                 || row.task_id != task_id
@@ -174,7 +184,7 @@ impl Producer {
             let nonce = row.producer_nonce.checked_add(1)?;
             let mut admitted = record;
             admitted.key.nonce = nonce;
-            admitted.phase = Phase::Claimed;
+            admitted.handoff.phase = Phase::Claimed;
             row.producer_nonce = nonce;
             row.producer = Some(admitted);
             row.deferred = None;
@@ -195,18 +205,18 @@ impl Producer {
     }
     /// Preserve the first exact stop request without denying this kernel caller's
     /// resume. Only existing executor scopes may extend the loan until it drains.
-    pub(in crate::multitask::scheduler) fn wait_for_executor(mut self) {
+    pub(in crate::multitask::scheduler) fn wait_for_executor(mut self) -> bool {
         let mut row = cell(self.slot).state.lock();
         if self.exact(&row)
             && !self.effects
             && self.origin.is_none()
-            && row.producer.unwrap().phase == Phase::Reserved
+            && row.producer.unwrap().handoff.phase == Phase::Reserved
             && crate::multitask::current_identity::execution::kernel_executor::admit_stop_wait(
                 self.slot,
                 self.key.task_id,
             )
         {
-            row.producer.as_mut().unwrap().phase = Phase::WaitingExecutor;
+            row.producer.as_mut().unwrap().handoff.phase = Phase::WaitingExecutor;
             row.reason = Some(self.reason);
             row.deferred = Some(self.reason);
             row.producing = false;
@@ -216,6 +226,7 @@ impl Producer {
         drop(row);
         // Otherwise the untouched producer rolls back; no descriptor inference
         // or user continuation is converted into executor retirement custody.
+        !self.live
     }
     #[cfg(test)]
     pub(in crate::multitask::scheduler) fn waited_for_executor(&self) -> bool {
@@ -227,31 +238,9 @@ impl Producer {
         self.origin
     }
     pub(super) fn waiting_executor(record: Record) -> bool {
-        record.phase == Phase::WaitingExecutor
+        record.handoff.phase == Phase::WaitingExecutor
     }
 
-    /// Acknowledgement of the retained ORIGINAL first producer, not admission
-    /// or a replacement lifetime. Caller still owns its original Current loan.
-    pub(in crate::multitask::scheduler) fn waiting_for_original(slot: usize, id: u64) -> bool {
-        let Some(cell) = try_cell(slot) else {
-            return false;
-        };
-        let row = cell.state.lock();
-        let Some(record) = row.producer else {
-            return false;
-        };
-        record.phase == Phase::WaitingExecutor
-            && record.key.task_id == Some(id)
-            && row.task_id == Some(id)
-            && row.generation == record.key.generation
-            && row.producer_nonce == record.key.nonce
-            && row.deferred == Some(record.reason)
-            && row.reason == Some(record.reason)
-            && !row.producing
-            && row.reset_seal.is_none()
-            && row.cleanup == CleanupState::Vacant
-            && row.kernel == KernelState::Vacant
-    }
     pub(in crate::multitask::scheduler) fn slot(&self) -> usize {
         self.slot
     }
@@ -288,7 +277,7 @@ impl Producer {
                 && self.turn.is_none()
                 && row
                     .producer
-                    .is_some_and(|r| matches!(r.phase, Phase::Reserved | Phase::Claimed)),
+                    .is_some_and(|r| matches!(r.handoff.phase, Phase::Reserved | Phase::Claimed)),
             "terminal process turn bound after effects"
         );
         row.producer.as_mut().unwrap().turn = Some(turn);
@@ -303,10 +292,10 @@ impl Producer {
                 && row.producing
                 && row
                     .producer
-                    .is_some_and(|r| matches!(r.phase, Phase::Reserved | Phase::Claimed)),
+                    .is_some_and(|r| matches!(r.handoff.phase, Phase::Reserved | Phase::Claimed)),
             "terminal producer lost effect admission"
         );
-        row.producer.as_mut().unwrap().phase = Phase::Effects;
+        row.producer.as_mut().unwrap().handoff.phase = Phase::Effects;
         self.effects = true;
     }
     /// Retain the SAME original loan after complete stop withdrawal, before
@@ -320,12 +309,12 @@ impl Producer {
                     && self.effects
                     && self.turn.is_none()
                     && row.producing
-                    && row.producer.unwrap().phase == Phase::Effects,
+                    && row.producer.unwrap().handoff.phase == Phase::Effects,
                 "terminal stop retention lost original effects owner"
             );
             row.reason = Some(self.reason);
             row.deferred = Some(self.reason);
-            row.producer.as_mut().unwrap().phase = Phase::Claimed;
+            row.producer.as_mut().unwrap().handoff.phase = Phase::Claimed;
         }
         self.effects = false;
         // Withdrawn now, whatever the claim origin was: an untouched rollback
@@ -353,11 +342,11 @@ impl Producer {
                     && cell.producing
                     && cell
                         .producer
-                        .is_some_and(|r| matches!(r.phase, Phase::Reserved | Phase::Claimed)),
+                        .is_some_and(|r| matches!(r.handoff.phase, Phase::Reserved | Phase::Claimed)),
                 "terminal park lacks an untouched original producer"
             );
             if let Some(record) = cell.producer.as_mut() {
-                record.phase = Phase::Parked;
+                record.handoff.phase = Phase::Parked;
             }
             cell.reason = parked;
             cell.deferred = parked;
@@ -371,10 +360,10 @@ impl Producer {
         {
             let mut row = cell(self.slot).state.lock();
             assert!(
-                self.exact(&row) && self.effects && row.producer.unwrap().phase == Phase::Effects,
+                self.exact(&row) && self.effects && row.producer.unwrap().handoff.phase == Phase::Effects,
                 "terminal deferral lacks exact effects owner"
             );
-            row.producer.as_mut().unwrap().phase = Phase::Deferred;
+            row.producer.as_mut().unwrap().handoff.phase = Phase::Deferred;
             row.reason = Some(self.reason);
             row.deferred = Some(self.reason);
             row.producing = false;
@@ -398,7 +387,7 @@ impl Producer {
                     && self.effects
                     && row.reset_seal.is_none()
                     && row.producing
-                    && row.producer.unwrap().phase == Phase::Effects
+                    && row.producer.unwrap().handoff.phase == Phase::Effects
                     && row.cleanup == CleanupState::Vacant
                     && row.kernel == KernelState::Vacant,
                 "terminal publication lacks exact producer"
@@ -429,17 +418,26 @@ impl Drop for Producer {
         }
         let mut row = cell(self.slot).state.lock();
         assert!(self.exact(&row), "terminal rollback lost exact producer");
-        if self.effects {
-            row.producer.as_mut().unwrap().phase = Phase::Poisoned;
-            row.producing = true;
-        } else if let Some(origin) = self.origin {
-            row.producer.as_mut().unwrap().phase = origin.phase();
-            row.deferred = Some(self.reason);
-            row.producing = false;
-        } else {
-            row.producer = None;
-            row.producing = false;
-            row.task_id = None;
+        let handoff = &mut row.producer.as_mut().unwrap().handoff;
+        let joined = handoff.joined_current_exit();
+        match handoff.rollback(self.effects, self.origin.map(Origin::phase)) {
+            Some(Phase::Poisoned) => row.producing = true,
+            Some(_) => {
+                row.reason = Some(self.reason);
+                row.deferred = Some(self.reason);
+                row.producing = false;
+            }
+            None => {
+                row.producer = None;
+                row.producing = false;
+                row.task_id = None;
+            }
+        }
+        drop(row);
+        if joined && !self.effects {
+            // Housekeeping can have scanned while the producer was active.
+            // Publish a new hint after the row becomes claimable.
+            mark_reap_pending();
         }
     }
 }

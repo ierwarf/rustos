@@ -11,8 +11,28 @@ lifetime and revocation contracts, and integration with compositor rendering.
 No advertised format is safe to assume until that design is implemented and
 verified.
 
+The UI claims one backend readiness edge before socket dispatch and re-arms
+only the edge that turn actually used. The acceptor schedules a continuation
+if its bounded per-turn drain leaves admitted streams. Blocked outgoing bytes
+and FDs retain a writable interest only while their socket returns `EAGAIN`;
+a writable-only event retries that output and does not authorize input
+reads. An idle client need not send another request to receive a buffered reply.
+An idle or backpressured compositor turn cannot create a frame callback permit.
+After display activation, the independent 15 ms clock still serves pending
+callbacks during a stall without generating a catch-up burst.
+
+Each snapshot worker can service one client at a time. Pool growth accounts for
+distinct runnable clients and already notified/starting workers, up to four.
+The UI includes the oldest snapshot deadline in its wait; the worker must
+publish a completion before that deadline or report expiry. A timed-out read
+retains its worker, FD and budget until the underlying operation actually returns.
+
 Surface viewport, buffer transform and scale state is captured at commit; viewport
-changes use a compositor-owned copy retained past buffer release. Clipboard
+changes use a compositor-owned copy retained past buffer release. Native 1:1
+mapping reuses the original pixels and integer 1:1 crops copy texels verbatim.
+Other mappings use the pixel-centred, viewport-clamped bilinear filter on
+premultiplied channels. Partial damage for an integer upscale includes the
+filter footprint beyond the damaged texels; it must match a full remap. Clipboard
 selection is restricted to the focused client and recent input serials; stale
 offers are invalidated on selection replacement or keyboard focus changes.
 The selection event precedes keyboard enter for a newly focused client.

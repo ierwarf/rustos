@@ -91,6 +91,10 @@ pub mod boot {
         crate::arch::clock::init()
     }
 
+    pub fn init_clocksource_ap(logical_index: u8) {
+        crate::arch::clock::init_ap(logical_index);
+    }
+
     /// # Safety
     ///
     /// See `arch::asmtools::enter_higher_half`; this wrapper preserves the

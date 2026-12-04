@@ -662,6 +662,7 @@ extern "C" fn rustos_ap_entry(
         "AP startup mailbox targeted the wrong logical CPU"
     );
     nucleus_core::util::lockdep::bind_current_cpu_identity(logical_index, expected_apic_id);
+    hal_api::boot::init_clocksource_ap(logical_index);
     let snapshot = hal_api::cpu::lifecycle_snapshot(logical_index)
         .expect("AP startup has no published lifecycle slot");
     assert_eq!(

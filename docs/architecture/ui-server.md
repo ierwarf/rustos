@@ -43,15 +43,14 @@ The synchronous critical path is intentionally short:
 
 ### Translucent Aero Palette
 
-The chrome palette is a translucent monochrome blue. Glass and inner
-panels stack via `fill_rect_alpha` so the desktop band shows through the
-rails. Highlights and shadows are tuned to suggest frosted glass:
+The chrome palette is a translucent monochrome blue. Glass, sheen and the
+one-device-pixel outline share a rounded coverage mask; they are not stacked
+as independently clipped rectangles.
 
-- Rails draw an upper sheen half + a lower settled half + an inner
-  elevated bloom, with a 1-pixel specular line at the top edge and a faint
-  baseline shadow underneath.
-- Window title bars use the same two-layer technique with an extra accent
-  overlay when focused.
+- Rails combine the blurred desktop, tint and highlight before applying
+  the outline and coverage. Launcher tiles share that edge geometry.
+- Server-side window frames use the same curve for the outer stroke and
+  atlas alpha, including when rendering only a clipped fragment.
 - Mouse cursor stays at the existing soft blue/white tone; do not change
   `cursor_sprites.rs` or the cursor colours in `canvas.rs` for theme
   recolours.
@@ -78,9 +77,10 @@ compositor path. Uiserver performs one coalesced present after input, Wayland,
 and runtime damage collection; the retired cursor-only early-present lane must
 not return. A successful real presentation grants one non-accumulating
 callback permit that is consumed before the next present, giving a standard
-client time to draw for the next refresh. Damage-free callback-only commits use
-the same 15 ms monotonic cadence as DVM GPU presentation, and a pending
-callback deadline participates in the main wait. This removes the 15/16 ms
+client time to draw for the next refresh. Without successful submissions,
+including GPU backpressure, pending callbacks use the 15 ms monotonic cadence
+and its deadline participates in the main wait. Idle or retry turns do not
+mint permits. This removes the 15/16 ms
 beat and prevents the compositor from sleeping past client work while still
 forbidding accumulated timer credit and unbounded callback loops.
 
@@ -284,8 +284,9 @@ publishes the fresh complete snapshot instead of cloning an old `Arc` frame and
 then overwriting it. Contiguous damage reads directly into its final allocation;
 padded rows initialize spare capacity with fused XRGB conversion. The vector
 length is published only after every byte/element is initialized. Integer
-viewport crops use row copies; transformed resampling precomputes column
-offsets and reuses repeated sampled rows. Admission limits, release/callback
+viewport crops use row copies; actual resampling uses premultiplied bilinear
+sampling with precomputed columns and reusable rows. Native 1:1 clients are
+not filtered, and integer-upscale patches update only the filter's damage halo. Admission limits, release/callback
 ordering, deadlines, and per-client worker fairness remain binding contracts.
 
 Snapshot readiness caches the oldest noncancelled submission time. Submission,
@@ -362,15 +363,9 @@ uiserver run()
 
 ### Translucent Aero Palette
 
-chrome palette는 translucent monochrome blue입니다. glass / inner panel은
-`fill_rect_alpha`로 쌓아서 desktop band가 rail을 통해 비치도록 합니다.
-hilight / shadow는 frosted glass 느낌을 내도록 tune 했습니다.
-
-- rail은 상단 sheen 반쪽 + 하단 settled 반쪽 + inner elevated bloom를
-  그리고, top edge에 1px specular line, base line에 옅은 그림자를
-  추가합니다.
-- window title bar는 같은 two-layer 기법을 쓰며 focus 상태에서 accent
-  overlay 한 겹이 더 들어갑니다.
+chrome palette는 translucent monochrome blue입니다. 독과 런처는 바탕,
+광택, 테두리를 합친 뒤 한 번만 둥근 모서리 마스크를 적용합니다.
+서버가 그리는 창과 캡션 버튼도 같은 곡선과 물리 1px 테두리를 사용합니다.
 - 마우스 커서는 기존의 soft blue/white tone을 그대로 둡니다. theme
   recolor 시에 `cursor_sprites.rs`나 `canvas.rs`의 cursor color는
   바꾸지 마세요.
@@ -391,9 +386,9 @@ uiserver는 input, Wayland, runtime damage를 모은 뒤 한 번만 present하�
 폐기한 cursor-only early-present 경로를 다시 두지 않습니다. 실제 present
 성공은 누적되지 않는 callback permit 하나를 만들고, 다음 present 전에
 소비해 client가 다음 refresh용 frame을 미리 그릴 시간을 줍니다.
-damage가 없는 callback-only commit은 DVM GPU present와 같은 15 ms
-monotonic cadence를 사용하고, pending callback deadline도 main wait에
-포함됩니다. 따라서 15/16 ms beat와 callback deadline을 넘긴 sleep을
+성공한 제출이 없으면(유휴 상태나 GPU backpressure 포함) pending callback은
+DVM GPU present와 같은 15 ms cadence로 처리합니다. 유휴·재시도 루프에는
+새 permit을 주지 않으며 callback deadline은 main wait에 포함합니다. 따라서 15/16 ms beat와 callback deadline을 넘긴 sleep을
 없애면서 timer credit 누적이나 무제한 callback loop는 허용하지 않습니다.
 
 최종 bounded capture는 sustained 55 FPS gate를 통과했습니다. 최초로

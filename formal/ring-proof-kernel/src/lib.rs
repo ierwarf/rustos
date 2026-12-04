@@ -139,8 +139,13 @@ lane!(lane_sb, "lane_sb_shim.rs");
 lane!(lane_p1, "lane_p1_shim.rs");
 lane!(lane_p2, "lane_p2_shim.rs");
 lane!(lane_p3, "lane_p3_shim.rs");
+lane!(lane_ui, "lane_ui_shim.rs");
+#[cfg(test)]
+mod lane_ui_concurrency;
 #[cfg(test)]
 mod lane_ps2_concurrency;
+#[cfg(test)]
+mod terminal_exit_handoff_concurrency;
 #[cfg(test)]
 mod lane_ps2_exhaustive;
 #[cfg(kani)]

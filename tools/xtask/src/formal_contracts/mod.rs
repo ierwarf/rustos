@@ -18,7 +18,7 @@ pub(crate) use evidence::{
     warn_if_smp_launch_unsealed,
 };
 pub(crate) use registry::{ContractImpact, ContractRegistry};
-pub(crate) use runtime_trace::{KvmRuntimeObservation, record_kvm_runtime_trace};
+pub(crate) use runtime_trace::{KvmRuntimeObservation, record_kvm_runtime_trace, verified_milestones_in_order};
 
 pub(crate) fn run(root: &Path, command: &FormalContractsCommand) -> Result<()> {
     match command {

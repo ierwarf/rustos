@@ -165,7 +165,43 @@ const fn periodic_idle_continuation_is_local(
         && !user_return_reschedule_pending
 }
 
-fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedContext) -> bool {
+const fn periodic_kernel_continuation_is_local(
+    interrupted_kernel_frame: bool,
+    current_task_is_runnable_user: bool,
+    local_work_pending: bool,
+    deferred_reschedule_pending: bool,
+    user_return_reschedule_pending: bool,
+    pager_refill_requested: bool,
+) -> bool {
+    interrupted_kernel_frame
+        && current_task_is_runnable_user
+        && !local_work_pending
+        && !deferred_reschedule_pending
+        && !user_return_reschedule_pending
+        && !pager_refill_requested
+}
+
+fn current_kernel_continuation_is_user_task(_logical_index: usize) -> bool {
+    let Some(slot) = super::cpu_local::current_cpu_task_slot() else {
+        return false;
+    };
+    super::scheduler::slot_has_runnable_user_kernel_continuation(slot)
+}
+
+fn preempted_tick_needs_deferred_reschedule(logical_index: usize) -> bool {
+    super::scheduler::local_dispatch_work_pending(logical_index)
+        || super::reschedule_observation::request_pending(logical_index)
+        || super::scheduler::pending_reply::present()
+        || super::scheduler::pair::break_requested(logical_index)
+        || user_return_reschedule_flag(logical_index).load(Ordering::Acquire) != 0
+        || kernel_mm::api::frame_capability::pager_fault_frame_refill_requested()
+        || (logical_index == 0 && crate::arch::rtc::has_due_sleepers())
+}
+
+fn retain_periodic_continuation(
+    logical_index: usize,
+    context_ptr: *const SavedContext,
+) -> bool {
     // SAFETY: the interrupt stub supplies one complete frame for the duration
     // of this IRQ dispatch. Reading CS does not consume or mutate continuation
     // ownership.
@@ -180,7 +216,7 @@ fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedC
     // (Deferred wakes need no term: every deferral publishes the request bit.)
     let deferred_reschedule_pending = super::reschedule_observation::request_pending(logical_index)
         || super::scheduler::pending_reply::present()
-        || (interrupted_user_frame && super::scheduler::pair::break_requested(logical_index));
+        || super::scheduler::pair::break_requested(logical_index);
     // ORDERING: Acquire pairs with the Release store that raised the flag, so a
     // tick that sees the request also sees the work published before it.
     let user_return_reschedule_pending =
@@ -191,15 +227,16 @@ fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedC
     // was already installed and is never deferred to that producer.
     //
     // The user-frame condition is load-bearing, not descriptive. An
-    // interrupted *kernel* frame has its own retention rule below
-    // (`periodic_idle_continuation_is_local`), which exists because only the
-    // idle task may be displaced that way; overriding it here would hand the
-    // scheduler a kernel continuation it never agreed to give up. Fairness
-    // accounting is reset on the way out for the same reason the non-fair
-    // branch resets it: this tick did not spend the user slice it measures.
-    if interrupted_user_frame
-        && kernel_mm::api::frame_capability::pager_fault_frame_refill_requested()
-    {
+    // interrupted *kernel* frame has its own retention rules below
+    // (`periodic_idle_continuation_is_local` and `periodic_kernel_continuation_is_local`):
+    // when nothing else awaits dispatch on this CPU, keeping a runnable user
+    // task's kernel continuation preserves any active fast-IPC pair instead of
+    // dissolving it and forcing a spurious syscall-tail scheduler entry; when
+    // work or refill IS pending, returning `false` still enters the deferred
+    // kernel continuation path so syscall tail dispatches cleanly.
+    let pager_refill_requested =
+        kernel_mm::api::frame_capability::pager_fault_frame_refill_requested();
+    if interrupted_user_frame && pager_refill_requested {
         FAIRNESS_WAIT_SINCE_NANOS[logical_index].store(0, Ordering::Relaxed);
         return false;
     }
@@ -213,6 +250,14 @@ fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedC
         FAIRNESS_WAIT_SINCE_NANOS[logical_index].store(0, Ordering::Relaxed);
         false
     };
+    let current_is_idle = super::cpu_local::current_cpu_task_is_idle(logical_index);
+    let current_is_runnable_user = interrupted_kernel_frame
+        && !current_is_idle
+        && !local_work_pending
+        && !deferred_reschedule_pending
+        && !user_return_reschedule_pending
+        && !pager_refill_requested
+        && current_kernel_continuation_is_user_task(logical_index);
     periodic_user_continuation_is_local(
         interrupted_user_frame,
         local_work_pending && fair_dispatch_due,
@@ -220,10 +265,17 @@ fn retain_periodic_continuation(logical_index: usize, context_ptr: *const SavedC
         user_return_reschedule_pending,
     ) || periodic_idle_continuation_is_local(
         interrupted_kernel_frame,
-        super::cpu_local::current_cpu_task_is_idle(logical_index),
+        current_is_idle,
         local_work_pending,
         deferred_reschedule_pending,
         user_return_reschedule_pending,
+    ) || periodic_kernel_continuation_is_local(
+        interrupted_kernel_frame,
+        current_is_runnable_user,
+        local_work_pending,
+        deferred_reschedule_pending,
+        user_return_reschedule_pending,
+        pager_refill_requested,
     )
 }
 
@@ -372,7 +424,9 @@ extern "C" fn timer_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut S
     // before its lock class was published; that valid owner must simply defer
     // all scheduler-facing clockevent work to the next absolute tick.
     if nucleus_core::util::lockdep::preemption_disabled() {
-        set_local_deferred_reschedule();
+        if preempted_tick_needs_deferred_reschedule(logical_index) {
+            set_local_deferred_reschedule();
+        }
         complete_clockevent(logical_index);
         return context_ptr;
     }
@@ -1491,8 +1545,8 @@ mod tests {
 
     use super::{
         RescheduleIpiGate, consume_syscall_tail_reschedule,
-        periodic_idle_continuation_is_local, periodic_user_continuation_is_local,
-        remote_notification_required, reschedule_ipi_gate,
+        periodic_idle_continuation_is_local, periodic_kernel_continuation_is_local,
+        periodic_user_continuation_is_local, remote_notification_required, reschedule_ipi_gate,
     };
 
     #[test]
@@ -1511,6 +1565,28 @@ mod tests {
         ));
         assert!(!periodic_user_continuation_is_local(
             true, false, false, true
+        ));
+    }
+
+    #[test]
+    fn periodic_kernel_tick_stays_local_only_when_no_work_or_refill_awaits() {
+        assert!(periodic_kernel_continuation_is_local(
+            true, true, false, false, false, false
+        ));
+        assert!(!periodic_kernel_continuation_is_local(
+            true, false, false, false, false, false
+        ));
+        assert!(!periodic_kernel_continuation_is_local(
+            true, true, true, false, false, false
+        ));
+        assert!(!periodic_kernel_continuation_is_local(
+            true, true, false, true, false, false
+        ));
+        assert!(!periodic_kernel_continuation_is_local(
+            true, true, false, false, true, false
+        ));
+        assert!(!periodic_kernel_continuation_is_local(
+            true, true, false, false, false, true
         ));
     }
 

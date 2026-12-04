@@ -39,11 +39,13 @@
   `reap_us=5,003,496`; after removal, the same app replaced PID 58 and exited
   zero while the concurrent launch turn's largest observed reap was 85,270 us.
 
-- Default KVM-smoke runs keep compact `uiserver: update tick` records: the
-  elapsed window, frame and input counts, cursor synchronization, backlog,
-  input errors and scheduler demotions needed by the acceptance parsers.
-  Per-command, per-read and per-loop diagnostics are not repeated on the
-  ordinary debugcon heartbeat.
+- The v2 `uiserver: update tick` record fits in one 256-byte debugcon chunk
+  even with saturated counters. It carries a consecutive window sequence,
+  elapsed time, frame/input counts, submitted and logical cursor positions,
+  backlog, sticky health flags and scheduler demotions. New KVM acceptance
+  must not splice those records with verbose, asynchronously emitted profiles
+  or bridge a dropped/truncated window. Sticky failures are not reset by a
+  second of recovery.
 - Generic and typed slow-IPC diagnostics each emit at most one representative
   sample per second. Typed terminal failures have a separate one-per-second
   lane, so an earlier slow success cannot hide the failing call. A rate-limited
@@ -241,13 +243,12 @@
   the only non-UI helper permitted to retain the input service's System class:
   it owns a dedicated kernel wake slot rather than a shared app-poll slot,
   waits event-driven, drains one bounded 256-record broker batch, and yields
-  before any recovery batch. The wake path batches by inputd's monotonic
-  consumer wake generation: register task, publish generation, recheck cursor,
-  then block. L0 reads that generation only after committing producer and
-  rings at most once for it. Per-record MSI-X and stale pre-commit empty
-  snapshots are both conformance failures. Any missing worker, cursor wait race, ring
-  saturation, shared-waiter exhaustion, or fallback polling loop fails the
-  acceptance gate.
+  before any recovery batch. The wake path registers the task, publishes the
+  monotonic consumer wake generation, rechecks the cursor, then blocks. L0
+  samples the generation only after committing the producer cursor and rings
+  for each committed record; coalescing does not erase the cursor or require
+  another record to finish a full drain. A 25 ms watchdog is an exception
+  recovery path for dropped IRQs, not the reader cadence or a latency bound.
 - Inputd decodes one fixed ingress batch in its sole worker and takes the
   policy queue lock once for ordinary event publication. It never holds that
   lock across the bounded netd session-authority call. A transient transition

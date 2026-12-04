@@ -733,13 +733,10 @@ impl PagerFaultWaiterTable {
             // ORDERING: Release publishes the complete endpoint identity to
             // exception ingress and later cancellation.
             slot.store(task_id, Ordering::Release);
-            // ORDERING: store-buffering with `mark_blocked` then
-            // `take_one_for_endpoint`. The caller re-checks for a dispatchable
-            // fault after this returns; without a full fence that re-check may
-            // read the pre-block state while the fault's waiter lookup still
-            // reads the pre-registration table, so neither side wakes the
-            // other and the fault sleeps until its deadline. Pairs with the
-            // fence in `take_one_for_endpoint`.
+            // Store-buffering fence with `mark_blocked` then `take_one_for_endpoint`:
+            // without a full fence the caller's re-check can read pre-block state
+            // while fault lookup still reads the pre-registration table.
+            // ORDERING: SeqCst full barrier pairs with the SeqCst fence in `take_one_for_endpoint`.
             fence(Ordering::SeqCst);
             return true;
         }

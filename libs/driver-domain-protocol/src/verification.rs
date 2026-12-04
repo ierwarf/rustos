@@ -1,8 +1,142 @@
 use super::{
+    DVM_BLOCK_DATA_SLOT_BYTES, DVM_BLOCK_FEATURE_DISCARD, DVM_BLOCK_FEATURE_FLUSH,
+    DVM_BLOCK_FEATURE_WRITE_ZEROES, DVM_BLOCK_FLAG_DVM_READY, DVM_BLOCK_FLAG_READ_ONLY,
+    DVM_BLOCK_FLAG_RUSTOS_READY, DVM_BLOCK_QUEUE_DEPTH, DvmBlockCompletion,
+    DvmBlockCompletionStatus, DvmBlockHeader, DvmBlockOperation, DvmBlockRequest,
     LINUX_EVDEV_KEY_MAX, RUSTOS_INPUT_FRAME_BYTES, RUSTOS_INPUT_KIND_KEY,
     RUSTOS_INPUT_KIND_POINTER, RUSTOS_INPUT_MAGIC, RUSTOS_INPUT_VERSION,
     RUSTOS_POINTER_BUTTON_MASK, RustosInputFrame,
 };
+
+/// The same address-free request validator is consumed by the CH block port.
+/// This proves record-level safety only; it does not model MSI-X or prove a
+/// physical disk obeys the signed read-only flag.
+#[kani::proof]
+#[kani::unwind(70)]
+fn read_only_block_rejects_mutations_and_bounds_admitted_reads() {
+    let mut header = DvmBlockHeader::new(
+        7,
+        1024,
+        512,
+        512,
+        DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_DISCARD | DVM_BLOCK_FEATURE_WRITE_ZEROES,
+    )
+    .with_epoch_signature([1; 64]);
+    header.flags =
+        DVM_BLOCK_FLAG_READ_ONLY | DVM_BLOCK_FLAG_RUSTOS_READY | DVM_BLOCK_FLAG_DVM_READY;
+    let kind: u8 = kani::any();
+    kani::assume(kind < 5);
+    let operation = match kind {
+        0 => DvmBlockOperation::Read,
+        1 => DvmBlockOperation::Write,
+        2 => DvmBlockOperation::Discard,
+        3 => DvmBlockOperation::WriteZeroes,
+        _ => DvmBlockOperation::Flush,
+    };
+    let request = DvmBlockRequest {
+        generation: kani::any(),
+        request_id: kani::any(),
+        operation_id: kani::any(),
+        operation,
+        flags: kani::any(),
+        data_slot: kani::any(),
+        sector: kani::any(),
+        data_len: kani::any(),
+    };
+    let valid = request.is_valid_for(header);
+    kani::cover!(valid && kind == 0);
+    kani::cover!(valid && kind == 4);
+    kani::cover!(!valid);
+    if valid {
+        assert!(kind == 0 || kind == 4);
+        assert!(request.generation == header.generation);
+        assert!(request.request_id != 0);
+        assert!(request.flags == 0);
+        assert!(request.data_slot < DVM_BLOCK_QUEUE_DEPTH);
+        if kind == 0 {
+            assert!(request.operation_id == 0);
+            assert!(request.data_len != 0 && request.data_len <= DVM_BLOCK_DATA_SLOT_BYTES);
+            assert!(request.data_len % 512 == 0);
+            assert!(
+                request
+                    .sector
+                    .checked_add(u64::from(request.data_len / 512))
+                    .is_some_and(|end| end <= header.capacity_sectors)
+            );
+        } else {
+            assert!(request.operation_id != 0 && request.sector == 0 && request.data_len == 0);
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(70)]
+fn block_completion_binds_epoch_request_and_durability() {
+    let mut header = DvmBlockHeader::new(7, 1024, 512, 512, DVM_BLOCK_FEATURE_FLUSH)
+        .with_epoch_signature([1; 64]);
+    header.flags =
+        DVM_BLOCK_FLAG_READ_ONLY | DVM_BLOCK_FLAG_RUSTOS_READY | DVM_BLOCK_FLAG_DVM_READY;
+    let flush: bool = kani::any();
+    let request = DvmBlockRequest {
+        generation: 7,
+        request_id: 3,
+        operation_id: if flush { 5 } else { 0 },
+        operation: if flush {
+            DvmBlockOperation::Flush
+        } else {
+            DvmBlockOperation::Read
+        },
+        flags: 0,
+        data_slot: 2,
+        sector: 0,
+        data_len: if flush { 0 } else { 512 },
+    };
+    let success: bool = kani::any();
+    let completion = DvmBlockCompletion {
+        generation: kani::any(),
+        request_id: kani::any(),
+        operation_id: kani::any(),
+        status: if success {
+            DvmBlockCompletionStatus::Success
+        } else {
+            DvmBlockCompletionStatus::IoError
+        },
+        data_slot: kani::any(),
+        completed_bytes: kani::any(),
+        durable_through_operation_id: kani::any(),
+    };
+    let accepted = completion.is_valid_for(header, request);
+    kani::cover!(accepted && success && flush);
+    kani::cover!(accepted && success && !flush);
+    kani::cover!(accepted && !success);
+    kani::cover!(!accepted);
+    if accepted {
+        assert!(
+            completion.generation == header.generation
+                && completion.generation == request.generation
+        );
+        assert!(completion.request_id == request.request_id);
+        assert!(
+            completion.operation_id == request.operation_id
+                && completion.data_slot == request.data_slot
+        );
+        if !success {
+            assert!(
+                completion.completed_bytes == 0 && completion.durable_through_operation_id == 0
+            );
+        } else if flush {
+            assert!(
+                completion.completed_bytes == 0
+                    && completion.durable_through_operation_id == request.operation_id
+            );
+        } else {
+            assert!(
+                completion.completed_bytes == request.data_len
+                    && completion.durable_through_operation_id == 0
+            );
+        }
+    }
+}
 
 fn assert_header(bytes: &[u8; RUSTOS_INPUT_FRAME_BYTES], kind: u8, epoch: u32, sequence: u32) {
     assert!(bytes[0] == RUSTOS_INPUT_MAGIC[0]);

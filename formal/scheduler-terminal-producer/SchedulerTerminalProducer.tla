@@ -32,20 +32,23 @@ phase (`Rollback`).
 
 Actors: the dispatch claimer (a delayed CPU between its owner CAS, its install
 and its publication of Current), the stop requester, the housekeeping drain and
-the kernel executor whose resume loan can be held arbitrarily long.
+the kernel executor whose resume loan can be held arbitrarily long, and the
+original Current task exiting while a peer owns or abandons a reservation.
+Current can join without taking effect authority. It must not infer withdrawal
+from a reservation, and the peer cannot vacate a row once Current has joined.
 ***************************************************************************)
 
 Phases == {"vacant", "reserved", "parked", "waiting", "deferred", "claimed", "effects", "published"}
-Holders == {"none", "req", "hk"}
+Holders == {"none", "req", "hk", "current"}
 Origins == {"none", "parked", "waiting", "deferred"}
 Claims == {"idle", "claimed", "installed", "published"}
 Owners == {"local", "running", "retired"}
 
 VARIABLES owner, claim, role, producer, holder, from, lifecycle, execLoan,
-          requested, done, crash
+          requested, done, crash, currentExit
 
 vars == <<owner, claim, role, producer, holder, from, lifecycle, execLoan,
-          requested, done, crash>>
+          requested, done, crash, currentExit>>
 
 TypeOK ==
     /\ owner \in Owners
@@ -58,6 +61,7 @@ TypeOK ==
     /\ execLoan \in BOOLEAN
     /\ requested \in BOOLEAN
     /\ done \in BOOLEAN
+    /\ currentExit \in BOOLEAN
     /\ crash \in {"none", "fatal-install", "housekeeping-assert"}
 
 Init ==
@@ -66,7 +70,7 @@ Init ==
     /\ lifecycle = FALSE
     /\ execLoan \in BOOLEAN
     /\ requested = FALSE /\ done = FALSE
-    /\ crash = "none"
+    /\ crash = "none" /\ currentExit = FALSE
 
 InFlight == owner = "running" /\ ~role
 
@@ -75,43 +79,61 @@ InFlight == owner = "running" /\ ~role
 ClaimCas ==
     /\ claim = "idle" /\ owner = "local"
     /\ owner' = "running" /\ claim' = "claimed"
-    /\ UNCHANGED <<role, producer, holder, from, lifecycle, execLoan, requested, done, crash>>
+    /\ UNCHANGED <<role, producer, holder, from, lifecycle, execLoan, requested, done, crash, currentExit>>
 
 Install ==
     /\ claim = "claimed"
     /\ IF owner = "running"
           THEN /\ claim' = "installed" /\ crash' = crash
           ELSE /\ claim' = claim /\ crash' = "fatal-install"
-    /\ UNCHANGED <<owner, role, producer, holder, from, lifecycle, execLoan, requested, done>>
+    /\ UNCHANGED <<owner, role, producer, holder, from, lifecycle, execLoan, requested, done, currentExit>>
 
 PublishCurrent ==
     /\ claim = "installed"
     /\ claim' = "published" /\ role' = TRUE
-    /\ UNCHANGED <<owner, producer, holder, from, lifecycle, execLoan, requested, done, crash>>
+    /\ UNCHANGED <<owner, producer, holder, from, lifecycle, execLoan, requested, done, crash, currentExit>>
 
 (* ---- the kernel executor's resume loan ---- *)
 
 ExecDrain ==
     /\ execLoan /\ execLoan' = FALSE
-    /\ UNCHANGED <<owner, claim, role, producer, holder, from, lifecycle, requested, done, crash>>
+    /\ UNCHANGED <<owner, claim, role, producer, holder, from, lifecycle, requested, done, crash, currentExit>>
 
 (* ---- the stop requester ---- *)
 
 Begin ==
     /\ ~requested /\ producer = "vacant"
     /\ requested' = TRUE /\ producer' = "reserved" /\ holder' = "req"
+    /\ UNCHANGED <<owner, claim, role, from, lifecycle, execLoan, done, crash, currentExit>>
+
+(* Current either reserves a vacant row or joins/observes its existing producer. *)
+CurrentExit ==
+    /\ role /\ ~currentExit
+    /\ currentExit' = TRUE
+    /\ IF producer = "vacant"
+          THEN /\ producer' = "reserved" /\ holder' = "current" /\ requested' = TRUE
+          ELSE UNCHANGED <<producer, holder, requested>>
     /\ UNCHANGED <<owner, claim, role, from, lifecycle, execLoan, done, crash>>
+
+(* Untouched reservation rollback observes Current's join under the same row leaf. *)
+RollbackFresh ==
+    /\ holder = "req" /\ producer = "reserved"
+    /\ holder' = "none"
+    /\ IF currentExit
+          THEN /\ producer' = "parked" /\ requested' = TRUE
+          ELSE /\ producer' = "vacant" /\ requested' = FALSE
+    /\ UNCHANGED <<owner, claim, role, from, lifecycle, execLoan, done, crash, currentExit>>
 
 \* Producer::wait_for_executor: keep the first stop request, withdraw nothing.
 WaitExecutor ==
-    /\ holder = "req" /\ producer = "reserved" /\ execLoan
+    /\ holder \in {"req", "current"} /\ producer = "reserved" /\ execLoan
     /\ producer' = "waiting" /\ holder' = "none"
-    /\ UNCHANGED <<owner, claim, role, from, lifecycle, execLoan, requested, done, crash>>
+    /\ UNCHANGED <<owner, claim, role, from, lifecycle, execLoan, requested, done, crash, currentExit>>
 
 (* ---- withdrawal by whoever holds the producer ---- *)
 
 Withdraw(h) ==
-    /\ holder = h /\ producer \in {"reserved", "claimed"}
+    /\ holder = h /\ producer \in {"reserved", "claimed"} /\ ~execLoan
     /\ IF owner = "retired"
           THEN \* retire_slot returns Retired: the original withdrawal already happened
                /\ producer' = "effects" /\ UNCHANGED <<owner, lifecycle, holder, from>>
@@ -121,7 +143,7 @@ Withdraw(h) ==
                /\ UNCHANGED <<owner, lifecycle>>
           ELSE /\ owner' = "retired" /\ lifecycle' = TRUE
                /\ producer' = "effects" /\ UNCHANGED <<holder, from>>
-    /\ UNCHANGED <<claim, role, execLoan, requested, done, crash>>
+    /\ UNCHANGED <<claim, role, execLoan, requested, done, crash, currentExit>>
 
 \* After the effects: quiescence fails and the SAME producer is deferred, or the
 \* terminal publication completes.
@@ -129,7 +151,7 @@ Quiesce ==
     /\ producer = "effects"
     /\ \/ /\ producer' = "deferred" /\ holder' = "none" /\ UNCHANGED done
        \/ /\ producer' = "published" /\ holder' = "none" /\ done' = TRUE
-    /\ UNCHANGED <<owner, claim, role, from, lifecycle, execLoan, requested, crash>>
+    /\ UNCHANGED <<owner, claim, role, from, lifecycle, execLoan, requested, crash, currentExit>>
 
 (* ---- claim of a deferred producer, by the requester or by housekeeping ---- *)
 
@@ -140,19 +162,19 @@ Claim(h) ==
     \* drain_guarded: lifecycle retired <=> the origin is withdrawn ("deferred").
     /\ crash' = IF h = "hk" /\ (lifecycle # (producer = "deferred"))
                    THEN "housekeeping-assert" ELSE crash
-    /\ UNCHANGED <<owner, claim, role, lifecycle, execLoan, requested, done>>
+    /\ UNCHANGED <<owner, claim, role, lifecycle, execLoan, requested, done, currentExit>>
 
 \* Drop of a claimed producer that withdrew nothing under this claim: the exact
 \* origin phase comes back, never another one.
 Rollback(h) ==
     /\ holder = h /\ producer = "claimed" /\ from # "none"
     /\ producer' = from /\ holder' = "none" /\ from' = "none"
-    /\ UNCHANGED <<owner, claim, role, lifecycle, execLoan, requested, done, crash>>
+    /\ UNCHANGED <<owner, claim, role, lifecycle, execLoan, requested, done, crash, currentExit>>
 
 Next ==
     \/ ClaimCas \/ Install \/ PublishCurrent \/ ExecDrain
-    \/ Begin \/ WaitExecutor
-    \/ Withdraw("req") \/ Withdraw("hk")
+    \/ Begin \/ WaitExecutor \/ CurrentExit \/ RollbackFresh
+    \/ Withdraw("req") \/ Withdraw("hk") \/ Withdraw("current")
     \/ Quiesce
     \/ Claim("req") \/ Claim("hk")
     \/ Rollback("req") \/ Rollback("hk")
@@ -173,6 +195,9 @@ ParkedAndWaitingWithdrewNothing ==
 
 \* A stop request is never dropped before its publication.
 StopRequestKept == (requested /\ ~done) => producer # "vacant"
+
+\* An acknowledged Current cannot be left with neither a producer nor a publication.
+CurrentExitKept == currentExit => (done \/ (requested /\ producer # "vacant"))
 
 \* A retired owner means the stop holds a withdrawn producer.
 RetiredOwnerHasStop == owner = "retired" => (lifecycle /\ requested)

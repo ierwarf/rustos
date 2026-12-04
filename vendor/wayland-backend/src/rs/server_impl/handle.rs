@@ -63,12 +63,16 @@ impl<D> State<D> {
     pub(crate) fn flush(&mut self, client: Option<ClientId>) -> std::io::Result<()> {
         if let Some(ClientId { id: client }) = client {
             match self.clients.get_client_mut(client) {
-                Ok(client) => client.flush(),
+                Ok(client) => flush_client(&self.poll_fd, client),
                 Err(InvalidId) => Ok(()),
             }
         } else {
             for client in self.clients.clients_mut() {
-                let _ = client.flush();
+                // A blocked client already owns a writable interest; leave
+                // retries to readiness instead of visiting it each UI turn.
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
+                if client.waiting_writable { continue; }
+                let _ = flush_client(&self.poll_fd, client);
             }
             Ok(())
         }
@@ -83,6 +87,37 @@ impl<D> State<D> {
             client.socket.set_max_buffer_size(Some(max_buffer_size));
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
+fn flush_client<D>(poll_fd: &OwnedFd, client: &mut super::client::Client<D>) -> std::io::Result<()> {
+    use rustix::event::epoll::{self, EventData, EventFlags};
+    use std::io::ErrorKind;
+
+    let result = loop {
+        match client.flush() {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            result => break result,
+        }
+    };
+    let blocked = result.as_ref().is_err_and(|err| err.kind() == ErrorKind::WouldBlock);
+    if blocked != client.waiting_writable {
+        let interest = if blocked { EventFlags::IN | EventFlags::OUT } else { EventFlags::IN };
+        if let Err(err) = epoll::modify(poll_fd, &*client, EventData::new_u64(client.id.as_u64()), interest) {
+            client.kill(DisconnectReason::ConnectionClosed);
+            return Err(err.into());
+        }
+        client.waiting_writable = blocked;
+    }
+    if result.is_err() && !blocked {
+        client.kill(DisconnectReason::ConnectionClosed);
+    }
+    result
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "redox")))]
+fn flush_client<D>(_poll_fd: &OwnedFd, client: &mut super::client::Client<D>) -> std::io::Result<()> {
+    client.flush()
 }
 
 #[derive(Clone)]

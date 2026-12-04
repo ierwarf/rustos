@@ -1,6 +1,10 @@
 use anyhow::{Context, anyhow, bail};
 use fs_err as fs;
-use std::io::Read;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -152,9 +156,367 @@ const STALE_ROOT_FILES: &[&str] = &["debugcon.log"];
 const ABI_FUZZ_PACKAGE_ID: &str = "abifuzz";
 const ABI_FUZZ_DESKTOP_ID: &str = "abifuzz.desktop";
 const DEFAULT_GRUB_DEV_KEY: &str = "RustOS Dev GRUB <rustos-dev-grub@example.invalid>";
+const STAGE_STAMP_VERSION: u32 = 1;
+const STAGE_STAMP_FILE: &str = "stage-stamp.json";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct FileMetaStamp {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+    ctime_secs: i64,
+    ctime_nanos: i64,
+}
+
+impl FileMetaStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                len: meta.len(),
+                mtime_secs: meta.mtime(),
+                mtime_nanos: meta.mtime_nsec(),
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Self {
+                len: meta.len(),
+                mtime_secs: (nanos / 1_000_000_000) as i64,
+                mtime_nanos: (nanos % 1_000_000_000) as i64,
+                ctime_secs: 0,
+                ctime_nanos: 0,
+            }
+        }
+    }
+
+    fn capture_optional(path: &Path) -> Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(Self::from_metadata(&meta))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StageStamp {
+    version: u32,
+    input_digest: String,
+    boot_disk: FileMetaStamp,
+    early_system: FileMetaStamp,
+    early_system_sig: FileMetaStamp,
+    boot_efi: Option<FileMetaStamp>,
+    nucleus_sig: Option<FileMetaStamp>,
+    noble_root_present: bool,
+}
+
+fn stage_stamp_path(config: &Config) -> PathBuf {
+    config.build_dir.join(STAGE_STAMP_FILE)
+}
+
+fn hash_str(hasher: &mut Sha256, tag: &str, value: &str) {
+    hasher.update(tag.as_bytes());
+    hasher.update([0]);
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_bytes(hasher: &mut Sha256, tag: &str, bytes: &[u8]) {
+    hasher.update(tag.as_bytes());
+    hasher.update([0]);
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_meta_stamp(hasher: &mut Sha256, label: &str, meta: &std::fs::Metadata) {
+    let stamp = FileMetaStamp::from_metadata(meta);
+    let kind = if meta.file_type().is_symlink() {
+        "symlink"
+    } else if meta.is_dir() {
+        "dir"
+    } else {
+        "file"
+    };
+    hash_str(
+        hasher,
+        "meta",
+        &format!(
+            "{label}:{kind}:{}:{}:{}:{}:{}",
+            stamp.len, stamp.mtime_secs, stamp.mtime_nanos, stamp.ctime_secs, stamp.ctime_nanos
+        ),
+    );
+}
+
+fn hash_optional_path_meta(hasher: &mut Sha256, label: &str, path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => hash_meta_stamp(hasher, label, &meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            hash_str(hasher, "missing", label);
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+fn hash_small_file_or_meta(hasher: &mut Sha256, label: &str, path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() <= 256 * 1024 => {
+            let bytes = fs::read(path)?;
+            hash_bytes(hasher, label, &bytes);
+        }
+        Ok(meta) => hash_meta_stamp(hasher, label, &meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            hash_str(hasher, "missing", label);
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+fn hash_tree_meta(hasher: &mut Sha256, label: &str, root: &Path) -> Result<()> {
+    if !root.exists() {
+        hash_str(hasher, "missing-tree", label);
+        return Ok(());
+    }
+    if !root.is_dir() {
+        return hash_optional_path_meta(hasher, label, root);
+    }
+    hash_str(hasher, "tree", label);
+    let mut entries = WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by(|a, b| a.path().cmp(b.path()));
+    for entry in entries {
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_string_lossy();
+        let meta = entry.metadata()?;
+        hash_meta_stamp(hasher, &format!("{label}/{rel}"), &meta);
+        if entry.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                hash_str(hasher, "link", &target.to_string_lossy());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_stage_fingerprint(config: &Config, manifests: &[PackageManifest]) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, "version", &STAGE_STAMP_VERSION.to_string());
+    if let Ok(exe) = std::env::current_exe() {
+        hash_optional_path_meta(&mut hasher, "xtask-exe", &exe)?;
+    }
+
+    let mut env_vars = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        if key.starts_with("RUSTOS_") {
+            env_vars.insert(key.into_owned(), v.to_string_lossy().into_owned());
+        }
+    }
+    for (k, v) in env_vars {
+        hash_str(&mut hasher, "env-k", &k);
+        hash_str(&mut hasher, "env-v", &v);
+    }
+
+    hash_str(&mut hasher, "build-dir", &config.build_dir.to_string_lossy());
+    hash_str(&mut hasher, "image-dir", &config.image_dir.to_string_lossy());
+    hash_str(
+        &mut hasher,
+        "boot-disk",
+        &config.boot_disk_image.to_string_lossy(),
+    );
+    hash_str(
+        &mut hasher,
+        "fuzz",
+        &format!(
+            "{}:{}:{}",
+            config.project.fuzzing.enabled,
+            config.project.fuzzing.fd_transfer_stress,
+            config.project.fuzzing.startup_delay_ms
+        ),
+    );
+    hash_str(
+        &mut hasher,
+        "grub-key",
+        config.rustos_grub_signing_key.as_deref().unwrap_or(""),
+    );
+    hash_str(
+        &mut hasher,
+        "grub-modules",
+        config.rustos_grub_modules.as_deref().unwrap_or(""),
+    );
+    if let Some(path) = config.rustos_grub_pubkey.as_deref() {
+        hash_small_file_or_meta(&mut hasher, "grub-pubkey", path)?;
+    }
+    if let Some(path) = config.rustos_grub_sbat.as_deref() {
+        hash_small_file_or_meta(&mut hasher, "grub-sbat", path)?;
+    }
+    let gpg_home = config
+        .rustos_gpg_home
+        .clone()
+        .unwrap_or_else(|| config.build_dir.join("dev-grub-gpg"));
+    for key_file in ["pubring.kbx", "pubring.gpg"] {
+        hash_small_file_or_meta(&mut hasher, &format!("gpg:{key_file}"), &gpg_home.join(key_file))?;
+    }
+    if config.rustos_grub_pubkey.is_none() {
+        hash_small_file_or_meta(&mut hasher, "dev-grub-pub", &config.build_dir.join("dev-grub.pub"))?;
+    }
+    hash_small_file_or_meta(&mut hasher, "storage-key", &config.storage_epoch_signing_key)?;
+
+    hash_optional_path_meta(&mut hasher, "boot-efi", &config.artifact_boot_efi_path())?;
+    hash_optional_path_meta(&mut hasher, "nucleus-elf", &config.artifact_nucleus_elf_path())?;
+    hash_optional_path_meta(
+        &mut hasher,
+        "nucleus-sig",
+        &config.artifact_nucleus_signature_path(),
+    )?;
+
+    hash_tree_meta(&mut hasher, "overlay", &config.image_asset_overlay_dir)?;
+    hash_tree_meta(
+        &mut hasher,
+        "ui-fonts",
+        &config.root_dir.join("assets/ui/bundle/fonts"),
+    )?;
+    for bundle in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ] {
+        hash_optional_path_meta(&mut hasher, bundle, Path::new(bundle))?;
+    }
+    for basename in &config.amdgpu_required_firmware_basenames {
+        hash_str(&mut hasher, "amdgpu-name", basename);
+        hash_optional_path_meta(
+            &mut hasher,
+            &format!("fw-bin:{basename}"),
+            &config.amdgpu_firmware_dir.join(basename),
+        )?;
+        hash_optional_path_meta(
+            &mut hasher,
+            &format!("fw-zst:{basename}"),
+            &config.amdgpu_firmware_dir.join(format!("{basename}.zst")),
+        )?;
+    }
+
+    let mut has_prebuilt_app = false;
+    for manifest in manifests {
+        hash_small_file_or_meta(
+            &mut hasher,
+            &format!("manifest:{}", manifest.id),
+            &manifest.manifest_path,
+        )?;
+        let artifact = manifest.artifact_path(config);
+        hash_tree_meta(&mut hasher, &format!("artifact:{}", manifest.id), &artifact)?;
+        if manifest.build.builder == BuilderKind::PrebuiltApp && artifact.exists() {
+            has_prebuilt_app = true;
+        }
+    }
+    if has_prebuilt_app {
+        for rel in [
+            "tools/xtask/src/stage/noble_runtime.py",
+            "tools/xtask/src/stage/noble/lock.json",
+            "tools/xtask/src/stage/noble/qt-wayland-plugins.tsv",
+        ] {
+            hash_small_file_or_meta(&mut hasher, rel, &config.root_dir.join(rel))?;
+        }
+    }
+
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn stale_paths_present(config: &Config) -> bool {
+    STALE_BUILD_DIRS
+        .iter()
+        .chain(STALE_BUILD_FILES.iter())
+        .any(|rel| config.build_dir.join(rel).exists())
+        || config.image_dir.join("startup.nsh").exists()
+        || STALE_ROOT_FILES
+            .iter()
+            .any(|rel| config.root_dir.join(rel).exists())
+}
+
+fn stage_stamp_matches(config: &Config, input_digest: &str) -> Result<bool> {
+    if stale_paths_present(config) || !config.image_dir.is_dir() {
+        return Ok(false);
+    }
+    let stamp_text = match fs::read_to_string(stage_stamp_path(config)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let stamp: StageStamp = match serde_json::from_str(&stamp_text) {
+        Ok(stamp) => stamp,
+        Err(_) => return Ok(false),
+    };
+    if stamp.version != STAGE_STAMP_VERSION || stamp.input_digest != input_digest {
+        return Ok(false);
+    }
+    Ok(
+        FileMetaStamp::capture_optional(&config.boot_disk_image)?.as_ref()
+            == Some(&stamp.boot_disk)
+            && FileMetaStamp::capture_optional(&config.image_dir.join(EARLY_SYSTEM_IMAGE_PATH))?
+                .as_ref()
+                == Some(&stamp.early_system)
+            && FileMetaStamp::capture_optional(
+                &config.image_dir.join(EARLY_SYSTEM_IMAGE_SIGNATURE_PATH),
+            )?
+            .as_ref()
+                == Some(&stamp.early_system_sig)
+            && FileMetaStamp::capture_optional(&config.boot_efi_path())? == stamp.boot_efi
+            && FileMetaStamp::capture_optional(&config.image_dir.join("nucleus.elf.sig"))?
+                == stamp.nucleus_sig
+            && config.build_dir.join("runtime-libs/noble/root").is_dir() == stamp.noble_root_present,
+    )
+}
+
+fn write_stage_stamp(config: &Config, input_digest: String) -> Result<()> {
+    let stamp = StageStamp {
+        version: STAGE_STAMP_VERSION,
+        input_digest,
+        boot_disk: FileMetaStamp::capture_optional(&config.boot_disk_image)?
+            .context("missing staged boot disk image after write")?,
+        early_system: FileMetaStamp::capture_optional(
+            &config.image_dir.join(EARLY_SYSTEM_IMAGE_PATH),
+        )?
+        .context("missing early-system.img after write")?,
+        early_system_sig: FileMetaStamp::capture_optional(
+            &config.image_dir.join(EARLY_SYSTEM_IMAGE_SIGNATURE_PATH),
+        )?
+        .context("missing early-system.img.sig after write")?,
+        boot_efi: FileMetaStamp::capture_optional(&config.boot_efi_path())?,
+        nucleus_sig: FileMetaStamp::capture_optional(&config.image_dir.join("nucleus.elf.sig"))?,
+        noble_root_present: config.build_dir.join("runtime-libs/noble/root").is_dir(),
+    };
+    let path = stage_stamp_path(config);
+    let tmp = config.build_dir.join(format!("{STAGE_STAMP_FILE}.tmp"));
+    fs::write(&tmp, serde_json::to_vec(&stamp)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
 
 pub(crate) fn stage(config: &Config) -> Result<()> {
     let manifests = load_manifests(&config.root_dir)?;
+    let input_digest = compute_stage_fingerprint(config, &manifests)?;
+    if stage_stamp_matches(config, &input_digest)? {
+        return Ok(());
+    }
+    let _ = fs::remove_file(stage_stamp_path(config));
 
     remove_dir_if_exists(&config.image_dir)?;
     cleanup_stale_build_paths(config)?;
@@ -197,6 +559,7 @@ pub(crate) fn stage(config: &Config) -> Result<()> {
     library_cache::stage_plan(&config.image_dir, &library_uses)?;
     write_early_system_image(config)?;
     write_boot_disk_image(config)?;
+    write_stage_stamp(config, input_digest)?;
     Ok(())
 }
 
@@ -380,6 +743,236 @@ fn ensure_signature_is_fresh(input: &Path, signature: &Path) -> Result<()> {
     Ok(())
 }
 
+const DISK_CACHE_PAGE_BYTES: usize = 64 * 1024;
+const DISK_CACHE_SLOT_COUNT: usize = 256;
+
+struct DiskCacheSlot {
+    page_idx: u64,
+    occupied: bool,
+    dirty: bool,
+    valid_len: usize,
+    data: Vec<u8>,
+}
+
+impl DiskCacheSlot {
+    fn new() -> Self {
+        Self {
+            page_idx: 0,
+            occupied: false,
+            dirty: false,
+            valid_len: 0,
+            data: vec![0_u8; DISK_CACHE_PAGE_BYTES],
+        }
+    }
+}
+
+/// Fixed-size write-back/read-ahead page cache for `fatfs` disk images so
+/// sector/FAT/cluster accesses avoid thousands of unbuffered syscalls.
+struct CachedDiskIo {
+    file: std::fs::File,
+    pos: u64,
+    len: u64,
+    writable: bool,
+    slots: Vec<DiskCacheSlot>,
+}
+
+impl CachedDiskIo {
+    fn new(file: std::fs::File, len: u64, writable: bool) -> Self {
+        let slots = (0..DISK_CACHE_SLOT_COUNT)
+            .map(|_| DiskCacheSlot::new())
+            .collect();
+        Self {
+            file,
+            pos: 0,
+            len,
+            writable,
+            slots,
+        }
+    }
+
+    fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            while !buf.is_empty() {
+                let n = file.read_at(buf, offset)?;
+                if n == 0 {
+                    buf.fill(0);
+                    break;
+                }
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let mut f = file;
+            f.seek(SeekFrom::Start(offset))?;
+            while !buf.is_empty() {
+                let n = f.read(buf)?;
+                if n == 0 {
+                    buf.fill(0);
+                    break;
+                }
+                buf = &mut buf[n..];
+            }
+            Ok(())
+        }
+    }
+
+    fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            while !buf.is_empty() {
+                let n = file.write_at(buf, offset)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write cached disk page",
+                    ));
+                }
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let mut f = file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(buf)
+        }
+    }
+
+    fn evict_slot(&mut self, slot_idx: usize) -> std::io::Result<()> {
+        let slot = &mut self.slots[slot_idx];
+        if slot.occupied && slot.dirty && slot.valid_len > 0 {
+            let offset = slot.page_idx * DISK_CACHE_PAGE_BYTES as u64;
+            Self::write_all_at(&self.file, &slot.data[..slot.valid_len], offset)?;
+            slot.dirty = false;
+        }
+        slot.occupied = false;
+        slot.valid_len = 0;
+        Ok(())
+    }
+
+    fn ensure_slot(&mut self, page_idx: u64, skip_load: bool) -> std::io::Result<usize> {
+        let slot_idx = (page_idx as usize) & (DISK_CACHE_SLOT_COUNT - 1);
+        if self.slots[slot_idx].occupied && self.slots[slot_idx].page_idx == page_idx {
+            return Ok(slot_idx);
+        }
+        self.evict_slot(slot_idx)?;
+        let page_offset = page_idx * DISK_CACHE_PAGE_BYTES as u64;
+        let to_read = self
+            .len
+            .saturating_sub(page_offset)
+            .min(DISK_CACHE_PAGE_BYTES as u64) as usize;
+        let slot = &mut self.slots[slot_idx];
+        if !skip_load && to_read > 0 {
+            Self::read_exact_at(&self.file, &mut slot.data[..to_read], page_offset)?;
+        } else {
+            slot.data.fill(0);
+        }
+        slot.page_idx = page_idx;
+        slot.occupied = true;
+        slot.dirty = false;
+        slot.valid_len = to_read;
+        Ok(slot_idx)
+    }
+}
+
+impl Read for CachedDiskIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = usize::try_from(self.len - self.pos).unwrap_or(usize::MAX);
+        let total = buf.len().min(max_read);
+        let mut done = 0;
+        while done < total {
+            let page_idx = self.pos / DISK_CACHE_PAGE_BYTES as u64;
+            let in_page = (self.pos % DISK_CACHE_PAGE_BYTES as u64) as usize;
+            let slot_idx = self.ensure_slot(page_idx, false)?;
+            let avail = self.slots[slot_idx].valid_len.saturating_sub(in_page);
+            let n = avail.min(total - done);
+            if n == 0 {
+                break;
+            }
+            buf[done..done + n].copy_from_slice(&self.slots[slot_idx].data[in_page..in_page + n]);
+            done += n;
+            self.pos += n as u64;
+        }
+        Ok(done)
+    }
+}
+
+impl Write for CachedDiskIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.writable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "disk cache opened read-only",
+            ));
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let page_idx = self.pos / DISK_CACHE_PAGE_BYTES as u64;
+            let in_page = (self.pos % DISK_CACHE_PAGE_BYTES as u64) as usize;
+            let n = (DISK_CACHE_PAGE_BYTES - in_page).min(buf.len() - done);
+            let full_overwrite = in_page == 0 && n == DISK_CACHE_PAGE_BYTES;
+            let slot_idx = self.ensure_slot(page_idx, full_overwrite)?;
+            let slot = &mut self.slots[slot_idx];
+            slot.data[in_page..in_page + n].copy_from_slice(&buf[done..done + n]);
+            slot.valid_len = slot.valid_len.max(in_page + n);
+            slot.dirty = true;
+            done += n;
+            self.pos += n as u64;
+            self.len = self.len.max(self.pos);
+        }
+        Ok(done)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        let mut dirty_pages = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                (slot.occupied && slot.dirty && slot.valid_len > 0).then_some((slot.page_idx, idx))
+            })
+            .collect::<Vec<_>>();
+        dirty_pages.sort_unstable_by_key(|&(page_idx, _)| page_idx);
+        for (page_idx, idx) in dirty_pages {
+            let offset = page_idx * DISK_CACHE_PAGE_BYTES as u64;
+            let len = self.slots[idx].valid_len;
+            Self::write_all_at(&self.file, &self.slots[idx].data[..len], offset)?;
+            self.slots[idx].dirty = false;
+        }
+        self.file.flush()
+    }
+}
+
+impl Seek for CachedDiskIo {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(off) => i128::from(off),
+            SeekFrom::End(off) => i128::from(self.len) + i128::from(off),
+            SeekFrom::Current(off) => i128::from(self.pos) + i128::from(off),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative seek position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
 fn write_boot_disk_image(config: &Config) -> Result<()> {
     let files = collect_image_files(&config.image_dir)?;
     let payload_bytes = files
@@ -400,7 +993,11 @@ fn write_boot_disk_image(config: &Config) -> Result<()> {
         .truncate(true)
         .open(&config.boot_disk_image)?;
     image.set_len(image_bytes)?;
-    let mut image = fatfs::StdIoWrapper::new(image);
+    let mut image = fatfs::StdIoWrapper::new(CachedDiskIo::new(
+        image.into_parts().0,
+        image_bytes,
+        true,
+    ));
     fatfs::format_volume(
         &mut image,
         fatfs::FormatVolumeOptions::new()
@@ -420,12 +1017,13 @@ fn write_boot_disk_image(config: &Config) -> Result<()> {
     )?;
     {
         let root = fs.root_dir();
+        let mut copy_buf = vec![0_u8; 256 * 1024];
         for file in &files {
             ensure_fat_parent_dirs(&root, &file.relative)?;
             let mut dst = root.create_file(file.relative.as_str())?;
             dst.truncate()?;
-            copy_host_file_to_fat(&file.source, &mut dst)?;
-            dst.flush()?;
+            copy_host_file_to_fat_with_buf(&file.source, &mut dst, &mut copy_buf)?;
+            fatfs::Write::flush(&mut dst)?;
         }
     }
     fs.unmount()?;
@@ -433,31 +1031,61 @@ fn write_boot_disk_image(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
 fn verify_boot_disk_image_contract(boot_disk_image: &Path, files: &[ImageFile]) -> Result<()> {
-    let image =
-        fatfs::StdIoWrapper::new(fs::File::open(boot_disk_image).with_context(|| {
-            format!("failed to reopen boot disk {}", boot_disk_image.display())
-        })?);
+    let raw = fs::File::open(boot_disk_image)
+        .with_context(|| format!("failed to reopen boot disk {}", boot_disk_image.display()))?;
+    let image_len = raw.metadata()?.len();
+    let image = fatfs::StdIoWrapper::new(CachedDiskIo::new(raw.into_parts().0, image_len, false));
     let fs = fatfs::FileSystem::new(image, fatfs::FsOptions::new())?;
     let root = fs.root_dir();
+    let mut expected_buf = vec![0_u8; 256 * 1024];
+    let mut actual_buf = vec![0_u8; 256 * 1024];
     for file in files {
-        let expected = fs::read(&file.source)
+        let mut source = fs::File::open(&file.source)
             .with_context(|| format!("failed to reread staged source {}", file.source.display()))?;
-        let expected_len = usize::try_from(file.len)
-            .context("staged file length does not fit host address space")?;
-        if expected.len() != expected_len {
+        let mut staged = root
+            .open_file(file.relative.as_str())
+            .with_context(|| format!("missing staged boot-disk file {}", file.relative))?;
+        let mut total_expected = 0_u64;
+        loop {
+            let exp_n = read_exact_or_eof(&mut source, &mut expected_buf)?;
+            if exp_n == 0 {
+                let extra = fatfs::Read::read(&mut staged, &mut actual_buf[..1])?;
+                if extra != 0 {
+                    bail!("boot-disk payload mismatch for {}", file.relative);
+                }
+                break;
+            }
+            total_expected += exp_n as u64;
+            let mut act_done = 0;
+            while act_done < exp_n {
+                let n = fatfs::Read::read(&mut staged, &mut actual_buf[act_done..exp_n])?;
+                if n == 0 {
+                    bail!("boot-disk payload mismatch for {}", file.relative);
+                }
+                act_done += n;
+            }
+            if actual_buf[..exp_n] != expected_buf[..exp_n] {
+                bail!("boot-disk payload mismatch for {}", file.relative);
+            }
+        }
+        if total_expected != file.len {
             bail!(
                 "staged source changed while writing boot disk: {}",
                 file.source.display()
             );
-        }
-        let mut staged = root
-            .open_file(file.relative.as_str())
-            .with_context(|| format!("missing staged boot-disk file {}", file.relative))?;
-        let mut actual = Vec::new();
-        staged.read_to_end(&mut actual)?;
-        if actual != expected {
-            bail!("boot-disk payload mismatch for {}", file.relative);
         }
     }
     drop(root);
@@ -921,17 +1549,17 @@ where
     Ok(())
 }
 
-fn copy_host_file_to_fat<D: fatfs::ReadWriteSeek, T: fatfs::TimeProvider>(
+fn copy_host_file_to_fat_with_buf<D: fatfs::ReadWriteSeek, T: fatfs::TimeProvider>(
     src: &Path,
     dst: &mut fatfs::File<'_, D, T, fatfs::LossyOemCpConverter>,
+    buf: &mut [u8],
 ) -> Result<()>
 where
     D::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut src = fs::File::open(src)?;
-    let mut buf = [0_u8; 64 * 1024];
     loop {
-        let read = src.read(&mut buf)?;
+        let read = src.read(buf)?;
         if read == 0 {
             break;
         }

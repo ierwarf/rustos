@@ -785,7 +785,7 @@ pub(super) fn create_session_endpoint() -> Option<u64> {
 /// under 16-vCPU contention. Capping internal park duration at 40 ms preserves
 /// 60 ms of scheduling headroom while still waking immediately on every edge.
 // timing(expiry): cap of a parked console graph wait; every graph edge ends the park early, the cap is the reply deadline headroom
-const CONSOLE_GRAPH_PARK_BUDGET_CAP_MS: u64 = 40;
+const CONSOLE_GRAPH_PARK_BUDGET_CAP_MS: u64 = 70;
 
 static LAST_SESSION_WAIT_NANOS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -1068,17 +1068,17 @@ fn report_console_graph_wait_release(
     last_advance: Option<Instant>,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    const EARLY_RELEASE_SAMPLES: u64 = 24;
+    const EARLY_RELEASE_SAMPLES: u64 = 4;
     static RELEASES: AtomicU64 = AtomicU64::new(0);
     let total = RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
-    if total > EARLY_RELEASE_SAMPLES && total % 64 != 0 {
+    let by_deadline = generation == waiter.known_generation;
+    if total > EARLY_RELEASE_SAMPLES && (by_deadline || total % 64 != 0) {
         return;
     }
     let waited_us = now
         .saturating_duration_since(waiter.parked_at)
         .as_micros()
         .min(u128::from(u64::MAX)) as u64;
-    let by_deadline = generation == waiter.known_generation;
     super::debug_line(&format!(
         "runtimed: console graph wait released by={} known={} now={} waited_us={} since_advance_us={} advances={} seq={}",
         if by_deadline { "deadline" } else { "edge" },

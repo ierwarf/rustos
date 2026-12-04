@@ -25,6 +25,7 @@ mod terminal;
 mod ui_assets;
 mod ui_config;
 mod ui_scale;
+mod ui_wake;
 mod wayland;
 mod wayland_accept;
 
@@ -53,7 +54,8 @@ const SLOW_CONSOLE_REFRESH_THRESHOLD: Duration = Duration::from_millis(12);
 const SLOW_PRESENT_THRESHOLD: Duration = Duration::from_millis(16);
 const SLOW_RUNTIME_REFRESH_THRESHOLD: Duration = Duration::from_millis(100);
 const UI_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
-const UI_WATCHDOG_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+// timing(heartbeat): UI phase watchdog sampling cadence inside the 3 s panic threshold.
+const UI_WATCHDOG_CHECK_INTERVAL: Duration = Duration::from_millis(1_000);
 const UI_PHASE_PANIC_THRESHOLD_MS: u64 = 3_000;
 /// Longest a nonblocking netd stream `sendmsg`/`recvmsg` may legitimately take
 /// to return: the 5 s state-mutation lease the kernel grants byte-moving
@@ -82,7 +84,7 @@ const PARTIAL_RENDER_BUDGET: Duration = Duration::from_millis(8);
 /// Longest an idle main loop parks when no timer is nearer. Events wake it; this
 /// only bounds how long the watchdog and periodic reports can go unfed.
 // timing(heartbeat): idle backstop that keeps the phase watchdog fed.
-const UI_IDLE_BACKSTOP: Duration = Duration::from_millis(250);
+const UI_IDLE_BACKSTOP: Duration = Duration::from_millis(500);
 const DISPLAY_BACKPRESSURE_RETRY_DELAY: Duration = Duration::from_millis(1);
 const SLOW_LOOP_THRESHOLD: Duration = Duration::from_millis(50);
 /// Input consumption to accepted display submission. GPU scanout completion
@@ -629,15 +631,10 @@ fn run() -> Result<(), i32> {
     let mut next_cursor_motion_settle = Instant::now() + CURSOR_MOTION_SETTLE_INTERVAL;
     let mut next_loop_summary = Instant::now() + UI_HEARTBEAT_INTERVAL;
     let mut loop_summary_started = Instant::now();
+    let mut heartbeat_sequence = 0_u64;
     let mut next_wayland_backlog_service = Instant::now();
-    let mut next_wayland_callback_pulse = Instant::now();
     let mut wayland_callback_pending = false;
-    // The boot frame is a real presentation, so it grants exactly one
-    // non-accumulating Wayland repaint permit. Each later successful present
-    // replenishes it. Consuming the previous permit before the next present
-    // lets clients render in parallel with that present while preventing an
-    // unpaced callback loop when the display is backpressured.
-    let mut wayland_frame_permit = true;
+    let mut wayland_callbacks = WaylandCallbackPacer::new(Instant::now());
     let mut total_loop_count = 0_u64;
     let mut frames_rendered_window = 0_u64;
     let mut cursor_moves_window = 0_u64;
@@ -647,9 +644,6 @@ fn run() -> Result<(), i32> {
     // disarmed by the present that carries it. See the arming site.
     let mut input_awaiting_present: Option<Instant> = None;
     let mut max_input_gap_ms_window = 0_u64;
-    let mut input_drops_summary_baseline = 0_u64;
-    let mut input_slow_summary_baseline = 0_u64;
-    let mut input_errors_summary_baseline = 0_u64;
     let watchdog = UiLoopWatchdog::start(boot_started);
 
     sys::debug_line("uiserver: main loop entered");
@@ -779,9 +773,7 @@ fn run() -> Result<(), i32> {
         // client reports its "first frame" on that callback, and the product
         // first-frame evidence must not precede the display it names.
         let display_presented = state.display_has_presented();
-        let callback_due = display_presented
-            && wayland_callback_pending
-            && (wayland_frame_permit || now >= next_wayland_callback_pulse);
+        let callback_due = wayland_callbacks.due(now, display_presented, wayland_callback_pending);
         let pointer_motion_due = wayland
             .next_pointer_motion_flush()
             .is_some_and(|deadline| now >= deadline);
@@ -799,7 +791,6 @@ fn run() -> Result<(), i32> {
             // patches. Its result then requires complete snapshot restoration
             // before any renderer can borrow them again.
             let wayland_changed = wayland.tick(&mut state.wayland_windows);
-            wayland.rearm_readiness();
             if wayland_changed {
                 let wayland_dirty = state.sync_wayland_windows(wayland.window_snapshots());
                 wayland.clear_window_damage();
@@ -818,17 +809,9 @@ fn run() -> Result<(), i32> {
             if callback_only {
                 log_wayland_callback_only(&state, frame_callback_rect);
             }
-            let callback_now = Instant::now();
-            let callback_only_cadence_permit =
-                callback_only && callback_now >= next_wayland_callback_pulse;
-            if display_presented
-                && !frame_callback_rect.is_empty()
-                && (wayland_frame_permit || callback_only_cadence_permit)
-            {
+            if wayland_callbacks.take(Instant::now(), display_presented, wayland_callback_pending) {
                 wayland.consume_frame_callback_permit();
                 wayland_callback_pending = false;
-                wayland_frame_permit = false;
-                next_wayland_callback_pulse = callback_now + WAYLAND_FRAME_CALLBACK_INTERVAL;
             }
             next_wayland_backlog_service = now + WAYLAND_BACKLOG_SERVICE_INTERVAL;
             // Protocol dispatch, releases, focus and frame callbacks generated
@@ -957,7 +940,7 @@ fn run() -> Result<(), i32> {
                     &mut frames_rendered_window,
                     &mut cursor_moves_window,
                 );
-                wayland_frame_permit = true;
+                wayland_callbacks.presented();
                 true
             }
             PresentUpdateResult::StaleSurface => {
@@ -967,47 +950,16 @@ fn run() -> Result<(), i32> {
                 continue 'main_loop;
             }
             PresentUpdateResult::Backpressured => {
-                // Protocol progress is not the GPU's to withhold.
-                //
-                // The permit is taken when a frame callback is sent and was
-                // regranted only by `Rendered`, so a display that stays
-                // backpressured stopped frame callbacks outright. The client
-                // then blocks in `blocking_dispatch` forever: WayClick reached
-                // 1232 callbacks in one 8-vCPU run and a handful in others,
-                // with no error anywhere, because the compositor simply stopped
-                // answering.
-                //
-                // Backpressure is precisely a moment when the client may start
-                // drawing its next frame, which is what the protocol says a
-                // frame callback means. `V5-GPU-UI-OWNER-014` names this
-                // coupling; regranting here is the narrow form of the fix, and
-                // separating the submission owner from the protocol owner is
-                // the general one.
-                wayland_frame_permit = true;
+                // The independent callback clock still makes protocol
+                // progress; retrying a GPU submit is not a fresh frame permit.
                 profile::record_backpressure_retry();
                 profile::maybe_emit();
                 backpressured = true;
                 false
             }
             PresentUpdateResult::Idle => {
-                // Nothing to present is the clearest case of all: the client
-                // may start its next frame, because the compositor is done with
-                // everything it was given. Withholding the permit here closed a
-                // liveness hole rather than saving work - the client blocks in
-                // `blocking_dispatch` waiting for the callback, so it sends no
-                // protocol input, so `wayland_service_required` stays false and
-                // the tick that would deliver the callback never runs. Each
-                // side then waits for the other.
-                //
-                // The 15 ms cadence pulse does not rescue it. That path needs
-                // `wayland_callback_pending`, which a previous tick already
-                // cleared, and it is reached only from inside the tick that is
-                // no longer running.
-                //
-                // Same coupling as the `Backpressured` arm above and the same
-                // audit item, `V5-GPU-UI-OWNER-014`: protocol progress is not
-                // the scene's or the GPU's to withhold.
-                wayland_frame_permit = true;
+                // An idle turn is not a frame. A callback-only client waits
+                // on the same bounded clock rather than looping at IPC speed.
                 input_awaiting_present = None;
                 false
             }
@@ -1073,42 +1025,23 @@ fn run() -> Result<(), i32> {
                 .duration_since(loop_summary_started)
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
-            let input_drops_window = input_reader
-                .queue_drops
-                .saturating_sub(input_drops_summary_baseline);
-            let input_slow_window = input_reader
-                .slow_reads
-                .saturating_sub(input_slow_summary_baseline);
-            let input_errors_window = input_reader
-                .errors
-                .saturating_sub(input_errors_summary_baseline);
-            // Keep the liveness and input/FPS acceptance fields. Detailed
-            // first-frame, render and input timings are opt-in via profile.rs.
-            heartbeat_line(&format!(concat!(
-                "uiserver: update tick elapsed_ms={} frames={} cursor_moves={} cursor={},{} ",
-                "presented_cursor={},{} backlog={} input_loop_events={} input_gap_ms={} ",
-                "input_last_age_ms={} input_drops={} input_slow={} input_errors={} ",
-                "input_drops_window={} input_slow_window={} input_errors_window={} ",
-                "background_thread_demotions={}"),
-                heartbeat_elapsed_ms,
-                frames_rendered_window,
-                cursor_moves_window,
-                state.cursor_x,
-                state.cursor_y,
-                presented_cursor_x,
-                presented_cursor_y,
-                input.backlog_remaining,
-                input_events_window,
-                max_input_gap_ms_window,
-                input_reader.last_delivery_age_ms,
-                input_reader.queue_drops,
-                input_reader.slow_reads,
-                input_reader.errors,
-                input_drops_window,
-                input_slow_window,
-                input_errors_window,
-                background_thread_demotion_count(),
-            ));
+            heartbeat_sequence = heartbeat_sequence.saturating_add(1);
+            heartbeat_line(&UiHeartbeat {
+                sequence: heartbeat_sequence,
+                elapsed_ms: heartbeat_elapsed_ms,
+                frames: frames_rendered_window,
+                moves: cursor_moves_window,
+                cursor: (state.cursor_x, state.cursor_y),
+                submitted_cursor: (presented_cursor_x, presented_cursor_y),
+                backlog: input.backlog_remaining,
+                events: input_events_window,
+                gap_ms: max_input_gap_ms_window,
+                age_ms: input_reader.last_delivery_age_ms,
+                dropped: input_reader.queue_drops != 0,
+                slow: input_reader.slow_reads != 0,
+                failed: input_reader.errors != 0,
+                demotions: background_thread_demotion_count(),
+            }.line());
             if profile::enabled() {
                 let cmd = state.console_command_snapshot();
                 diag_line(format!(concat!(
@@ -1129,22 +1062,19 @@ fn run() -> Result<(), i32> {
             cursor_moves_window = 0;
             input_events_window = 0;
             max_input_gap_ms_window = 0;
-            input_drops_summary_baseline = input_reader.queue_drops;
-            input_slow_summary_baseline = input_reader.slow_reads;
-            input_errors_summary_baseline = input_reader.errors;
         }
 
         let sleep_started = Instant::now();
         let now = sleep_started;
         let callback_permit_ready =
-            wayland_callback_pending && wayland_frame_permit && state.display_has_presented();
+            wayland_callbacks.due(now, state.display_has_presented(), wayland_callback_pending);
         let idle_wait = !rendered
             && drawable_update.is_empty()
             && pending_update.is_empty()
             && !input.backlog_remaining;
         let backpressure_wait =
             backpressured && !input.backlog_remaining && !callback_permit_ready;
-        if backpressure_wait || idle_wait {
+        if backpressure_wait || (idle_wait && !callback_permit_ready) {
             // Every producer wakes this loop after publishing (input, Wayland,
             // console refresh, runtime sync, asset/launcher/background/GPU
             // workers, startup failure), so the deadlines below are real
@@ -1174,7 +1104,10 @@ fn run() -> Result<(), i32> {
                 // Input readiness remains the primary wake source, but a
                 // callback-only client must never sleep past its compositor
                 // clock merely because no input or runtime poll is pending.
-                sleep_deadline = sleep_deadline.min(next_wayland_callback_pulse);
+                sleep_deadline = sleep_deadline.min(wayland_callbacks.next_pulse);
+            }
+            if let Some(expiry) = wayland.next_snapshot_deadline() {
+                sleep_deadline = sleep_deadline.min(expiry);
             }
             if let Some(pointer_flush) = wayland.next_pointer_motion_flush() {
                 sleep_deadline = sleep_deadline.min(pointer_flush);
@@ -1214,6 +1147,69 @@ fn run() -> Result<(), i32> {
         }
         loop_timing::log_frame_sample(&phase_timings, iteration_elapsed);
         profile::maybe_emit();
+    }
+}
+
+/// One complete acceptance sample per kernel debug record. Verbose per-loop
+/// diagnostics can span multiple 256-byte records; this one cannot.
+struct UiHeartbeat {
+    sequence: u64,
+    elapsed_ms: u64,
+    frames: u64,
+    moves: u64,
+    cursor: (u32, u32),
+    submitted_cursor: (u32, u32),
+    backlog: bool,
+    events: u64,
+    gap_ms: u64,
+    age_ms: u64,
+    dropped: bool,
+    slow: bool,
+    failed: bool,
+    demotions: u64,
+}
+
+impl UiHeartbeat {
+    fn line(&self) -> String {
+        let bounded = |value: u64| value.min(u64::from(u32::MAX));
+        format!(concat!(
+            "uiserver: update tick v=2 q={} ms={} f={} m={} c={},{} pc={},{} ",
+            "b={} n={} gap={} age={} d={} s={} e={} dem={}"),
+            bounded(self.sequence), bounded(self.elapsed_ms), bounded(self.frames), bounded(self.moves),
+            self.cursor.0, self.cursor.1, self.submitted_cursor.0, self.submitted_cursor.1,
+            u8::from(self.backlog), bounded(self.events), bounded(self.gap_ms),
+            bounded(self.age_ms), u8::from(self.dropped), u8::from(self.slow),
+            u8::from(self.failed), bounded(self.demotions),
+        )
+    }
+}
+
+/// One permit per successful submit, or one fallback pulse per interval.
+/// Neither idleness nor GPU backpressure can mint a permit. Both still leave
+/// the callback timer armed so a client need not wait on GPU progress.
+struct WaylandCallbackPacer {
+    permit: bool,
+    next_pulse: Instant,
+}
+
+impl WaylandCallbackPacer {
+    fn new(now: Instant) -> Self {
+        Self { permit: false, next_pulse: now }
+    }
+
+    fn presented(&mut self) {
+        self.permit = true;
+    }
+
+    fn due(&self, now: Instant, display_presented: bool, pending: bool) -> bool {
+        display_presented && pending && (self.permit || now >= self.next_pulse)
+    }
+
+    fn take(&mut self, now: Instant, display_presented: bool, pending: bool) -> bool {
+        if !self.due(now, display_presented, pending) { return false; }
+        self.permit = false;
+        self.next_pulse = now + WAYLAND_FRAME_CALLBACK_INTERVAL;
+        true
     }
 }
 
@@ -1266,6 +1262,36 @@ mod main_loop_tests {
     }
 
     #[test]
+    fn heartbeat_fits_one_debug_record_even_with_saturated_counters() {
+        let line = super::UiHeartbeat {
+            sequence: u64::MAX, elapsed_ms: u64::MAX, frames: u64::MAX, moves: u64::MAX,
+            cursor: (u32::MAX, u32::MAX), submitted_cursor: (u32::MAX, u32::MAX),
+            backlog: true, events: u64::MAX, gap_ms: u64::MAX, age_ms: u64::MAX,
+            dropped: true, slow: true, failed: true, demotions: u64::MAX,
+        }.line();
+        assert!(line.len() < 256); // includes room for debug_line's newline
+        assert!(line.ends_with("dem=4294967295"));
+    }
+
+    #[test]
+    fn idle_or_backpressured_turns_cannot_forge_frame_permits() {
+        let start = std::time::Instant::now();
+        let mut pacer = super::WaylandCallbackPacer::new(start);
+        assert!(!pacer.take(start, false, true)); // before display activation
+        assert!(pacer.take(start, true, true));
+        let deadline = start + super::WAYLAND_FRAME_CALLBACK_INTERVAL;
+        for _ in 0..1024 {
+            assert!(!pacer.take(start, true, true));
+        }
+        assert!(pacer.take(deadline, true, true)); // no successful submit needed
+        assert!(!pacer.take(deadline, true, true));
+        pacer.presented();
+        pacer.presented();
+        assert!(pacer.take(deadline, true, true)); // two grants coalesce
+        assert!(!pacer.take(deadline, true, true));
+    }
+
+    #[test]
     fn input_to_submit_arms_only_when_input_produces_compositor_visual_work() {
         assert!(!should_arm_input_to_submit(false, false));
         assert!(should_arm_input_to_submit(true, false));
@@ -1285,7 +1311,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=heartbeat.poll(now);
                 // timing(heartbeat): supervisor liveness pulse independent of UI work.
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(1_000));
             }
         }).map(|_|())
 }

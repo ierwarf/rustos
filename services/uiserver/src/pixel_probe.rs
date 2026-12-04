@@ -94,7 +94,13 @@ fn sanitize_title(title: &str) -> String {
     title
         .chars()
         .take(TITLE_MAX_CHARS)
-        .map(|c| if c.is_control() || c == '"' || c == '\\' { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || c == '"' || c == '\\' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -141,7 +147,15 @@ fn admit(surface_id: u32, now: Instant) -> bool {
 
 /// Report the statistics of `pixels` (a `width` x `height` surface) when the
 /// probe is enabled and this surface is within its budget.
-pub(crate) fn observe(surface_id: u32, title: &str, pixels: &[u32], width: usize, height: usize) {
+pub(crate) fn observe(
+    surface_id: u32,
+    title: &str,
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    source_size: (usize, usize),
+    native_pixels: bool,
+) {
     if !enabled() || pixels.is_empty() || width == 0 || height == 0 {
         return;
     }
@@ -149,8 +163,10 @@ pub(crate) fn observe(surface_id: u32, title: &str, pixels: &[u32], width: usize
         return;
     }
     let stats = scan(pixels);
+    let (source_width, source_height) = source_size;
+    let native = u8::from(native_pixels);
     let line = format!(
-        "uiserver: pixel-probe surface={surface_id} title=\"{}\" size={width}x{height} non_black={} distinct={}{} hash={:016x}",
+        "uiserver: pixel-probe surface={surface_id} title=\"{}\" size={width}x{height} non_black={} distinct={}{} hash={:016x} source={source_width}x{source_height} native={native}",
         sanitize_title(title),
         stats.non_black,
         stats.distinct,
@@ -166,7 +182,13 @@ mod tests {
 
     #[test]
     fn scan_counts_non_black_and_distinct_colors_ignoring_alpha() {
-        let pixels = [0xff00_0000, 0x0000_0000, 0xff11_2233, 0x0011_2233, 0xffff_ffff];
+        let pixels = [
+            0xff00_0000,
+            0x0000_0000,
+            0xff11_2233,
+            0x0011_2233,
+            0xffff_ffff,
+        ];
         let stats = scan(&pixels);
         assert_eq!(stats.non_black, 3);
         assert_eq!(stats.distinct, 3);
@@ -196,7 +218,10 @@ mod tests {
     #[test]
     fn titles_are_made_log_safe_and_bounded() {
         assert_eq!(sanitize_title("a\"b\\c\nd"), "a_b_c_d");
-        assert_eq!(sanitize_title(&"x".repeat(500)).chars().count(), TITLE_MAX_CHARS);
+        assert_eq!(
+            sanitize_title(&"x".repeat(500)).chars().count(),
+            TITLE_MAX_CHARS
+        );
     }
 
     #[test]

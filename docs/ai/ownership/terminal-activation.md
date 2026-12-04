@@ -111,6 +111,16 @@ loan; effect abandonment keeps poisoned occupancy. Final cleanup and kernel
 revocation payloads become visible together as the producer's last operation.
 Both exact consumer ACKs precede terminal reset and physical reuse.
 
+A nonreturning exit (or fatal user fault) holding the original Current units
+can join an exact active producer under Terminal50 without taking its effect
+loan. Checking vacancy and recording that join share the row lock. If the
+first reservation rolls back untouched after the join, it leaves the same
+UID/reason in `Parked`, with no withdrawal or consumer ACK fabricated.
+Housekeeping then claims it normally. Existing claim rollback keeps its
+original phase, poisoned producers cannot be joined, and an already published
+stop is rechecked against the original Current lifetime. No IRQ-masked wait
+for a remote CPU is introduced.
+
 The directory adapter checks hidden UID under Identity51 joined to Resources53
 after reserving Class50, with no Class50 leaf spanning this join or callbacks.
 Constructor, image writer, irreversible close and physical reuse prefixes refuse;

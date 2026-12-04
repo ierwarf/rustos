@@ -89,6 +89,19 @@ enum XtaskCommand {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
         args: Vec<String>,
     },
+    /// Experimental headless Cloud Hypervisor bootstrap and DVM control proof.
+    CloudHypervisorSmoke {
+        /// Cloud Hypervisor executable built with the fw_cfg feature.
+        #[arg(long)]
+        vmm: PathBuf,
+        /// x86-64 Cloud Hypervisor UEFI firmware (CLOUDHV.fd).
+        #[arg(long)]
+        firmware: PathBuf,
+        /// Require the experimental directed-MSI-X block data path (needs a
+        /// doorbell-enabled VMM; stock Cloud Hypervisor does not support it).
+        #[arg(long)]
+        block: bool,
+    },
     #[command(name = "kvm-run")]
     KvmRun {
         #[arg(long = "build")]
@@ -337,6 +350,9 @@ pub(crate) fn run() -> Result<()> {
             unreachable!("formal-contracts returned before loading config")
         }
         Some(XtaskCommand::KvmSmoke { args }) => kvm::kvm_smoke_command(&config, args.into_iter()),
+        Some(XtaskCommand::CloudHypervisorSmoke { vmm, firmware, block }) => {
+            kvm::cloud_hypervisor_smoke(&config, &vmm, &firmware, block)
+        }
         Some(XtaskCommand::KvmRun {
             build_image,
             rustos_vcpus,

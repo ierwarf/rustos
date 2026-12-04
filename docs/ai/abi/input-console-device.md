@@ -4,7 +4,7 @@
 
 ## Input Surface (`inputd`)
 
-- Input ABI v6 sends one `INPUTD_IPC_OP_READ` for a Linux input read. Inputd
+- Input ABI v6 sends a bounded `INPUTD_IPC_OP_READ` for each consuming queue turn. Inputd
   matches the request PID/TID against the kernel-stamped sender and uses the
   `InputPolicy`-gated `SYS_RUSTOS_INPUT_READ_CHECK_BROKER` to verify that live
   subject's readable input descriptor and matching access class, before taking
@@ -12,21 +12,31 @@
   check admits this read only; there is no separately issued grant to retain
   or expire. Ring 3 remains the sole owner of queueing and event translation.
 - The reply is a 16-byte `InputdReadHeader` and exactly `payload_len` bytes;
-  an error carries no payload. Stats remain an explicit request, never part
-  of a data read. Nonblocking transport timeout is distinct from an empty
-  queue and is not replayed. Uiserver opens the handle nonblocking and reads
-  after the level-triggered epoll event without doing another poll. Its
-  bounded handoff wakes the UI and backpressures the reader rather than
-  discarding the remainder of an already consumed input batch.
+  an error carries no payload. An acknowledged empty queue returns `EAGAIN`
+  for a nonblocking read. A blocking read instead uses the common interruptible
+  wait set, pins the provider incarnation and rechecks its descriptor before
+  another attempt. A transport failure or timeout is never replayed. Uiserver
+  opens the handle nonblocking and reads after the level-triggered epoll event;
+  its bounded handoff backpressures the reader rather than dropping the tail.
+- Inputd publishes queue-level changes after releasing its queue mutex. The
+  endpoint registry starts each inputd incarnation with empty native and evdev
+  levels and translates inputd's local generations to boot-monotonic broker
+  revisions. Old publisher identities and out-of-order transitions cannot
+  replace current state. A revoked epoll interest reports `ERR|HUP`; for edge
+  mode it does so once and `EPOLL_CTL_MOD` explicitly rebinds it. Wait-set scans
+  do not query STATS or use raw DVM work as application input readiness.
 - When the userspace event queue is full, `inputd` sheds pointer samples,
   repeats, scroll, then presses. An obsolete duplicate release can be
   replaced, but a unique key/button release is retained rather than evicted
   for a lower-priority event. An event without an evdev representation does
   not hide a later readable event in the queue.
 - Native reads copy the deque's two ordered slices directly into the response;
-  evdev reads translate those slices into retained initialized scratch. One
-  bounded batch drain updates the empty-queue generation once, without an
-  intermediate native-event vector. Wire padding and event order remain exact.
+  evdev reads translate those slices into retained initialized scratch. Positive
+  requests shorter than one record fail with `EINVAL`. A one-record evdev read
+  retains the remaining records of its packet in a bounded suffix, which stays
+  evdev-readable even when the native queue is empty. The two access classes
+  consume one shared inputd queue, not independent per-open subscriptions.
+  Wire padding and event order remain exact.
 - After framing, CRC, epoch and sequence admission, an invalid event payload
   still consumes its transport sequence. Zero key codes and unsupported
   button bits are dropped without permanently rejecting subsequent valid
@@ -46,16 +56,11 @@
   ring, while no periodic polling loop is introduced. inputd registers its
   exact task, publishes a monotonic consumer wake generation, and rechecks the
   producer cursor before sleeping. L0 samples that generation only after its
-  release-ordered producer commit and rings MSI-X once per new generation.
-  This closes both sides of the check-arm-recheck race while batching records
-  that arrive while the worker is already runnable. The same armed task has an
-  independent 100 ms kernel timer: a lost or indefinitely coalesced MSI-X edge
-  therefore causes an authoritative cursor recheck instead of filling the
-  ring. L0 also issues a bounded recovery kick after two additional committed
-  records remain outstanding under the same wake generation. Normal draining
-  still batches by generation; recovery therefore retries a lost edge within
-  30 ms at the 66.7 Hz acceptance source without an interrupt per record.
-  Neither the timer nor the recovery kick has record/policy authority.
+  release-ordered producer commit and rings MSI-X for each committed record
+  (the wake may coalesce). The dedicated ingress owner is made runnable before
+  generic admission waiters. An independent 25 ms kernel watchdog on the armed
+  task provides an authoritative cursor recheck if the IRQ is lost; it is a
+  recovery interval, not an upper bound on scheduler or UI latency.
 - The RDI decoder is owned exclusively by the ingestion worker, not by the
   shared policy queue. Session start/end may require a bounded netd authority
   transition, but inputd releases the queue lock before service discovery or

@@ -203,8 +203,8 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
             loop {
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=heartbeat.poll(now);
-                // timing(heartbeat): rootd health pulse every 250 ms.
-                thread::sleep(Duration::from_millis(250));
+                // timing(heartbeat): rootd health pulse cadence well inside 2s HEARTBEAT_INTERVAL_MS.
+                thread::sleep(Duration::from_millis(1_000));
             }
         }).map(|_|())
 }

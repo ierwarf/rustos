@@ -330,6 +330,19 @@ fn verified_milestone(line: &str) -> Option<VerifiedMilestone<'_>> {
     })
 }
 
+pub(crate) fn verified_milestones_in_order(log: &str, markers: &[&str]) -> bool {
+    let mut frames = log.lines().filter_map(verified_milestone);
+    let mut not_before = 0;
+    for marker in markers {
+        let Some(frame) = frames.find(|frame| {
+            frame.timestamp_us >= not_before
+                && frame.semantic.split_ascii_whitespace().any(|field| field == *marker)
+        }) else { return false; };
+        not_before = frame.timestamp_us;
+    }
+    true
+}
+
 fn milestone_evidence_matches(semantic: &str, contract: &str) -> bool {
     let mut fields = std::collections::BTreeMap::new();
     for field in semantic.split_ascii_whitespace().skip(2) {
@@ -382,6 +395,7 @@ mod tests {
     use super::{
         FNV1A64_OFFSET_BASIS, FNV1A64_PRIME, ProductScenarioStep, find_structured_step,
         milestone_evidence_matches, required_timestamp_us, verified_milestone,
+        verified_milestones_in_order,
     };
 
     #[test]
@@ -491,6 +505,18 @@ mod tests {
         );
         assert!(verified_milestone("wayclick: first frame presented").is_none());
         assert!(verified_milestone(&complete.replacen("arg1=0x2", "arg1=0x3", 1)).is_none());
+    }
+
+    #[test]
+    fn bootstrap_requires_complete_ordered_milestones() {
+        let clock = framed("milestone-begin v=1 ts_us=10 name=clocksource-ready");
+        let root = framed("milestone-begin v=1 ts_us=20 name=product-root-core-ready");
+        let early_root = framed("milestone-begin v=1 ts_us=9 name=product-root-core-ready");
+        let markers = ["name=clocksource-ready", "name=product-root-core-ready"];
+        assert!(verified_milestones_in_order(&format!("{clock}\n{root}"), &markers));
+        assert!(!verified_milestones_in_order(&format!("{root}\n{clock}"), &markers));
+        assert!(!verified_milestones_in_order(&format!("{clock}\n{early_root}"), &markers));
+        assert!(!verified_milestones_in_order(&format!("{clock}\nname=product-root-core-ready"), &markers));
     }
 
     #[test]

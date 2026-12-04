@@ -69,12 +69,20 @@ struct KvmLayout {
     dvm_serial_log: PathBuf,
     rustos_stderr_log: PathBuf,
     dvm_stderr_log: PathBuf,
+    dvm_passt_log: PathBuf,
+    dvm_display_log: PathBuf,
+    rustos_fault_injection_file: PathBuf,
     dvm_input_ring: PathBuf,
     dvm_input_doorbell: PathBuf,
     rustos_monitor: PathBuf,
-    dvm_monitor: PathBuf,
+    dvm_net_passt_socket: PathBuf,
+    dvm_gpu_scanout_socket: PathBuf,
+    dvm_gpu_screendump_socket: PathBuf,
+    dvm_kbd_socket: PathBuf,
+    dvm_tablet_socket: PathBuf,
+    dvm_vsock_generation: AtomicU32,
     dvm_control_secret: PathBuf,
-    // Keep the private tmpfs directory alive until both QEMU children have
+    // Keep the private tmpfs directory alive until both VMM children have
     // exited. Dropping it then removes both DMA-pinnable display backings.
     _display_backing_dir: Option<TempDir>,
     gui_dvm_surfaces: Option<PathBuf>,
@@ -88,6 +96,46 @@ struct KvmLayout {
     dvm_block_doorbell: Option<PathBuf>,
     dvm_block_disk: Option<PathBuf>,
     writable_storage: bool,
+}
+
+#[derive(Clone, Default)]
+struct SidecarGuard {
+    children: Arc<Mutex<Vec<Child>>>,
+}
+
+impl SidecarGuard {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&self, child: Child) {
+        self.children.lock().unwrap().push(child);
+    }
+
+    fn stop_all(&self) {
+        let mut children = self.children.lock().unwrap();
+        for mut child in children.drain(..) {
+            stop_guest(&mut child);
+        }
+    }
+
+    /// Returns `Some(status)` if any sidecar exited on its own (for example
+    /// the interactive viewer window being closed by the user).
+    fn exited_sidecar_status(&self) -> Result<Option<std::process::ExitStatus>> {
+        let mut children = self.children.lock().unwrap();
+        for child in children.iter_mut() {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for SidecarGuard {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
 }
 
 #[derive(Debug)]
@@ -395,7 +443,8 @@ fn run_one_smoke_unarchived(
     )?;
     let artifacts = verify_dvm_artifacts(config)?;
     phase("smoke-dvm-artifacts-verified");
-    let qemu = require_qemu(config)?;
+    let guest_display = smoke_guest_display(&options)?;
+    let bins = require_cloud_hypervisor(config, guest_display)?;
     let layout = prepare_layout(config, &options)?;
     phase("smoke-layout-prepared");
 
@@ -414,16 +463,17 @@ fn run_one_smoke_unarchived(
         return Ok(());
     }
 
-    require_vhost_vsock()?;
     if options.physical_gpu_bdf.is_some() {
         claim_physical_gpu_launch(&layout, &options)?;
     }
     let input_doorbell = start_dvm_input_doorbell(&layout)?;
     let input_relay_gate = Arc::new(AtomicBool::new(false));
+    let expected_dvm_pid = Arc::new(AtomicI32::new(0));
+    let vsock_base = next_dvm_vsock_base(&layout);
+    let dvm_sidecars = SidecarGuard::new();
     let display_doorbell = start_dvm_display_doorbell(&layout)?;
     let block_doorbell = start_dvm_block_doorbell(&layout)?;
     let network_doorbell = start_dvm_network_doorbell(&layout)?;
-    let guest_display = smoke_guest_display(&options)?;
     let host_render_node = if guest_display != GuestDisplay::Physical {
         Some(require_host_render_node()?)
     } else {
@@ -438,19 +488,24 @@ fn run_one_smoke_unarchived(
         config,
         options.timeout,
         layout.guest_cid,
+        vsock_base.clone(),
+        Arc::clone(&expected_dvm_pid),
         layout.dvm_input_doorbell.clone(),
         layout.dvm_input_ring.clone(),
         layout.dvm_control_secret.clone(),
         Arc::clone(&input_relay_gate),
     )?;
     let (mut rustos, mut dvm) = spawn_guests(
-        &qemu,
+        &bins,
         config,
         &artifacts,
         &layout,
         &options,
         guest_display,
         host_render_node.as_deref(),
+        &vsock_base,
+        &expected_dvm_pid,
+        &dvm_sidecars,
         display_doorbell.as_ref(),
         block_doorbell.as_ref(),
         network_doorbell.as_ref(),
@@ -464,7 +519,7 @@ fn run_one_smoke_unarchived(
     phase("smoke-guests-spawned");
     let deadline = boot_started + options.timeout;
     // A panic in a log predicate must not unwind past the reaper below and
-    // orphan both QEMU processes (they hold the fixed ivshmem/vsock topology).
+    // orphan both VMM processes (they hold the fixed ivshmem/vsock topology).
     let result: Result<ProbeResult> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<ProbeResult> {
         let probe = wait_for_parallel_boot(
             &mut rustos,
@@ -490,13 +545,15 @@ fn run_one_smoke_unarchived(
             )?;
         }
         RecoveryHarness {
-            qemu: &qemu,
+            bins: &bins,
             config,
             artifacts: &artifacts,
             layout: &layout,
             options: &options,
             guest_display,
             host_render_node: host_render_node.as_deref(),
+            expected_dvm_pid: &expected_dvm_pid,
+            dvm_sidecars: &dvm_sidecars,
             input_doorbell: &input_doorbell,
             display_doorbell: display_doorbell.as_ref(),
             block_doorbell: block_doorbell.as_ref(),
@@ -509,6 +566,7 @@ fn run_one_smoke_unarchived(
         Err(panic) => {
             stop_guest(&mut rustos);
             stop_guest(&mut dvm);
+            dvm_sidecars.stop_all();
             std::panic::resume_unwind(panic);
         }
     };
@@ -531,15 +589,18 @@ fn run_one_smoke_unarchived(
             }
         }
     });
-    // The Chrome web probe does not screendump: virgl scanouts leave QEMU no
-    // surface. Its pixels come from uiserver (`pixel_evidence.rs`).
+    // The Chrome web probe does not screendump: its pixels come from uiserver (`pixel_evidence.rs`).
     let screendump_path = options.screendump.clone();
     let result = if result.is_ok()
         && let Some(ppm_path) = screendump_path.as_deref()
     {
-        match capture_dvm_screendump(&layout.dvm_monitor, ppm_path, Duration::from_secs(10))
-            .and_then(|()| parse_ppm_p6(&fs::read(ppm_path)?))
-            .and_then(|img| verify_ppm_non_blank(&img))
+        match capture_dvm_screendump(
+            &layout.dvm_gpu_screendump_socket,
+            ppm_path,
+            Duration::from_secs(10),
+        )
+        .and_then(|()| parse_ppm_p6(&fs::read(ppm_path)?))
+        .and_then(|img| verify_ppm_non_blank(&img))
         {
             Ok(stats) => {
                 println!(
@@ -560,6 +621,7 @@ fn run_one_smoke_unarchived(
     phase("smoke-probe-ended");
     stop_guest(&mut rustos);
     stop_guest(&mut dvm);
+    dvm_sidecars.stop_all();
     phase("smoke-guests-stopped");
     let probe = result?;
     // A producer can overflow after the last live readiness read. Recheck
@@ -829,8 +891,8 @@ pub(crate) fn kvm_run_command(
     let started_at = Instant::now();
     let artifacts = verify_dvm_artifacts(config)?;
     log_kvm_start_phase("verified-dvm-artifacts", started_at);
-    let qemu = require_qemu(config)?;
-    log_kvm_start_phase("resolved-qemu", started_at);
+    let bins = require_cloud_hypervisor(config, GuestDisplay::DvmGtk)?;
+    log_kvm_start_phase("resolved-cloud-hypervisor", started_at);
     let options = SmokeOptions {
         dry_run: false,
         storage_only: false,
@@ -920,15 +982,19 @@ pub(crate) fn kvm_run_command(
     }
     let layout = prepare_layout(config, &options)?;
     log_kvm_start_phase("prepared-kvm-layout", started_at);
-    require_vhost_vsock()?;
     let host_render_node = require_host_render_node()?;
-    log_kvm_start_phase("verified-vhost-vsock", started_at);
+    log_kvm_start_phase("verified-render-node", started_at);
     let input_doorbell = start_dvm_input_doorbell(&layout)?;
     log_kvm_start_phase("started-input-doorbell", started_at);
     let input_relay_gate = Arc::new(AtomicBool::new(false));
+    let expected_dvm_pid = Arc::new(AtomicI32::new(0));
+    let vsock_base = next_dvm_vsock_base(&layout);
+    let dvm_sidecars = SidecarGuard::new();
     start_dvm_input_relay_unbounded(
         config,
         layout.guest_cid,
+        vsock_base.clone(),
+        Arc::clone(&expected_dvm_pid),
         layout.dvm_input_doorbell.clone(),
         layout.dvm_input_ring.clone(),
         layout.dvm_control_secret.clone(),
@@ -941,13 +1007,16 @@ pub(crate) fn kvm_run_command(
     let network_doorbell = start_dvm_network_doorbell(&layout)?;
     log_kvm_start_phase("started-block-doorbell", started_at);
     let (mut rustos, mut dvm) = spawn_guests(
-        &qemu,
+        &bins,
         config,
         &artifacts,
         &layout,
         &options,
         GuestDisplay::DvmGtk,
         Some(&host_render_node),
+        &vsock_base,
+        &expected_dvm_pid,
+        &dvm_sidecars,
         display_doorbell.as_ref(),
         block_doorbell.as_ref(),
         network_doorbell.as_ref(),
@@ -966,6 +1035,7 @@ pub(crate) fn kvm_run_command(
             config,
             &options,
             &layout,
+            &dvm_sidecars,
             started_at,
             interactive_boot_started,
             &mut rustos,
@@ -977,14 +1047,16 @@ pub(crate) fn kvm_run_command(
         Err(panic) => {
             stop_guest(&mut dvm);
             stop_guest(&mut rustos);
+            dvm_sidecars.stop_all();
             std::panic::resume_unwind(panic);
         }
     };
     // Every exit path, including an `?` error inside the loop, must reap both
-    // guests; a leaked QEMU keeps the fixed ivshmem/vsock topology busy and
+    // guests; a leaked VMM keeps the fixed ivshmem/vsock topology busy and
     // makes the next F5 launch fail.
     stop_guest(&mut dvm);
     stop_guest(&mut rustos);
+    dvm_sidecars.stop_all();
     outcome
 }
 
@@ -1028,6 +1100,7 @@ fn run_interactive_session(
     config: &Config,
     options: &SmokeOptions,
     layout: &KvmLayout,
+    dvm_sidecars: &SidecarGuard,
     started_at: Instant,
     interactive_boot_started: Instant,
     rustos: &mut Child,
@@ -1043,23 +1116,31 @@ fn run_interactive_session(
             stop_guest(rustos);
             return validate_interactive_session(layout, pointer_observed);
         }
+        if let Some(_status) = dvm_sidecars
+            .exited_sidecar_status()
+            .context("poll interactive Linux DVM sidecar process")?
+        {
+            stop_guest(dvm);
+            stop_guest(rustos);
+            return validate_interactive_session(layout, pointer_observed);
+        }
         if let Some(status) = dvm
             .try_wait()
-            .context("poll interactive Linux DVM QEMU session")?
+            .context("poll interactive Linux DVM session")?
         {
             stop_guest(rustos);
             if !status.success() {
-                bail!("interactive Linux DVM QEMU session exited with {status}")
+                bail!("interactive Linux DVM session exited with {status}")
             }
             validate_interactive_session(layout, pointer_observed)?;
             return Ok(());
         }
         if let Some(status) = rustos
             .try_wait()
-            .context("poll interactive RustOS QEMU session")?
+            .context("poll interactive RustOS session")?
         {
             stop_guest(dvm);
-            bail!("interactive RustOS QEMU session exited with {status}");
+            bail!("interactive RustOS session exited with {status}");
         }
         let rustos_log = read_runtime_log_if_present(&layout.debugcon_log)?;
         let dvm_log = read_runtime_log_if_present(&layout.dvm_serial_log)?;
@@ -1168,86 +1249,61 @@ enum GuestDisplay {
     Physical,
 }
 
-fn qemu_display_backend(
+fn dvm_display_backend_flags(
     display: GuestDisplay,
-    render_node: Option<&Path>,
     fit_host_window: bool,
-) -> Result<String> {
+) -> Vec<&'static str> {
     match display {
-        // Keep the noninteractive proof on the physical host render node.
-        // Allowing QEMU to pick a software EGL device would fabricate GPU
-        // execution evidence even though the guest-visible driver is virgl.
-        GuestDisplay::Headless => {
-            let render_node =
-                render_node.context("headless KVM display requires a validated render node")?;
-            Ok(format!("egl-headless,rendernode={}", render_node.display()))
-        }
-        // GTK captures keyboard focus on hover. Pointer input is supplied by
-        // the absolute tablet below, so F5 never needs a manual mouse grab.
-        // Force-hide the host cursor. Leaving this option unset delegates the
-        // result to the frontend default and previously left the host pointer
-        // visible over the guest UI on some GTK versions.
-        //
-        //
-        // The default presents the guest at exactly 1:1, which is what the
-        // smoke and FPS proofs measure. That may exceed the logical screen when
-        // the host runs with display scaling (for example a 2880x1800 panel at
-        // 200% scale). The interactive session therefore scales the guest to the
-        // window and hides the menu bar so the whole desktop stays on screen at
-        // any window size. Pointer input is absolute, so scaling stays exact.
-        GuestDisplay::DvmGtk if fit_host_window => Ok(
-            "gtk,gl=on,show-tabs=off,show-menubar=off,zoom-to-fit=on,grab-on-hover=on,show-cursor=off"
-                .to_owned(),
-        ),
-        GuestDisplay::DvmGtk => Ok(
-            "gtk,gl=on,show-tabs=off,zoom-to-fit=off,grab-on-hover=on,show-cursor=off".to_owned(),
-        ),
-        GuestDisplay::Physical => Ok("none".to_owned()),
+        GuestDisplay::DvmGtk if fit_host_window => vec!["--maximize", "--exit-on-disconnect"],
+        GuestDisplay::DvmGtk => vec!["--actual-size", "--exit-on-disconnect"],
+        GuestDisplay::Headless | GuestDisplay::Physical => Vec::new(),
     }
 }
 
+// TEST-HARNESS: host unit tests assert the canonical Cloud Hypervisor DVM machine string.
+#[cfg_attr(not(test), allow(dead_code))]
 fn dvm_machine() -> &'static str {
-    // The DVM receives only the explicit virtio input devices below. Leaving
-    // q35's implicit i8042 enabled creates a second PS/2 keyboard/pointer pair,
-    // so Linux may relay a different event device than the GUI frontend feeds.
-    //
-    // `sata=off` removes q35's implicit ICH9 AHCI controller (and with it the
-    // default emulated CD drive). The storage DVM admits exactly ONE storage
-    // controller; the only one it may see is the explicit virtio-blk disk
-    // attached by `dvm_storage_device_arg`. An always-present empty AHCI
-    // function would be counted as a second controller and fail admission.
-    "q35,accel=kvm,i8042=off,sata=off"
+    // Cloud Hypervisor does not instantiate i8042 or ICH9 SATA/AHCI by default,
+    // so only the explicit virtio-input and virtio-blk devices appear.
+    "cloud-hypervisor,kvm,i8042=off,sata=off"
 }
 
-fn dvm_gpu_device(display: GuestDisplay, geometry: DisplayGeometry) -> Option<String> {
-    (display != GuestDisplay::Physical).then(|| {
-        format!(
-            // Virgl executes the same fixed GLES vocabulary intended for the AMD
-            // DVM. The physical AMD relay has a separate read-only DMA-BUF source
-            // import and atomic-KMS path; this virtual device remains the explicit
-            // staged-copy fallback and enables no CPU-composition success path.
-            "virtio-gpu-gl-pci,id=dvm-virtio-gpu,xres={},yres={},edid=off,blob=on,hostmem=256M",
-            geometry.width, geometry.height
-        )
-    })
-}
-
-fn dvm_keyboard_device(display: GuestDisplay) -> &'static str {
+fn dvm_gpu_device(
+    display: GuestDisplay,
+    geometry: DisplayGeometry,
+    render_node: Option<&Path>,
+    scanout_socket: Option<&Path>,
+    screendump_socket: Option<&Path>,
+) -> Option<String> {
     if display == GuestDisplay::Physical {
-        "virtio-keyboard-pci,id=dvm-keyboard"
-    } else {
-        "virtio-keyboard-pci,id=dvm-keyboard,display=dvm-virtio-gpu,head=0"
+        return None;
+    }
+    let mut opt = format!("xres={},yres={}", geometry.width, geometry.height);
+    if let Some(node) = render_node {
+        opt.push_str(&format!(",rendernode={}", node.display()));
+    }
+    if display == GuestDisplay::DvmGtk
+        && let Some(socket) = scanout_socket
+    {
+        opt.push_str(&format!(",socket={}", socket.display()));
+    }
+    if let Some(socket) = screendump_socket {
+        opt.push_str(&format!(",screendump_socket={}", socket.display()));
+    }
+    Some(opt)
+}
+
+fn dvm_keyboard_device(socket: Option<&Path>) -> String {
+    match socket {
+        Some(path) => format!("kind=keyboard,socket={}", path.display()),
+        None => "kind=keyboard".to_owned(),
     }
 }
 
-fn dvm_pointer_device(display: GuestDisplay) -> &'static str {
-    // An absolute tablet keeps host pointer motion available while the GTK
-    // window is merely hovered. The DVM agent normalizes the tablet range to
-    // the active DVM scanout before it emits the authenticated RDI3 frame.
-    if display == GuestDisplay::Physical {
-        "virtio-tablet-pci,id=dvm-pointer"
-    } else {
-        "virtio-tablet-pci,id=dvm-pointer,display=dvm-virtio-gpu,head=0"
+fn dvm_pointer_device(socket: Option<&Path>) -> String {
+    match socket {
+        Some(path) => format!("kind=tablet,socket={}", path.display()),
+        None => "kind=tablet".to_owned(),
     }
 }
 
@@ -1255,36 +1311,50 @@ fn append_dvm_virtual_gpu(
     command: &mut Command,
     display: GuestDisplay,
     geometry: DisplayGeometry,
+    render_node: Option<&Path>,
+    scanout_socket: Option<&Path>,
+    screendump_socket: Option<&Path>,
 ) -> bool {
-    let Some(gpu) = dvm_gpu_device(display, geometry) else {
+    let Some(gpu) = dvm_gpu_device(display, geometry, render_node, scanout_socket, screendump_socket)
+    else {
         return false;
     };
-    // QEMU resolves virtio-input's `display=` property while realizing the
-    // device. Register the target GPU console before either input device.
-    command.arg("-no-shutdown").arg("-device").arg(gpu);
+    command.arg("--gpu").arg(gpu);
     true
 }
 
-fn append_dvm_input_devices(command: &mut Command, display: GuestDisplay) {
+fn append_dvm_input_devices(
+    command: &mut Command,
+    display: GuestDisplay,
+    kbd_socket: Option<&Path>,
+    tablet_socket: Option<&Path>,
+) {
+    let (kbd, tablet) = if display == GuestDisplay::DvmGtk {
+        (kbd_socket, tablet_socket)
+    } else {
+        (None, None)
+    };
     command
-        .arg("-device")
-        .arg(dvm_keyboard_device(display))
-        .arg("-device")
-        .arg(dvm_pointer_device(display));
+        .arg("--input")
+        .arg(dvm_keyboard_device(kbd))
+        .arg("--input")
+        .arg(dvm_pointer_device(tablet));
 }
 
-fn append_dvm_network_device(command: &mut Command, display: GuestDisplay) {
+fn append_dvm_network_device(
+    command: &mut Command,
+    display: GuestDisplay,
+    passt_socket: Option<&Path>,
+) {
     if display == GuestDisplay::Physical {
-        // The physical-display laboratory topology intentionally contains no
-        // network device. `-net none` is required because omitting all net
-        // arguments lets QEMU synthesize a default virtual NIC.
-        command.args(["-net", "none"]);
-    } else {
-        command
-            .arg("-netdev")
-            .arg("user,id=dvm-net")
-            .arg("-device")
-            .arg("virtio-net-pci,netdev=dvm-net,id=dvm-virtio-net,mac=52:54:00:12:34:56");
+        // Physical-display laboratory topology has no virtual NIC.
+        return;
+    }
+    if let Some(sock) = passt_socket {
+        command.arg("--net").arg(format!(
+            "vhost_user=on,socket={},mac=52:54:00:12:34:56",
+            sock.display()
+        ));
     }
 }
 

@@ -25,14 +25,14 @@ use super::colors::{
     COLOR_GLASS_DEEP, COLOR_ICON_GLYPH, COLOR_PANEL_HIGHLIGHT, COLOR_SHADOW, COLOR_TEXT_DIM,
     COLOR_TEXT_PRIMARY,
 };
+#[cfg(test)]
+use super::glass::apply_window_alpha;
 use super::glass::{
-    Backdrop, GlassStyle, WindowAlpha, apply_window_alpha_region, corner_inset, draw_glass_chip,
-    draw_glass_panel, mix,
+    Backdrop, GlassStyle, WindowAlpha, apply_window_alpha_region, draw_glass_chip,
+    draw_glass_panel, mix, paint_glass_shape,
 };
 use super::icons::{draw_app_icon, stroke_line};
 use super::{wayland_window_client_rect_for, wayland_window_outer_rect};
-#[cfg(test)]
-use super::glass::apply_window_alpha;
 
 // ---- top-level rails (topbar / dock) ----
 
@@ -134,7 +134,10 @@ pub(super) fn draw_home_clock(
     let time_y = clock.time.y + clock.time.height.saturating_sub(line) / 2;
     let start_x = clock.time.x + clock.time.width.saturating_sub(time_width) / 2;
     let clock_shadow_y = ui_scale::px(2);
-    for (dx, dy, color) in [(0, clock_shadow_y, COLOR_ICON_GLYPH), (0, 0, COLOR_TEXT_PRIMARY)] {
+    for (dx, dy, color) in [
+        (0, clock_shadow_y, COLOR_ICON_GLYPH),
+        (0, 0, COLOR_TEXT_PRIMARY),
+    ] {
         let mut x = start_x;
         for ch in time.chars() {
             let cell = cell_width(ch);
@@ -273,7 +276,15 @@ pub(super) fn draw_wayland_window(
 
     if window.server_decoration {
         draw_window_shadow(canvas, outer);
-        paint_window_chrome(canvas, outer, client_rect, title, focused);
+        paint_window_chrome_rounded(
+            canvas,
+            outer,
+            client_rect,
+            title,
+            focused,
+            window_radius(),
+            false,
+        );
     }
 
     // The client may have committed a buffer larger than what the desktop
@@ -353,6 +364,7 @@ pub(crate) fn rebuild_console_window_surface(window: &mut ConsoleWindow, focused
         window.title.as_str(),
         focused,
         0,
+        false,
     );
 
     if terminal_needs_rebuild {
@@ -379,12 +391,19 @@ pub(super) fn paint_window_chrome(
     title: &str,
     focused: bool,
 ) {
-    paint_window_chrome_rounded(canvas, outer, client_rect, title, focused, window_radius());
+    paint_window_chrome_rounded(
+        canvas,
+        outer,
+        client_rect,
+        title,
+        focused,
+        window_radius(),
+        true,
+    );
 }
 
-/// Window chrome with an explicit corner radius. Console windows are blitted
-/// opaquely from a cached surface, so they use radius 0 rather than leaking
-/// square corner pixels over the wallpaper.
+/// Paint window chrome with one coverage mask. GPU window fragments defer
+/// that mask to the final atlas alpha pass; software paints directly.
 fn paint_window_chrome_rounded(
     canvas: &mut SurfaceCanvas<'_>,
     outer: Rect,
@@ -392,12 +411,45 @@ fn paint_window_chrome_rounded(
     title: &str,
     focused: bool,
     radius: usize,
+    mask_later: bool,
 ) {
-    canvas.fill_rounded_rect_alpha(outer, COLOR_GLASS_DARK, 250, radius);
-
     let title_rect = window_title_bar_rect(outer);
-    paint_title_band(canvas, title_rect, focused, radius);
-    paint_glass_outline(canvas, outer, focused, radius);
+    let title_base = if focused {
+        COLOR_AERO_GLASS
+    } else {
+        COLOR_AERO_GLASS_IDLE
+    };
+    let title_start = title_rect.y.saturating_sub(outer.y);
+    paint_glass_shape(canvas, outer, outer, radius, false, mask_later, |row| {
+        let in_title = row >= title_start && row - title_start < title_rect.height;
+        let (base, opacity) = if in_title {
+            let percent = (row - title_start) as u32 * 100 / title_rect.height as u32;
+            let color = if percent < 50 {
+                mix(title_base, COLOR_PANEL_HIGHLIGHT, (50 - percent) * 130 / 50)
+            } else {
+                mix(title_base, COLOR_AERO_DEEP, (percent - 50) * 110 / 50)
+            };
+            (color, 255)
+        } else {
+            (COLOR_GLASS_DARK, if mask_later { 255 } else { 250 })
+        };
+        let peak = if focused { 190 } else { 122 };
+        let edge = peak - (peak - 34) * row as u32 / outer.height.max(1) as u32;
+        (base, opacity, edge)
+    });
+    if !title_rect.is_empty() {
+        // The separator is internal; the outer stroke follows the full arc.
+        canvas.fill_rect_alpha(
+            Rect {
+                x: title_rect.x.saturating_add(1),
+                y: title_rect.y + title_rect.height - 1,
+                width: title_rect.width.saturating_sub(2),
+                height: 1,
+            },
+            COLOR_PANEL_HIGHLIGHT,
+            150,
+        );
+    }
 
     let title_color = if focused {
         COLOR_AERO_TEXT
@@ -437,68 +489,6 @@ fn paint_window_chrome_rounded(
     // Pre-fill so the area shows the right backdrop before the terminal /
     // Wayland buffer paints over it.
     canvas.fill_rect(client_rect, COLOR_GLASS_DEEP);
-}
-
-/// The Aero-style title glass. The colors are painted opaque here; the GPU
-/// texture path then makes the band translucent with `window_texture_alpha`,
-/// so on screen the desktop shows through it. A sky-blue tint is lightened
-/// toward white in the upper half for gloss and deepened toward blue below.
-/// Rows inside the rounded top corners follow the curve.
-fn paint_title_band(
-    canvas: &mut SurfaceCanvas<'_>,
-    title_rect: Rect,
-    focused: bool,
-    radius: usize,
-) {
-    if title_rect.is_empty() {
-        return;
-    }
-    let base = if focused {
-        COLOR_AERO_GLASS
-    } else {
-        COLOR_AERO_GLASS_IDLE
-    };
-    let height = title_rect.height;
-    for row in 0..height {
-        let percent = (row * 100 / height) as u32;
-        let color = if percent < 50 {
-            mix(base, COLOR_PANEL_HIGHLIGHT, (50 - percent) * 130 / 50)
-        } else {
-            mix(base, COLOR_AERO_DEEP, (percent - 50) * 110 / 50)
-        };
-        let inset = corner_inset(radius, row);
-        canvas.fill_rect(
-            Rect {
-                x: title_rect.x + inset,
-                y: title_rect.y + row,
-                width: title_rect.width.saturating_sub(inset * 2),
-                height: 1,
-            },
-            color,
-        );
-    }
-    // Bright inner edge along the top and a pale hairline under the band.
-    for row in 0..2 {
-        let inset = corner_inset(radius, row) + 1;
-        canvas.fill_rect(
-            Rect {
-                x: title_rect.x + inset,
-                y: title_rect.y + row,
-                width: title_rect.width.saturating_sub(inset * 2),
-                height: 1,
-            },
-            mix(base, COLOR_PANEL_HIGHLIGHT, 215),
-        );
-    }
-    canvas.fill_rect(
-        Rect {
-            x: title_rect.x + radius / 2,
-            y: title_rect.y + height.saturating_sub(1),
-            width: title_rect.width.saturating_sub(radius),
-            height: 1,
-        },
-        mix(base, COLOR_PANEL_HIGHLIGHT, 170),
-    );
 }
 
 /// The alpha profile of a window texture: translucent glass in the title band
@@ -564,48 +554,21 @@ pub(super) fn apply_window_texture_alpha_region(
     )
 }
 
-/// A soft white edge down both sides and along the bottom of the window.
-fn paint_glass_outline(canvas: &mut SurfaceCanvas<'_>, outer: Rect, focused: bool, radius: usize) {
-    let alpha = if focused { 64 } else { 34 };
-    let side_height = outer.height.saturating_sub(radius * 2);
-    for x in [outer.x, outer.x + outer.width.saturating_sub(1)] {
-        canvas.fill_rect_alpha(
-            Rect {
-                x,
-                y: outer.y + radius,
-                width: 1,
-                height: side_height,
-            },
-            COLOR_PANEL_HIGHLIGHT,
-            alpha,
-        );
-    }
-    canvas.fill_rect_alpha(
-        Rect {
-            x: outer.x + radius,
-            y: outer.y + outer.height.saturating_sub(1),
-            width: outer.width.saturating_sub(radius * 2),
-            height: 1,
-        },
-        COLOR_PANEL_HIGHLIGHT,
-        alpha,
-    );
-}
-
 fn draw_window_controls(canvas: &mut SurfaceCanvas<'_>, outer: Rect) {
     let minimize = window_minimize_button_rect(outer);
     let maximize = window_maximize_button_rect(outer);
     let close = window_close_button_rect(outer);
-    draw_caption_button(canvas, minimize, CaptionGlyph::Minimize, false, true, false);
+    let group = minimize.union(maximize).union(close);
+    draw_caption_button(canvas, group, minimize, CaptionGlyph::Minimize, false, true);
     draw_caption_button(
         canvas,
+        group,
         maximize,
         CaptionGlyph::Maximize,
         false,
         false,
-        false,
     );
-    draw_caption_button(canvas, close, CaptionGlyph::Close, true, false, true);
+    draw_caption_button(canvas, group, close, CaptionGlyph::Close, true, false);
 }
 
 #[derive(Clone, Copy)]
@@ -624,16 +587,15 @@ fn caption_radius() -> usize {
 /// `red` paints the close button's red glass instead of the neutral glass.
 fn draw_caption_button(
     canvas: &mut SurfaceCanvas<'_>,
+    group: Rect,
     rect: Rect,
     glyph: CaptionGlyph,
     red: bool,
     first: bool,
-    last: bool,
 ) {
     if rect.is_empty() {
         return;
     }
-    let radius = caption_radius();
     let (top, bottom) = if red {
         (COLOR_AERO_CLOSE_TOP, COLOR_AERO_CLOSE_BOTTOM)
     } else {
@@ -642,60 +604,27 @@ fn draw_caption_button(
             mix(COLOR_AERO_GLASS, COLOR_AERO_DEEP, 120),
         )
     };
-    for row in 0..rect.height {
-        let percent = (row * 100 / rect.height) as u32;
-        // Glossy upper half, then the body color, slightly darker at the foot.
+    paint_glass_shape(canvas, group, rect, caption_radius(), true, false, |row| {
+        let percent = (row * 100 / group.height) as u32;
         let base = mix(top, bottom, percent * 255 / 100);
         let color = if percent < 48 {
             mix(base, COLOR_PANEL_HIGHLIGHT, (48 - percent) * 90 / 48)
         } else {
             base
         };
-        let from_bottom = rect.height - 1 - row;
-        let left_inset = if first {
-            corner_inset(radius, from_bottom)
-        } else {
-            0
-        };
-        let right_inset = if last {
-            corner_inset(radius, from_bottom)
-        } else {
-            0
-        };
-        canvas.fill_rect(
-            Rect {
-                x: rect.x + left_inset,
-                y: rect.y + row,
-                width: rect.width.saturating_sub(left_inset + right_inset),
-                height: 1,
-            },
-            color,
-        );
-    }
-    // Separator between buttons and a bright top edge.
-    let edge = ui_scale::px(1);
+        (color, 255, 150 - percent)
+    });
     if !first {
         canvas.fill_rect_alpha(
             Rect {
                 x: rect.x,
-                y: rect.y,
-                width: edge,
-                height: rect.height,
+                width: 1,
+                ..rect
             },
             COLOR_SHADOW,
             70,
         );
     }
-    canvas.fill_rect_alpha(
-        Rect {
-            x: rect.x + edge,
-            y: rect.y,
-            width: rect.width.saturating_sub(edge * 2),
-            height: edge,
-        },
-        COLOR_PANEL_HIGHLIGHT,
-        150,
-    );
     draw_caption_glyph(canvas, rect, glyph);
 }
 
@@ -752,12 +681,7 @@ fn draw_glyph_strokes(
             let body_h = glyph_h.saturating_sub(top_bar);
             fill(x, y, glyph_w, top_bar);
             fill(x, y + top_bar, side, body_h);
-            fill(
-                x + glyph_w.saturating_sub(side),
-                y + top_bar,
-                side,
-                body_h,
-            );
+            fill(x + glyph_w.saturating_sub(side), y + top_bar, side, body_h);
             fill(x, y + glyph_h.saturating_sub(side), glyph_w, side);
         }
         CaptionGlyph::Close => {

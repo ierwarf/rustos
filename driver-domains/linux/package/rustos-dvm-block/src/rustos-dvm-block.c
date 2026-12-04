@@ -603,6 +603,7 @@ static bool path_is_descendant(const char *path, const char *ancestor)
  * disk go through one admission. Exactly one admitted controller may exist; the
  * block-size, capacity and read-only facts are then read from its namespace. */
 #define PCI_CLASS_STORAGE_SCSI 0x0100U
+#define PCI_CLASS_STORAGE_OTHER 0x0180U
 #define PCI_CLASS_STORAGE_SATA 0x0106U
 #define PCI_CLASS_STORAGE_NVM 0x0108U
 #define PCI_VENDOR_VIRTIO 0x1af4U
@@ -631,7 +632,8 @@ static const char *classify_storage_controller(
     if (class_code == PCI_CLASS_STORAGE_NVM &&
         strcmp(identity->pci_driver, "nvme") == 0)
         return "nvme";
-    if (class_code == PCI_CLASS_STORAGE_SCSI &&
+    if ((class_code == PCI_CLASS_STORAGE_SCSI ||
+         class_code == PCI_CLASS_STORAGE_OTHER) &&
         identity->pci_vendor == PCI_VENDOR_VIRTIO &&
         strcmp(identity->pci_driver, "virtio-pci") == 0 &&
         identity->virtio_children == 1U &&
@@ -730,7 +732,8 @@ static int find_storage_controller(char *controller, size_t controller_capacity,
                               sizeof(identity.pci_driver)) != 0 ||
             realpath(matches.gl_pathv[index], resolved_controller) == NULL)
             continue;
-        if ((identity.pci_class >> 8) == PCI_CLASS_STORAGE_SCSI)
+        if ((identity.pci_class >> 8) == PCI_CLASS_STORAGE_SCSI ||
+            (identity.pci_class >> 8) == PCI_CLASS_STORAGE_OTHER)
             read_virtio_children(resolved_controller, &identity);
         admitted = classify_storage_controller(&identity);
         if (admitted == NULL)
@@ -2203,6 +2206,29 @@ static int selftest_controller_classes(void)
     admitted = classify_storage_controller(&identity);
     if (admitted == NULL || strcmp(admitted, "virtio_blk") != 0 ||
         strlen(admitted) >= sizeof(((struct block_device *)0)->controller_driver))
+        return -1;
+
+    /* Cloud Hypervisor presents virtio-blk as other mass storage. */
+    selftest_identity(&identity, 0x018000U, 0x1af4U, "virtio-pci", 1U,
+                      VIRTIO_ID_BLOCK, "virtio_blk");
+    admitted = classify_storage_controller(&identity);
+    if (admitted == NULL || strcmp(admitted, "virtio_blk") != 0)
+        return -1;
+    selftest_identity(&identity, 0x018000U, 0x1af4U, "virtio-pci", 1U, 8U,
+                      "virtio_scsi");
+    if (classify_storage_controller(&identity) != NULL)
+        return -1;
+    selftest_identity(&identity, 0x018000U, 0x1234U, "virtio-pci", 1U,
+                      VIRTIO_ID_BLOCK, "virtio_blk");
+    if (classify_storage_controller(&identity) != NULL)
+        return -1;
+    selftest_identity(&identity, 0x018000U, 0x1af4U, "vfio-pci", 1U,
+                      VIRTIO_ID_BLOCK, "virtio_blk");
+    if (classify_storage_controller(&identity) != NULL)
+        return -1;
+    selftest_identity(&identity, 0x018000U, 0x1af4U, "virtio-pci", 2U,
+                      VIRTIO_ID_BLOCK, "virtio_blk");
+    if (classify_storage_controller(&identity) != NULL)
         return -1;
 
     /* AHCI or NVMe class bound to a different driver is not that class. */

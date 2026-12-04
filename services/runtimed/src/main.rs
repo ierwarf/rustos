@@ -637,7 +637,7 @@ impl LoopPassTiming {
 /// thing that keeps the loop busy.
 fn report_idle_overshoot(elapsed: Duration, budget: Duration) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    const EARLY_SAMPLES: u64 = 16;
+    const EARLY_SAMPLES: u64 = 4;
     // A wait may legitimately return a little late; only a wait that outruns
     // its budget by more than the readiness class it serves is a finding.
     let slack =

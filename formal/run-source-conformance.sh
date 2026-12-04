@@ -1135,16 +1135,17 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || ! rg -Fq 'smp_evidence_cohort: snapshot.run.cohort.clone()' tools/xtask/src/kvm/evidence.rs \
     || ! rg -Fq -- '--smp-ring3-qualification requires --smp-evidence-cohort' tools/xtask/src/kvm/smoke_args.rs \
     || ! grep -Fq 'options.dvm_block_shmem = true;' <<<"$smp_ring3_option_body" \
-    || ! grep -Fq '"file={},format=raw,if=none,id=dvm-storage-disk,cache=none,aio=threads,readonly=on",' <<<"$dvm_virtual_storage_body" \
-    || ! grep -Fq '.arg(dvm_storage_device_arg());' <<<"$dvm_virtual_storage_body" \
+    || ! grep -Fq '.arg("--disk")' <<<"$dvm_virtual_storage_body" \
+    || ! grep -Fq '.arg(dvm_storage_device_arg(disk, true));' <<<"$dvm_virtual_storage_body" \
     || grep -Eq 'ide-cd|ide-hd|bus=ide' <<<"$dvm_virtual_storage_body" \
-    || ! grep -Fq '.arg(dvm_storage_device_arg());' <<<"$dvm_writable_storage_body" \
+    || ! grep -Fq '.arg("--disk")' <<<"$dvm_writable_storage_body" \
+    || ! grep -Fq '.arg(dvm_storage_device_arg(disk, false));' <<<"$dvm_writable_storage_body" \
     || grep -Eq 'ide-cd|ide-hd|bus=ide|readonly=on' <<<"$dvm_writable_storage_body" \
-    || ! grep -Fq 'virtio-blk-pci,drive=dvm-storage-disk,id=dvm-storage-disk-device,logical_block_size={DVM_STORAGE_LOGICAL_BLOCK_BYTES},physical_block_size={DVM_STORAGE_PHYSICAL_BLOCK_BYTES}' <<<"$dvm_storage_device_body" \
+    || ! grep -Fq 'path={},readonly={},image_type=raw,sparse=off,id=dvm-storage-disk' <<<"$dvm_storage_device_body" \
     || ! rg -Fq 'const DVM_STORAGE_LOGICAL_BLOCK_BYTES: u32 = 512;' tools/xtask/src/kvm.rs \
     || ! rg -Fq 'const DVM_STORAGE_PHYSICAL_BLOCK_BYTES: u32 = 512;' tools/xtask/src/kvm.rs \
     || ! rg -Fq 'const DVM_BLOCK_MEDIA_FEATURES: u64 = DVM_BLOCK_FEATURE_FLUSH;' tools/xtask/src/kvm.rs \
-    || ! rg -Fq '"q35,accel=kvm,i8042=off,sata=off"' tools/xtask/src/kvm/options.rs \
+    || ! rg -Fq '"cloud-hypervisor,kvm,i8042=off,sata=off"' tools/xtask/src/kvm/options.rs \
     || ! rg -Fxq 'CONFIG_VIRTIO_PCI=y' driver-domains/linux/board/linux.fragment \
     || ! rg -Fxq 'CONFIG_VIRTIO_BLK=y' driver-domains/linux/board/linux.fragment \
     || rg -Fxq 'CONFIG_BLK_DEV_SR=y' driver-domains/linux/board/linux.fragment \
@@ -1157,7 +1158,8 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || ! rg -Fq 'virtio-blk:virtio-pci)' driver-domains/linux/board/overlay/etc/init.d/S12rustos-dvm-block \
     || ! rg -Fq 'modprobe sd_mod || return 1' driver-domains/linux/board/overlay/etc/init.d/S12rustos-dvm-block \
     || rg -Fq 'modprobe sr_mod' driver-domains/linux/board/overlay/etc/init.d/S12rustos-dvm-block \
-    || ! rg -Fq 'if (class_code == PCI_CLASS_STORAGE_SCSI &&' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
+    || ! rg -Fq 'class_code == PCI_CLASS_STORAGE_OTHER) &&' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
+    || ! rg -Fq '0x0100*|0x0180*)' driver-domains/linux/board/overlay/etc/init.d/S12rustos-dvm-block \
     || ! rg -Fq 'return "virtio_blk";' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
     || ! rg -Fq 'ioctl(device->fd, BLKSSZGET, &logical) != 0 ||' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
     || ! rg -Fq 'ioctl(device->fd, BLKROGET, &read_only) != 0 ||' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
@@ -2993,6 +2995,7 @@ scheduler-terminal-producer/SchedulerTerminalProducer|kernel-ps|multitask::sched
 scheduler-terminal-producer/SchedulerTerminalProducer|kernel-ps|multitask::scheduler::terminal_publication::tests::actual_terminal_frozen_outgoing_defers_same_producer_before_detach_or_consumers
 scheduler-terminal-producer/SchedulerTerminalProducer|kernel-ps|multitask::scheduler::terminal_publication::tests::actual_terminal_effects_publish_both_consumers_last_and_retain_current_backing_until_ack
 scheduler-terminal-producer/SchedulerTerminalProducer|kernel-ps|multitask::scheduler::retirement_cleanup::producer::tests::claimed_producer_rolls_back_to_its_exact_origin_and_a_withdrawal_overrides_it
+scheduler-terminal-producer/SchedulerTerminalProducer|kernel-ps|multitask::scheduler::current_terminal::tests::actual_current_exit_joins_live_reservation_and_survives_its_rollback
 EOF
 
 # Every group is an independent Cargo selection over an already-built target

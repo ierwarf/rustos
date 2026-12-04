@@ -35,6 +35,5 @@ and low-RTT connections too. Its scaled-credit subtraction saturates at zero
 instead of wrapping when queued memory exceeds the usable budget. It makes no
 change to RustOS's TCP retransmission policy or to the shared DVM rings. It is
 specific to this upstream source revision; re-audit the window and short-write
-semantics before carrying it to another version. See the RustOS
-[session record](../../docs/ai/session-handoff.md#network-speed-distinguish-passt-partial-ack-from-link-loss-2026-12-02)
-for benchmark scope and remaining limits.
+semantics before carrying it to another version. See the 2026-12-02 passt benchmark
+notes in repository git history for benchmark scope and remaining limits.

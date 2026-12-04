@@ -4,7 +4,7 @@
 //! beneath it, then adds a dark shade, a white tint, a soft sheen and a
 //! one-pixel edge. The wallpaper is static, so the blur only runs when the
 //! chrome is rebuilt, never per frame. Everything is integer math: edge
-//! coverage uses 1/16-pixel fixed point.
+//! coverage uses 1/256-pixel fixed point.
 
 use crate::canvas::{Rect, SurfaceCanvas};
 
@@ -43,7 +43,7 @@ pub(super) struct GlassStyle {
 const BLUR_RADIUS: usize = 10;
 const BLUR_PASSES: usize = 2;
 /// Fixed-point units per pixel for edge coverage.
-const FP: i64 = 16;
+const FP: i64 = 256;
 const SHEEN_ALPHA: u8 = 26;
 
 /// Paints a frosted glass panel over `rect`. `canvas` must be the surface
@@ -59,7 +59,7 @@ pub(super) fn draw_glass_panel(
         return;
     }
     let radius = style.radius.min(rect.width / 2).min(rect.height / 2);
-    let surface = panel_surface(backdrop, rect, radius, style.edge_alpha);
+    let surface = panel_surface(backdrop, rect, radius, style);
     canvas.draw_surface(
         &surface,
         rect.width,
@@ -68,32 +68,6 @@ pub(super) fn draw_glass_panel(
         rect.x,
         rect.y,
     );
-
-    let inner = Rect {
-        x: rect.x + 1,
-        y: rect.y + 1,
-        width: rect.width - 2,
-        height: rect.height - 2,
-    };
-    let inner_radius = radius.saturating_sub(1);
-    canvas.fill_rounded_rect_alpha(inner, COLOR_GLASS_DARK, style.shade_alpha, inner_radius);
-    canvas.fill_rounded_rect_alpha(inner, COLOR_PANEL_HIGHLIGHT, style.tint_alpha, inner_radius);
-    // A sheen that fades out by the middle, so there is no hard seam.
-    let sheen_rows = inner.height / 2;
-    for row in 0..sheen_rows {
-        let inset = corner_inset(inner_radius, row);
-        let alpha = SHEEN_ALPHA as usize * (sheen_rows - row) / sheen_rows.max(1);
-        canvas.fill_rect_alpha(
-            Rect {
-                x: inner.x + inset,
-                y: inner.y + row,
-                width: inner.width.saturating_sub(inset * 2),
-                height: 1,
-            },
-            COLOR_PANEL_HIGHLIGHT,
-            alpha as u8,
-        );
-    }
 }
 
 /// A small frosted chip that sits on top of an already-glass surface, so it
@@ -104,22 +78,16 @@ pub(super) fn draw_glass_chip(
     radius: usize,
     tint_alpha: u8,
 ) {
-    if rect.is_empty() {
-        return;
-    }
-    canvas.fill_rounded_rect_alpha(rect, COLOR_PANEL_HIGHLIGHT, tint_alpha, radius);
-    let edge = Rect {
-        x: rect.x + radius.min(rect.width / 2),
-        y: rect.y,
-        width: rect.width.saturating_sub(radius.min(rect.width / 2) * 2),
-        height: 1,
-    };
-    canvas.fill_rect_alpha(edge, COLOR_PANEL_HIGHLIGHT, tint_alpha.saturating_mul(2));
+    // A ring tint instead of a straight highlight that ends at the curve.
+    paint_glass_shape(canvas, rect, rect, radius, false, false, |row| {
+        let edge = 220 * (rect.height - row) as u32 / rect.height as u32;
+        let body = mix(COLOR_GLASS_DARK, COLOR_PANEL_HIGHLIGHT, 215);
+        (body, tint_alpha, edge)
+    });
 }
 
-/// A glossy glass tile: `color` as the base, a white gloss over the top half,
-/// a dark shade toward the bottom, and a one-pixel bright edge that fades from
-/// the top. `alpha` scales every layer so a dimmed tile stays consistent.
+/// A single rounded fill and highlight. Compose the gradient and ring before
+/// applying shape coverage so overlays cannot add opacity at the silhouette.
 pub(super) fn fill_glossy_tile(
     canvas: &mut SurfaceCanvas<'_>,
     rect: Rect,
@@ -130,69 +98,89 @@ pub(super) fn fill_glossy_tile(
     if rect.width < 4 || rect.height < 4 || alpha == 0 {
         return;
     }
-    let radius = radius.min(rect.width / 2).min(rect.height / 2);
-    let scale = |value: u32| (value * alpha as u32 / 255) as u8;
-    canvas.fill_rounded_rect_alpha(rect, color, alpha, radius);
-
-    for row in 0..rect.height {
-        let inset = corner_inset(radius, row).max(corner_inset(radius, rect.height - 1 - row));
+    paint_glass_shape(canvas, rect, rect, radius, false, false, |row| {
         let percent = (row * 100 / rect.height) as u32;
-        let (overlay, strength) = if percent < 50 {
-            (COLOR_PANEL_HIGHLIGHT, 64 * (50 - percent) / 50)
+        let color = if percent < 50 {
+            mix(color, COLOR_PANEL_HIGHLIGHT, 64 * (50 - percent) / 50)
         } else {
-            (COLOR_SHADOW, 48 * (percent - 50) / 50)
+            mix(color, COLOR_SHADOW, 48 * (percent - 50) / 50)
         };
-        let overlay_alpha = scale(strength);
-        if overlay_alpha == 0 {
-            continue;
-        }
-        canvas.fill_rect_alpha(
-            Rect {
-                x: rect.x + inset,
-                y: rect.y + row,
-                width: rect.width.saturating_sub(inset * 2),
-                height: 1,
-            },
-            overlay,
-            overlay_alpha,
-        );
-    }
+        let span = rect.height as u32 * 2;
+        (color, alpha, 130 * (span - row as u32) / span)
+    });
+}
 
-    let span = rect.height as u32 * 2;
-    for py in 0..rect.height {
-        let corner_row = py <= radius || py + radius + 1 >= rect.height;
-        let mut paint_edge_pixel = |px: usize| {
-            let (outer, inner) = edge_coverage(px, py, rect.width, rect.height, radius);
-            let ring = outer.saturating_sub(inner);
-            if ring == 0 {
+/// Shade the rounded shape only inside `paint`, using the original geometry
+/// for every fragment. `mask_later` is for a straight-color GPU window atlas,
+/// whose final alpha pass applies the same coverage after all content is drawn.
+pub(super) fn paint_glass_shape(
+    canvas: &mut SurfaceCanvas<'_>,
+    shape: Rect,
+    paint: Rect,
+    radius: usize,
+    bottom_only: bool,
+    mask_later: bool,
+    mut row_style: impl FnMut(usize) -> (u32, u8, u32),
+) {
+    let clipped = shape.intersect(paint).intersect(canvas.clip_rect());
+    if clipped.is_empty() {
+        return;
+    }
+    let radius = radius.min(shape.width / 2).min(shape.height / 2);
+    for abs_y in clipped.y..clipped.y + clipped.height {
+        let y = abs_y - shape.y;
+        let r = if bottom_only && y < shape.height - radius {
+            0
+        } else {
+            radius
+        };
+        let (base, opacity, edge) = row_style(y);
+        let side = if y < r || y >= shape.height - r {
+            r.max(1)
+        } else {
+            1
+        };
+        let left = clipped.x - shape.x;
+        let right = left + clipped.width;
+        let body_start = side.clamp(left, right);
+        let body_end = (shape.width - side).clamp(body_start, right);
+        let pixel_style = |outer, inner| {
+            // Normalize the ring within the covered portion of the pixel;
+            // apply outer coverage just once even at a fractional edge.
+            let highlight = edge * (outer - inner) / outer;
+            let alpha = if mask_later {
+                opacity
+            } else {
+                ((u32::from(opacity) * outer + 127) / 255) as u8
+            };
+            (mix(base, COLOR_PANEL_HIGHLIGHT, highlight), alpha)
+        };
+        let mut draw_span = |x, width, outer, inner| {
+            if outer == 0 || width == 0 {
                 return;
             }
-            let edge = 130 * span.saturating_sub(py as u32) / span * ring / 255;
+            let (color, alpha) = pixel_style(outer, inner);
             canvas.fill_rect_alpha(
                 Rect {
-                    x: rect.x + px,
-                    y: rect.y + py,
-                    width: 1,
+                    x: shape.x + x,
+                    y: abs_y,
+                    width,
                     height: 1,
                 },
-                COLOR_PANEL_HIGHLIGHT,
-                scale(edge),
+                color,
+                alpha,
             );
         };
-        if corner_row {
-            for px in 0..rect.width {
-                paint_edge_pixel(px);
-            }
-        } else {
-            let left_end = (radius + 1).min(rect.width);
-            for px in 0..left_end {
-                paint_edge_pixel(px);
-            }
-            let right_start = rect.width.saturating_sub(radius + 1).max(left_end);
-            for px in right_start..rect.width {
-                paint_edge_pixel(px);
-            }
+        for x in (left..body_start).chain(body_end..right) {
+            let (outer, inner) = edge_coverage(x, y, shape.width, shape.height, r);
+            draw_span(x, 1, outer, inner);
         }
+        let straight_inner = if y == 0 || y + 1 == shape.height {
+            0
+        } else {
+            255
+        };
+        draw_span(body_start, body_end - body_start, 255, straight_inner);
     }
 }
 
@@ -206,8 +194,7 @@ pub(super) struct WindowAlpha {
     /// Opacity at the top and bottom of the title band.
     pub(super) title_top: u8,
     pub(super) title_bottom: u8,
-    /// Opacity of the title band's bright edge rows (the top two and the
-    /// hairline under it), so the glass keeps a crisp outline.
+    /// Minimum title opacity on the one-pixel outer stroke.
     pub(super) title_edge: u8,
     /// Rectangles (window-local) that stay at least this opaque, so caption
     /// buttons read as solid glass rather than see-through shapes.
@@ -307,12 +294,16 @@ pub(super) fn apply_window_alpha_region(
         }
         for (offset, pixel) in row.iter_mut().enumerate() {
             let x = region.x + offset;
-            let coverage = if corner_row && (x <= radius || x >= width.saturating_sub(radius + 1)) {
-                edge_coverage(x, y, width, height, radius).0
+            let (outer, inner) = if (corner_row
+                && (x <= radius || x >= width.saturating_sub(radius + 1)))
+                || x == 0
+                || x + 1 == width
+            {
+                edge_coverage(x, y, width, height, radius)
             } else {
-                255
+                (255, if y == 0 || y + 1 == height { 0 } else { 255 })
             };
-            if coverage == 0 {
+            if outer == 0 {
                 *pixel = 0;
                 continue;
             }
@@ -320,11 +311,12 @@ pub(super) fn apply_window_alpha_region(
             if y < title_height && spec.solid.iter().any(|rect| contains(rect, x, y)) {
                 alpha = alpha.max(u32::from(spec.solid_alpha));
             }
-            let final_alpha = if coverage == 255 {
-                alpha
+            let edge_alpha = if y < title_height {
+                alpha.max(u32::from(spec.title_edge))
             } else {
-                div255_floor(alpha * coverage)
+                alpha
             };
+            let final_alpha = div255_floor(alpha * inner + edge_alpha * (outer - inner));
             if final_alpha == 255 {
                 if !alpha_is_opaque {
                     *pixel |= 0xff00_0000;
@@ -343,13 +335,7 @@ fn title_row_alpha(spec: &WindowAlpha, y: usize, title_height: usize) -> u32 {
     }
     let (top, bottom) = (i64::from(spec.title_top), i64::from(spec.title_bottom));
     let blended = top + (bottom - top) * y as i64 / title_height.max(1) as i64;
-    let on_edge = y < 2 || y + 1 == title_height;
-    let alpha = if on_edge {
-        blended.max(i64::from(spec.title_edge))
-    } else {
-        blended
-    };
-    alpha.clamp(0, 255) as u32
+    blended.clamp(0, 255) as u32
 }
 
 fn contains(rect: &Rect, x: usize, y: usize) -> bool {
@@ -372,55 +358,39 @@ fn premultiply(rgb: u32, alpha: u32) -> u32 {
     (alpha << 24) | r | g | b
 }
 
-/// Horizontal inset of a rounded corner of `radius` at `row` rows below the
-/// top edge, so a flat band can follow the curve instead of leaking past it.
-pub(super) fn corner_inset(radius: usize, row: usize) -> usize {
-    if radius == 0 || row >= radius {
-        return 0;
-    }
-    // Work in half pixels so the sample sits at the center of the row.
-    let r2 = radius as u64 * 2;
-    let dy = r2 - (row as u64 * 2 + 1);
-    let reach = isqrt(r2 * r2 - dy * dy) / 2;
-    (radius as u64 - reach.min(radius as u64)) as usize
-}
-
-/// The blurred wallpaper under `rect`, with the rounded corners cut back to
-/// the unblurred wallpaper and a one-pixel white edge along the outline.
-fn panel_surface(backdrop: Backdrop<'_>, rect: Rect, radius: usize, edge_alpha: u8) -> Vec<u32> {
+/// Blur, tint, sheen and outline share a single final coverage mask.
+fn panel_surface(backdrop: Backdrop<'_>, rect: Rect, radius: usize, style: GlassStyle) -> Vec<u32> {
     let mut surface = blurred_rect(backdrop, rect);
     let (width, height) = (rect.width, rect.height);
-    for py in 0..height {
-        let corner_row = py <= radius || py + radius + 1 >= height;
-        let mut paint_edge_pixel = |px: usize| {
-            let (outer, inner) = edge_coverage(px, py, width, height, radius);
-            let pixel = &mut surface[py * width + px];
-            if outer < 255 {
-                let source = (rect.y + py) * backdrop.stride + rect.x + px;
-                if let Some(background) = backdrop.pixels.get(source) {
-                    *pixel = mix(*background, *pixel, outer);
-                }
-            }
-            let ring = outer.saturating_sub(inner);
-            if ring > 0 {
-                let falloff = (height as u32 * 2).saturating_sub(py as u32);
-                let alpha = edge_alpha as u32 * falloff / (height as u32 * 2) * ring / 255;
-                *pixel = mix(*pixel, 0x00ff_ffff, alpha);
-            }
-        };
-        if corner_row {
-            for px in 0..width {
-                paint_edge_pixel(px);
-            }
+    let span = height as u32 * 2;
+    let sheen_rows = height / 2;
+    for y in 0..height {
+        let sheen =
+            u32::from(SHEEN_ALPHA) * sheen_rows.saturating_sub(y) as u32 / sheen_rows.max(1) as u32;
+        let edge = u32::from(style.edge_alpha) * (span - y as u32) / span;
+        let side = if y < radius || y >= height - radius {
+            radius.max(1)
         } else {
-            let left_end = (radius + 1).min(width);
-            for px in 0..left_end {
-                paint_edge_pixel(px);
+            1
+        };
+        let straight_inner = if y == 0 || y + 1 == height { 0 } else { 255 };
+        let source_row = (rect.y + y) * backdrop.stride + rect.x;
+        for (x, pixel) in surface[y * width..(y + 1) * width].iter_mut().enumerate() {
+            let (outer, inner) = if x < side || x >= width - side {
+                edge_coverage(x, y, width, height, radius)
+            } else {
+                (255, straight_inner)
+            };
+            let background = backdrop.pixels[source_row + x];
+            if outer == 0 {
+                *pixel = background;
+                continue;
             }
-            let right_start = width.saturating_sub(radius + 1).max(left_end);
-            for px in right_start..width {
-                paint_edge_pixel(px);
-            }
+            let body = mix(*pixel, COLOR_GLASS_DARK, u32::from(style.shade_alpha));
+            let body = mix(body, COLOR_PANEL_HIGHLIGHT, u32::from(style.tint_alpha));
+            let body = mix(body, COLOR_PANEL_HIGHLIGHT, sheen);
+            let body = mix(body, COLOR_PANEL_HIGHLIGHT, edge * (outer - inner) / outer);
+            *pixel = mix(background, body, outer);
         }
     }
     surface
@@ -438,7 +408,12 @@ fn edge_coverage(px: usize, py: usize, width: usize, height: usize, radius: usiz
     let qx = cx.abs() - (half_w - rr);
     let qy = cy.abs() - (half_h - rr);
     let (ox, oy) = (qx.max(0), qy.max(0));
-    let distance = isqrt((ox * ox + oy * oy) as u64) as i64 + qx.max(qy).min(0) - rr;
+    let length = if ox == 0 || oy == 0 {
+        ox + oy
+    } else {
+        isqrt((ox * ox + oy * oy) as u64) as i64
+    };
+    let distance = length + qx.max(qy).min(0) - rr;
     (coverage(distance), coverage(distance + FP))
 }
 
@@ -736,10 +711,30 @@ mod tests {
         let mut expected = source.clone();
         reference_window_alpha(&mut expected, width, width, height, &spec());
         for region in [
-            Rect { x: 0, y: 0, width: 7, height: 10 },
-            Rect { x: 40, y: 2, width: 12, height: 9 },
-            Rect { x: 8, y: 16, width: 20, height: 12 },
-            Rect { x: 57, y: 32, width: 7, height: 8 },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 7,
+                height: 10,
+            },
+            Rect {
+                x: 40,
+                y: 2,
+                width: 12,
+                height: 9,
+            },
+            Rect {
+                x: 8,
+                y: 16,
+                width: 20,
+                height: 12,
+            },
+            Rect {
+                x: 57,
+                y: 32,
+                width: 7,
+                height: 8,
+            },
         ] {
             let stride = region.width + 5;
             let mut fragment = vec![0xfeed_beef; stride * region.height];
@@ -749,7 +744,13 @@ mod tests {
                     .copy_from_slice(&source[start..start + region.width]);
             }
             assert!(apply_window_alpha_region(
-                &mut fragment, stride, width, height, region, spec(), false,
+                &mut fragment,
+                stride,
+                width,
+                height,
+                region,
+                spec(),
+                false,
             ));
             for y in 0..region.height {
                 let start = (region.y + y) * width + region.x;
@@ -758,28 +759,29 @@ mod tests {
                     &expected[start..start + region.width],
                     "fragment {region:?}, row {y}",
                 );
-                assert!(fragment[y * stride + region.width..(y + 1) * stride]
-                    .iter().all(|&pixel| pixel == 0xfeed_beef));
+                assert!(
+                    fragment[y * stride + region.width..(y + 1) * stride]
+                        .iter()
+                        .all(|&pixel| pixel == 0xfeed_beef)
+                );
             }
         }
         let mut invalid = vec![0x1234_5678; 10];
         assert!(!apply_window_alpha_region(
-            &mut invalid, 4, width, height,
-            Rect { x: 60, y: 39, width: 4, height: 2 }, spec(), false,
+            &mut invalid,
+            4,
+            width,
+            height,
+            Rect {
+                x: 60,
+                y: 39,
+                width: 4,
+                height: 2
+            },
+            spec(),
+            false,
         ));
         assert!(invalid.iter().all(|&pixel| pixel == 0x1234_5678));
-    }
-
-    #[test]
-    fn corner_inset_follows_the_arc_and_vanishes_below_it() {
-        assert_eq!(corner_inset(0, 0), 0);
-        assert_eq!(corner_inset(12, 12), 0);
-        let insets: Vec<_> = (0..12).map(|row| corner_inset(12, row)).collect();
-        assert!(
-            insets.windows(2).all(|pair| pair[0] >= pair[1]),
-            "{insets:?}"
-        );
-        assert!(insets[0] >= 6 && insets[11] <= 1, "{insets:?}");
     }
 
     #[test]
@@ -811,19 +813,36 @@ mod tests {
             let mut reference = source.clone();
             let mut horizontal = vec![0; source.len()];
             for y in 0..height {
-                blur_line(width, radius, |x| source[y * width + x], |x, value| {
-                    horizontal[y * width + x] = value;
-                });
+                blur_line(
+                    width,
+                    radius,
+                    |x| source[y * width + x],
+                    |x, value| {
+                        horizontal[y * width + x] = value;
+                    },
+                );
             }
             for x in 0..width {
-                blur_line(height, radius, |y| horizontal[y * width + x], |y, value| {
-                    reference[y * width + x] = value;
-                });
+                blur_line(
+                    height,
+                    radius,
+                    |y| horizontal[y * width + x],
+                    |y, value| {
+                        reference[y * width + x] = value;
+                    },
+                );
             }
             let mut actual = source;
             let mut scratch = vec![0; actual.len()];
             let mut columns = vec![[0; 3]; width];
-            box_blur(&mut actual, &mut scratch, &mut columns, width, height, radius);
+            box_blur(
+                &mut actual,
+                &mut scratch,
+                &mut columns,
+                width,
+                height,
+                radius,
+            );
             assert_eq!(actual, reference, "{width}x{height}, radius {radius}");
         }
     }
@@ -856,6 +875,46 @@ mod tests {
         assert!(luma(at(48, 32)) > 0, "the block's center keeps its light");
         assert!(luma(at(36, 32)) > 0, "light spreads past the block edge");
         assert_eq!(at(8, 8), 0, "a corner beyond the blur reach stays dark");
+    }
+
+    #[test]
+    fn chrome_shading_and_one_pixel_stroke_apply_the_same_coverage() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 48,
+            height: 36,
+        };
+        let background = 0x0012_2539;
+        let base = 0x0044_6988;
+        let mut pixels = vec![background; rect.width * rect.height];
+        for radius in [0, 5, 12, 18] {
+            pixels.fill(background);
+            let mut canvas = SurfaceCanvas::new(&mut pixels, 48, 36, 48);
+            paint_glass_shape(&mut canvas, rect, rect, radius, false, false, |_| {
+                (base, 255, 128)
+            });
+            let mut fractional = 0;
+            for y in 0..rect.height {
+                for x in 0..rect.width {
+                    let (outer, inner) = edge_coverage(x, y, rect.width, rect.height, radius);
+                    let pixel = pixels[y * rect.width + x] & 0x00ff_ffff;
+                    if outer == 0 {
+                        assert_eq!(pixel, background);
+                        continue;
+                    }
+                    fractional += usize::from(outer != 255);
+                    let shade = mix(base, COLOR_PANEL_HIGHLIGHT, 128 * (outer - inner) / outer);
+                    let expected = mix(background, shade, outer);
+                    for bit in [0, 8, 16] {
+                        let actual = (pixel >> bit) & 255;
+                        let expected = (expected >> bit) & 255;
+                        assert!(actual.abs_diff(expected) <= 1, "({x},{y}), radius {radius}");
+                    }
+                }
+            }
+            assert!(radius == 0 || fractional > 0);
+        }
     }
 
     #[test]
@@ -953,21 +1012,19 @@ mod tests {
         for y in 0..height {
             let row_alpha = title_row_alpha(spec, y, title_height);
             for x in 0..width {
-                let near_edge = x <= radius
-                    || x + radius + 1 >= width
-                    || y <= radius
-                    || y + radius + 1 >= height;
-                let coverage = if near_edge {
-                    edge_coverage(x, y, width, height, radius).0
-                } else {
-                    255
-                };
+                let (outer, inner) = edge_coverage(x, y, width, height, radius);
                 let mut alpha = row_alpha;
                 if y < title_height && spec.solid.iter().any(|rect| contains(rect, x, y)) {
                     alpha = alpha.max(u32::from(spec.solid_alpha));
                 }
                 let pixel = &mut pixels[y * stride + x];
-                *pixel = premultiply(*pixel & 0x00ff_ffff, alpha * coverage / 255);
+                let outline = if y < title_height {
+                    alpha.max(u32::from(spec.title_edge))
+                } else {
+                    alpha
+                };
+                let covered = (alpha * inner + outline * (outer - inner)) / 255;
+                *pixel = premultiply(*pixel & 0x00ff_ffff, covered);
             }
         }
     }

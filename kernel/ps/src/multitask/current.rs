@@ -1113,6 +1113,7 @@ static CAPACITY_RELEASE_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 pub fn take_capacity_release_pending() -> bool {
+    // ORDERING: AcqRel consumes the coalesced wake flag and observes slot/process reclamation stored before Release.
     CAPACITY_RELEASE_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel)
 }
 
@@ -1164,6 +1165,7 @@ pub fn service_deferred_work() -> usize {
     }
     let reaped_processes = process_table::reap_exited_processes();
     if reaped_slot != 0 || reaped_processes != 0 {
+        // ORDERING: Release publishes completed slot/process reclamation before raising the pending hint.
         CAPACITY_RELEASE_PENDING.store(true, core::sync::atomic::Ordering::Release);
     }
     group_exit + materialized_thread + completed_side_effect + reaped_slot + reaped_processes

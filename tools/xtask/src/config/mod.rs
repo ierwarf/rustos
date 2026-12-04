@@ -20,7 +20,10 @@ pub(crate) struct Config {
     pub(crate) cc: OsString,
     pub(crate) mingw_cc: OsString,
     pub(crate) objdump: OsString,
-    pub(crate) kvm_qemu_bin: OsString,
+    pub(crate) cloud_hypervisor_bin: PathBuf,
+    pub(crate) cloud_hypervisor_firmware: PathBuf,
+    pub(crate) cloud_hypervisor_display_bin: PathBuf,
+    pub(crate) kvm_passt_bin: PathBuf,
     pub(crate) grub_mkstandalone: OsString,
     pub(crate) grub_file: OsString,
     pub(crate) gpg: OsString,
@@ -43,7 +46,6 @@ pub(crate) struct Config {
     pub(crate) image_asset_overlay_dir: PathBuf,
     pub(crate) amdgpu_firmware_dir: PathBuf,
     pub(crate) amdgpu_required_firmware_basenames: Vec<String>,
-    pub(crate) ovmf_path: PathBuf,
 }
 
 impl Config {
@@ -61,8 +63,6 @@ impl Config {
         let mingw_cc =
             env_os("MINGW_CC").unwrap_or_else(|| OsString::from("x86_64-w64-mingw32-gcc"));
         let objdump = env_os("OBJDUMP").unwrap_or_else(|| OsString::from("objdump"));
-        let kvm_qemu_bin =
-            env_os("KVM_QEMU_BIN").unwrap_or_else(|| OsString::from("qemu-system-x86_64"));
         let grub_mkstandalone =
             env_os("GRUB_MKSTANDALONE").unwrap_or_else(|| OsString::from("grub-mkstandalone"));
         let grub_file = env_os("GRUB_FILE").unwrap_or_else(|| OsString::from("grub-file"));
@@ -82,7 +82,15 @@ impl Config {
         let image_dir = env_path("IMAGE_DIR").unwrap_or_else(|| build_dir.join("image"));
         let boot_disk_image =
             env_path("BOOT_DISK_IMAGE").unwrap_or_else(|| build_dir.join("rustos-boot.img"));
-        let vendor_dir = env_path("VENDOR_DIR").unwrap_or_else(|| root_dir.join("vendor"));
+        let ch_artifact_dir = artifact_dir.join("cloud-hypervisor/55.0");
+        let cloud_hypervisor_bin = env_path("KVM_CLOUD_HYPERVISOR_BIN")
+            .unwrap_or_else(|| ch_artifact_dir.join("cloud-hypervisor"));
+        let cloud_hypervisor_firmware = env_path("KVM_CLOUD_HYPERVISOR_FIRMWARE")
+            .unwrap_or_else(|| ch_artifact_dir.join("CLOUDHV.fd"));
+        let cloud_hypervisor_display_bin = env_path("KVM_CLOUD_HYPERVISOR_DISPLAY_BIN")
+            .unwrap_or_else(|| ch_artifact_dir.join("rustos-ch-display"));
+        let kvm_passt_bin =
+            env_path("KVM_PASST_BIN").unwrap_or_else(|| build_dir.join("kvm-passt/passt"));
 
         let kernel_cargo_zflags = env_string("KERNEL_CARGO_ZFLAGS")
             .map(|value| split_whitespace_owned(&value))
@@ -129,14 +137,6 @@ impl Config {
                         String::from("smu_13_0_10.bin"),
                     ]
                 }),
-            ovmf_path: env_path("OVMF_PATH").unwrap_or_else(|| {
-                let new_path = vendor_dir.join("firmware/ovmf/OVMF.fd");
-                if new_path.is_file() {
-                    new_path
-                } else {
-                    vendor_dir.join("ovmf/OVMF.fd")
-                }
-            }),
             root_dir,
             workspace_manifest,
             cargo_target_dir,
@@ -145,7 +145,10 @@ impl Config {
             cc,
             mingw_cc,
             objdump,
-            kvm_qemu_bin,
+            cloud_hypervisor_bin,
+            cloud_hypervisor_firmware,
+            cloud_hypervisor_display_bin,
+            kvm_passt_bin,
             grub_mkstandalone,
             grub_file,
             gpg,

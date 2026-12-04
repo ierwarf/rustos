@@ -10,10 +10,10 @@ Concrete owners:
 
 Input and Wayland damage are accumulated before one main presentation.  There
 is no cursor-only or Wayland-only early-present action.  A successful real
-presentation grants one non-accumulating frame-callback permit.  The boot
-presentation supplies the initial permit.  A callback-only commit may instead
-use one non-accumulating cadence permit, but only while no visual damage is
-pending.  Either callback route consumes its permit.
+presentation grants one non-accumulating frame-callback permit. This model
+starts after display activation. If no frame permit is available, a pending
+callback may instead use one non-accumulating cadence permit, including when
+visual damage remains backpressured. Either route resets the cadence.
 
 The model proves ownership, coalescing, and eventual progress under the named
 presentation/cadence fairness assumptions.  It does not prove a frame-rate or
@@ -27,7 +27,7 @@ CombinedPresentation == {"input", "wayland"}
 
 NoCallback == "none"
 FrameCallback == "frame-present"
-CadenceCallback == "callback-only-cadence"
+CadenceCallback == "cadence"
 
 VARIABLES inputDamage,
           waylandDamage,
@@ -128,17 +128,15 @@ SendFromFramePermit ==
     /\ UNCHANGED <<inputDamage, waylandDamage, lastPresentation,
                   lastPendingAtPresent, presentationEpoch>>
 
-SendCallbackOnlyFromCadence ==
+SendFromCadence ==
     /\ callbackPending
-    /\ ~inputDamage
-    /\ ~waylandDamage
     /\ ~framePermit
     /\ cadencePermit
     /\ callbackPending' = FALSE
     /\ cadencePermit' = FALSE
     /\ lastCallbackSource' = CadenceCallback
     /\ lastCallbackHadPermit' =
-          cadencePermit /\ ~framePermit /\ ~inputDamage /\ ~waylandDamage
+          cadencePermit /\ ~framePermit
     /\ callbackEpoch' = (callbackEpoch + 1) % 3
     /\ UNCHANGED <<inputDamage, waylandDamage, framePermit,
                   lastPresentation, lastPendingAtPresent, presentationEpoch>>
@@ -150,7 +148,7 @@ Next ==
     \/ CadenceDeadlineArrives
     \/ PresentCombined
     \/ SendFromFramePermit
-    \/ SendCallbackOnlyFromCadence
+    \/ SendFromCadence
 
 Spec ==
     /\ Init
@@ -158,7 +156,7 @@ Spec ==
     /\ WF_vars(PresentCombined)
     /\ WF_vars(CadenceDeadlineArrives)
     /\ WF_vars(SendFromFramePermit)
-    /\ WF_vars(SendCallbackOnlyFromCadence)
+    /\ WF_vars(SendFromCadence)
 
 TypeOK ==
     /\ inputDamage \in BOOLEAN

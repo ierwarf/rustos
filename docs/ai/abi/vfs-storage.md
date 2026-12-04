@@ -955,8 +955,11 @@ the read-only accelerator; TmpFs has it (next section).
 - The Linux-DVM block relay starts immediately after the guest's module
   admission turn (`S12` after Buildroot `S11modules`), before unrelated guest
   network, display, and control-agent scripts. It still discovers exactly one
-  assigned AHCI/NVMe/virtio-blk controller (the admitted class set above) and
-  admits the complete AHCI `sd_mod` closure when that class is AHCI before
+  assigned AHCI/NVMe/virtio-blk controller (the admitted class set above).
+  Virtio-blk may use SCSI class `0x0100` or other mass-storage class `0x0180`,
+  but still requires the virtio vendor, exactly one block child and the bound
+  `virtio-pci`/`virtio_blk` drivers; S12 also restricts the PCI device IDs.
+  It admits the complete AHCI `sd_mod` closure when that class is AHCI before
   opening the relay. The DVM build rejects a stale late-start script,
   so a rootfs overlay change cannot silently re-serialize storage behind DHCP
   or GPU startup.

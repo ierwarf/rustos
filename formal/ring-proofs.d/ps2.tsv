@@ -55,3 +55,12 @@ proof	ps2-owner-commit-kani	kani	ps2_ownership	owner_word_commit_wait_commits_ex
 proof	ps2-owner-wake-kani	kani	ps2_ownership	owner_word_wake_clears_the_wait_and_restores_intent	wake_wait_locked on any word clears the wait, restores intent where the state holds custody, never changes custody
 proof	ps2-owner-order-kani	kani	ps2_ownership	owner_word_commit_and_wake_are_ordered_by_the_arm_bit	a wake between commit and return raises intent (local return), a wake after the return finds Blocked, a wake before the commit makes it refuse
 proof	ps2-owner-cancel-kani	kani	ps2_ownership	owner_word_cancel_consumes_only_a_live_current_arm	cancel consumes a still-armed Current wait exactly once without modifying a committed or woken owner
+source	ps2_current_stop_handoff	lane_ps2	0	loom,shuttle	kernel/ps/src/multitask/scheduler/retirement_cleanup/producer/handoff.rs	Terminal50 Current exit joins a live producer and survives rollback
+rule	ps2_current_stop_handoff	pub(super)	pub(crate)
+mirror	ps2_current_stop_handoff	kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs	match Handoff::admit(row.producer.as_mut().map(|r| &mut r.handoff), exact_current, vacant)
+mirror	ps2_current_stop_handoff	kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs	match handoff.rollback(self.effects, self.origin.map(Origin::phase))
+mirror	ps2_current_stop_handoff	kernel/ps/src/multitask/scheduler/current_terminal.rs	CurrentStop::Refused if self.stopped() =>
+proof	ps2-current-exit-rollback	loom+shuttle	ps2_current_stop_handoff	terminal_exit_handoff_survives_remote_untouched_rollback	An acknowledged join preserves the original reason and makes the rolled-back reservation claimable
+proof	ps2-current-exit-publish	loom+shuttle	ps2_current_stop_handoff	terminal_exit_handoff_can_observe_remote_publication_instead_of_joining	Publication before join cannot be treated as a lost stop producer
+proof	ps2-current-exit-origin	loom+shuttle	ps2_current_stop_handoff	terminal_exit_handoff_restores_the_existing_claim_origin	Rollback restores withdrawn or executor-wait custody without a second publication
+proof	ps2-current-exit-refuse	loom+shuttle	ps2_current_stop_handoff	terminal_exit_handoff_refuses_stale_non_current_and_poisoned_records	Stale or speculative callers cannot retain a stop and effects abandonment never becomes a retry

@@ -102,9 +102,9 @@ pub(super) fn affinity_target_cpu(slot: usize, eligible: u64) -> usize {
     assert_ne!(eligible, 0, "affinity placement lacks eligible CPU");
     let current = nucleus_core::util::lockdep::current_cpu_index();
     let last = usize::from(runqueue::affinity_payload::last_cpu(slot));
-    let preferred = if last < nucleus_core::util::lockdep::MAX_TRACKED_CPUS
-        && eligible & (1_u64 << last) != 0
-    {
+    let has_last = last < nucleus_core::util::lockdep::MAX_TRACKED_CPUS
+        && eligible & (1_u64 << last) != 0;
+    let preferred = if has_last {
         last
     } else {
         let online_count = usize::try_from(eligible.count_ones()).unwrap_or(1).max(1);
@@ -112,11 +112,17 @@ pub(super) fn affinity_target_cpu(slot: usize, eligible: u64) -> usize {
     };
     // A woken task should not queue behind a running one while an eligible CPU
     // sits idle: the preferred CPU keeps the task only when it is idle itself.
+    // Newly placed tasks spread circularly (`first_bit_after`) across CPUs,
+    // while already-placed tasks pack onto the lowest warm idle CPU rather than
+    // walking forward `preferred -> preferred + 1` across cold host cores.
     let idle_mask = runqueue::idle_cpu_mask();
-    if idle_mask & (1_u64 << preferred) == 0
-        && let Some(idle) = first_bit_after(eligible & idle_mask, preferred)
-    {
-        return idle;
+    let eligible_idle = eligible & idle_mask;
+    if idle_mask & (1_u64 << preferred) == 0 && eligible_idle != 0 {
+        return if has_last {
+            eligible_idle.trailing_zeros() as usize
+        } else {
+            first_bit_after(eligible_idle, preferred).unwrap_or(preferred)
+        };
     }
     let least_loaded = runqueue::least_loaded_cpu(eligible, preferred);
     placement_target_cpu(
@@ -428,6 +434,30 @@ mod tests {
         super::runqueue::set_cpu_running_idle(2, false);
         assert_eq!(super::runqueue::nonempty_rq_cpu_mask(), 0);
         assert_eq!(super::runqueue::idle_cpu_mask(), 1 << 5);
+
+        super::runqueue::retire(slot, 100);
+        super::runqueue::release_retired(slot);
+        super::runqueue::reset_before_publication();
+    }
+
+    #[test]
+    fn affinity_target_cpu_packs_placed_tasks_onto_lowest_idle_cpu() {
+        let _queue = super::runqueue::test_serial_guard();
+        super::runqueue::reset_before_publication();
+        let slot = 45;
+        super::runqueue::admit_blocked(slot);
+        super::runqueue::affinity_payload::record_last_cpu(slot, 3);
+        // Preferred CPU 3 is busy; CPUs 1, 2, 4, 5 are idle. Previously-placed
+        // tasks pack onto the lowest warm idle CPU (1) rather than stepping to 4.
+        super::runqueue::set_cpu_running_idle(1, true);
+        super::runqueue::set_cpu_running_idle(2, true);
+        super::runqueue::set_cpu_running_idle(4, true);
+        super::runqueue::set_cpu_running_idle(5, true);
+        assert_eq!(super::affinity_target_cpu(slot, 0b1111_1111), 1);
+
+        // If preferred CPU 3 itself is idle, it keeps the task.
+        super::runqueue::set_cpu_running_idle(3, true);
+        assert_eq!(super::affinity_target_cpu(slot, 0b1111_1111), 3);
 
         super::runqueue::retire(slot, 100);
         super::runqueue::release_retired(slot);

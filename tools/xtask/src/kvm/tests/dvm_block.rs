@@ -7,46 +7,31 @@
 use super::*;
 
 pub(super) fn dvm_attached_block_disk_requires_qemu_read_only_backing() {
-    let mut command = Command::new("qemu-system-x86_64");
+    let mut command = Command::new("cloud-hypervisor");
     append_dvm_virtual_storage(&mut command, Path::new("/tmp/rustos-dvm-block.img"));
     let args = command
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    let drive = args
+    assert_eq!(args.iter().filter(|arg| arg.as_str() == "--disk").count(), 1);
+    let disk = args
         .windows(2)
-        .find_map(|args| (args[0] == "-drive").then_some(args[1].as_str()))
-        .expect("DVM virtual-storage drive argument");
-    assert!(drive.contains("id=dvm-storage-disk"));
-    assert!(drive.contains("readonly=on"));
-    assert!(drive.contains("cache=none"));
-    // Exactly one drive and one frontend: the storage DVM admits one
-    // controller, and the immutable backing must not gain a second path.
-    assert_eq!(args.iter().filter(|arg| arg.as_str() == "-drive").count(), 1);
-    assert_eq!(args.iter().filter(|arg| arg.as_str() == "-device").count(), 1);
-    let device = args
-        .windows(2)
-        .find_map(|args| (args[0] == "-device").then_some(args[1].as_str()))
-        .expect("DVM virtual-storage device argument");
-    // The paravirtual queued frontend; never the emulated ATAPI/IDE/AHCI ones.
-    assert!(device.starts_with("virtio-blk-pci,drive=dvm-storage-disk,"));
-    assert!(!device.contains("ide-"));
-    assert!(!device.contains("bus=ide"));
-    // The device must present exactly the geometry the signed header declares.
-    assert!(device.contains(&format!(
-        "logical_block_size={DVM_STORAGE_LOGICAL_BLOCK_BYTES}"
-    )));
-    assert!(device.contains(&format!(
-        "physical_block_size={DVM_STORAGE_PHYSICAL_BLOCK_BYTES}"
-    )));
+        .find_map(|args| (args[0] == "--disk").then_some(args[1].as_str()))
+        .expect("DVM virtual-storage disk argument");
+    assert!(disk.contains("id=dvm-storage-disk"));
+    assert!(disk.contains("readonly=on"));
+    assert!(disk.contains("image_type=raw"));
+    // Never the emulated ATAPI/IDE/AHCI controllers.
+    assert!(!disk.contains("ide-"));
+    assert!(!disk.contains("bus=ide"));
 }
 
 /// The writable (`--writable-storage`) frontend is the same virtio-blk device
-/// and geometry over a writable backing; only the drive's `readonly=on` differs.
+/// over a writable backing; only `readonly=on` vs `readonly=off` differs.
 pub(super) fn dvm_writable_storage_uses_the_same_virtio_frontend() {
-    let mut read_only = Command::new("qemu-system-x86_64");
+    let mut read_only = Command::new("cloud-hypervisor");
     append_dvm_virtual_storage(&mut read_only, Path::new("/tmp/rustos-dvm-block.img"));
-    let mut writable = Command::new("qemu-system-x86_64");
+    let mut writable = Command::new("cloud-hypervisor");
     append_dvm_writable_virtual_storage(&mut writable, Path::new("/tmp/rustos-dvm-block.img"));
     let collect = |command: &Command| {
         command
@@ -55,13 +40,8 @@ pub(super) fn dvm_writable_storage_uses_the_same_virtio_frontend() {
             .collect::<Vec<_>>()
     };
     let (read_only, writable) = (collect(&read_only), collect(&writable));
-    assert_eq!(read_only.len(), 4);
-    assert_eq!(writable.len(), 4);
-    assert_eq!(read_only[3], writable[3], "frontend and geometry are shared");
-    assert!(!writable[1].contains("readonly=on"));
-    assert!(writable[1].contains("id=dvm-storage-disk"));
-    assert!(writable[1].contains("cache=none"));
-    assert!(writable[3].starts_with("virtio-blk-pci,drive=dvm-storage-disk,"));
+    assert_eq!(read_only, ["--disk", "path=/tmp/rustos-dvm-block.img,readonly=on,image_type=raw,sparse=off,id=dvm-storage-disk"]);
+    assert_eq!(writable, ["--disk", "path=/tmp/rustos-dvm-block.img,readonly=off,image_type=raw,sparse=off,id=dvm-storage-disk"]);
 }
 
 /// The DVM machine must not carry q35's implicit ICH9 AHCI function: the
@@ -166,6 +146,34 @@ pub(super) fn create_read_only_dvm_block_aperture_signs_declared_geometry() {
     assert!(super::super::rotate_dvm_block_epoch(&aperture, &disk, &key_path).is_err());
 }
 
+#[test]
+fn dvm_block_startup_admits_only_exact_virtio_storage_identities() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let startup = fs::read_to_string(root.join("driver-domains/linux/board/overlay/etc/init.d/S12rustos-dvm-block")).unwrap();
+    let start = startup.find("storage_controller_class() {").unwrap();
+    let end = start + startup[start..].find("\n}\n").unwrap() + 2;
+    let script = format!("{}\nstorage_controller_class \"$1\"", &startup[start..end]);
+    let dir = tempfile::tempdir().unwrap();
+    let device = dir.path();
+    for (class, vendor, id, expected) in [
+        ("0x010000", "0x1af4", "0x1001", true),
+        ("0x010000", "0x1af4", "0x1042", true),
+        ("0x018000", "0x1af4", "0x1042", true),
+        ("0x018000", "0x1af4", "0x1001", true),
+        ("0x018000", "0x1234", "0x1042", false),
+        ("0x018000", "0x1af4", "0x1041", false),
+        ("0x020000", "0x1af4", "0x1042", false),
+    ] {
+        fs::write(device.join("class"), class).unwrap();
+        fs::write(device.join("vendor"), vendor).unwrap();
+        fs::write(device.join("device"), id).unwrap();
+        let output = std::process::Command::new("sh").args(["-c", &script, "classify"])
+            .arg(device).output().unwrap();
+        assert_eq!(output.status.success(), expected, "class={class} vendor={vendor} id={id}");
+        if expected { assert_eq!(output.stdout, b"virtio-blk\n"); }
+    }
+}
+
 pub(super) fn dvm_block_read_only_media_driver_closure_is_explicit() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fragment = fs::read_to_string(root.join("driver-domains/linux/board/linux.fragment"))
@@ -215,11 +223,12 @@ pub(super) fn dvm_block_read_only_media_driver_closure_is_explicit() {
     // S12 counts and admits the same closed controller class set as the relay.
     assert!(startup.contains("0x0106*) echo ahci ;;"));
     assert!(startup.contains("0x0108*) echo nvme ;;"));
+    assert!(startup.contains("0x0100*|0x0180*)"));
     assert!(startup.contains("0x1001|0x1042) echo virtio-blk ;;"));
     assert!(startup.contains("virtio-blk:virtio-pci)"));
     assert!(startup.contains("modprobe sd_mod"));
     assert!(!startup.contains("modprobe sr_mod"));
-    for class in ["PCI_CLASS_STORAGE_SATA", "PCI_CLASS_STORAGE_NVM", "PCI_CLASS_STORAGE_SCSI"] {
+    for class in ["PCI_CLASS_STORAGE_SATA", "PCI_CLASS_STORAGE_NVM", "PCI_CLASS_STORAGE_SCSI", "PCI_CLASS_STORAGE_OTHER"] {
         assert!(relay.contains(class), "relay must classify {class}");
     }
     assert!(relay.contains("\"virtio_blk\""));

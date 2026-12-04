@@ -105,6 +105,7 @@ struct FrameBacking {
     ptr: *mut [u8; PAGE_SIZE],
 }
 
+// SAFETY: host test backing helper transfers only its owned page allocation between test threads.
 #[cfg(test)]
 unsafe impl Send for FrameBacking {}
 

@@ -6,6 +6,195 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Cloud Hypervisor default VMM switch + benchmarks (2026-12-04)
+
+- **Default VMM switched from QEMU to patched Cloud Hypervisor v55.0:**
+  - `tools/cloud-hypervisor/v55.0-rustos.patch` + `tools/rustos-ch-display.c` built cleanly via `tools/build-cloud-hypervisor.sh` into `build/artifacts/cloud-hypervisor/55.0/{cloud-hypervisor,CLOUDHV.fd,rustos-ch-display}`.
+  - Added `virgl_renderer_get_fd_for_texture2` fallback in `virtio-devices/src/gpu.rs` when `virgl_renderer_resource_get_info_ext` returns `fd = -1`, `FIONBIO` ioctl allowance in `virtio_input` seccomp rules (`virtio-devices/src/seccomp_filters.rs`), and Desktop GL Core 150 + GLES2 100 shader + VAO support in `tools/rustos-ch-display.c`.
+  - Switched `tools/xtask/src/config/mod.rs`, `tools/xtask/src/kvm.rs`, and `tools/xtask/src/kvm/*.rs` to launch Cloud Hypervisor, `passt --vhost-user` (`--dns-forward 10.0.2.3 --dns-host <routable_v4_or_8.8.8.8>`), and `rustos-ch-display`; fixed `dvm_input_doorbell` peer collision, ivshmem region sizes, and headless `required_dvm_gpu_ready` handling.
+  - Added per-CPU KVM pvclock (`MSR_KVM_SYSTEM_TIME_NEW`) in `kernel/hal/src/arch/clock.rs` + `kernel/hal/src/api.rs` + `kernel/executive/src/boot.rs`, enabling `--rustos-vcpus 2`, `4`, and `16` on Cloud Hypervisor.
+  - Updated `formal/run-source-conformance.sh` and `formal/implementation-mutations.tsv` for Cloud Hypervisor block/machine flags.
+- **Verified in this batch:**
+  - `cargo test -p xtask` (436 passed, 0 failed), `cargo test -p kernel-hal` (109 passed, 0 failed), `cargo test -p rustos-driver-domain-host` (51 passed, 0 failed), `cargo xtask formal-contracts check` (`models=161 flows=84 transitions=1033 witnesses=1589`), `formal/run-source-conformance.sh --static-only` (`checks=1589 models=161`), `cargo xtask check`, `cargo xtask build`.
+  - `cargo xtask kvm-smoke` suites passed: base (`512 ms`), `--storage-dvm-only` (`568 ms`), `--gui-dvm-surfaces --screendump` (`939 ms`, `2880x1800`, `non_black=5184000`, `distinct_colors=256`), `--exercise-input` (`464 ms`), `--gui-dvm-surfaces --dvm-network-shmem --dvm-block-shmem --exercise-network` (`790 ms`), `--exercise-google-ping` (`934 ms`, `rtt_us=39621`), `--recovery-probe all` (`852 ms`), `--chrome-compat-probe` (`1444 ms`), `--rustos-vcpus 2` (`731 ms`), `--rustos-vcpus 4` (`620 ms`).
+  - Interactive `cargo xtask kvm-run` (16 vCPUs): `interactive KVM DVM acceptance passed` with real pointer ingress (`109` events), `rustos-ch-display` DMA-BUF rendering (`2880x1800`), zero VMM stderr errors, and clean teardown.
+  - Benchmarks: `cargo xtask bench`, `--isolate-probe ipc_rt_queued_0fd_16b`, `core_data` (`small_files_open_close_128` skipped on tmpfs `errno=28`), `tools/bench/run-disk-bench.sh`, and `core_socket_buffered`.
+- **Not run / disconnected:**
+  - `formal/verify-all.sh --profile pr` full formal seal/mutation run was not executed; `kvm-smoke` / `kvm-run` ran with unsealed profile warning.
+  - `failure_snapshot.rs` still expects QEMU HMP monitor (`rustos-monitor.sock`) and falls back to `partial: connect failed guest monitor` on failure snapshots.
+
+## Cloud Hypervisor headless bootstrap (2026-12-04)
+
+- Cloud Hypervisor v55.0 + x86-64 `CLOUDHV.fd` reached GRUB and the signed
+  nucleus, initially panicking without HPET or an architectural TSC-rate leaf.
+  HAL now accepts an enumerated, rate-checked KVM `0x40000010` timing leaf,
+  preserving invariant-TSC and single-vCPU/global-SMP admission. The signed
+  RustOS image on one vCPU reaches `rootd` and `initd`.
+- `cargo xtask cloud-hypervisor-smoke --vmm ... --firmware ...` runs both VMs
+  headless, verifies ordered bootstrap frames and the DVM's authenticated
+  control probe. Exact VMM PID/UID authenticates the private Unix endpoint;
+  existing DVM agent image and HMAC contract are unchanged. The fw_cfg-enabled
+  VMM build, firmware and logs are under `build/verify/cloud-hypervisor-v55.0/`;
+  each smoke prints its separate `build/verify/cloud-hypervisor-smoke-*` path.
+- `tools/build-cloud-hypervisor.sh` now builds pinned v55.0 with `fw_cfg` and
+  `ivshmem` features and SHA-256-verified firmware under `build/artifacts/`;
+  this prepares plain shared memory only, not MSI-X doorbell functionality.
+- `cloud-hypervisor-smoke --block` now constructs a signed read-only block
+  epoch and private disk snapshot, starts the fixed broker, pins RustOS as
+  peer 0 before launching the DVM, and requires dual ready plus checksummed
+  first-completion and storage-barrier milestones. Native tests cover signing,
+  geometry, file privacy, no premature readiness and option-path injection;
+  stock v55.0 refuses the required socket option and the smoke fails closed.
+  An isolated Cloud Hypervisor broker-client prototype exchanged both directed
+  eventfds with the actual RustOS broker (log `broker-real-interop.log`), but
+  remains outside the shipped VMM. An isolated PCI prototype now wires BAR0,
+  MSI-X table/PBA, broker worker, DeviceManager and CLI; it is not integrated
+  into the pinned builder. Its first real two-VM block attempt failed before
+  peer 0 connected because the CH vmm-thread seccomp policy blocked `getppid`
+  (`rustos-vmm.log` in `build/verify/cloud-hypervisor-smoke-r8I3Sm/`). No
+  guest IRQ or block I/O was verified. The actual Cloud Hypervisor doorbell
+  product path is not complete. The existing
+  block-transport and block-startup TLC models pass (15,032 and 3,457 states).
+  The new Kani `read_only_block_rejects_mutations_and_bounds_admitted_reads`
+  witness proves the existing shared request validator rejects write/discard/
+  zero on a read-only epoch and bounds valid reads while permitting flush.
+  `block_completion_binds_epoch_request_and_durability` proves exact epoch,
+  request/slot and read/flush durability association (all four covers reached).
+  Existing MSI-vector quarantine tests also pass under Loom and Shuttle, and
+  21 kernel DVM-block native tests pass; none exercises the CH client or MSI-X.
+  These model the old protocol and do
+  not prove a new VMM device. Next implement the device and prove data-plane
+  admission and read-only media barrier before
+  touching GPU, USB or F5. CH's own v55 generic-vhost-user documentation says
+  virtio-GPU does not work. The host's physical AMD GPU remains bound to the
+  host; disconnecting it may destroy the running graphical session. CH v55's
+  exposed fw_cfg `acpi_table` setting provisions CH-generated tables, and no
+  equivalent of the current QEMU relocated VFCT injection has been verified.
+  A safe, accelerated CH display backend and physical ownership/supervision remain
+  separate unsolved requirements, not consequences of successful block I/O.
+  No Cloud Hypervisor
+  SMP, product supervision, dual-VM device recovery or physical GPU has been
+  proved. The existing 1-vCPU QEMU storage-only gate passed on the new image.
+- Audit found the TSC warp diagnostic floored nonzero sub-nanosecond counter
+  differences to zero, allowing an observed backward step through SMP source
+  admission. Conversion now preserves every nonzero observation. A separate
+  unresolved design issue remains: 2-ms BSP/AP sampling cannot prove future
+  cross-CPU monotonicity, drift, migration, or AP-to-AP ordering, and origin
+  continuity math also requires audit; use HPET or a specified stable pvclock
+  until a proper platform/time contract and tests are established. KVM's
+  `MSR_KVM_SYSTEM_TIME_NEW` specification defines per-vCPU 32-byte versioned
+  state; CPUID feature bit 24 plus time-info flag bit 0 explicitly advertises
+  monotonic readings across CPUs. See
+  https://www.kernel.org/doc/html/latest/virt/kvm/x86/msr.html; admission,
+  seqlock memory ordering, page lifetime, CPU migration and clockevent semantics
+  still need implementation and proof. The existing ClocksourceDeadline TLC
+  model passes (71,373 states) but does not prove KVM pvclock or unbounded TSC
+  synchronization. No new provisional SMP admission was added.
+
+## Interactive KVM task-exit panic (2026-12-03 23:13 KST)
+
+- Saved the original guest logs and failure/boot evidence under
+  `build/verify/2026-12-03-2313-current-terminal/`. Boot readiness passed; the
+  interactive session then failed at ~29.5 s. RustOS panicked at
+  `kernel/ps/src/multitask/scheduler/current_terminal.rs:140` (`task exit lost
+  original terminal producer`). The ASCII panic body interleaved with a
+  concurrent IPC log. Linux DVM still reported completed GPU and present
+  fences; neither GPU context loss nor a uiserver watchdog preceded the panic.
+- The exiting task borrowed original Current, but `OriginalCurrent::stop`
+  could neither observe an already-stopped task, acquire a retirement producer
+  nor acknowledge a matching producer in `WaitingExecutor`. The capture has
+  no exact exiting PID/TID or retirement row phase; Chrome was open, not shown
+  to be the task that triggered the panic. Source confirmed one path to the
+  panic: a peer holds `Reserved`/`Claimed` while local exit finds neither a
+  stopped task nor `WaitingExecutor`.
+- Exact Current now joins under Terminal50 without taking effect authority;
+  untouched peer rollback keeps a claimable `Parked` row with the first reason.
+  Late completed stops are rechecked against original Current. The assertion
+  still fails closed for a genuine missing producer and now reports slot/UID/CPU.
+  The real row regression, 1,304 kernel-ps tests, four Loom + four Shuttle
+  cases and SchedulerTerminalProducer TLC (103 distinct states) pass. Dropping
+  the durable join bit kills the rollback test on both engines. This does not
+  establish which branch the original run took. Signed check, static source
+  conformance and a 16-vCPU KVM Chrome/input probe with a 35-second hold all
+  passed. The KVM run did not force the racing exit or repeat the original
+  interactive actions; the full PR seal was not run. Evidence is in
+  `build/verify/2026-12-03-2313-current-terminal/validation/`.
+
+## Host GTK scaling makes the desktop look jagged (2026-12-03)
+
+- On this 2880×1800, 200%-scale KWin host, the same Chrome frame occupied
+  a 2644×1652 fitted scanout in the maximized window, versus 2880×1800
+  fullscreen. A 1200×92 Chrome toolbar crop matched nearest-neighbor
+  resampling of the fullscreen capture exactly (`AE=0`, `RMSE=0`). QEMU
+  11.1.2's Wayland GtkGLArea scanout uses `GL_NEAREST`; the guest buffer and
+  Chrome flags were unchanged. Evidence: `build/verify/ui-presentation/`.
+- The 1:1 comparison used KWin fullscreen on an already running QEMU
+  window. Testing QEMU `full-screen=on` at startup instead passed the 2-vCPU
+  interactive readiness/input checks but visibly stretched and clipped the
+  desktop despite the same capture dimensions (`default-startup.png`). That
+  change was reverted. F5 still fits the window; `--actual-size` remains an
+  opt-in way around window fit. No general host presentation fix or original
+  YouTube replay yet. Capture dimensions and liveness alone do not establish
+  correct geometry.
+
+## UI corner coverage and Wayland resampling (2026-12-03)
+
+- The dock/rails, launcher tiles, caption group and server-rendered window
+  chrome now share coverage for fill and a one-device-pixel stroke. The GPU
+  atlas applies the same mask once after painting the window's color.
+- Actual Wayland resampling uses two taps per axis on premultiplied channels;
+  identity and exact crops preserve client pixels. Integer upscales patch the
+  output region and its filter halo from the retained original. Pixel tests
+  cover fragments, the curved stroke, transparent edges, crop isolation, all
+  buffer transforms and partial-vs-full identity. Chrome's launch flags and
+  the DVM's GPU sampler are unchanged.
+- Signed workspace check and all 389 uiserver tests passed. The 2-vCPU KVM
+  Chrome web probe plus keyboard/pointer ingress passed. Chrome reported
+  1648x1164 → 1648x1164 and 1712x1248 → 1712x1248 (`native=1`), while
+  WayClick reported 800x520 → 1600x1040 (`native=0`). This isolates the guest
+  resample decision, not the host/GPU output. The later host scaling probe
+  above covers the presentation boundary, not parity on the original YouTube
+  workload. Logs: `build/ui-edges/`.
+
+## UI/input wait publication and backpressure (2026-12-03)
+
+- Inputd queue-level publication is post-unlock; compat maintains distinct
+  native/evdev levels in the endpoint registry and maps local generations to
+  monotonic broker revisions. Poll scans no longer ask STATS. Stale epoll
+  reports cannot claim a MOD-rebound interest. Blocking input reads rewait only
+  on an exact empty reply; short evdev reads retain the packet suffix.
+- Uiserver uses an exact Wayland dispatch permit; the vendored epoll backend
+  re-arms blocked output only for writable sockets. Snapshot expiry takes part
+  in the UI sleep deadline; completion rejects overdue work under the same lock
+  and worker admission scales to runnable distinct clients. Native evdev input
+  uses only the signalled descriptor and never consumes past its output budget.
+- The initial 8-vCPU / 50%-host-pressure proof exposed a separate callback
+  flood (WayClick ~1,570–4,346 callbacks/s); `Idle` and `Backpressured` minted a
+  frame permit on every turn. Those turns now use the existing independent
+  15 ms pulse, even under backpressure (~65–93 callbacks/s on the second
+  loaded run). `WaylandFramePacing` TLC passed (1,672 distinct states). The
+  second loaded run still failed input acceptance; its active windows saw a
+  65 ms startup gap and cursor lag at some sampling boundaries. Both that
+  run and the following idle proof lacked a complete old heartbeat because
+  the 256-byte debug envelope split off required fields. The v2 heartbeat
+  fits one record, carries a sequence and never splices with verbose profiles.
+  The final 8-vCPU / 50%-pressure run passed the unchanged three-window 55-FPS
+  gate. UI samples 4–6 ran at 66/66/65 FPS with max input gaps 26/44/28 ms,
+  exact cursor positions and no input drop/slow/error. The first window still
+  saw a 68 ms gap. The prior idle `core_gui` capture had UI-drain→DVM completion
+  p99 17.406 ms and max 20.219 ms, not a pressure or scanout claim.
+- Focused Loom/Shuttle (`formal/ring-proofs.d/ui.tsv`) cover the UI epoch/token,
+  acknowledgement, broker restart revisions and late queue publications.
+  The real service-crash/rebind scenario is not injected by the ordinary KVM
+  input smoke. Its result cannot qualify physical GPU latency or prove an upper
+  bound on retry/readiness scheduling. A stalled underlying snapshot read still
+  owns its worker until it returns; cancellation is not a provider interrupt.
+- Remaining lifecycle audit: DVM policy-consumer withdrawal is called after
+  releasing the endpoint registry; review exact transport incarnation custody
+  if service restart can overlap that cleanup (rather than merely wait-set
+  rebind). Ordered netd session ACK/backoff is still an intentional barrier and
+  should be measured separately from normal input. See `build/ui-wake-checks/`.
+
 ## `wb17`: storage IRQ wake latency and DVM WC copy (2026-12-03)
 
 - No alternating A/B boots. Joined three-boot phase counters by FLUSH request

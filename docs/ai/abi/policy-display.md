@@ -391,9 +391,9 @@ so a fabricated zero mask cannot shadow the mask that the kernel preserved.
   service endpoints while sibling threads remain runnable. A targeted
   task termination marks the process exiting only when that task is its last
   live thread; non-final thread termination must preserve process authority.
-- uiserver opens input nonblocking and waits through bounded `poll`; RustOS must
-  not replace readiness with unconditional success followed by high-rate inputd
-  reads.
+- Uiserver opens input nonblocking and waits in the persistent epoll set;
+  only a ready description is read, without a fallback STATS query. The source
+  contract is [Input Surface](input-console-device.md#input-surface-inputd).
 - `SYS_RUSTOS_SCHED_DEMOTE_SELF` is a narrow scheduler substrate for an
   already-running user thread to irreversibly surrender its inherited base
   System class and cap its permanent fair weight at `NICE_0_LOAD`. It takes no

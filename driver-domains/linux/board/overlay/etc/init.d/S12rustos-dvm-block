@@ -14,7 +14,7 @@ pid_file="$run_dir/block.pid"
 # disk share one admission:
 #   0x0106*          AHCI, owned by the modular `ahci` driver
 #   0x0108*          NVMe, owned by the modular `nvme` driver
-#   0x0100* 1af4:    virtio-blk (PCI device 1001 transitional / 1042 modern),
+#   0x0100*/0x0180* 1af4: virtio-blk (PCI device 1001 transitional / 1042 modern),
 #                    owned by the built-in `virtio-pci` + `virtio_blk` drivers
 # The relay repeats the classification from the bound drivers and refuses any
 # other combination, so this script only decides how many functions to expect
@@ -26,7 +26,7 @@ storage_controller_class() {
     case "$class" in
         0x0106*) echo ahci ;;
         0x0108*) echo nvme ;;
-        0x0100*)
+        0x0100*|0x0180*)
             [ -r "$device/vendor" ] && [ -r "$device/device" ] || return 1
             [ "$(cat "$device/vendor")" = 0x1af4 ] || return 1
             case "$(cat "$device/device")" in

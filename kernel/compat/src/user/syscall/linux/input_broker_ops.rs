@@ -336,7 +336,7 @@ mod tests {
         assert!(valid_input_read_check(&request));
         for bad in [
             InputdIpcRequest { access: 0, ..request },
-            InputdIpcRequest { op: INPUTD_IPC_OP_STATS, ..request },
+            InputdIpcRequest { op: rustos_user_abi::syscall::INPUTD_IPC_OP_STATS, ..request },
             InputdIpcRequest { flags: 2, ..request },
             InputdIpcRequest { requested_len: INPUTD_READ_PAYLOAD_CAPACITY as u64 + 1, ..request },
             InputdIpcRequest { tid: 0, ..request },

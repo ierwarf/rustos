@@ -55,7 +55,7 @@ impl Heartbeat {
     /// calling `poll` itself.
     pub(super) fn start_thread() -> bool {
         // timing(heartbeat): the pulse thread re-checks whether a pulse is due at this spacing; it observes no external condition
-        const CHECK: Duration = Duration::from_millis(250);
+        const CHECK: Duration = Duration::from_millis(1_000);
         std::thread::Builder::new()
             .name(String::from("runtimed-health"))
             .spawn(|| {

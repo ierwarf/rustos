@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
-// Bounded QEMU HMP framebuffer capture and PPM pixel verification for Linux-DVM
-// (`virtio-gpu-gl-pci`) KVM smoke tests.
+// Bounded Cloud Hypervisor virtio-gpu screendump capture and PPM pixel
+// verification for Linux-DVM KVM smoke tests.
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct PpmImage {
@@ -19,73 +19,67 @@ struct ScreendumpStats {
     distinct_colors: usize,
 }
 
-fn read_until_hmp_prompt(
-    stream: &mut std::os::unix::net::UnixStream,
+fn capture_dvm_screendump_once(
+    screendump_socket: &Path,
     deadline: Instant,
-) -> Result<String> {
-    let mut buf = Vec::with_capacity(256);
-    let mut byte = [0_u8; 256];
+) -> Result<Vec<u8>> {
+    let mut stream = loop {
+        match std::os::unix::net::UnixStream::connect(screendump_socket) {
+            Ok(s) => break s,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "connect Cloud Hypervisor GPU screendump socket {}",
+                        screendump_socket.display()
+                    )
+                });
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("Cloud Hypervisor screendump deadline expired before request");
+    }
+    stream.set_write_timeout(Some(remaining))?;
+    stream.set_read_timeout(Some(remaining))?;
+    stream.write_all(b"screendump\n")?;
+    stream.flush()?;
+
+    let mut reply = Vec::with_capacity(128 * 1024);
+    let mut buf = [0_u8; 64 * 1024];
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            bail!(
-                "timed out waiting for QEMU HMP prompt (got {:?})",
-                String::from_utf8_lossy(&buf)
-            );
-        }
-        stream.set_read_timeout(Some(deadline.saturating_duration_since(now)))?;
-        let n = match stream.read(&mut byte) {
-            Ok(0) => {
-                bail!(
-                    "QEMU HMP monitor closed before prompt (got {:?})",
-                    String::from_utf8_lossy(&buf)
-                );
-            }
-            Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if buf.len() + n > 64 * 1024 {
-            bail!("QEMU HMP response exceeded 64 KiB");
-        }
-        buf.extend_from_slice(&byte[..n]);
-        if buf.windows(7).any(|w| w == b"(qemu) ") {
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
-        }
-    }
-}
-
-/// `-device virtio-gpu-gl-pci,id=...` of the DVM (see `options.rs`).
-const DVM_GPU_DEVICE_ID: &str = "dvm-virtio-gpu";
-
-/// First line of an HMP reply that is an error report, after dropping the
-/// terminal control sequences the monitor's line editor interleaves.
-fn hmp_error_line(reply: &str) -> Option<String> {
-    let mut clean = String::with_capacity(reply.len());
-    let mut chars = reply.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for t in chars.by_ref() {
-                    if ('@'..='~').contains(&t) {
-                        break;
-                    }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if reply.len() + n > 64 * 1024 * 1024 {
+                    bail!("Cloud Hypervisor screendump exceeded 64 MiB");
                 }
+                reply.extend_from_slice(&buf[..n]);
             }
-        } else {
-            clean.push(c);
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("read Cloud Hypervisor GPU screendump response"),
         }
     }
-    clean
-        .split(['\r', '\n'])
-        .map(str::trim)
-        .find(|line| line.starts_with("Error"))
-        .map(str::to_owned)
+    if reply.is_empty() {
+        bail!("Cloud Hypervisor screendump {} returned empty response", screendump_socket.display());
+    }
+    if reply.starts_with(b"ERROR:") {
+        let msg = String::from_utf8_lossy(&reply);
+        bail!("Cloud Hypervisor screendump failed: {}", msg.trim());
+    }
+    Ok(reply)
 }
 
 fn capture_dvm_screendump(
-    monitor_socket: &Path,
+    screendump_socket: &Path,
     output_ppm: &Path,
     timeout: Duration,
 ) -> Result<()> {
@@ -104,8 +98,6 @@ fn capture_dvm_screendump(
     if output_str.contains(['\n', '\r']) {
         bail!("screendump path contains newline characters");
     }
-    // QEMU overwrites an existing file only on success; a stale frame from an
-    // earlier run must never satisfy the verification.
     match fs::remove_file(&abs_output) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -113,42 +105,21 @@ fn capture_dvm_screendump(
             return Err(err).with_context(|| format!("remove stale {}", abs_output.display()));
         }
     }
-    let mut stream = loop {
-        match std::os::unix::net::UnixStream::connect(monitor_socket) {
-            Ok(s) => break s,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) && Instant::now() < deadline =>
-            {
+    let ppm = loop {
+        match capture_dvm_screendump_once(screendump_socket, deadline) {
+            Ok(bytes) => break bytes,
+            Err(err) if Instant::now() < deadline && err.to_string().contains("no active scanout") => {
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("connect DVM HMP monitor {}", monitor_socket.display())
-                });
-            }
+            Err(err) => return Err(err),
         }
     };
-    let _banner = read_until_hmp_prompt(&mut stream, deadline)?;
-    stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-    // `screendump filename [-f format] [device [head]]`: without a device QEMU
-    // picks the default console, which has no surface under egl-headless.
-    let cmd = format!("screendump {output_str} -f ppm {DVM_GPU_DEVICE_ID} 0\n");
-    stream.write_all(cmd.as_bytes())?;
-    stream.flush()?;
-    let reply = read_until_hmp_prompt(&mut stream, deadline)?;
-    // The monitor's line editor echoes the command character by character with
-    // cursor-control sequences, so the echo is neither contiguous nor free of
-    // path words like "error". HMP reports failure as a line `Error: ...`.
-    if let Some(line) = hmp_error_line(&reply) {
-        bail!("QEMU screendump failed: {line}");
-    }
+    fs::write(&abs_output, &ppm)
+        .with_context(|| format!("write screendump output {}", abs_output.display()))?;
     let meta = fs::metadata(&abs_output)
         .with_context(|| format!("missing screendump output {}", abs_output.display()))?;
     if meta.len() == 0 {
-        bail!("QEMU screendump {} is empty", abs_output.display());
+        bail!("Cloud Hypervisor screendump {} is empty", abs_output.display());
     }
     Ok(())
 }
@@ -310,25 +281,20 @@ mod screendump_tests {
     }
 
     #[test]
-    fn captures_screendump_from_hmp_socket() {
+    fn captures_screendump_from_ch_gpu_socket() {
         let temp = tempfile::tempdir().unwrap();
-        let sock = temp.path().join("dvm-monitor.sock");
+        let sock = temp.path().join("dvm-gpu-screendump.sock");
         let out = temp.path().join("shot.ppm");
         let listener = UnixListener::bind(&sock).unwrap();
 
         let server = thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
-            conn.write_all(b"QEMU 9.0 monitor\r\n(qemu) ").unwrap();
-            let mut cmd = [0_u8; 512];
+            let mut cmd = [0_u8; 64];
             let n = conn.read(&mut cmd).unwrap();
-            let line = std::str::from_utf8(&cmd[..n]).unwrap();
-            let args = line.trim().strip_prefix("screendump ").unwrap();
-            let (target, rest) = args.split_once(" -f ppm ").unwrap();
-            assert_eq!(rest, "dvm-virtio-gpu 0");
+            assert_eq!(&cmd[..n], b"screendump\n");
             let mut ppm = b"P6\n2 1\n255\n".to_vec();
             ppm.extend_from_slice(&[200, 10, 10, 10, 200, 10]);
-            fs::write(target, &ppm).unwrap();
-            conn.write_all(b"(qemu) ").unwrap();
+            conn.write_all(&ppm).unwrap();
         });
 
         capture_dvm_screendump(&sock, &out, Duration::from_secs(2)).unwrap();
@@ -346,33 +312,22 @@ mod screendump_tests {
     }
 
     #[test]
-    fn hmp_error_is_found_through_line_editor_echo_and_path_words_are_not() {
-        let echo = "s\u{1b}[K\u{1b}[Dsc\u{1b}[K screendump /x/errors/a.ppm -f ppm dvm-virtio-gpu 0\r\n";
-        assert_eq!(hmp_error_line(echo), None);
-        let failed = format!("{echo}Error: no surface\r\n(qemu) ");
-        assert_eq!(hmp_error_line(&failed).as_deref(), Some("Error: no surface"));
-        assert_eq!(hmp_error_line("(qemu) "), None);
-    }
-
-    #[test]
-    fn stale_output_is_ignored_and_echoed_path_may_contain_error() {
+    fn screendump_error_is_reported_and_stale_output_removed() {
         let temp = tempfile::tempdir().unwrap();
-        let sock = temp.path().join("m.sock");
+        let sock = temp.path().join("dvm-gpu-screendump.sock");
         let out = temp.path().join("error-shots").join("shot.ppm");
         fs::create_dir_all(out.parent().unwrap()).unwrap();
         fs::write(&out, b"stale").unwrap();
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
-            conn.write_all(b"(qemu) ").unwrap();
-            let mut cmd = [0_u8; 512];
-            let n = conn.read(&mut cmd).unwrap();
-            // Echo the command (path contains "error") but write no file.
-            conn.write_all(&cmd[..n]).unwrap();
-            conn.write_all(b"\r\n(qemu) ").unwrap();
+            let mut cmd = [0_u8; 64];
+            let _ = conn.read(&mut cmd).unwrap();
+            conn.write_all(b"ERROR: failed reading scanout\n").unwrap();
         });
         let err = capture_dvm_screendump(&sock, &out, Duration::from_secs(2)).unwrap_err();
         server.join().unwrap();
-        assert!(err.to_string().contains("missing screendump output"), "{err:#}");
+        assert!(err.to_string().contains("failed reading scanout"), "{err:#}");
+        assert!(!out.exists());
     }
 }

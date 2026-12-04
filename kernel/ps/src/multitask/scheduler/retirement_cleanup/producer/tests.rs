@@ -131,7 +131,7 @@ fn abandoned_effects_quarantine_even_with_empty_deferred_queue_and_no_consumer_p
                 .state
                 .lock()
                 .producer
-                .is_some_and(|r| r.phase == Phase::Poisoned)
+                .is_some_and(|r| r.handoff.phase == Phase::Poisoned)
         );
     });
 }
@@ -249,7 +249,7 @@ fn unqualified_publication_rolls_back_but_foreign_payload_quarantines_effects_be
                 .state
                 .lock()
                 .producer
-                .is_some_and(|r| r.phase == Phase::Poisoned)
+                .is_some_and(|r| r.handoff.phase == Phase::Poisoned)
         );
     });
 }
@@ -279,12 +279,12 @@ fn kernel_uid_zero_is_an_exact_producer_not_absence_and_reset_never_rewinds_next
 fn claimed_producer_rolls_back_to_its_exact_origin_and_a_withdrawal_overrides_it() {
     fixture(|| {
         begin().park_unwithdrawn();
-        assert_eq!(cell(SLOT).state.lock().producer.unwrap().phase, Phase::Parked);
+        assert_eq!(cell(SLOT).state.lock().producer.unwrap().handoff.phase, Phase::Parked);
         let parked = Producer::claim(SLOT, Some(ID)).unwrap();
         assert_eq!(parked.origin(), Some(Origin::Parked));
         assert!(!parked.waited_for_executor());
         drop(parked);
-        assert_eq!(cell(SLOT).state.lock().producer.unwrap().phase, Phase::Parked);
+        assert_eq!(cell(SLOT).state.lock().producer.unwrap().handoff.phase, Phase::Parked);
 
         let mut resumed = Producer::claim(SLOT, Some(ID)).unwrap();
         assert_eq!(resumed.origin(), Some(Origin::Parked));
@@ -292,7 +292,7 @@ fn claimed_producer_rolls_back_to_its_exact_origin_and_a_withdrawal_overrides_it
         let retained = resumed.retain_stopped();
         assert_eq!(retained.origin(), Some(Origin::Withdrawn));
         drop(retained);
-        assert_eq!(cell(SLOT).state.lock().producer.unwrap().phase, Phase::Deferred);
+        assert_eq!(cell(SLOT).state.lock().producer.unwrap().handoff.phase, Phase::Deferred);
 
         let withdrawn = Producer::claim(SLOT, Some(ID)).unwrap();
         assert_eq!(withdrawn.origin(), Some(Origin::Withdrawn));
@@ -300,6 +300,6 @@ fn claimed_producer_rolls_back_to_its_exact_origin_and_a_withdrawal_overrides_it
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| withdrawn.park_unwithdrawn()));
         assert!(refused.is_err(), "a withdrawn stop cannot be parked as untouched");
         // The refused park unwound through Drop with the claim untouched.
-        assert_eq!(cell(SLOT).state.lock().producer.unwrap().phase, Phase::Deferred);
+        assert_eq!(cell(SLOT).state.lock().producer.unwrap().handoff.phase, Phase::Deferred);
     });
 }

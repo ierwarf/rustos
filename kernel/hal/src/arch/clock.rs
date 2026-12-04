@@ -15,15 +15,26 @@
 //!   policy.
 //! - **Evidence:** `monotonic-deadline-lifecycle`.
 use core::arch::asm;
-use core::arch::x86_64::__cpuid;
+use core::arch::x86_64::{CpuidResult, __cpuid};
+use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use spin::Mutex;
 
 const SOURCE_UNINITIALIZED: u8 = 0;
 const SOURCE_HPET: u8 = 1;
 const SOURCE_INVARIANT_TSC: u8 = 2;
+const SOURCE_KVM_PVCLOCK: u8 = 3;
+
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+const KVM_SIGNATURE_LEAF: u32 = 0x4000_0000;
+const KVM_FEATURES_LEAF: u32 = 0x4000_0001;
+const KVM_TIMING_LEAF: u32 = 0x4000_0010;
+const KVM_FEATURE_CLOCKSOURCE2_BIT: u32 = 1 << 3;
+const KVM_FEATURE_CLOCKSOURCE_STABLE_BIT: u32 = 1 << 24;
+const PVCLOCK_TSC_STABLE_BIT: u8 = 1 << 0;
+const PVCLOCK_INIT_POLL_LIMIT: usize = 100_000;
 
 const HPET_CAPABILITIES_OFFSET: usize = 0x000;
 const HPET_CONFIGURATION_OFFSET: usize = 0x010;
@@ -45,6 +56,54 @@ static HPET_PERIOD_FS: AtomicU64 = AtomicU64::new(0);
 static HPET_BASE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TSC_BASE: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+static PVCLOCK_BASE_NANOS: AtomicU64 = AtomicU64::new(0);
+static PVCLOCK_HZ: AtomicU64 = AtomicU64::new(0);
+
+/// Guest-RAM per-vCPU KVM pvclock page (`struct pvclock_vcpu_time_info`, 32 bytes).
+/// Aligned to 64 bytes so no slot crosses a cache line or 4 KiB page boundary.
+#[repr(C, align(64))]
+struct PvClockVcpuTimeInfo {
+    version: AtomicU32,
+    pad0: u32,
+    tsc_timestamp: u64,
+    system_time: u64,
+    tsc_to_system_mul: u32,
+    tsc_shift: i8,
+    flags: u8,
+    pad: [u8; 2],
+}
+
+impl PvClockVcpuTimeInfo {
+    const fn zero() -> Self {
+        Self {
+            version: AtomicU32::new(0),
+            pad0: 0,
+            tsc_timestamp: 0,
+            system_time: 0,
+            tsc_to_system_mul: 0,
+            tsc_shift: 0,
+            flags: 0,
+            pad: [0; 2],
+        }
+    }
+}
+
+struct PvClockSlot(UnsafeCell<PvClockVcpuTimeInfo>);
+
+// SAFETY: Each vCPU registers its own distinct slot index with KVM via `MSR_KVM_SYSTEM_TIME_NEW`,
+// and readers validate seqlock even/matching version around volatile field loads.
+unsafe impl Sync for PvClockSlot {}
+
+impl PvClockSlot {
+    const fn zero() -> Self {
+        Self(UnsafeCell::new(PvClockVcpuTimeInfo::zero()))
+    }
+}
+
+static PVCLOCK_SLOTS: [PvClockSlot; super::acpi::MAX_SUPPORTED_CPUS] =
+    [const { PvClockSlot::zero() }; super::acpi::MAX_SUPPORTED_CPUS];
+static PVCLOCK_REGISTERED: [AtomicBool; super::acpi::MAX_SUPPORTED_CPUS] =
+    [const { AtomicBool::new(false) }; super::acpi::MAX_SUPPORTED_CPUS];
 
 /// Fixed-point scale for every counter-to-nanosecond conversion:
 /// `nanos = (delta * mult) >> NANOS_SHIFT`.
@@ -64,11 +123,10 @@ static HPET_NANOS_MULT: AtomicU64 = AtomicU64::new(0);
 
 // Cross-CPU TSC warp rendezvous. A multiprocessor topology may publish the raw
 // TSC as the global monotonic source only after every application processor has
-// proven, against the boot processor, that no CPU ever observes a timestamp
-// earlier than one already published by another CPU. This is the admission
-// test used by Linux (`check_tsc_warp`) and FreeBSD (`comp_smp_tsc`): it
-// measures the property the kernel actually depends on — no backwards time —
-// instead of assuming hypervisor or firmware synchronization.
+// sampled, against the boot processor, for timestamps earlier than one
+// already published by the other CPU. This bounded pairwise test can detect
+// observed backwards time; it cannot prove future synchronization, drift,
+// migration behavior or the ordering between two application processors.
 //
 // The alternative is not free. Without this admission the SMP monotonic source
 // stays on the HPET main counter, whose every read is an MMIO access. Under a
@@ -100,7 +158,7 @@ pub struct ClockSourceInfo {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TscAdmissionFacts {
     pub invariant_supported: bool,
-    /// CPUID leaf `0x15`. Intel-only in practice; AMD reports none.
+    /// Architectural CPUID leaf `0x15`, or an advertised KVM timing leaf.
     pub cpuid_frequency_hz: Option<u64>,
     /// Measured against another counter when CPUID cannot report a rate.
     pub calibrated_frequency_hz: Option<u64>,
@@ -187,7 +245,32 @@ pub fn init() -> Option<ClockSourceInfo> {
         });
     }
 
+    if let Some(pv_hz) = init_kvm_pvclock_bsp(tsc_hz) {
+        PVCLOCK_HZ.store(pv_hz, Ordering::Relaxed);
+        // ORDERING: Release publishes PVCLOCK_BASE_NANOS, PVCLOCK_HZ and slot 0
+        // registration before making SOURCE_KVM_PVCLOCK visible to readers.
+        SOURCE.store(SOURCE_KVM_PVCLOCK, Ordering::Release);
+        return Some(ClockSourceInfo {
+            name: "kvm-pvclock",
+            frequency_hz: pv_hz,
+        });
+    }
+
     None
+}
+
+/// Registers the calling application processor's `MSR_KVM_SYSTEM_TIME_NEW` slot
+/// when KVM pvclock is the active monotonic clocksource.
+pub fn init_ap(logical_index: u8) {
+    // ORDERING: Acquire pairs with the Release publication of SOURCE in `init_clocksource`.
+    if SOURCE.load(Ordering::Acquire) != SOURCE_KVM_PVCLOCK {
+        return;
+    }
+    if !register_cpu_pvclock(usize::from(logical_index)) {
+        panic!(
+            "SMP clocksource invariant: AP {logical_index} could not validate KVM pvclock slot"
+        );
+    }
 }
 
 pub fn current_source() -> Option<ClockSourceInfo> {
@@ -208,6 +291,11 @@ pub fn current_source() -> Option<ClockSourceInfo> {
                 frequency_hz: hpet_frequency_hz(period_fs),
             })
         }
+        SOURCE_KVM_PVCLOCK => Some(ClockSourceInfo {
+            name: "kvm-pvclock",
+            // ORDERING: Acquire observes PVCLOCK_HZ written before SOURCE was published.
+            frequency_hz: PVCLOCK_HZ.load(Ordering::Acquire),
+        }),
         _ => None,
     }
 }
@@ -335,10 +423,14 @@ pub fn measure_ap_tsc_warp_nanos(logical_index: u32) -> Option<u64> {
     if !joined || !left {
         return None;
     }
-    Some(nanos_from_tsc_delta(
-        TSC_SYNC_MAX_WARP.load(Ordering::Relaxed),
-        hz,
-    ))
+    Some(warp_nanos_for_admission(TSC_SYNC_MAX_WARP.load(Ordering::Relaxed), hz))
+}
+
+// The public diagnostic is in nanoseconds, but zero is also the admission
+// predicate. Flooring a one-tick warp at GHz rates to zero would incorrectly
+// admit a backwards sample; round every nonzero observation away from zero.
+fn warp_nanos_for_admission(warp_ticks: u64, hz: u64) -> u64 {
+    if warp_ticks == 0 { 0 } else { nanos_from_tsc_delta(warp_ticks, hz).max(1) }
 }
 
 /// Waits for the rendezvous target to reach `expected` presence within the
@@ -362,7 +454,7 @@ fn wait_for_tsc_sync_target(expected: bool) -> bool {
 }
 
 /// Promotes the calibrated invariant TSC to the global monotonic source after
-/// every application processor proved a zero cross-CPU warp.
+/// every application processor returned a zero observed pairwise warp.
 ///
 /// The promotion is a one-way upgrade performed by the boot processor while
 /// every other CPU is still parked before `SchedulerReady`, so no CPU can
@@ -490,6 +582,7 @@ pub fn monotonic_nanos() -> u64 {
             let delta = read_hpet_counter(base).saturating_sub(origin);
             nanos_from_hpet_delta(delta, period_fs)
         }
+        SOURCE_KVM_PVCLOCK => pvclock_monotonic_nanos(),
         _ => 0,
     }
 }
@@ -577,17 +670,202 @@ const fn tsc_clocksource_admitted(cpu_count: usize) -> bool {
 }
 
 fn cpuid_tsc_frequency_hz() -> Option<u64> {
-    let maximum_basic_leaf = __cpuid(0).eax;
-    if maximum_basic_leaf < 0x15 {
+    tsc_frequency_from_cpuid(__cpuid)
+}
+
+fn tsc_frequency_from_cpuid(cpuid: impl Fn(u32) -> CpuidResult) -> Option<u64> {
+    const HYPERVISOR_PRESENT: u32 = 1 << 31;
+    let valid_rate = |hz| (MIN_TSC_HZ..=MAX_TSC_HZ).contains(&hz);
+    let maximum_basic_leaf = cpuid(0).eax;
+    if maximum_basic_leaf >= 0x15 {
+        let leaf = cpuid(0x15);
+        if let Some(hz) = (u64::from(leaf.ecx) * u64::from(leaf.ebx))
+            .checked_div(u64::from(leaf.eax))
+            .filter(|&hz| valid_rate(hz))
+        {
+            return Some(hz);
+        }
+    }
+    if maximum_basic_leaf < 1 || cpuid(1).ecx & HYPERVISOR_PRESENT == 0 {
         return None;
     }
-    let leaf = __cpuid(0x15);
-    if leaf.eax == 0 || leaf.ebx == 0 || leaf.ecx == 0 {
+    let signature = cpuid(KVM_SIGNATURE_LEAF);
+    if (signature.ebx, signature.ecx, signature.edx) != (0x4b4d_564b, 0x564b_4d56, 0x4d)
+        || !(KVM_TIMING_LEAF..KVM_SIGNATURE_LEAF + 0x100).contains(&signature.eax)
+    {
         return None;
     }
-    u64::from(leaf.ecx)
-        .checked_mul(u64::from(leaf.ebx))?
-        .checked_div(u64::from(leaf.eax))
+    // KVM VMMs that implement the timing leaf (e.g. Cloud Hypervisor) publish
+    // the guest TSC rate in EAX in kHz. Neither the signature nor this rate
+    // establishes invariance or cross-CPU monotonicity; init separately gates both.
+    let hz = u64::from(cpuid(KVM_TIMING_LEAF).eax) * 1_000;
+    valid_rate(hz).then_some(hz)
+}
+
+fn kvm_pvclock_supported_from_cpuid(cpuid: impl Fn(u32) -> CpuidResult) -> bool {
+    const HYPERVISOR_PRESENT: u32 = 1 << 31;
+    if cpuid(0).eax < 1 || (cpuid(1).ecx & HYPERVISOR_PRESENT) == 0 {
+        return false;
+    }
+    let signature = cpuid(KVM_SIGNATURE_LEAF);
+    if (signature.ebx, signature.ecx, signature.edx) != (0x4b4d_564b, 0x564b_4d56, 0x4d)
+        || !(KVM_FEATURES_LEAF..KVM_SIGNATURE_LEAF + 0x100).contains(&signature.eax)
+    {
+        return false;
+    }
+    let required = KVM_FEATURE_CLOCKSOURCE2_BIT | KVM_FEATURE_CLOCKSOURCE_STABLE_BIT;
+    (cpuid(KVM_FEATURES_LEAF).eax & required) == required
+}
+
+fn pvclock_nanos_from_raw(
+    system_time: u64,
+    tsc_timestamp: u64,
+    tsc_to_system_mul: u32,
+    tsc_shift: i8,
+    tsc: u64,
+) -> u64 {
+    let delta = u128::from(tsc.saturating_sub(tsc_timestamp));
+    let shift_mag = u32::from(tsc_shift.unsigned_abs()).min(31);
+    let shifted = if tsc_shift >= 0 {
+        delta << shift_mag
+    } else {
+        delta >> shift_mag
+    };
+    let offset = u64::try_from((shifted.saturating_mul(u128::from(tsc_to_system_mul))) >> 32)
+        .unwrap_or(u64::MAX);
+    system_time.saturating_add(offset)
+}
+
+fn pvclock_freq_from_raw(tsc_to_system_mul: u32, tsc_shift: i8) -> Option<u64> {
+    if tsc_to_system_mul == 0 {
+        return None;
+    }
+    // ns_per_tick = mul * 2^(tsc_shift - 32), so hz = 1e9 * 2^(32 - tsc_shift) / mul
+    let shift = 32_i32 - i32::from(tsc_shift);
+    let numerator = if shift >= 0 {
+        1_000_000_000_u128.checked_shl(shift as u32)?
+    } else {
+        1_000_000_000_u128 >> ((-shift) as u32)
+    };
+    let hz = u64::try_from(numerator / u128::from(tsc_to_system_mul)).ok()?;
+    (MIN_TSC_HZ..=MAX_TSC_HZ).contains(&hz).then_some(hz)
+}
+
+fn pvclock_sample_slot(slot: &PvClockSlot) -> Option<(u64, u8, u32, i8)> {
+    for _ in 0..PVCLOCK_INIT_POLL_LIMIT {
+        let info_ptr = slot.0.get();
+        // SAFETY: `info_ptr` points to a 64-byte-aligned static `PvClockVcpuTimeInfo` page;
+        // `version` uses atomic Acquire loads and payload fields use volatile reads while
+        // `version` is even and verified unchanged after reading the TSC.
+        unsafe {
+            // ORDERING: Acquire reads the even seqlock version before loading pvclock fields.
+            let v1 = (*info_ptr).version.load(Ordering::Acquire);
+            if v1 == 0 || (v1 & 1) != 0 {
+                spin_loop();
+                continue;
+            }
+            let tsc_timestamp = read_volatile(&(*info_ptr).tsc_timestamp);
+            let system_time = read_volatile(&(*info_ptr).system_time);
+            let tsc_to_system_mul = read_volatile(&(*info_ptr).tsc_to_system_mul);
+            let tsc_shift = read_volatile(&(*info_ptr).tsc_shift);
+            let flags = read_volatile(&(*info_ptr).flags);
+            let tsc = read_tsc_ordered();
+            // ORDERING: Acquire orders all payload volatile reads + rdtsc before the re-read of `version`.
+            fence(Ordering::Acquire);
+            let v2 = (*info_ptr).version.load(Ordering::Acquire);
+            if v1 != v2 || tsc_to_system_mul == 0 {
+                spin_loop();
+                continue;
+            }
+            let nanos = pvclock_nanos_from_raw(
+                system_time,
+                tsc_timestamp,
+                tsc_to_system_mul,
+                tsc_shift,
+                tsc,
+            );
+            return Some((nanos, flags, tsc_to_system_mul, tsc_shift));
+        }
+    }
+    None
+}
+
+fn write_msr(msr: u32, value: u64) {
+    let low = value as u32;
+    let high = (value >> 32) as u32;
+    // SAFETY: Caller verified architectural KVM MSR availability; CPL0 execution only.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") low,
+            in("edx") high,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+fn register_cpu_pvclock(cpu: usize) -> bool {
+    if cpu >= PVCLOCK_SLOTS.len() {
+        return false;
+    }
+    let virt = PVCLOCK_SLOTS[cpu].0.get() as u64;
+    let phys = kernel_lowlevel::address::lower_half_addr(virt);
+    if phys & 0x3f != 0 {
+        return false;
+    }
+    write_msr(MSR_KVM_SYSTEM_TIME_NEW, phys | 1);
+    let Some((_, flags, _, _)) = pvclock_sample_slot(&PVCLOCK_SLOTS[cpu]) else {
+        return false;
+    };
+    if (flags & PVCLOCK_TSC_STABLE_BIT) == 0 {
+        return false;
+    }
+    // ORDERING: Release publishes per-CPU slot validation before `pvclock_monotonic_nanos` selects this slot.
+    PVCLOCK_REGISTERED[cpu].store(true, Ordering::Release);
+    true
+}
+
+fn init_kvm_pvclock_bsp(tsc_hz: Option<u64>) -> Option<u64> {
+    if !kvm_pvclock_supported_from_cpuid(__cpuid) {
+        return None;
+    }
+    if !register_cpu_pvclock(0) {
+        return None;
+    }
+    let (t1, flags, mul, shift) = pvclock_sample_slot(&PVCLOCK_SLOTS[0])?;
+    if (flags & PVCLOCK_TSC_STABLE_BIT) == 0 {
+        return None;
+    }
+    let (t2, _, _, _) = pvclock_sample_slot(&PVCLOCK_SLOTS[0])?;
+    if t2 < t1 {
+        return None;
+    }
+    let hz = tsc_hz.or_else(|| pvclock_freq_from_raw(mul, shift))?;
+    PVCLOCK_BASE_NANOS.store(t1, Ordering::Relaxed);
+    Some(hz)
+}
+
+fn pvclock_monotonic_nanos() -> u64 {
+    loop {
+        let cpu = nucleus_core::util::lockdep::current_cpu_index();
+        let slot_idx = if cpu < PVCLOCK_REGISTERED.len()
+            // ORDERING: Acquire pairs with the Release store after `register_cpu_pvclock` validates this CPU's slot.
+            && PVCLOCK_REGISTERED[cpu].load(Ordering::Acquire)
+        {
+            cpu
+        } else {
+            0
+        };
+        let Some((sample, _, _, _)) = pvclock_sample_slot(&PVCLOCK_SLOTS[slot_idx]) else {
+            return 0;
+        };
+        // ORDERING: Acquire prevents the trailing `current_cpu_index` check from reordering before `pvclock_sample_slot`.
+        fence(Ordering::Acquire);
+        if nucleus_core::util::lockdep::current_cpu_index() == cpu {
+            return sample.saturating_sub(PVCLOCK_BASE_NANOS.load(Ordering::Relaxed));
+        }
+    }
 }
 
 fn read_hpet_counter(base: u64) -> u64 {
@@ -708,6 +986,44 @@ fn hpet_frequency_hz(period_fs: u64) -> u64 {
 mod tests {
     use super::*;
 
+    fn cpuid_words([eax, ebx, ecx, edx]: [u32; 4]) -> CpuidResult {
+        CpuidResult { eax, ebx, ecx, edx }
+    }
+
+    #[test]
+    fn tsc_frequency_prefers_architectural_rate_when_valid() {
+        let cpuid = |leaf| cpuid_words(match leaf {
+            0 => [0x15, 0, 0, 0],
+            0x15 => [1, 100, 25_000_000, 0],
+            _ => panic!("valid architectural rate needs no hypervisor query"),
+        });
+        assert_eq!(tsc_frequency_from_cpuid(cpuid), Some(2_500_000_000));
+    }
+
+    #[test]
+    fn tsc_frequency_reads_only_an_enumerated_kvm_timing_leaf() {
+        let from_kvm = |hypervisor_present, signature_ecx, last_leaf, rate_khz| {
+            let cpuid = |leaf| cpuid_words(match leaf {
+                0 => [0x15, 0, 0, 0],
+                0x15 => [0; 4],
+                1 => [0, 0, if hypervisor_present { 1 << 31 } else { 0 }, 0],
+                0x4000_0000 if hypervisor_present => [last_leaf, 0x4b4d_564b, signature_ecx, 0x4d],
+                0x4000_0010 if hypervisor_present && signature_ecx == 0x564b_4d56
+                    && last_leaf == 0x4000_0010 => [rate_khz, 0, 0, 0],
+                _ => panic!("unadvertised CPUID leaf {leaf:#x}"),
+            });
+            tsc_frequency_from_cpuid(cpuid)
+        };
+        const KVM: u32 = 0x564b_4d56;
+        const LEAF: u32 = 0x4000_0010;
+        assert_eq!(from_kvm(true, KVM, LEAF, 3_793_218), Some(3_793_218_000));
+        assert_eq!(from_kvm(false, KVM, LEAF, 3_793_218), None);
+        assert_eq!(from_kvm(true, 0, LEAF, 3_793_218), None);
+        assert_eq!(from_kvm(true, KVM, LEAF - 1, 3_793_218), None);
+        assert_eq!(from_kvm(true, KVM, LEAF, 0), None);
+        assert_eq!(from_kvm(true, KVM, LEAF, u32::MAX), None);
+    }
+
     #[test]
     fn hpet_calibration_poll_rejects_a_stalled_counter() {
         let mut reads = 0;
@@ -715,6 +1031,14 @@ mod tests {
         assert_eq!(reads, 3);
         assert!(poll_counter_until(10, 3, || { reads += 1; reads + 6 }));
         assert!(!poll_counter_until(0, 0, || 0));
+    }
+
+    #[test]
+    fn subnanosecond_tsc_warp_cannot_round_to_zero_for_admission() {
+        assert_eq!(warp_nanos_for_admission(0, 4_000_000_000), 0);
+        assert_eq!(warp_nanos_for_admission(1, 4_000_000_000), 1);
+        assert_eq!(warp_nanos_for_admission(4, 4_000_000_000), 1);
+        assert!(warp_nanos_for_admission(8, 4_000_000_000) >= 1);
     }
 
     #[test]
@@ -822,5 +1146,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn kvm_pvclock_requires_stable_clocksource_cpuid_bits() {
+        let check = |hypervisor: bool, max_leaf: u32, features_eax: u32| {
+            let cpuid = |leaf| {
+                cpuid_words(match leaf {
+                    0 => [1, 0, 0, 0],
+                    1 => [0, 0, if hypervisor { 1 << 31 } else { 0 }, 0],
+                    0x4000_0000 => [max_leaf, 0x4b4d_564b, 0x564b_4d56, 0x4d],
+                    0x4000_0001 => [features_eax, 0, 0, 0],
+                    _ => panic!("unexpected leaf {leaf:#x}"),
+                })
+            };
+            kvm_pvclock_supported_from_cpuid(cpuid)
+        };
+        let both = KVM_FEATURE_CLOCKSOURCE2_BIT | KVM_FEATURE_CLOCKSOURCE_STABLE_BIT;
+        assert!(check(true, 0x4000_0010, both));
+        assert!(!check(false, 0x4000_0010, both));
+        assert!(!check(true, 0x4000_0000, both));
+        assert!(!check(true, 0x4000_0001, KVM_FEATURE_CLOCKSOURCE2_BIT));
+        assert!(!check(true, 0x4000_0001, KVM_FEATURE_CLOCKSOURCE_STABLE_BIT));
+    }
+
+    #[test]
+    fn kvm_pvclock_scaling_matches_shifted_multiplier() {
+        // 2.0 GHz TSC (0.5 ns/tick):
+        // - shift = 0, mul = 2^31 => 2_000_000 ticks = 1_000_000 ns
+        // - shift = +1, mul = 2^30 => (delta << 1) * 2^30 >> 32 = delta * 0.5 ns
+        // 4.0 GHz TSC (0.25 ns/tick):
+        // - shift = -1, mul = 2^31 => 4_000_000 ticks = 1_000_000 ns
+        assert_eq!(pvclock_nanos_from_raw(10_000, 1_000, 1 << 31, 0, 2_001_000), 1_010_000);
+        assert_eq!(pvclock_nanos_from_raw(10_000, 1_000, 1 << 31, -1, 4_001_000), 1_010_000);
+        assert_eq!(pvclock_nanos_from_raw(10_000, 1_000, 1 << 30, 1, 2_001_000), 1_010_000);
+        assert_eq!(pvclock_freq_from_raw(1 << 31, 0), Some(2_000_000_000));
+        assert_eq!(pvclock_freq_from_raw(1 << 31, -1), Some(4_000_000_000));
+        assert_eq!(pvclock_freq_from_raw(1 << 30, 1), Some(2_000_000_000));
     }
 }

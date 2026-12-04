@@ -228,7 +228,7 @@ fn level_triggered_selection_needs_no_claim_and_honours_maxevents() {
         candidate(linux_abi::EPOLLOUT, 2, false),
         candidate(linux_abi::EPOLLIN, 3, false),
     ];
-    let ready = select_epoll_events(7, &candidates, 2, EpollScanMode::Consume).unwrap();
+    let ready = select_epoll_events(7, 1, &candidates, 2, EpollScanMode::Consume).unwrap();
     assert_eq!(
         ready,
         alloc::vec![(linux_abi::EPOLLIN, 1), (linux_abi::EPOLLOUT, 2)]
@@ -240,7 +240,7 @@ fn peeking_never_claims_edge_or_oneshot_reports() {
     // A nested poll must answer "is anything reportable" without consuming it;
     // a claim would require a vfsd exchange, which this test has none of.
     let candidates = [candidate(linux_abi::EPOLLIN, 9, true)];
-    let ready = select_epoll_events(7, &candidates, 1, EpollScanMode::Peek).unwrap();
+    let ready = select_epoll_events(7, 1, &candidates, 1, EpollScanMode::Peek).unwrap();
     assert_eq!(ready, alloc::vec![(linux_abi::EPOLLIN, 9)]);
 }
 

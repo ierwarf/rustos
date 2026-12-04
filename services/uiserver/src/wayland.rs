@@ -50,6 +50,7 @@ use wayland_server::{
 
 use crate::canvas::Rect;
 use crate::input_loop::UiWakeSender;
+use crate::ui_wake::WaylandReadinessEdge;
 use crate::layout::{
     self, ResizeEdge, clamp_wayland_frame_with_decoration, maximized_wayland_client_rect,
     wayland_client_size_for_buffer_with_decoration, wayland_max_client_size,
@@ -157,13 +158,6 @@ static WAYLAND_DISPATCH_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_CALLBACK_ID_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_SLOW_TICK_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_READINESS_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
-
-fn claim_wayland_rearm(needs_rearm: &AtomicBool) -> bool {
-    // ORDERING: the swap claims the edge exactly once: Acquire pairs with the
-    // worker's Release store of `needs_rearm`. The worker never reads the flag
-    // (it waits on the rearm channel), so the Release half is not load-bearing.
-    needs_rearm.swap(false, Ordering::AcqRel)
-}
 
 fn transient_wayland_readiness_error(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::BrokenPipe | ErrorKind::TimedOut)
@@ -380,7 +374,7 @@ pub(crate) struct WaylandCompositor {
 
 struct WaylandReadiness {
     rearm_sender: SyncSender<()>,
-    needs_rearm: Arc<AtomicBool>,
+    edge: Arc<WaylandReadinessEdge>,
 }
 
 impl WaylandCompositor {
@@ -465,8 +459,8 @@ impl WaylandCompositor {
         // exactly once; it is independent of the display's own descriptor.
         let owned_fd = unsafe { OwnedFd::from_raw_fd(duplicated) };
         let (rearm_sender, rearm_receiver) = sync_channel::<()>(1);
-        let needs_rearm = Arc::new(AtomicBool::new(false));
-        let worker_needs_rearm = Arc::clone(&needs_rearm);
+        let edge = Arc::new(WaylandReadinessEdge::new());
+        let worker_edge = Arc::clone(&edge);
         spawn_ui_thread(UiThreadRole::Protocol, "wayland-readiness", move || {
             let mut event = libc::epoll_event { events: 0, u64: 0 };
             let mut consecutive_transient_failures = 0_usize;
@@ -508,34 +502,16 @@ impl WaylandCompositor {
                 if !WAYLAND_READINESS_WAKE_LOGGED.swap(true, Ordering::AcqRel) {
                     diag_line("uiserver: Wayland readiness wake observed");
                 }
-                // ORDERING: Release publishes the readiness edge before the UI wake below;
-                // pairs with the Acquire loads in has_pending_protocol_input and the AcqRel
-                // claim in claim_wayland_rearm.
-                worker_needs_rearm.store(true, Ordering::Release);
+                worker_edge.publish();
                 ui_wake_sender.signal();
                 if rearm_receiver.recv().is_err() {
                     break;
                 }
             }
         })?;
-        self.readiness = Some(WaylandReadiness {
-            rearm_sender,
-            needs_rearm,
-        });
+        self.readiness = Some(WaylandReadiness { rearm_sender, edge });
         diag_line("uiserver: Wayland readiness waiter ready");
         Ok(())
-    }
-
-    pub(crate) fn rearm_readiness(&self) {
-        let Some(readiness) = self.readiness.as_ref() else {
-            return;
-        };
-        if claim_wayland_rearm(&readiness.needs_rearm)
-            && readiness.rearm_sender.try_send(()).is_err()
-        {
-            diag_line("uiserver: Wayland readiness rearm failed");
-            std::process::exit(134);
-        }
     }
 
     /// Whether an external edge authorizes a potentially consuming protocol
@@ -549,11 +525,12 @@ impl WaylandCompositor {
             || self.clients.has_requeued()
     }
 
+    pub(crate) fn next_snapshot_deadline(&self) -> Option<Instant> {
+        self.state.snapshots.next_deadline()
+    }
+
     fn has_socket_input(&self) -> bool {
-        self.readiness.as_ref()
-            // ORDERING: Acquire pairs with the readiness worker's Release
-            // store after the backend epoll wake.
-            .is_some_and(|readiness| readiness.needs_rearm.load(Ordering::Acquire))
+        self.readiness.as_ref().is_some_and(|readiness| readiness.edge.pending())
     }
 
     pub(crate) fn tick(&mut self, windows: &mut [WaylandWindowSnapshot]) -> bool {
@@ -591,6 +568,11 @@ impl WaylandCompositor {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        // A burst can leave streams in the admission channel even when all
+        // producer wake tokens were coalesced into the current turn.
+        if accepted == MAX_WAYLAND_CLIENT_ACCEPTS_PER_TICK && self.acceptor.has_pending() {
+            self.ui_wake.signal();
+        }
         let accept_elapsed = accept_started.elapsed();
         // Apply finished client-buffer reads and fail the overdue ones before
         // dispatching new requests, so a completed commit's release and
@@ -604,14 +586,23 @@ impl WaylandCompositor {
         // already in memory, does. Rearming the level-triggered backend after
         // this turn publishes another edge for any ready client the budget
         // left unvisited.
-        let socket_input = self.has_socket_input();
+        let dispatch_permit = self.readiness.as_ref().and_then(|ready| ready.edge.claim());
         let turn = dispatch_budgeted_turn(
             &mut self.display,
             &mut self.state,
             &mut self.clients,
-            socket_input,
+            dispatch_permit.is_some(),
             &self.ui_wake,
         );
+        // Only acknowledge the specific edge this turn used. A publication
+        // after a snapshot/callback-only turn's claim remains pending.
+        if let Some(permit) = dispatch_permit {
+            let ready = self.readiness.as_ref().expect("claimed Wayland readiness");
+            if permit.acknowledge(|| ready.rearm_sender.try_send(())).is_err() {
+                diag_line("uiserver: Wayland readiness rearm failed");
+                std::process::exit(134);
+            }
+        }
         let dispatched_requests = turn.stats.dispatched;
         for (client_id, err) in turn.failed {
             self.state.cleanup_disconnected_client(&client_id);

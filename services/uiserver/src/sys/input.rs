@@ -2,14 +2,14 @@
 
 use super::*;
 
-/// Read after the input worker's level-triggered epoll wake. All fds are
-/// nonblocking: another consumer or a stale edge just yields an empty batch.
-pub(crate) fn read_ready_input(fds: &[OwnedFd], events: &mut [InputEvent]) -> Result<usize, i32> {
-    if fds.is_empty() || events.is_empty() {
+/// Read only the descriptor selected by the worker's level-triggered epoll.
+/// Another consumer or a stale edge yields an empty nonblocking batch.
+pub(crate) fn read_ready_input(fd: &OwnedFd, events: &mut [InputEvent]) -> Result<usize, i32> {
+    if events.is_empty() {
         return Ok(0);
     }
+    let fd = fd.as_raw_fd();
     if running_on_rustos() {
-        let fd = fds[0].as_raw_fd();
         let bytes = match read(
             fd,
             events.as_mut_ptr().cast::<c_void>(),
@@ -28,41 +28,54 @@ pub(crate) fn read_ready_input(fds: &[OwnedFd], events: &mut [InputEvent]) -> Re
         return Ok(bytes / size_of::<InputEvent>());
     }
 
-    let mut raw_events = [LinuxInputEvent::default(); MAX_EVDEV_EVENTS_PER_READ];
-    let mut written = 0usize;
-    let mut state = input_translation_state().lock().unwrap();
-    for fd in fds {
-        if written >= events.len() {
-            break;
-        }
+    read_linux_evdev(fd, events, &mut input_translation_state().lock().unwrap())
+}
 
-        let bytes = match read(
-            fd.as_raw_fd(),
-            raw_events.as_mut_ptr().cast::<c_void>(),
-            std::mem::size_of_val(&raw_events),
-        ) {
-            Ok(bytes) => bytes,
-            Err(EAGAIN) => continue,
-            Err(err) => return Err(err),
-        };
-        if bytes == 0 {
-            continue;
-        }
-        if bytes % size_of::<LinuxInputEvent>() != 0 {
-            return Err(5);
-        }
-        let count = bytes / size_of::<LinuxInputEvent>();
-        for raw in &raw_events[..count] {
-            if written >= events.len() {
-                break;
-            }
-            if let Some(event) = translate_linux_input_event(&mut state, *raw) {
-                events[written] = event;
-                written += 1;
-            }
+fn read_linux_evdev(fd: i32, events: &mut [InputEvent], state: &mut InputTranslationState) -> Result<usize, i32> {
+    let mut raw_events = [LinuxInputEvent::default(); MAX_EVDEV_EVENTS_PER_READ];
+    // Translation emits no more than one event per record. Never consume
+    // records that do not fit the output: a dropped tail can include releases.
+    let count = events.len().min(raw_events.len());
+    let bytes = match read(
+        fd, raw_events.as_mut_ptr().cast::<c_void>(), std::mem::size_of_val(&raw_events[..count]),
+    ) {
+        Ok(bytes) => bytes,
+        Err(EAGAIN) => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    if bytes % size_of::<LinuxInputEvent>() != 0 {
+        return Err(libc::EIO);
+    }
+    let mut written = 0;
+    for &raw in &raw_events[..bytes / size_of::<LinuxInputEvent>()] {
+        if let Some(event) = translate_linux_input_event(state, raw) {
+            events[written] = event;
+            written += 1;
         }
     }
     Ok(written)
+}
+
+#[cfg(test)]
+#[test]
+fn evdev_batch_boundary_preserves_following_release_record() {
+    use std::io::Write;
+    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    for value in [1_i32, 0] {
+        let mut bytes = [0_u8; size_of::<LinuxInputEvent>()];
+        bytes[16..18].copy_from_slice(&EV_KEY.to_ne_bytes());
+        bytes[18..20].copy_from_slice(&BTN_LEFT.to_ne_bytes());
+        bytes[20..24].copy_from_slice(&value.to_ne_bytes());
+        writer.write_all(&bytes).unwrap();
+    }
+    // Keep both records in the socket across the first one-record read.
+    drop(writer);
+    let mut state = InputTranslationState::default();
+    let mut event = [InputEvent::default()];
+    assert_eq!(read_linux_evdev(reader.as_raw_fd(), &mut event, &mut state), Ok(1));
+    assert_eq!(event[0].action, INPUT_ACTION_PRESSED);
+    assert_eq!(read_linux_evdev(reader.as_raw_fd(), &mut event, &mut state), Ok(1));
+    assert_eq!(event[0].action, INPUT_ACTION_RELEASED);
 }
 
 pub(super) fn translate_linux_input_event(

@@ -278,8 +278,14 @@ impl EpollRegistry {
         token: u64,
         key: EpollInterestKey,
         generation: u64,
+        snapshot_generation: u64,
     ) -> Result<bool, EpollError> {
         let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
+        // MOD rebinds the same interest identity. A report scanned before
+        // that mutation cannot disable or watermark the replacement.
+        if epoll.generation != snapshot_generation {
+            return Ok(false);
+        }
         let Some(interest) = epoll.interests.get(&key) else {
             return Ok(false);
         };
@@ -376,8 +382,9 @@ pub fn epoll_claim(
     token: u64,
     key: EpollInterestKey,
     generation: u64,
+    snapshot_generation: u64,
 ) -> Result<bool, EpollError> {
-    EPOLL_REGISTRY.lock().claim(token, key, generation)
+    EPOLL_REGISTRY.lock().claim(token, key, generation, snapshot_generation)
 }
 
 pub fn epoll_retire(token: u64) -> Option<u64> {
@@ -602,7 +609,7 @@ mod tests {
         assert_eq!(reg.ctl(30, linux_abi::EPOLL_CTL_ADD, initial), Ok(2));
 
         // Duplicate ADD with a newer provider epoch must still fail with Exists.
-        let dup_new_epoch = record(5, 2, 77, 2, linux_abi::EPOLLIN, 222);
+        let dup_new_epoch = record(5, 2, 77, 2, linux_abi::EPOLLIN | linux_abi::EPOLLET, 222);
         assert_eq!(
             reg.ctl(30, linux_abi::EPOLL_CTL_ADD, dup_new_epoch),
             Err(EpollError::Exists)
@@ -610,8 +617,11 @@ mod tests {
 
         // Claim an edge at generation 4, then MOD with new epoch 2: must update
         // epoch in place and clear edge report state without duplicating.
-        assert_eq!(reg.claim(30, initial.key, 4), Ok(true));
+        assert_eq!(reg.claim(30, initial.key, 4, 2), Ok(true));
+        assert_eq!(reg.claim(30, initial.key, u64::MAX, 2), Ok(true));
+        assert_eq!(reg.claim(30, initial.key, u64::MAX, 2), Ok(false));
         assert_eq!(reg.ctl(30, linux_abi::EPOLL_CTL_MOD, dup_new_epoch), Ok(3));
+        assert_eq!(reg.claim(30, initial.key, u64::MAX, 2), Ok(false));
         let (gen_after, entries) = reg.snapshot(30, 8).unwrap();
         assert_eq!(gen_after, 3);
         assert_eq!(entries.len(), 1);
@@ -691,20 +701,20 @@ mod tests {
         );
 
         // Edge-triggered: generation 5 wins once; stale or equal gen fails; newer gen wins.
-        assert_eq!(reg.claim(50, et.key, 5), Ok(true));
-        assert_eq!(reg.claim(50, et.key, 5), Ok(false));
-        assert_eq!(reg.claim(50, et.key, 4), Ok(false));
-        assert_eq!(reg.claim(50, et.key, 6), Ok(true));
+        assert_eq!(reg.claim(50, et.key, 5, 5), Ok(true));
+        assert_eq!(reg.claim(50, et.key, 5, 5), Ok(false));
+        assert_eq!(reg.claim(50, et.key, 4, 5), Ok(false));
+        assert_eq!(reg.claim(50, et.key, 6, 5), Ok(true));
 
         // One-shot: wins once then stays disabled even for newer generations until MOD.
-        assert_eq!(reg.claim(50, oneshot.key, 1), Ok(true));
-        assert_eq!(reg.claim(50, oneshot.key, 2), Ok(false));
-        assert!(reg.ctl(50, linux_abi::EPOLL_CTL_MOD, oneshot).is_ok());
-        assert_eq!(reg.claim(50, oneshot.key, 1), Ok(true));
+        assert_eq!(reg.claim(50, oneshot.key, 1, 5), Ok(true));
+        assert_eq!(reg.claim(50, oneshot.key, 2, 5), Ok(false));
+        assert_eq!(reg.ctl(50, linux_abi::EPOLL_CTL_MOD, oneshot), Ok(6));
+        assert_eq!(reg.claim(50, oneshot.key, 1, 6), Ok(true));
 
         // Level-triggered: always returns true.
-        assert_eq!(reg.claim(50, level.key, 1), Ok(true));
-        assert_eq!(reg.claim(50, level.key, 1), Ok(true));
+        assert_eq!(reg.claim(50, level.key, 1, 6), Ok(true));
+        assert_eq!(reg.claim(50, level.key, 1, 6), Ok(true));
     }
 
     #[test]
@@ -716,7 +726,7 @@ mod tests {
 
         assert_eq!(reg.retire(60), Some(3));
         assert_eq!(reg.snapshot(60, 8), Err(EpollError::NotFound));
-        assert_eq!(reg.claim(60, rec.key, 1), Err(EpollError::NotFound));
+        assert_eq!(reg.claim(60, rec.key, 1, 2), Err(EpollError::NotFound));
         // Reverse index bucket was cleaned up, so purging yields no wakes and
         // never panics on a dangling epoll token.
         assert_eq!(reg.purge_object(2, 555), alloc::vec![]);

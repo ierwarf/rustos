@@ -1,11 +1,11 @@
 use super::{
-    can_retain_undamaged_buffer, checked_wayland_pixel_count, claim_wayland_rearm,
+    can_retain_undamaged_buffer, checked_wayland_pixel_count,
     copy_wayland_bgra_row, transient_wayland_readiness_error, valid_wayland_pool_resize,
     validate_wayland_buffer_layout, wayland_nonnegative_i32, WaylandWindowSnapshot,
     MAX_WAYLAND_BUFFER_DIMENSION, MAX_WAYLAND_SHM_POOL_BYTES,
 };
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 #[test]
 fn new_wayland_window_continues_the_console_cascade() {
@@ -25,11 +25,14 @@ fn new_wayland_window_continues_the_console_cascade() {
 
 #[test]
 fn wayland_readiness_requires_one_dispatch_before_rearm() {
-    let needs_rearm = AtomicBool::new(true);
-    assert!(claim_wayland_rearm(&needs_rearm));
-    assert!(!claim_wayland_rearm(&needs_rearm));
-    needs_rearm.store(true, Ordering::Release);
-    assert!(claim_wayland_rearm(&needs_rearm));
+    let edge = crate::ui_wake::WaylandReadinessEdge::new();
+    assert!(edge.claim().is_none());
+    edge.publish();
+    assert!(edge.pending());
+    edge.claim().unwrap().acknowledge(|| ());
+    assert!(edge.claim().is_none());
+    edge.publish();
+    edge.claim().unwrap().acknowledge(|| ());
 }
 
 #[test]
@@ -2718,13 +2721,12 @@ fn check_retained_wire_damage(buffer_scale: usize) {
         let surf = state.surfaces[0].shared.lock().unwrap();
         assert_eq!(
             surf.last_damage,
-            Rect {
-                x: 6,
-                y: 4,
-                width: 4,
-                height: 2,
+            if buffer_scale == 2 {
+                Rect { x: 6, y: 4, width: 4, height: 2 }
+            } else {
+                Rect { x: 5, y: 3, width: 6, height: 4 }
             },
-            "wl_surface.damage must scale logical coords by buffer_scale=2"
+            "logical damage covers the native pixels or the filtered footprint"
         );
         assert_eq!(surf.original_pixels.as_ptr(), original_ptr);
         assert_eq!(surf.pixels.as_ptr(), physical_ptr);
@@ -2744,8 +2746,12 @@ fn check_retained_wire_damage(buffer_scale: usize) {
     wait_for_snapshot(&mut state);
 
     let surf = state.surfaces[0].shared.lock().unwrap();
-    let repeat = 2 / buffer_scale;
-    assert_eq!(surf.last_damage, Rect { x: repeat, y: repeat, width: 10 - repeat, height: 6 - repeat });
+    let union = if buffer_scale == 2 {
+        Rect { x: 1, y: 1, width: 9, height: 5 }
+    } else {
+        Rect { x: 1, y: 1, width: 10, height: 6 }
+    };
+    assert_eq!(surf.last_damage, union);
     assert_eq!(surf.original_pixels[buf_w + 1], 0xff11_aa33);
     assert_eq!(surf.original_pixels[0], 0x1111_1111);
     let mapped = super::viewport::map_buffer_for_output(
@@ -3235,7 +3241,6 @@ mod budgeted_dispatch {
     };
     use crate::wayland::{dispatch_budgeted_turn, BudgetedTurn, WaylandClientState, WaylandState};
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use wayland_server::backend::ClientId;
 
@@ -3244,7 +3249,7 @@ mod budgeted_dispatch {
         state: WaylandState,
         clients: DispatchScheduler<ClientId>,
         wake: crate::input_loop::UiWakeSender,
-        wake_generation: Arc<AtomicU64>,
+        wake_generation: Arc<crate::ui_wake::UiWakeEpoch>,
         peers: Vec<UnixStream>,
         /// `done` callback ids observed per client, in arrival order.
         done: Vec<Vec<u32>>,
@@ -3323,6 +3328,44 @@ mod budgeted_dispatch {
     }
 
     #[test]
+    fn blocked_output_retries_on_writable_without_an_inbound_request() {
+        use std::io::{Read, Write};
+        let mut display = test_display();
+        let mut state = WaylandState::new(1024, 768);
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut fill = server.try_clone().unwrap();
+        let client = display.handle().insert_client(server, Arc::new(WaylandClientState::default())).unwrap();
+        let mut junk = 0;
+        loop {
+            match fill.write(&[0xaf; 4096]) {
+                Ok(n) if n > 0 => junk += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                result => panic!("failed to saturate socket: {result:?}"),
+            }
+        }
+        peer.write_all(&wire::message(1, 0, &wire::u32s(&[2]))).unwrap();
+        assert_eq!(display.dispatch_clients(&mut state).unwrap(), 1);
+        display.flush_clients().unwrap();
+        assert!(display.backend().ready_clients(1).unwrap().is_empty());
+
+        // No inbound request after the peer drains the full socket: OUT
+        // must drive the release/reply and must not be dispatched for reads.
+        let mut drained = vec![0; junk];
+        peer.read_exact(&mut drained).unwrap();
+        assert!(drained.iter().all(|&byte| byte == 0xaf));
+        assert!(display.backend().ready_clients(1).unwrap().is_empty());
+        let events = wire::events(&mut peer);
+        assert!(events.iter().any(|(id, op, _)| (*id, *op) == (2, 0)));
+        // There is now neither IN nor OUT interest ready. A duplicate wake
+        // query cannot send the callback twice.
+        assert!(display.backend().ready_clients(1).unwrap().is_empty());
+        assert!(wire::events(&mut peer).is_empty());
+        drop(client);
+    }
+
+    #[test]
     fn a_flood_is_bounded_per_turn_and_fully_delivered_in_order() {
         const FLOOD: u32 = 1000;
         let mut harness = Harness::new();
@@ -3391,12 +3434,12 @@ mod budgeted_dispatch {
         let mut wakes_seen = 0;
         for iteration in 0..4 {
             input_handled_at.push((iteration, harness.done[chatty].len()));
-            let before = harness.wake_generation.load(Ordering::Acquire);
+            let before = harness.wake_generation.snapshot();
             let turn = harness.turn();
             assert!(turn.stats.dispatched <= MAX_WAYLAND_REQUESTS_PER_TURN);
             if harness.clients.has_requeued() {
                 assert!(
-                    harness.wake_generation.load(Ordering::Acquire) > before,
+                    harness.wake_generation.snapshot() > before,
                     "requeued work must wake the UI loop"
                 );
                 wakes_seen += 1;
@@ -3414,10 +3457,10 @@ mod budgeted_dispatch {
         while harness.clients.has_requeued() {
             harness.turn();
         }
-        let settled = harness.wake_generation.load(Ordering::Acquire);
+        let settled = harness.wake_generation.snapshot();
         let idle = harness.turn();
         assert_eq!(idle.stats.slices, 0, "an idle turn visits nobody");
-        assert_eq!(harness.wake_generation.load(Ordering::Acquire), settled);
+        assert_eq!(harness.wake_generation.snapshot(), settled);
     }
 
     #[test]

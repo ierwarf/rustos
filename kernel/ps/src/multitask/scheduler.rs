@@ -102,6 +102,19 @@ pub(super) use task_weight::{
 #[cfg(test)]
 pub(super) use task_weight::MIN_LOAD_WEIGHT;
 
+/// Lock-free observation used by the periodic clockevent fast continuation check
+/// to confirm an interrupted non-idle kernel continuation belongs to a live,
+/// runnable user-mode task (matching `CurrentReturn::kernel_continuation`).
+pub(in crate::multitask) fn slot_has_runnable_user_kernel_continuation(slot: usize) -> bool {
+    if runqueue::is_idle_slot(slot) {
+        return false;
+    }
+    let owner = runqueue::owner(slot);
+    !owner.state.is_terminal()
+        && owner.runnable
+        && frame_publication::return_view(slot).is_some_and(|view| view.user_mode_task)
+}
+
 #[cfg(rustos_ipc_phase_profile)]
 pub(in crate::multitask) fn diag_scheduling_context_identity(
     slot: usize,

@@ -81,6 +81,13 @@ struct Load {
     running: usize,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Finish {
+    Wanted,
+    Expired,
+    Cancelled,
+}
+
 /// The scheduling and admission core, independent of threads and clocks.
 pub(super) struct FairQueue<K, T> {
     queue: VecDeque<Entry<K, T>>,
@@ -189,9 +196,20 @@ impl<K: Clone + Eq + Hash, T> FairQueue<K, T> {
             .min();
     }
 
-    /// A running job returned. True when its result is still wanted.
-    pub(super) fn finish(&mut self, id: JobId) -> bool {
-        self.release(id).is_some_and(|live| !live.cancelled)
+    /// Completion publication and the expiry sweep share this lock. The
+    /// worker winning the lock after the deadline cannot publish success.
+    fn finish(&mut self, id: JobId, now: Duration) -> Finish {
+        match self.release(id) {
+            None => Finish::Cancelled,
+            Some(live) if live.cancelled => Finish::Cancelled,
+            Some(live) if now.saturating_sub(live.submitted_at) >= SNAPSHOT_JOB_BUDGET => Finish::Expired,
+            Some(_) => Finish::Wanted,
+        }
+    }
+
+    fn has_worker_demand(&self, available: usize) -> bool {
+        self.clients.values().filter(|load| load.jobs != 0 && load.running == 0)
+            .nth(available).is_some()
     }
 
     /// Cancel a job. A queued job vanishes at once; a running one cannot be
@@ -451,46 +469,6 @@ pub(super) fn blit_damage(
     true
 }
 
-/// Patch the physical image of an integer nearest-neighbor upscale in place.
-/// Returns physical damage, or `None` without touching pixels on a mismatch.
-pub(super) fn blit_repeated_damage(
-    dst: &mut Arc<Vec<u32>>,
-    width: usize,
-    height: usize,
-    damage: Rect,
-    rows: &[u32],
-    repeat: usize,
-) -> Option<Rect> {
-    let physical = Rect {
-        x: damage.x.checked_mul(repeat)?,
-        y: damage.y.checked_mul(repeat)?,
-        width: damage.width.checked_mul(repeat)?,
-        height: damage.height.checked_mul(repeat)?,
-    };
-    if repeat < 2
-        || width.checked_mul(height)? != dst.len()
-        || physical.x.checked_add(physical.width)? > width
-        || physical.y.checked_add(physical.height)? > height
-        || damage.width.checked_mul(damage.height)? != rows.len()
-    {
-        return None;
-    }
-    if damage.is_empty() {
-        return Some(physical);
-    }
-    let dst = Arc::make_mut(dst);
-    for (y, row) in rows.chunks_exact(damage.width).enumerate() {
-        let start = (physical.y + y * repeat) * width + physical.x;
-        for (chunk, &pixel) in dst[start..start + physical.width].chunks_exact_mut(repeat).zip(row) {
-            chunk.fill(pixel);
-        }
-        for dy in 1..repeat {
-            dst.copy_within(start..start + physical.width, start + dy * width);
-        }
-    }
-    Some(physical)
-}
-
 pub(super) struct Completion {
     pub(super) id: JobId,
     pub(super) result: io::Result<SnapshotPixels>,
@@ -506,7 +484,7 @@ struct ServiceState {
     queue: FairQueue<ClientId, SnapshotSpec>,
     done: Vec<Completion>,
     workers: usize,
-    idle: usize,
+    running: usize,
     waker: Option<UiWakeSender>,
 }
 
@@ -536,7 +514,7 @@ impl SnapshotService {
                     }),
                     done: Vec::new(),
                     workers: 0,
-                    idle: 0,
+                    running: 0,
                     waker: None,
                 }),
                 work: Condvar::new(),
@@ -554,7 +532,11 @@ impl SnapshotService {
         let mut state = self.shared.lock();
         let now = self.shared.now();
         let id = state.queue.submit(client, spec, bytes, now)?;
-        let spawn = state.idle == 0 && state.workers < SNAPSHOT_MAX_WORKERS;
+        // An idle or starting worker can service one runnable client. In
+        // particular, a just-notified sleeper is not idle capacity for every
+        // subsequent submit in the same burst.
+        let spawn = state.workers < SNAPSHOT_MAX_WORKERS
+            && state.queue.has_worker_demand(state.workers - state.running);
         if spawn {
             // Counted before the spawn so concurrent submits cannot overshoot.
             state.workers += 1;
@@ -620,6 +602,11 @@ impl SnapshotService {
         expired
     }
 
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        let oldest = self.shared.lock().queue.oldest_submitted_at?;
+        self.shared.epoch.checked_add(oldest + SNAPSHOT_JOB_BUDGET)
+    }
+
     /// Completion and expiry readiness share one lock. A cached oldest live
     /// submission makes the common no-completion path independent of job count.
     pub(super) fn needs_service(&self) -> bool {
@@ -635,25 +622,26 @@ fn worker(shared: Arc<Shared>, mut run: impl FnMut(SnapshotSpec) -> io::Result<S
             let mut state = shared.lock();
             loop {
                 if let Some(job) = state.queue.next() {
+                    state.running += 1;
                     break job;
                 }
-                state.idle += 1;
                 state = shared
                     .work
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
-                state.idle -= 1;
             }
         };
         let result = run(spec);
         let mut state = shared.lock();
-        let wanted = state.queue.finish(id);
-        let waker = if wanted {
-            state.done.push(Completion { id, result });
-            state.waker.clone()
-        } else {
-            None
+        state.running -= 1;
+        let result = match state.queue.finish(id, shared.now()) {
+            Finish::Wanted => Some(result),
+            Finish::Expired => Some(Err(io::ErrorKind::TimedOut.into())),
+            Finish::Cancelled => None,
         };
+        let waker = result.map(|result| {
+            state.done.push(Completion { id, result });
+        }).and_then(|()| state.waker.clone());
         let more = state.queue.has_queued();
         drop(state);
         if more {
@@ -680,6 +668,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_completion_cannot_turn_overdue_work_into_success() {
+        let mut queue = FairQueue::new(limits());
+        let on_time = queue.submit(1, (), 1, secs(0)).unwrap();
+        assert_eq!(queue.next(), Some((on_time, ())));
+        assert_eq!(queue.finish(on_time, SNAPSHOT_JOB_BUDGET - Duration::from_nanos(1)), Finish::Wanted);
+
+        let boundary = queue.submit(1, (), 1, secs(0)).unwrap();
+        assert_eq!(queue.next(), Some((boundary, ())));
+        assert_eq!(queue.finish(boundary, SNAPSHOT_JOB_BUDGET), Finish::Expired);
+        assert!(queue.expired(SNAPSHOT_JOB_BUDGET, SNAPSHOT_JOB_BUDGET).is_empty());
+
+        let reaped = queue.submit(1, (), 1, secs(0)).unwrap();
+        assert_eq!(queue.next(), Some((reaped, ())));
+        assert_eq!(queue.expired(SNAPSHOT_JOB_BUDGET, SNAPSHOT_JOB_BUDGET), vec![reaped]);
+        queue.cancel(reaped);
+        assert_eq!(queue.held_bytes(), 1);
+        assert_eq!(queue.finish(reaped, SNAPSHOT_JOB_BUDGET), Finish::Cancelled);
+        assert_eq!(queue.held_bytes(), 0);
+    }
+
+    #[test]
+    fn one_notified_worker_does_not_cover_a_burst_of_distinct_clients() {
+        let mut queue = FairQueue::new(limits());
+        queue.submit(1, (), 1, secs(0)).unwrap();
+        queue.submit(1, (), 1, secs(0)).unwrap();
+        assert!(!queue.has_worker_demand(1));
+        queue.submit(2, (), 1, secs(0)).unwrap();
+        assert!(queue.has_worker_demand(1));
+        queue.next().unwrap();
+        assert!(queue.has_worker_demand(0));
+        assert!(!queue.has_worker_demand(1));
+    }
+
     fn secs(value: u64) -> Duration {
         Duration::from_secs(value)
     }
@@ -695,7 +717,7 @@ mod tests {
         // Client 1 is running, so its second job is skipped and client 2 runs.
         assert_eq!(queue.next().map(|(_, p)| p), Some("b1"));
         assert!(queue.next().is_none(), "a2 waits for a1");
-        assert!(queue.finish(first));
+        assert_eq!(queue.finish(first, Duration::ZERO), Finish::Wanted);
         assert_eq!(queue.next().map(|(_, p)| p), Some("a2"));
     }
 
@@ -736,7 +758,7 @@ mod tests {
         assert_eq!(queue.submit(1, (), 30, secs(0)), Err(Refused::ClientBytes));
         queue.submit(1, (), 10, secs(0)).unwrap();
         assert!(queue.next().is_none(), "client 1 still has a running job");
-        assert!(!queue.finish(id), "the cancelled result is dropped");
+        assert_eq!(queue.finish(id, secs(20)), Finish::Cancelled);
         assert_eq!(queue.held_bytes(), 10);
         assert!(queue.next().is_some());
     }
@@ -791,7 +813,7 @@ mod tests {
                 queue: FairQueue::new(limits_big()),
                 done: Vec::new(),
                 workers: 0,
-                idle: 0,
+                running: 0,
                 waker: None,
             }),
             work: Condvar::new(),

@@ -882,9 +882,19 @@ ordered(body(original, 'borrow'), ['CurrentAllocation::borrow(scope)',
     'CurrentInterval::borrow(scope, slot, allocation.id())', 'Some(Self'],
     'same original physical/MM bank, exact Current UID bank and unique interval')
 ordered(body(original, 'stop'), ['self.check()', 'self.allocation.slot()',
-    'self.allocation.id()', 'self.stopped()', 'terminal_quarantine::begin(',
-    'Producer::waiting_for_original(slot, id)', 'terminal_publication::guarded(producer',
-    'self.check()'], 'original Current retains all units through LAST terminal effect')
+    'self.allocation.id()', 'self.stopped()', 'terminal_quarantine::begin_current(',
+    'CurrentStop::Joined => return true', 'CurrentStop::Refused if self.stopped()',
+    'terminal_publication::guarded(producer', 'self.check()'],
+    'original Current retains all units through LAST terminal effect')
+terminal_producer = (base / 'retirement_cleanup/producer.rs').read_text()
+ordered(body(terminal_producer, 'reserve'), ['cell.state.lock()', 'let exact_current',
+    'record.key.generation == row.generation', 'record.key.nonce == row.producer_nonce',
+    'Handoff::admit(', 'Admission::Joined', 'drop(row)', 'return CurrentStop::Joined'],
+    'Current exit joins the exact first producer under Terminal50')
+ordered(body(terminal_producer, 'drop'), ['cell(self.slot).state.lock()', 'self.exact(&row)',
+    'handoff.rollback(self.effects, self.origin.map(Origin::phase))',
+    'row.deferred = Some(self.reason)', 'drop(row)', 'mark_reap_pending()'],
+    'untouched Current exit rollback retains the same deferred stop')
 ordered(body(current_terminal, 'fault_in'), ['OriginalCurrent::borrow(scope)',
     'current.context().user_mode', 'current.stopped()', 'current.stop(TaskRetireReason::UserFault'],
     'fault classification never dereferences untrusted user RSP')

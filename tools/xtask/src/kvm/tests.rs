@@ -29,7 +29,8 @@ mod tests {
         milestone_frame_checksum, parse_dvm_control_contract_text, parse_manifest_text,
         parse_smoke_options, parse_verified_milestone_frame,
         parse_verified_smp_qualification_event, parse_verified_smp_runtime_event,
-        physical_gpu_profile, prepare_runtime_log, qemu_display_backend,
+        physical_gpu_profile, prepare_runtime_log, dvm_display_backend_flags,
+        dvm_keyboard_device,
         render_ipcbench_probe_contract, render_private_acceptance_contract,
         render_smp_ring3_qualification_contract,
         required_dvm_gpu_ready, runtime_stall_or_crash_observed, rustos_marker_present,
@@ -190,7 +191,7 @@ mod tests {
         assert!(parse(&["--physical-usb", "0000:65:00.3", "--storage-dvm-only"]).is_err());
         assert!(parse(&[]).unwrap().physical_usb_bdf.is_none());
 
-        let mut command = std::process::Command::new("qemu");
+        let mut command = std::process::Command::new("cloud-hypervisor");
         append_physical_usb(&mut command, "0000:65:00.3");
         let args = command
             .get_args()
@@ -199,10 +200,8 @@ mod tests {
         assert_eq!(
             args,
             [
-                "-object",
-                "iommufd,id=iommufd-usb",
-                "-device",
-                "vfio-pci,host=0000:65:00.3,iommufd=iommufd-usb",
+                "--device",
+                "path=/sys/bus/pci/devices/0000:65:00.3,iommu=off,id=vfio-usb",
             ]
         );
     }
@@ -812,6 +811,29 @@ mod tests {
     }
 
     #[test]
+    fn compact_ui_ticks_require_complete_consecutive_records_without_mixing_profiles() {
+        let sample = |seq, cursor| format!(
+            "user-debug payload=uiserver: update tick v=2 q={seq} ms=1000 f=60 m=60 c={cursor} \
+             pc={cursor} b=0 n=60 gap=20 age=5 d=0 s=0 e=0 dem=7\\n"
+        );
+        let log = [sample(1, "800,450"), sample(2, "992,450"), sample(3, "992,642")].join("\n");
+        assert!(uiserver_idle_ticks_healthy(&log, 3));
+        assert!(uiserver_profile_meets_fps(&log, 55, 3));
+        assert!(uiserver_profile_input_pipeline_healthy(&log, 3, Some(55)));
+        for broken in [log.replacen("q=2 ", "q=4 ", 1), log.replacen("dem=7", "de", 1)] {
+            assert!(!uiserver_idle_ticks_healthy(&broken, 3));
+            assert!(!uiserver_profile_meets_fps(&broken, 55, 3));
+            assert!(!uiserver_profile_input_pipeline_healthy(&broken, 3, Some(55)));
+        }
+        assert!(!uiserver_profile_input_pipeline_healthy(
+            &log.replacen("pc=992,642", "pc=991,642", 1), 3, Some(55),
+        ));
+        assert!(!uiserver_profile_input_pipeline_healthy(
+            &log.replacen("gap=20", "gap=51", 1), 3, Some(55),
+        ));
+    }
+
+    #[test]
     fn ui_input_gate_uses_exact_rolling_rates_without_hiding_a_stall() {
         let log = [
             "uiserver: update tick elapsed_ms=1000 frames=61 cursor_moves=49 cursor=800,555 presented_cursor=800,555 backlog=false input_loop_events=58 input_gap_ms=50 input_last_age_ms=9 input_drops_window=0 input_slow_window=0 input_errors_window=0 background_thread_demotions=10",
@@ -944,94 +966,109 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         );
         assert!(mesa_dri_prime_for_pci_bdf("65:00.0").is_err());
         assert_eq!(
-            qemu_display_backend(
-                GuestDisplay::Headless,
-                Some(Path::new("/dev/dri/renderD129")),
-                false,
-            )
-            .unwrap(),
-            "egl-headless,rendernode=/dev/dri/renderD129"
+            dvm_display_backend_flags(GuestDisplay::Headless, false),
+            Vec::<&str>::new()
         );
         assert_eq!(
-            qemu_display_backend(GuestDisplay::DvmGtk, None, false).unwrap(),
-            "gtk,gl=on,show-tabs=off,zoom-to-fit=off,grab-on-hover=on,show-cursor=off"
+            dvm_display_backend_flags(GuestDisplay::DvmGtk, false),
+            ["--actual-size", "--exit-on-disconnect"]
         );
-        // The interactive session scales the guest to the window and drops
-        // the menu bar so a host screen smaller than 2560x1440 shows it all.
+        // The interactive session scales the guest to the window so a host
+        // screen smaller than 2560x1440 shows it all.
         assert_eq!(
-            qemu_display_backend(GuestDisplay::DvmGtk, None, true).unwrap(),
-            "gtk,gl=on,show-tabs=off,show-menubar=off,zoom-to-fit=on,grab-on-hover=on,show-cursor=off"
+            dvm_display_backend_flags(GuestDisplay::DvmGtk, true),
+            ["--maximize", "--exit-on-disconnect"]
         );
         assert_eq!(
-            qemu_display_backend(GuestDisplay::Physical, None, true).unwrap(),
-            "none"
+            dvm_display_backend_flags(GuestDisplay::Physical, true),
+            Vec::<&str>::new()
         );
-        assert!(qemu_display_backend(GuestDisplay::Headless, None, true).is_err());
         let geometry = DisplayGeometry::from_dimensions(2880, 1800);
-        assert!(
-            dvm_gpu_device(GuestDisplay::DvmGtk, geometry)
-                .unwrap()
-                .starts_with("virtio-gpu-gl-pci,id=")
-        );
-        assert!(
-            dvm_gpu_device(GuestDisplay::Headless, geometry)
-                .unwrap()
-                .contains("hostmem=256M")
-        );
-        assert!(dvm_gpu_device(GuestDisplay::Physical, geometry).is_none());
-        assert_eq!(dvm_machine(), "q35,accel=kvm,i8042=off,sata=off");
+        let gtk_gpu = dvm_gpu_device(
+            GuestDisplay::DvmGtk,
+            geometry,
+            Some(Path::new("/dev/dri/renderD129")),
+            Some(Path::new("/tmp/scan.sock")),
+            Some(Path::new("/tmp/dump.sock")),
+        )
+        .unwrap();
+        assert!(gtk_gpu.starts_with("xres=2880,yres=1800"));
+        assert!(gtk_gpu.contains("rendernode=/dev/dri/renderD129"));
+        assert!(gtk_gpu.contains("socket=/tmp/scan.sock"));
+        assert!(gtk_gpu.contains("screendump_socket=/tmp/dump.sock"));
+        let headless_gpu = dvm_gpu_device(
+            GuestDisplay::Headless,
+            geometry,
+            Some(Path::new("/dev/dri/renderD129")),
+            Some(Path::new("/tmp/scan.sock")),
+            None,
+        )
+        .unwrap();
+        assert!(!headless_gpu.contains(",socket="));
+        assert!(dvm_gpu_device(GuestDisplay::Physical, geometry, None, None, None).is_none());
+        assert_eq!(dvm_machine(), "cloud-hypervisor,kvm,i8042=off,sata=off");
         assert_eq!(
-            dvm_pointer_device(GuestDisplay::DvmGtk),
-            "virtio-tablet-pci,id=dvm-pointer,display=dvm-virtio-gpu,head=0"
+            dvm_keyboard_device(Some(Path::new("/tmp/kbd.sock"))),
+            "kind=keyboard,socket=/tmp/kbd.sock"
         );
         assert_eq!(
-            dvm_pointer_device(GuestDisplay::Physical),
-            "virtio-tablet-pci,id=dvm-pointer"
+            dvm_pointer_device(Some(Path::new("/tmp/tab.sock"))),
+            "kind=tablet,socket=/tmp/tab.sock"
         );
+        assert_eq!(dvm_pointer_device(None), "kind=tablet");
 
-        let mut input = Command::new("qemu-system-x86_64");
-        assert!(append_dvm_virtual_gpu(&mut input, GuestDisplay::DvmGtk, geometry));
-        append_dvm_input_devices(&mut input, GuestDisplay::DvmGtk);
+        let mut input = Command::new("cloud-hypervisor");
+        assert!(append_dvm_virtual_gpu(
+            &mut input,
+            GuestDisplay::DvmGtk,
+            geometry,
+            None,
+            Some(Path::new("/tmp/scan.sock")),
+            None,
+        ));
+        append_dvm_input_devices(
+            &mut input,
+            GuestDisplay::DvmGtk,
+            Some(Path::new("/tmp/kbd.sock")),
+            Some(Path::new("/tmp/tab.sock")),
+        );
         let input_args = input
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        let gpu_position = input_args
-            .iter()
-            .position(|arg| arg.starts_with("virtio-gpu-gl-pci,id=dvm-virtio-gpu"))
-            .unwrap();
+        let gpu_position = input_args.iter().position(|arg| arg == "--gpu").unwrap();
         let keyboard_position = input_args
             .iter()
-            .position(|arg| arg.starts_with("virtio-keyboard-pci,id=dvm-keyboard"))
+            .position(|arg| arg == "kind=keyboard,socket=/tmp/kbd.sock")
             .unwrap();
         let pointer_position = input_args
             .iter()
-            .position(|arg| arg.starts_with("virtio-tablet-pci,id=dvm-pointer"))
+            .position(|arg| arg == "kind=tablet,socket=/tmp/tab.sock")
             .unwrap();
         assert!(gpu_position < keyboard_position);
         assert!(keyboard_position < pointer_position);
-        assert!(input_args[keyboard_position].contains("display=dvm-virtio-gpu,head=0"));
-        assert!(input_args[pointer_position].contains("display=dvm-virtio-gpu,head=0"));
 
-        let mut physical = Command::new("qemu-system-x86_64");
-        append_dvm_network_device(&mut physical, GuestDisplay::Physical);
+        let mut physical = Command::new("cloud-hypervisor");
+        append_dvm_network_device(&mut physical, GuestDisplay::Physical, None);
         let physical_args = physical
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert_eq!(physical_args, ["-net", "none"]);
+        assert!(physical_args.is_empty());
 
-        let mut virtual_display = Command::new("qemu-system-x86_64");
-        append_dvm_network_device(&mut virtual_display, GuestDisplay::Headless);
+        let mut virtual_display = Command::new("cloud-hypervisor");
+        append_dvm_network_device(
+            &mut virtual_display,
+            GuestDisplay::Headless,
+            Some(Path::new("/tmp/passt.sock")),
+        );
         let virtual_args = virtual_display
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert!(virtual_args.iter().any(|arg| arg == "user,id=dvm-net"));
-        assert!(
-            virtual_args
-                .iter()
-                .any(|arg| arg.starts_with("virtio-net-pci,netdev=dvm-net"))
+        assert_eq!(
+            virtual_args,
+            ["--net", "vhost_user=on,socket=/tmp/passt.sock,mac=52:54:00:12:34:56"]
         );
     }
 
@@ -1040,37 +1077,46 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         assert_eq!(DVM_DISPLAY_REGION_BYTES, 512 * 1024 * 1024);
         let path = std::path::Path::new("/dev/shm/rustos-kvm-test-pixels");
 
-        let mut producer = Command::new("qemu-system-x86_64");
+        let mut producer = Command::new("cloud-hypervisor");
         append_dvm_display_pixels(&mut producer, path, false, 2048);
         let producer_args = producer
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert!(producer_args.iter().any(|arg| {
-            arg.contains("memory-backend-file,id=dvm-display-pixels")
-                && arg.contains("size=536870912")
-                && arg.contains("share=on")
-                && arg.contains("prealloc=on")
-                && !arg.contains("readonly=on")
-        }));
+        assert_eq!(
+            producer_args,
+            [
+                "--pmem",
+                &format!(
+                    "file={},size=536870912,readonly=off,addr={}",
+                    path.display(),
+                    super::dvm_pmem_base_for(2048)
+                ),
+            ]
+        );
 
-        let mut consumer = Command::new("qemu-system-x86_64");
+        let mut consumer = Command::new("cloud-hypervisor");
         append_dvm_display_pixels(&mut consumer, path, true, 2048);
         let consumer_args = consumer
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert!(consumer_args.iter().any(|arg| {
-            arg.contains("memory-backend-file,id=dvm-display-pixels")
-                && arg.contains("size=536870912")
-                && arg.contains("readonly=on,rom=on")
-                && !arg.contains("prealloc=on")
-        }));
+        assert_eq!(
+            consumer_args,
+            [
+                "--pmem",
+                &format!(
+                    "file={},size=536870912,readonly=on,addr={}",
+                    path.display(),
+                    super::dvm_pmem_base_for(2048)
+                ),
+            ]
+        );
     }
 
     #[test]
     fn app_buffer_aperture_is_separate_writable_and_preallocated_once() {
-        // 2 GiB keeps RAM below 4 GiB, so the windows stay at the historical 4 GiB.
+        // 2 GiB keeps RAM below Cloud Hypervisor's 3 GiB PCI gap, so windows start at 4 GiB.
         assert_eq!(super::dvm_pmem_base_for(2048), 0x1_0000_0000);
         assert_eq!(
             super::dvm_pmem_base_for(2048) + super::DVM_DISPLAY_REGION_BYTES,
@@ -1078,29 +1124,32 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         );
         let path = Path::new("/dev/shm/rustos-kvm-app-buffers");
         for prealloc in [true, false] {
-            let mut command = Command::new("qemu-system-x86_64");
+            let mut command = Command::new("cloud-hypervisor");
             super::append_dvm_app_buffer_aperture(&mut command, path, prealloc, 2048);
             let args = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-            let backend = args.iter().find(|arg| arg.starts_with("memory-backend-file,id=dvm-app-buffers,")).unwrap();
-            assert!(backend.contains("share=on"));
-            assert!(!backend.contains("readonly=on"));
-            assert_eq!(backend.contains("prealloc=on"), prealloc);
-            assert!(args.iter().any(|arg| arg.contains("memaddr=4831838208")));
+            assert_eq!(
+                args,
+                [
+                    "--pmem",
+                    &format!("file={},size=536870912,readonly=off,addr=4831838208", path.display()),
+                ]
+            );
         }
     }
 
     #[test]
     fn pmem_windows_follow_the_end_of_guest_ram() {
         const GIB: u64 = 1 << 30;
-        // Below 2816 MiB q35 keeps all RAM under 4 GiB.
+        // Below 3072 MiB Cloud Hypervisor keeps all RAM under 3 GiB.
         assert_eq!(super::dvm_pmem_base_for(2688), 4 * GIB);
-        // From 2816 MiB RAM above 2 GiB moves above 4 GiB and the windows follow it.
-        assert_eq!(super::dvm_pmem_base_for(3072), 5 * GIB);
-        assert_eq!(super::dvm_pmem_base_for(6144), 8 * GIB);
-        let mut command = Command::new("qemu-system-x86_64");
+        // At/above 3072 MiB Cloud Hypervisor spills past its 3 GiB PCI gap above 4 GiB.
+        assert_eq!(super::dvm_pmem_base_for(3072), 4 * GIB);
+        assert_eq!(super::dvm_pmem_base_for(4096), 5 * GIB);
+        assert_eq!(super::dvm_pmem_base_for(6144), 7 * GIB);
+        let mut command = Command::new("cloud-hypervisor");
         super::append_dvm_display_pixels(&mut command, Path::new("/dev/shm/x"), false, 6144);
         let args = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert!(args.iter().any(|arg| arg.contains(&format!("memaddr={}", 8 * GIB))));
+        assert!(args.iter().any(|arg| arg.contains(&format!("addr={}", 7 * GIB))));
     }
 
     #[test]
@@ -1227,7 +1276,7 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
             Some(profile)
         );
         assert_eq!(physical_gpu_profile("0x8086", "0x0000"), None);
-        let mut command = Command::new("qemu-system-x86_64");
+        let mut command = Command::new("cloud-hypervisor");
         append_physical_gpu(
             &mut command,
             profile,
@@ -1239,20 +1288,13 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
-        assert!(args.iter().any(|arg| arg == "iommufd,id=iommufd0"));
-        assert!(
-            args.iter()
-                .any(|arg| arg == "file=/tmp/rustos-amdgpu-vfct.bin")
+        assert_eq!(
+            args,
+            [
+                "--device",
+                "path=/sys/bus/pci/devices/0000:65:00.0,iommu=off,id=vfio-gpu",
+            ]
         );
-        assert!(args.iter().any(|arg| {
-            arg == "vfio-pci,host=0000:65:00.0,iommufd=iommufd0,addr=08.0,rombar=0"
-        }));
-        assert!(!args.iter().any(|arg| arg.contains("x-no-mmap")));
-        assert!(
-            args.iter()
-                .any(|arg| arg == "enable=iommufd_backend_map_file_dma")
-        );
-        assert!(args.iter().any(|arg| arg == "enable=vfio_region_dmabuf"));
     }
 
     #[test]

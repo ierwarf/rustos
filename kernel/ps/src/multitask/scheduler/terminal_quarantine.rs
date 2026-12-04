@@ -5,7 +5,7 @@
 //! Failure: untouched refusal rolls back, executor wait retains the original stop request.
 //! Forbidden: copied slot authority, root retirement, reason replacement or fresh execution grant.
 //! Evidence: actual root-born owner witnesses; native external completion is not hardware ACK.
-use super::{TaskRetireReason, retirement_cleanup::producer::Producer, runqueue, stack_resources};
+use super::{TaskRetireReason, retirement_cleanup::producer::{CurrentStop, Producer}, runqueue, stack_resources};
 use crate::multitask::current_identity as identity;
 
 pub(super) fn claim(slot: usize, id: Option<u64>) -> Option<Producer> {
@@ -33,6 +33,20 @@ pub(super) fn begin(
         return None;
     }
     Some(owner)
+}
+
+/// The exact local Current may join a competing producer even before the
+/// run owner becomes terminal. It never waits with IRQs masked for that CPU.
+pub(super) fn begin_current(slot: usize, id: u64, reason: TaskRetireReason) -> CurrentStop {
+    if let Some(owner) = claim(slot, Some(id)) {
+        return CurrentStop::Owner(owner);
+    }
+    match Producer::begin_current(slot, id, reason) {
+        CurrentStop::Owner(owner) if !stack_resources::terminal_binding_matches(slot, Some(id)) => {
+            if owner.wait_for_executor() { CurrentStop::Joined } else { CurrentStop::Refused }
+        }
+        admitted => admitted,
+    }
 }
 
 pub(super) fn request(slot: usize, id: u64, reason: TaskRetireReason) {

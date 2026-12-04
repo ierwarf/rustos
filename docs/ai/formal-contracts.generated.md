@@ -2,12 +2,12 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `d1dff27a64557e2e908b2179282fb90ff2200109a4786405fbd37b5dc94795ce`
+- Registry SHA-256: `2becf2167cb6a55d68ce84183ad05eb21912d3decd157ac22c463a6de75c245f`
 - Models: `161`
 - Whole flows: `84`
-- Transitions: `1032`
+- Transitions: `1033`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1588`
+- Exact source witnesses: `1589`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`
@@ -85,7 +85,7 @@
 | `scheduler-lifecycle` | `critical` | kernel-compat, kernel-hal, kernel-ps | scheduler-terminal-claim/SchedulerTerminalClaim, scheduler-wakeup/SchedulerWakeup, task-retirement-cleanup-owner/TaskRetirementCleanupOwner | 22 | 22 | cleanup-acked |
 | `scheduler-owner-word` | `critical` | kernel-ps | scheduler-owner-word/SchedulerOwnerWord | 7 | 7 | dormant, withdrawn |
 | `scheduler-resident-cell` | `critical` | kernel-ps | scheduler-resident-cell/SchedulerResidentCell | 6 | 6 | evicted, released, resumed |
-| `scheduler-terminal-producer` | `critical` | kernel-ps | scheduler-terminal-producer/SchedulerTerminalProducer | 7 | 7 | published |
+| `scheduler-terminal-producer` | `critical` | kernel-ps | scheduler-terminal-producer/SchedulerTerminalProducer | 8 | 8 | published |
 | `service-bootstrap` | `critical` | initd, kernel-compat, rootd | service-bootstrap-lifecycle/ServiceBootstrapLifecycle | 11 | 11 | denied, entry-rejected, ready |
 | `service-call-authority` | `critical` | kernel-compat, kernel-ipc-runtime | service-call-authority/ServiceCallAuthority | 6 | 6 | admitted, cleared, denied, stale |
 | `service-heap-lifecycle` | `critical` | rootd, svc-runtime, syscalld, xtask-kvm | service-heap-lifecycle/ServiceHeapLifecycle | 12 | 12 | failed |

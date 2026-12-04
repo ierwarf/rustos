@@ -54,7 +54,12 @@ pub(crate) fn disarm_inputd_ingestion_waiter(task_id: u64) -> bool {
 /// Wake-only leaf used by MSI-X and transport revoke. No shared bytes are
 /// inspected and no device policy runs in interrupt context.
 pub(crate) fn wake_input_waiters() {
+    // Make the dedicated ingress owner runnable before generic admission
+    // waiters. A generic wake batch cannot delay return of DVM ring credit.
     let inputd_waiter = INPUTD_INGESTION_WAITER.take();
+    if inputd_waiter != 0 {
+        let _ = crate::multitask::wake_task(inputd_waiter);
+    }
     loop {
         let mut batch = [0_u64; 64];
         let count = with_input_waiters(|waiters| {
@@ -74,9 +79,6 @@ pub(crate) fn wake_input_waiters() {
         for task_id in batch.iter().take(count).copied() {
             let _ = crate::multitask::wake_task(task_id);
         }
-    }
-    if inputd_waiter != 0 {
-        let _ = crate::multitask::wake_task(inputd_waiter);
     }
 }
 

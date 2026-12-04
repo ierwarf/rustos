@@ -156,6 +156,7 @@ pub fn request_local_device_wake_edge() {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let cpu = nucleus_core::util::lockdep::current_cpu_index();
         let Some(edge) = DEVICE_WAKE_EDGE.get(cpu) else { return };
+        // ORDERING: Acquire pairs with `arm_next_edge`'s Release store of `QUANTUM_END[cpu]`.
         if edge.load(Ordering::Relaxed) != 0 || QUANTUM_END[cpu].load(Ordering::Acquire) == 0 {
             return;
         }

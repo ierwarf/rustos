@@ -24,7 +24,7 @@ static WAKE_ERRORS: AtomicU32 = AtomicU32::new(0);
 /// Backstop for every park in vfsd: a lost wake costs this much latency, never
 /// progress. Not a polling cadence; a settled system never reaches it.
 // timing(park): bounded futex sleep; a wake ends it at once, so it only bounds a lost wake and is never reached by a settled system
-pub(crate) const PARK_BACKSTOP_NS: i64 = 100_000_000;
+pub(crate) const PARK_BACKSTOP_NS: i64 = 1_000_000_000;
 
 /// Sleeps on `word` while it still equals `expected`, for at most `timeout_ns`
 /// (relative). Spurious wakes, `EAGAIN` and timeouts all return; every caller

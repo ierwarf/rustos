@@ -3333,7 +3333,7 @@ impl HostControlListener {
     pub fn probe_once(&self, timeout: Duration) -> Result<ProbeResult> {
         let deadline = Some(Instant::now().checked_add(timeout).ok_or_else(|| anyhow!("probe deadline overflow"))?);
         let mut connection = self.accept_authenticated(deadline)?;
-        self.probe_connection(&mut connection, deadline)
+        Self::probe_connection(self.expected_dvm_cid, &mut connection, deadline)
     }
 
     /// Relay Linux evdev keyboard and pointer events from one authenticated
@@ -3390,144 +3390,22 @@ impl HostControlListener {
         sink: &mut impl RustosInputSink,
         on_ready: impl FnOnce(&ProbeResult) -> Result<()>,
     ) -> Result<InputRelayResult> {
-        let deadline = setup_timeout.map(|timeout| Instant::now().checked_add(timeout)
-            .ok_or_else(|| anyhow!("input relay setup deadline overflow"))).transpose()?;
+        let deadline = setup_timeout
+            .map(|timeout| {
+                Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(|| anyhow!("input relay setup deadline overflow"))
+            })
+            .transpose()?;
         let mut connection = self.accept_authenticated(deadline)?;
-        let probe = self.probe_connection(&mut connection, deadline)?;
-        // RustOS must have validated the fixed ring and armed its wake vector
-        // before L0 asks the DVM agent to open the input stream. In the KVM
-        // self-test that request arms uinput immediately, so this admission
-        // prevents a boot-time producer from racing an uninstalled consumer.
-        remaining_setup(deadline)?;
-        let receiver_deadline = Instant::now().checked_add(receiver_timeout)
-            .ok_or_else(|| anyhow!("input receiver deadline overflow"))?;
-        sink.wait_for_receiver_ready(deadline.map_or(receiver_deadline, |end| end.min(receiver_deadline)))?;
-        let ready = request(&mut connection, INPUT_STREAM_REQUEST_ID, "input-stream", deadline)?;
-        if !has_exact_fields(
-            &ready,
-            &["id", "op", "status", "format", "keyboard", "pointer"],
-        ) || ready.get("status") != Some(&"ready".to_owned())
-            || ready.get("format") != Some(&"linux-evdev-v3".to_owned())
-            || !valid_evdev_endpoint(ready.get("keyboard"))
-            || !valid_evdev_endpoint(ready.get("pointer"))
-        {
-            bail!("Linux DVM did not acknowledge input stream readiness");
-        }
-
-        let epoch = new_input_epoch()?;
-        // This remains an input relay: it sends no Ethernet payload. In the
-        // current combined-DVM profile, its L0-authenticated start/end markers
-        // also bound the lifetime of RustOS's independent fixed network ring.
-        // A later network-only domain must receive a distinct authenticated
-        // lifecycle signal rather than inheriting this input-DVM epoch.
-        remaining_setup(deadline)?;
-        sink.send_setup_frame(&RustosInputFrame::session_start(epoch)?, deadline)?;
-        if let Err(error) = remaining_setup(deadline) {
-            let _ = sink.send_input_cleanup_frame(&RustosInputFrame::session_end(epoch, 1)?);
-            let _ = sink.finish_input_relay();
-            return Err(error);
-        }
-        // Endpoint setup has a deadline, but a live input device may stay idle
-        // indefinitely. A disconnect is still reported as a relay failure after
-        // L0 emits releases and a session-end marker to prevent stuck input.
-        configure_socket_timeout(&connection, None)?;
-        if let Err(error) = on_ready(&probe) {
-            let _ = sink.send_input_cleanup_frame(&RustosInputFrame::session_end(epoch, 1)?);
-            let _ = sink.finish_input_relay();
-            return Err(error);
-        }
-        let mut next_sequence = 1_u32;
-        let mut forwarded_events = 0_u64;
-        let mut pressed_keys = BTreeSet::new();
-        let mut pointer_buttons = 0_u8;
-        let mut rate = InputRelayRate::new();
-        let relay_result = loop {
-            if next_sequence > INPUT_RELAY_MAX_SEQUENCE {
-                break Err(anyhow!(
-                    "RustOS input relay sequence budget exhausted; reconnect DVM"
-                ));
-            }
-            let message = match read_message(&mut connection).and_then(|raw| parse_message(&raw)) {
-                Ok(message) => message,
-                Err(error) => break Err(error),
-            };
-            let event = match parse_linux_evdev_input_event(
-                &message,
-                INPUT_STREAM_REQUEST_ID,
-                "input-stream",
-            ) {
-                Ok(event) => event,
-                Err(error) => break Err(error),
-            };
-            if let Err(error) = rate.admit(event) {
-                break Err(error);
-            }
-            let frame: Result<RustosInputFrame> = match event {
-                LinuxEvdevInputEvent::Key(event) => {
-                    if event.value == 0 {
-                        pressed_keys.remove(&event.code);
-                    } else if event.value == 1 {
-                        pressed_keys.insert(event.code);
-                    }
-                    RustosInputFrame::linux_evdev_key(epoch, next_sequence, event.code, event.value)
-                        .map_err(Into::into)
-                }
-                LinuxEvdevInputEvent::Pointer(event) => {
-                    pointer_buttons = event.buttons;
-                    RustosInputFrame::linux_evdev_pointer(
-                        epoch,
-                        next_sequence,
-                        event.dx,
-                        event.dy,
-                        event.wheel_vertical,
-                        event.wheel_horizontal,
-                        event.buttons,
-                    )
-                    .map_err(Into::into)
-                }
-                LinuxEvdevInputEvent::PointerPosition(event) => {
-                    pointer_buttons = event.buttons;
-                    RustosInputFrame::linux_evdev_pointer_position(
-                        epoch,
-                        next_sequence,
-                        event.x,
-                        event.y,
-                        event.wheel_vertical,
-                        event.wheel_horizontal,
-                        event.buttons,
-                    )
-                    .map_err(Into::into)
-                }
-            };
-            let frame = match frame.and_then(|frame| {
-                sink.send_input_frame(&frame)?;
-                Ok(frame)
-            }) {
-                Ok(frame) => frame,
-                Err(error) => break Err(error),
-            };
-            let _ = frame;
-            forwarded_events = forwarded_events.saturating_add(1);
-            next_sequence += 1;
-        };
-
-        let cleanup = send_input_cleanup(
+        relay_authenticated_connection(
+            self.expected_dvm_cid,
+            &mut connection,
+            deadline,
+            receiver_timeout,
             sink,
-            epoch,
-            &mut next_sequence,
-            &pressed_keys,
-            pointer_buttons,
+            on_ready,
         )
-        .and_then(|()| sink.finish_input_relay());
-        match (relay_result, cleanup) {
-            (Err(error), Ok(())) => Err(error).context(format!(
-                "RustOS input relay failed after forwarding {forwarded_events} events"
-            )),
-            (Err(error), Err(cleanup_error)) => Err(error).context(format!(
-                "RustOS input relay cleanup failed after forwarding {forwarded_events} events: {cleanup_error:#}"
-            )),
-            (Ok(()), _) => unreachable!("input relay is a continuous stream"),
-        }
     }
 
     fn accept_authenticated(&self, deadline: Option<Instant>) -> Result<std::fs::File> {
@@ -3597,14 +3475,11 @@ impl HostControlListener {
             }
             break connection;
         };
-        let hello = read_setup_message(&connection, deadline)?;
-        validate_hello(&hello, &self.contract)?;
-        authenticate_control_peer(&connection, &hello, &self.control_secret, deadline)?;
-        write_setup_message(&connection, &welcome_message(&self.contract), deadline)?;
+        authenticate_control_connection(&connection, &self.contract, &self.control_secret, deadline)?;
         Ok(connection)
     }
 
-    fn probe_connection(&self, connection: &mut std::fs::File, deadline: Option<Instant>) -> Result<ProbeResult> {
+    fn probe_connection(peer_cid: u32, connection: &mut std::fs::File, deadline: Option<Instant>) -> Result<ProbeResult> {
         let health = request(connection, 1, "health", deadline)?;
         if !has_exact_fields(&health, &["id", "op", "status", "value"])
             || health.get("status") != Some(&"ok".to_owned())
@@ -3650,7 +3525,7 @@ impl HostControlListener {
         let block = request(connection, 5, "block-evidence-v1", deadline)?;
         let block_evidence = parse_block_evidence(&block)?;
         Ok(ProbeResult {
-            peer_cid: self.expected_dvm_cid,
+            peer_cid,
             inventory_count,
             driver_inventory,
             display_evidence,
@@ -3658,6 +3533,150 @@ impl HostControlListener {
         })
     }
 }
+
+fn authenticate_control_connection(
+    connection: &std::fs::File,
+    contract: &ControlContract,
+    secret: &ControlSecret,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let hello = read_setup_message(connection, deadline)?;
+    validate_hello(&hello, contract)?;
+    authenticate_control_peer(connection, &hello, secret, deadline)?;
+    write_setup_message(connection, &welcome_message(contract), deadline)
+}
+
+fn relay_authenticated_connection(
+    expected_cid: u32,
+    connection: &mut std::fs::File,
+    deadline: Option<Instant>,
+    receiver_timeout: Duration,
+    sink: &mut impl RustosInputSink,
+    on_ready: impl FnOnce(&ProbeResult) -> Result<()>,
+) -> Result<InputRelayResult> {
+    let probe = HostControlListener::probe_connection(expected_cid, connection, deadline)?;
+    remaining_setup(deadline)?;
+    let receiver_deadline = Instant::now()
+        .checked_add(receiver_timeout)
+        .ok_or_else(|| anyhow!("input receiver deadline overflow"))?;
+    sink.wait_for_receiver_ready(deadline.map_or(receiver_deadline, |end| end.min(receiver_deadline)))?;
+    let ready = request(connection, INPUT_STREAM_REQUEST_ID, "input-stream", deadline)?;
+    if !has_exact_fields(
+        &ready,
+        &["id", "op", "status", "format", "keyboard", "pointer"],
+    ) || ready.get("status") != Some(&"ready".to_owned())
+        || ready.get("format") != Some(&"linux-evdev-v3".to_owned())
+        || !valid_evdev_endpoint(ready.get("keyboard"))
+        || !valid_evdev_endpoint(ready.get("pointer"))
+    {
+        bail!("Linux DVM did not acknowledge input stream readiness");
+    }
+
+    let epoch = new_input_epoch()?;
+    remaining_setup(deadline)?;
+    sink.send_setup_frame(&RustosInputFrame::session_start(epoch)?, deadline)?;
+    if let Err(error) = remaining_setup(deadline) {
+        let _ = sink.send_input_cleanup_frame(&RustosInputFrame::session_end(epoch, 1)?);
+        let _ = sink.finish_input_relay();
+        return Err(error);
+    }
+    configure_socket_timeout(connection, None)?;
+    if let Err(error) = on_ready(&probe) {
+        let _ = sink.send_input_cleanup_frame(&RustosInputFrame::session_end(epoch, 1)?);
+        let _ = sink.finish_input_relay();
+        return Err(error);
+    }
+    let mut next_sequence = 1_u32;
+    let mut forwarded_events = 0_u64;
+    let mut pressed_keys = BTreeSet::new();
+    let mut pointer_buttons = 0_u8;
+    let mut rate = InputRelayRate::new();
+    let relay_result = loop {
+        if next_sequence > INPUT_RELAY_MAX_SEQUENCE {
+            break Err(anyhow!(
+                "RustOS input relay sequence budget exhausted; reconnect DVM"
+            ));
+        }
+        let message = match read_message(connection).and_then(|raw| parse_message(&raw)) {
+            Ok(message) => message,
+            Err(error) => break Err(error),
+        };
+        let event = match parse_linux_evdev_input_event(
+            &message,
+            INPUT_STREAM_REQUEST_ID,
+            "input-stream",
+        ) {
+            Ok(event) => event,
+            Err(error) => break Err(error),
+        };
+        if let Err(error) = rate.admit(event) {
+            break Err(error);
+        }
+        let frame: Result<RustosInputFrame> = match event {
+            LinuxEvdevInputEvent::Key(event) => {
+                if event.value == 0 {
+                    pressed_keys.remove(&event.code);
+                } else if event.value == 1 {
+                    pressed_keys.insert(event.code);
+                }
+                RustosInputFrame::linux_evdev_key(epoch, next_sequence, event.code, event.value)
+                    .map_err(Into::into)
+            }
+            LinuxEvdevInputEvent::Pointer(event) => {
+                pointer_buttons = event.buttons;
+                RustosInputFrame::linux_evdev_pointer(
+                    epoch,
+                    next_sequence,
+                    event.dx,
+                    event.dy,
+                    event.wheel_vertical,
+                    event.wheel_horizontal,
+                    event.buttons,
+                )
+                .map_err(Into::into)
+            }
+            LinuxEvdevInputEvent::PointerPosition(event) => {
+                pointer_buttons = event.buttons;
+                RustosInputFrame::linux_evdev_pointer_position(
+                    epoch,
+                    next_sequence,
+                    event.x,
+                    event.y,
+                    event.wheel_vertical,
+                    event.wheel_horizontal,
+                    event.buttons,
+                )
+                .map_err(Into::into)
+            }
+        };
+        if let Err(error) = frame.and_then(|frame| sink.send_input_frame(&frame)) {
+            break Err(error);
+        }
+        forwarded_events = forwarded_events.saturating_add(1);
+        next_sequence += 1;
+    };
+
+    let cleanup = send_input_cleanup(
+        sink,
+        epoch,
+        &mut next_sequence,
+        &pressed_keys,
+        pointer_buttons,
+    )
+    .and_then(|()| sink.finish_input_relay());
+    match (relay_result, cleanup) {
+        (Err(error), Ok(())) => Err(error).context(format!(
+            "RustOS input relay failed after forwarding {forwarded_events} events"
+        )),
+        (Err(error), Err(cleanup_error)) => Err(error).context(format!(
+            "RustOS input relay cleanup failed after forwarding {forwarded_events} events: {cleanup_error:#}"
+        )),
+        (Ok(()), _) => unreachable!("input relay is a continuous stream"),
+    }
+}
+
+mod cloud_hypervisor_control;
+pub use cloud_hypervisor_control::CloudHypervisorControlListener;
 
 fn parse_block_evidence(fields: &BTreeMap<String, String>) -> Result<Option<DvmBlockEvidence>> {
     const REQUIRED: [&str; 14] = [

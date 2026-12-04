@@ -147,7 +147,7 @@ reason = "Actual selected transaction borrows original masked turn, exact pinned
 # Original return loan is borrowed from the unique masked turn/physical bank.
 [[required_sequences]]
 path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
-tokens = ["fn original_current(", "!= OPEN", "!self.preemption.as_ref()?.is_masked()", "CURRENT_TASK_SLOTS[self.cpu].load(Ordering::Acquire) != self.from", "cpu_leases::owns_current(self.cpu, self.from)", "Some((self.cpu, self.from))"]
+tokens = ["fn original_current(", "!self.cell.phase.is_open()", "!self.preemption.as_ref()?.is_masked()", "CURRENT_TASK_SLOTS[self.cpu].load(Ordering::Acquire) != self.from", "cpu_leases::owns_current(self.cpu, self.from)", "Some((self.cpu, self.from))"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/stack_resources.rs"
 tokens = ["fn current_return_binding(", "cpu_leases::owns_current(cpu, slot)", "try_resource(slot)?", "resources.start?.id", "resources.context?", "view.user_mode_task != context.user_mode", "cell.pins.load(Ordering::Acquire) == 0", "resources.reservation.is_some()", "resources.frame_writing", "resources.binding != Some((id, Geometry::from_view(view)))", "Some(id)"]
@@ -220,7 +220,7 @@ reason = "activation owns exact Cohort and CPU scope, not a renamed directory or
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current_identity/cohort.rs"
-tokens = ["fn begin_kind(", "activation,", "with_writer(slot", "activation && !writer.lifecycle.suspended", "execution::pin_binding(slot", "task_table::get(slot).cohort_member.store", "fn begin_activation", "Self::begin_kind(members, true)", "fn unsuspend(", "writer.bound_task_id != Some(id)", "writer.lifecycle.retired", "return true", "writer.lifecycle.suspended = false"]
+tokens = ["fn begin_kind(", "activation,", "with_writer(slot", "activation && !writer.lifecycle.suspended", "execution::pin_binding(slot", "cohort_word::seal(&task_table::get(slot).cohort_member", "fn begin_activation", "Self::begin_kind(members, true)", "fn unsuspend(", "writer.bound_task_id != Some(id)", "writer.lifecycle.retired", "return true", "writer.lifecycle.suspended = false"]
 
 # Kernel creation is producer-qualified, not an unqualified facade or directory rename.
 [[forbidden_patterns]]
@@ -255,12 +255,16 @@ regex = '(scheduler_mut|scheduler_ref|Scheduler::|scheduler: Scheduler|TrackedSp
 reason = "bootstrap owns one-shot phases; never a renamed global runtime serializer"
 
 [[required_sequences]]
-path = "kernel/ps/src/multitask/scheduler/bootstrap.rs"
-tokens = ["fn claim(", "generations.is_empty()", "compare_exchange(VACANT, BUILDING", "fn entry(", "cell.generation.load(Ordering::Relaxed) != generation", "compare_exchange(PUBLISHED, ENTERING", "fn cpu(&self, cpu: usize, id: u64)", "cpu >= self.cell.count.load(Ordering::Relaxed)", "compare_exchange(0, RESERVED", "fn seal(", "!= PUBLISHED", "compare_exchange(BUILDING, READY", "fn publish_current(", "self.assert_effects()", "RunOwnerState::Running", "begin_publication(owner.generation)", "publish_cpu_current_task(self)", "self.complete_publication()", "fn begin_publication(", "compare_exchange(EFFECTS, PUBLISHING", "fn complete_publication(", "compare_exchange(PUBLISHING, PUBLISHED"]
+path = "kernel/ps/src/multitask/scheduler/bootstrap/image_phase.rs"
+tokens = ["fn admit_image(", "generations.is_empty()", "compare_exchange(VACANT, BUILDING", "fn admit_entry(", "cell.generation.load(Ordering::Relaxed) != generation", "compare_exchange(PUBLISHED, ENTERING", "fn reserve_cpu(", "cpu >= self.count.load(Ordering::Relaxed)", "compare_exchange(FREE, RESERVED", "fn begin_publication(", "compare_exchange(EFFECTS, PUBLISHING", "fn complete_publication(", "compare_exchange(PUBLISHING, PUBLISHED", "fn seal(", "!= PUBLISHED", "compare_exchange(BUILDING, READY"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/bootstrap.rs"
-tokens = ["fn begin()", "DispatchPreemption::enter()", "preemption.mask_irqs()", "assert_initial_image_absent()", "IMAGE", ".claim(&generations[..count])", "fn reset_root(", "image.begin_effects()", "initial_tasks::initialize_owners(&image, pit)", "initial_tasks::root(&image", "fn initialize_ap(", "image.begin_effects()", "initial_tasks::idle(&image", "fn prepare_and_publish", "let hardware = self.key.hardware()", "with_bootstrap_turn", "initial_tasks::validate_root_frame(turn)", "InitialArchitecture::capture(&hardware, turn)", ".install()", "let ready = self", ".key", ".seal()", "publish_scheduler_initialized(&ready)", "CpuLifecycleState::SchedulerReady", "fn enter_secondary()", "IMAGE", ".entry(index, snapshot.generation)", "entry.assert_entering()", "with_bootstrap_turn", "init_current_cpu()", "entry.complete()"]
+tokens = ["fn claim(", "self.admit_image(generations)", "fn entry(", "self.admit_entry(cpu, generation)", "fn cpu(&self, cpu: usize, id: u64)", "self.cell.reserve_cpu(cpu, slot, id)", "fn seal(", "self.cell.seal()", "fn publish_current(", "self.assert_effects()", "RunOwnerState::Running", "begin_publication(owner.generation)", "publish_cpu_current_task(self)", "self.complete_publication()", "fn begin_publication(", "self.image", ".begin_publication(", "fn complete_publication(", "self.image", ".complete_publication("]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/bootstrap.rs"
+tokens = ["fn begin()", "DispatchPreemption::enter()", "preemption.mask_irqs()", "assert_initial_image_absent()", "IMAGE", ".claim(&generations[..count])", "fn reset_root(", "image.begin_effects()", "initial_tasks::initialize_owners(&image)", "initial_tasks::root(&image", "fn initialize_ap(", "image.begin_effects()", "initial_tasks::idle(&image", "fn prepare_and_publish", "let hardware = self.key.hardware()", "with_bootstrap_turn", "initial_tasks::validate_root_frame(turn)", "InitialArchitecture::capture(&hardware, turn)", ".install()", "let ready = self", ".key", ".seal()", "publish_scheduler_initialized(&ready)", "CpuLifecycleState::SchedulerReady", "fn enter_secondary()", "IMAGE", ".entry(index, snapshot.generation)", "entry.assert_entering()", "with_bootstrap_turn", "init_current_cpu()", "entry.complete()"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/bootstrap/initial_tasks.rs"
@@ -687,7 +691,8 @@ tokens = [
     "super::msi::write_lvt_timer_for_current_cpu(",
     "APIC_LVT_TSC_DEADLINE,",
     "_mm_mfence()",
-    "NEXT_DEADLINE[logical_index].store(deadline, Ordering::Release);",
+    "QUANTUM_END[logical_index].store(end, Ordering::Release);",
+    "program_next_edge(logical_index, now, tsc_hz);",
     "write_deadline(deadline);",
 ]
 
@@ -708,7 +713,7 @@ tokens = ["fn start(", "bootstrap::Bootstrap::begin()", "image.reset_root(", "im
 path = "kernel/ps/src/multitask/irq.rs"
 tokens = [
     "fn complete_clockevent(logical_index: usize)",
-    "crate::arch::timer::arm_next_tick();",
+    "crate::arch::timer::arm_next_edge();",
     "crate::arch::msi::local_apic_eoi();",
     "record_first_cpu_event(",
 ]
@@ -1188,7 +1193,7 @@ capacity = "MAX_SUPPORTED_CPUS"
 
 [[per_cpu_statics]]
 path = "kernel/hal/src/arch/timer.rs"
-names = ["NEXT_DEADLINE"]
+names = ["QUANTUM_END", "DEVICE_WAKE_EDGE"]
 capacity = "MAX_SUPPORTED_CPUS"
 
 [[per_cpu_statics]]
@@ -1911,7 +1916,7 @@ path = "kernel/ps/src/multitask/scheduler/terminal_quarantine.rs"
 tokens = ["fn claim(", "Producer::claim(slot, id)?", "terminal_binding_matches(slot, owner.task_id())", "fn begin(", "claim(slot, id)", "Producer::begin(slot, id, reason, detach)?", "terminal_binding_matches(slot, owner.task_id())", "owner.wait_for_executor()", "fn request(", "task_start::read(slot).map(|s| s.id) != Some(id)", "begin(slot, Some(id), reason, false)", "publish(owner)", "fn publish(", "withdraw(&mut owner)", "owner.defer()", "fn retain_for_finalization(", "withdraw(&mut owner)", "owner.retain_stopped()", "fn withdraw(", ".task_id()", "terminal_binding_matches(slot, Some(id))", "context::read(slot)", "runqueue::retire_unless_claim_in_flight(", "owner.begin_effects()", "LifecycleGate::Retired, true", "set_ready_since_ticks(slot, 0)", "set_blocked(slot, false)", "set_armed(slot, false)", "set_reason(slot, 0, 0)", "Some(context.process_handle)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs"
-tokens = ["fn begin(", "Phase::Reserved", "fn claim(", "Origin::of(record.phase)?", "record.key.task_id != task_id", "Phase::Claimed", "fn publish(", "self.exact(&row)", "row.cleanup = cleanup", "row.kernel = KernelState::Pending(effects)", "row.producer = None", "self.live = false"]
+tokens = ["fn begin(", "Handoff::reserved()", "fn claim(", "Origin::of(record.handoff.phase)?", "record.key.task_id != task_id", "Phase::Claimed", "fn publish(", "self.exact(&row)", "row.cleanup = cleanup", "row.kernel = KernelState::Pending(effects)", "row.producer = None", "self.live = false"]
 
 # Terminal50 retains exact stop/borrower custody, not a host catalog fallback.
 [[required_sequences]]
@@ -2333,8 +2338,12 @@ path = "kernel/ps/src/multitask/current_identity/execution.rs"
 tokens = ["fn with_claim<R>(", "with_writer(slot, |writer|", "cohort::admission_ready(slot)", "let identity = eligible(writer)?;", "claim(Some(identity))"]
 
 [[required_sequences]]
+path = "kernel/ps/src/multitask/current_identity/cohort_word.rs"
+tokens = ["fn phase(epoch: u64, phase: u64)", "epoch << 2 | phase", "fn begin(", "compare_exchange(old, phase(epoch, PENDING)", "fn publish(", "compare_exchange(phase(epoch, PENDING), phase(epoch, COMPLETE)", "fn release(", "compare_exchange(current, phase(epoch, 0)"]
+
+[[required_sequences]]
 path = "kernel/ps/src/multitask/current_identity/cohort.rs"
-tokens = ["fn complete(mut self)", "self.publish_admission();", "self.unseal();", "fn publish_admission(", "self.epoch << 2 | PENDING,", "self.epoch << 2 | COMPLETE,", "fn finish_published(", "self.unseal();", "fn unseal(", "task_table::get(pin.slot())", "self.cookie,", "drop(pin)"]
+tokens = ["fn complete(mut self)", "self.publish_admission();", "self.unseal();", "fn publish_admission(", "cohort_word::publish(batch_word(self.root), self.epoch);", "fn finish_published(", "cohort_word::phase(self.epoch, cohort_word::COMPLETE)", "self.unseal();", "fn unseal(", "task_table::get(pin.slot()).cohort_member", "self.cookie", "drop(pin)"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/activation.rs"
@@ -2715,16 +2724,27 @@ tokens = [
 # CPU-local producer/return custody is not directory-owner telemetry. The IRQ
 # excluded/raw-preemption-stabilized caller retains cross-owner transactions.
 [[required_sequences]]
+path = "kernel/ps/src/multitask/cpu_local/dispatch_turn/turn_phase.rs"
+tokens = [
+    "fn begin(&self)", ".compare_exchange(VACANT, OPEN, Ordering::AcqRel, Ordering::Acquire)",
+    "fn seal(&self)", ".compare_exchange(OPEN, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)",
+    "fn publish_installed(&self)", "self.phase.store(AWAITING_RSP, Ordering::Release);",
+    "fn publish_unchanged(&self)", "self.phase.store(VACANT, Ordering::Release);",
+    "fn begin_commit(&self)", ".compare_exchange(AWAITING_RSP, COMMITTING, Ordering::AcqRel, Ordering::Acquire)",
+    "fn finish_commit(&self)", "self.phase.store(VACANT, Ordering::Release);",
+    "fn poison_turn(&self)", "self.phase.store(POISONED, Ordering::Release);",
+    "fn poison_commit(&self)", "self.phase.store(POISONED, Ordering::Release);",
+]
+
+[[required_sequences]]
 path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
 tokens = [
-    "fn begin(",
-    ".compare_exchange(VACANT, OPEN, Ordering::AcqRel, Ordering::Acquire)",
-    "fn begin_commit(&self)",
-    ".compare_exchange(", "AWAITING_RSP,", "COMMITTING,", "Ordering::AcqRel,", "Ordering::Acquire,",
+    "fn begin(", "self.phase.begin()",
+    "fn begin_commit(&self)", "self.phase.begin_commit()",
     "CpuRspCommit", "PhantomData<*mut ()>", "fn finish(mut self)",
-    "self.cell.parked.get()", "drop(preemption)", "self.cell.phase.store(VACANT, Ordering::Release)",
-    "fn seal(&self)",
-    ".compare_exchange(OPEN, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)",
+    "self.cell.parked.get()", "drop(preemption)", "self.cell.phase.finish_commit()",
+    "fn drop(&mut self)", "self.cell.phase.poison_commit()",
+    "fn seal(&self)", "self.cell.phase.seal()",
     "fn publish_return(",
     "CURRENT_TASK_ACTIVE[self.cpu].load(Ordering::Acquire)",
     "CURRENT_TASK_SLOTS[self.cpu].load(Ordering::Acquire)",
@@ -2735,7 +2755,7 @@ tokens = [
     "publication.publish_before_return()",
     "CpuReturnCompletion", "fn after_directory_unlock(", "finish(self.changed)",
     "fn drop(&mut self)",
-    "self.cell.phase.store(POISONED, Ordering::Release)",
+    "self.cell.phase.poison_turn()",
     "pub(super) fn current_cpu()",
     "current_cpu_index()",
     "cell.phase.load(Ordering::Acquire) == OPEN",
@@ -2776,8 +2796,12 @@ path = "kernel/ps/src/multitask/current_identity/exec_intent.rs"
 tokens = ["fn begin(", "let key = Credential", "stack_resources::with_cold_binding", "writer.exec_generation = generation", "writer.exec_intent = Some(Record", "publish(slot, writer)"]
 
 [[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/stack_resources/frame_count.rs"
+tokens = ["fn register(", "count.checked_add(1)", "fn unregister(", "count.checked_sub(1)", "fn quiet(", "readers.load(Ordering::Acquire) == allowed"]
+
+[[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/stack_resources/frame_readers.rs"
-tokens = ["fn acquire", "resources.reservation.is_some()", "count.checked_add(1)).ok()?", "fn claim_eligible", "let allowed = u32::from(original.is_some())", "core::ptr::eq(cell, resource(reader.pin.slot))", "resources.reservation.is_some()", "readers != allowed", "fn with_claim_activation_for_reader", "if !claim_eligible(cell, resources, original)", "with_placement_admission"]
+tokens = ["fn acquire", "frame_count::register(&cell.readers)", "fn claim_eligible", "let allowed = u32::from(original.is_some())", "frame_count::quiet(&cell.readers, allowed)", "core::ptr::eq(cell, resource(reader.pin.slot))", "resources.reservation.is_some()", "fn with_claim_activation_for_reader", "if !claim_eligible(cell, resources, original)", "with_placement_admission"]
 
 # Prepublication thread tickets own exact slot/UID/nonce and quarantine
 # abandonment. Cross-owner process/MM and cold arbitration still retain guard.
@@ -2881,8 +2905,8 @@ tokens = [
     "fn register(", "resources.frame_writing", "let owner = runqueue::owner(slot)",
     "owns_current(cpu, slot)", "owns_prepared(cpu, slot)",
     "!caller_irq_disabled", "owner.cpu != Some(cpu) || !bank", "task_execution_owner(slot)",
-    "count.checked_add(1)", "impl Drop for ReaderRegistration", ".checked_sub(1)",
-    "fn claim_eligible", "readers != allowed || resources.frame_writing",
+    "frame_count::register(&cell.readers)", "impl Drop for ReaderRegistration", "frame_count::unregister(",
+    "fn claim_eligible", "frame_count::quiet(&cell.readers, allowed)", "resources.reservation.is_some() || !quiet || resources.frame_writing",
     "resources.closing", "fn with_claim_activation_for_reader", "let cell = try_resource(slot)?;", "cell.with(|resources|",
     "if !claim_eligible(cell, resources, original)", "activation::capture(resources, slot, cpu)", "affinity_payload::with_placement_admission(", "Some((claimed, activation))",
 ]
@@ -2923,7 +2947,7 @@ path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
 tokens = [
     "fn finish(", "PUBLISHING", "current_lock_class()", "Some(LockClass::Scheduler as u8)",
     "preemption.retain_irq_mask()", "self.cell.parked.get()", "*parked = self.preemption.take()",
-    "store(AWAITING_RSP, Ordering::Release)", "self.live = false", "drop(self.preemption.take())",
+    "self.cell.phase.publish_installed()", "self.live = false", "drop(self.preemption.take())",
     "struct CpuReturnCompletion", "after_directory_unlock", "finish(self.changed)",
 ]
 [[required_sequences]]
@@ -3004,23 +3028,23 @@ tokens = [
 path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
 tokens = [
     "fn begin_commit",
-    "COMMITTING",
+    "self.phase.begin_commit()",
     "impl CpuRspCommit", "fn finish(mut self)",
     "activation.get()).take()",
     "drop(activation)",
     "drop(preemption)",
-    "phase.store(VACANT",
+    "self.cell.phase.finish_commit()",
     "fn finish",
     "*parked = self.preemption.take()",
-    "phase.store(AWAITING_RSP",
+    "self.cell.phase.publish_installed()",
     "activation.get()).take()",
     "drop(activation)",
-    "phase.store(VACANT",
+    "self.cell.phase.publish_unchanged()",
     "fn publish_return",
     "activation.slot() == to && activation.is_current()",
     "self.seal()",
     "impl Drop for CpuDispatchTurn",
-    "phase.store(POISONED",
+    "self.cell.phase.poison_turn()",
     "Keep any successful claim/architecture MM grant quarantined",
 ]
 
@@ -3155,7 +3179,7 @@ tokens = ["fn capture_current", "continuous own-CPU IRQ custody", "owns_executio
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
-tokens = ["placement: UnsafeCell<Option<PlacementGrant>>", "fn finish(mut self)", "self.cell.placement.get()", "self.cell.complete_placement(grant)", "drop(preemption)", "phase.store(VACANT"]
+tokens = ["placement: UnsafeCell<Option<PlacementGrant>>", "fn finish(mut self)", "self.cell.placement.get()", "self.cell.complete_placement(grant)", "self.cell.phase.publish_unchanged()", "drop(self.preemption.take())"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
@@ -3172,7 +3196,7 @@ tokens = ["pending_placement: RefCell<Option<super::PlacementGrant>>", "fn issue
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
-tokens = ["fn complete_placement", "PUBLISHING | COMMITTING", "grant.acknowledge()", "*self.installed_placement.get() = Some(grant)", "fn current_placement_scope", "VACANT | OPEN", "cell.installed_placement.get()", "copy_current_scope()"]
+tokens = ["fn complete_placement", "self.phase.in_publication_or_commit()", "grant.acknowledge()", "*self.installed_placement.get() = Some(grant)", "fn current_placement_scope", "VACANT | OPEN", "cell.installed_placement.get()", "copy_current_scope()"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/affinity_payload/placement.rs"
@@ -3202,7 +3226,7 @@ path = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
 tokens = ["fn quiescent(", "TaskExecutionOwner::Current(cpu)", "cpu_leases::owns_current(cpu, slot)", "execution::banks::owns_current(cpu, slot)", "execution::count(slot) == current_ref", "fn guarded(", "retain_for_finalization(owner)", "if !quiescent(slot)", "terminal::Turn::begin(handle, (slot, id))"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs"
-tokens = ["fn retain_stopped(", "self.exact(&row)", "self.effects", "self.turn.is_none()", "row.producing", "Phase::Effects", "row.reason = Some(self.reason)", "row.deferred = Some(self.reason)", "phase = Phase::Claimed", "self.effects = false", "self.origin = Some(Origin::Withdrawn)"]
+tokens = ["fn retain_stopped(", "self.exact(&row)", "self.effects", "self.turn.is_none()", "row.producing", "Phase::Effects", "row.reason = Some(self.reason)", "row.deferred = Some(self.reason)", "handoff.phase = Phase::Claimed", "self.effects = false", "self.origin = Some(Origin::Withdrawn)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/linux_thread_state.rs"
 tokens = ["fn transfer_terminal_sigchld(", "terminal_snapshot(owner)", "pid_ordered_candidates(pid, Some(retiring))", "Binding::capture(slot, id)", "context.user_abi != Some(UserAbi::Linux)", "cell.owner_tid != Some(binding.id())", "state.pending_sigchld_events |= events", "state.pending_signals |= bit", "raise_signal_pending(slot)", "state.signal_mask & bit == 0", "guarded_owned(binding, eligible_cpus)", "source.owner_tid, owner.task_id()", "state.pending_sigchld_events = 0", "state.pending_signals &= !bit"]
@@ -3213,11 +3237,15 @@ tokens = ["fn transfer_terminal_sigchld(", "terminal_snapshot(owner)", "pid_orde
 path = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
 tokens = ["fn guarded(", "terminal_binding_matches(slot, Some(id))", "terminal_quarantine::retain_for_finalization(owner)", "if !quiescent(slot)", "Turn::begin(handle, (slot, id))", "owner.bind_process_turn(turn.credential())", "owner.begin_effects()", "turn.mark_stopped()", "owner.publish(cleanup, effects)", "turn.finish(publication)"]
 [[required_sequences]]
-path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs"
-tokens = ["fn begin(", "row.reset_seal.is_some()", "row.producer.is_some()", "row.generation.checked_add(1)?", "row.producer_nonce.checked_add(1)?", "Phase::Reserved", "fn claim(", "let origin = Origin::of(record.phase)?;", "record.key.task_id != task_id", "row.producer_nonce.checked_add(1)?", "admitted.key.nonce = nonce;", "Phase::Claimed", "row.deferred = None;", "fn publish(", "self.exact(&row)", "self.effects", "row.cleanup = cleanup", "row.kernel = KernelState::Pending(effects);", "row.producer = None;", "row.producing = false;", "self.live = false;"]
+path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer/handoff.rs"
+tokens = ["fn admit(", "handoff.current_exit_joined = true", "fn rollback(", "if effects {", "Phase::Poisoned", "else if let Some(origin) = origin {", "origin", "else if self.current_exit_joined {", "Phase::Parked"]
+
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs"
-tokens = ["impl Drop for Producer", "self.exact(&row)", "if self.effects", "Phase::Poisoned", "else if let Some(origin) = self.origin", "origin.phase()", "row.deferred = Some(self.reason);", "row.producer = None;"]
+tokens = ["fn begin(", "Self::reserve(slot, task_id, reason, detach, false)", "fn reserve(", "row.reset_seal.is_none()", "row.producer.is_some_and", "row.generation.checked_add(1)", "row.producer_nonce.checked_add(1)", "Handoff::reserved()", "fn claim(", "let origin = Origin::of(record.handoff.phase)?;", "record.key.task_id != task_id", "row.producer_nonce.checked_add(1)?", "admitted.key.nonce = nonce;", "admitted.handoff.phase = Phase::Claimed;", "row.deferred = None;", "fn publish(", "self.exact(&row)", "self.effects", "row.cleanup = cleanup", "row.kernel = KernelState::Pending(effects);", "row.producer = None;", "row.producing = false;", "self.live = false;"]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs"
+tokens = ["impl Drop for Producer", "self.exact(&row)", "handoff.rollback(self.effects, self.origin.map(Origin::phase))", "Some(Phase::Poisoned) => row.producing = true", "row.deferred = Some(self.reason);", "row.producer = None;"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/stack_resources.rs"
 tokens = ["fn terminal_binding_matches(", "current_identity::with_terminal_binding", "!r.closing", "r.reclaim.is_none()", "r.reservation.is_none()", "!r.frame_writing", "r.context.is_some()", "r.start.is_some_and", "r.binding.is_some_and"]
@@ -3318,7 +3346,7 @@ path = "kernel/ps/src/multitask/current_identity/execution/kernel_executor.rs"
 tokens = ["fn check_metadata(", "writer.kernel_executors == 0", "fn admit_stop_wait(", "writer.bound_task_id != Some(id)", "with_kernel_executor_binding(slot, id, ||", "struct Executor", "BindingPin", "PhantomData<*mut ()>", "fn capture_binding(", "with_writer(slot", "identity.user_mode", "identity.abi.is_some()", "writer.lifecycle.dispatchable()", "cohort::admission_ready(slot)", "existing_only && writer.kernel_executors == 0", "writer.kernel_executors.checked_add(1)?", "with_kernel_executor_binding", "let permit = acquire(slot)?", "writer.kernel_executors = next", "fn assert_current(", "self.assert_current_in(&preemption)", "fn assert_current_in(", "preemption.cpu()", "current_cpu_task_slot_admitted()", "impl Drop for Executor", "writer.kernel_executors -= 1", "retirement_cleanup::mark_reap_pending()"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs"
-tokens = ["fn claim(", "Origin::of(record.phase)?", "origin == Origin::ExecutorWait", "stack_resources::terminal_binding_matches(slot, task_id)", "row.producer_nonce.checked_add(1)?", "fn wait_for_executor(", "self.exact(&row)", "kernel_executor::admit_stop_wait(", "phase = Phase::WaitingExecutor", "row.deferred = Some(self.reason)", "self.live = false", "mark_reap_pending()", "impl Drop for Producer", "else if let Some(origin) = self.origin", "origin.phase()"]
+tokens = ["fn claim(", "Origin::of(record.handoff.phase)?", "origin == Origin::ExecutorWait", "stack_resources::terminal_binding_matches(slot, task_id)", "row.producer_nonce.checked_add(1)?", "fn wait_for_executor(", "self.exact(&row)", "kernel_executor::admit_stop_wait(", "handoff.phase = Phase::WaitingExecutor", "row.deferred = Some(self.reason)", "self.live = false", "mark_reap_pending()", "impl Drop for Producer", "handoff.rollback(self.effects, self.origin.map(Origin::phase))"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current.rs"
 tokens = ["fn service_deferred_work()", "DispatchPreemption::enter()", "scope.mask_irqs()", "group_exit::service_deferred(&scope)", "executor::capture_current()", "return group_exit", "claim_next_kernel(&executor)", "fn complete_retirement_side_effects()", "executor::capture_current()", "claim_next_kernel(&executor)", "executor::Fence::with_room()", "fence.fill()", "fence.complete()", "super::yield_now()"]
@@ -3414,7 +3442,7 @@ reason = "Actual pager reply borrows one original typed wait phase through queue
 # Ordinary kernel workers park their continuation, never halt a CPU with ready work.
 [[required_sequences]]
 path = "kernel/executive/src/tasks.rs"
-tokens = ["fn nucleus_housekeeping_task", "finish_background_turn(work, ps_api::yield_now, housekeeping_idle_wait);", "fn nucleus_pager_fault_refill_task", "finish_background_turn(work, ps_api::yield_now, idle_tick_wait);", "fn housekeeping_idle_wait()", "kernel_hal::api::arch::rtc::sleep_unless(1, ps_api::housekeeping_kicked);", "fn idle_tick_wait()", "kernel_hal::api::arch::rtc::sleep(1);", "fn finish_background_turn", "if work == 0", "idle_wait();", "else", "yield_now();"]
+tokens = ["fn nucleus_housekeeping_task", "finish_background_turn(work, ps_api::yield_now, housekeeping_idle_wait);", "fn nucleus_pager_fault_refill_task", "finish_background_turn(work, ps_api::yield_now, idle_tick_wait);", "fn housekeeping_idle_wait()", "kernel_hal::api::arch::rtc::sleep_unless(200, ps_api::housekeeping_kicked);", "fn idle_tick_wait()", "kernel_hal::api::arch::rtc::sleep_unless(200, || {", "fn finish_background_turn", "if work == 0", "idle_wait();", "else", "yield_now();"]
 [[forbidden_patterns]]
 scope = "kernel/executive/src/tasks.rs"
 regex = 'enable_and_hlt|instructions::hlt'

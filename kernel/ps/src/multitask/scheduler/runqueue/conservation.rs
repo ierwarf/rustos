@@ -25,8 +25,8 @@ use super::RunOwnerState;
 /// 2 s at the 1024 Hz scheduler tick: three orders of magnitude above
 /// scheduling latency and above the ~13 ms 8-vCPU stalls in the IPC notes.
 pub(in crate::multitask::scheduler) const THRESHOLD_TICKS: u64 = 2048;
-/// One scan per quarter second at most, on whichever CPU gets there first.
-pub(super) const PERIOD_TICKS: u64 = 256;
+/// One scan per half second at most, on whichever CPU gets there first.
+pub(super) const PERIOD_TICKS: u64 = 512;
 const MAX_REPORTS_PER_SCAN: usize = 4;
 const MAX_REPORTS_PER_BOOT: usize = 32;
 

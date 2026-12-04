@@ -52,6 +52,8 @@ pub(crate) struct Client<D: 'static> {
     last_serial: u32,
     pub(crate) id: InnerClientId,
     pub(crate) killed: bool,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
+    pub(crate) waiting_writable: bool,
     pub(crate) data: Arc<dyn ClientData>,
 }
 
@@ -84,7 +86,11 @@ impl<D> Client<D> {
 
         data.initialized(ClientId { id: id.clone() });
 
-        Self { socket, map, debug, id, killed: false, last_serial: 0, data }
+        Self {
+            socket, map, debug, id, killed: false, last_serial: 0, data,
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
+            waiting_writable: false,
+        }
     }
 
     pub(crate) fn create_object(

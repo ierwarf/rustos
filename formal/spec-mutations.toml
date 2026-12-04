@@ -3134,13 +3134,13 @@ find = '''ConfigureLvt(cpu) ==
     /\ state[cpu] = Offline
     /\ state' = [state EXCEPT ![cpu] = LvtReady]
     /\ lvtUnmasked' = [lvtUnmasked EXCEPT ![cpu] = TRUE]
-    /\ UNCHANGED <<now, deadline, schedulerTurns>>
+    /\ UNCHANGED <<now, deadline, quantumEnd, schedulerTurns>>
 '''
 replace = '''ConfigureLvt(cpu) ==
     /\ cpu \in ApCpus
     /\ state[cpu] = Offline
     /\ state' = [state EXCEPT ![cpu] = Online]
-    /\ UNCHANGED <<now, deadline, lvtUnmasked, schedulerTurns>>
+    /\ UNCHANGED <<now, deadline, quantumEnd, lvtUnmasked, schedulerTurns>>
 '''
 occurrence = 1
 invariant = "ApOnlineRequiresProgrammedDeadline"

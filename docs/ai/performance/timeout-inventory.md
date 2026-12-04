@@ -16,7 +16,7 @@ and kernel-side compat timers.
 | initd | 7 | 9 | 2 | 9 | 9 |
 | inputd | 4 | 2 | 4 | 3 | 7 |
 | loaderd | 0 | 0 | 1 | 0 | 1 |
-| netd | 3 | 13 | 1 | 9 | 8 |
+| netd | 2 | 12 | 1 | 8 | 7 |
 | pagerd | 4 | 0 | 3 | 2 | 5 |
 | procd | 1 | 0 | 0 | 0 | 1 |
 | rootd | 8 | 0 | 14 | 12 | 10 |
@@ -25,9 +25,9 @@ and kernel-side compat timers.
 | sessiond | 2 | 4 | 0 | 3 | 3 |
 | storaged | 4 | 1 | 4 | 0 | 9 |
 | syscalld | 1 | 0 | 0 | 0 | 1 |
-| uiserver | 18 | 52 | 13 | 53 | 30 |
+| uiserver | 18 | 52 | 13 | 51 | 32 |
 | vfsd | 2 | 0 | 14 | 1 | 15 |
-| **total** | 67 | 97 | 65 | 97 | 132 |
+| **total** | 66 | 96 | 65 | 94 | 133 |
 
 ## Justified sites
 
@@ -55,36 +55,35 @@ and kernel-side compat timers.
 | `services/initd/src/supervision_watch.rs:71` | sleep | backoff |
 | `services/initd/src/update_supervisor.rs:25` | literal | backoff |
 | `services/initd/src/update_supervisor.rs:27` | literal | hardware |
-| `services/inputd/src/main.rs:1232` | sleep | heartbeat |
-| `services/inputd/src/main.rs:1349` | sleep | backoff |
-| `services/inputd/src/main.rs:1398` | sleep | pace |
-| `services/inputd/src/main.rs:1424` | const | expiry |
+| `services/inputd/src/main.rs:1277` | sleep | heartbeat |
+| `services/inputd/src/main.rs:1394` | sleep | backoff |
+| `services/inputd/src/main.rs:1443` | sleep | pace |
+| `services/inputd/src/main.rs:1469` | const | expiry |
 | `services/inputd/src/service_loop.rs:24` | literal | backoff |
 | `services/inputd/src/service_loop.rs:26` | literal | backoff |
 | `services/inputd/src/service_loop.rs:84` | sleep | backoff |
 | `services/loaderd/src/snapshot_client.rs:136` | const | backoff |
-| `services/netd/src/main.rs:120` | literal | backoff |
-| `services/netd/src/main.rs:211` | literal | hardware |
-| `services/netd/src/main.rs:216` | literal | backoff |
-| `services/netd/src/provider_accounting.rs:30` | literal | backoff |
+| `services/netd/src/main.rs:124` | literal | backoff |
+| `services/netd/src/main.rs:216` | literal | hardware |
 | `services/netd/src/provider_accounting.rs:32` | literal | backoff |
+| `services/netd/src/provider_accounting.rs:34` | literal | backoff |
 | `services/netd/src/service_loop.rs:51` | sleep | heartbeat |
-| `services/netd/src/service_loop.rs:233` | literal | pace |
-| `services/netd/src/service_loop.rs:428` | sleep | backoff |
+| `services/netd/src/service_loop.rs:82` | literal | pace |
+| `services/netd/src/service_loop.rs:327` | sleep | backoff |
 | `services/pagerd/src/main.rs:438` | const | pace |
 | `services/pagerd/src/main.rs:442` | const | heartbeat |
 | `services/pagerd/src/main.rs:578` | sleep | backoff |
 | `services/pagerd/src/main.rs:659` | sleep | backoff |
 | `services/pagerd/src/main.rs:784` | sleep | backoff |
 | `services/procd/src/main.rs:156` | sleep | backoff |
-| `services/rootd/src/main.rs:142` | const | expiry |
-| `services/rootd/src/main.rs:147` | const | pace |
-| `services/rootd/src/main.rs:186` | const | expiry |
-| `services/rootd/src/main.rs:642` | sleep | backoff |
-| `services/rootd/src/main.rs:666` | sleep | backoff |
-| `services/rootd/src/main.rs:717` | sleep | backoff |
-| `services/rootd/src/main.rs:784` | sleep | backoff |
-| `services/rootd/src/main.rs:2796` | sleep | backoff |
+| `services/rootd/src/main.rs:145` | const | expiry |
+| `services/rootd/src/main.rs:150` | const | pace |
+| `services/rootd/src/main.rs:189` | const | expiry |
+| `services/rootd/src/main.rs:645` | sleep | backoff |
+| `services/rootd/src/main.rs:669` | sleep | backoff |
+| `services/rootd/src/main.rs:720` | sleep | backoff |
+| `services/rootd/src/main.rs:787` | sleep | backoff |
+| `services/rootd/src/main.rs:3044` | sleep | backoff |
 | `services/rootd/src/pressure_gate.rs:34` | const | expiry |
 | `services/rootd/src/pressure_gate.rs:41` | const | heartbeat |
 | `services/runtimed/src/dbus.rs:1630` | sleep | backoff |
@@ -110,14 +109,14 @@ and kernel-side compat timers.
 | `services/sessiond/src/main.rs:17` | literal | park |
 | `services/sessiond/src/main.rs:183` | sleep | backoff |
 | `services/sessiond/src/main.rs:254` | sleep | backoff |
-| `services/storaged/src/block.rs:337` | sleep | backoff |
-| `services/storaged/src/main.rs:36` | const | backoff |
-| `services/storaged/src/main.rs:38` | const | backoff |
-| `services/storaged/src/main.rs:41` | const | backoff |
-| `services/storaged/src/main.rs:43` | literal | park |
-| `services/storaged/src/main.rs:145` | sleep | heartbeat |
-| `services/storaged/src/main.rs:213` | sleep | backoff |
-| `services/storaged/src/main.rs:392` | sleep | backoff |
+| `services/storaged/src/block.rs:373` | sleep | backoff |
+| `services/storaged/src/main.rs:37` | const | backoff |
+| `services/storaged/src/main.rs:39` | const | backoff |
+| `services/storaged/src/main.rs:42` | const | backoff |
+| `services/storaged/src/main.rs:44` | literal | park |
+| `services/storaged/src/main.rs:146` | sleep | heartbeat |
+| `services/storaged/src/main.rs:218` | sleep | backoff |
+| `services/storaged/src/main.rs:401` | sleep | backoff |
 | `services/storaged/src/read_engine.rs:92` | const | pace |
 | `services/syscalld/src/main.rs:116` | sleep | backoff |
 | `services/uiserver/src/app/bootstrap.rs:176` | sleep | backoff |
@@ -132,14 +131,16 @@ and kernel-side compat timers.
 | `services/uiserver/src/gpu_runtime.rs:84` | literal | expiry |
 | `services/uiserver/src/gpu_runtime.rs:107` | sleep | backoff |
 | `services/uiserver/src/gpu_runtime.rs:500` | sleep | backoff |
-| `services/uiserver/src/input_loop.rs:316` | literal | backoff |
-| `services/uiserver/src/input_loop.rs:376` | literal | backoff |
-| `services/uiserver/src/input_loop.rs:393` | sleep | backoff |
-| `services/uiserver/src/input_loop.rs:395` | literal | backoff |
-| `services/uiserver/src/input_loop.rs:454` | sleep | heartbeat |
-| `services/uiserver/src/main.rs:85` | literal | heartbeat |
-| `services/uiserver/src/main.rs:204` | sleep | heartbeat |
-| `services/uiserver/src/main.rs:1330` | sleep | heartbeat |
+| `services/uiserver/src/input_loop.rs:24` | literal | heartbeat |
+| `services/uiserver/src/input_loop.rs:320` | literal | backoff |
+| `services/uiserver/src/input_loop.rs:380` | literal | backoff |
+| `services/uiserver/src/input_loop.rs:397` | sleep | backoff |
+| `services/uiserver/src/input_loop.rs:399` | literal | backoff |
+| `services/uiserver/src/input_loop.rs:458` | sleep | heartbeat |
+| `services/uiserver/src/main.rs:58` | literal | heartbeat |
+| `services/uiserver/src/main.rs:87` | literal | heartbeat |
+| `services/uiserver/src/main.rs:206` | sleep | heartbeat |
+| `services/uiserver/src/main.rs:1314` | sleep | heartbeat |
 | `services/uiserver/src/runtime_sync.rs:137` | sleep | backoff |
 | `services/uiserver/src/startup.rs:567` | sleep | backoff |
 | `services/uiserver/src/sys.rs:180` | literal | expiry |
@@ -148,7 +149,7 @@ and kernel-side compat timers.
 | `services/uiserver/src/sys.rs:267` | sleep | backoff |
 | `services/uiserver/src/sys.rs:269` | literal | backoff |
 | `services/uiserver/src/sys.rs:273` | literal | backoff |
-| `services/uiserver/src/wayland.rs:496` | sleep | backoff |
+| `services/uiserver/src/wayland.rs:490` | sleep | backoff |
 | `services/uiserver/src/wayland_accept.rs:34` | sleep | backoff |
 | `services/vfsd/src/bulk_lanes.rs:67` | const | park |
 | `services/vfsd/src/bulk_lanes.rs:71` | const | park |
@@ -158,7 +159,7 @@ and kernel-side compat timers.
 | `services/vfsd/src/futex_park.rs:49` | sleep | backoff |
 | `services/vfsd/src/locks.rs:61` | const | expiry |
 | `services/vfsd/src/locks.rs:117` | const | expiry |
-| `services/vfsd/src/main.rs:435` | sleep | backoff |
+| `services/vfsd/src/main.rs:442` | sleep | backoff |
 | `services/vfsd/src/open_billing.rs:39` | const | backoff |
 | `services/vfsd/src/snapshot_sessions.rs:122` | const | expiry |
 | `services/vfsd/src/storage_gate.rs:25` | const | park |

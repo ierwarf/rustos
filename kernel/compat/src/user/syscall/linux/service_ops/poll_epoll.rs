@@ -260,6 +260,29 @@ struct PollEntry {
     revents: u32,
 }
 
+/// Wait after an exact empty input read, using the same interrupted/revoked
+/// check-arm-recheck path as poll. The service never parks its receive owner.
+pub(super) fn wait_input_readable(
+    access: u16,
+    expected_epoch: u64,
+    descriptor_is_current: impl Fn() -> bool,
+) -> LinuxResult<()> {
+    wait_until_poll_ready(false, None, || {
+        if !descriptor_is_current() { return Err(LINUX_EBADF); }
+        let (ready, generation) = input_readiness_for_access(access, Some(expected_epoch))?;
+        Ok(PollReadinessState {
+            ready: u64::from(ready),
+            provider_timed_out: false,
+            observations: alloc::vec![super::super::broker_ops::waitset_broker_ops::ProviderObservation {
+                provider: WAITSET_PROVIDER_INPUTD,
+                object_id: waitset_input_object_id(access),
+                generation,
+            }],
+        })
+    })?;
+    Ok(())
+}
+
 fn collect_poll_readiness(
     fds_ptr: u64,
     nfds: u64,
@@ -574,7 +597,7 @@ fn route_one_poll_fd(
             {
                 return Err(LINUX_EBADF);
             }
-            let (ready, generation) = match input_readiness_for_access(access, deadline_at) {
+            let (ready, generation) = match input_readiness_for_access(access, None) {
                 Ok(result) => result,
                 Err(errno) if provider_revoke_events(errno).is_some() => {
                     return Ok(PollRoute::Done(provider_revoke_events(errno).unwrap()));
@@ -681,30 +704,11 @@ fn transient_waitset_scan_error(errno: i64) -> bool {
     errno == LINUX_EPIPE
 }
 
-/// inputd's readiness for one access ABI, from what it has published if it has
-/// published anything, and from a bounded query only until it has.
-///
-/// The query is the fallback, not the rule. It is a synchronous round trip to
-/// a service that also does bulk decode work, and it runs on the wait-set scan
-/// path - every `epoll_wait` and every `poll`. One answer arriving past
-/// `WAITSET_PROVIDER_QUERY_TIMEOUT_MS` desynchronises caller and service
-/// permanently, because the caller cancels its reply and the service's next
-/// reply always answers the question before the one being asked. A measured
-/// 90-second run froze the pointer that way at t=21.3s: sixteen
-/// `ipc-service-reply-timeout` records, then ninety-eight consecutive rejected
-/// inputd replies, and an `epoll_wait` that never returned again.
-fn input_readiness_for_access(access: u16, deadline_at: Option<Deadline>) -> Result<(bool, u64), i64> {
-    if let Some(published) =
-        super::super::broker_ops::waitset_broker_ops::published_provider_readiness(
-            WAITSET_PROVIDER_INPUTD,
-            waitset_input_object_id(access),
-        )
-    {
-        return Ok(published);
-    }
-    input_device_readiness_for_access_with_timeout(
-        access,
-        waitset_provider_query_timeout_ms(deadline_at),
+/// Use only inputd's committed queue level (initially empty for every live
+/// endpoint). Raw DVM ingress counters and synchronous STATS are not readiness.
+fn input_readiness_for_access(access: u16, expected_epoch: Option<u64>) -> Result<(bool, u64), i64> {
+    super::super::broker_ops::waitset_broker_ops::input_readiness_level(
+        waitset_input_object_id(access), expected_epoch,
     )
 }
 
@@ -1874,18 +1878,18 @@ fn collect_epoll_readiness(
             continue;
         }
         // A provider restart advances its endpoint epoch. Report the interest
-        // as ERR|HUP, keyed by the new epoch so an edge-triggered consumer
-        // sees the revoke once rather than on every scan.
+        // as ERR|HUP once for an edge-triggered consumer. A provider epoch
+        // cannot be compared to a readiness generation; reserve a terminal
+        // report newer than any live report until EPOLL_CTL_MOD rebinds it.
         let revoked = match waitset_provider_epoch(record.key.provider) {
-            Ok(current_epoch) if current_epoch != record.provider_epoch => Some(current_epoch.max(1)),
-            Ok(_) => None,
-            Err(errno) if provider_revoke_events(errno).is_some() => Some(1),
+            Ok(current_epoch) => current_epoch != record.provider_epoch,
+            Err(errno) if provider_revoke_events(errno).is_some() => true,
             Err(errno) => return Err(errno),
         };
-        if let Some(epoch_generation) = revoked {
+        if revoked {
             scans.push(InterestScan::Ready {
                 revents: revoke_events,
-                generation: epoch_generation,
+                generation: u64::MAX,
             });
             continue;
         }
@@ -1914,7 +1918,8 @@ fn collect_epoll_readiness(
                             record.key.object_id,
                         )
                         .ok_or(LINUX_EBADF)?;
-                    let (is_ready, generation) = input_readiness_for_access(access, deadline_at)?;
+                    let (is_ready, generation) =
+                        input_readiness_for_access(access, Some(record.provider_epoch))?;
                     merge_provider_observation(
                         &mut observations,
                         super::super::broker_ops::waitset_broker_ops::ProviderObservation {
@@ -1978,6 +1983,12 @@ fn collect_epoll_readiness(
         scans.push(match queried {
             Ok((revents, generation)) => InterestScan::Ready { revents, generation },
             Err(LINUX_ETIMEDOUT) => InterestScan::TimedOut,
+            // Inputd's locked snapshot can observe retirement after the
+            // initial epoch check above. The old interest is still terminal.
+            Err(LINUX_ENODEV) if record.key.provider == WAITSET_PROVIDER_INPUTD => InterestScan::Ready {
+                revents: revoke_events,
+                generation: u64::MAX,
+            },
             Err(errno) if provider_revoke_events(errno).is_some() => InterestScan::Ready {
                 revents: revoke_events,
                 generation: 1,
@@ -2116,7 +2127,7 @@ fn collect_epoll_readiness(
         });
     }
 
-    let ready = select_epoll_events(epoll_token, &candidates, maxevents, mode)?;
+    let ready = select_epoll_events(epoll_token, snapshot_generation, &candidates, maxevents, mode)?;
     require_completed_provider_scan(provider_timed_out, !ready.is_empty())?;
     Ok(EpollReadinessState {
         ready,
@@ -2131,6 +2142,7 @@ fn collect_epoll_readiness(
 /// empty result.
 fn select_epoll_events(
     epoll_token: u64,
+    snapshot_generation: u64,
     candidates: &[EpollCandidate],
     maxevents: usize,
     mode: EpollScanMode,
@@ -2146,7 +2158,7 @@ fn select_epoll_events(
                 provider: candidate.claim.provider,
                 object_id: candidate.claim.object_id,
             };
-            let won = multitask::epoll_claim(epoll_token, key, candidate.claim.generation)
+            let won = multitask::epoll_claim(epoll_token, key, candidate.claim.generation, snapshot_generation)
                 .map_err(epoll_error_to_linux_errno)?;
             if !won {
                 continue;

@@ -2,6 +2,23 @@
 
 [Contract index](../contracts-infra.md).
 
+## Cloud Hypervisor default VMM & DVM stack
+
+`tools/xtask` defaults both `kvm-smoke` and interactive `kvm-run` (F5) to patched Cloud Hypervisor v55.0 (`build/artifacts/cloud-hypervisor/55.0/{cloud-hypervisor,CLOUDHV.fd,rustos-ch-display}`) plus `passt --vhost-user` (`build/kvm-passt/passt`). Reproduce the VMM and host viewer build with:
+
+```sh
+tools/build-cloud-hypervisor.sh
+```
+
+That script applies [v55.0-rustos.patch](../../../tools/cloud-hypervisor/v55.0-rustos.patch) (inter-VM `ivshmem-doorbell`, `fw_cfg`, `virtio-gpu` + `libvirglrenderer` with `virgl_renderer_get_fd_for_texture2` DMA-BUF export + screendump, `virtio-input`, and GPU/input thread seccomp rules) to pinned v55.0 sources and compiles [rustos-ch-display.c](../../../tools/rustos-ch-display.c) (`GTK3` `GtkGLArea` Desktop GL / GLES2 DMA-BUF viewer + keyboard/tablet input forwarding). Use `CLOUDHV.fd` from that directory rather than QEMU `OVMF.fd`.
+
+Key runtime mechanics:
+- **SMP clocksource**: Cloud Hypervisor exposes no HPET; RustOS uses per-vCPU KVM pvclock (`MSR_KVM_SYSTEM_TIME_NEW` when `KVM_FEATURE_CLOCKSOURCE2` and `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT` are advertised) for `--rustos-vcpus 1..=16`.
+- **DVM networking**: Linux DVM connects its `virtio-net` frontend to `passt --vhost-user`, forwarding guest `10.0.2.3` DNS queries via `--dns-forward 10.0.2.3 --dns-host <routable_v4_or_8.8.8.8>`.
+- **DVM control / vsock**: Cloud Hypervisor terminates vsock on per-launch Unix sockets `<vsock-base>_<port>`, verified via `SO_PEERCRED` against the unreaped VMM PID/UID and `dvm-agent-hmac-sha256-v1` over `fw_cfg` (`--fw-cfg-config items=[name=opt/rustos/dvm-control-secret,file=...]`). `dvm_input_doorbell` remains strictly two-peer (`RustOS` peer 0, host `control_relay` peer 1); the Linux DVM itself does not attach `dvm_input_doorbell`.
+- **PMEM placement**: Guest display pixel and app-buffer PMEM apertures start above Cloud Hypervisor's 3 GiB PCI gap (`>= 4 GiB`, tracking RAM above 3072 MiB).
+- **Experimental bootstrap smoke**: `cargo xtask cloud-hypervisor-smoke --vmm ... --firmware ... [--block]` remains available as a minimal standalone smoke against stock or patched v55.0 binaries.
+
 ## KVM Launch
 
 - `cargo xtask build-dvm` invokes `driver-domains/linux/Makefile`; the build
@@ -229,11 +246,17 @@
   node. The smoke and FPS GTK frontend uses `zoom-to-fit=off`, and the private
   DVM virtio-GPU disables resize-aware EDID: otherwise GTK's bootstrap window
   can request 640×480 before Linux DRM starts and force unnecessary scaling.
-  QEMU's explicit 2560×1440 mode is therefore authoritative. The operator-owned
-  `kvm-run` window is the exception: it scales the guest to the window and hides
-  the GTK menu bar (`zoom-to-fit=on,show-menubar=off`) so the whole desktop fits a
-  host screen smaller than 2560×1440; `--actual-size` restores the 1:1 window. The
-  guest mode and the pointer mapping are unchanged. The 60 FPS proof
+  QEMU's explicit scanout geometry (host DRM geometry, 2560×1440 fallback) is
+  therefore authoritative. Operator-owned `kvm-run` defaults to GTK window
+  fit (`zoom-to-fit=on,show-menubar=off`); `--actual-size` disables that fit
+  and can leave parts of the window offscreen. Wayland GtkGLArea uses
+  nearest-neighbor blits when the destination size differs. On KWin at 200%,
+  the maximized fitted window was an exact nearest-neighbor resize of a Chrome
+  toolbar captured after toggling the running window fullscreen in KWin. Do
+  not substitute QEMU's startup `full-screen=on`: on the same 2880×1800 output
+  it stretched and clipped the image even with a ready 2880×1800 guest.
+  These modes do not change guest geometry or the absolute pointer path.
+  The 60 FPS proof
   requires an active GTK consumer and atomic three-buffer page-flip
   completion. The same consecutive uiserver profile windows must satisfy the
   render-rate, input-gap/loss, backlog, and logical/presented-cursor predicates;

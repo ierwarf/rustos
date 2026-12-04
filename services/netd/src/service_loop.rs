@@ -48,7 +48,7 @@ pub(super) fn start_service_health_worker()->Result<(),std::io::Error>{
                 let now=rustos_svc_runtime::syscall::monotonic_nanos();
                 let _=health.poll(now);
                 // timing(heartbeat): watchdog liveness proof at a fixed cadence independent of socket traffic
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(1_000));
             }
         }).map(|_|())
 }

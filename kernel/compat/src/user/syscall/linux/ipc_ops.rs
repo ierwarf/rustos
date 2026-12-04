@@ -131,10 +131,12 @@ static ROOTD_BOOTSTRAP_OWNER: AtomicU64 = AtomicU64::new(0);
 // critical section. The endpoint itself remains the lock-free commit point for
 // readers, but a second registrar or an exiting process must not interleave
 // between capability preparation and endpoint publication.
+mod input_readiness;
+
 static SERVICE_ENDPOINT_REGISTRY_MUTATION: TrackedSpinLock<
-    (),
+    input_readiness::InputReadiness,
     { LockClass::ServiceEndpointRegistry as u8 },
-> = TrackedSpinLock::new(());
+> = TrackedSpinLock::new(input_readiness::InputReadiness::new());
 // Even = idle, odd = registry publication mutation in progress under `SERVICE_ENDPOINT_REGISTRY_MUTATION`.
 static SERVICE_PUBLICATION_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -652,6 +654,40 @@ pub(crate) fn published_service_endpoint_owner_and_epoch(service_id: u64) -> Opt
 
 fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
     with_service_publication(service_id, |current| current)
+}
+
+/// Read the level and its broker revision from the same publication as the
+/// endpoint epoch. A live provider starts empty; an absent one is revoked.
+pub(super) fn input_readiness_level(index: usize, expected_epoch: Option<u64>) -> LinuxResult<(bool, u64)> {
+    let levels = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
+    let inputd = linux_abi::IPC_SERVICE_INPUTD as usize;
+    let epoch = SERVICE_ENDPOINT_EPOCHS[inputd].load(Ordering::Relaxed);
+    if SERVICE_ENDPOINTS[inputd].load(Ordering::Relaxed) == 0
+        || expected_epoch.is_some_and(|expected| expected != epoch)
+    {
+        return Err(LINUX_ENODEV);
+    }
+    let level = levels.level(epoch, index).ok_or(LINUX_EIO)?;
+    Ok((level.ready, level.revision))
+}
+
+/// Translate inputd's process-local generation into a monotonic wait-set
+/// revision without letting a retired process signal against a new endpoint.
+pub(super) fn publish_input_readiness(
+    process_id: u64,
+    index: usize,
+    generation: u64,
+    ready: bool,
+) -> LinuxResult<Option<u64>> {
+    let mut levels = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
+    let inputd = linux_abi::IPC_SERVICE_INPUTD as usize;
+    if SERVICE_ENDPOINT_OWNERS[inputd].load(Ordering::Relaxed) != process_id
+        || SERVICE_ENDPOINTS[inputd].load(Ordering::Relaxed) == 0
+    {
+        return Err(LINUX_EPERM);
+    }
+    let epoch = SERVICE_ENDPOINT_EPOCHS[inputd].load(Ordering::Relaxed);
+    Ok(levels.publish(epoch, index, generation, ready))
 }
 
 /// Lets a bounded, non-sleeping transport leaf commit against the exact
@@ -1278,7 +1314,7 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
     // owner publication to retirement of predecessor transport authority.
     let mut network_publication = (service_id == linux_abi::IPC_SERVICE_NETD)
         .then(kernel_io_manager::api::network::begin_dvm_transport_publication);
-    let registry_mutation = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
+    let mut registry_mutation = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     if multitask::is_user_process_exiting(process_id) {
         drop(registry_mutation);
         record_service_endpoint_milestone(
@@ -1312,7 +1348,10 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
     {
         return Err(LINUX_EPERM);
     }
-    advance_service_endpoint_epoch(index)?;
+    let epoch = advance_service_endpoint_epoch(index)?;
+    if service_id == linux_abi::IPC_SERVICE_INPUTD {
+        registry_mutation.activate(epoch);
+    }
     if service_id == linux_abi::IPC_SERVICE_ROOTD && sealed_rootd_owner == 0 {
         // ORDERING: Release seals the rootd identity; later Acquire loads see it.
         ROOTD_BOOTSTRAP_OWNER.store(process_id, Ordering::Release);

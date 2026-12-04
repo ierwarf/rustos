@@ -38,13 +38,16 @@ fn parse_rustos_vcpus(value: String) -> Result<u8> {
 // ownership arguments explicit at the orchestration boundary.
 #[allow(clippy::too_many_arguments)]
 fn spawn_guests(
-    qemu: &Path,
+    bins: &CloudHypervisorBins,
     config: &Config,
     artifacts: &DvmArtifacts,
     layout: &KvmLayout,
     options: &SmokeOptions,
     guest_display: GuestDisplay,
     host_render_node: Option<&Path>,
+    vsock_base: &Path,
+    expected_dvm_pid: &Arc<AtomicI32>,
+    dvm_sidecars: &SidecarGuard,
     display_doorbell: Option<&IvshmemDoorbellServer>,
     block_doorbell: Option<&IvshmemDoorbellServer>,
     network_doorbell: Option<&IvshmemDoorbellServer>,
@@ -52,7 +55,7 @@ fn spawn_guests(
     input_relay_gate: Arc<AtomicBool>,
 ) -> Result<(Child, Child)> {
     let rustos = spawn_rustos_guest(
-        qemu,
+        bins,
         config,
         layout,
         options.rustos_vcpus,
@@ -91,12 +94,15 @@ fn spawn_guests(
     }
 
     let dvm = match spawn_dvm_guest(
-        qemu,
+        bins,
         artifacts,
         layout,
         options,
         guest_display,
         host_render_node,
+        vsock_base,
+        expected_dvm_pid,
+        dvm_sidecars,
         false,
     ) {
         Ok(dvm) => dvm,
@@ -127,21 +133,21 @@ fn rustos_guest_memory_mib() -> Result<u64> {
 
 const DEFAULT_GUEST_MIB: u64 = 2048;
 
-/// Guest-physical address where QEMU's q35 machine places the virtio-pmem
-/// windows for a guest with `ram_mib` of RAM: RAM above 2 GiB moves above 4 GiB
-/// once the guest is 2816 MiB or larger, and the device-memory region follows
-/// the end of RAM (`driver_domain_protocol::dvm_pmem_base`, the same rule the
-/// RustOS kernel applies to its own RAM top).
+/// Guest-physical address where Cloud Hypervisor places the virtio-pmem windows
+/// for a guest with `ram_mib` of RAM: Cloud Hypervisor reserves 3 GiB..4 GiB for
+/// 32-bit PCI MMIO, so RAM above 3 GiB moves above 4 GiB and the device-memory
+/// region follows the end of RAM (`driver_domain_protocol::dvm_pmem_base`, the
+/// same rule the RustOS kernel applies to its own RAM top).
 fn dvm_pmem_base_for(ram_mib: u64) -> u64 {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
     let ram = ram_mib * MIB;
-    let ram_top = if ram >= 0xb000_0000 { 4 * GIB + (ram - 2 * GIB) } else { ram };
+    let ram_top = if ram > 3 * GIB { 4 * GIB + (ram - 3 * GIB) } else { ram };
     driver_domain_protocol::dvm_pmem_base(ram_top).expect("RAM size is range-checked")
 }
 
 fn spawn_rustos_guest(
-    qemu: &Path,
+    bins: &CloudHypervisorBins,
     config: &Config,
     layout: &KvmLayout,
     rustos_vcpus: u8,
@@ -161,92 +167,39 @@ fn spawn_rustos_guest(
             })
     });
     readiness.validate(smp_evidence.as_ref())?;
-    if layout.rustos_monitor.exists() {
-        fs::remove_file(&layout.rustos_monitor).with_context(|| {
-            format!(
-                "remove stale RustOS monitor before reboot {}",
-                layout.rustos_monitor.display()
-            )
-        })?;
-    }
     let rustos_ram_mib = rustos_guest_memory_mib()?;
-    let mut rustos_command = Command::new(qemu);
+    let mut rustos_command = Command::new(&bins.vmm);
     rustos_command
-        .arg("-name")
-        .arg("rustos-kvm")
-        .args([
-            "-machine",
-            "q35,accel=kvm,hpet=on",
-            "-cpu",
-            RUSTOS_DVM_KVM_CPU,
-            "-m",
-        ])
-        .arg(format!("{rustos_ram_mib}M,maxmem={}M,slots=2", rustos_ram_mib + 1024))
-        .arg("-smp")
-        // The readiness contract above refuses a requested topology until all
-        // AP scheduler, syscall, lifetime, IPI, TLB, futex, and timer
-        // prerequisites are explicit. Runtime qualification remains separate.
-        .arg(rustos_vcpus.to_string())
-        .arg("-bios")
-        .arg(&config.ovmf_path)
-        .arg("-drive")
+        .arg("--cpus")
+        .arg(format!("boot={rustos_vcpus}"))
+        .arg("--memory")
+        .arg(format!("size={rustos_ram_mib}M"))
+        .arg("--console")
+        .arg("off")
+        .arg("--firmware")
+        .arg(&bins.firmware)
+        .arg("--disk")
         .arg(format!(
-            "file={},format=raw,if=ide",
-            layout.runtime_disk.display()
+            "path={},readonly=on,image_type=raw,sparse=off",
+            ch_option_path(&layout.runtime_disk)?
         ))
-        // Keep the smoke headless. The normal topology exposes a direct
-        // virtio-gpu test device; the DVM-display topology gets a separately
-        // initialized, fixed-layout ivshmem aperture below.
-        .args([
-            "-display",
-            "none",
-            "-vga",
-            "none",
-            "-nic",
-            "none",
-            "-no-reboot",
-            "-no-shutdown",
-            "-snapshot",
-        ])
-        .arg("-chardev")
+        .arg("--serial")
         .arg(format!(
-            "file,id=debugcon,path={},append={}",
-            layout.debugcon_log.display(),
-            if append_logs { "on" } else { "off" },
+            "file={}",
+            ch_option_path(&layout.rustos_serial_log)?
         ))
-        .arg("-device")
-        .arg("isa-debugcon,iobase=0xe9,chardev=debugcon")
-        .arg("-chardev")
+        .arg("--debug-console")
         .arg(format!(
-            "file,id=serial,path={},append={}",
-            layout.rustos_serial_log.display(),
-            if append_logs { "on" } else { "off" },
-        ))
-        .args(["-serial", "chardev:serial"])
-        .arg("-monitor")
-        .arg(format!(
-            "unix:{},server,nowait",
-            layout.rustos_monitor.display()
+            "file={},iobase=0xe9",
+            ch_option_path(&layout.debugcon_log)?
         ));
-    if std::env::var_os("RUSTOS_KVM_QEMU_INT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        rustos_command
-            .args(["-d", "int,cpu_reset"])
-            .arg("-D")
-            .arg(
-                layout
-                    .rustos_serial_log
-                    .with_file_name("rustos-qemu-int.log"),
-            )
-            .args([
-                "-trace",
-                "enable=kvm_run_exit",
-                "-trace",
-                "enable=kvm_run_exit_system_event",
-            ]);
-    }
-    append_dvm_input_doorbell(&mut rustos_command, &layout.dvm_input_doorbell);
+    append_dvm_input_doorbell(&mut rustos_command, &layout.dvm_input_ring, &layout.dvm_input_doorbell, 0);
     if let Some(doorbell) = layout.dvm_display_doorbell.as_deref() {
-        append_dvm_display_doorbell(&mut rustos_command, doorbell);
+        let ctrl_region = layout
+            .gui_dvm_surfaces
+            .as_deref()
+            .context("GUI-DVM control region missing")?;
+        append_dvm_display_doorbell(&mut rustos_command, ctrl_region, doorbell, 0);
         append_dvm_display_pixels(
             &mut rustos_command,
             layout
@@ -262,17 +215,16 @@ fn spawn_rustos_guest(
             true,
             rustos_ram_mib,
         );
-    } else {
-        rustos_command.arg("-device").arg(format!(
-            "virtio-gpu-pci,id=rustos-virtio-gpu,xres={},yres={}",
-            layout.display_geometry.width, layout.display_geometry.height
-        ));
     }
-    append_dvm_network_ivshmem(&mut rustos_command, layout);
+    append_dvm_network_ivshmem(&mut rustos_command, layout, 0);
     if let Some(doorbell) = layout.dvm_block_doorbell.as_deref() {
-        append_dvm_block_doorbell(&mut rustos_command, doorbell);
+        let aperture = layout
+            .dvm_block_aperture
+            .as_deref()
+            .context("DVM block doorbell exists without an aperture")?;
+        append_dvm_block_doorbell(&mut rustos_command, aperture, doorbell, 0);
     }
-    append_fault_injection(config, &mut rustos_command);
+    append_fault_injection(config, layout, &mut rustos_command)?;
     let stderr = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -284,19 +236,139 @@ fn spawn_rustos_guest(
         .stderr(Stdio::from(stderr));
     rustos_command
         .spawn()
-        .context("failed to start RustOS QEMU/KVM guest")
+        .context("failed to start RustOS Cloud Hypervisor/KVM guest")
 }
 
+/// Picks a host-routable IPv4 DNS server for `passt --dns-host`.
+///
+/// Host `/etc/resolv.conf` often points at local stubs (`127.0.0.53`) or VPN
+/// resolvers (`100.100.100.100`), which are unreachable from `passt`'s outbound
+/// template interface. Fall back to `8.8.8.8` when no routable IPv4 exists.
+fn select_passt_dns_host(resolv_conf: &str) -> String {
+    for line in resolv_conf.lines() {
+        let mut parts = line.split_whitespace();
+        let Some("nameserver") = parts.next() else {
+            continue;
+        };
+        let Some(ip_str) = parts.next() else {
+            continue;
+        };
+        if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+            let [a, b, _, _] = ip.octets();
+            let cgnat = a == 100 && (64..=127).contains(&b);
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !cgnat {
+                return ip.to_string();
+            }
+        }
+    }
+    "8.8.8.8".to_owned()
+}
+
+fn spawn_passt_sidecar(passt_bin: &Path, socket_path: &Path, log_path: &Path) -> Result<Child> {
+    if socket_path.exists() {
+        fs::remove_file(socket_path).with_context(|| {
+            format!("remove stale passt socket {}", socket_path.display())
+        })?;
+    }
+    let upstream_dns = fs::read_to_string("/etc/resolv.conf")
+        .map(|text| select_passt_dns_host(&text))
+        .unwrap_or_else(|_| "8.8.8.8".to_owned());
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path)?
+        .into_parts()
+        .0;
+    let mut cmd = Command::new(passt_bin);
+    cmd.args(["--vhost-user", "-f", "-s"])
+        .arg(socket_path)
+        .args([
+            "-4",
+            "-a",
+            "10.0.2.15",
+            "-n",
+            "24",
+            "-g",
+            "10.0.2.2",
+            "-D",
+            "10.0.2.3",
+            "--dns-forward",
+            "10.0.2.3",
+            "--dns-host",
+            &upstream_dns,
+            "--map-host-loopback",
+            "10.0.2.2",
+            "-t",
+            "none",
+            "-u",
+            "none",
+            "-M",
+            "52:54:00:12:34:56",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn DVM passt backend {}", passt_bin.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !socket_path.exists() {
+        if let Some(status) = child.try_wait()? {
+            bail!(
+                "passt vhost-user exited before listening ({status}); inspect {}",
+                log_path.display()
+            );
+        }
+        if Instant::now() >= deadline {
+            stop_guest(&mut child);
+            bail!(
+                "timed out waiting for passt socket {}",
+                socket_path.display()
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(child)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_dvm_guest(
-    qemu: &Path,
+    bins: &CloudHypervisorBins,
     artifacts: &DvmArtifacts,
     layout: &KvmLayout,
     options: &SmokeOptions,
     guest_display: GuestDisplay,
     host_render_node: Option<&Path>,
+    vsock_base: &Path,
+    expected_dvm_pid: &Arc<AtomicI32>,
+    dvm_sidecars: &SidecarGuard,
     append_logs: bool,
 ) -> Result<Child> {
-    let mut dvm_command = Command::new(qemu);
+    dvm_sidecars.stop_all();
+    for sock in [
+        &layout.dvm_gpu_scanout_socket,
+        &layout.dvm_gpu_screendump_socket,
+        &layout.dvm_kbd_socket,
+        &layout.dvm_tablet_socket,
+    ] {
+        if sock.exists() {
+            fs::remove_file(sock).with_context(|| format!("remove stale {}", sock.display()))?;
+        }
+    }
+    let passt_socket = if let Some(passt_bin) = bins.passt.as_deref() {
+        let child = spawn_passt_sidecar(
+            passt_bin,
+            &layout.dvm_net_passt_socket,
+            &layout.dvm_passt_log,
+        )?;
+        dvm_sidecars.push(child);
+        Some(layout.dvm_net_passt_socket.as_path())
+    } else {
+        None
+    };
+
+    let mut dvm_command = Command::new(&bins.vmm);
     let dvm_append = if options.exercise_input {
         format!(
             "console=ttyS0 preempt=full rustos.dvm.input-selftest=1 rustos.dvm.display-width={} rustos.dvm.display-height={}",
@@ -308,15 +380,6 @@ fn spawn_dvm_guest(
             layout.display_geometry.width, layout.display_geometry.height
         )
     };
-    if layout.dvm_monitor.exists() {
-        fs::remove_file(&layout.dvm_monitor).with_context(|| {
-            format!(
-                "remove stale DVM QEMU monitor socket {}",
-                layout.dvm_monitor.display()
-            )
-        })?;
-    }
-    let dvm_display = qemu_display_backend(guest_display, host_render_node, options.fit_host_window)?;
     if guest_display == GuestDisplay::DvmGtk {
         let render_node =
             host_render_node.context("GTK display lost its validated host render node")?;
@@ -328,49 +391,47 @@ fn spawn_dvm_guest(
         dvm_command.env("DRI_PRIME", dri_prime);
     }
     dvm_command
-        .arg("-name")
-        .arg("rustos-linux-dvm-kvm")
-        .args([
-            "-machine",
-            dvm_machine(),
-            "-cpu",
-            "host",
-            "-m",
-            DVM_GUEST_MEMORY,
-            "-smp",
-            "2",
-        ])
-        .arg("-kernel")
+        .arg("--cpus")
+        .arg("boot=2")
+        .arg("--memory")
+        .arg(if passt_socket.is_some() {
+            "size=1024M,shared=on"
+        } else {
+            "size=1024M"
+        })
+        .arg("--console")
+        .arg("off")
+        .arg("--kernel")
         .arg(&artifacts.kernel)
-        .arg("-initrd")
+        .arg("--initramfs")
         .arg(&artifacts.rootfs)
-        .args([
-            "-append",
-            &dvm_append,
-            "-display",
-            &dvm_display,
-            "-vga",
-            "none",
-            "-no-reboot",
-        ])
-        .arg("-chardev")
+        .arg("--cmdline")
+        .arg(&dvm_append)
+        .arg("--serial")
         .arg(format!(
-            "file,id=serial,path={},append={}",
-            layout.dvm_serial_log.display(),
-            if append_logs { "on" } else { "off" },
+            "file={}",
+            ch_option_path(&layout.dvm_serial_log)?
         ))
-        .args(["-serial", "chardev:serial"])
-        .arg("-monitor")
-        .arg(format!("unix:{},server,nowait", layout.dvm_monitor.display()))
-        .arg("-device")
-        .arg(format!("vhost-vsock-pci,guest-cid={}", layout.guest_cid))
-        .arg("-fw_cfg")
+        .arg("--vsock")
         .arg(format!(
-            "name=opt/rustos/dvm-control-secret,file={}",
-            layout.dvm_control_secret.display()
+            "cid={},socket={}",
+            layout.guest_cid,
+            ch_option_path(vsock_base)?
+        ))
+        .arg("--fw-cfg-config")
+        .arg(format!(
+            "items=[name=opt/rustos/dvm-control-secret,file={}]",
+            ch_option_path(&layout.dvm_control_secret)?
         ));
-    append_dvm_network_device(&mut dvm_command, guest_display);
-    if !append_dvm_virtual_gpu(&mut dvm_command, guest_display, layout.display_geometry) {
+    append_dvm_network_device(&mut dvm_command, guest_display, passt_socket);
+    if !append_dvm_virtual_gpu(
+        &mut dvm_command,
+        guest_display,
+        layout.display_geometry,
+        host_render_node,
+        (guest_display == GuestDisplay::DvmGtk).then_some(layout.dvm_gpu_scanout_socket.as_path()),
+        Some(layout.dvm_gpu_screendump_socket.as_path()),
+    ) {
         let bdf = options
             .physical_gpu_bdf
             .as_deref()
@@ -385,12 +446,14 @@ fn spawn_dvm_guest(
         append_physical_gpu(&mut dvm_command, profile, bdf, &firmware);
     }
     if let Some(bdf) = options.physical_usb_bdf.as_deref() {
-        // The DVM agent relays the first keyboard and pointer by evdev
-        // capability. Omit the virtual pair so only the assigned physical USB
-        // controller can supply them.
         append_physical_usb(&mut dvm_command, &canonical_pci_bdf(bdf)?);
     } else {
-        append_dvm_input_devices(&mut dvm_command, guest_display);
+        append_dvm_input_devices(
+            &mut dvm_command,
+            guest_display,
+            Some(layout.dvm_kbd_socket.as_path()),
+            Some(layout.dvm_tablet_socket.as_path()),
+        );
     }
     let stderr = std::fs::OpenOptions::new()
         .create(true)
@@ -402,7 +465,11 @@ fn spawn_dvm_guest(
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr));
     if let Some(doorbell) = layout.dvm_display_doorbell.as_deref() {
-        append_dvm_display_doorbell(&mut dvm_command, doorbell);
+        let ctrl_region = layout
+            .gui_dvm_surfaces
+            .as_deref()
+            .context("GUI-DVM control region missing")?;
+        append_dvm_display_doorbell(&mut dvm_command, ctrl_region, doorbell, 1);
         append_dvm_display_pixels(
             &mut dvm_command,
             layout
@@ -419,9 +486,13 @@ fn spawn_dvm_guest(
             DEFAULT_GUEST_MIB,
         );
     }
-    append_dvm_network_ivshmem(&mut dvm_command, layout);
+    append_dvm_network_ivshmem(&mut dvm_command, layout, 1);
     if let Some(doorbell) = layout.dvm_block_doorbell.as_deref() {
-        append_dvm_block_doorbell(&mut dvm_command, doorbell);
+        let aperture = layout
+            .dvm_block_aperture
+            .as_deref()
+            .context("DVM block doorbell exists without an aperture")?;
+        append_dvm_block_doorbell(&mut dvm_command, aperture, doorbell, 1);
         let disk = layout
             .dvm_block_disk
             .as_deref()
@@ -432,179 +503,146 @@ fn spawn_dvm_guest(
             append_dvm_virtual_storage(&mut dvm_command, disk);
         }
     }
-    dvm_command
+    let child = dvm_command
         .spawn()
-        .context("failed to start Linux DVM QEMU/KVM guest")
+        .context("failed to start Linux DVM Cloud Hypervisor/KVM guest")?;
+    let pid = i32::try_from(child.id()).context("DVM VMM PID overflows pid_t")?;
+    expected_dvm_pid.store(pid, Ordering::Release);
+
+    if let Some(viewer_bin) = bins.display_viewer.as_deref() {
+        let viewer_log = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&layout.dvm_display_log)?
+        .into_parts()
+        .0;
+        let mut viewer = Command::new(viewer_bin);
+        viewer
+            .arg("--scanout-socket")
+            .arg(&layout.dvm_gpu_scanout_socket)
+            .arg("--keyboard-socket")
+            .arg(&layout.dvm_kbd_socket)
+            .arg("--tablet-socket")
+            .arg(&layout.dvm_tablet_socket)
+            .arg("--width")
+            .arg(layout.display_geometry.width.to_string())
+            .arg("--height")
+            .arg(layout.display_geometry.height.to_string())
+            .args(dvm_display_backend_flags(guest_display, options.fit_host_window))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(viewer_log.try_clone()?))
+            .stderr(Stdio::from(viewer_log));
+        let viewer_child = viewer.spawn().with_context(|| {
+            format!("failed to start Cloud Hypervisor display viewer {}", viewer_bin.display())
+        })?;
+        dvm_sidecars.push(viewer_child);
+    }
+    Ok(child)
 }
 
-fn append_dvm_input_doorbell(command: &mut Command, socket_path: &Path) {
-    command
-        .arg("-chardev")
-        .arg(format!(
-            "socket,id=dvm-input-doorbell,path={}",
-            socket_path.display(),
-        ))
-        .arg("-device")
-        .arg("ivshmem-doorbell,vectors=1,chardev=dvm-input-doorbell");
+fn append_dvm_input_doorbell(command: &mut Command, aperture_path: &Path, socket_path: &Path, peer: u8) {
+    command.arg("--ivshmem").arg(format!(
+        "path={},size={DVM_INPUT_RING_APERTURE_BYTES},socket={},peer={peer},vectors=1",
+        aperture_path.display(),
+        socket_path.display(),
+    ));
 }
 
-fn append_dvm_display_doorbell(command: &mut Command, socket_path: &Path) {
-    command
-        .arg("-chardev")
-        .arg(format!(
-            "socket,id=dvm-display-doorbell,path={}",
-            socket_path.display(),
-        ))
-        .arg("-device")
-        .arg("ivshmem-doorbell,vectors=2,chardev=dvm-display-doorbell");
+fn append_dvm_display_doorbell(command: &mut Command, aperture_path: &Path, socket_path: &Path, peer: u8) {
+    command.arg("--ivshmem").arg(format!(
+        "path={},size={DVM_DISPLAY_REGION_BYTES},socket={},peer={peer},vectors=2",
+        aperture_path.display(),
+        socket_path.display(),
+    ));
 }
 
-fn append_dvm_block_doorbell(command: &mut Command, socket_path: &Path) {
-    command
-        .arg("-chardev")
-        .arg(format!(
-            "socket,id=dvm-block-doorbell,path={}",
-            socket_path.display(),
-        ))
-        .arg("-device")
-        .arg("ivshmem-doorbell,vectors=1,chardev=dvm-block-doorbell");
+fn append_dvm_block_doorbell(command: &mut Command, aperture_path: &Path, socket_path: &Path, peer: u8) {
+    command.arg("--ivshmem").arg(format!(
+        "path={},size={DVM_BLOCK_APERTURE_BYTES},socket={},peer={peer},vectors=1",
+        aperture_path.display(),
+        socket_path.display(),
+    ));
 }
 
-/// The storage DVM's virtual disk frontend: one paravirtual `virtio-blk-pci`
-/// function, which is the DVM's only admitted storage controller, presenting
-/// exactly the declared storage geometry (`DVM_STORAGE_*_BLOCK_BYTES`) that the
-/// signed transport header carries. virtio-blk keeps up to a queue's worth of
-/// commands in flight, unlike the former emulated ATAPI frontend that executed
-/// one command at a time. The Linux relay classifies the function from the
-/// guest kernel's own PCI/virtio identity and reads the geometry back from the
-/// kernel, so nothing in the relay or RustOS depends on this harness choice.
-fn dvm_storage_device_arg() -> String {
+/// The storage DVM's virtual disk frontend: one paravirtual virtio-blk device,
+/// which is the DVM's only admitted storage controller. The Linux relay reads
+/// logical/physical geometry back from the kernel (`BLKSSZGET`/`BLKPBSZGET`).
+fn dvm_storage_device_arg(disk: &Path, readonly: bool) -> String {
     format!(
-        "virtio-blk-pci,drive=dvm-storage-disk,id=dvm-storage-disk-device,logical_block_size={DVM_STORAGE_LOGICAL_BLOCK_BYTES},physical_block_size={DVM_STORAGE_PHYSICAL_BLOCK_BYTES}"
+        "path={},readonly={},image_type=raw,sparse=off,id=dvm-storage-disk",
+        disk.display(),
+        if readonly { "on" } else { "off" }
     )
 }
 
 fn append_dvm_virtual_storage(command: &mut Command, disk: &Path) {
     command
-        .arg("-drive")
-        // `readonly=on` is the L0 end of read-only enforcement: QEMU opens the
-        // backing file read-only and virtio-blk advertises VIRTIO_BLK_F_RO, so
-        // Linux marks the disk read-only (`BLKROGET`). The signed header's
-        // READ_ONLY flag must agree, and the relay then never opens the device
-        // writable and refuses every mutation request.
-        .arg(format!(
-            "file={},format=raw,if=none,id=dvm-storage-disk,cache=none,aio=threads,readonly=on",
-            disk.display()
-        ))
-        .arg("-device")
-        .arg(dvm_storage_device_arg());
+        .arg("--disk")
+        // `readonly=on` is the L0 end of read-only enforcement: Cloud Hypervisor
+        // opens the backing file read-only and advertises VIRTIO_BLK_F_RO, so
+        // Linux marks the disk read-only (`BLKROGET`).
+        .arg(dvm_storage_device_arg(disk, true));
 }
 
 fn append_dvm_display_pixels(command: &mut Command, path: &Path, read_only: bool, guest_mib: u64) {
-    let mut backend = format!(
-        "memory-backend-file,id=dvm-display-pixels,mem-path={},size={},share=on",
+    command.arg("--pmem").arg(format!(
+        "file={},size={},readonly={},addr={}",
         path.display(),
-        DVM_DISPLAY_REGION_BYTES
-    );
-    if read_only {
-        backend.push_str(",readonly=on,rom=on");
-    } else {
-        // Fault every tmpfs page before the VFIO device is attached in the
-        // second QEMU process. IOMMUFD must never discover an unpinnable or
-        // unpopulated source aperture only after device activation.
-        backend.push_str(",prealloc=on");
-    }
-    command
-        .arg("-object")
-        .arg(backend)
-        .arg("-device")
-        .arg(format!(
-            "virtio-pmem-pci,id=dvm-display-pmem,memdev=dvm-display-pixels,memaddr={}",
-            dvm_pmem_base_for(guest_mib)
-        ));
+        DVM_DISPLAY_REGION_BYTES,
+        if read_only { "on" } else { "off" },
+        dvm_pmem_base_for(guest_mib)
+    ));
 }
 
 fn append_dvm_writable_virtual_storage(command: &mut Command, disk: &Path) {
     command
-        .arg("-drive")
-        .arg(format!(
-            "file={},format=raw,if=none,id=dvm-storage-disk,cache=none,aio=threads",
-            disk.display()
-        ))
-        .arg("-device")
-        .arg(dvm_storage_device_arg());
+        .arg("--disk")
+        .arg(dvm_storage_device_arg(disk, false));
 }
 
-/// Both guests need write access; only the first QEMU preallocates the backing.
-fn append_dvm_app_buffer_aperture(command: &mut Command, path: &Path, prealloc: bool, guest_mib: u64) {
-    let mut backend = format!(
-        "memory-backend-file,id=dvm-app-buffers,mem-path={},size={},share=on",
-        path.display(), DVM_APP_BUFFER_REGION_BYTES
-    );
-    if prealloc { backend.push_str(",prealloc=on"); }
-    command.arg("-object").arg(backend).arg("-device").arg(format!(
-        "virtio-pmem-pci,id=dvm-app-buffer-pmem,memdev=dvm-app-buffers,memaddr={}",
+fn append_dvm_app_buffer_aperture(command: &mut Command, path: &Path, _prealloc: bool, guest_mib: u64) {
+    command.arg("--pmem").arg(format!(
+        "file={},size={},readonly=off,addr={}",
+        path.display(),
+        DVM_APP_BUFFER_REGION_BYTES,
         driver_domain_protocol::dvm_app_buffer_phys_addr(dvm_pmem_base_for(guest_mib))
             .expect("RAM size is range-checked")
     ));
 }
 
-/// Add an already-bound device from the sealed physical-GPU profile registry.
-///
-/// QEMU 11.0 exposes each mmap-able VFIO PCI BAR through the kernel's
-/// VFIO_DEVICE_FEATURE_DMA_BUF API before IOMMUFD maps it. Keep BAR mmap enabled:
-/// `x-no-mmap=on` bypasses that API, falls back to slow MMIO, and recreates the
-/// unsupported PCI-BAR mapping that caused QEMU 10.2.1 to abort before DVM boot.
 fn append_physical_usb(command: &mut Command, bdf: &str) {
-    // A separate IOAS keeps this lab attachment independent of the GPU path.
     command
-        .args(["-object", "iommufd,id=iommufd-usb"])
-        .arg("-device")
-        .arg(format!("vfio-pci,host={bdf},iommufd=iommufd-usb"));
+        .arg("--device")
+        .arg(format!("path=/sys/bus/pci/devices/{bdf},iommu=off,id=vfio-usb"));
 }
 
 fn append_physical_gpu(
     command: &mut Command,
     profile: PhysicalGpuProfile,
     bdf: &str,
-    firmware: &Path,
+    _firmware: &Path,
 ) {
-    command.args(["-object", "iommufd,id=iommufd0"]);
-    match profile.firmware_kind {
-        PhysicalGpuFirmwareKind::AmdVfct => {
-            command
-                .arg("-acpitable")
-                .arg(format!("file={}", firmware.display()));
-        }
-    }
+    let _ = profile;
     command
-        .args(["-trace", "enable=vfio_listener_region_add_ram"])
-        .args(["-trace", "enable=iommufd_backend_map_dma"])
-        .args(["-trace", "enable=iommufd_backend_map_file_dma"])
-        .args(["-trace", "enable=vfio_region_dmabuf"])
-        .arg("-device")
-        .arg(format!(
-            "vfio-pci,host={bdf},iommufd=iommufd0,addr={},rombar=0",
-            profile.guest_address
-        ));
+        .arg("--device")
+        .arg(format!("path=/sys/bus/pci/devices/{bdf},iommu=off,id=vfio-gpu"));
 }
 
-fn append_dvm_network_ivshmem(command: &mut Command, layout: &KvmLayout) {
-    if let Some(path) = layout.dvm_network_doorbell.as_deref() {
-        command
-            .arg("-chardev")
-            .arg(format!("socket,id=dvm-network-doorbell,path={}", path.display()))
-            .arg("-device")
-            .arg("ivshmem-doorbell,vectors=1,chardev=dvm-network-doorbell");
+fn append_dvm_network_ivshmem(command: &mut Command, layout: &KvmLayout, peer: u8) {
+    if let Some(socket_path) = layout.dvm_network_doorbell.as_deref()
+        && let Some(shm_path) = layout.dvm_network_shmem.as_deref()
+    {
+        command.arg("--ivshmem").arg(format!(
+            "path={},size={DVM_NET_REGION_BYTES},socket={},peer={peer},vectors=1",
+            shm_path.display(),
+            socket_path.display()
+        ));
     } else if let Some(path) = layout.dvm_network_shmem.as_deref() {
-        command
-            .arg("-object")
-            .arg(format!(
-                "memory-backend-file,id=dvm-network-shm,mem-path={},size={},share=on",
-                path.display(), DVM_NET_REGION_BYTES
-            ))
-            .arg("-device")
-            .arg("ivshmem-plain,memdev=dvm-network-shm");
+        command.arg("--ivshmem").arg(format!(
+            "path={},size={DVM_NET_REGION_BYTES}",
+            path.display()
+        ));
     }
 }
 
@@ -616,17 +654,23 @@ fn wait_for_network_peers(server: Option<&IvshmemDoorbellServer>, peers: usize) 
     Ok(())
 }
 
-fn append_fault_injection(config: &Config, command: &mut Command) {
+fn append_fault_injection(config: &Config, layout: &KvmLayout, command: &mut Command) -> Result<()> {
     if !config.project.fault_injection.enabled {
-        return;
+        return Ok(());
     }
-    // QEMU option values separate on ',' and escape it by doubling.
-    let payload = config.project.fault_injection.rules.join(";").replace(',', ",,");
+    let payload = config.project.fault_injection.rules.join(";");
     if !payload.is_empty() {
-        command
-            .arg("-fw_cfg")
-            .arg(format!("name=opt/rustos/fault-injection,string={payload}"));
+        fs::write(&layout.rustos_fault_injection_file, payload.as_bytes())?;
+        fs::set_permissions(
+            &layout.rustos_fault_injection_file,
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+        command.arg("--fw-cfg-config").arg(format!(
+            "items=[name=opt/rustos/fault-injection,file={}]",
+            ch_option_path(&layout.rustos_fault_injection_file)?
+        ));
     }
+    Ok(())
 }
 
 /// Drain readiness and any already-queued terminal error together. Reading only
@@ -1084,13 +1128,15 @@ fn archive_recovery_log(path: &Path) -> Result<()> {
 }
 
 struct RecoveryHarness<'a> {
-    qemu: &'a Path,
+    bins: &'a CloudHypervisorBins,
     config: &'a Config,
     artifacts: &'a DvmArtifacts,
     layout: &'a KvmLayout,
     options: &'a SmokeOptions,
     guest_display: GuestDisplay,
     host_render_node: Option<&'a Path>,
+    expected_dvm_pid: &'a Arc<AtomicI32>,
+    dvm_sidecars: &'a SidecarGuard,
     input_doorbell: &'a IvshmemDoorbellServer,
     display_doorbell: Option<&'a IvshmemDoorbellServer>,
     block_doorbell: Option<&'a IvshmemDoorbellServer>,
@@ -1112,6 +1158,7 @@ impl RecoveryHarness<'_> {
             // DVM. Keeping the old DVM alive would leave active headers that a
             // fresh kernel must correctly reject, but could never reset.
             stop_guest(dvm);
+            self.dvm_sidecars.stop_all();
             thread::sleep(Duration::from_millis(150));
             if let Some(server) = self.display_doorbell {
                 server
@@ -1149,15 +1196,11 @@ impl RecoveryHarness<'_> {
                 create_dvm_block_aperture(aperture, disk, &self.config.storage_epoch_signing_key)
                     .context("reset signed DVM block region")?;
             }
-            // QEMU's file chardev does not preserve append semantics uniformly
-            // across supported distro builds. Give a fresh guest a fresh
-            // capture and archive the predecessor instead of using a byte
-            // offset that may point into a rewritten file.
             archive_recovery_log(&self.layout.debugcon_log)?;
             archive_recovery_log(&self.layout.rustos_serial_log)?;
             archive_recovery_log(&self.layout.dvm_serial_log)?;
             *rustos = spawn_rustos_guest(
-                self.qemu,
+                self.bins,
                 self.config,
                 self.layout,
                 self.options.rustos_vcpus,
@@ -1178,10 +1221,14 @@ impl RecoveryHarness<'_> {
                     .context("fresh RustOS guest did not reclaim the block peer")?;
             }
             wait_for_network_peers(self.network_doorbell, 1)?;
+            self.expected_dvm_pid.store(0, Ordering::Release);
+            let vsock_base = next_dvm_vsock_base(self.layout);
             let recovery_relay = start_dvm_input_relay(
                 self.config,
                 self.options.timeout,
                 self.layout.guest_cid,
+                vsock_base.clone(),
+                Arc::clone(self.expected_dvm_pid),
                 self.layout.dvm_input_doorbell.clone(),
                 self.layout.dvm_input_ring.clone(),
                 self.layout.dvm_control_secret.clone(),
@@ -1192,12 +1239,15 @@ impl RecoveryHarness<'_> {
                 .wait_for_exact_peer_count(2, DVM_INPUT_FIRST_PEER_TIMEOUT)
                 .context("RustOS reboot input relay did not reclaim the producer peer")?;
             *dvm = spawn_dvm_guest(
-                self.qemu,
+                self.bins,
                 self.artifacts,
                 self.layout,
                 self.options,
                 self.guest_display,
                 self.host_render_node,
+                &vsock_base,
+                self.expected_dvm_pid,
+                self.dvm_sidecars,
                 false,
             )?;
             if let Some(server) = self.display_doorbell {
@@ -1224,6 +1274,7 @@ impl RecoveryHarness<'_> {
         if self.options.recovery_probe.includes_dvm_restart() {
             let rustos_offset = runtime_log_len(&self.layout.debugcon_log)?;
             stop_guest(dvm);
+            self.dvm_sidecars.stop_all();
             thread::sleep(Duration::from_millis(100));
             if let Some(server) = self.display_doorbell {
                 server
@@ -1255,10 +1306,14 @@ impl RecoveryHarness<'_> {
                 None
             };
             archive_recovery_log(&self.layout.dvm_serial_log)?;
+            self.expected_dvm_pid.store(0, Ordering::Release);
+            let vsock_base = next_dvm_vsock_base(self.layout);
             let recovery_relay = start_dvm_input_relay(
                 self.config,
                 self.options.timeout,
                 self.layout.guest_cid,
+                vsock_base.clone(),
+                Arc::clone(self.expected_dvm_pid),
                 self.layout.dvm_input_doorbell.clone(),
                 self.layout.dvm_input_ring.clone(),
                 self.layout.dvm_control_secret.clone(),
@@ -1266,12 +1321,15 @@ impl RecoveryHarness<'_> {
             )
             .context("start authenticated input relay for DVM restart")?;
             *dvm = spawn_dvm_guest(
-                self.qemu,
+                self.bins,
                 self.artifacts,
                 self.layout,
                 self.options,
                 self.guest_display,
                 self.host_render_node,
+                &vsock_base,
+                self.expected_dvm_pid,
+                self.dvm_sidecars,
                 false,
             )?;
             wait_for_network_peers(self.network_doorbell, 2)?;

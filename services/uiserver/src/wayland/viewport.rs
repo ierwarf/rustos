@@ -5,9 +5,8 @@
 //! `wl_surface.commit` promotes it, and pixels are cropped/scaled on the UI
 //! side when a commit completes. Nothing here touches ring 0.
 //!
-//! Scaling is nearest-neighbour: the compositor presents a retained CPU
-//! snapshot and a cheap, deterministic resample keeps the commit path bounded
-//! (the output is capped by `checked_wayland_pixel_count`).
+//! Native-sized and integer-cropped buffers stay pixel-exact. Only actual
+//! resampling uses a center-aligned, premultiplied bilinear filter.
 
 use super::*;
 use wayland_protocols::wp::viewporter::server::{wp_viewport, wp_viewporter};
@@ -28,12 +27,6 @@ pub(super) struct ViewportState {
     pub(super) destination: Option<(usize, usize)>,
 }
 
-impl ViewportState {
-    pub(super) fn is_active(&self) -> bool {
-        self.source.is_some() || self.destination.is_some()
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ViewportError {
     /// The source rectangle is not inside the buffer.
@@ -48,98 +41,14 @@ pub(super) struct ViewportData {
     pub(super) _ticket: LiveObjectTicket,
 }
 
-/// Crop `pixels` (a `width` x `height` buffer) to the viewport source and
-/// resample it to the destination size.
-///
-/// Returns the new pixels and their dimensions. An inactive viewport returns
-/// `Ok(None)` so the caller keeps the original allocation.
-pub(super) fn apply_viewport(
+#[cfg(test)]
+fn apply_viewport(
     pixels: &[u32],
     width: usize,
     height: usize,
     viewport: &ViewportState,
 ) -> Result<Option<(Vec<u32>, usize, usize)>, ViewportError> {
-    if !viewport.is_active() {
-        return Ok(None);
-    }
-    let (sx, sy, sw, sh) = match viewport.source {
-        Some(source) => {
-            let end_x = source.x + source.width;
-            let end_y = source.y + source.height;
-            if source.x < 0.0
-                || source.y < 0.0
-                || end_x > width as f64 + 1e-9
-                || end_y > height as f64 + 1e-9
-            {
-                return Err(ViewportError::OutOfBuffer);
-            }
-            (source.x, source.y, source.width, source.height)
-        }
-        None => (0.0, 0.0, width as f64, height as f64),
-    };
-    let (dw, dh) = match viewport.destination {
-        Some(destination) => destination,
-        None => {
-            if sw.fract() != 0.0 || sh.fract() != 0.0 {
-                return Err(ViewportError::BadSize);
-            }
-            (sw as usize, sh as usize)
-        }
-    };
-    let Some(count) = checked_wayland_pixel_count(dw, dh) else {
-        return Err(ViewportError::BadSize);
-    };
-    if pixels.len() != width.saturating_mul(height) {
-        return Err(ViewportError::OutOfBuffer);
-    }
-    if width == 0 || height == 0 {
-        return Err(ViewportError::OutOfBuffer);
-    }
-    // Integer, unscaled crops need no sampling table or per-pixel gather.
-    // An explicitly configured identity viewport can keep the same Arc too.
-    if sx.fract() == 0.0 && sy.fract() == 0.0 && sw == dw as f64 && sh == dh as f64 {
-        if sx == 0.0 && sy == 0.0 && dw == width && dh == height {
-            return Ok(None);
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(count)
-            .map_err(|_| ViewportError::BadSize)?;
-        for row in sy as usize..sy as usize + dh {
-            let start = row * width + sx as usize;
-            out.extend_from_slice(&pixels[start..start + dw]);
-        }
-        return Ok(Some((out, dw, dh)));
-    }
-    let mut out = Vec::new();
-    if out.try_reserve_exact(count).is_err() {
-        return Err(ViewportError::BadSize);
-    }
-    // The column mapping is the same for every row; compute it once instead
-    // of one f64 divide per output pixel.
-    let mut columns = Vec::new();
-    columns.try_reserve_exact(dw)
-        .map_err(|_| ViewportError::BadSize)?;
-    for dx in 0..dw {
-        let src_x = (sx + (dx as f64 + 0.5) * sw / dw as f64).floor();
-        columns.push((src_x.max(0.0) as usize).min(width - 1));
-    }
-    let mut previous_row = None;
-    for dy in 0..dh {
-        // Sample at the centre of each destination pixel.
-        let src_y = (sy + (dy as f64 + 0.5) * sh / dh as f64).floor();
-        let src_y = (src_y.max(0.0) as usize).min(height - 1);
-        if previous_row == Some(src_y) {
-            // Upscaling frequently repeats an entire sampled row. Its pixels
-            // are already owned and initialized, so copy the finished row.
-            let start = out.len() - dw;
-            out.extend_from_within(start..start + dw);
-            continue;
-        }
-        let row = &pixels[src_y * width..(src_y + 1) * width];
-        out.extend(columns.iter().map(|&src_x| row[src_x]));
-        previous_row = Some(src_y);
-    }
-    Ok(Some((out, dw, dh)))
+    map_buffer_for_output(pixels, width, height, BufferMapping::default(), viewport, 1)
 }
 
 /// Interpret a buffer in surface coordinates (output scale = 1): inverse
@@ -191,10 +100,10 @@ pub(super) fn is_identity_output_mapping(
         && logical_dh.checked_mul(output_scale) == Some(height)
 }
 
-/// Exact nearest-neighbor repeat factor for a retained damage patch. Only
-/// accept mappings whose sample footprint is wholly local to each source
-/// pixel. Non-integer scaling, crops and transforms still remap the full image.
-pub(super) fn damage_repeat(
+/// Integer upscale factor for retained damage. Non-integer scaling, crops
+/// and transforms still remap the full image. Filtered damage includes the
+/// surrounding output pixels that sample a changed source texel.
+pub(super) fn damage_scale(
     width: usize,
     height: usize,
     mapping: BufferMapping,
@@ -251,9 +160,6 @@ pub(super) fn map_buffer_for_output(
     if is_identity_output_mapping(width, height, mapping, viewport, output_scale) {
         return Ok(None);
     }
-    if mapping.transform == 0 && scale == 1 && output_scale == 1 {
-        return apply_viewport(pixels, width, height, viewport);
-    }
     let rotated = matches!(mapping.transform, 1 | 3 | 5 | 7);
     let (tw, th) = if rotated {
         (height, width)
@@ -279,8 +185,12 @@ pub(super) fn map_buffer_for_output(
         None => return Err(ViewportError::BadSize),
     };
     let (dw, dh) = (
-        logical_dw.checked_mul(output_scale).ok_or(ViewportError::BadSize)?,
-        logical_dh.checked_mul(output_scale).ok_or(ViewportError::BadSize)?,
+        logical_dw
+            .checked_mul(output_scale)
+            .ok_or(ViewportError::BadSize)?,
+        logical_dh
+            .checked_mul(output_scale)
+            .ok_or(ViewportError::BadSize)?,
     );
     let count = checked_wayland_pixel_count(dw, dh).ok_or(ViewportError::BadSize)?;
     // Fast path for unrotated integer-aligned 1:1 crops at any output scale.
@@ -293,8 +203,12 @@ pub(super) fn map_buffer_for_output(
             && by.fract() == 0.0
             && bw == dw as f64
             && bh == dh as f64
-            && (bx as usize).checked_add(dw).is_some_and(|end| end <= width)
-            && (by as usize).checked_add(dh).is_some_and(|end| end <= height)
+            && (bx as usize)
+                .checked_add(dw)
+                .is_some_and(|end| end <= width)
+            && (by as usize)
+                .checked_add(dh)
+                .is_some_and(|end| end <= height)
         {
             let bx = bx as usize;
             let by = by as usize;
@@ -314,51 +228,192 @@ pub(super) fn map_buffer_for_output(
     let mut out = Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| ViewportError::BadSize)?;
-    // This runs on the UI thread for every commit of a legacy or transformed
-    // client; the column mapping is row-invariant, so compute it once instead
-    // of two f64 divides per output pixel (8M pixels on a full-screen 2x
-    // output).
     let mut columns = Vec::new();
-    columns.try_reserve_exact(dw)
+    columns
+        .try_reserve_exact(dw)
         .map_err(|_| ViewportError::BadSize)?;
-    for x in 0..dw {
-        let tx = ((sx + (x as f64 + 0.5) * cw / dw as f64) * scale as f64)
-            .floor()
-            .max(0.0) as usize;
-        let tx = tx.min(tw - 1);
-        // Each inverse transform separates into a row base plus a column
-        // offset. Resolve it here once per column, rather than branching and
-        // multiplying for every destination pixel.
-        columns.push(match mapping.transform {
-            0 | 6 => tx,
-            1 | 7 => (height - 1 - tx) * width,
-            2 | 4 => width - 1 - tx,
-            3 | 5 => tx * width,
-            _ => unreachable!(),
-        });
-    }
-    let mut previous_row = None;
+    let horizontal = FilterAxis::new(sx * scale as f64, cw * scale as f64, dw, tw);
+    let vertical = FilterAxis::new(sy * scale as f64, ch * scale as f64, dh, th);
+    let x_offset = |x| match mapping.transform {
+        0 | 6 => x,
+        1 | 7 => (height - 1 - x) * width,
+        2 | 4 => width - 1 - x,
+        3 | 5 => x * width,
+        _ => unreachable!(),
+    };
+    let y_offset = |y| match mapping.transform {
+        0 | 4 => y * width,
+        1 | 5 => y,
+        2 | 6 => (height - 1 - y) * width,
+        3 | 7 => width - 1 - y,
+        _ => unreachable!(),
+    };
+    columns.extend((0..dw).map(|x| horizontal.at(x).map(x_offset)));
+    let mut previous = None;
     for y in 0..dh {
-        let ty = ((sy + (y as f64 + 0.5) * ch / dh as f64) * scale as f64)
-            .floor()
-            .max(0.0) as usize;
-        let ty = ty.min(th - 1);
-        if previous_row == Some(ty) {
+        let rows = vertical.at(y).map(y_offset);
+        if previous == Some(rows) {
             let start = out.len() - dw;
-            out.extend_from_within(start..start + dw);
-            continue;
+            out.extend_from_within(start..);
+        } else {
+            out.extend(
+                columns
+                    .iter()
+                    .map(|&col| sample_bilinear(pixels, col, rows)),
+            );
+            previous = Some(rows);
         }
-        let base = match mapping.transform {
-            0 | 4 => ty * width,
-            1 | 5 => ty,
-            2 | 6 => (height - 1 - ty) * width,
-            3 | 7 => width - 1 - ty,
-            _ => unreachable!(),
-        };
-        out.extend(columns.iter().map(|&offset| pixels[base + offset]));
-        previous_row = Some(ty);
     }
     Ok(Some((out, dw, dh)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Taps {
+    lo: usize,
+    hi: usize,
+    weight: u32,
+}
+
+impl Taps {
+    fn map(self, offset: impl Fn(usize) -> usize) -> Self {
+        Self {
+            lo: offset(self.lo),
+            hi: offset(self.hi),
+            weight: self.weight,
+        }
+    }
+}
+
+struct FilterAxis {
+    start: f64,
+    step: f64,
+    first: usize,
+    last: usize,
+}
+
+impl FilterAxis {
+    fn new(start: f64, extent: f64, count: usize, source_len: usize) -> Self {
+        // Edge-clamp within the viewport: never sample a texel wholly
+        // outside the cropped interval, even when upscaling its outer pixels.
+        let first = (start.floor() as usize).min(source_len - 1);
+        let last = ((start + extent).ceil() as usize)
+            .saturating_sub(1)
+            .clamp(first, source_len - 1);
+        Self {
+            start,
+            step: extent / count as f64,
+            first,
+            last,
+        }
+    }
+
+    fn at(&self, output: usize) -> Taps {
+        let texel = (self.start + (output as f64 + 0.5) * self.step - 0.5)
+            .clamp(self.first as f64, self.last as f64);
+        let lo = texel as usize;
+        let weight = ((texel - lo as f64) * 256.0).round() as u32;
+        if weight == 256 {
+            return Taps {
+                lo: lo + 1,
+                hi: lo + 1,
+                weight: 0,
+            };
+        }
+        Taps {
+            lo,
+            hi: if weight == 0 {
+                lo
+            } else {
+                (lo + 1).min(self.last)
+            },
+            weight,
+        }
+    }
+}
+
+#[inline]
+fn interpolate(a: u32, b: u32, weight: u32) -> u32 {
+    // Two independent 16-bit lanes: 255*256+128 cannot carry into the next
+    // lane. Interpolate stored premultiplied channels, including alpha.
+    const MASK: u32 = 0x00ff_00ff;
+    let pair = |a: u32, b: u32| {
+        ((((a & MASK) * (256 - weight) + (b & MASK) * weight) + 0x0080_0080) >> 8) & MASK
+    };
+    pair(a, b) | (pair(a >> 8, b >> 8) << 8)
+}
+
+#[inline]
+fn sample_bilinear(pixels: &[u32], x: Taps, y: Taps) -> u32 {
+    let row = |base| {
+        let a = pixels[base + x.lo];
+        if x.weight == 0 {
+            a
+        } else {
+            interpolate(a, pixels[base + x.hi], x.weight)
+        }
+    };
+    let a = row(y.lo);
+    if y.weight == 0 {
+        a
+    } else {
+        interpolate(a, row(y.hi), y.weight)
+    }
+}
+
+/// Patch an existing integer-upscaled snapshot from its patched original.
+/// Only a half-source-pixel halo is needed on each side; the same sampler
+/// generates both full and partial frames so repeated damage cannot seam.
+pub(super) fn filter_upscale_damage(
+    output: &mut Arc<Vec<u32>>,
+    original: &[u32],
+    width: usize,
+    height: usize,
+    damage: Rect,
+    factor: usize,
+) -> Option<Rect> {
+    let dw = width.checked_mul(factor)?;
+    let dh = height.checked_mul(factor)?;
+    let right = damage.x.checked_add(damage.width)?;
+    let bottom = damage.y.checked_add(damage.height)?;
+    if factor < 2
+        || width == 0
+        || height == 0
+        || right > width
+        || bottom > height
+        || dw.checked_mul(dh)? != output.len()
+        || width.checked_mul(height)? != original.len()
+    {
+        return None;
+    }
+    if damage.is_empty() {
+        return Some(Rect::empty());
+    }
+    let halo = factor / 2;
+    let x = (damage.x * factor).saturating_sub(halo);
+    let y = (damage.y * factor).saturating_sub(halo);
+    let right = (right * factor).saturating_add(halo).min(dw);
+    let bottom = (bottom * factor).saturating_add(halo).min(dh);
+    let horizontal = FilterAxis::new(0.0, width as f64, dw, width);
+    let vertical = FilterAxis::new(0.0, height as f64, dh, height);
+    let mut columns = Vec::new();
+    columns.try_reserve_exact(right - x).ok()?;
+    columns.extend((x..right).map(|x| horizontal.at(x)));
+    let pixels = Arc::make_mut(output);
+    for row in y..bottom {
+        let rows = vertical.at(row).map(|y| y * width);
+        for (dst, &column) in pixels[row * dw + x..row * dw + right]
+            .iter_mut()
+            .zip(&columns)
+        {
+            *dst = sample_bilinear(original, column, rows);
+        }
+    }
+    Some(Rect {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    })
 }
 
 impl GlobalDispatch<wp_viewporter::WpViewporter, ()> for WaylandState {
@@ -631,7 +686,7 @@ mod tests {
         let (out, w, h) = map_buffer(&gradient(4, 4), 4, 4, mapping, &ViewportState::default())
             .unwrap()
             .unwrap();
-        assert_eq!((w, h, out), (2, 2, vec![5, 7, 13, 15]));
+        assert_eq!((w, h, out), (2, 2, vec![3, 5, 11, 13]));
         // An odd-sized buffer at scale 2 (Chrome's cursor surface) is accepted:
         // the logical size rounds up and the last column repeats.
         let (out, w, h) = map_buffer(&gradient(3, 2), 3, 2, mapping, &ViewportState::default())
@@ -643,7 +698,10 @@ mod tests {
                 &gradient(3, 2),
                 3,
                 2,
-                BufferMapping { transform: 0, scale: 0 },
+                BufferMapping {
+                    transform: 0,
+                    scale: 0
+                },
                 &ViewportState::default()
             ),
             Err(ViewportError::BufferSize)
@@ -662,7 +720,7 @@ mod tests {
         let (pixels, _, _) = map_buffer(&original, 2, 2, BufferMapping::default(), &viewport)
             .unwrap()
             .unwrap();
-        assert_eq!(pixels, vec![3]);
+        assert_eq!(pixels, vec![2]);
     }
 
     #[test]
@@ -722,25 +780,86 @@ mod tests {
     }
 
     #[test]
-    fn destination_scales_nearest_neighbour_in_both_directions() {
-        let pixels = gradient(2, 2);
+    fn destination_filter_blends_premultiplied_pixels_without_touching_native_size() {
+        let pixels = [0, 0x8080_0000];
         let up = ViewportState {
             source: None,
-            destination: Some((4, 4)),
+            destination: Some((4, 1)),
         };
-        let (out, w, h) = apply_viewport(&pixels, 2, 2, &up).unwrap().unwrap();
-        assert_eq!((w, h), (4, 4));
-        assert_eq!(&out[..4], &[0, 0, 1, 1]);
-        assert_eq!(&out[12..], &[2, 2, 3, 3]);
+        let (out, w, h) = apply_viewport(&pixels, 2, 1, &up).unwrap().unwrap();
+        assert_eq!((w, h), (4, 1));
+        assert_eq!(out, [0, 0x2020_0000, 0x6060_0000, 0x8080_0000]);
         let down = ViewportState {
             source: None,
             destination: Some((1, 1)),
         };
-        let (out, w, h) = apply_viewport(&gradient(4, 4), 4, 4, &down)
-            .unwrap()
-            .unwrap();
-        assert_eq!((w, h), (1, 1));
-        assert_eq!(out.len(), 1);
+        assert_eq!(
+            apply_viewport(&pixels, 2, 1, &down).unwrap().unwrap().0,
+            [0x4040_0000]
+        );
+        assert_eq!(
+            apply_viewport(&pixels, 2, 1, &ViewportState::default()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn filtered_crop_does_not_sample_texels_outside_the_source() {
+        let viewport = ViewportState {
+            source: Some(ViewportSource {
+                x: 1.0,
+                y: 0.0,
+                width: 2.0,
+                height: 1.0,
+            }),
+            destination: Some((4, 1)),
+        };
+        let original = [0xffff_0000, 0xff00_0000, 0xff00_00ff, 0xff00_ff00];
+        let (out, _, _) = apply_viewport(&original, 4, 1, &viewport).unwrap().unwrap();
+        assert_eq!(out, [0xff00_0000, 0xff00_0040, 0xff00_00bf, 0xff00_00ff]);
+    }
+
+    #[test]
+    fn filtered_damage_matches_a_full_resample_at_edges_and_inside() {
+        let (width, height) = (5, 4);
+        let base = vec![0xff15_283f; width * height];
+        let viewport = ViewportState::default();
+        for factor in 2..=4 {
+            let map = |pixels: &[u32]| {
+                map_buffer_for_output(
+                    pixels,
+                    width,
+                    height,
+                    BufferMapping::default(),
+                    &viewport,
+                    factor,
+                )
+                .unwrap()
+                .unwrap()
+                .0
+            };
+            let before = map(&base);
+            let mut original = base.clone();
+            let mut patched = Arc::new(before);
+            for (x, y) in [(0, 0), (2, 1), (width - 1, height - 1)] {
+                original[y * width + x] = 0x8080_1080;
+                let damage = Rect {
+                    x,
+                    y,
+                    width: 1,
+                    height: 1,
+                };
+                let halo =
+                    filter_upscale_damage(&mut patched, &original, width, height, damage, factor)
+                        .unwrap();
+                assert!(halo.width <= factor * 2 && halo.height <= factor * 2);
+                assert_eq!(
+                    patched.as_slice(),
+                    map(&original),
+                    "factor={factor}, pixel=({x},{y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -781,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_column_mapping_matches_the_per_pixel_formula() {
+    fn filtered_transform_matches_remapping_a_physically_reoriented_buffer() {
         let (width, height) = (6_usize, 4_usize);
         let pixels = gradient(width, height);
         let viewport = ViewportState {
@@ -801,18 +920,14 @@ mod tests {
                     .unwrap()
                     .unwrap();
             let rotated = matches!(transform, 1 | 3 | 5 | 7);
-            let (tw, th) = if rotated { (height, width) } else { (width, height) };
-            let src = viewport.source.unwrap();
-            let mut expected = Vec::new();
-            for y in 0..dh {
-                for x in 0..dw {
-                    let tx = ((src.x + (x as f64 + 0.5) * src.width / dw as f64) * scale as f64)
-                        .floor()
-                        .max(0.0) as usize;
-                    let ty = ((src.y + (y as f64 + 0.5) * src.height / dh as f64) * scale as f64)
-                        .floor()
-                        .max(0.0) as usize;
-                    let (tx, ty) = (tx.min(tw - 1), ty.min(th - 1));
+            let (tw, th) = if rotated {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let mut reoriented = Vec::new();
+            for ty in 0..th {
+                for tx in 0..tw {
                     let (bx, by) = match transform {
                         0 => (tx, ty),
                         1 => (ty, height - 1 - tx),
@@ -823,9 +938,23 @@ mod tests {
                         6 => (tx, height - 1 - ty),
                         _ => (width - 1 - ty, height - 1 - tx),
                     };
-                    expected.push(pixels[by * width + bx]);
+                    reoriented.push(pixels[by * width + bx]);
                 }
             }
+            let expected = map_buffer_for_output(
+                &reoriented,
+                tw,
+                th,
+                BufferMapping {
+                    transform: 0,
+                    scale,
+                },
+                &viewport,
+                output_scale,
+            )
+            .unwrap()
+            .unwrap()
+            .0;
             assert_eq!((dw, dh), (15, 9), "transform {transform}");
             assert_eq!(out, expected, "transform {transform}");
         }

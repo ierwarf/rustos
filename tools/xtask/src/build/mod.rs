@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::Result;
 use crate::config::Config;
 use crate::layering::validate_workspace_layering;
@@ -511,13 +513,51 @@ fn ensure_targets(config: &Config) -> Result<()> {
     run_command(&mut command)
 }
 
+fn efi_inputs_digest(
+    config: &Config,
+    signing: &GrubSigningMaterial,
+    grub_cfg_text: &str,
+    modules: &str,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"efi-v1\0");
+    hasher.update(grub_cfg_text.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(signing.signing_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(modules.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(fs::read(&signing.pubkey)?);
+    if let Some(sbat) = config.rustos_grub_sbat.as_ref() {
+        hasher.update(b"\0sbat:");
+        hasher.update(fs::read(sbat)?);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn build_efi(config: &Config) -> Result<()> {
     let signing = ensure_grub_signing_material(config)?;
 
-    sign_nucleus_with(config, &signing)?;
+    let nucleus = config.artifact_nucleus_elf_path();
+    let signature = config.artifact_nucleus_signature_path();
+    if !output_is_fresh(&signature, &[nucleus, signing.pubkey.clone()])? {
+        sign_nucleus_with(config, &signing)?;
+    }
 
+    let grub_cfg_text = "# The standalone EFI image contains these preload modules. Load them before\n# enabling detached-signature enforcement, because Ubuntu GRUB does not ship\n# detached signatures for individual embedded modules.\ninsmod serial\nserial --speed=115200\nterminal_input serial\nterminal_output serial console\ninsmod search\ninsmod search_fs_file\ninsmod multiboot2\nset check_signatures=enforce\n# RustOS owns graphical output after the nucleus starts. Keep GRUB on the\n# firmware text/serial consoles because some OVMF GOP implementations reject\n# gfxterm's automatic mode selection.\nsearch --file --set=root /nucleus.elf\nmultiboot2 ($root)/nucleus.elf\nmodule2 ($root)/system/boot/early-system.img rustos-early-system\nboot\n";
+    let modules = config.rustos_grub_modules.as_deref().unwrap_or(
+        "normal serial multiboot2 part_msdos part_gpt fat search search_fs_file ls gcry_rsa gcry_sha256 gcry_sha512 pgp memdisk tar",
+    );
     let artifact = config.artifact_boot_efi_path();
+    let stamp_path = artifact.with_extension("EFI.inputs");
+    let digest = efi_inputs_digest(config, &signing, grub_cfg_text, modules)?;
+    if artifact.is_file() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(digest.as_str()) {
+        return Ok(());
+    }
+
     remove_file_if_exists(&artifact)?;
+    let _ = remove_file_if_exists(&stamp_path);
     let parent = artifact
         .parent()
         .with_context(|| format!("boot artifact has no parent: {}", artifact.display()))?;
@@ -525,10 +565,7 @@ fn build_efi(config: &Config) -> Result<()> {
 
     let temp_dir = create_temp_dir("rustos-grub")?;
     let grub_cfg = temp_dir.path().join("grub.cfg");
-    fs::write(
-        &grub_cfg,
-        "# The standalone EFI image contains these preload modules. Load them before\n# enabling detached-signature enforcement, because Ubuntu GRUB does not ship\n# detached signatures for individual embedded modules.\ninsmod serial\nserial --speed=115200\nterminal_input serial\nterminal_output serial console\ninsmod search\ninsmod search_fs_file\ninsmod multiboot2\nset check_signatures=enforce\n# RustOS owns graphical output after the nucleus starts. Keep GRUB on the\n# firmware text/serial consoles because some OVMF GOP implementations reject\n# gfxterm's automatic mode selection.\nsearch --file --set=root /nucleus.elf\nmultiboot2 ($root)/nucleus.elf\nmodule2 ($root)/system/boot/early-system.img rustos-early-system\nboot\n",
-    )?;
+    fs::write(&grub_cfg, grub_cfg_text)?;
     let grub_cfg_signature = temp_dir.path().join("grub.cfg.sig");
     sign_detached(config, &signing, &grub_cfg, &grub_cfg_signature)?;
 
@@ -543,9 +580,7 @@ fn build_efi(config: &Config) -> Result<()> {
         .arg("--modules")
         .arg("memdisk tar normal serial pgp gcry_rsa gcry_sha256 gcry_sha512 fat part_msdos part_gpt search search_fs_file ls multiboot2")
         .arg("--install-modules")
-        .arg(config.rustos_grub_modules.as_deref().unwrap_or(
-            "normal serial multiboot2 part_msdos part_gpt fat search search_fs_file ls gcry_rsa gcry_sha256 gcry_sha512 pgp memdisk tar",
-        ))
+        .arg(modules)
         .arg(format!("/boot/grub/grub.cfg={}", grub_cfg.display()))
         .arg(format!(
             "/boot/grub/grub.cfg.sig={}",
@@ -556,7 +591,9 @@ fn build_efi(config: &Config) -> Result<()> {
     }
     // `temp_dir` only carries the embedded grub.cfg inputs and removes itself
     // when it drops, including on an early `?` return above.
-    run_command(&mut command)
+    run_command(&mut command)?;
+    fs::write(&stamp_path, &digest)?;
+    Ok(())
 }
 
 pub(crate) fn build_nucleus(config: &Config) -> Result<()> {
@@ -736,7 +773,9 @@ fn export_grub_pubkey(
             output.status
         );
     }
-    fs::write(pubkey, output.stdout)?;
+    if fs::read(pubkey).ok().as_deref() != Some(output.stdout.as_slice()) {
+        fs::write(pubkey, output.stdout)?;
+    }
     Ok(())
 }
 

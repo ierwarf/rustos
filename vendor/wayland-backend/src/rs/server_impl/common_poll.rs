@@ -90,10 +90,9 @@ impl<D> InnerBackend<D> {
         ret
     }
 
-    /// RustOS patch: clients whose socket the backend's level-triggered poll
-    /// set currently reports readable, without consuming anything. At most
-    /// `max` entries are appended to `out`; a client with unread kernel bytes
-    /// stays reported until it is dispatched to `WouldBlock`.
+    /// RustOS patch: service writable interests and report clients whose
+    /// sockets need input dispatch (including hangups), without consuming
+    /// their input. Writable-only events never authorize a socket read.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
     pub fn ready_clients(&self, out: &mut Vec<InnerClientId>, max: usize) -> std::io::Result<()> {
         use std::os::unix::io::AsFd;
@@ -103,28 +102,32 @@ impl<D> InnerBackend<D> {
         let buffer = rustix::buffer::spare_capacity(&mut events);
         epoll::wait(poll_fd.as_fd(), buffer, Some(&Timespec::default()))?;
         for event in events.drain(..) {
-            out.push(InnerClientId::from_u64(event.data.u64()));
+            let id = InnerClientId::from_u64(event.data.u64());
+            let flags = event.flags;
+            let mut dispatch = flags.intersects(
+                epoll::EventFlags::IN | epoll::EventFlags::ERR | epoll::EventFlags::HUP,
+            );
+            if flags.contains(epoll::EventFlags::OUT) {
+                let result = self.flush(Some(ClientId { id: id.clone() }));
+                // Let regular dispatch retire a socket whose flush failed
+                // permanently. A live but still-blocked socket needs no read.
+                dispatch |= result.is_err_and(|err| err.kind() != std::io::ErrorKind::WouldBlock);
+            }
+            if dispatch { out.push(id); }
         }
         Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
     pub fn dispatch_all_clients(&self, data: &mut D) -> std::io::Result<usize> {
-        use std::os::unix::io::AsFd;
-
-        let poll_fd = self.poll_fd();
         let mut dispatched = 0;
-        let mut events = Vec::<epoll::Event>::with_capacity(32);
+        let mut ready = Vec::with_capacity(32);
         loop {
-            let buffer = rustix::buffer::spare_capacity(&mut events);
-            epoll::wait(poll_fd.as_fd(), buffer, Some(&Timespec::default()))?;
-
-            if events.is_empty() {
+            self.ready_clients(&mut ready, 32)?;
+            if ready.is_empty() {
                 break;
             }
-
-            for event in events.drain(..) {
-                let id = InnerClientId::from_u64(event.data.u64());
+            for id in ready.drain(..) {
                 // remove the cb while we call it, to gracefully handle reentrancy
                 if let Ok(count) = self.dispatch_events_for(data, id) {
                     dispatched += count;

@@ -5,9 +5,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     mpsc::{self, Receiver},
 };
 use std::thread;
@@ -27,8 +27,8 @@ use fatfs::Seek as FatSeek;
 use fatfs::Write as FatWrite;
 use fs_err as fs;
 use rustos_driver_domain_host::{
-    ControlContract as HostControlContract, ControlSecret, HostControlListener, InputRingSink,
-    IvshmemDoorbellServer, ProbeResult,
+    CloudHypervisorControlListener, ControlContract as HostControlContract, ControlSecret,
+    InputRingSink, IvshmemDoorbellServer, ProbeResult,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -38,8 +38,13 @@ use crate::Result;
 use crate::config::Config;
 use crate::util::{resolve_command_path, run_command};
 
+#[path = "kvm/cloud_hypervisor.rs"]
+mod cloud_hypervisor;
 mod failure_snapshot;
 mod hecs;
+
+pub(crate) use cloud_hypervisor::cloud_hypervisor_smoke;
+use cloud_hypervisor::option_path as ch_option_path;
 mod host_pressure;
 
 const DVM_KERNEL: &str = "rustos-linux-dvm-x86_64.bzImage";
@@ -236,14 +241,8 @@ impl DisplayGeometry {
     }
 }
 // Keep the KVM proof topology identical to the supervised physical-display
-// DVM. Mesa virgl plus the AMD radeonsi/LLVM runtime, firmware, the compressed
-// initrd, XZ workspace, and unpacked ramfs coexist during early boot. Keep a
-// measured two-GiB floor so GPU enablement cannot turn memory pressure into a
-// nondeterministic 30-second readiness failure.
-const DVM_GUEST_MEMORY: &str = "2048M,maxmem=3G,slots=2";
-// QEMU maps the shared pixel backend as cacheable device memory at this
-// reserved, 2 MiB-aligned guest-physical address in both guests. The ivshmem
-// BAR carries only bounded control records and MSI-X doorbells.
+// This keeps a two-GiB floor so Mesa virgl + radeonsi/LLVM runtime, firmware,
+// compressed initrd, XZ workspace, and unpacked ramfs coexist during early boot.
 const DVM_DISPLAY_FIRST_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const DVM_BLOCK_FIRST_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const INTERACTIVE_IDLE_TICKS: usize = 3;
@@ -256,22 +255,7 @@ const DVM_INPUT_FIRST_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 // duration. Keep it at the product's finite 30-second service ceiling even
 // when the host runner collects a longer sequence of performance samples.
 const DVM_INPUT_POLICY_READY_TIMEOUT: Duration = Duration::from_secs(30);
-// x2APIC is exposed: RustOS runs it in physical mode without interrupt
-// remapping, which architecturally addresses APIC IDs below 256 with the same
-// 8-bit MSI destination format as xAPIC, and fails closed on any larger ID.
-// MSR-based EOI/ICR access avoids the xAPIC MMIO exits and ICR polling on
-// every interrupt and IPI.
-// RustOS admits TSC as a clocksource only when CPUID advertises invariant TSC.
-// QEMU masks `invtsc` by default because it constrains live migration, even on
-// a constant/nonstop-TSC KVM host. This local validation topology is not live
-// migrated, so expose the host guarantee explicitly; HPET remains the guest's
-// independent calibration/watchdog reference.
-const RUSTOS_DVM_KVM_CPU: &str = "host,+x2apic,+invtsc";
 const DVM_NET_REGION_BYTES: u64 = DVM_NET_APERTURE_BYTES;
-// Private acceptance state must not rewrite signed early-system registries:
-// vfsd intentionally serves those immutable bootstrap copies before the DVM
-// volume. The KVM harness instead adds one unsigned, diagnostics-only contract
-// to its private disk; runtimed accepts only these fixed boolean fields.
 const PRIVATE_ACCEPTANCE_CONTRACT_PATH: &str = "system/registry/system/kvm-acceptance-v1.env";
 // This private, per-run file deliberately complements rather than mutates the
 // existing KVM acceptance contract.  `runtimed` admits it only in the KVM
@@ -324,7 +308,6 @@ const NETPROBE_QEMU_REACHABLE_MARKER: &str = "netprobe: qemu gateway reachable";
 const NETPROBE_GOOGLE_DNS_MARKER: &str = "netprobe: google DNS resolved ";
 const NETPROBE_GOOGLE_REPLY_MARKER: &str = "netprobe: google echo reply ";
 const MIN_DVM_GUEST_CID: u32 = 3;
-const VHOST_VSOCK_DEVICE: &str = "/dev/vhost-vsock";
 // Keep the ordinary boot deadline unchanged. Isolated SMP benchmarks need
 // 180 seconds of host headroom, but still fail when readiness or end markers
 // are absent; guest service waits retain their narrower class-specific bounds.

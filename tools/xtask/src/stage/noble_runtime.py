@@ -323,18 +323,62 @@ def compile_locales(root, libc_bin_deb, locales_deb, baseline_root):
         shutil.copy2(archive, dst_archive)
 
 
+def provision_input_digest():
+    h = hashlib.sha256()
+    for rel in ('noble_runtime.py', 'noble/lock.json', 'noble/qt-wayland-plugins.tsv'):
+        p = HERE / rel
+        h.update(rel.encode() + b'\0' + p.read_bytes() + b'\0')
+    overlay = HERE.parents[3] / 'assets/image'
+    for sub in ('lib/x86_64-linux-gnu/ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2'):
+        p = overlay / sub
+        if p.exists() or p.is_symlink():
+            st = p.lstat()
+            h.update(f'{sub}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\0'.encode())
+        else:
+            h.update(f'{sub}:missing\0'.encode())
+    return h.hexdigest()
+
+
+def provision_output_stamps(dest):
+    out = {}
+    for rel in (
+        LOCALE_PREFIX + 'locale-archive',
+        XKB_PREFIX + 'rules/evdev',
+        FONT_PREFIX + 'opentype/noto/NotoSansCJK-Regular.ttc',
+    ):
+        p = dest / rel
+        if not p.is_file():
+            return None
+        st = p.stat()
+        out[rel] = [st.st_size, st.st_mtime_ns]
+    return out
+
+
 def provision(build):
     work = build / 'runtime-libs/noble'
     cache = work / 'cache'; cache.mkdir(parents=True, exist_ok=True)
+    dest = work / 'root'
+    stamp_path = work / 'root.stamp.json'
+    digest = provision_input_digest()
+    if dest.is_dir() and stamp_path.is_file():
+        try:
+            saved = json.loads(stamp_path.read_text())
+            if saved.get('digest') == digest and saved.get('outputs') == provision_output_stamps(dest):
+                return
+        except Exception:
+            pass
+    if stamp_path.exists():
+        stamp_path.unlink()
+
     indexes = signed_indexes(cache)
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         root = Path(tmp) / 'root'; lib = root / PREFIX; lib.mkdir(parents=True)
         libc_bin_deb = None
         locales_deb = None
         for name, record in sorted(LOCK.items()):
-            suite, component, filename, digest, size = record
-            require(indexes.get((suite, component, name)) == (filename, digest, size), 'lock differs from signed package index: ' + name)
-            deb = fetch(cache, filename, digest, size)
+            suite, component, filename, digest_sha, size = record
+            require(indexes.get((suite, component, name)) == (filename, digest_sha, size), 'lock differs from signed package index: ' + name)
+            deb = fetch(cache, filename, digest_sha, size)
             if name == 'xkb-data':
                 for relative, content in xkb_data(deb):
                     path = root / XKB_PREFIX / relative
@@ -367,9 +411,13 @@ def provision(build):
         require((libc_bin_deb is None) == (locales_deb is None), 'libc-bin and locales must both be locked')
         if libc_bin_deb is not None:
             compile_locales(root, libc_bin_deb, locales_deb, HERE.parents[3] / 'assets/image')
-        dest = work / 'root'
         if dest.exists(): shutil.rmtree(dest)
         os.rename(root, dest)
+        outputs = provision_output_stamps(dest)
+        if outputs is not None:
+            tmp_stamp = work / 'root.stamp.json.tmp'
+            tmp_stamp.write_text(json.dumps({'digest': digest, 'outputs': outputs}))
+            os.replace(tmp_stamp, stamp_path)
 
 if __name__ == '__main__':
     try:

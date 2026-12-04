@@ -8,6 +8,7 @@
 //! Evidence: born resources/native original bank tests; hardware RSP ACK remains separate.
 use super::{TaskContext, TaskRetireReason, execution_interval, retirement_cleanup, runqueue,
     runqueue_policy, stack_resources, terminal_publication, terminal_quarantine};
+use retirement_cleanup::producer::CurrentStop;
 use crate::multitask::{UserFaultDisposition, cpu_local, current_identity as identity, process_table};
 use nucleus_core::util::lockdep::DispatchPreemption;
 
@@ -62,10 +63,16 @@ impl<'scope, 'irq> OriginalCurrent<'scope, 'irq> {
             retirement_cleanup::mark_reap_pending();
             return true;
         }
-        let Some(producer) = terminal_quarantine::begin(slot, Some(id), reason, false) else {
-            // Only an actual retained first Producer, not a numerical reason,
-            // can defer a kernel caller which still owns an executor reference.
-            return retirement_cleanup::producer::Producer::waiting_for_original(slot, id);
+        let producer = match terminal_quarantine::begin_current(slot, id, reason) {
+            CurrentStop::Owner(owner) => owner,
+            CurrentStop::Joined => return true,
+            // A peer can publish the whole stop between the first Current
+            // check and the row admission, leaving no producer left to join.
+            CurrentStop::Refused if self.stopped() => {
+                retirement_cleanup::mark_reap_pending();
+                return true;
+            }
+            CurrentStop::Refused => return false,
         };
         // SAFETY: SAME original masked scope and both parked Current units plus
         // unconsumed interval remain borrowed through source and recipient work.
@@ -137,7 +144,9 @@ pub(in crate::multitask) fn exit() {
     let mut scope = DispatchPreemption::enter();
     scope.mask_irqs();
     let current = OriginalCurrent::borrow(&scope).expect("task exit lacks original Current custody");
-    assert!(current.stop(TaskRetireReason::Exited), "task exit lost original terminal producer");
+    assert!(current.stop(TaskRetireReason::Exited),
+        "task exit lost original terminal producer slot={} id={} cpu={}",
+        current.allocation.slot(), current.allocation.id(), scope.cpu());
 }
 
 struct TargetStop {

@@ -245,7 +245,7 @@ rg -Fq 'rustos_vcpus: 1' tools/xtask/src/kvm/guest.rs || {
     echo "default KVM topology regained an unrequested RustOS vCPU that contends with the DVM" >&2
     exit 1
 }
-rg -Fq '.arg(rustos_vcpus.to_string())' tools/xtask/src/kvm/guest.rs || {
+rg -Fq '.arg(format!("boot={rustos_vcpus}"))' tools/xtask/src/kvm/guest.rs || {
     echo "explicit KVM SMP topology is no longer bound to the admitted RustOS vCPU count" >&2
     exit 1
 }
@@ -342,7 +342,7 @@ rg -Fq 'const WAYLAND_FRAME_CALLBACK_INTERVAL: Duration = Duration::from_millis(
     echo "Wayland callback pacing is no longer phase-locked to DVM presentation" >&2
     exit 1
 }
-rg -Fq 'sleep_deadline = sleep_deadline.min(next_wayland_callback_pulse);' \
+rg -Fq 'sleep_deadline = sleep_deadline.min(wayland_callbacks.next_pulse);' \
     services/uiserver/src/main.rs || {
     echo "uiserver can sleep past a pending Wayland callback deadline" >&2
     exit 1

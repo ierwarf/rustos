@@ -56,6 +56,22 @@ fn candidate_at(slot: usize, source: usize, target: usize, now_ns: u64) -> Optio
 fn candidate(slot: usize, source: usize, target: usize) -> Option<(u8, u64, usize, usize)> {
     candidate_at(slot, source, target, crate::arch::clock::monotonic_nanos())
 }
+/// Allows immediate idle stealing only when the source runqueue already has
+/// multiple queued continuations or its sole queued continuation has waited at
+/// least one tick (~1 ms), avoiding transient sub-millisecond steals of active
+/// synchronous IPC handoffs onto a newly-idling remote CPU.
+const fn idle_steal_queue_or_age_ready(
+    source_count: usize,
+    now_ticks: u64,
+    ready_since_ticks: u64,
+) -> bool {
+    source_count >= 2
+        || ready_since_ticks == 0
+        // Require two tick edges (>= 1 ms elapsed) so sub-millisecond queueing
+        // right before a 1 ms tick rollover does not steal a fresh handoff.
+        || now_ticks.saturating_sub(ready_since_ticks) >= 2
+}
+
 /// Selects the single busiest source CPU from the non-empty bitmask `candidates_mask`.
 /// Breaks runnable-count ties by highest published load word so heavy queues donate first.
 fn busiest_source_cpu(mut candidates_mask: u64) -> Option<usize> {
@@ -113,11 +129,23 @@ pub(super) fn service(turn: &CpuDispatchTurn<'static>, cpu: usize, current: usiz
     let idle = runqueue::is_idle_slot(current);
     if idle && !local_dispatch::local_fair_competitor_ready(cpu) {
         let mut source_mask = runqueue::nonempty_rq_cpu_mask() & !(1_u64 << cpu);
-        let now_ns = if source_mask != 0 { crate::arch::clock::monotonic_nanos() } else { 0 };
+        let (now_ns, now_ticks) = if source_mask != 0 {
+            (crate::arch::clock::monotonic_nanos(), crate::arch::rtc::ticks())
+        } else {
+            (0, 0)
+        };
         for _ in 0..IDLE_STEAL_MAX_SOURCE_CPUS {
             let Some(source) = busiest_source_cpu(source_mask) else { break; };
             source_mask &= !(1_u64 << source);
+            let source_count = runqueue::published_runnable_count(source);
             for slot in runqueue::local_runnable_slots(source).take(IDLE_STEAL_MAX_PROBE_SLOTS) {
+                if !idle_steal_queue_or_age_ready(
+                    source_count,
+                    now_ticks,
+                    runqueue::wait::ready_since_ticks(slot),
+                ) {
+                    continue;
+                }
                 if let Some(key) = candidate_at(slot, source, cpu, now_ns) {
                     if selected.is_none_or(|(old, _)| key < old) { selected = Some((key, source)); }
                 }
@@ -178,5 +206,19 @@ pub(super) fn service(turn: &CpuDispatchTurn<'static>, cpu: usize, current: usiz
             drop(pin);
             if exact { if let Some(reason) = invalid { super::quarantine(slot, id, token.saved_rsp, reason); } }
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::idle_steal_queue_or_age_ready;
+
+    #[test]
+    fn idle_steal_spares_fresh_single_queued_handoffs() {
+        assert!(!idle_steal_queue_or_age_ready(1, 100, 100));
+        assert!(!idle_steal_queue_or_age_ready(1, 101, 100));
+        assert!(idle_steal_queue_or_age_ready(1, 102, 100));
+        assert!(idle_steal_queue_or_age_ready(2, 100, 100));
+        assert!(idle_steal_queue_or_age_ready(1, 100, 0));
     }
 }

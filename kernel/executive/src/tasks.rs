@@ -26,7 +26,7 @@ pub(super) fn nucleus_debugcon_task(_id: u64) {
         // Poll infrequently when idle rather than having IRQ/locked producers
         // re-enter the scheduler to kick the logger. No HLT on this worker.
         finish_background_turn(consumer.drain_turn(), ps_api::yield_now, || {
-            kernel_hal::api::arch::rtc::sleep(4);
+            kernel_hal::api::arch::rtc::sleep(200);
         });
     }
 }
@@ -89,17 +89,19 @@ pub(super) fn nucleus_pager_fault_refill_task(_id: u64) {
 }
 
 fn housekeeping_idle_wait() {
-    // Sleep a tick, or less when a producer kicks: retirement, reap and thread
-    // join work should not wait for the next timer edge.
-    kernel_hal::api::arch::rtc::sleep_unless(1, ps_api::housekeeping_kicked);
+    // Sleep a bounded interval, waking early when a producer kicks: retirement,
+    // reap and thread join work wake immediately without spinning at 1 kHz when idle.
+    kernel_hal::api::arch::rtc::sleep_unless(200, ps_api::housekeeping_kicked);
 }
 
 fn idle_tick_wait() {
     // This is an ordinary runnable worker, not the CPU's idle owner. HLT here
     // can stop a CPU with eligible user work, and the halted interval is billed
-    // to this worker's System context. The existing exact RTC arm/commit/wake
-    // parks only this continuation, leaving the processor to the scheduler.
-    kernel_hal::api::arch::rtc::sleep(1);
+    // to this worker's System context. Wake early when anonymous fault reserve
+    // refill is requested, otherwise check watchdog/pressure at a 200 ms cadence.
+    kernel_hal::api::arch::rtc::sleep_unless(200, || {
+        kernel_mm::api::frame_capability::pager_fault_frame_refill_requested()
+    });
 }
 
 fn finish_background_turn(work: usize, yield_now: impl FnOnce(), idle_wait: impl FnOnce()) {
@@ -130,7 +132,7 @@ pub(super) fn nucleus_service_cleanup_task(_id: u64) {
 }
 
 fn service_cleanup_idle_wait() {
-    kernel_hal::api::arch::rtc::sleep_unless(1, ps_api::service_cleanup_kicked);
+    kernel_hal::api::arch::rtc::sleep_unless(200, ps_api::service_cleanup_kicked);
 }
 
 #[cfg(test)]

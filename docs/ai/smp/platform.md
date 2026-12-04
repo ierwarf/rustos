@@ -6,7 +6,7 @@
 
 The first supported envelope is deliberately finite:
 
-- architecture: x86_64 under the existing UEFI/Q35/KVM product topology;
+- architecture: x86_64 under the UEFI/KVM product topology (Cloud Hypervisor / QEMU);
 - logical CPU counts: exactly 1, 2, 4, or 8;
 - topology: one UMA scheduling domain, fixed CPUs discovered at boot;
 - interrupt mode: x2APIC when supported, otherwise an explicitly validated
@@ -220,8 +220,15 @@ monotonic clocksource; clockevent delivery and timekeeping are separate.
 Scheduling quantum is time-based and does not shrink as CPU count increases.
 Invariant-TSC capability establishes rate stability, not cross-CPU offset.
 A one-CPU topology may therefore publish raw TSC directly, while a
-multiprocessor topology starts on the validated 64-bit HPET. TSC frequency
-remains available for local TSC-deadline clockevents in both cases. After a
+multiprocessor topology requires either a validated 64-bit HPET or an admitted
+KVM pvclock (`MSR_KVM_SYSTEM_TIME_NEW` when KVM CPUID advertises both
+`KVM_FEATURE_CLOCKSOURCE2` and `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT`, with per-CPU
+`PvClockVcpuTimeInfo` registered on BSP and every AP before `SchedulerReady`).
+TSC frequency may come from architectural CPUID `0x15`, the advertised KVM
+signature and `0x40000010` kHz leaf, or bounded HPET calibration. A hypervisor
+TSC frequency alone is not an SMP timebase; on Cloud Hypervisor (which has no
+HPET), SMP relies on the admitted KVM pvclock timebase. TSC frequency remains
+available for local TSC-deadline clockevents in all cases. After a
 block MSI wakes a waiter, kernel-ps can expedite an **already pending** local
 reschedule to a coalesced 50 µs clockevent. This is a third candidate for the
 local edge, not a new quantum or a device-context switch. The timer still
@@ -237,8 +244,11 @@ task acknowledges. `rtc::ticks()` (1024 Hz) remains only the coarse accounting
 stamp of the scheduler and the profilers; a deadline and a tick are different
 types so the two units cannot be compared by accident.
 
-A multiprocessor topology upgrades to raw TSC only through the bounded
-cross-CPU warp rendezvous. While each application processor is parked in
+A multiprocessor topology currently upgrades to raw TSC only through the bounded
+cross-CPU warp rendezvous. This is sampling, not proof of future synchronization,
+drift, migration behavior or AP-to-AP ordering; its platform contract and origin
+continuity math need further work. A nonzero observed raw tick warp is never
+rounded down to zero for admission. While each application processor is parked in
 `OnlineParked`, it and the boot processor both publish timestamps into one
 monotone shared word for a fixed window and record any observation of a local
 timestamp below an already-published one. That observation is the property the

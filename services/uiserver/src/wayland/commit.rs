@@ -9,8 +9,8 @@
 //! Mutter a transaction: a commit becomes visible only once its content
 //! dependency is satisfied. Nothing in this file waits on a client fd.
 
-use super::snapshot::{blit_damage, blit_repeated_damage, Completion, JobId, Refused};
-use super::viewport::{damage_repeat, map_buffer_for_output, ViewportError};
+use super::snapshot::{blit_damage, Completion, JobId, Refused};
+use super::viewport::{damage_scale, filter_upscale_damage, map_buffer_for_output, ViewportError};
 use super::*;
 
 /// The state a `wl_surface.commit` carries, captured at request time.
@@ -402,7 +402,7 @@ impl WaylandState {
         }
         let patch_plan = has_damage.then(|| {
             let surface = shared.lock().ok()?;
-            damage_repeat(
+            damage_scale(
                 source.shared.width,
                 source.shared.height,
                 surface.buffer_mapping,
@@ -554,13 +554,15 @@ impl WaylandState {
                 super::dmabuf::note_snapshot(&flight.source, bytes);
                 self.record_buffer_copy(flight.started.elapsed(), bytes);
             }
-            Err(_) => {
-                // A bad backing file is a client failure, not a successful
+            Err(err) => {
+                // An expired or unreadable buffer is not a successful
                 // commit of the previous pixels.
-                flight.resource.post_error(
-                    wl_shm::Error::InvalidFd,
-                    "wl_surface.commit: unreadable or truncated shm buffer".to_string(),
-                );
+                let message = if err.kind() == std::io::ErrorKind::TimedOut {
+                    "wl_surface.commit: shm snapshot exceeded its time budget"
+                } else {
+                    "wl_surface.commit: unreadable or truncated shm buffer"
+                };
+                flight.resource.post_error(wl_shm::Error::InvalidFd, message.to_string());
                 return;
             }
         }
@@ -582,7 +584,7 @@ impl WaylandState {
         };
         let (width, height) = (surface.original_width, surface.original_height);
         let (physical_width, physical_height) = (surface.width, surface.height);
-        let repeat = damage_repeat(
+        let factor = damage_scale(
             width, height, surface.buffer_mapping, &surface.viewport,
             self.output_scale.max(1) as usize,
         );
@@ -601,15 +603,16 @@ impl WaylandState {
             );
             return false;
         }
-        let physical_damage = match repeat {
+        let physical_damage = match factor {
             Some(1) if (physical_width, physical_height) == (width, height) => {
                 surface.pixels = surface.original_pixels.clone();
                 Some(damage)
             }
-            Some(repeat) if width.checked_mul(repeat) == Some(physical_width)
-                && height.checked_mul(repeat) == Some(physical_height) => {
-                blit_repeated_damage(&mut surface.pixels, physical_width, physical_height,
-                    damage, rows, repeat)
+            Some(factor) if width.checked_mul(factor) == Some(physical_width)
+                && height.checked_mul(factor) == Some(physical_height) => {
+                let surface = &mut *surface;
+                filter_upscale_damage(&mut surface.pixels, &surface.original_pixels,
+                    width, height, damage, factor)
             }
             _ => None,
         };
@@ -816,6 +819,8 @@ impl WaylandState {
                     &surface.pixels,
                     surface.width,
                     surface.height,
+                    (surface.original_width, surface.original_height),
+                    Arc::ptr_eq(&surface.pixels, &surface.original_pixels),
                 );
             }
         }

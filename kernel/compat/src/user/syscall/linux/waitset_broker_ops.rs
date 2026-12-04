@@ -21,7 +21,8 @@ use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::syscall::{
-    WAITSET_MAX_INTERESTS, WAITSET_PROVIDER_INPUTD, WAITSET_PROVIDER_KERNEL,
+    WAITSET_INPUT_EVDEV_OBJECT_ID, WAITSET_INPUT_NATIVE_OBJECT_ID, WAITSET_MAX_INTERESTS,
+    WAITSET_PROVIDER_INPUTD, WAITSET_PROVIDER_KERNEL,
     WAITSET_PROVIDER_MAX, WAITSET_PROVIDER_NETD,
     WAITSET_PROVIDER_SESSIOND, WAITSET_PROVIDER_VFSD, WAITSET_SIGNAL_FLAG_READY,
     WaitSetSignalBrokerArgs, waitset_signal_shape_valid,
@@ -558,6 +559,18 @@ pub(crate) fn revoke_waitset_provider(service_id: u64) {
     wake_matching(provider, None, None);
 }
 
+fn input_readiness_index(object_id: u64) -> Result<usize, i64> {
+    match object_id {
+        WAITSET_INPUT_NATIVE_OBJECT_ID => Ok(0),
+        WAITSET_INPUT_EVDEV_OBJECT_ID => Ok(1),
+        _ => Err(LINUX_EINVAL),
+    }
+}
+
+pub(crate) fn input_readiness_level(object_id: u64, expected_epoch: Option<u64>) -> Result<(bool, u64), i64> {
+    ipc_ops::input_readiness_level(input_readiness_index(object_id)?, expected_epoch)
+}
+
 pub(super) fn syscall_linux_rustos_waitset_signal_broker(args_ptr: u64) -> u64 {
     linux_unit_result((|| {
         let args: WaitSetSignalBrokerArgs = read_user_struct(args_ptr)?;
@@ -569,17 +582,23 @@ pub(super) fn syscall_linux_rustos_waitset_signal_broker(args_ptr: u64) -> u64 {
         }
         let service_id = service_for_provider(args.provider).ok_or(LINUX_EINVAL)?;
         let process_id = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
-        if !ipc_ops::process_owns_live_service_endpoint(process_id, service_id) {
-            return Err(LINUX_EPERM);
-        }
-        publish_provider_readiness(
-            args.provider,
-            args.object_id,
-            args.generation,
-            args.flags & WAITSET_SIGNAL_FLAG_READY != 0,
-        );
+        let ready = args.flags & WAITSET_SIGNAL_FLAG_READY != 0;
+        let generation = if args.provider == WAITSET_PROVIDER_INPUTD {
+            let Some(revision) = ipc_ops::publish_input_readiness(
+                process_id, input_readiness_index(args.object_id)?, args.generation, ready,
+            )? else {
+                return Ok(()); // Delayed publication from an earlier queue transition.
+            };
+            revision
+        } else {
+            if !ipc_ops::process_owns_live_service_endpoint(process_id, service_id) {
+                return Err(LINUX_EPERM);
+            }
+            publish_provider_readiness(args.provider, args.object_id, args.generation, ready);
+            args.generation
+        };
         bump_signal_epoch();
-        wake_matching(args.provider, Some(args.object_id), Some(args.generation));
+        wake_matching(args.provider, Some(args.object_id), Some(generation));
         Ok(())
     })())
 }

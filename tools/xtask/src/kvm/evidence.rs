@@ -19,7 +19,11 @@ fn required_dvm_gpu_ready(
     // invitation exists. Scope compositor evidence to its attempt, but retain
     // the probe's independent ready/health/fault lifecycle for this DVM boot.
     options.storage_only || (dvm_gpu_compositor_ready(log, expected)
-        && (latest_display_recovery(log).is_none()
+        && (latest_display_recovery(log)
+            // Headless runs without `--gui-dvm-surfaces` never attach a display
+            // aperture, so `generation=0` bootstrap probing cannot converge.
+            .filter(|record| options.gui_dvm_surfaces || record.generation > 0)
+            .is_none()
             || current_display_attempt_log(log).is_some()))
 }
 
@@ -788,18 +792,24 @@ fn write_kvm_success_summary(
 
 fn uiserver_idle_ticks_healthy(log: &str, required_ticks: usize) -> bool {
     let mut consecutive = 0_usize;
+    let mut sequence: Option<u64> = None;
+    let v2 = log.contains("uiserver: update tick v=2 ");
     for line in log.lines() {
         let Some((_, fields)) = line.split_once("uiserver: update tick ") else {
             continue;
         };
-        let healthy = [
-            "backlog=false",
-            "input_drops=0",
-            "input_slow=0",
-            "input_errors=0",
-        ]
-        .into_iter()
-        .all(|field| fields.split_whitespace().any(|observed| observed == field));
+        if v2 && !fields.starts_with("v=2 ") { continue; }
+        let healthy = if fields.starts_with("v=2 ") {
+            parse_ui_profile_input_window(line).is_some_and(|sample| {
+                if !same_ui_tick_run(&mut sequence, sample.sequence) { consecutive = 0; }
+                sample.backlog == 0 && sample.input_drops == 0 && sample.input_slow == 0
+                    && sample.input_errors == 0
+            })
+        } else {
+            ["backlog=false", "input_drops=0", "input_slow=0", "input_errors=0"]
+                .into_iter()
+                .all(|field| fields.split_whitespace().any(|observed| observed == field))
+        };
         if healthy {
             consecutive = consecutive.saturating_add(1);
             if consecutive >= required_ticks {
@@ -1000,6 +1010,7 @@ fn log_point(fields: &str, name: &str) -> Option<(u64, u64)> {
 
 #[derive(Clone, Copy, Debug)]
 struct UiProfileInputWindow {
+    sequence: Option<u64>,
     elapsed_ms: u64,
     frame_hz_milli: u64,
     input_events: u64,
@@ -1019,10 +1030,43 @@ struct UiProfileInputWindow {
 }
 
 fn parse_ui_profile_input_window(line: &str) -> Option<UiProfileInputWindow> {
+    if let Some((prefix, fields)) = line.split_once("uiserver: update tick v=2 ") {
+        // The serial envelope escapes the guest's terminating newline. Its
+        // absence means the record may end in the middle of the final value.
+        let fields = if prefix.contains("user-debug payload=") {
+            fields.strip_suffix("\\n")?
+        } else {
+            fields
+        };
+        let elapsed_ms = log_u64(fields, "ms")?.max(1);
+        let frames = log_u64(fields, "f")?;
+        let (cursor_x, cursor_y) = log_point(fields, "c")?;
+        let (presented_cursor_x, presented_cursor_y) = log_point(fields, "pc")?;
+        return Some(UiProfileInputWindow {
+            sequence: Some(log_u64(fields, "q").filter(|&sequence| sequence != 0)?),
+            elapsed_ms,
+            frame_hz_milli: frames.saturating_mul(1_000_000) / elapsed_ms,
+            input_events: log_u64(fields, "n")?,
+            backlog: log_u64(fields, "b")?,
+            cursor_moves: log_u64(fields, "m")?,
+            input_gap_ms: log_u64(fields, "gap")?,
+            input_last_age_ms: log_u64(fields, "age")?,
+            input_drops: log_u64(fields, "d")?,
+            input_slow: log_u64(fields, "s")?,
+            input_errors: log_u64(fields, "e")?,
+            cursor_mismatches: u64::from((cursor_x, cursor_y) != (presented_cursor_x, presented_cursor_y)),
+            cursor_x,
+            cursor_y,
+            presented_cursor_x,
+            presented_cursor_y,
+            background_thread_demotions: log_u64(fields, "dem")?,
+        });
+    }
     if let Some((_, fields)) = line.split_once("uiserver profile: ") {
         let (cursor_x, cursor_y) = log_point(fields, "cursor")?;
         let (presented_cursor_x, presented_cursor_y) = log_point(fields, "presented_cursor")?;
         return Some(UiProfileInputWindow {
+            sequence: None,
             elapsed_ms: log_u64(fields, "elapsed_ms")?.max(1),
             frame_hz_milli: log_u64(fields, "frame_hz_milli")?,
             input_events: log_u64(fields, "input_events")?,
@@ -1052,6 +1096,7 @@ fn parse_ui_profile_input_window(line: &str) -> Option<UiProfileInputWindow> {
     let (cursor_x, cursor_y) = log_point(fields, "cursor")?;
     let (presented_cursor_x, presented_cursor_y) = log_point(fields, "presented_cursor")?;
     Some(UiProfileInputWindow {
+        sequence: None,
         elapsed_ms,
         frame_hz_milli: frames.saturating_mul(1_000_000).saturating_div(elapsed_ms),
         input_events: log_u64(fields, "input_loop_events")?,
@@ -1076,6 +1121,11 @@ fn parse_ui_profile_input_window(line: &str) -> Option<UiProfileInputWindow> {
     })
 }
 
+fn same_ui_tick_run(previous: &mut Option<u64>, next: Option<u64>) -> bool {
+    let prior = core::mem::replace(previous, next);
+    prior.is_none_or(|prior| next.is_some_and(|next| prior.checked_add(1) == Some(next)))
+}
+
 fn uiserver_profile_input_pipeline_healthy(
     log: &str,
     required_windows: usize,
@@ -1085,7 +1135,16 @@ fn uiserver_profile_input_pipeline_healthy(
     let per_window_input_floor = MIN_UI_FPS_INPUT_EVENTS.saturating_mul(4).saturating_div(5);
     let per_window_cursor_floor = MIN_UI_FPS_CURSOR_MOVES.saturating_mul(4).saturating_div(5);
     let mut windows = Vec::new();
-    for window in log.lines().filter_map(parse_ui_profile_input_window) {
+    // The complete heartbeat owns the exact one-second window. Do not splice
+    // it with overlapping asynchronous diagnostics (which may be chunked).
+    let v2 = log.contains("uiserver: update tick v=2 ");
+    let mut sequence: Option<u64> = None;
+    for line in log.lines().filter(|line| !v2 || line.contains("uiserver: update tick v=2 ")) {
+        let Some(window) = parse_ui_profile_input_window(line) else {
+            if v2 { windows.clear(); }
+            continue;
+        };
+        if !same_ui_tick_run(&mut sequence, window.sequence) { windows.clear(); }
         if required_frame_hz_milli.is_some_and(|minimum| window.frame_hz_milli < minimum)
             || window.input_events < per_window_input_floor
             || window.cursor_moves < per_window_cursor_floor
@@ -1261,6 +1320,21 @@ fn uiserver_display_field_is(fields: &str, name: &str, expected: u32) -> bool {
 
 fn uiserver_profile_meets_fps(log: &str, minimum_fps: u32, required_windows: usize) -> bool {
     let required_milli = u64::from(minimum_fps).saturating_mul(1_000);
+    if log.contains("uiserver: update tick v=2 ") {
+        let mut count = 0;
+        let mut sequence = None;
+        for line in log.lines().filter(|line| line.contains("uiserver: update tick v=2 ")) {
+            let Some(window) = parse_ui_profile_input_window(line) else { count = 0; continue; };
+            if !same_ui_tick_run(&mut sequence, window.sequence) { count = 0; }
+            if window.input_events < MIN_UI_FPS_INPUT_EVENTS || window.frame_hz_milli < required_milli {
+                count = 0;
+                continue;
+            }
+            count += 1;
+            if count >= required_windows { return true; }
+        }
+        return false;
+    }
     // An idle desktop has no presents by design, so only a window that
     // actually processed the acceptance input stream is an FPS sample.
     let active_windows = log

@@ -5,9 +5,9 @@ pub(crate) fn print_kvm_smoke_help() {
         "\
 usage: cargo xtask kvm-smoke [options]
 
-Boots the Linux DVM and RustOS concurrently with QEMU/KVM. This verifies the
+Boots the Linux DVM and RustOS concurrently with Cloud Hypervisor/KVM. This verifies the
 host-authenticated Linux-DVM input relay endpoint and RustOS's dedicated
-framed virtual input transport. It does not synthesize QMP input.
+framed virtual input transport. It does not synthesize external input.
 
 options:
   --timeout <seconds>  bound boot, readiness, and active proof collection

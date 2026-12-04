@@ -91,6 +91,34 @@ fn actual_current_terminal_keeps_original_mm_uid_and_funding_until_last_effect()
 }
 
 #[test]
+fn actual_current_exit_joins_live_reservation_and_survives_its_rollback() {
+    current(|slot, scope| {
+        let reason = TaskRetireReason::Terminated { requested_by_pid: Some(99) };
+        // Publish a foreign producer reservation, but pause before it can
+        // withdraw the run owner. This is the former exit panic window.
+        let foreign = retirement_cleanup::producer::Producer::begin(slot, Some(ID), reason, false).unwrap();
+        let original = OriginalCurrent::borrow(scope).unwrap();
+        assert!(!original.stopped());
+        assert!(original.stop(TaskRetireReason::Exited));
+        assert!(!original.stopped(), "joining is not a withdrawal or cleanup ACK");
+        assert_eq!(retirement_cleanup::test_consumer_publication(slot), (false, false));
+        assert!(terminal_quarantine::claim(slot, Some(ID)).is_none());
+
+        drop(foreign);
+        assert_eq!(retirement_cleanup::deferred(slot), Some(reason));
+        assert!(!original.stopped(), "rollback retained an untouched stop");
+        // The actual housekeeping consumer claims the first reason and owns
+        // all effects. No second exit, timer retry or fabricated consumer ACK.
+        // SAFETY: host unit fixture invokes housekeeping drain single-threaded after dropping the foreign producer.
+        unsafe { terminal_publication::drain_guarded(&runqueue_policy::online_affinity_mask); }
+        assert!(original.stopped());
+        assert_eq!(retirement_cleanup::reason(slot), Some(reason));
+        assert_eq!(retirement_cleanup::test_consumer_publication(slot), (true, true));
+        assert!(stack_resources::cpu_leases::owns_current(0, slot));
+    });
+}
+
+#[test]
 fn actual_current_fault_preserves_first_reason_and_terminal_current_without_fresh_admission() {
     current(|slot, scope| {
         assert!(!current_task_is_being_stopped(scope), "a live Current is not being stopped");

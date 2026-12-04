@@ -182,6 +182,31 @@
 - Kani 0.67 `compare_exchange` and CBMC `VecDeque`/64-bit division limits are in
   the section above; they produced no production findings.
 
+## Current exit and retirement producer
+
+`ps2-current-exit-{rollback,publish,origin,refuse}` run the shipped
+Terminal50 admission/rollback policy in Loom and Shuttle with a model row
+mutex and terminal consumer. They check exact join vs. peer rollback/publication,
+continued custody of the first reason, and no reacquisition of poisoned work.
+The native `actual_current_exit_joins_live_reservation_and_survives_its_rollback`
+witness takes real Current loans and drains the actual retirement row. None of
+these simulates the original crash's CPU schedule, physical stack or IRQ path.
+
+## UI and input concurrency coverage
+
+- `ui-main-park` uses the production release/acquire epoch and a model
+  coalescing park token. The native last-recheck test exercises Rust's real
+  thread parker. Neither test is a scheduler latency bound.
+- `ui-wayland-rearm` races publication and the production dispatch permit.
+  A turn that did not claim the edge cannot acknowledge it. Native socket
+  tests separately cover writable-only progress after `EAGAIN`.
+- `ui-input-restart` and `ui-input-stale-queue` use the production readiness
+  revision state; a small waiter/endpoint model covers restart, first ready
+  publication and a late retired or out-of-order update. The sources' actual
+  registry lock, syscalls, MSI-X and scheduler integration are not simulated.
+  Older `input-readiness/InputReadiness` evidence covers its legacy flow,
+  not today's endpoint-incarnation cache.
+
 ## netd concurrency coverage
 
 | Shared protocol | Evidence |

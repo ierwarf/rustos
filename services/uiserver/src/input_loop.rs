@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -14,28 +15,23 @@ use crate::sys::{
     boot_line, diag_line, read_ready_input, spawn_ui_thread, InputEvent, UiThreadRole, INPUT_ACTION_NONE,
     INPUT_KIND_POINTER_MOTION, INPUT_KIND_POINTER_POSITION,
 };
+use crate::ui_wake::UiWakeEpoch;
 use crate::wayland::WaylandCompositor;
 
 const SLOW_INPUT_READ_THRESHOLD_MS: u128 = 50;
 const INPUT_READER_QUEUE_CAPACITY: usize = INPUT_EVENT_BATCH * 64;
-const INPUT_READER_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+// timing(heartbeat): input reader watchdog sampling cadence inside the 3 s panic threshold.
+const INPUT_READER_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
 const INPUT_READER_PANIC_THRESHOLD_MS: u64 = 3_000;
 const MAX_INITIAL_INPUT_DROP_LOGS: u64 = 8;
 
 pub(crate) struct InputReader {
     receiver: Receiver<InputEvent>,
     wake_sender: UiWakeSender,
-    wake_generation: Arc<AtomicU64>,
-    observed_wake_generation: AtomicU64,
+    observed_wake_generation: Cell<u64>,
     stats: Arc<InputReaderStats>,
 }
 
-/// Coalesced UI-loop readiness publisher.
-///
-/// The generation is the authoritative readiness edge. The capacity-one
-/// generation is the scheduler-independent notification token. The main loop
-/// samples it around a bounded compositor deadline; repeated publications may
-/// coalesce but can never erase an input or Wayland edge.
 /// The main loop's wake edge for producers that have no reference to the input
 /// reader (asset, GPU, runtime and startup workers). Published once by the main
 /// thread before its loop starts; a producer that finishes earlier is observed
@@ -56,15 +52,15 @@ pub(crate) fn wake_main_loop() {
 
 #[derive(Clone)]
 pub(crate) struct UiWakeSender {
-    generation: Arc<AtomicU64>,
+    generation: Arc<UiWakeEpoch>,
     thread: thread::Thread,
 }
 
 impl UiWakeSender {
     /// A sender bound to the calling thread and its generation counter.
     #[cfg(test)]
-    pub(crate) fn for_test() -> (Self, Arc<AtomicU64>) {
-        let generation = Arc::new(AtomicU64::new(0));
+    pub(crate) fn for_test() -> (Self, Arc<UiWakeEpoch>) {
+        let generation = Arc::new(UiWakeEpoch::new());
         (
             Self {
                 generation: Arc::clone(&generation),
@@ -75,8 +71,7 @@ impl UiWakeSender {
     }
 
     pub(crate) fn signal(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        self.thread.unpark();
+        self.generation.signal(|| self.thread.unpark());
     }
 }
 
@@ -121,33 +116,31 @@ impl InputReader {
     }
 
     fn wait_for_wake_until(&self, deadline: Instant, mut trace: impl FnMut(InputWaitPhase)) {
+        let changed = || {
+            let mut observed = self.observed_wake_generation.get();
+            let changed = self.wake_sender.generation.changed(&mut observed);
+            self.observed_wake_generation.set(observed);
+            changed
+        };
         trace(InputWaitPhase::CheckGeneration);
-        let published_generation = self.wake_generation.load(Ordering::Acquire);
-        let observed_generation = self
-            .observed_wake_generation
-            .swap(published_generation, Ordering::AcqRel);
-        if published_generation != observed_generation {
+        if changed() {
             return;
         }
         trace(InputWaitPhase::ComputeDeadline);
-        let Some(duration) = deadline.checked_duration_since(Instant::now()) else {
-            return;
-        };
-        if duration.is_zero() {
+        if deadline <= Instant::now() {
             return;
         }
         trace(InputWaitPhase::RecheckGeneration);
-        let rechecked_generation = self.wake_generation.load(Ordering::Acquire);
-        if rechecked_generation != published_generation {
-            self.observed_wake_generation
-                .store(rechecked_generation, Ordering::Release);
+        if changed() {
             return;
         }
-        // The generation closes the check/arm race; the parker is only a
-        // coalescing notification mechanism. Its timed deadline remains an
-        // independent recovery authority even when publications coalesce.
+        // No blocking work between the final check and park: the token closes
+        // that interval. Don't extend the deadline if we were preempted above.
         trace(InputWaitPhase::Park);
-        thread::park_timeout(duration);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            thread::park_timeout(remaining);
+        }
         trace(InputWaitPhase::Returned);
     }
 
@@ -269,6 +262,17 @@ fn retryable_input_waitset_error(errno: i32) -> bool {
     matches!(errno, libc::ETIMEDOUT | libc::EAGAIN | libc::EINTR)
 }
 
+/// Select only an fd that reported EPOLLIN, rotating past the previous fd
+/// so a continuously readable mouse cannot starve another ready device.
+fn select_input_fd(ready: &[libc::epoll_event], count: usize, next: &mut usize) -> Option<usize> {
+    let selected = ready.iter().filter_map(|event| {
+        let index = usize::try_from(event.u64.checked_sub(1)?).ok()?;
+        (index < count && event.events & libc::EPOLLIN as u32 != 0).then_some(index)
+    }).min_by_key(|&index| (index < *next, index))?;
+    *next = (selected + 1) % count;
+    Some(selected)
+}
+
 /// Start the input reader and return immediately.
 ///
 /// The persistent epoll registration crosses compat and can wait a whole IPC
@@ -280,9 +284,8 @@ fn retryable_input_waitset_error(errno: i32) -> bool {
 /// and the UI loop exits with that errno instead of dying silently mid-boot.
 pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader, i32> {
     let (sender, receiver) = mpsc::sync_channel::<InputEvent>(INPUT_READER_QUEUE_CAPACITY);
-    let wake_generation = Arc::new(AtomicU64::new(0));
     let shared_wake_sender = UiWakeSender {
-        generation: Arc::clone(&wake_generation),
+        generation: Arc::new(UiWakeEpoch::new()),
         thread: thread::current(),
     };
     let reader_wake_sender = shared_wake_sender.clone();
@@ -312,6 +315,7 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
         let mut events = [InputEvent::default(); INPUT_EVENT_BATCH];
         let mut readiness = [libc::epoll_event { events: 0, u64: 0 }; 8];
         let mut first_read = true;
+        let mut next_input_fd = 0;
         // timing(backoff): first pause after a failed read.
         let mut read_backoff = Duration::from_millis(2);
         loop {
@@ -351,9 +355,9 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
                 diag_line("uiserver input watchdog panic: input provider revoked");
                 std::process::exit(134);
             }
-            if !readiness[..ready].iter().any(|event| event.events & libc::EPOLLIN as u32 != 0) {
+            let Some(index) = select_input_fd(&readiness[..ready], input_fds.len(), &mut next_input_fd) else {
                 continue;
-            }
+            };
             if first_read {
                 boot_line("uiserver: input reader first nonblocking read begin");
             }
@@ -363,7 +367,7 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
             reader_stats.read_active.store(true, Ordering::Release);
             reader_stats.read_attempts.fetch_add(1, Ordering::Relaxed);
             let read_started = Instant::now();
-            let result = read_ready_input(&input_fds, &mut events);
+            let result = read_ready_input(&input_fds[index], &mut events);
             if first_read {
                 boot_line("uiserver: input reader first nonblocking read returned");
                 first_read = false;
@@ -482,8 +486,7 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
     Ok(InputReader {
         receiver,
         wake_sender: shared_wake_sender,
-        wake_generation,
-        observed_wake_generation: AtomicU64::new(0),
+        observed_wake_generation: Cell::new(0),
         stats,
     })
 }
@@ -742,9 +745,8 @@ mod tests {
         INPUT_KIND_POINTER_MOTION, INPUT_KIND_POINTER_POSITION,
     };
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::cell::Cell;
     use std::sync::{mpsc, Arc};
-    use std::thread;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -789,37 +791,60 @@ mod tests {
     #[test]
     fn prequeued_wake_never_commits_a_timeout_sleep() {
         let (_event_sender, event_receiver) = mpsc::sync_channel(1);
-        let wake_generation = Arc::new(AtomicU64::new(0));
-        let wake_sender = UiWakeSender {
-            generation: Arc::clone(&wake_generation),
-            thread: thread::current(),
-        };
+        let (wake_sender, _) = UiWakeSender::for_test();
         wake_sender.signal();
         let reader = InputReader {
             receiver: event_receiver,
             wake_sender,
-            wake_generation,
-            observed_wake_generation: AtomicU64::new(0),
+            observed_wake_generation: Cell::new(0),
             stats: Arc::new(InputReaderStats::new()),
         };
 
-        let started = Instant::now();
-        reader.wait_for_wake_until(started + Duration::from_secs(1), |_| {});
-        assert!(started.elapsed() < Duration::from_millis(50));
+        reader.wait_for_wake_until(Instant::now() + Duration::from_secs(1), |phase| {
+            assert!(!matches!(phase, super::InputWaitPhase::Park));
+        });
+    }
+
+    #[test]
+    fn signal_after_final_recheck_supplies_the_real_park_token() {
+        let (_, receiver) = mpsc::sync_channel(1);
+        let (wake_sender, _) = UiWakeSender::for_test();
+        let reader = InputReader {
+            receiver, wake_sender,
+            observed_wake_generation: Cell::new(0),
+            stats: Arc::new(InputReaderStats::new()),
+        };
+        let start = Instant::now();
+        let mut at_park = false;
+        reader.wait_for_wake_until(start + Duration::from_secs(1), |phase| {
+            if matches!(phase, super::InputWaitPhase::Park) {
+                at_park = true;
+                reader.wake_sender.signal();
+            }
+        });
+        assert!(at_park);
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
     fn coalesced_notification_tokens_still_advance_readiness_generation() {
-        let generation = Arc::new(AtomicU64::new(0));
-        let wake = UiWakeSender {
-            generation: Arc::clone(&generation),
-            thread: thread::current(),
-        };
-
+        let (wake, generation) = UiWakeSender::for_test();
         wake.signal();
         wake.signal();
+        assert_eq!(generation.snapshot(), 2);
+    }
 
-        assert_eq!(generation.load(Ordering::Acquire), 2);
+    #[test]
+    fn host_input_rotates_only_over_descriptors_that_are_readable() {
+        let ready = [
+            libc::epoll_event { events: libc::EPOLLIN as u32, u64: 1 },
+            libc::epoll_event { events: libc::EPOLLERR as u32, u64: 2 },
+            libc::epoll_event { events: libc::EPOLLIN as u32, u64: 3 },
+        ];
+        let mut next = 0;
+        assert_eq!(super::select_input_fd(&ready, 3, &mut next), Some(0));
+        assert_eq!(super::select_input_fd(&ready, 3, &mut next), Some(2));
+        assert_eq!(super::select_input_fd(&ready, 3, &mut next), Some(0));
     }
 
     #[test]

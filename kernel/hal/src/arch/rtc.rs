@@ -243,11 +243,7 @@ impl SleepWaiterTable {
                     saturated = true;
                 }
             }
-            let due = if waiter.last_notify_nanos == RTC_SLEEP_UNNOTIFIED_NANOS {
-                waiter.wake_nanos
-            } else {
-                waiter.last_notify_nanos.saturating_add(RTC_SLEEP_RENOTIFY_NANOS)
-            };
+            let due = Self::waiter_due(waiter);
             next_due = next_due.min(due);
         }
         self.next_due = if saturated { next_due.min(now) } else { next_due };
@@ -267,9 +263,25 @@ impl SleepWaiterTable {
         true
     }
 
+    #[inline]
+    fn waiter_due(waiter: &SleepWaiter) -> u64 {
+        if waiter.last_notify_nanos == RTC_SLEEP_UNNOTIFIED_NANOS {
+            waiter.wake_nanos
+        } else {
+            waiter
+                .last_notify_nanos
+                .saturating_add(RTC_SLEEP_RENOTIFY_NANOS)
+        }
+    }
+
+    #[cfg(test)]
     fn remove_task(&mut self, task_id: u64) -> bool {
+        self.remove_task_due(task_id).is_some()
+    }
+
+    fn remove_task_due(&mut self, task_id: u64) -> Option<u64> {
         if self.slots.is_empty() {
-            return false;
+            return None;
         }
         let cap = self.slots.len();
         let mask = cap - 1;
@@ -278,15 +290,34 @@ impl SleepWaiterTable {
             let index = (home + probe) & mask;
             match self.slots[index] {
                 Some(waiter) if waiter.task_id == task_id => {
+                    let removed_due = Self::waiter_due(&waiter);
                     self.close_deletion_hole(index);
                     self.len -= 1;
-                    return true;
+                    return Some(removed_due);
                 }
-                None => return false,
+                None => return None,
                 Some(_) => {}
             }
         }
-        false
+        None
+    }
+
+    fn disarm_and_refresh(&mut self, task_id: u64) -> bool {
+        let Some(removed_due) = self.remove_task_due(task_id) else {
+            return false;
+        };
+        if self.len == 0 {
+            self.next_due = u64::MAX;
+        } else if removed_due <= self.next_due {
+            self.next_due = self
+                .slots
+                .iter()
+                .flatten()
+                .map(Self::waiter_due)
+                .min()
+                .unwrap_or(u64::MAX);
+        }
+        true
     }
 
     fn close_deletion_hole(&mut self, mut hole: usize) {
@@ -660,6 +691,11 @@ pub(crate) fn next_service_nanos() -> Option<u64> {
     // stale (earlier) value only costs the BSP one extra edge.
     let due = RTC_SLEEP_NEXT_DUE.load(Ordering::Acquire);
     (due != u64::MAX).then_some(due)
+}
+
+/// Lock-free check whether any registered sleeper deadline is already due.
+pub fn has_due_sleepers() -> bool {
+    next_service_nanos().is_some_and(|due| due <= monotonic_nanos())
 }
 
 pub fn is_initialized() -> bool {
@@ -1076,7 +1112,12 @@ pub fn expedite_sleep_waiter(task_id: u64) -> bool {
 pub fn disarm_sleep_waiter(task_id: u64) -> bool {
     let disarm = || {
         let mut table = RTC_SLEEP_WAITERS.lock();
-        let removed = table.remove_task(task_id);
+        let removed = table.disarm_and_refresh(task_id);
+        if removed {
+            // ORDERING: Release under the table lock matches register/wake updates so
+            // removed deadlines stop programming spurious clockevent edges.
+            RTC_SLEEP_NEXT_DUE.store(table.next_due, Ordering::Release);
+        }
         RTC_SLEEP_COUNT_HINT.store(table.len, Ordering::Relaxed);
         removed
     };
@@ -1514,6 +1555,28 @@ mod tests {
         assert_eq!(waiters.next_due, 40 * RTC_SLEEP_RENOTIFY_NANOS);
         assert!(waiters.remove_task(1));
         assert_eq!(waiters.snapshot_ready(12, &mut ready), 0);
+        assert_eq!(waiters.next_due, u64::MAX);
+    }
+
+    #[test]
+    fn disarm_and_refresh_advances_or_clears_next_due_immediately() {
+        let mut waiters = SleepWaiterTable::new();
+        assert!(waiters.insert_or_update(SleepWaiter {
+            task_id: 1,
+            wake_nanos: 100,
+            last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
+            notification_count: 0,
+        }));
+        assert!(waiters.insert_or_update(SleepWaiter {
+            task_id: 2,
+            wake_nanos: 500,
+            last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
+            notification_count: 0,
+        }));
+        assert_eq!(waiters.next_due, 100);
+        assert!(waiters.disarm_and_refresh(1));
+        assert_eq!(waiters.next_due, 500);
+        assert!(waiters.disarm_and_refresh(2));
         assert_eq!(waiters.next_due, u64::MAX);
     }
 }
