@@ -102,6 +102,12 @@ impl<T: Copy, const CAPACITY: usize> RingBuffer<T, CAPACITY> {
         let offset = (0..self.len).find(|offset| {
             self.data[(self.head + offset) % CAPACITY].as_ref().is_some_and(&mut predicate)
         })?;
+        // Removing a ready FIFO head needs no compaction. In particular the
+        // VFS deferred replay owner must not copy every pending payload under
+        // its spinlock once per completed ACK.
+        if offset == 0 && option_env!("RUSTOS_VFS_LEGACY_DEFERRED_RING_SHIFT").is_none() {
+            return self.pop();
+        }
         let removed = self.data[(self.head + offset) % CAPACITY].take();
         for index in offset..self.len - 1 {
             let from = (self.head + index + 1) % CAPACITY;
@@ -182,6 +188,19 @@ mod tests {
         assert!(ring.push(7));
         assert_eq!([ring.pop(), ring.pop(), ring.pop(), ring.pop()], [Some(3), Some(4), Some(6), Some(7)]);
         assert_eq!(RingBuffer::<u8, 0>::new().remove_first(|_| true), None);
+    }
+
+    #[test]
+    fn selective_head_removal_reuses_the_slot_without_reordering_wrapped_followers() {
+        let mut ring = RingBuffer::<u8, 3>::new();
+        for value in [1, 2, 3] {
+            assert!(ring.push(value));
+        }
+        assert_eq!(ring.pop(), Some(1));
+        assert!(ring.push(4));
+        assert_eq!(ring.remove_first(|value| *value == 2), Some(2));
+        assert!(ring.push(5));
+        assert_eq!([ring.pop(), ring.pop(), ring.pop(), ring.pop()], [Some(3), Some(4), Some(5), None]);
     }
 
     #[test]

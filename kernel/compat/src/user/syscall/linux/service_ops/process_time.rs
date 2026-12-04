@@ -85,109 +85,106 @@ pub fn syscall_linux_rt_sigaction(
     old_action_ptr: u64,
     sigset_size: u64,
 ) -> u64 {
-    if sigset_size != size_of::<u64>() as u64 {
+    if sigset_size != size_of::<u64>() as u64
+        || signal == 0
+        || signal > linux_abi::MAX_SIGNAL_NUMBER as u64
+    {
         return linux_errno(LINUX_EINVAL);
     }
-    let mut request = new_procd_request(PROCD_OP_RT_SIGACTION);
-    request.arg0 = signal;
-    if action_ptr != 0 {
+    let new_action = if action_ptr != 0 {
+        if signal == linux_abi::SIGKILL || signal == linux_abi::SIGSTOP {
+            return linux_errno(LINUX_EINVAL);
+        }
         let action = match usermem::read_current_user_struct::<LinuxSigActionWire>(action_ptr) {
             Ok(action) => action,
             Err(err) => return linux_errno(user_pointer_error_to_linux_errno(err)),
         };
-        request.flags |= 0x1;
-        request.payload_len = LINUX_SIGACTION_SIZE as u32;
-        request.payload[..LINUX_SIGACTION_SIZE].copy_from_slice(as_bytes(&action));
-    }
-    if old_action_ptr != 0 {
-        if let Err(err) =
+        Some(linux_abi::LinuxSigAction {
+            handler: action.handler,
+            flags: action.flags,
+            restorer: action.restorer,
+            mask: action.mask,
+        })
+    } else {
+        None
+    };
+    if old_action_ptr != 0
+        && let Err(err) =
             usermem::validate_current_user_write_buffer(old_action_ptr, LINUX_SIGACTION_SIZE)
-        {
-            return linux_errno(user_pointer_error_to_linux_errno(err));
-        }
-        request.flags |= 0x2;
+    {
+        return linux_errno(user_pointer_error_to_linux_errno(err));
     }
-    let response = match call_procd(&request) {
-        Ok(response) => response,
-        Err(errno) => return linux_errno(errno),
+    let old_action = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+        let old = process_state.linux_signal_action(signal);
+        if let Some(action) = new_action {
+            let _ = process_state.set_linux_signal_action(signal, action);
+        }
+        old
+    })
+    .flatten();
+    let Some(old_action) = old_action else {
+        return linux_errno(LINUX_EINVAL);
     };
     if old_action_ptr != 0 {
-        if response.status != 0 {
-            return linux_errno(response.status.unsigned_abs() as i64);
-        }
-        if response.payload_len as usize != LINUX_SIGACTION_SIZE {
-            return linux_errno(LINUX_EINVAL);
-        }
-        match usermem::write_current_user_bytes(
-            old_action_ptr,
-            &response.payload[..LINUX_SIGACTION_SIZE],
-        ) {
+        let wire = LinuxSigActionWire {
+            handler: old_action.handler,
+            flags: old_action.flags,
+            restorer: old_action.restorer,
+            mask: old_action.mask,
+        };
+        match usermem::write_current_user_bytes(old_action_ptr, as_bytes(&wire)) {
             Ok(()) => 0,
             Err(err) => linux_errno(user_pointer_error_to_linux_errno(err)),
         }
     } else {
-        match ensure_empty_procd_response(&response) {
-            Ok(()) => 0,
-            Err(errno) => linux_errno(errno),
-        }
+        0
     }
 }
 
-/// Replaces the calling thread's signal mask with `mask` in procd's policy
-/// copy and the ring0 copy, returning the mask that was in force.
+/// Replaces the calling thread's signal mask with `mask`, returning the mask
+/// that was in force.
 pub(super) fn swap_signal_mask(mask: u64) -> Result<u64, i64> {
-    update_procd_signal_mask(linux_abi::SIG_SETMASK, Some(mask), true)?.ok_or(LINUX_EINVAL)
+    update_current_signal_mask(linux_abi::SIG_SETMASK, Some(mask))
 }
 
 /// Puts `original` back after a wait that ran under a temporary mask.
 ///
 /// When the wait delivered a handler, the signal frame already carries
 /// `original` for `sigreturn` and the ring0 mask is the handler's (`original`
-/// plus `sa_mask` plus the signal), which must survive; only procd's policy
-/// copy still holds the temporary mask.
+/// plus `sa_mask` plus the signal), which must survive.
 pub(super) fn restore_signal_mask_after_wait(original: u64, handler_installed: bool) {
-    let handler_mask = handler_installed
-        .then(|| multitask::current_linux_thread_state().map(|state| state.signal_mask))
-        .flatten();
-    let _ = update_procd_signal_mask(linux_abi::SIG_SETMASK, Some(original), false);
-    if let Some(mask) = handler_mask {
-        sync_current_linux_signal_mask(linux_abi::SIG_SETMASK, mask);
+    if !handler_installed {
+        let _ = update_current_signal_mask(linux_abi::SIG_SETMASK, Some(original));
     }
 }
 
-fn update_procd_signal_mask(
-    how: u64,
-    requested_mask: Option<u64>,
-    wants_old: bool,
-) -> Result<Option<u64>, i64> {
-    let mut request = new_procd_request(PROCD_OP_RT_SIGPROCMASK);
-    request.arg0 = how;
-    if let Some(mask) = requested_mask {
-        request.flags |= 0x1;
-        request.payload_len = 8;
-        request.payload[..8].copy_from_slice(&mask.to_ne_bytes());
+fn update_current_signal_mask(how: u64, requested_mask: Option<u64>) -> Result<u64, i64> {
+    const SIG_BLOCK: u64 = 0;
+    const SIG_UNBLOCK: u64 = 1;
+    const SIG_SETMASK: u64 = 2;
+    if requested_mask.is_some() && !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+        return Err(LINUX_EINVAL);
     }
-    if wants_old {
-        request.flags |= 0x2;
-    }
-    let response = call_procd(&request)?;
-    if response.status != 0 {
-        return Err(response.status.unsigned_abs() as i64);
-    }
-    if let Some(mask) = requested_mask {
-        sync_current_linux_signal_mask(how, mask);
-    }
-    if wants_old {
-        if response.payload_len as usize != 8 {
-            return Err(LINUX_EINVAL);
-        }
-        let mut bytes = [0_u8; 8];
-        bytes.copy_from_slice(&response.payload[..8]);
-        Ok(Some(u64::from_ne_bytes(bytes)))
-    } else {
-        ensure_empty_procd_response(&response)?;
-        Ok(None)
-    }
+    let unblockable =
+        (1_u64 << (linux_abi::SIGKILL - 1)) | (1_u64 << (linux_abi::SIGSTOP - 1));
+    multitask::with_current_user_process_and_linux_thread_state_mut(
+        |_, _, _, _, linux_thread_state| {
+            let Some(state) = linux_thread_state.as_mut() else {
+                return Err(LINUX_EINVAL);
+            };
+            let old = state.signal_mask;
+            if let Some(requested) = requested_mask {
+                match how {
+                    SIG_BLOCK => state.signal_mask |= requested & !unblockable,
+                    SIG_UNBLOCK => state.signal_mask &= !requested,
+                    SIG_SETMASK => state.signal_mask = requested & !unblockable,
+                    _ => return Err(LINUX_EINVAL),
+                }
+            }
+            Ok(old)
+        },
+    )
+    .unwrap_or(Err(LINUX_EINVAL))
 }
 
 pub fn syscall_linux_rt_sigprocmask(
@@ -213,12 +210,12 @@ pub fn syscall_linux_rt_sigprocmask(
     {
         return linux_errno(user_pointer_error_to_linux_errno(err));
     }
-    let old = match update_procd_signal_mask(how, requested_mask, oldset_ptr != 0) {
+    let old = match update_current_signal_mask(how, requested_mask) {
         Ok(old) => old,
         Err(errno) => return linux_errno(errno),
     };
-    if let Some(old_mask) = old {
-        match usermem::write_current_user_bytes(oldset_ptr, &old_mask.to_ne_bytes()) {
+    if oldset_ptr != 0 {
+        match usermem::write_current_user_bytes(oldset_ptr, &old.to_ne_bytes()) {
             Ok(()) => 0,
             Err(err) => linux_errno(user_pointer_error_to_linux_errno(err)),
         }
@@ -278,9 +275,8 @@ pub(in crate::user::syscall::linux) fn syscall_linux_rt_sigsuspend(frame: &mut S
         return linux_errno(errno);
     }
     let temp_mask = u64::from_ne_bytes(set);
-    let old_mask = match update_procd_signal_mask(linux_abi::SIG_SETMASK, Some(temp_mask), true) {
-        Ok(Some(old)) => old,
-        Ok(None) => return linux_errno(LINUX_EINVAL),
+    let old_mask = match update_current_signal_mask(linux_abi::SIG_SETMASK, Some(temp_mask)) {
+        Ok(old) => old,
         Err(errno) => return linux_errno(errno),
     };
     let err = wait_for_interruptible_signal().unwrap_err();
@@ -292,26 +288,6 @@ pub(in crate::user::syscall::linux) fn syscall_linux_rt_sigsuspend(frame: &mut S
     } else {
         linux_errno(err)
     }
-}
-
-fn sync_current_linux_signal_mask(how: u64, requested_mask: u64) {
-    const SIG_BLOCK: u64 = 0;
-    const SIG_UNBLOCK: u64 = 1;
-    const SIG_SETMASK: u64 = 2;
-    let unblockable = (1_u64 << (9 - 1)) | (1_u64 << (19 - 1));
-    let _ = multitask::with_current_user_process_and_linux_thread_state_mut(
-        |_, _, _, _, linux_thread_state| {
-            let Some(state) = linux_thread_state.as_mut() else {
-                return;
-            };
-            match how {
-                SIG_BLOCK => state.signal_mask |= requested_mask & !unblockable,
-                SIG_UNBLOCK => state.signal_mask &= !requested_mask,
-                SIG_SETMASK => state.signal_mask = requested_mask & !unblockable,
-                _ => {}
-            }
-        },
-    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

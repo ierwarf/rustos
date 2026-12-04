@@ -160,6 +160,16 @@ pub(super) fn begin_apply(ticket: u64, target_pid: u64) -> Result<ApplyGuard, Le
     Ok(ApplyGuard { index, target })
 }
 
+pub(super) fn current_mm_target() -> Option<MmTarget> {
+    let pid = crate::multitask::current_user_process_id()?;
+    let identity = crate::multitask::current_user_process_identity()?;
+    Some(MmTarget {
+        pid,
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::table::{LEASE_CHUNK_LEN, MAX_LEASES_PER_PID};

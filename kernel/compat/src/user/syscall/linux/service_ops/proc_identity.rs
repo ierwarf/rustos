@@ -997,6 +997,22 @@ pub(crate) fn getdents_snapshot(fd: u64, user_ptr: u64, user_len: u64) -> Option
 /// - pipes, sockets, eventfd, epoll and everything else: `ENXIO`. A pipe is
 ///   not reopened (Linux would attach a new end; this kernel has no named
 ///   attachment point for that).
+fn validate_memfd_reopen_with_seals(
+    flags: u64,
+    source_rights: kernel_object::api::handle::HandleRights,
+    seals: u32,
+) -> Result<bool, i64> {
+    let truncate = super::vfs_socket::validate_memfd_reopen_flags(flags, source_rights)?;
+    let wants_write = (flags & linux_abi::O_PATH == 0)
+        && ((flags & linux_abi::O_ACCMODE != linux_abi::O_RDONLY) || truncate);
+    if wants_write
+        && (seals & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32) != 0
+    {
+        return Err(LINUX_EPERM);
+    }
+    Ok(truncate)
+}
+
 fn reopen_fd(target_fd: u64, flags: u64) -> Result<u64, i64> {
     let (handle, rights) = multitask::with_current_user_process_state(|_, _, state| {
         state
@@ -1016,7 +1032,7 @@ fn reopen_fd(target_fd: u64, flags: u64) -> Result<u64, i64> {
                     0,
                 );
             }
-            let truncate = super::vfs_socket::validate_memfd_reopen_flags(flags, rights)?;
+            let truncate = validate_memfd_reopen_with_seals(flags, rights, memfd.seals())?;
             if truncate {
                 memfd.truncate(0).map_err(memfd_error_to_linux_errno)?;
             }
@@ -1031,6 +1047,12 @@ fn reopen_fd(target_fd: u64, flags: u64) -> Result<u64, i64> {
         }
         multitask::KernelHandle::RemoteVfs(remote) => {
             super::vfs_socket::reopen_remote_vfs(target_fd, remote.remote_id(), flags)
+        }
+        multitask::KernelHandle::KernelVfs(kv) => {
+            let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                .ok_or(LINUX_ENXIO_ERRNO)?;
+            let reopened = desc.reopen(flags)?;
+            super::super::kernel_vfs::install_reopened(reopened, flags)
         }
         multitask::KernelHandle::VfsDirectory(_) => Err(LINUX_EOPNOTSUPP),
         _ => Err(LINUX_ENXIO_ERRNO),
@@ -1192,5 +1214,30 @@ mod tests {
         let non_writable = snapshot_rights(Node::Status, linux_abi::O_RDWR as u64);
         assert!(non_writable.contains(FileHandleRights::READ));
         assert!(!non_writable.contains(FileHandleRights::WRITE));
+    }
+
+    #[test]
+    fn memfd_reopen_respects_write_and_future_write_seals() {
+        let rw = HandleRights::Memfd(
+            FileHandleRights::READ
+                .union(FileHandleRights::WRITE)
+                .union(FileHandleRights::TRANSFER),
+        );
+        let write_seal = linux_abi::F_SEAL_WRITE as u32;
+        let future_seal = linux_abi::F_SEAL_FUTURE_WRITE as u32;
+        assert_eq!(validate_memfd_reopen_with_seals(linux_abi::O_RDONLY, rw, write_seal), Ok(false));
+        assert_eq!(validate_memfd_reopen_with_seals(linux_abi::O_PATH, rw, write_seal), Ok(false));
+        assert_eq!(
+            validate_memfd_reopen_with_seals(linux_abi::O_WRONLY, rw, write_seal),
+            Err(LINUX_EPERM)
+        );
+        assert_eq!(
+            validate_memfd_reopen_with_seals(linux_abi::O_RDWR, rw, future_seal),
+            Err(LINUX_EPERM)
+        );
+        assert_eq!(
+            validate_memfd_reopen_with_seals(linux_abi::O_RDONLY | linux_abi::O_TRUNC, rw, write_seal),
+            Err(LINUX_EACCES)
+        );
     }
 }

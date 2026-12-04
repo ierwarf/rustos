@@ -64,6 +64,15 @@ def run(args):
     libraries[str(loader)] = loader.resolve(strict=True)
     entries = []
     directories = {"dev", "proc", "tmp"}
+    fixture = None
+    if args.suite == "core_seek":
+        if not args.seek_fixture or not args.seek_fixture_sha256:
+            raise ValueError("core_seek needs the verified boot-image fixture and digest")
+        fixture = args.seek_fixture.read_bytes()
+        if hashlib.sha256(fixture).hexdigest() != args.seek_fixture_sha256:
+            raise ValueError("seek fixture changed after boot-image verification")
+        directories.update({"services", "services/initd"})
+        (directory / "seek-fixture.elf").write_bytes(fixture)
     for name in libraries:
         parent = Path(name).parent
         while str(parent) != "/":
@@ -77,6 +86,8 @@ def run(args):
         ("ipcbench", stat.S_IFREG | 0o755, binary_bytes, 0, 0),
         ("suite", stat.S_IFREG | 0o644, args.suite.encode() + b"\n", 0, 0),
     ])
+    if fixture is not None:
+        entries.append(("services/initd/initd.elf", stat.S_IFREG | 0o444, fixture, 0, 0))
     library_bytes = {name: source.read_bytes() for name, source in libraries.items()}
     for name, payload in sorted(library_bytes.items()):
         entries.append((name.lstrip("/"), stat.S_IFREG | 0o755, payload, 0, 0))
@@ -91,6 +102,7 @@ def run(args):
                 "kernel_sha256": digest(archived_kernel), "ipcbench_sha256": hashlib.sha256(binary_bytes).hexdigest(),
                 "init_sha256": digest(init), "initramfs_sha256": digest(initramfs),
                 "libraries": {name: hashlib.sha256(payload).hexdigest() for name, payload in library_bytes.items()},
+                "seek_fixture_sha256": hashlib.sha256(fixture).hexdigest() if fixture is not None else None,
                 "command": command, "host_uname": list(os.uname()),
                 "host_boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
     # Copy the actual app rather than relying only on a mutable build path.
@@ -115,5 +127,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--vcpus", type=int, choices=(1, 8), required=True)
-    parser.add_argument("--suite", choices=("core_syscalls", "core_memory", "core_data", "core_socket_buffered", "core_state", "core_lifecycle", "core_scheduler"), required=True)
+    parser.add_argument("--suite", choices=("core_syscalls", "core_chrome", "core_abi", "core_seek", "core_memory", "core_data", "core_socket_buffered", "core_state", "core_lifecycle", "core_scheduler"), required=True)
+    parser.add_argument("--seek-fixture", type=Path)
+    parser.add_argument("--seek-fixture-sha256")
     run(parser.parse_args())

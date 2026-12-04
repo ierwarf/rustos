@@ -127,7 +127,13 @@ fn spawn_vfork_child(
         if args.clone_flags & linux_abi::CLONE_PARENT_SETTID != 0 {
             validate_vfork_tid_write_target(parent, regions, args.ptid_ptr)?;
         }
-        let vfork_local = parent.fork_clone_vfork_local(clear_sighand, None);
+        let mut vfork_local = parent.fork_clone_vfork_local(clear_sighand, None);
+        if vfork_local.linux_posix().pgid == 0 {
+            vfork_local.linux_posix_mut().pgid = args.source_pid;
+        }
+        if vfork_local.linux_posix().sid == 0 {
+            vfork_local.linux_posix_mut().sid = args.source_pid;
+        }
         let logical_admin = parent.security().is_logical_admin();
         let linux_process_state = parent.linux_process_state().copied();
         let linux_memory_map = parent.linux_memory_map().cloned();
@@ -355,7 +361,8 @@ fn spawn_cow_fork_child(
             .try_reserve_exact(regions.len())
             .map_err(|_| crate::memory::paging::AddressSpaceError::OutOfFrames)?;
         inherited_regions.extend_from_slice(regions);
-        let child_state = parent.fork_clone(address_space, None);
+        let mut child_state = parent.fork_clone(address_space, None);
+        child_state.inherit_linux_posix_group_from_parent(args.source_pid);
         parent.begin_fork_handle_pin();
         Ok::<_, crate::memory::paging::AddressSpaceError>((child_state, inherited_regions))
         });

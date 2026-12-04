@@ -145,6 +145,19 @@ pub(in crate::multitask) fn local_dispatch_work_pending(cpu: usize) -> bool {
 pub(in crate::multitask) fn other_dispatch_work_pending(cpu: usize) -> bool {
     local_dispatch_work_pending(cpu) || dispatch_policy::atomic_activation_pending(cpu)
 }
+
+/// Whether `sched_yield` on `cpu` could hand the CPU to another runnable task.
+/// Unlike [`other_dispatch_work_pending`], queued fair tasks whose scheduling-
+/// domain budget or admission currently refuses dispatch on `cpu` do not trigger
+/// an empty scheduler trip.
+pub(in crate::multitask) fn yield_work_pending(cpu: usize) -> bool {
+    let non_fair_pending = runqueue::mailbox_pending(cpu)
+        || wake_retry::pending(cpu)
+        || dispatch_policy::atomic_activation_pending(cpu);
+    #[cfg(not(test))]
+    let non_fair_pending = non_fair_pending || sync_handoff::pending(cpu);
+    non_fair_pending || local_dispatch::yield_fair_competitor_ready(cpu)
+}
 /// Reads the effective scheduling-context owner and live donation reply from
 /// the lock-free custody ledger. Native execution deliberately returns `None`.
 /// Permit units a parked resident cell holds for `slot` (see `resident`).

@@ -15,7 +15,7 @@
 //!   reach-through.
 //! - **Evidence:** `input-delivery-lifecycle`, DVM ingress flows, and
 //!   `bootstrap-content-admission`.
-pub use crate::storage::boot_volume::BootstrapImageError;
+pub use crate::storage::boot_volume::{BootstrapImageError, EarlySystemCatalog};
 pub type ConsoleSessionHandle = crate::io::session::ConsoleSessionHandle;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +100,15 @@ pub mod block {
         path: &str,
     ) -> Result<u64, crate::storage::boot_volume::BootstrapImageError> {
         crate::storage::boot_volume::file_len(path)
+    }
+
+    pub fn early_system_catalog(
+    ) -> Result<Option<alloc::sync::Arc<crate::storage::boot_volume::EarlySystemCatalog>>, crate::storage::boot_volume::BootstrapImageError> {
+        crate::storage::boot_volume::bootstrap_catalog()
+    }
+
+    pub fn early_system_object_id(path: &str) -> u64 {
+        crate::storage::boot_volume::early_system_object_id(path)
     }
 
     /// Test only an already-installed signed transport epoch. This is not a

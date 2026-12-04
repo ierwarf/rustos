@@ -44,6 +44,10 @@ use netd_socket_reply::{
 // One extra storage slot preserves replay ownership while the foreground
 // fills ordinary admission capacity with confirmed visibility ACKs.
 const PENDING_VFS_MUTATION_CAPACITY: usize = 32 * 1024;
+// Each unacknowledged close retains its tombstone and up to eight path
+// chunks. Limit ordinary deferred ACK admission well below the 16K vfsd
+// checkpoint record limit; leave the larger queue reserved for recovery.
+const VFS_DEFERRED_ACK_HIGH_WATER: usize = 256;
 const PENDING_VFS_MUTATION_STORAGE_CAPACITY: usize = PENDING_VFS_MUTATION_CAPACITY + 1;
 const PENDING_VFS_PAYLOAD_CAPACITY: usize = 64;
 const HOUSEKEEPING_VFS_MAINTENANCE_ATTEMPTS: usize = 1;
@@ -260,6 +264,14 @@ pub(super) fn resolve_exec_path(
             .filter(|path| path.starts_with('/'))
             .map(String::from)
             .ok_or(LINUX_ENOENT);
+    }
+    if let Ok(super::super::kernel_vfs::PathRoute::Local { canonical, .. }) =
+        super::super::kernel_vfs::resolve_route(super::super::kernel_vfs::AT_FDCWD, raw_path, true)
+    {
+        return Ok(canonical);
+    }
+    if !raw_path.starts_with('/') {
+        return super::super::kernel_vfs::make_absolute_path_with_cwd(raw_path);
     }
     Ok(String::from(raw_path))
 }
@@ -594,10 +606,12 @@ pub fn populate_vfs_path_base(
     } else {
         dirfd
     };
-    // A generated proc directory is a typed snapshot, not a remote VFS
-    // handle. Send its canonical proc path back to vfsd so that namespace
-    // lookup and the caller-only PID check still happen there.
-    if !path.is_empty() && !path.starts_with('/') && !is_linux_at_fdcwd_for_vfs(dirfd) {
+    if !path.is_empty() && !path.starts_with('/') {
+        if is_linux_at_fdcwd_for_vfs(dirfd) {
+            let abs = super::super::kernel_vfs::make_absolute_path_with_cwd(path)?;
+            request.dirfd = linux_abi::AT_FDCWD as u64;
+            return populate_vfs_path(request, &abs);
+        }
         if let Some(memfd) = current_memfd_handle(dirfd) {
             if let Some(info) = memfd.proc_snapshot() {
                 if !info.directory {
@@ -607,6 +621,21 @@ pub fn populate_vfs_path_base(
                 request.dirfd = linux_abi::AT_FDCWD as u64;
                 return populate_vfs_path(request, &combined);
             }
+        }
+        if let Some(kv) = multitask::with_current_user_process_state(|_, _, state| {
+            match state.handles().get(dirfd) {
+                Some(multitask::KernelHandle::KernelVfs(kv)) => Some(kv.clone()),
+                _ => None,
+            }
+        })
+        .flatten()
+        {
+            if kv.kind() != multitask::RemoteVfsHandleKind::Directory {
+                return Err(LINUX_ENOTDIR);
+            }
+            let combined = super::super::kernel_vfs::types::normalize_lexical(kv.path(), path)?;
+            request.dirfd = linux_abi::AT_FDCWD as u64;
+            return populate_vfs_path(request, &combined);
         }
     }
     let remote_id = resolve_vfs_dirfd_remote_id(dirfd, path)?;
@@ -1100,6 +1129,7 @@ fn call_vfs_ipc_request_impl(
                 | VFS_POLL_QUERY_EPOLL_RETIRE
                 | VFS_POLL_QUERY_EPOLL_PURGE_OBJECT
         );
+    let close_sample = vfs_close_profile_start(request.op);
     let response = exchange_vfs(request, request_bytes, timeout_ms, start_ticks, deferred_reconcile, replay_safe_request)?;
     let response = match decode_vfs_reply(request.op, response) {
         Ok(decoded) => decoded,
@@ -1117,9 +1147,28 @@ fn call_vfs_ipc_request_impl(
             request.tid, LINUX_EBUSY, vfs_log_detail(request).as_deref());
     }
     if response.status == 0 && vfs_checkpoint_ack_required(request) {
-        let _ = acknowledge_vfs_checkpoint_mutation(request);
+        let before_ack = close_sample.map(|start| {
+            (start, crate::arch::rtc::monotonic_nanos(), PENDING_VFS_MUTATIONS.lock().len())
+        });
+        let ack = acknowledge_vfs_checkpoint_mutation(request);
+        if let Some((start, split, backlog)) = before_ack {
+            let end = crate::arch::rtc::monotonic_nanos();
+            crate::debug::write_debugcon_only_line(alloc::format!(
+                "vfs close-profile pid={} provider_ns={} ack_ns={} backlog={} ack_errno={}",
+                request.pid, split.saturating_sub(start), end.saturating_sub(split),
+                backlog, ack.err().unwrap_or(0)).as_bytes());
+        }
     }
     Ok(response)
+}
+
+#[inline]
+fn vfs_close_profile_start(op: u16) -> Option<u64> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static CLOSE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    (option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some() && op == VFS_IPC_OP_CLOSE
+        && CLOSE_SAMPLES.fetch_add(1, Ordering::Relaxed) % 64 == 0)
+        .then(crate::arch::rtc::monotonic_nanos)
 }
 
 pub(super) fn call_vfs_small_read(request: &VfsIpcRequest) -> LinuxResult<Vec<u8>> {
@@ -1231,10 +1280,11 @@ fn acknowledge_vfs_checkpoint_mutation(original: &VfsIpcRequest) -> Result<(), i
     // The mutation is already confirmed; the ACK only releases replay
     // custody. Hand it off to the ordered maintenance queue on the common
     // path rather than making the successful caller wait on compaction.
-    if enqueue_captured_vfs_mutation(pending).is_ok() {
+    if enqueue_captured_vfs_mutation_bounded(pending, Some(VFS_DEFERRED_ACK_HIGH_WATER)).is_ok() {
         return Ok(());
     }
-    // Keep the previous synchronous settlement path under queue pressure.
+    // The exact same synchronous fallback also applies before deferred
+    // visible closings can exhaust the independent checkpoint ledger.
     // A visibility ACK mutates custody and requires a state-mutation lease.
     let err = match ipc_ops::call_service_endpoint_with_class_deadline(
         IPC_SERVICE_VFSD,
@@ -1361,8 +1411,19 @@ fn enqueue_pending_vfs_mutation(request: &VfsIpcRequest) -> Result<(), i64> {
 }
 
 fn enqueue_captured_vfs_mutation(pending: PendingVfsMutation) -> Result<(), i64> {
+    enqueue_captured_vfs_mutation_bounded(pending, None)
+}
+
+fn enqueue_captured_vfs_mutation_bounded(pending: PendingVfsMutation, ack_limit: Option<usize>) -> Result<(), i64> {
+    let admitted = admit_deferred_vfs(&mut *PENDING_VFS_MUTATIONS.lock(), pending, PENDING_VFS_MUTATION_CAPACITY, ack_limit)?;
+    if admitted { multitask::kick_service_cleanup(); }
+    Ok(())
+}
+
+fn admit_deferred_vfs<const N: usize>(
+    queue: &mut PendingVfsMutationQueue<N>, pending: PendingVfsMutation, capacity: usize, ack_limit: Option<usize>,
+) -> Result<bool, i64> {
     let request = &pending;
-    let mut queue = PENDING_VFS_MUTATIONS.lock();
     if queue.any(|entry| {
         if request.op == VFS_IPC_OP_CHECKPOINT_ACK {
             entry.op == VFS_IPC_OP_CHECKPOINT_ACK
@@ -1375,16 +1436,18 @@ fn enqueue_captured_vfs_mutation(pending: PendingVfsMutation) -> Result<(), i64>
             entry.operation_hi == request.operation_hi && entry.operation_lo == request.operation_lo
         }
     }) {
-        return Ok(());
+        return Ok(false);
     }
-    if queue.len() >= PENDING_VFS_MUTATION_CAPACITY {
+    if queue.len() >= capacity || ack_limit.is_some_and(|limit| {
+        debug_assert_eq!(pending.op, VFS_IPC_OP_CHECKPOINT_ACK);
+        // A same-lane ACK must still follow an existing deferred operation.
+        queue.len() >= limit && !queue.any(|entry| entry.lane == pending.lane)
+    }) {
         return Err(LINUX_ENOSPC);
     }
     let admitted = queue.push(pending);
     assert!(admitted, "vfs mutation admission capacity must be reserved");
-    drop(queue);
-    multitask::kick_service_cleanup();
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn service_deferred_vfs_mutations() -> usize {

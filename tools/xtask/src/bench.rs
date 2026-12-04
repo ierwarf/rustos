@@ -957,7 +957,8 @@ pub(crate) fn bench(
                 && !project.lock_telemetry.phase_profile
                 && !project.syscall_telemetry.phase_profile
                 && !project.usermem_telemetry.phase_profile
-                && !project.lifecycle_telemetry.phase_profile,
+                && !project.lifecycle_telemetry.phase_profile
+                && std::env::var_os("RUSTOS_VFS_CONTROL_PROFILE").is_none(),
             "IPC maximum gate refuses diagnostic profiles; use the shipping configuration"
         );
     }

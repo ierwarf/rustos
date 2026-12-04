@@ -6,6 +6,229 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Ring-0 Compat VFS Overlay & Syscall Latency Optimization (2026-12-04)
+
+- **Architecture split preserved:** Moved non-hardware filesystem state into
+  `kernel/compat` (`KernelVfs` mounts for `/`, `TmpFs` `/tmp`/`/dev/shm`/`/run`,
+  `EarlySystemCatalog` from `kernel/io-manager`, synthetic `/proc`, `/sys`,
+  `/dev/{null,zero,full,random,urandom}`, per-process `cwd`, open descriptions,
+  and POSIX/OFD/flock advisory locks), direct POSIX signal/credential/`rlimit`/
+  `umask`/affinity/`memfd_create` state into `kernel/ps` + `kernel/compat`, and
+  direct VMA tracking/`mmap`/`mprotect`/`munmap`/`brk`/`mremap`/`madvise`/`mincore`
+  into `mm_direct_ops.rs`. Kept FAT32 `/data`/`/apps`/`/system/registry`,
+  hardware `/dev/dri*`/`/dev/input*`, `inotify` in `vfsd`/DVM, `rootd`
+  Jobs/supervision, `loaderd`, `netd`, and `uiserver` in Ring 3.
+- **Correctness & chromeprobe fixes:** Fixed `irq_safe` interrupt exclusion
+  around `ROLE_SHARED_*_LOCKED` frame-ledger transitions (`kernel/mm/src/memory/phys.rs`,
+  `frame_descriptor_ledger/api.rs`, `pager_fault_mapping.rs`), released
+  `SNAPSHOT_JOB_ADMISSION` before `notify_endpoint` in `services/vfsd/src/snapshot_worker.rs`,
+  checked `i64` offset overflow and preserved full `open_flags` in `kernel_vfs/mod.rs`,
+  handled `O_CREAT|O_EXCL` on existing `TmpFs` nodes, stopped rewriting `/proc/<pid>/fd/<n>`
+  magic links as textual symlinks in `lookup_symlink_target`, and enforced
+  `F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` on memfd `/proc/self/fd` reopen in
+  `proc_identity::validate_memfd_reopen_with_seals`.
+- **Scheduler & syscall optimizations:** Added `yield_work_pending` /
+  `yield_fair_competitor_ready` (`kernel/ps`) so `sched_yield` skips scheduler
+  entry when queued local tasks are budget-refused/excluded (`sched_yield`
+  p50 `1,993 ns -> 140 ns` at 1 vCPU, `160 ns` at 8 vCPU), zero-alloc
+  `getdents64_into` and `/` entry cache (`seek_directory_page` `310 ns`),
+  lockless `ACTIVE_LOCK_NODES` fast skip (`file_open_close` `1,011 ns`), and
+  stack `InlineRanges<8>` in `direct_mprotect`. `formal/verify-all.sh --profile pr`
+  remains unsealed until the PR formal gate is run explicitly.
+
+## Final-close breakdown (2026-12-04, validation running)
+
+- Existing vfsd-side sampling (`build/bench-vfs-close-phases/profile-vfsd-only.log`)
+  saw ~19.3 µs median close-handler time and ~15.2 µs median rootd round trip
+  under `core_abi`; these are mixed close sites, not subtractions from the
+  isolated 72 µs final-close p50. Added optional kernel-side sampling of the
+  close exchange, post-commit visibility ACK, and deferred queue depth.
+- The deferred mutation queue compacted its whole array tail when replay
+  removed the physical head. That head now reuses the existing FIFO pop;
+  the ordering of non-head selective removal and in-flight ownership is
+  unchanged. Keep the `RUSTOS_VFS_LEGACY_DEFERRED_RING_SHIFT=1` control until
+  the signed 1-vCPU ABAB says whether this lowers caller-visible latency.
+  Check task `bg-32` and `build/bench-vfs-close-phases/`. No rootd policy,
+  quota, or checkpoint/ack semantics have been moved or bypassed.
+
+## Mutable EOF and positioned directory pages (2026-12-04)
+
+- Provider-lifetime pinned tmpfs files can grant the existing kernel cursor
+  mechanism. `SEEK_END` asks vfsd for the live inode length without writing a
+  cursor checkpoint. This is still an IPC, not a shared size mirror.
+- Positioned `getdents64` takes a kernel cookie and returns the next cookie;
+  kernel holds the shared description gate and updates only after copyout.
+  Replacement vfsd revalidates the restored description and uses the live
+  kernel cookie. Volatile descriptions retain existing `ESTALE` handling.
+  `lseek` and `getdents64` now send only the declared response payload.
+- Native tests, TLC (518 distinct states), `cargo xtask check`, formal
+  registry and static conformance passed. The first legacy run exposed
+  null getdents buffers incorrectly yielding `EINVAL`; use the Linux
+  pointer-error mapper (`A1-null-einval.log` preserves the failed run).
+  The corrected signed 1-vCPU Chrome compatibility probe passed.
+- [Matched ABAB](../../build/bench-vfs-cursor/results.md), raw p50/p99 µs:
+  mutable EOF 25.137–28.203/43.351–74.239 → 4.699–4.819/6.823–12.864;
+  one-record directory 57.938–61.064/83.667–200.956 → 5.881–6.111/9.508–15.409.
+  Same-ELF Linux Cloud Hypervisor is 0.291/0.291 and 0.421/0.431 respectively;
+  CPUID still differs by ~16%, so these are raw observations, not gate parity.
+  Signed `core_abi` also completed: multi-record getdents 10.069/15.179 µs,
+  executable open 59.672/129.022 µs, five expected unsupported scenarios.
+- Remaining: actual provider restart injection, mutable size mirror, and SMP.
+  For open/close, existing fused rootd IPC already charges/releases the
+  exact Job and writes the recovery record in one turn. `abi_close` now
+  measures the final reference separately from OPEN. Matched 1-vCPU
+  ABI/Chrome reruns and the [375-number census](../../build/bench-vfs-close/coverage.md)
+  completed: RustOS executable open 64.100/119.244 µs, close 72.266/135.434 µs;
+  same-VMM Linux 0.771/0.781 and 0.441/0.451 µs. The Chrome close scenario
+  independently measured 71.454/225.292 vs 0.391/0.411 µs. ABI core churn
+  rotated the journal four times. Do not defer final close or make vfsd
+  choose its own quota. A
+  lower-latency replacement needs explicitly delegated bounded credits and
+  restart-safe record publication, or a measured reduction inside that turn.
+
+## Immutable boot-image EOF seek (2026-12-04)
+
+- Fresh vfsd opens sourced from the authenticated early boot image can grant
+  the exact immutable length. An ordinary read-only open or replayed receipt
+  cannot acquire this proof. Compat can apply `SEEK_END` locally under the
+  existing exact endpoint epoch, descriptor pin and live-cursor gate; no
+  length IPC or checkpoint is issued on that path. Other descriptors keep the
+  live provider lookup.
+- `core_seek` now pins the initd fixture to the early-system image digest and
+  places byte-identical bytes in the Linux baseline. [1-vCPU ABAB](../../build/bench-immutable-eof/results.md):
+  immutable EOF p50 6.142–6.713→0.411–0.421 µs, p99 9.287–26.710→0.441–0.451 µs;
+  same-ELF Cloud Hypervisor Linux 0.281/0.291 µs. Mutable tmpfs probes alternate
+  growth via `pwrite` and shrink via `ftruncate` on an independent fd after
+  unlink, validating EOF and the committed position every time. All runs
+  passed; RustOS mutable EOF still takes ~29–31 µs p50. No mutable size mirror
+  or concurrent-update/restart claim.
+- Kernel/PS/vfsd/ipcbench/xtask native tests, Linux runner Python tests,
+  `cargo xtask check`, static source conformance, and signed 1-vCPU Chrome
+  compatibility smoke passed.
+
+## File seek latency: epoch-bound local cursor and EOF query (2026-12-04)
+
+- Funded vfsd `OPENAT` grants SET/CUR only for regular descriptions not
+  requiring a live node lookup. Compat binds the grant to the pre-send
+  endpoint epoch, checks it again after acquiring the existing cursor gate,
+  and pins the exact fd. Local seeks update the shared live cursor only;
+  settlement cannot renew the original grant. Ungranted/node-backed files,
+  directories, and replacement providers keep the service path. `O_PATH`
+  seeks reject with EBADF. Admitted SEEK_END still queries live length in
+  vfsd but no longer commits a redundant provider cursor checkpoint.
+- `core_seek` includes nonzero SET/CUR movement plus dup, read/pread,
+  invalid/overflow offsets, O_PATH and EOF validation outside the interval.
+  [Phase 1 ABAB](../../build/bench-vfs-seek/results.md): moving SET/CUR p50
+  29.15–31.23 → 0.401 µs (same-ELF Linux Cloud Hypervisor 0.291–0.301 µs).
+  [Final EOF cohort](../../build/bench-vfs-seek/eof/results.md): 30.928/68.900
+  → 6.041–6.642/10.019–10.109 µs p50/p99; same-ELF Linux 0.291/0.291 µs.
+  Final moving SET/CUR p50 0.401–0.411 µs. The gain is raw, not anchor-normalized.
+- `cargo xtask check`, native kernel-compat/ps/vfsd/ipcbench/xtask tests,
+  formal contract registry, TLC seek grant model (431 distinct states), a
+  mutation that illegally checkpoints a local seek rejected by TLC, and
+  signed 1-vCPU Chrome compatibility smoke passed. Live provider replacement
+  while seeking and loaded-host/SMP latency were not exercised. Open/close
+  and directory getdents remain on their separate recovery/control paths.
+
+## Expanded syscall census and sustained VFS checkpoint churn (2026-12-04)
+
+- Added 44 raw `core_abi` scenarios for private tmpfs files, AF_UNIX,
+  process-local queries and equivalent settings. The final reference report
+  `build/bench-syscall-next/pressure/results.md` combines paired 1-vCPU
+  archives (ELF/source bound per suite): 128 timed syscalls out of 375, 163
+  unattempted, 4 tested ENOSYS, 6 attempted/compound-only (including memfd
+  `fchmod` EOPNOTSUPP), 57 intentionally excluded, 17 legacy/reserved.
+  No cross-OS ratio: same-VMM CPUID p50 still differs 15–16.2%.
+- The original extended suite exhausted the append-only kernel checkpoint
+  journal; merely rotating it still exposed excessive live close tombstones
+  and intermittent ENOSPC under real churn. Journal ABI v2 atomically replaces
+  the log only after an epoch-, ticket- and count-bound snapshot. Rootd
+  snapshots exact revisions/tombstones, uses stable reusable slots, and keeps
+  parent-before-child scan order without renumbering unrelated rows on
+  compaction. Compact checkpoint RPCs no longer publish an identical
+  supervision snapshot between every request in the bounded main loop.
+  Deferred visibility ACK admission now has a soft high-water mark: new lanes
+  switch to the pre-existing exact synchronous ACK path before the recovery
+  ledger fills; same-lane order and failure retry capacity are retained.
+- Two shipping 1-vCPU runs and one 8-vCPU RustOS run each rotated four times
+  at ~40,960 entries with no prior ENOSPC/fixture failures; all 109 supported
+  `core_abi` scenarios completed in each run. Peak live rows at observed
+  rotations dropped from 13,828 in the pre-watermark run to 514 in the final
+  two 1-vCPU runs. 8-vCPU collection exited 0 with the documented unsealed
+  warning; it was not compared with Linux. Real rootd restart during a staged
+  rotation and the near-32K-live-row worst-case stall remain unverified.
+- [Diagnostic profile](../../build/bench-syscall-next/control-profile-results.md):
+  sampled rootd compaction reply p99 374.449 → 15.870 µs; multiple changes
+  and differing live depths, not a single-toggle end-to-end speedup.
+  Watch-only ABAB `openat` p50 was 49.132→49.493, 51.256→46.227 µs and p99
+  163.275→160.121, 155.962→103.474 µs; no repeatable p50 gain. The hot
+  path still pays multiple serialized IPC/checkpoint turns. Profile/remove
+  redundant turns at the wire boundary next without weakening recovery;
+  `getdents64`, `lseek`, `open` and `close` remain far from Linux.
+- `cargo xtask check`, native tests (`kernel-compat` 614, rootd host-test 203,
+  vfsd 286, ipcbench 25, xtask 437), formal registry check and source
+  conformance (1,589 witnesses), signed Chrome compatibility KVM smoke
+  (all cases, exit 0), and `git diff --check` passed. No formal PR seal,
+  loaded-host or actual browser latency claim.
+
+## Linux ABI census and VFS INFO optimization (2026-12-04)
+
+- `core_abi` adds 70 named direct x86-64 Linux syscall scenarios. The sealed
+  census requires exactly one full 2,000-sample distribution or typed failure
+  per scenario. `tools/bench/syscall-coverage.py` includes every common/64
+  entry of the Linux 6.12.94 catalogue, the archived Chrome entry counts, and
+  the existing Chrome/VM/scheduler/process suites. Summary:
+  `build/bench-syscall-coverage/results.md`: 375 entries, 85 individual paired
+  timings, 4 RustOS ENOSYS scenarios (`alarm`, `openat2`, `pidfd_open`,
+  `signalfd4`), 5 compound-only, 207 needing scenarios, 57 excluded and 17
+  legacy/reserved. Same-source/host/ELF 1-vCPU Linux Cloud Hypervisor replays
+  passed; CPUID still differed 13.8–16.2%, so no cross-OS ratio acceptance.
+- RustOS `core_memory` COW and `core_lifecycle` fork returned EFAULT in the
+  fresh baseline. The remaining rows are diagnostic, not whole-suite
+  acceptance; investigate the raw archives before assuming a common cause.
+- `vfsd` caches only immutable early-system `INFO` positive/definitive
+  absent answers, leaving authorization, live metadata and checkpoints
+  intact. `cargo xtask check` and `cargo test -p vfsd -p ipcbench -p xtask`
+  passed (286 + 25 + 436 tests, 2 ignored before the added focused census
+  validator test). Four 1-vCPU `core_chrome` boots passed in ABAB order:
+  cache disabled/enabled `statx` p50 11.962→6.983 and 12.303→7.023 µs;
+  `access` 11.802→6.723 and 12.133→6.803 µs. Kernel/app/source/host identity
+  matched, vfsd binary hashes matched within each variant and differed across
+  variants, CPUID p50 drift was <=1.1%. Cache-on `openat` in a separate
+  `core_syscalls` boot was 47.338/114.023 µs p50/p99; no repeated openat
+  improvement claim. `close` did not improve. Evidence:
+  `build/bench-syscall-coverage/early-info-abab/results.md` and sibling logs.
+- Still far from Linux for path queries and particularly open/close,
+  directory enumeration and durable cursor updates. Profile the path walk,
+  vfsd dispatch and rootd checkpoint/accounting stages separately before
+  changing recovery semantics. No Linux-parity, actual Chrome, SMP or loaded
+  host claim. Dispatch coverage and support are not the same as timed coverage.
+
+## Chrome syscall hotpath measurements (2026-12-04)
+
+- Added `core_chrome` to the same-ELF Linux/RustOS runner: the archived Chrome
+  startup trace ranks futex, statx and epoll_wait highest by entry count. The new
+  suite complements the existing memory, futex and buffered socket probes; it
+  does not run Chrome. See [probe contract](../benchmarks/core-path-bundle.md).
+- `cargo xtask check`, `git diff --check` and `cargo test -p ipcbench -p xtask`
+  passed (25 + 436 tests, 2 ignored). On Ryzen 9 270 with 1 vCPU, all 11 new
+  rows collected 2,000 samples on both OSes with identical archived ELF hashes.
+  The paired harness refused ratios: CPUID p50 was 3,680 vs 3,240 ticks against
+  the 3% limit. Replaying the same Linux 6.12.94 initramfs under the identical
+  Cloud Hypervisor binary still gave 3,200 ticks (15% gap). Neither the gate
+  nor sample selection was relaxed. Report and raw replay commands/logs:
+  `build/bench-chrome-hotpaths/results.md` and sibling files.
+- Diagnostic same-VMM p50/p99 in µs (RustOS vs Linux): `statx` path
+  12.31/17.47 vs 0.61/0.62; executable `openat` 84.53/1385.06 vs 0.78/0.80;
+  executable `close` 43.25/477.43 vs 0.40/3.60; real futex wake-to-run
+  4.49/38.98 vs 2.69/11.80. Profile VFS path and handle teardown first; the
+  live RustOS desktop/DVM and staged filesystem are not identical to minimal
+  Linux. Neither actual Chrome latency nor SMP/loaded-host behavior was measured.
+- Existing supplementary bundles did not complete on RustOS: `core_data`
+  `small_files_open_close_128` ENOSPC; `core_lifecycle` `fork_exec_exit_wait`
+  child status 2816 after sample 25. These are excluded from acceptance; retain
+  the fresh raw evidence in `build/bench-chrome-hotpaths/` for investigation.
+
 ## Cloud Hypervisor default VMM switch + benchmarks (2026-12-04)
 
 - **Default VMM switched from QEMU to patched Cloud Hypervisor v55.0:**

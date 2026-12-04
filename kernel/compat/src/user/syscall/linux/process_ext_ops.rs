@@ -160,7 +160,7 @@ pub(super) fn sched_target(pid: i64) -> Result<bool, i64> {
 /// A scheduling-attribute write may name another process only when the caller
 /// is privileged: unprivileged callers may change their own tasks only.
 fn sched_write_target(pid: i64) -> Result<(), i64> {
-    if sched_target(pid)? && multitask::with_current_process_credentials(|s| s.euid()) != Some(0) {
+    if sched_target(pid)? && super::syscalld_ops::current_linux_euid() != Some(0) {
         return Err(LINUX_EPERM);
     }
     Ok(())

@@ -841,7 +841,7 @@ pub(crate) fn request_user_return_reschedule() {
 /// instead of entering the scheduler (the periodic clockevent applies the same rule).
 pub(crate) fn request_yield_reschedule() {
     let cpu = current_cpu_index();
-    if super::scheduler::other_dispatch_work_pending(cpu) {
+    if super::scheduler::yield_work_pending(cpu) {
         // ORDERING: Release publishes the request to this CPU's syscall tail.
         user_return_reschedule_flag(cpu).store(1, Ordering::Release);
     }

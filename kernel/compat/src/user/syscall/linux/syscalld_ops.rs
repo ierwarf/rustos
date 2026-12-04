@@ -88,6 +88,28 @@ pub(super) fn syscall_linux_syscalld_uname(buf_ptr: u64) -> u64 {
     })())
 }
 
+pub(super) fn current_linux_euid() -> Option<u32> {
+    multitask::with_current_user_process_state(|_, abi, process_state| {
+        if abi == multitask::UserAbi::Linux {
+            process_state.linux_posix().euid
+        } else {
+            process_state.security().euid()
+        }
+    })
+}
+
+pub(super) fn current_linux_uid_gid_euid_egid() -> Option<(u32, u32, u32, u32)> {
+    multitask::with_current_user_process_state(|_, abi, process_state| {
+        if abi == multitask::UserAbi::Linux {
+            let posix = process_state.linux_posix();
+            (posix.uid, posix.gid, posix.euid, posix.egid)
+        } else {
+            let sec = process_state.security();
+            (sec.uid(), sec.gid(), sec.euid(), sec.egid())
+        }
+    })
+}
+
 pub(super) fn syscall_linux_syscalld_prlimit64(
     pid: u64,
     resource: u64,
@@ -95,46 +117,71 @@ pub(super) fn syscall_linux_syscalld_prlimit64(
     old_limit_ptr: u64,
 ) -> u64 {
     linux_unit_result((|| {
-        let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_PRLIMIT64);
-        request.dirfd = pid;
-        request.flags = resource;
-        if new_limit_ptr != 0 {
-            let mut new_limit = [0_u8; LINUX_RLIMIT_SIZE];
-            read_user_bytes(new_limit_ptr, &mut new_limit)?;
-            request.mask |= 0x1;
-            request.path_len = LINUX_RLIMIT_SIZE as u32;
-            request.path[..LINUX_RLIMIT_SIZE].copy_from_slice(&new_limit);
+        // `resource` is validated before the target, as in Linux's `do_prlimit`.
+        let resource_idx = usize::try_from(resource).map_err(|_| LINUX_EINVAL)?;
+        if resource_idx >= multitask::LINUX_RLIMIT_COUNT {
+            return Err(LINUX_EINVAL);
         }
+        let target_pid = pid as u32 as i32;
+        if target_pid < 0 {
+            return Err(LINUX_EINVAL);
+        }
+        let own_pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+        let target_pid = target_pid as u64;
+        if target_pid != 0 && target_pid != own_pid {
+            return Err(LINUX_EPERM);
+        }
+        let new_limit = if new_limit_ptr != 0 {
+            let mut raw = [0_u8; LINUX_RLIMIT_SIZE];
+            read_user_bytes(new_limit_ptr, &mut raw)?;
+            let parsed = linux_abi::LinuxRlimit {
+                rlim_cur: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+                rlim_max: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            };
+            if parsed.rlim_cur > parsed.rlim_max {
+                return Err(LINUX_EINVAL);
+            }
+            Some(parsed)
+        } else {
+            None
+        };
         if old_limit_ptr != 0 {
             validate_user_write(old_limit_ptr, LINUX_RLIMIT_SIZE)?;
-            request.mask |= 0x2;
         }
-        let response = call_syscalld(&request)?;
+        let old_limit = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            let posix = process_state.linux_posix_mut();
+            let old = posix.rlimits[resource_idx];
+            if let Some(new_lim) = new_limit {
+                if new_lim.rlim_max > old.rlim_max && posix.euid != 0 {
+                    return Err(LINUX_EPERM);
+                }
+                posix.rlimits[resource_idx] = new_lim;
+            }
+            Ok(old)
+        })
+        .ok_or(LINUX_ESRCH)??;
         if old_limit_ptr != 0 {
-            copy_exact_payload_to_user(
-                old_limit_ptr,
-                &response.payload,
-                response.payload_len,
-                LINUX_RLIMIT_SIZE,
-            )
-        } else {
-            ensure_empty_syscalld_response(&response)
+            let mut out = [0_u8; LINUX_RLIMIT_SIZE];
+            out[0..8].copy_from_slice(&old_limit.rlim_cur.to_le_bytes());
+            out[8..16].copy_from_slice(&old_limit.rlim_max.to_le_bytes());
+            write_user_bytes(old_limit_ptr, &out)?;
         }
+        Ok(())
     })())
 }
 
-/// `(soft, hard)` of `resource` for the calling process, read from the
-/// authoritative store in syscalld (the same `prlimit64(0, resource, NULL, &old)`
-/// a guest issues). Used to render `/proc/<pid>/limits`.
+/// `(soft, hard)` of `resource` for the calling process.
+/// Used to render `/proc/<pid>/limits` and validate `mlock` / `RLIMIT_MEMLOCK`.
 pub(super) fn current_rlimit(resource: u64) -> Result<(u64, u64), i64> {
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_PRLIMIT64);
-    request.dirfd = 0;
-    request.flags = resource;
-    request.mask |= 0x2;
-    let payload = call_syscalld_payload(&request, LINUX_RLIMIT_SIZE)?;
-    let soft = u64::from_ne_bytes(payload[0..8].try_into().map_err(|_| LINUX_EINVAL)?);
-    let hard = u64::from_ne_bytes(payload[8..16].try_into().map_err(|_| LINUX_EINVAL)?);
-    Ok((soft, hard))
+    let resource_idx = usize::try_from(resource).map_err(|_| LINUX_EINVAL)?;
+    if resource_idx >= multitask::LINUX_RLIMIT_COUNT {
+        return Err(LINUX_EINVAL);
+    }
+    multitask::with_current_user_process_state(|_, _, process_state| {
+        let lim = process_state.linux_posix().rlimits[resource_idx];
+        (lim.rlim_cur, lim.rlim_max)
+    })
+    .ok_or(LINUX_ESRCH)
 }
 
 pub(super) fn syscall_linux_syscalld_sched_getaffinity(
@@ -151,38 +198,12 @@ pub(super) fn syscall_linux_syscalld_sched_getaffinity(
         let online_mask = kernel_hal::api::cpu::admitted_online_mask();
         let task_mask = multitask::linux_task_affinity(pid, online_mask)
             .map_err(affinity_error_to_linux_errno)?;
-        if ipc_ops::current_process_has_service_capability(ServiceCapability::VfsPolicy) {
-            // vfsd serves requests on its single receive thread while syscalld can
-            // be blocked in the mapping broker waiting for vfsd (PREAD64).
-            // Offloading a vfsd-issued call would wait on that blocked service
-            // until the IPC deadline. (/proc/cpuinfo and the /sys CPU lists no
-            // longer come through here: they use PROC_FACTS_OP_ONLINE_CPUS.)
-            // syscalld's policy is a pure check of
-            // the kernel-stamped task mask against the Online mask, which the kernel
-            // has just done, so vfsd's reply is formed here with the same check.
-            if task_mask == 0 || task_mask & !online_mask != 0 {
-                return Err(LINUX_EINVAL);
-            }
-            let mut payload = [0_u8; LINUX_CPUSET_BYTES];
-            payload[..8].copy_from_slice(&task_mask.to_le_bytes());
-            write_user_bytes(mask_ptr, &payload)?;
-            return Ok(LINUX_CPUSET_BYTES as u64);
+        if task_mask == 0 || task_mask & !online_mask != 0 {
+            return Err(LINUX_EINVAL);
         }
-        let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY);
-        request.dirfd = pid;
-        request.flags = user_len as u64;
-        request.mask = u32::try_from(task_mask)
-            .expect("SMP invariant: Linux task affinity exceeds fixed commercial envelope");
-        let target_process_id = request.pid;
-        stamp_affinity_topology(&mut request, online_mask, target_process_id);
-        let response = call_syscalld(&request)?;
-        ensure_syscalld_status(&response)?;
-        copy_exact_payload_to_user(
-            mask_ptr,
-            &response.payload,
-            response.payload_len,
-            LINUX_CPUSET_BYTES,
-        )?;
+        let mut payload = [0_u8; LINUX_CPUSET_BYTES];
+        payload[..8].copy_from_slice(&task_mask.to_le_bytes());
+        write_user_bytes(mask_ptr, &payload)?;
         Ok(LINUX_CPUSET_BYTES as u64)
     })())
 }
@@ -201,24 +222,10 @@ pub(super) fn syscall_linux_syscalld_sched_setaffinity(
         read_user_bytes(mask_ptr, &mut mask_bytes)?;
         let online_mask = kernel_hal::api::cpu::admitted_online_mask();
         let requested_mask = u64::from_le_bytes(mask_bytes);
-        // Linux silently intersects a requested mask with CPUs physically present
-        // and permitted by the kernel. The fixed commercial topology has no
-        // separate cpuset/cgroup restriction, so Online is the complete container.
         let effective_mask = requested_mask & online_mask;
         if effective_mask == 0 {
             return Err(LINUX_EINVAL);
         }
-        multitask::linux_task_affinity(pid, online_mask)
-            .map_err(affinity_error_to_linux_errno)?;
-
-        let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_SCHED_SETAFFINITY);
-        request.dirfd = pid;
-        request.flags = user_len as u64;
-        request.mask = u32::try_from(effective_mask)
-            .expect("SMP invariant: Linux task affinity exceeds fixed commercial envelope");
-        let target_process_id = request.pid;
-        stamp_affinity_topology(&mut request, online_mask, target_process_id);
-        call_syscalld_empty(&request)?;
         multitask::set_linux_task_affinity(pid, effective_mask, online_mask)
             .map(|_| ())
             .map_err(affinity_error_to_linux_errno)
@@ -237,6 +244,7 @@ fn affinity_error_to_linux_errno(error: multitask::AffinityError) -> i64 {
 const _: () =
     assert!(CPU_TOPOLOGY_MAX_LOGICAL_CPUS >= kernel_hal::api::cpu::MAX_SUPPORTED_CPUS as u64);
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn stamp_affinity_topology(
     request: &mut LinuxSyscallOffloadRequest,
     online_mask: u64,
@@ -257,16 +265,16 @@ fn stamp_affinity_topology(
 }
 
 pub(super) fn syscall_linux_syscalld_id_getter(op: u16) -> u64 {
-    let response = match call_syscalld_fast_id(op) {
-        Ok(response) => response,
-        Err(errno) => return linux_errno(errno),
+    let Some((uid, gid, euid, egid)) = current_linux_uid_gid_euid_egid() else {
+        return linux_errno(LINUX_ESRCH);
     };
-    u32::from_le_bytes([
-        response.payload[0],
-        response.payload[1],
-        response.payload[2],
-        response.payload[3],
-    ]) as u64
+    match op {
+        SYSCALL_OFFLOAD_OP_LINUX_GETUID => uid as u64,
+        SYSCALL_OFFLOAD_OP_LINUX_GETGID => gid as u64,
+        SYSCALL_OFFLOAD_OP_LINUX_GETEUID => euid as u64,
+        SYSCALL_OFFLOAD_OP_LINUX_GETEGID => egid as u64,
+        _ => linux_errno(LINUX_EINVAL),
+    }
 }
 
 fn call_syscalld_fast_rpc<Req>(
@@ -449,6 +457,7 @@ pub(super) fn call_syscalld_file_map(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn call_syscalld_fast_id(op: u16) -> Result<LinuxSyscallOffloadFastResponse, i64> {
     if !matches!(
         op,
@@ -478,51 +487,215 @@ fn call_syscalld_fast_id(op: u16) -> Result<LinuxSyscallOffloadFastResponse, i64
 
 pub(super) fn syscall_linux_syscalld_setid(op: u16, id: u64) -> u64 {
     linux_unit_result((|| {
-        let id = u32::try_from(id).map_err(|_| LINUX_EINVAL)?;
-        let mut request = new_syscalld_request(op);
-        request.mask = id;
-        call_syscalld_empty(&request)
+        let requested = u32::try_from(id).map_err(|_| LINUX_EINVAL)?;
+        let is_gid = match op {
+            SYSCALL_OFFLOAD_OP_LINUX_SETUID => false,
+            SYSCALL_OFFLOAD_OP_LINUX_SETGID => true,
+            _ => return Err(LINUX_EINVAL),
+        };
+        multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            let posix = process_state.linux_posix_mut();
+            let privileged = posix.euid == 0;
+            if is_gid {
+                if privileged {
+                    posix.gid = requested;
+                    posix.egid = requested;
+                    posix.sgid = requested;
+                } else if requested == posix.gid || requested == posix.egid {
+                    posix.egid = requested;
+                } else {
+                    return Err(LINUX_EPERM);
+                }
+            } else if privileged {
+                posix.uid = requested;
+                posix.euid = requested;
+                posix.suid = requested;
+            } else if requested == posix.uid || requested == posix.euid {
+                posix.euid = requested;
+            } else {
+                return Err(LINUX_EPERM);
+            }
+            Ok(())
+        })
+        .ok_or(LINUX_ESRCH)?
     })())
 }
 
-/// `setre[ug]id`/`setres[ug]id`: unmodified ids go to syscalld, which owns the
-/// credential triples. `ids` are the register values after 32-bit canonicalization.
-pub(super) fn syscall_linux_syscalld_set_ids(op: u16, ids: [u64; 3]) -> u64 {
-    let mut request = new_syscalld_request(op);
-    request.arg0 = ids[0];
-    request.arg1 = ids[1];
-    request.arg2 = ids[2];
-    linux_unit_result(call_syscalld_empty(&request))
+fn optional_linux_id(raw: u64) -> Result<Option<u32>, i64> {
+    if raw == u32::MAX as u64 {
+        Ok(None)
+    } else {
+        u32::try_from(raw).map(Some).map_err(|_| LINUX_EINVAL)
+    }
 }
 
-/// Current process umask, read through syscalld without changing it.
+/// `setre[ug]id`/`setres[ug]id` in Ring 0 (`LinuxPosixPolicy`). `ids` are the
+/// register values after 32-bit canonicalization.
+pub(super) fn syscall_linux_syscalld_set_ids(op: u16, ids: [u64; 3]) -> u64 {
+    linux_unit_result((|| {
+        let (is_gid, is_re) = match op {
+            SYSCALL_OFFLOAD_OP_LINUX_SETRESUID => (false, false),
+            SYSCALL_OFFLOAD_OP_LINUX_SETRESGID => (true, false),
+            SYSCALL_OFFLOAD_OP_LINUX_SETREUID => (false, true),
+            SYSCALL_OFFLOAD_OP_LINUX_SETREGID => (true, true),
+            _ => return Err(LINUX_EINVAL),
+        };
+        let real = optional_linux_id(ids[0])?;
+        let effective = optional_linux_id(ids[1])?;
+        let saved = if is_re {
+            if ids[2] != 0 {
+                return Err(LINUX_EINVAL);
+            }
+            None
+        } else {
+            optional_linux_id(ids[2])?
+        };
+        multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            let posix = process_state.linux_posix_mut();
+            let privileged = posix.euid == 0;
+            let (old_r, old_e, old_s) = if is_gid {
+                (posix.gid, posix.egid, posix.sgid)
+            } else {
+                (posix.uid, posix.euid, posix.suid)
+            };
+            let (new_r, new_e, new_s) = if is_re {
+                if !privileged {
+                    if real.is_some_and(|id| id != old_r && id != old_e)
+                        || effective.is_some_and(|id| id != old_r && id != old_e && id != old_s)
+                    {
+                        return Err(LINUX_EPERM);
+                    }
+                }
+                let nr = real.unwrap_or(old_r);
+                let ne = effective.unwrap_or(old_e);
+                let ns = if real.is_some() || effective.is_some_and(|id| id != old_r) {
+                    ne
+                } else {
+                    old_s
+                };
+                (nr, ne, ns)
+            } else {
+                let held = |id: u32| id == old_r || id == old_e || id == old_s;
+                if !privileged && [real, effective, saved].into_iter().flatten().any(|id| !held(id))
+                {
+                    return Err(LINUX_EPERM);
+                }
+                (
+                    real.unwrap_or(old_r),
+                    effective.unwrap_or(old_e),
+                    saved.unwrap_or(old_s),
+                )
+            };
+            if is_gid {
+                (posix.gid, posix.egid, posix.sgid) = (new_r, new_e, new_s);
+            } else {
+                (posix.uid, posix.euid, posix.suid) = (new_r, new_e, new_s);
+            }
+            Ok(())
+        })
+        .ok_or(LINUX_ESRCH)?
+    })())
+}
+
+/// Current process umask, read without changing it.
 pub(super) fn query_umask() -> Result<u32, i64> {
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_UMASK);
-    request.flags = rustos_user_abi::syscall::SYSCALL_OFFLOAD_UMASK_QUERY;
-    let mask = call_syscalld_value::<u32>(&request)?;
-    if mask & !0o777 != 0 {
-        return Err(LINUX_EINVAL);
-    }
-    Ok(mask)
+    multitask::with_current_user_process_state(|_, _, process_state| {
+        process_state.linux_posix().umask
+    })
+    .ok_or(LINUX_ESRCH)
 }
 
 pub(super) fn syscall_linux_syscalld_umask(new_mask: u64) -> u64 {
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_UMASK);
-    request.mask = (new_mask & 0o777) as u32;
-    linux_result(call_syscalld_value::<u32>(&request).map(u64::from))
+    linux_result((|| {
+        let requested = (new_mask as u32) & 0o777;
+        multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            let posix = process_state.linux_posix_mut();
+            let old = posix.umask;
+            posix.umask = requested;
+            u64::from(old)
+        })
+        .ok_or(LINUX_ESRCH)
+    })())
 }
 
 pub(super) fn syscall_linux_syscalld_u64_getter(op: u16, target_pid: u64) -> u64 {
-    let mut request = new_syscalld_request(op);
-    request.dirfd = target_pid;
-    linux_result(call_syscalld_value::<u64>(&request))
+    linux_result((|| {
+        let own_pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+        let target = if target_pid == 0 { own_pid } else { target_pid };
+        match op {
+            SYSCALL_OFFLOAD_OP_LINUX_GETPPID => {
+                Ok(multitask::parent_process_id_of(own_pid).unwrap_or(0))
+            }
+            SYSCALL_OFFLOAD_OP_LINUX_GETPGID => multitask::with_process_state_by_pid(target, |ps| {
+                ps.linux_posix().effective_pgid(target)
+            })
+            .ok_or(LINUX_ESRCH),
+            SYSCALL_OFFLOAD_OP_LINUX_GETSID => multitask::with_process_state_by_pid(target, |ps| {
+                ps.linux_posix().effective_sid(target)
+            })
+            .ok_or(LINUX_ESRCH),
+            SYSCALL_OFFLOAD_OP_LINUX_SETSID => {
+                let parent_pid = multitask::parent_process_id_of(own_pid).unwrap_or(0);
+                let is_group_leader = multitask::with_current_user_process_state(|pid, _, ps| {
+                    let posix = ps.linux_posix();
+                    posix.effective_pgid(pid) == pid && posix.effective_sid(pid) == pid
+                })
+                .ok_or(LINUX_ESRCH)?;
+                if is_group_leader
+                    && (parent_pid != 0
+                        || multitask::any_visible_process(|pid, _, ps| {
+                            pid != own_pid
+                                && ps.linux_posix().effective_pgid(pid) == own_pid
+                                && ps.linux_posix().effective_sid(pid) == own_pid
+                                && multitask::parent_process_id_of(pid).unwrap_or(0) != 0
+                        }))
+                {
+                    return Err(LINUX_EPERM);
+                }
+                if multitask::any_visible_process(|pid, _, ps| {
+                    pid != own_pid && ps.linux_posix().effective_pgid(pid) == own_pid
+                }) {
+                    return Err(LINUX_EPERM);
+                }
+                multitask::with_current_user_process_state_mut(|pid, _, ps| {
+                    let posix = ps.linux_posix_mut();
+                    posix.pgid = pid;
+                    posix.sid = pid;
+                    pid
+                })
+                .ok_or(LINUX_ESRCH)
+            }
+            _ => Err(LINUX_EINVAL),
+        }
+    })())
 }
 
 pub(super) fn syscall_linux_syscalld_setpgid(target_pid: u64, pgid: u64) -> u64 {
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_SETPGID);
-    request.dirfd = target_pid;
-    request.arg0 = pgid;
-    linux_unit_result(call_syscalld_empty(&request))
+    linux_unit_result((|| {
+        let target_i32 = target_pid as u32 as i32;
+        let pgid_i32 = pgid as u32 as i32;
+        if target_i32 < 0 || pgid_i32 < 0 {
+            return Err(LINUX_EINVAL);
+        }
+        let own_pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+        let target = if target_i32 == 0 {
+            own_pid
+        } else {
+            target_i32 as u64
+        };
+        let new_pgid = if pgid_i32 == 0 {
+            target
+        } else {
+            pgid_i32 as u64
+        };
+        if target != own_pid && multitask::parent_process_id_of(target) != Some(own_pid) {
+            return Err(LINUX_ESRCH);
+        }
+        multitask::with_process_state_by_pid_mut(target, |ps| {
+            ps.linux_posix_mut().pgid = new_pgid;
+        })
+        .ok_or(LINUX_ESRCH)
+    })())
 }
 
 pub(super) fn syscall_linux_syscalld_getres_id(
@@ -532,8 +705,20 @@ pub(super) fn syscall_linux_syscalld_getres_id(
     suid_ptr: u64,
 ) -> u64 {
     linux_unit_result((|| {
-        let request = new_syscalld_request(op);
-        let ids = call_syscalld_value::<[u32; 3]>(&request)?;
+        let is_gid = match op {
+            SYSCALL_OFFLOAD_OP_LINUX_GETRESUID => false,
+            SYSCALL_OFFLOAD_OP_LINUX_GETRESGID => true,
+            _ => return Err(LINUX_EINVAL),
+        };
+        let ids = multitask::with_current_user_process_state(|_, _, ps| {
+            let posix = ps.linux_posix();
+            if is_gid {
+                [posix.gid, posix.egid, posix.sgid]
+            } else {
+                [posix.uid, posix.euid, posix.suid]
+            }
+        })
+        .ok_or(LINUX_ESRCH)?;
         for (ptr, val) in [(ruid_ptr, ids[0]), (euid_ptr, ids[1]), (suid_ptr, ids[2])] {
             if ptr != 0 {
                 write_user_struct(ptr, &val)?;
@@ -545,31 +730,56 @@ pub(super) fn syscall_linux_syscalld_getres_id(
 
 pub(super) fn syscall_linux_syscalld_getgroups(size: i64, list_ptr: u64) -> u64 {
     linux_result((|| {
+        let size = i32::try_from(size as i32).unwrap_or(size as i32);
         if size < 0 {
             return Err(LINUX_EINVAL);
         }
-        let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_GETGROUPS);
-        request.arg0 = size as u64;
         if size > 0 {
             validate_user_write(list_ptr, (size as usize).saturating_mul(size_of::<u32>()))?;
         }
-        call_syscalld_value::<u32>(&request).map(u64::from)
+        // Single primary-group model: zero supplementary groups.
+        Ok(0)
     })())
 }
 
 pub(super) fn syscall_linux_syscalld_getpriority(which: u64, who: u64) -> u64 {
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_GETPRIORITY);
-    request.flags = which;
-    request.dirfd = who;
-    linux_result(call_syscalld_value::<u64>(&request))
+    const PRIO_PROCESS: u64 = 0;
+    linux_result((|| {
+        if which != PRIO_PROCESS {
+            return Err(LINUX_EINVAL);
+        }
+        let own_pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+        let target_pid = if who == 0 { own_pid } else { who };
+        multitask::with_process_state_by_pid(target_pid, |ps| {
+            (20 - ps.linux_posix().nice) as u64
+        })
+        .ok_or(LINUX_ESRCH)
+    })())
 }
 
 pub(super) fn syscall_linux_syscalld_setpriority(which: u64, who: u64, prio: i64) -> u64 {
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_SETPRIORITY);
-    request.flags = which;
-    request.dirfd = who;
-    request.arg0 = prio as i32 as u64;
-    linux_unit_result(call_syscalld_empty(&request))
+    const PRIO_PROCESS: u64 = 0;
+    linux_unit_result((|| {
+        if which != PRIO_PROCESS {
+            return Err(LINUX_EINVAL);
+        }
+        let own_pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+        let caller_euid = current_linux_euid().ok_or(LINUX_ESRCH)?;
+        let target_pid = if who == 0 { own_pid } else { who };
+        if target_pid != own_pid && caller_euid != 0 {
+            return Err(LINUX_EPERM);
+        }
+        let requested = (prio as i32).clamp(-20, 19);
+        multitask::with_process_state_by_pid_mut(target_pid, |ps| {
+            let posix = ps.linux_posix_mut();
+            if requested < posix.nice && caller_euid != 0 {
+                return Err(LINUX_EACCES);
+            }
+            posix.nice = requested;
+            Ok(())
+        })
+        .ok_or(LINUX_ESRCH)?
+    })())
 }
 
 fn validate_getrandom_flags(flags: u64) -> Result<(), i64> {
@@ -777,27 +987,9 @@ pub(super) fn syscall_linux_memfd_create(name_ptr: u64, flags: u64) -> u64 {
         Ok(_) => return linux_errno(LINUX_EINVAL),
         Err(err) => return linux_errno(address_space_error_to_linux_errno(err)),
     };
-    if ipc_ops::current_process_has_service_capability(ServiceCapability::VfsPolicy) {
-        // vfsd creates its shared-file backing memfds while syscalld is
-        // blocked inside the mapping-broker call that is waiting for vfsd's
-        // reply. Offloading this call to the single-receiver syscalld would
-        // wait on that same blocked service and only end at the IPC deadline.
-        // syscalld's memfd policy is stateless (flag mask; the name was
-        // validated by the reader above), so the service applies it locally.
-        const MFD_KNOWN: u64 = linux_abi::MFD_CLOEXEC | linux_abi::MFD_ALLOW_SEALING;
-        if flags & !MFD_KNOWN != 0 {
-            return linux_errno(LINUX_EINVAL);
-        }
-    } else {
-        let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_MEMFD_CREATE);
-        request.flags = flags;
-        request.path_len = name.len() as u32;
-        request.path[..name.len()].copy_from_slice(name.as_bytes());
-        if let Err(errno) =
-            call_syscalld(&request).and_then(|response| ensure_empty_syscalld_response(&response))
-        {
-            return linux_errno(errno);
-        }
+    const MFD_KNOWN: u64 = linux_abi::MFD_CLOEXEC | linux_abi::MFD_ALLOW_SEALING;
+    if flags & !MFD_KNOWN != 0 {
+        return linux_errno(LINUX_EINVAL);
     }
 
     let fd_flags = if flags & linux_abi::MFD_CLOEXEC != 0 {
@@ -859,6 +1051,7 @@ pub(super) fn call_syscalld_empty(request: &LinuxSyscallOffloadRequest) -> Linux
     ensure_empty_syscalld_response(&response)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn call_syscalld_payload(
     request: &LinuxSyscallOffloadRequest,
     expected_len: usize,
@@ -868,6 +1061,7 @@ pub(super) fn call_syscalld_payload(
     Ok(response.payload[..expected_len].to_vec())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn call_syscalld_value<T: Copy>(request: &LinuxSyscallOffloadRequest) -> LinuxResult<T> {
     let response = call_syscalld(request)?;
     ensure_syscalld_status(&response)?;
@@ -918,7 +1112,9 @@ pub(super) fn ensure_syscalld_status(response: &LinuxSyscallOffloadResponse) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustos_user_abi::syscall::SYSCALL_OFFLOAD_OP_LINUX_GETRANDOM;
+    use rustos_user_abi::syscall::{
+        SYSCALL_OFFLOAD_OP_LINUX_GETRANDOM, SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY,
+    };
 
     #[test]
     fn local_getrandom_flag_validation_matches_linux_rules() {

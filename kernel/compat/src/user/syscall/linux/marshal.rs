@@ -202,7 +202,15 @@ impl CallerStamp {
     /// Captures the current user snapshot and process credentials for wire headers.
     pub(super) fn current() -> Self {
         let mut stamp = Self::current_ids_only();
-        if let Some(security) = multitask::with_current_process_credentials(|security| security) {
+        if let Some((uid, gid, euid, egid)) = super::syscalld_ops::current_linux_uid_gid_euid_egid()
+        {
+            stamp.uid = uid;
+            stamp.gid = gid;
+            stamp.euid = euid;
+            stamp.egid = egid;
+        } else if let Some(security) =
+            multitask::with_current_process_credentials(|security| security)
+        {
             stamp.uid = security.uid();
             stamp.gid = security.gid();
             stamp.euid = security.euid();

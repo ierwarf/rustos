@@ -2101,6 +2101,7 @@ fn resolve_nt_path_to_posix(root_dir: u64, raw_name: &str) -> (String, Option<St
                 .get(dir_fd)
                 .and_then(|h| match h {
                     multitask::KernelHandle::RemoteVfs(r) => Some(String::from(r.path())),
+                    multitask::KernelHandle::KernelVfs(k) => Some(String::from(k.path())),
                     _ => None,
                 })
         })

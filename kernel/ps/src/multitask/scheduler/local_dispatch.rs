@@ -285,6 +285,22 @@ pub(super) fn local_fair_competitor_ready(cpu: usize) -> bool {
         .any(|slot| !runqueue::is_idle_slot(slot) && runqueue::is_local_dispatchable(slot, cpu))
 }
 
+/// Whether at least one runnable non-idle fair slot on `cpu` is currently
+/// admissible for dispatch (or needs the dispatcher to resolve a snapshot
+/// mismatch). Used by `sched_yield` to avoid entering the scheduler only to
+/// skip budget-refused candidates and resume the caller.
+pub(super) fn yield_fair_competitor_ready(cpu: usize) -> bool {
+    if runqueue::published_runnable_count(cpu) == 0 {
+        return false;
+    }
+    let now_ns = crate::arch::clock::monotonic_nanos();
+    runqueue::local_runnable_slots(cpu).any(|slot| {
+        !runqueue::is_idle_slot(slot)
+            && runqueue::is_local_dispatchable(slot, cpu)
+            && published_candidate_admission(slot, cpu, now_ns) != Ok(false)
+    })
+}
+
 
 /// Validates the saved frame behind one exact FIFO handoff. The caller
 /// separately checks record identity and lifecycle/budget/affinity admission.

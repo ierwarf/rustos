@@ -28,11 +28,13 @@ use crate::memory::paging::{self, AddressSpaceError, ProcessAddressSpace};
 use crate::user::handles::{HandleTable, KernelHandle};
 pub use crate::user::win32_sync::{Win32SyncBody, Win32SyncHandle, Win32SyncObject};
 use crate::user::linux::{
-    LinuxMemoryMapState, LinuxProcessState, LinuxRuntimeProfile, LinuxSigAction, MAX_SIGNAL_NUMBER,
+    LinuxMemoryMapState, LinuxProcessState, LinuxRlimit, LinuxRuntimeProfile, LinuxSigAction,
+    MAX_SIGNAL_NUMBER, RLIMIT_CORE, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_STACK,
     SIG_IGN,
 };
 use crate::user::memfd::MemfdMappingHold;
 use crate::user::memlock::MemlockLedger;
+use crate::user::vma_map::{UserVma, UserVmaKind, UserVmaMap};
 use kernel_ipc_runtime::api::KernelSharedRegionMappingHold;
 
 const PAGE_SIZE: u64 = 4096;
@@ -230,13 +232,94 @@ pub struct UserMmState {
     /// Bytes of the two mapping lists above, billed to the Job as
     /// `Class::Vma` once the process is published.
     mapping_kmem: kernel_mm::api::kmem_charge::SharedMeter,
+    vmas: UserVmaMap,
+    mmap_next_initialized: bool,
+    mm_op_busy: bool,
+}
+
+pub const LINUX_RLIMIT_COUNT: usize = 10;
+pub const LINUX_DEFAULT_UMASK: u32 = 0o022;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxPosixPolicy {
+    pub uid: u32,
+    pub gid: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub suid: u32,
+    pub sgid: u32,
+    pub rlimits: [LinuxRlimit; LINUX_RLIMIT_COUNT],
+    pub umask: u32,
+    pub nice: i32,
+    /// `0` means "own process_id" until explicitly inherited or modified.
+    pub pgid: u64,
+    /// `0` means "own process_id" until explicitly inherited or modified.
+    pub sid: u64,
+}
+
+impl LinuxPosixPolicy {
+    pub fn default_rlimits() -> [LinuxRlimit; LINUX_RLIMIT_COUNT] {
+        let unlimited = LinuxRlimit {
+            rlim_cur: u64::MAX,
+            rlim_max: u64::MAX,
+        };
+        let mut limits = [unlimited; LINUX_RLIMIT_COUNT];
+        let stack_bytes = rustos_user_abi::syscall::LINUX_DEFAULT_STACK_RLIMIT_BYTES;
+        limits[RLIMIT_STACK as usize] = LinuxRlimit {
+            rlim_cur: stack_bytes,
+            rlim_max: stack_bytes,
+        };
+        limits[RLIMIT_CORE as usize] = LinuxRlimit {
+            rlim_cur: 0,
+            rlim_max: u64::MAX,
+        };
+        limits[RLIMIT_NPROC as usize] = LinuxRlimit {
+            rlim_cur: 4096,
+            rlim_max: 4096,
+        };
+        limits[RLIMIT_NOFILE as usize] = LinuxRlimit {
+            rlim_cur: 1024,
+            rlim_max: 4096,
+        };
+        limits[RLIMIT_MEMLOCK as usize] = LinuxRlimit {
+            rlim_cur: stack_bytes,
+            rlim_max: stack_bytes,
+        };
+        limits
+    }
+
+    pub fn from_security(security: ProcessSecurityContext) -> Self {
+        Self {
+            uid: security.uid(),
+            gid: security.gid(),
+            euid: security.euid(),
+            egid: security.egid(),
+            suid: security.euid(),
+            sgid: security.egid(),
+            rlimits: Self::default_rlimits(),
+            umask: LINUX_DEFAULT_UMASK,
+            nice: 0,
+            pgid: 0,
+            sid: 0,
+        }
+    }
+
+    pub const fn effective_pgid(&self, own_pid: u64) -> u64 {
+        if self.pgid == 0 { own_pid } else { self.pgid }
+    }
+
+    pub const fn effective_sid(&self, own_pid: u64) -> u64 {
+        if self.sid == 0 { own_pid } else { self.sid }
+    }
 }
 
 pub struct UserProcessLocal {
     linux_sigactions: [LinuxSigAction; MAX_SIGNAL_NUMBER + 1],
+    linux_posix: LinuxPosixPolicy,
     windows_runtime: Option<WindowsProcessRuntimeState>,
     win32_objects: Win32ProcessObjects,
     handles: HandleTable,
+    cwd: String,
     fork_handle_pins: usize,
     deferred_fork_handle_drops: Vec<KernelHandle>,
     security: ProcessSecurityContext,
@@ -255,6 +338,22 @@ impl UserProcessLocal {
 
     pub fn handles_mut(&mut self) -> &mut HandleTable {
         &mut self.handles
+    }
+
+    pub fn cwd(&self) -> &str {
+        self.cwd.as_str()
+    }
+
+    pub fn set_cwd(&mut self, cwd: String) {
+        self.cwd = cwd;
+    }
+
+    pub fn linux_posix(&self) -> &LinuxPosixPolicy {
+        &self.linux_posix
+    }
+
+    pub fn linux_posix_mut(&mut self) -> &mut LinuxPosixPolicy {
+        &mut self.linux_posix
     }
 
     pub fn security(&self) -> ProcessSecurityContext {
@@ -774,17 +873,23 @@ impl UserProcessState {
             mapping_kmem: kernel_mm::api::kmem_charge::SharedMeter::new(
                 kernel_mm::api::kmem_charge::Class::Vma,
             ),
+            vmas: UserVmaMap::new(),
+            mmap_next_initialized: false,
+            mm_op_busy: false,
         });
         mm.address_space.set_mapping_meter(mm.mapping_kmem.clone());
 
+        let security = ProcessSecurityContext::new(logical_admin);
         let mut local = Box::new(UserProcessLocal {
             linux_sigactions: [LinuxSigAction::default(); MAX_SIGNAL_NUMBER + 1],
+            linux_posix: LinuxPosixPolicy::from_security(security),
             windows_runtime,
             win32_objects: Win32ProcessObjects::default(),
             handles: HandleTable::new(),
+            cwd: String::from("/"),
             fork_handle_pins: 0,
             deferred_fork_handle_drops: Vec::new(),
-            security: ProcessSecurityContext::new(logical_admin),
+            security,
             exec_path: [0; PROCESS_EXEC_PATH_CAPACITY],
             exec_path_len: 0,
             start_ns: crate::arch::clock::monotonic_nanos(),
@@ -844,12 +949,92 @@ impl UserProcessState {
         (&mut self.mm.address_space, &mut self.mm.linux_process_state)
     }
 
+    pub fn vmas(&self) -> &UserVmaMap {
+        &self.mm.vmas
+    }
+
+    pub fn vmas_mut(&mut self) -> &mut UserVmaMap {
+        &mut self.mm.vmas
+    }
+
+    pub fn try_begin_mm_op(&mut self) -> bool {
+        if self.mm.mm_op_busy {
+            false
+        } else {
+            self.mm.mm_op_busy = true;
+            true
+        }
+    }
+
+    pub fn finish_mm_op(&mut self) {
+        self.mm.mm_op_busy = false;
+    }
+
+    pub fn ensure_mmap_layout_initialized(&mut self) {
+        if self.mm.mmap_next_initialized {
+            return;
+        }
+        self.mm.mmap_next_initialized = true;
+        const MMAP_NEAR_ELF_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+        if let Some(linux) = self.mm.linux_process_state.as_mut() {
+            let limit = linux.brk_limit();
+            if limit.saturating_sub(linux.brk_mapped_end) >= 4 * 1024 * 1024 * 1024 {
+                linux.mmap_next = linux
+                    .mmap_next
+                    .max(linux.brk_mapped_end.saturating_add(MMAP_NEAR_ELF_RESERVE));
+            }
+            if linux.brk_start != 0 && linux.brk_mapped_end > linux.brk_start {
+                self.mm.vmas.insert_in_gaps(UserVma {
+                    start: linux.brk_start,
+                    end: linux.brk_mapped_end,
+                    prot: (rustos_user_abi::linux::PROT_READ | rustos_user_abi::linux::PROT_WRITE),
+                    mmap_flags: (rustos_user_abi::linux::MAP_PRIVATE
+                        | rustos_user_abi::linux::MAP_ANONYMOUS),
+                    kind: UserVmaKind::Heap,
+                });
+            }
+            self.mm.mapping_cursor = self.mm.mapping_cursor.max(linux.mmap_next);
+        }
+    }
+
+    pub fn upsert_linux_heap_vma(&mut self) {
+        self.mm.vmas.remove_where(|vma| vma.kind == UserVmaKind::Heap);
+        if let Some(linux) = self.mm.linux_process_state
+            && linux.brk_start != 0
+            && linux.brk_mapped_end > linux.brk_start
+        {
+            self.mm.vmas.insert_in_gaps(UserVma {
+                start: linux.brk_start,
+                end: linux.brk_mapped_end,
+                prot: (rustos_user_abi::linux::PROT_READ | rustos_user_abi::linux::PROT_WRITE),
+                mmap_flags: (rustos_user_abi::linux::MAP_PRIVATE
+                    | rustos_user_abi::linux::MAP_ANONYMOUS),
+                kind: UserVmaKind::Heap,
+            });
+        }
+    }
+
+    pub fn advance_linux_mmap_next(&mut self, end: u64) {
+        if let Some(linux) = self.mm.linux_process_state.as_mut() {
+            linux.mmap_next = linux.mmap_next.max(end);
+            self.mm.mapping_cursor = self.mm.mapping_cursor.max(linux.mmap_next);
+        }
+    }
+
     pub fn handles(&self) -> &HandleTable {
         &self.local.handles
     }
 
     pub fn handles_mut(&mut self) -> &mut HandleTable {
         &mut self.local.handles
+    }
+
+    pub fn cwd(&self) -> &str {
+        self.local.cwd.as_str()
+    }
+
+    pub fn set_cwd(&mut self, cwd: String) {
+        self.local.cwd = cwd;
     }
 
     pub fn record_shared_memfd_mapping(
@@ -1415,11 +1600,27 @@ impl UserProcessState {
         &mut self.local.win32_objects
     }
 
-    #[cfg(test)]
     pub fn set_linux_signal_action(&mut self, signal: u64, action: LinuxSigAction) -> Option<()> {
         let index = usize::try_from(signal).ok()?;
         *self.local.linux_sigactions.get_mut(index)? = action;
         Some(())
+    }
+
+    pub fn linux_posix(&self) -> &LinuxPosixPolicy {
+        &self.local.linux_posix
+    }
+
+    pub fn linux_posix_mut(&mut self) -> &mut LinuxPosixPolicy {
+        &mut self.local.linux_posix
+    }
+
+    pub fn inherit_linux_posix_group_from_parent(&mut self, parent_pid: u64) {
+        if self.local.linux_posix.pgid == 0 {
+            self.local.linux_posix.pgid = parent_pid;
+        }
+        if self.local.linux_posix.sid == 0 {
+            self.local.linux_posix.sid = parent_pid;
+        }
     }
 
     pub fn security(&self) -> ProcessSecurityContext {
@@ -1525,6 +1726,9 @@ impl UserProcessState {
             mapping_kmem: kernel_mm::api::kmem_charge::SharedMeter::new(
                 kernel_mm::api::kmem_charge::Class::Vma,
             ),
+            vmas: self.mm.vmas.clone(),
+            mmap_next_initialized: self.mm.mmap_next_initialized,
+            mm_op_busy: false,
         });
         mm.address_space.set_mapping_meter(mm.mapping_kmem.clone());
         let local = self.fork_clone_vfork_local(false, exec_path_override);
@@ -1548,9 +1752,11 @@ impl UserProcessState {
         }
         let mut local = Box::new(UserProcessLocal {
             linux_sigactions,
+            linux_posix: self.local.linux_posix,
             windows_runtime: self.local.windows_runtime,
             win32_objects: self.local.win32_objects.clone(),
             handles: self.local.handles.clone(),
+            cwd: self.local.cwd.clone(),
             fork_handle_pins: 0,
             deferred_fork_handle_drops: Vec::new(),
             security: self.local.security,
@@ -1583,12 +1789,17 @@ impl UserProcessState {
             external_physical_mappings,
             memlock,
             mapping_kmem,
+            vmas,
+            mmap_next_initialized: _,
+            mm_op_busy: _,
         } = *self.mm;
         let UserProcessLocal {
             linux_sigactions,
+            linux_posix: _,
             windows_runtime,
             win32_objects,
             handles,
+            cwd,
             fork_handle_pins,
             deferred_fork_handle_drops,
             security,
@@ -1601,10 +1812,12 @@ impl UserProcessState {
             linux_process_state,
             linux_memory_map,
             linux_runtime_profile,
+            vmas,
             linux_sigactions,
             windows_runtime,
             win32_objects,
             handles,
+            cwd,
             fork_handle_pins,
             deferred_fork_handle_drops,
             security,
@@ -1675,6 +1888,10 @@ impl UserProcessState {
             exec_path,
         );
         fresh.local.handles = handles;
+        if !old_local.cwd.is_empty() {
+            fresh.local.cwd = core::mem::take(&mut old_local.cwd);
+        }
+        fresh.local.linux_posix = old_local.linux_posix;
         fresh.local.start_ns = old_local.start_ns;
         // The old meter remains in old_state until its root is reclaimed.
         fresh.mm.mapping_kmem = replacement_mapping_kmem;

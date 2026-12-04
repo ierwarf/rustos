@@ -80,7 +80,7 @@ pub(super) fn broker_map_file_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> 
     let page_flags = protection_to_page_flags(args.prot)?;
     let offset = usize::try_from(args.offset).map_err(|_| LINUX_EINVAL)?;
 
-    let remote_id = multitask::with_process_state_by_generation_mut(
+    let (remote_id, local_kvfs) = multitask::with_process_state_by_generation_mut(
         t.pid,
         t.process_generation,
         t.mm_generation,
@@ -90,8 +90,11 @@ pub(super) fn broker_map_file_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> 
                 return Err(LINUX_EACCES);
             }
             match entry.handle() {
+                KernelHandle::KernelVfs(kv) if kv.kind() == RemoteVfsHandleKind::File => {
+                    return Ok((None, Some(kv.clone())));
+                }
                 KernelHandle::RemoteVfs(remote) if remote.kind() == RemoteVfsHandleKind::File => {
-                    Ok(remote.remote_id())
+                    Ok((Some(remote.remote_id()), None))
                 }
                 _ => Err(LINUX_EINVAL),
             }
@@ -99,17 +102,31 @@ pub(super) fn broker_map_file_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> 
     )
     .ok_or(LINUX_ESRCH)??;
 
-    let (token, object) = match call_remote_vfs_shared_backing(remote_id, t.pid, writable) {
-        Ok(pair) => pair,
-        // Immutable non-shared backings (e.g. early-system image) have no live
-        // writers; read-only MAP_SHARED safely falls back to a private copy.
-        Err(LINUX_ENODEV_ERRNO) if !writable => return super::broker_map_file_private(args, t),
-        Err(errno) => return Err(map_vfs_errno(errno)),
+    let memfd = if let Some(kv) = local_kvfs {
+        let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+            .ok_or(LINUX_EBADF)?;
+        match desc.ensure_shared_memfd() {
+            Ok(memfd) => memfd,
+            Err(LINUX_ENODEV_ERRNO) if !writable => {
+                return super::broker_map_file_private(args, t);
+            }
+            Err(errno) => return Err(errno),
+        }
+    } else {
+        let remote_id = remote_id.expect("remote_id when local_kvfs is None");
+        let (token, object) = match call_remote_vfs_shared_backing(remote_id, t.pid, writable) {
+            Ok(pair) => pair,
+            // Immutable non-shared backings (e.g. early-system image) have no live
+            // writers; read-only MAP_SHARED safely falls back to a private copy.
+            Err(LINUX_ENODEV_ERRNO) if !writable => return super::broker_map_file_private(args, t),
+            Err(errno) => return Err(map_vfs_errno(errno)),
+        };
+        let (service_pid, _epoch) = ipc_ops::live_service_endpoint_owner_and_epoch(
+            rustos_user_abi::syscall::IPC_SERVICE_VFSD,
+        )
+        .ok_or(LINUX_ESTALE)?;
+        service_memfd(service_pid, token, object).ok_or(LINUX_ESTALE)?
     };
-    let (service_pid, _epoch) =
-        ipc_ops::live_service_endpoint_owner_and_epoch(rustos_user_abi::syscall::IPC_SERVICE_VFSD)
-            .ok_or(LINUX_ESTALE)?;
-    let memfd = service_memfd(service_pid, token, object).ok_or(LINUX_ESTALE)?;
     let result = memfd.with_reconcile_lock(|| {
         let (frames, page_count, hold) = memfd
             .acquire_mapping_with_eof_guard(offset, len, writable)

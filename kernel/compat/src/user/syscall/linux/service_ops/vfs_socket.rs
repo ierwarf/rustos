@@ -197,9 +197,14 @@ fn release_remote_vfs_descriptor_ref(remote_id: u64) -> Result<bool, i64> {
 fn call_remote_vfs_open_and_check(
     request: &VfsIpcRequest,
     minted_id: u64,
-) -> LinuxResult<VfsServiceResponse> {
+) -> LinuxResult<(VfsServiceResponse, u64)> {
+    let epoch_before = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD);
     match call_vfs_checked(request) {
-        Ok(response) => Ok(response),
+        Ok(response) => {
+            // Never stamp an old OPEN reply with a replacement provider's
+            // epoch. An overlapping replacement can only disable local seek.
+            Ok((response, epoch_before.unwrap_or(0)))
+        }
         Err(errno) => {
             let _ = call_vfs_remote_close_bounded(minted_id);
             Err(errno)
@@ -229,20 +234,31 @@ pub fn syscall_linux_vfs_openat_str(
             path
         );
     }
+    let effective_path_storage: alloc::string::String;
+    let effective_dirfd: u64;
+    let effective_path: &str;
+    match super::super::kernel_vfs::openat(dirfd as i64, path, flags, mode as u32) {
+        super::super::kernel_vfs::OpenLocalOutcome::OpenedFd(result) => return result,
+        super::super::kernel_vfs::OpenLocalOutcome::FallbackRemote { canonical } => {
+            effective_path_storage = canonical;
+            effective_dirfd = linux_abi::AT_FDCWD as u64;
+            effective_path = &effective_path_storage;
+        }
+    }
     let mut request = new_vfs_request(VFS_IPC_OP_OPENAT);
     request.arg0 = flags;
     request.arg1 = mode;
     // The proposed remote id is a boot-entropy-backed capability. vfsd owns
     // the object state, while dup/fork/transfer preserve this exact token.
     request.arg3 = mint_service_object_id();
-    populate_vfs_path_base(&mut request, dirfd, path)?;
-    let response = call_remote_vfs_open_and_check(&request, request.arg3)?;
+    populate_vfs_path_base(&mut request, effective_dirfd, effective_path)?;
+    let (response, epoch) = call_remote_vfs_open_and_check(&request, request.arg3)?;
     // vfsd creates no description for a kernel-fact `/proc/<pid>` node; the
     // delegation in `aux` makes this front-end build the snapshot itself.
     if let Some(result) = proc_identity::complete_open(response.aux, flags) {
         return result;
     }
-    install_remote_vfs_response(response, request.arg3, flags, true)
+    install_remote_vfs_response(response, request.arg3, flags, true, epoch)
 }
 
 fn install_remote_vfs_response(
@@ -250,6 +266,7 @@ fn install_remote_vfs_response(
     expected_id: u64,
     flags: u64,
     allow_device_handoff: bool,
+    vfsd_epoch: u64,
 ) -> Result<u64, i64> {
     let remote_id = response.remote_id;
     if remote_id == 0 || remote_id != expected_id {
@@ -309,7 +326,6 @@ fn install_remote_vfs_response(
         return Err(errno);
     }
     let registered = RemoteVfsRefGuard::from_registered(remote_id);
-    let vfsd_epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
     let remote_handle = multitask::RemoteVfsHandle::new_with_epoch(
         remote_id,
         kind,
@@ -319,6 +335,29 @@ fn install_remote_vfs_response(
         vfsd_epoch,
     )
     .ok_or(LINUX_EOVERFLOW)?;
+    let remote_handle = if kind == multitask::RemoteVfsHandleKind::File {
+        match response.aux {
+            rustos_user_abi::syscall::VFS_OPEN_AUX_IMMUTABLE_SEEK => {
+                remote_handle.with_immutable_seek_len(vfsd_epoch)
+            }
+            rustos_user_abi::syscall::VFS_OPEN_AUX_KERNEL_SEEK => {
+                remote_handle.with_local_seek_epoch(vfsd_epoch)
+            }
+            rustos_user_abi::syscall::VFS_OPEN_AUX_PINNED_FILE_SEEK
+                if option_env!("RUSTOS_VFS_LEGACY_DIRECTORY_AND_TMPFS_CURSOR").is_none() =>
+            {
+                remote_handle.with_local_seek_epoch(vfsd_epoch)
+            }
+            _ => remote_handle,
+        }
+    } else if kind == multitask::RemoteVfsHandleKind::Directory
+        && response.aux == rustos_user_abi::syscall::VFS_OPEN_AUX_POSITIONED_DIR
+        && option_env!("RUSTOS_VFS_LEGACY_DIRECTORY_AND_TMPFS_CURSOR").is_none()
+    {
+        remote_handle.with_positioned_directory(vfsd_epoch)
+    } else {
+        remote_handle
+    };
     let handle = multitask::KernelHandle::RemoteVfs(remote_handle);
     let installed = multitask::with_current_user_process_state_mut(|_, _, process_state| {
         process_state
@@ -344,8 +383,8 @@ pub(super) fn reopen_remote_vfs(fd: u64, remote_id: u64, flags: u64) -> Result<u
     request.arg0 = rustos_user_abi::syscall::VFS_FCNTL_REOPEN;
     request.arg1 = flags;
     request.arg2 = new_id;
-    let response = call_remote_vfs_open_and_check(&request, new_id)?;
-    install_remote_vfs_response(response, new_id, flags, false)
+    let (response, epoch) = call_remote_vfs_open_and_check(&request, new_id)?;
+    install_remote_vfs_response(response, new_id, flags, false, epoch)
 }
 
 pub fn syscall_linux_vfs_close(fd: u64) -> u64 {
@@ -452,6 +491,38 @@ fn fcntl_non_local(fd: u64, cmd: u64, arg: u64) -> LinuxResult<u64> {
             )
         }
         linux_abi::F_GETFD | linux_abi::F_SETFD | linux_abi::F_GETFL | linux_abi::F_SETFL => {
+            if matches!(cmd, linux_abi::F_GETFL | linux_abi::F_SETFL)
+                && let Some((kv, rights)) = multitask::with_current_user_process_state(|_, _, ps| {
+                    let entry = ps.handles().get_entry(fd)?;
+                    match entry.handle() {
+                        multitask::KernelHandle::KernelVfs(kv) => Some((kv.clone(), entry.rights())),
+                        _ => None,
+                    }
+                })
+                .flatten()
+            {
+                let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                    .ok_or(LINUX_EBADF)?;
+                if cmd == linux_abi::F_GETFL {
+                    let acc = if !rights.allows_read() && !rights.allows_write() {
+                        linux_abi::O_PATH
+                    } else if rights.allows_read() && rights.allows_write() {
+                        linux_abi::O_RDWR
+                    } else if rights.allows_write() {
+                        linux_abi::O_WRONLY
+                    } else {
+                        linux_abi::O_RDONLY
+                    };
+                    return Ok(acc | u64::from(desc.status_flags()));
+                }
+                desc.set_status_flags(arg as u32);
+                let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+                    if let Some(entry) = ps.handles_mut().get_entry_mut(fd) {
+                        entry.set_status_flags(arg);
+                    }
+                });
+                return Ok(0);
+            }
             if matches!(cmd, linux_abi::F_GETFL | linux_abi::F_SETFL)
                 && let Some(remote) = current_remote_vfs_handle(fd)
             {
@@ -784,7 +855,7 @@ fn current_handle_and_rights_pinned(
     .ok_or(LINUX_EBADF)?
 }
 
-fn current_handle_and_rights(
+pub(super) fn current_handle_and_rights(
     fd: u64,
 ) -> Option<(multitask::KernelHandle, kernel_object::api::HandleRights, u64)> {
     multitask::with_current_user_process_state(|_, _, process_state| {
@@ -888,6 +959,12 @@ pub fn syscall_linux_vfs_read(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
                     access,
                     status_flags,
                 ))
+            }
+            multitask::KernelHandle::KernelVfs(kv) => {
+                if !rights.allows_read() {
+                    return Err(LINUX_EBADF);
+                }
+                kvfs_read_to_user(&kv, user_ptr, user_len, None)
             }
             multitask::KernelHandle::RemoteVfs(remote) => {
                 if !rights.allows_read() {
@@ -1019,6 +1096,9 @@ pub fn syscall_linux_vfs_pread64(fd: u64, user_ptr: u64, user_len: u64, offset: 
             multitask::KernelHandle::DeviceBuffer(buffer) => kernel_vfs_result(
                 super::local_memfd_io::read_device_buffer_at(&buffer, user_ptr, user_len, offset),
             ),
+            multitask::KernelHandle::KernelVfs(kv) => {
+                kvfs_read_to_user(&kv, user_ptr, user_len, Some(offset))
+            }
             multitask::KernelHandle::RemoteVfs(remote) => {
                 if remote.kind() == multitask::RemoteVfsHandleKind::Device
                     && let Some(result) =
@@ -1031,6 +1111,115 @@ pub fn syscall_linux_vfs_pread64(fd: u64, user_ptr: u64, user_len: u64, offset: 
             _ => Err(LINUX_EBADF),
         }
     })())
+}
+
+fn kvfs_read_to_user(
+    kv: &multitask::KernelVfsHandle,
+    user_ptr: u64,
+    user_len: u64,
+    fixed_offset: Option<u64>,
+) -> LinuxResult<u64> {
+    let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv).ok_or(LINUX_EBADF)?;
+    let len = usize::try_from(user_len)
+        .map(|l| l.min(MAX_RW_COUNT))
+        .map_err(|_| LINUX_EINVAL)?;
+    if len == 0 {
+        let mut empty = [0_u8; 0];
+        let _ = match fixed_offset {
+            Some(off) => desc.pread(off, &mut empty)?,
+            None => desc.read(&mut empty)?,
+        };
+        return Ok(0);
+    }
+    if let Some(slice) = desc.early_slice() {
+        let offset = match fixed_offset {
+            Some(off) => off,
+            None => desc.cursor(),
+        };
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= slice.len() {
+            return Ok(0);
+        }
+        let count = len.min(slice.len() - off);
+        write_user_bytes_as(user_ptr, &slice[off..off + count])?;
+        if fixed_offset.is_none() {
+            desc.set_cursor(offset.saturating_add(count as u64));
+        }
+        return Ok(count as u64);
+    }
+    let mut stack = [0_u8; 4096];
+    let mut total = 0_usize;
+    while total < len {
+        let chunk = (len - total).min(stack.len());
+        let n = match fixed_offset {
+            Some(base) => desc.pread(base.saturating_add(total as u64), &mut stack[..chunk]),
+            None => desc.read(&mut stack[..chunk]),
+        };
+        let n = match n {
+            Ok(n) => n,
+            Err(e) => return partial_or_err(total, e),
+        };
+        if n == 0 {
+            break;
+        }
+        let Some(dst) = user_ptr.checked_add(total as u64) else {
+            return partial_or_err(total, LINUX_EFAULT);
+        };
+        if let Err(e) = write_user_bytes_as(dst, &stack[..n]) {
+            if fixed_offset.is_none() {
+                desc.set_cursor(desc.cursor().saturating_sub(n as u64));
+            }
+            return partial_or_err(total, e);
+        }
+        total += n;
+        if n < chunk {
+            break;
+        }
+    }
+    Ok(total as u64)
+}
+
+fn kvfs_write_from_user(
+    kv: &multitask::KernelVfsHandle,
+    user_ptr: u64,
+    user_len: u64,
+    fixed_offset: Option<u64>,
+) -> LinuxResult<u64> {
+    let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv).ok_or(LINUX_EBADF)?;
+    let len = usize::try_from(user_len)
+        .map(|l| l.min(MAX_RW_COUNT))
+        .map_err(|_| LINUX_EINVAL)?;
+    if len == 0 {
+        let _ = match fixed_offset {
+            Some(off) => desc.pwrite(off, &[])?,
+            None => desc.write(&[])?,
+        };
+        return Ok(0);
+    }
+    let mut stack = [0_u8; 4096];
+    let mut total = 0_usize;
+    while total < len {
+        let chunk = (len - total).min(stack.len());
+        let Some(src) = user_ptr.checked_add(total as u64) else {
+            return partial_or_err(total, LINUX_EFAULT);
+        };
+        if let Err(e) = read_user_bytes_as(src, &mut stack[..chunk]) {
+            return partial_or_err(total, e);
+        }
+        let n = match fixed_offset {
+            Some(base) => desc.pwrite(base.saturating_add(total as u64), &stack[..chunk]),
+            None => desc.write(&stack[..chunk]),
+        };
+        let n = match n {
+            Ok(n) => n,
+            Err(e) => return partial_or_err(total, e),
+        };
+        total += n;
+        if n < chunk {
+            break;
+        }
+    }
+    Ok(total as u64)
 }
 
 pub fn kernel_vfs_result(raw: u64) -> Result<u64, i64> {
@@ -1191,6 +1380,12 @@ pub fn syscall_linux_vfs_write(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
                 }
                 kernel_vfs_result(super::local_memfd_io::write(&mut memfd, user_ptr, user_len))
             }
+            multitask::KernelHandle::KernelVfs(kv) => {
+                if !rights.allows_write() {
+                    return Err(LINUX_EBADF);
+                }
+                kvfs_write_from_user(&kv, user_ptr, user_len, None)
+            }
             multitask::KernelHandle::RemoteVfs(remote) => {
                 if !rights.allows_write() {
                     return Err(LINUX_EBADF);
@@ -1225,6 +1420,9 @@ pub fn syscall_linux_vfs_pwrite64(fd: u64, user_ptr: u64, user_len: u64, offset:
             multitask::KernelHandle::Memfd(memfd) => kernel_vfs_result(
                 super::local_memfd_io::write_at(&memfd, user_ptr, user_len, offset),
             ),
+            multitask::KernelHandle::KernelVfs(kv) => {
+                kvfs_write_from_user(&kv, user_ptr, user_len, Some(offset))
+            }
             multitask::KernelHandle::RemoteVfs(remote) => {
                 if remote.kind() == multitask::RemoteVfsHandleKind::Device
                     && let Some(result) =
@@ -1381,6 +1579,14 @@ fn validate_handle_entry_for_io(
             Ok(())
         }
         multitask::KernelHandle::Epoll(_) => Err(if seek { LINUX_ESPIPE } else { LINUX_EBADF }),
+        multitask::KernelHandle::KernelVfs(_) => {
+            let allowed = if write {
+                rights.allows_write()
+            } else {
+                rights.allows_read()
+            };
+            if allowed { Ok(()) } else { Err(LINUX_EBADF) }
+        }
         multitask::KernelHandle::RemoteVfs(remote) => {
             let allowed = if write {
                 rights.allows_write()
@@ -1544,6 +1750,15 @@ pub fn syscall_linux_vfs_fsync_mode(fd: u64, datasync: bool) -> u64 {
             | multitask::KernelHandle::UnixSocket(_)
             | multitask::KernelHandle::InetSocket(_)
             | multitask::KernelHandle::Console(_) => return Err(LINUX_EINVAL),
+            multitask::KernelHandle::KernelVfs(kv) => {
+                if !rights.allows_read() && !rights.allows_write() {
+                    return Err(LINUX_EBADF);
+                }
+                if kv.kind() == multitask::RemoteVfsHandleKind::Device {
+                    return Err(LINUX_EINVAL);
+                }
+                return Ok(());
+            }
             multitask::KernelHandle::RemoteVfs(remote) => {
                 if !rights.allows_read() && !rights.allows_write() {
                     return Err(LINUX_EBADF);
@@ -1802,6 +2017,7 @@ pub(super) fn proc_fd_link_text(target_fd: u64) -> Result<alloc::string::String,
             multitask::KernelHandle::InetSocket(socket) => {
                 alloc::format!("socket:[{}]", socket.token_id())
             }
+            multitask::KernelHandle::KernelVfs(kv) => alloc::string::String::from(kv.path()),
             multitask::KernelHandle::RemoteVfs(remote) => remote.path(),
             multitask::KernelHandle::VfsDirectory(dir) => alloc::string::String::from(dir.path()),
             multitask::KernelHandle::Console(_) => alloc::string::String::from("/dev/console0"),
@@ -2750,9 +2966,9 @@ pub fn syscall_linux_inotify_init1(flags: u64) -> u64 {
         let mut request = new_vfs_request(VFS_IPC_OP_INOTIFY_INIT);
         request.arg0 = flags;
         request.arg3 = mint_service_object_id();
-        let response = call_remote_vfs_open_and_check(&request, request.arg3)?;
+        let (response, epoch) = call_remote_vfs_open_and_check(&request, request.arg3)?;
         let open_flags = linux_abi::O_RDONLY | (flags & (linux_abi::O_NONBLOCK | linux_abi::O_CLOEXEC));
-        install_remote_vfs_response(response, request.arg3, open_flags, false)
+        install_remote_vfs_response(response, request.arg3, open_flags, false, epoch)
     })())
 }
 

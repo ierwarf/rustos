@@ -15,4 +15,5 @@ pub mod syscall;
 pub mod sysops;
 pub mod timerfd;
 pub mod unix_socket;
+pub mod vma_map;
 pub mod win32_sync;

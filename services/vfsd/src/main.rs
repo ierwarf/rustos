@@ -123,6 +123,7 @@ mod clean_cache;
 mod futex_park;
 mod devmgrd;
 mod early_system;
+mod control_profile;
 mod snapshot_cache;
 mod snapshot_worker;
 mod snapshot_output;
@@ -1182,6 +1183,7 @@ fn rootd_checkpoint_transact(
 
     let header = request.prefix.header;
     let op = header.op;
+    let _control_profile = control_profile::Span::rootd(op);
     let request_len = request.wire_len().ok_or(EIO)?;
     let payload_capacity = match op {
         COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN => COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY,

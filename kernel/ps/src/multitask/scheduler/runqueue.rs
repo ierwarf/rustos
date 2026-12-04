@@ -1318,6 +1318,12 @@ pub(super) fn local_dispatch_work_pending(cpu: usize) -> bool {
     runnable_count != 0 || MAILBOX_PENDING[cpu].load(Ordering::Acquire) != 0
 }
 
+pub(super) fn mailbox_pending(cpu: usize) -> bool {
+    validate_cpu(cpu);
+    // ORDERING: Acquire pairs with remote wake pending publication.
+    MAILBOX_PENDING[cpu].load(Ordering::Acquire) != 0
+}
+
 /// Returns whether one acquire snapshot authorizes this CPU to dispatch `slot`.
 ///
 /// `Local` names queue custody, but does not by itself authorize execution: a

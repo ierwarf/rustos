@@ -6,10 +6,13 @@ Finite refinement of the rootd-retained vfsd open-description protocol.
 An OPEN is published only after every path chunk is durable.
 For regular files (kind = "file"), the kernel owns the live sequential cursor
 (kernelCursor), issues stateless positioned reads and cursor-synced non-O_APPEND
-writes, advances kernelCursor only after user-copy/write succeeds, and flushes
-durableCursor at explicit settle points (lseek/O_APPEND or zero-byte write/
-fsync/CURSOR_SETTLE_SYNC). For directories (kind = "dir"),
-getdents64 retains prepared/commit/cancel. CLOSE retains a tombstone through
+writes, advances kernelCursor only after user-copy/write succeeds, and may
+move it either way on a provider-admitted seek without changing durableCursor.
+The local-seek grant is lost on provider crash and never renewed by replay.
+Non-local seeks and explicit settles can still update durableCursor. For directories (kind = "dir"),
+legacy getdents64 retains prepared/commit/cancel; positioned directories
+advance only the kernel cookie on successful copy and never revert to the
+legacy service cursor across provider replacement. CLOSE retains a tombstone through
 response loss and only an explicit visibility ACK permits compaction.
 ***************************************************************************)
 
@@ -21,11 +24,11 @@ States == {"absent", "staging", "stable", "prepared", "tombstone"}
 
 VARIABLES kind, serviceLive, endpointPublished, durable, local, pathChunks,
           durableCursor, kernelCursor, startCursor, deliveredOffset,
-          copyVisible, closeReplySeen, compacted
+          copyVisible, closeReplySeen, compacted, seekGrant, dirMode
 
 vars == <<kind, serviceLive, endpointPublished, durable, local, pathChunks,
           durableCursor, kernelCursor, startCursor, deliveredOffset,
-          copyVisible, closeReplySeen, compacted>>
+          copyVisible, closeReplySeen, compacted, seekGrant, dirMode>>
 
 Init ==
     /\ kind \in Kinds
@@ -41,6 +44,8 @@ Init ==
     /\ copyVisible = FALSE
     /\ closeReplySeen = FALSE
     /\ compacted = FALSE
+    /\ seekGrant = FALSE
+    /\ dirMode = "legacy"
 
 StageOpen ==
     /\ serviceLive
@@ -117,7 +122,20 @@ StatelessFileReadFaultOrLoss ==
                    pathChunks, durableCursor, kernelCursor, startCursor,
                    deliveredOffset, closeReplySeen, compacted>>
 
-\* Explicit durable settle (CURSOR_SETTLE_SYNC, lseek, write, fsync).
+\* SET/CUR (or applying a checked EOF query) may also move backwards.
+LocalFileSeek ==
+    /\ seekGrant
+    /\ kind = "file"
+    /\ serviceLive
+    /\ endpointPublished
+    /\ durable = "stable"
+    /\ kernelCursor' \in 0..MaxCursor
+    /\ copyVisible' = FALSE
+    /\ UNCHANGED <<kind, serviceLive, endpointPublished, durable, local,
+                   pathChunks, durableCursor, startCursor, deliveredOffset,
+                   closeReplySeen, compacted>>
+
+\* Explicit durable settle (CURSOR_SETTLE_SYNC, provider lseek, write, fsync).
 SettleFileCursor ==
     /\ kind = "file"
     /\ serviceLive
@@ -132,6 +150,7 @@ SettleFileCursor ==
 \* Directory getdents64 retains prepare/commit/cancel.
 PrepareDirRead ==
     /\ kind = "dir"
+    /\ dirMode = "legacy"
     /\ serviceLive
     /\ endpointPublished
     /\ durable = "stable"
@@ -164,6 +183,26 @@ CancelDirRead ==
     /\ copyVisible' = FALSE
     /\ UNCHANGED <<kind, serviceLive, endpointPublished, pathChunks,
                    kernelCursor, deliveredOffset, startCursor,
+                   closeReplySeen, compacted>>
+
+PositionedDirCopy ==
+    /\ kind = "dir"
+    /\ dirMode = "live"
+    /\ serviceLive /\ endpointPublished /\ durable = "stable"
+    /\ kernelCursor < MaxCursor
+    /\ deliveredOffset' = kernelCursor
+    /\ kernelCursor' = kernelCursor + 1
+    /\ copyVisible' = TRUE
+    /\ UNCHANGED <<kind, serviceLive, endpointPublished, durable, local,
+                   pathChunks, durableCursor, startCursor, closeReplySeen, compacted>>
+
+PositionedDirSeek ==
+    /\ kind = "dir" /\ dirMode = "live"
+    /\ serviceLive /\ endpointPublished /\ durable = "stable"
+    /\ kernelCursor' \in 0..MaxCursor
+    /\ copyVisible' = FALSE
+    /\ UNCHANGED <<kind, serviceLive, endpointPublished, durable, local,
+                   pathChunks, durableCursor, deliveredOffset, startCursor,
                    closeReplySeen, compacted>>
 
 CloseDescription ==
@@ -215,10 +254,16 @@ Terminal ==
     /\ compacted
     /\ UNCHANGED vars
 
-Next == StageOpen \/ WritePathChunk \/ PublishOpen \/ CancelStagedOpen \/ PublishEndpoint
-        \/ StatelessFileReadSuccess \/ StatelessFileReadFaultOrLoss \/ SettleFileCursor
-        \/ PrepareDirRead \/ CommitDirRead \/ CancelDirRead \/ CloseDescription
-        \/ ObserveCloseReply \/ CompactTombstone \/ Crash \/ Recover \/ Terminal
+Next == \/ (PublishOpen /\ seekGrant' \in (IF kind = "file" THEN BOOLEAN ELSE {FALSE})
+               /\ dirMode' \in (IF kind = "dir" THEN {"legacy", "live"} ELSE {"legacy"}))
+        \/ (Crash /\ seekGrant' = FALSE /\ UNCHANGED dirMode)
+        \/ (CloseDescription /\ seekGrant' = FALSE /\ dirMode' = "legacy")
+        \/ (UNCHANGED <<seekGrant, dirMode>> /\ (
+               StageOpen \/ WritePathChunk \/ CancelStagedOpen \/ PublishEndpoint
+            \/ StatelessFileReadSuccess \/ StatelessFileReadFaultOrLoss \/ SettleFileCursor
+            \/ LocalFileSeek \/ PrepareDirRead \/ CommitDirRead \/ CancelDirRead
+            \/ PositionedDirCopy \/ PositionedDirSeek
+            \/ ObserveCloseReply \/ CompactTombstone \/ Recover \/ Terminal))
 
 Spec == Init /\ [][Next]_vars
 
@@ -236,15 +281,26 @@ TypeOK ==
     /\ copyVisible \in BOOLEAN
     /\ closeReplySeen \in BOOLEAN
     /\ compacted \in BOOLEAN
+    /\ seekGrant \in BOOLEAN
+    /\ dirMode \in {"legacy", "live"}
+
+PositionedDirNeverPrepares == dirMode # "legacy" => kind = "dir" /\ durable # "prepared"
+
+PositionedDirPreservesCheckpoint ==
+    [][(PositionedDirCopy \/ PositionedDirSeek) => UNCHANGED durableCursor]_vars
 
 CompletePathBeforeLive == durable \in {"stable", "prepared"} => pathChunks = 2
 
 FileNeverEntersPrepared == kind = "file" => durable # "prepared"
 
-FileCursorMonotonicAndExact ==
-    kind = "file" =>
-        /\ durableCursor <= kernelCursor
-        /\ copyVisible => deliveredOffset + 1 = kernelCursor
+FileDeliveryMatchesLiveCursor ==
+    (kind = "file" /\ copyVisible) => deliveredOffset + 1 = kernelCursor
+
+SeekGrantBelongsToLiveFile ==
+    seekGrant => kind = "file" /\ serviceLive /\ durable = "stable"
+
+LocalSeekPreservesCheckpoint ==
+    [][LocalFileSeek => UNCHANGED durableCursor]_vars
 
 PreparedAdvanceIsReversible ==
     durable = "prepared" => kind = "dir" /\ durableCursor = startCursor + 1

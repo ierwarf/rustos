@@ -115,12 +115,23 @@ fn current_pid() -> Option<u64> {
 /// event; the pid may be reused, so a stale entry must not outlive the process.
 pub(super) fn forget_process(process_id: u64) {
     POSIX_LOCK_PIDS.remove(process_id);
+    super::kernel_vfs::locks::release_all_posix_locks_for_pid(process_id);
 }
 
 /// Called with a handle this process just removed from its fd table, before
 /// its description reference is dropped. Best effort: if vfsd is unreachable
 /// the pid stays registered, so the next close of any file retries.
 pub(super) fn note_fd_closed(handle: &multitask::KernelHandle) {
+    if let multitask::KernelHandle::KernelVfs(kv) = handle {
+        if let Some(pid) = current_pid() {
+            super::kernel_vfs::locks::release_posix_locks_for_pid_node(
+                pid,
+                kv.mount_id(),
+                kv.node_id(),
+            );
+        }
+        return;
+    }
     let multitask::KernelHandle::RemoteVfs(remote) = handle else {
         return;
     };
@@ -152,7 +163,19 @@ fn remote_ids_of(closed: &[multitask::KernelHandle]) -> alloc::vec::Vec<u64> {
 /// them. The pid stays registered: the process lives on and may still hold
 /// POSIX locks through descriptors that survived the exec.
 pub(super) fn note_exec_cloexec_closed(target_pid: u64, closed: &[multitask::KernelHandle]) {
-    if target_pid == 0 || !POSIX_LOCK_PIDS.contains(target_pid) {
+    if target_pid == 0 {
+        return;
+    }
+    for handle in closed {
+        if let multitask::KernelHandle::KernelVfs(kv) = handle {
+            super::kernel_vfs::locks::release_posix_locks_for_pid_node(
+                target_pid,
+                kv.mount_id(),
+                kv.node_id(),
+            );
+        }
+    }
+    if !POSIX_LOCK_PIDS.contains(target_pid) {
         return;
     }
     let wire = control_wire(VFS_FILE_LOCK_CMD_RELEASE_FILE, VFS_FILE_LOCK_OWNER_POSIX);
@@ -394,6 +417,91 @@ pub(super) fn fcntl(fd: u64, cmd: u64, arg: u64) -> Option<u64> {
 }
 
 fn fcntl_lock(fd: u64, kind: FcntlLockCmd, owner: u16, flock_ptr: u64) -> Result<u64, i64> {
+    if let Some((kv, rights)) = multitask::with_current_user_process_state(|_, _, state| {
+        let entry = state.handles().get_entry(fd)?;
+        match entry.handle() {
+            multitask::KernelHandle::KernelVfs(kv) => Some((kv.clone(), entry.rights())),
+            _ => None,
+        }
+    })
+    .flatten()
+    {
+        if !rights.allows_read() && !rights.allows_write() {
+            return Err(LINUX_EBADF);
+        }
+        let desc = super::kernel_vfs::KernelVfsDescription::as_desc(&kv).ok_or(LINUX_EINVAL)?;
+        let flock = usermem::read_current_user_struct::<LinuxFlock>(flock_ptr)
+            .map_err(user_pointer_error_to_linux_errno)?;
+        if flock.l_type != 0 && flock.l_type != 1 && flock.l_type != 2 {
+            return Err(LINUX_EINVAL);
+        }
+        let (start, end_inclusive) = super::kernel_vfs::locks::normalize_lock_range(
+            flock.l_whence,
+            flock.l_start,
+            flock.l_len,
+            desc.cursor(),
+            kv.len(),
+        )?;
+        let pid = current_pid().ok_or(LINUX_EBADF)?;
+        let lock_owner = if owner == VFS_FILE_LOCK_OWNER_POSIX {
+            super::kernel_vfs::locks::LockOwner::Posix { pid }
+        } else {
+            super::kernel_vfs::locks::LockOwner::Ofd { token: kv.token_id() }
+        };
+        let req = super::kernel_vfs::locks::FileLockRecord {
+            owner: lock_owner,
+            pid_for_getlk: if owner == VFS_FILE_LOCK_OWNER_POSIX {
+                i32::try_from(pid).unwrap_or(-1)
+            } else {
+                -1
+            },
+            lock_type: flock.l_type,
+            start,
+            end_inclusive,
+        };
+        if kind == FcntlLockCmd::Get {
+            validate_user_write_struct::<LinuxFlock>(flock_ptr)?;
+            if flock.l_type == 2 {
+                return Err(LINUX_EINVAL);
+            }
+            let answer = if let Some(blocker) =
+                super::kernel_vfs::locks::get_lock(kv.mount_id(), kv.node_id(), req)
+            {
+                let len = match blocker.end_inclusive {
+                    None => 0,
+                    Some(e) => i64::try_from(e - blocker.start + 1).unwrap_or(i64::MAX),
+                };
+                LinuxFlock {
+                    l_type: blocker.lock_type,
+                    l_whence: 0,
+                    l_start: i64::try_from(blocker.start).unwrap_or(i64::MAX),
+                    l_len: len,
+                    l_pid: blocker.pid_for_getlk,
+                    ..LinuxFlock::default()
+                }
+            } else {
+                LinuxFlock {
+                    l_type: 2,
+                    ..flock
+                }
+            };
+            usermem::write_current_user_bytes(flock_ptr, &answer.to_bytes())
+                .map_err(user_pointer_error_to_linux_errno)?;
+            return Ok(0);
+        }
+        match flock.l_type {
+            0 if !rights.allows_read() => return Err(LINUX_EBADF),
+            1 if !rights.allows_write() => return Err(LINUX_EBADF),
+            _ => {}
+        }
+        super::kernel_vfs::locks::set_lock(
+            kv.mount_id(),
+            kv.node_id(),
+            req,
+            kind == FcntlLockCmd::SetWait,
+        )?;
+        return Ok(0);
+    }
     let (pinned, rights) = pin_lockable_remote_vfs(fd, |_| Ok(()))?;
     let flock = usermem::read_current_user_struct::<LinuxFlock>(flock_ptr)
         .map_err(user_pointer_error_to_linux_errno)?;
@@ -432,6 +540,21 @@ pub(super) fn syscall_linux_flock(fd: u64, operation: u64) -> u64 {
 }
 
 fn flock_lock(fd: u64, operation: u64) -> Result<(), i64> {
+    if let Some((kv, rights)) = multitask::with_current_user_process_state(|_, _, state| {
+        let entry = state.handles().get_entry(fd)?;
+        match entry.handle() {
+            multitask::KernelHandle::KernelVfs(kv) => Some((kv.clone(), entry.rights())),
+            _ => None,
+        }
+    })
+    .flatten()
+    {
+        if !rights.allows_read() && !rights.allows_write() {
+            return Err(LINUX_EBADF);
+        }
+        let op = u32::try_from(operation).map_err(|_| LINUX_EINVAL)?;
+        return super::kernel_vfs::locks::flock_op(kv.mount_id(), kv.node_id(), kv.token_id(), op);
+    }
     let mut parsed = None;
     let (pinned, _) = pin_lockable_remote_vfs(fd, |_| {
         parsed = Some(flock_operation(operation)?);

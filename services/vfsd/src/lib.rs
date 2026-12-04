@@ -8,6 +8,7 @@ pub mod checkpoint_batch;
 pub mod checkpoint_wire;
 pub mod cursor_sync;
 pub mod directory;
+pub mod early_info_cache;
 pub mod inotify;
 pub mod lifecycle;
 pub mod linux_types;

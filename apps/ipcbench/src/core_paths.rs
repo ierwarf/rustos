@@ -3,6 +3,10 @@
 //! ordered-TSC interval, except when explicitly named (open+close, transfer+ACK).
 //! Errors abort a complete probe; they are never accepted as fast samples.
 
+mod abi;
+mod chrome;
+mod seek;
+
 use crate::{core_contract as contract, measure_stamped, report, skip, summarize, tsc};
 use std::{
     ffi::CString,
@@ -660,6 +664,9 @@ fn buffered_socket_read_samples(length: usize) -> Option<Vec<u64>> {
 pub fn run(suite: &str, khz: u64) {
     match suite {
         contract::SYSCALL => syscalls(khz),
+        contract::CHROME => chrome::run(khz),
+        contract::ABI => abi::run(khz),
+        contract::SEEK => seek::run(khz),
         contract::MEMORY => memory(khz),
         contract::DATA => data(khz),
         contract::SOCKET_BUFFERED => {
@@ -723,7 +730,7 @@ mod tests {
         assert_eq!(data_size("pipe_transfer_64k"), 65536);
         assert_eq!(data_size("socket_transfer_1m"), 1048576);
         assert!(!contract::is_suite("core_unknown"));
-        for suite in [contract::SYSCALL, contract::MEMORY, contract::DATA] {
+        for suite in [contract::SYSCALL, contract::CHROME, contract::ABI, contract::MEMORY, contract::DATA] {
             let names = contract::probes(suite).unwrap();
             let unique: std::collections::BTreeSet<_> = names.iter().collect();
             assert_eq!(unique.len(), names.len());

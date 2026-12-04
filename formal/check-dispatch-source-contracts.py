@@ -969,9 +969,9 @@ ordered(body(cohort_source, 'set_job_stopped'), ['self.owns_job_control(slot, id
     'writer.lifecycle.job_stopped = stopped', 'commit_writer(slot, writer)'],
     'exact original job cohort never resurrects closed bindings')
 compat_signal = Path('kernel/compat/src/user/syscall/linux/support.rs').read_text()
-stop_case = compat_signal[compat_signal.index('        PROCD_SELECT_SIGNAL_STOP => {'):compat_signal.index('        PROCD_SELECT_SIGNAL_HANDLER => {')]
+stop_case = compat_signal[compat_signal.index('        LocalSignalDisposition::Stop {'):compat_signal.index('        LocalSignalDisposition::Handler {')]
 ordered(stop_case, ['let Some(changed) = multitask::stop_current_linux_process(signal)',
-    'return false', 'clear_current_pending_signal(signal, response.reserved0)',
+    'return false', 'clear_current_pending_signal(signal, selected_sigchld_events)',
     'if changed', 'multitask::yield_now()'], 'untouched busy Current stop never consumes the pending cause')
 broker_signal = Path('kernel/compat/src/user/syscall/linux/proc_broker_ops.rs').read_text()
 if 'Err(()) => Err(LINUX_EAGAIN)' not in broker_signal:

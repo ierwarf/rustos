@@ -1105,6 +1105,15 @@ pub const VFS_CURSOR_SETTLE_SYNC: u64 = 3;
 /// `VfsIpcRequest::flags` bit for `VFS_IPC_OP_LSEEK`: `arg2` carries the live
 /// kernel cursor so `SEEK_CUR` computes relative to it and settles `rootd`.
 pub const VFS_LSEEK_FLAG_SYNC_CURSOR: u32 = 1 << 0;
+/// For a locally admitted regular-file SEEK_END, only calculate the target
+/// from current provider metadata. The kernel owns the resulting position;
+/// the provider must neither update nor checkpoint its cursor on this call.
+pub const VFS_LSEEK_FLAG_QUERY_END: u32 = 1 << 1;
+/// Calculate a directory seek without changing the provider cursor.
+pub const VFS_LSEEK_FLAG_QUERY_DIR: u32 = 1 << 2;
+/// GETDENTS64 takes an exclusive cookie in arg0 and returns the next cookie
+/// in aux. Neither response nor fault changes any service cursor/checkpoint.
+pub const VFS_GETDENTS_FLAG_POSITIONED: u32 = 1 << 0;
 /// `VfsIpcRequest::flags` bit for `VFS_IPC_OP_WRITE`: `arg0` carries the live
 /// kernel cursor for non-`O_APPEND` writes and `response.aux` returns the
 /// updated durable cursor.
@@ -1404,6 +1413,18 @@ pub const fn vfs_large_write_wire_len(len: usize) -> bool {
 pub const VFS_IPC_RESPONSE_HEADER_BYTES: usize = 40;
 pub const VFS_IPC_PAYLOAD_CAPACITY: usize = IPC_MAX_INLINE_BYTES - VFS_IPC_RESPONSE_HEADER_BYTES;
 pub const VFS_IPC_HANDLE_KIND_FILE: u16 = 1;
+/// Exact OPENAT aux for a funded regular file whose SET/CUR seek depends
+/// only on its kernel-owned cursor for the admitting vfsd endpoint epoch.
+pub const VFS_OPEN_AUX_KERNEL_SEEK: u64 = 1 << 16;
+/// Exact OPENAT aux for a regular file whose reply `value` is its verified,
+/// immutable boot-image length. Includes the same live seek grant as above.
+pub const VFS_OPEN_AUX_IMMUTABLE_SEEK: u64 = 1 << 17;
+/// A pinned, provider-lifetime POSIX inode. SET/CUR may be local; END must
+/// query live length from this exact inode (not the open-time length).
+pub const VFS_OPEN_AUX_PINNED_FILE_SEEK: u64 = 1 << 18;
+/// This directory exposes positioned pages. A replacement provider validates
+/// the restored description and uses the supplied kernel cookie, not its own.
+pub const VFS_OPEN_AUX_POSITIONED_DIR: u64 = 1 << 19;
 pub const VFS_IPC_HANDLE_KIND_DIR: u16 = 2;
 pub const VFS_IPC_HANDLE_KIND_DEVICE: u16 = 3;
 pub const VFS_IPC_HANDLE_KIND_INOTIFY: u16 = 4;
@@ -2461,11 +2482,18 @@ impl Default for ServiceCheckpointRecordWire {
     }
 }
 
-pub const CHECKPOINT_JOURNAL_ABI_VERSION: u16 = 1;
+pub const CHECKPOINT_JOURNAL_ABI_VERSION: u16 = 2;
 pub const CHECKPOINT_JOURNAL_OP_APPEND: u16 = 1;
 pub const CHECKPOINT_JOURNAL_OP_READ: u16 = 2;
+pub const CHECKPOINT_JOURNAL_OP_SNAPSHOT_BEGIN: u16 = 3;
+pub const CHECKPOINT_JOURNAL_OP_SNAPSHOT_SEED: u16 = 4;
+pub const CHECKPOINT_JOURNAL_OP_SNAPSHOT_COMMIT: u16 = 5;
 pub const CHECKPOINT_JOURNAL_RECORD_MUTATE: u16 = 1;
 pub const CHECKPOINT_JOURNAL_RECORD_COMPACT: u16 = 2;
+/// A complete rootd-owned replay baseline, not an ordinary DAG mutation.
+pub const CHECKPOINT_JOURNAL_RECORD_SEED: u16 = 3;
+pub const CHECKPOINT_JOURNAL_CAPACITY: usize = 48 * 1024;
+pub const CHECKPOINT_JOURNAL_SNAPSHOT_THRESHOLD: usize = 40 * 1024;
 
 /// The journal stays in kernel memory across rootd process restarts. It is
 /// not block-device durability and does not survive a machine power cycle.
@@ -2481,6 +2509,13 @@ pub struct RustosCheckpointJournalArgs {
     pub record_kind: u16,
     pub done: u16,
     pub reserved: u32,
+    /// Current journal change generation. READ starts at cursor=epoch=0;
+    /// staged replacement is admitted only against the exact current epoch.
+    pub epoch: u64,
+    /// Exact staging transaction; assigned by BEGIN and echoed by SEED/COMMIT.
+    pub ticket: u64,
+    /// Number of records promised at BEGIN; zero for other request kinds.
+    pub snapshot_rows: u64,
     pub record: ServiceCheckpointRecordWire,
 }
 
@@ -3341,14 +3376,20 @@ pub struct VfsIpcResponse {
 }
 
 /// These control replies use the ordinary header and only their declared
-/// payload. OPENAT carries its resolved path; the other ops carry no data.
+/// payload. OPENAT carries its resolved path, GETDENTS64 carries a directory
+/// page, and the other ops carry no data.
 pub const fn vfs_uses_exact_control_reply(op: u16) -> bool {
     matches!(op, VFS_IPC_OP_OPENAT | VFS_IPC_OP_CLOSE | VFS_IPC_OP_CHECKPOINT_ACK
-        | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64 | VFS_IPC_OP_FSYNC)
+        | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64 | VFS_IPC_OP_FSYNC | VFS_IPC_OP_LSEEK
+        | VFS_IPC_OP_GETDENTS64)
 }
 
 pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<usize> {
-    let max_data = if op == VFS_IPC_OP_OPENAT { VFS_IPC_PATH_CAPACITY } else { 0 };
+    let max_data = match op {
+        VFS_IPC_OP_OPENAT => VFS_IPC_PATH_CAPACITY,
+        VFS_IPC_OP_GETDENTS64 => VFS_IPC_PAYLOAD_CAPACITY,
+        _ => 0,
+    };
     if vfs_uses_exact_control_reply(op) && payload_len as usize <= max_data {
         Some(VFS_IPC_RESPONSE_HEADER_BYTES + payload_len as usize)
     } else {
@@ -5172,7 +5213,7 @@ crate::user_wire!(RustosJobArgs { abi_version: u16, op: u16, flags: u32, job_han
 crate::user_wire!(RustosJobSessionArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, client_pid: u64, job_id: u64, limit: u64, effective: u64, usage: u64, reserved: u64, provider_pid: u64, token: u64 });
 crate::user_wire!(RustosJobKmemArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, process_object_max_bytes: u64, usage_process_object_bytes: u64, object_size_bytes: u64, job: u64, reserved: u64 });
 crate::user_wire!(RustosJobMemoryQosArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, high_pages: u64, min_pages: u64, effective_high_pages: u64, usage_pages: u64, high_crossings: u64, reserved: u64 });
-crate::user_wire!(RustosCheckpointJournalArgs { abi_version: u16, op: u16, flags: u32, cursor: u64, next_cursor: u64, service_id: u64, record_kind: u16, done: u16, reserved: u32, record: ServiceCheckpointRecordWire });
+crate::user_wire!(RustosCheckpointJournalArgs { abi_version: u16, op: u16, flags: u32, cursor: u64, next_cursor: u64, service_id: u64, record_kind: u16, done: u16, reserved: u32, epoch: u64, ticket: u64, snapshot_rows: u64, record: ServiceCheckpointRecordWire });
 crate::user_wire!(RustosRootdMemoryBrokerArgs { abi_version: u16, reserved0: u16, flags: u32, usable_pages: u64, free_pages: u64, min_free_pages: u64, watermark_denials: u64, entry_count: u32, reserved1: u32, notify_endpoint: u64, threshold_pages: u64, entries: [RootdMemoryCensusEntry; ROOTD_MEMORY_CENSUS_MAX_ENTRIES] });
 crate::user_wire!(LifecyclePidProbeWire { pid: u64, incarnation: u64 });
 crate::user_wire!(ProcFactsBrokerArgs { abi_version: u16, op: u16, flags: u32, pid: u64, tid: u64, out_ptr: u64, out_capacity: u32, reserved0: u32, out_len_ptr: u64 });

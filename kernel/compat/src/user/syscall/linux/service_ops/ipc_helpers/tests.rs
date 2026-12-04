@@ -1,4 +1,5 @@
 use super::*;
+use rustos_user_abi::syscall::PROCD_OP_SELECT_SIGNAL;
 
 #[test]
 fn open_diagnostic_includes_exact_operation_even_without_a_valid_path() {
@@ -373,6 +374,28 @@ fn deferred_vfs_replay_preserves_all_operation_arguments_and_payload() {
     assert_eq!(&replay.payload[..4], b"wire");
     original.path_len = 1;
     assert!(matches!(PendingVfsMutation::capture(&original), Err(LINUX_EINVAL)));
+}
+
+#[test]
+fn deferred_ack_pressure_preserves_same_lane_order_and_recovery_capacity() {
+    let ack = |remote_id, completed_op| PendingVfsMutation::capture(&VfsIpcRequest {
+        op: VFS_IPC_OP_CHECKPOINT_ACK, remote_id, arg0: completed_op,
+        arg2: u64::from(VFS_IPC_OP_CLOSE), ..VfsIpcRequest::default()
+    }).unwrap();
+    let mut queue = PendingVfsMutationQueue::<5>::new();
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(1, 10), 4, Some(1)), Ok(true));
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(1, 10), 4, Some(1)), Ok(false));
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(2, 20), 4, Some(1)), Err(LINUX_ENOSPC));
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(1, 11), 4, Some(1)), Ok(true));
+    // Failure of the exact direct ACK can still reserve deferred recovery at
+    // the ordinary hard cap, independently of the fast ACK high-water mark.
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(2, 20), 4, None), Ok(true));
+    let first = queue.pop(Some(VfsMutationLane::Description(1))).unwrap();
+    assert_eq!(first.arg0, 10);
+    queue.finish(first, None);
+    let next = queue.pop(Some(VfsMutationLane::Description(1))).unwrap();
+    assert_eq!(next.arg0, 11);
+    queue.finish(next, None);
 }
 
 #[test]

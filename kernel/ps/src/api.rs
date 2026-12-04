@@ -99,8 +99,9 @@ pub use crate::user::handles::{
     register_new_inet_socket_transfer, take_deferred_ipc_transfer_drops, take_ipc_transfer_entries,
     ConsoleHandle, ConsoleStreamKind, DisplaySurfaceHandle, FileHandleSeekError,
     FileHandleSeekWhence, HandleEntry, HandleTable, InetSocketHandle, IpcTransferRegistryError,
-    KernelHandle, RemoteVfsHandle, RemoteVfsHandleKind, TransferredHandleEntry, VfsDirectoryEntry,
-    VfsDirectoryEntryKind, VfsDirectoryHandle, FD_CLOEXEC, FIRST_DYNAMIC_FD, MAX_DYNAMIC_FD,
+    KernelHandle, KernelVfsHandle, KernelVfsObject, RemoteVfsHandle, RemoteVfsHandleKind,
+    TransferredHandleEntry, VfsDirectoryEntry, VfsDirectoryEntryKind, VfsDirectoryHandle,
+    FD_CLOEXEC, FIRST_DYNAMIC_FD, MAX_DYNAMIC_FD,
 };
 
 pub fn service_deferred_shared_region_reclaims(max_pages: usize) -> usize {
@@ -122,8 +123,13 @@ pub use crate::user::pipe::{
     PipeCapacityError, PipeError, PipeHandle, PipeReadError, PipeProgress, PipeRole, PIPE_BUF,
     PIPE_MAX_CAPACITY,
 };
+pub use crate::multitask::any_visible_process;
 pub use crate::user::process_state::{
-    LinuxCapabilities, ProcessSecurityContext, SharedFutexBackingKey, UserProcessState,
+    LinuxCapabilities, LinuxPosixPolicy, ProcessSecurityContext, SharedFutexBackingKey,
+    UserProcessState, LINUX_DEFAULT_UMASK, LINUX_RLIMIT_COUNT,
+};
+pub use crate::user::vma_map::{
+    UserVma, UserVmaKind, UserVmaMap, MAX_USER_VMA_RECORDS, USER_VMA_SPLIT_HEADROOM,
 };
 pub use crate::user::socket::{PassedHandle, SocketCredentials};
 pub use crate::user::unix_socket::{

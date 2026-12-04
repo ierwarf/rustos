@@ -8,6 +8,9 @@
 
 ```sh
 cargo xtask bench --suite core_syscalls --rustos-vcpus 1
+cargo xtask bench --suite core_chrome --rustos-vcpus 1
+cargo xtask bench --suite core_abi --rustos-vcpus 1
+cargo xtask bench --suite core_seek --rustos-vcpus 1
 cargo xtask bench --suite core_memory --rustos-vcpus 1
 cargo xtask bench --suite core_lifecycle --rustos-vcpus 1
 cargo xtask bench --suite core_data --rustos-vcpus 1
@@ -45,11 +48,70 @@ DVM rootfs나 서비스를 수정하지 않으며 새 도구를 설치하지 않
 비율만으로 개선을 주장하지 않고, 변경별 토글·재빌드·동시간대 ABAB가 별도로
 필요하다. Linux 부팅/GUI의 동등 워크로드는 아직 이 수집기의 범위가 아니다.
 
+## 전체 Linux ABI 커버리지
+
+`core_abi`는 앱 소유 FD·메모리·프로세스의 대표 시나리오만 호출한다. raw syscall을
+직접 재므로 libc fallback/vDSO는 포함하지 않는다. 파일/시그널/스케줄러 조회,
+준비된 pipe/epoll, memfd I/O, 새 FD 생성 등은 설정·정리와 검증을 타이밍 밖에 둔다.
+추가 시나리오는 전용 `/tmp` 디렉터리의 파일 생성·이름 변경·삭제·타임스탬프,
+memfd 조작, 연결된 AF_UNIX 메시지와 nonblocking abstract UNIX 연결, 신호 0의
+자기 프로세스 검사 및 같은 affinity/priority/robust-list 값의 재설정을 포함한다.
+memfd의 `fsync`/`fdatasync`는 실제 디스크 durability 측정이 아니다.
+`abi_close`는 별도 실행파일 FD를 미리 열고 최종 참조의 raw `close`만 잰다.
+타이밍 밖에서 `F_GETFD`가 `EBADF`인지 검증한다. `file_open_close`와 달리
+경로 조회나 OPEN의 비용을 포함하지 않는다.
+동일한 2,000 warmup + 2,000 samples를 요구한다. 이 묶음만 이름별 `abi-errno-N`,
+`abi-fixture`, `abi-semantics` 결과를 허용하며, 완전성은 정확히 한 결과가 있다는
+뜻이지 모든 시나리오가 성공했다는 뜻이 아니다. 실패한 연산은 p50/p99를 내지 않는다.
+
+`tools/bench/syscall-coverage.py --table <Linux 소스의 arch/x86/entry/syscalls/syscall_64.tbl>
+--runs <suite 실행 로그 디렉터리> [--chrome-trace <strace>]`로 64/common 번호 전체를
+측정·전용 시나리오 필요·의도적으로 제외·legacy로 나눠 렌더링한다. 각 디렉터리는
+`<suite>.linux.log`, `<suite>.rustos.log`에서 원래 xtask 아카이브를 참조한다. 같은
+호스트 boot, 소스, ELF 및 vCPU 묶음만 같이 표시한다. 일반 묶음에서 실패한 일부
+행은 진단용이며 Linux 비교 통과나 최적화 완료를 뜻하지 않는다. 호스트/장치 상태를
+바꾸는 호출을 임의 인자로 일괄 실행하지 않는다. 커널 기능 지원 판단이나 실제 Chrome
+시작 시간을 이 표가 대체하지 않는다.
+
+### 부팅 이미지 INFO 캐시 A/B
+
+`vfsd`는 불변 부팅 이미지의 `INFO` 성공/확정 `ENOENT`만 최대 128개의 정확한
+경로 키로 캐시한다. broker 오류는 캐시하지 않는다. 일반 mount 메타데이터, 권한,
+파일 데이터와 open/close checkpoint·회계는 바꾸지 않는다. `core_chrome`의 경로
+`statx`/`access`와 `core_syscalls`의 `openat`을 검증한다. `RUSTOS_VFS_EARLY_INFO_UNCACHED=1`
+빌드는 비교용으로 INFO 캐시만 끈다. 설정·미설정을 번갈아 실행하고, 같은 부팅에서
+수집한 Linux 기준의 원시값은 별도로 보관한다.
+
+`RUSTOS_VFS_CONTROL_PROFILE=1`은 64회당 한 번 `vfsd` 요청 처리·rootd 왕복과
+rootd의 응답·감독 상태 게시 시간을 기록한다. 서로 다른 표본의 분위수를 차감하지
+않으며 Linux 비율/IPC 최대값 게이트에서 거부한다. `RUSTOS_ROOTD_EAGER_CHECKPOINT_WATCH=1`
+은 일반 rootd 체크포인트 처리의 이전 방식(요청마다 watch 게시)을 비교하기 위한
+빌드 옵션이다. 둘 다 미설정인 결과가 기본 빌드 결과다.
+
 ## 프로브 의미
 
 - `core_syscalls`: getuid, 8-byte memfd read/write, ELF openat/stat,
   pipe2 생성, 빈 epoll wait(0 timeout), waiter 없는 private futex wake.
   epoll/futex의 빈 상태를 실제 대기/깨우기 비용으로 인용하지 않는다.
+- `core_chrome`: [실제 Chrome 시작 추적](../ai/chrome-gap-fs-net.md#actual-host-trace-evidence)에서 고른 Linux ABI 마이크로벤치.
+  실행 파일 `statx` (경로 성공, 의도한 `ENOENT`, FD+`AT_EMPTY_PATH`), `access(F_OK)`,
+  일반 파일 `readlink`의 의도한 `EINVAL`, 실행 파일 FD `close`, raw `getpid/gettid`,
+  미리 readable인 level-triggered FD `epoll_wait(0)`, 연결된 AF_UNIX seqpacket의
+  64-byte `recvmsg(MSG_DONTWAIT)` / `sendto(MSG_NOSIGNAL)`. 메시지마다 payload와
+  잘림 여부를 검사한다. blocking wait, FD 전달, 브라우저 지연은 측정하지 않는다.
+  `core_syscalls`, `core_memory`, `core_scheduler`로 read/write, VM 조작, futex를 보완한다.
+- `core_seek`: 실행 파일의 `SEEK_SET` 0과 실제 4–8 KiB 위치 변경, `SEEK_CUR`
+  조회와 위치 변경, provider `SEEK_END`. 측정 전에 dup, pread/read, 잘못된
+  위치와 `O_PATH` 결과를 검증한다. `RUSTOS_VFS_REMOTE_SEEK=1`을 RustOS 빌드에
+  설정하면 같은 probe에서 로컬 위치 조작과 EOF 쿼리 최적화를 끄고 기존 경로를
+  비교한다. `RUSTOS_VFS_DURABLE_SEEK_END=1`은 EOF 쿼리 최적화만 끈다.
+  `seek_end_immutable`은 양쪽에 서명 이미지와 동일한 initd ELF를 두고
+  `RUSTOS_VFS_QUERY_IMMUTABLE_EOF=1`로 불변 EOF 경로만 비교한다.
+  `seek_end_mutable`은 별도 FD의 `pwrite` 확장과 `ftruncate` 축소를 번갈아 수행하고,
+  변경 뒤 실제 위치와 반환값을 검증한다. 파일 변경 자체는 계측 범위 밖이다.
+  `seek_directory_page`는 한 레코드가 들어가는 `getdents64`를 재고, 타이밍 밖에서
+  dup으로 위치 공유, 되감기 및 RustOS 복사 실패 뒤 위치 보존을 검사한다.
+  `RUSTOS_VFS_LEGACY_DIRECTORY_AND_TMPFS_CURSOR=1`로 이전 체크포인트 경로를 비교한다.
 - `core_memory`: 4 KiB mmap 예약, resident munmap, RW→R mprotect,
   익명 페이지 첫 쓰기 fault, **fork 밖에서 준비하고 child의 첫 store만 재는**
   `cow_first_write`. COW는 parent/child의 서로 다른 값과 child stamp를 검증한다.

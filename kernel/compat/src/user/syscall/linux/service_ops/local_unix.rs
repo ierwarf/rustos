@@ -213,13 +213,28 @@ fn encode_unix_addr<'a>(addr: &UnixAddress, out: &'a mut [u8; 2 + UNIX_MAX_PATH_
 }
 
 fn vfs_stat_socket_inode(path: &str, follow_symlinks: bool) -> Result<(u64, u64), i64> {
+    let remote_path = match super::super::kernel_vfs::lookup_meta(
+        super::super::kernel_vfs::AT_FDCWD,
+        path,
+        follow_symlinks,
+    ) {
+        super::super::kernel_vfs::MetaLookupOutcome::Local(res) => {
+            let (meta, _) = res?;
+            let dev = super::super::kernel_vfs::types::makedev(meta.dev_major, meta.dev_minor);
+            return Ok((dev, meta.ino));
+        }
+        super::super::kernel_vfs::MetaLookupOutcome::ProcDelegate { .. } => {
+            return Err(LINUX_EACCES);
+        }
+        super::super::kernel_vfs::MetaLookupOutcome::Remote { canonical } => canonical,
+    };
     let mut request = new_vfs_request(VFS_IPC_OP_NEWFSTATAT);
     request.flags = if follow_symlinks {
         0
     } else {
         linux_abi::AT_SYMLINK_NOFOLLOW as u32
     };
-    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, path)?;
+    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
     let response = call_pinned_remote_vfs_request(&request)?;
     ensure_vfs_status(&response)?;
     if response.payload_len as usize != LINUX_STAT_SIZE {
@@ -250,10 +265,19 @@ fn vfs_stat_socket_inode(path: &str, follow_symlinks: bool) -> Result<(u64, u64)
 /// permission on the socket file for the caller's effective identity; vfsd
 /// owns the permission policy, so ask it instead of deciding here.
 fn vfs_check_socket_write_access(path: &str) -> Result<(), i64> {
+    let remote_path = match super::super::kernel_vfs::access(
+        super::super::kernel_vfs::AT_FDCWD,
+        path,
+        super::super::kernel_vfs::types::W_OK,
+        true,
+    ) {
+        super::super::kernel_vfs::UnitPathOutcome::Local(res) => return res,
+        super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+    };
     let mut request = new_vfs_request(VFS_IPC_OP_ACCESS);
     request.flags = linux_abi::AT_EACCESS as u32;
     request.arg0 = 0o2;
-    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, path)?;
+    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
     let response = call_pinned_remote_vfs_request(&request)?;
     ensure_vfs_status(&response)
 }
@@ -262,10 +286,27 @@ fn vfs_create_socket_node(path: &str) -> Result<(u64, u64), i64> {
     // The socket file's permission bits are `0777 & ~umask`, as for any other
     // node `bind(2)` creates; the umask is syscalld policy.
     let mode = 0o777 & !u64::from(super::super::syscalld_ops::query_umask()?);
+    let remote_path = match super::super::kernel_vfs::mknodat(
+        super::super::kernel_vfs::AT_FDCWD,
+        path,
+        (VFS_MKNOD_S_IFSOCK | mode) as u32,
+    ) {
+        super::super::kernel_vfs::UnitPathOutcome::Local(Ok(())) => {
+            return vfs_stat_socket_inode(path, false);
+        }
+        super::super::kernel_vfs::UnitPathOutcome::Local(Err(errno)) => {
+            return Err(if errno == LINUX_EEXIST {
+                LINUX_EADDRINUSE
+            } else {
+                errno
+            });
+        }
+        super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+    };
     let mut request = new_vfs_request(VFS_IPC_OP_MKNOD);
     request.arg0 = VFS_MKNOD_S_IFSOCK | mode;
     request.arg1 = 0;
-    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, path)?;
+    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
     let response = call_pinned_remote_vfs_request(&request)?;
     if let Err(errno) = ensure_vfs_status(&response) {
         return Err(if errno == LINUX_EEXIST {
@@ -284,9 +325,17 @@ fn vfs_create_socket_node(path: &str) -> Result<(u64, u64), i64> {
 }
 
 fn vfs_unlink_socket_node(path: &str) {
+    let remote_path = match super::super::kernel_vfs::unlinkat(
+        super::super::kernel_vfs::AT_FDCWD,
+        path,
+        false,
+    ) {
+        super::super::kernel_vfs::UnitPathOutcome::Local(_) => return,
+        super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+    };
     let mut request = new_vfs_request(VFS_IPC_OP_UNLINKAT);
     request.arg0 = 0;
-    if populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, path).is_ok() {
+    if populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path).is_ok() {
         let _ = call_pinned_remote_vfs_request(&request);
     }
 }

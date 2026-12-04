@@ -109,7 +109,9 @@ pub use self::current::{
     with_process_state_by_pid,
     with_process_state_by_pid_mut, with_process_state_for_teardown_mut, with_process_state_by_generation_mut, ExecRefusal, PagerChargeSnapshot,
 };
-pub use self::process_table::{for_each_visible_process_state_mut, live_process_count};
+pub use self::process_table::{
+    any_visible_process, for_each_visible_process_state_mut, live_process_count,
+};
 pub use self::pager_fault::{
     cancel_pager_fault, claim_pager_fault_reply_from_pager, consume_pager_fault_reply,
     mark_pager_fault_blocked, pager_fault_snapshot, register_pager_fault_waiter,

@@ -116,159 +116,176 @@ pub(super) fn complete_syscall_with_signals(
     (result, false)
 }
 
+enum LocalSignalDisposition {
+    None,
+    Terminate {
+        signal: u64,
+        selected_sigchld_events: u32,
+    },
+    Stop {
+        signal: u64,
+        selected_sigchld_events: u32,
+    },
+    Handler {
+        signal: u64,
+        selected_sigchld_events: u32,
+        saved_mask: u64,
+        action: LinuxSigActionWire,
+    },
+}
+
+fn default_ignore_signal(signal: u64) -> bool {
+    matches!(signal, 17 | 18 | 23 | 28)
+}
+
+fn select_and_consume_ignored_local_signal(saved_mask_override: Option<u64>) -> LocalSignalDisposition {
+    multitask::with_current_user_process_and_linux_thread_state_mut(
+        |_, _, _, process_state, linux_thread_state| {
+            for _ in 0..=linux_abi::MAX_SIGNAL_NUMBER {
+                let Some(state) = linux_thread_state.as_mut() else {
+                    return LocalSignalDisposition::None;
+                };
+                let deliverable = state.pending_signals & !state.signal_mask;
+                if deliverable == 0 {
+                    return LocalSignalDisposition::None;
+                }
+                let signal = deliverable.trailing_zeros() as u64 + 1;
+                if signal > linux_abi::MAX_SIGNAL_NUMBER as u64 {
+                    return LocalSignalDisposition::None;
+                }
+                let selected_sigchld_events = if signal == linux_abi::SIGCHLD {
+                    state.pending_sigchld_events
+                } else {
+                    0
+                };
+                let action = process_state
+                    .linux_signal_action(signal)
+                    .unwrap_or_default();
+                let is_uncatchable =
+                    signal == linux_abi::SIGKILL || signal == linux_abi::SIGSTOP;
+                let ignored = !is_uncatchable
+                    && ((signal == linux_abi::SIGCHLD
+                        && rustos_user_abi::syscall::procd_sigchld_is_suppressed(
+                            selected_sigchld_events,
+                            action.flags,
+                        ))
+                        || action.handler == linux_abi::SIG_IGN
+                        || (action.handler == 0 && default_ignore_signal(signal)));
+                if ignored {
+                    if let Some(bit) = crate::user::sysops::linux::linux_signal_bit(signal) {
+                        if signal == linux_abi::SIGCHLD && selected_sigchld_events != 0 {
+                            state.pending_sigchld_events &= !selected_sigchld_events;
+                            if state.pending_sigchld_events == 0 {
+                                state.pending_signals &= !bit;
+                            }
+                        } else {
+                            state.pending_signals &= !bit;
+                        }
+                    }
+                    continue;
+                }
+                if !is_uncatchable && action.handler != 0 && action.restorer != 0 {
+                    return LocalSignalDisposition::Handler {
+                        signal,
+                        selected_sigchld_events,
+                        saved_mask: saved_mask_override.unwrap_or(state.signal_mask),
+                        action: LinuxSigActionWire {
+                            handler: action.handler,
+                            flags: action.flags,
+                            restorer: action.restorer,
+                            mask: action.mask,
+                        },
+                    };
+                }
+                if default_stop_signal(signal) {
+                    return LocalSignalDisposition::Stop {
+                        signal,
+                        selected_sigchld_events,
+                    };
+                }
+                return LocalSignalDisposition::Terminate {
+                    signal,
+                    selected_sigchld_events,
+                };
+            }
+            LocalSignalDisposition::None
+        },
+    )
+    .unwrap_or(LocalSignalDisposition::None)
+}
+
 pub(super) fn deliver_pending_signals_if_needed_with_saved_mask(
     frame: &mut SyscallFrame,
     saved_mask_override: Option<u64>,
 ) -> bool {
     // Every syscall return reaches here and almost none of them have a signal
     // to deliver. The hint answers the common case without the scheduler lock;
-    // only a raised hint pays for the authoritative snapshot.
+    // only a raised hint checks thread state in ring0.
     if !multitask::current_thread_may_have_pending_signals() {
         return false;
     }
-    let Some(thread_state) = multitask::current_linux_thread_state() else {
-        return false;
-    };
-    // A masked pending signal cannot pass the commit revalidation below.
-    // Keep it pending and do not round-trip to procd on every syscall return.
-    if thread_state.pending_signals & !thread_state.signal_mask == 0 {
-        return false;
-    }
-    let mut request = new_procd_request(PROCD_OP_SELECT_SIGNAL);
-    request.arg0 = thread_state.pending_signals;
-    request.arg1 = u64::from(thread_state.pending_sigchld_events);
-    let Ok(response) = call_procd(&request) else {
-        return false;
-    };
-    if response.version != rustos_user_abi::syscall::PROCD_IPC_ABI_VERSION || response.status != 0 {
-        return false;
-    }
-    let signal = response.signal as u64;
-    let commit_thread_state = if response.action != PROCD_SELECT_SIGNAL_NONE {
-        // procd owns disposition policy, but ring0 still owns the pending-bit
-        // substrate. Revalidate its answer against the exact snapshot used by
-        // this delivery attempt so a stale or malformed reply cannot clear,
-        // terminate, or redirect execution for a non-pending/masked signal.
-        let Some(current_thread_state) = multitask::current_linux_thread_state() else {
-            return false;
-        };
-        if !signal_selection_is_current(
-            current_thread_state.pending_signals,
-            current_thread_state.signal_mask,
-            current_thread_state.pending_sigchld_events,
+    match select_and_consume_ignored_local_signal(saved_mask_override) {
+        LocalSignalDisposition::None => false,
+        LocalSignalDisposition::Terminate {
             signal,
-            response.action,
-            response.reserved0,
-        ) {
-            return false;
-        }
-        Some(current_thread_state)
-    } else {
-        None
-    };
-    match response.action {
-        PROCD_SELECT_SIGNAL_NONE => {}
-        PROCD_SELECT_SIGNAL_IGNORE => {
-            clear_current_pending_signal(signal, response.reserved0);
-        }
-        PROCD_SELECT_SIGNAL_TERMINATE => {
-            clear_current_pending_signal(signal, response.reserved0);
+            selected_sigchld_events,
+        } => {
+            clear_current_pending_signal(signal, selected_sigchld_events);
             if let Some(process_id) = multitask::current_user_process_id() {
                 let wait_status = signal as i32;
                 super::record_linux_process_termination(process_id, wait_status);
             }
             multitask::exit_current_user_process();
         }
-        PROCD_SELECT_SIGNAL_STOP => {
-            // A competing original census/creation/exec owner has not performed
-            // any stop effects. Keep the exact pending cause for a later entry;
-            // consuming first would lose STOP under cold-owner contention.
+        LocalSignalDisposition::Stop {
+            signal,
+            selected_sigchld_events,
+        } => {
             let Some(changed) = multitask::stop_current_linux_process(signal) else {
                 return false;
             };
-            clear_current_pending_signal(signal, response.reserved0);
+            clear_current_pending_signal(signal, selected_sigchld_events);
             if changed {
                 // The current task remains stopped until SIGCONT or SIGKILL
                 // clears the process-wide job-control state. The scheduler
                 // preserves its pre-stop ready/block state across this yield.
                 multitask::yield_now();
             }
+            false
         }
-        PROCD_SELECT_SIGNAL_HANDLER => {
-            if response.payload_len as usize != LINUX_SIGACTION_SIZE {
-                return false;
-            }
-            let action =
-                read_unaligned::<LinuxSigActionWire>(&response.payload[..LINUX_SIGACTION_SIZE]);
+        LocalSignalDisposition::Handler {
+            signal,
+            selected_sigchld_events,
+            saved_mask,
+            action,
+        } => {
             if !valid_user_signal_target(action.handler)
                 || !valid_user_signal_target(action.restorer)
             {
                 return false;
             }
-            let Some(commit_thread_state) = commit_thread_state else {
-                return false;
-            };
-            let saved_mask = saved_mask_override.unwrap_or(commit_thread_state.signal_mask);
-            if install_rt_signal_frame(frame, signal, saved_mask, action)
-                .is_ok()
-            {
-                clear_current_pending_signal(signal, response.reserved0);
+            if install_rt_signal_frame(frame, signal, saved_mask, action).is_ok() {
+                clear_current_pending_signal(signal, selected_sigchld_events);
                 return true;
             }
+            false
         }
-        _ => {}
     }
-    false
 }
 // RING3-MIGRATION-REFERENCE END: procd-owned signal-frame substrate exception.
 
 /// Whether a blocking syscall must stop waiting with `EINTR`: some unmasked
 /// pending signal would actually be delivered. A pending signal whose
 /// disposition is ignore (SIGCHLD by default, an ignored SIGPIPE) is consumed
-/// here, as Linux never queues it, instead of interrupting the wait. procd
-/// owns the disposition; an unreachable or malformed answer is treated as an
-/// interruption so a signal is never silently starved.
+/// here, as Linux never queues it, instead of interrupting the wait.
 pub(super) fn current_wait_interrupted() -> bool {
-    for _ in 0..8 {
-        let Some(state) = multitask::current_linux_thread_state() else {
-            return false;
-        };
-        if state.pending_signals & !state.signal_mask == 0 {
-            return false;
-        }
-        let mut request = new_procd_request(PROCD_OP_SELECT_SIGNAL);
-        request.arg0 = state.pending_signals;
-        request.arg1 = u64::from(state.pending_sigchld_events);
-        let Ok(response) = call_procd(&request) else {
-            return true;
-        };
-        if response.version != rustos_user_abi::syscall::PROCD_IPC_ABI_VERSION
-            || response.status != 0
-        {
-            return true;
-        }
-        match response.action {
-            PROCD_SELECT_SIGNAL_NONE => return false,
-            PROCD_SELECT_SIGNAL_IGNORE => {
-                let signal = response.signal as u64;
-                let Some(current) = multitask::current_linux_thread_state() else {
-                    return false;
-                };
-                if signal_selection_is_current(
-                    current.pending_signals,
-                    current.signal_mask,
-                    current.pending_sigchld_events,
-                    signal,
-                    response.action,
-                    response.reserved0,
-                ) {
-                    clear_current_pending_signal(signal, response.reserved0);
-                }
-            }
-            _ => return true,
-        }
+    if !multitask::current_thread_may_have_pending_signals() {
+        return false;
     }
-    true
+    !matches!(
+        select_and_consume_ignored_local_signal(None),
+        LocalSignalDisposition::None
+    )
 }
 
 pub(super) fn syscall_linux_rt_sigreturn(frame: &mut SyscallFrame) -> u64 {
@@ -321,6 +338,7 @@ fn sanitize_signal_mask(mask: u64) -> u64 {
     mask & !unblockable
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn signal_selection_is_current(
     pending: u64,
     mask: u64,

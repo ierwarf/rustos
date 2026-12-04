@@ -173,6 +173,7 @@ impl VfsState {
     }
 
     fn vfs_openat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        let mut profile = control_profile::Span::new(control_profile::Kind::Open, request.pid);
         let Some(path) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -198,6 +199,7 @@ impl VfsState {
                     return;
                 }
             };
+        profile.mark();
         let path = resolved_path.as_str();
         // Kernel-fact `/proc/<pid>` nodes have no vfsd-side description: the
         // kernel builds a snapshot for the caller and holds it locally.
@@ -219,10 +221,24 @@ impl VfsState {
             None
         };
         match self.open_remote_checkpointed(request, path, request.arg0) {
-            Ok((id, handle)) => {
+            Ok((id, handle, immutable_boot_len)) => {
                 response.remote_id = id;
                 response.handle_kind = handle_kind_u16(handle.kind);
-                response.aux = device_access_for_path(handle.path.as_str());
+                // Node-backed descriptions require a live volume/node check.
+                // For the other regular files SET/CUR uses no provider data.
+                response.aux = if handle.kind == RemoteKind::Directory && request.arg0 & linux_abi::O_PATH == 0 {
+                    rustos_user_abi::syscall::VFS_OPEN_AUX_POSITIONED_DIR
+                } else if Self::kernel_file_cursor_eligible(&handle) {
+                    if handle.node != 0 {
+                        rustos_user_abi::syscall::VFS_OPEN_AUX_PINNED_FILE_SEEK
+                    } else if immutable_boot_len == Some(handle.len) {
+                        rustos_user_abi::syscall::VFS_OPEN_AUX_IMMUTABLE_SEEK
+                    } else {
+                        rustos_user_abi::syscall::VFS_OPEN_AUX_KERNEL_SEEK
+                    }
+                } else {
+                    device_access_for_path(handle.path.as_str())
+                };
                 write_vfs_payload_bytes(response, handle.path.as_bytes());
                 // After the payload write: it sets `value` to the payload
                 // length, which used to leave every open description's length
@@ -251,6 +267,7 @@ impl VfsState {
     }
 
     fn vfs_close(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        let mut profile = control_profile::Span::new(control_profile::Kind::Close, request.pid);
         let key = checkpoint_handle_key(request.remote_id);
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             let Some(record) = self.checkpoint_records.get(&key).copied() else {
@@ -292,6 +309,7 @@ impl VfsState {
                 return;
             }
         };
+        profile.mark();
         let combined = match (tombstone, self.prepare_close_refund(request.remote_id)) {
             (Some(prepared), Ok(Some(release_frame))) => {
                 match call_rootd_checkpoint_mutate_and_release(&prepared, release_frame) {
@@ -541,13 +559,33 @@ impl VfsState {
         ))
     }
 
+    fn kernel_file_cursor_eligible(handle: &RemoteHandle) -> bool {
+        handle.kind == RemoteKind::File && handle.status_flags & linux_abi::O_PATH == 0
+            && (handle.node == 0 || lock_vfs_storage().mounts.by_id(handle.mount_id)
+                .is_some_and(|mount| mount.storage_epoch == 0 && mount.volume.capabilities().posix_nodes()))
+        // Driver-volume replacement retains these memory mounts; the open
+        // description pins its inode (even after unlink) until the last close.
+    }
+
     fn vfs_lseek(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        let mut profile = control_profile::Span::new(control_profile::Kind::Seek, request.pid);
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
             return;
         };
         if handle.kind == RemoteKind::Inotify {
             response.status = ESPIPE;
+            return;
+        }
+        let query_end = request.flags & rustos_user_abi::syscall::VFS_LSEEK_FLAG_QUERY_END != 0;
+        let query_dir = request.flags & rustos_user_abi::syscall::VFS_LSEEK_FLAG_QUERY_DIR != 0;
+        let query = query_end || query_dir;
+        if query_end && !Self::kernel_file_cursor_eligible(&handle)
+            || query_end && request.arg1 != linux_abi::SEEK_END
+            || query_dir && (handle.kind != RemoteKind::Directory || handle.status_flags & linux_abi::O_PATH != 0)
+            || query && request.flags & rustos_user_abi::syscall::VFS_LSEEK_FLAG_SYNC_CURSOR == 0
+        {
+            response.status = EINVAL;
             return;
         }
         let base_cursor = match vfsd::cursor_sync::resolve_lseek_base_cursor(
@@ -561,7 +599,7 @@ impl VfsState {
                 return;
             }
         };
-        if self.checkpoint_operation_replayed(request, checkpoint_handle_key(request.remote_id)) {
+        if !query && self.checkpoint_operation_replayed(request, checkpoint_handle_key(request.remote_id)) {
             if handle.last_mutation != VFSD_OPEN_MUTATION_LSEEK
                 || handle.last_start != request.arg0
                 || handle.last_result != request.arg1
@@ -609,6 +647,13 @@ impl VfsState {
                 return;
             }
         };
+        profile.mark();
+        if query {
+            // Length remains vfsd-owned; no service position is committed
+            // for this query. Compat applies the result to its live cursor.
+            response.value = next;
+            return;
+        }
         let mut candidate = handle;
         candidate.cursor = next;
         candidate.last_mutation = VFSD_OPEN_MUTATION_LSEEK;
@@ -867,13 +912,21 @@ impl VfsState {
     }
 
     fn vfs_getdents64(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        let mut profile = control_profile::Span::new(control_profile::Kind::Getdents, request.pid);
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
             return;
         };
         let requested = request.arg1.min(response.payload.len() as u64) as usize;
-        let replayed =
-            self.checkpoint_operation_replayed(request, checkpoint_handle_key(request.remote_id));
+        let positioned = request.flags & rustos_user_abi::syscall::VFS_GETDENTS_FLAG_POSITIONED != 0;
+        if positioned && (handle.kind != RemoteKind::Directory
+            || handle.status_flags & linux_abi::O_PATH != 0 || request.arg0 > i64::MAX as u64)
+        {
+            response.status = EINVAL;
+            return;
+        }
+        let replayed = !positioned
+            && self.checkpoint_operation_replayed(request, checkpoint_handle_key(request.remote_id));
         if cursor_mutation_prepared(&handle) && !replayed {
             response.status = EBUSY;
             return;
@@ -887,6 +940,8 @@ impl VfsState {
                 return;
             }
             handle.last_start
+        } else if positioned {
+            request.arg0
         } else {
             handle.cursor
         };
@@ -905,6 +960,13 @@ impl VfsState {
                 return;
             }
         };
+        profile.mark();
+        if positioned {
+            response.aux = end;
+            response.payload_len = written as u32;
+            response.value = written as u64;
+            return;
+        }
         let bytes = &response.payload[..written];
         if replayed {
             if !vfsd::directory::replay_matches(handle.last_result, handle.cursor, requested, end, bytes) {

@@ -186,6 +186,58 @@ fn allocate_nonwrapping_identity(counter: &AtomicU64) -> Option<u64> {
         .ok()
 }
 
+pub trait KernelVfsObject: core::fmt::Debug + Send + Sync {
+    fn token_id(&self) -> u64;
+    fn kind(&self) -> RemoteVfsHandleKind;
+    fn path(&self) -> &str;
+    fn mount_id(&self) -> u64;
+    fn node_id(&self) -> u64;
+    fn is_read_only(&self) -> bool;
+    fn len(&self) -> u64;
+    fn as_any(&self) -> &dyn core::any::Any;
+}
+
+#[derive(Debug, Clone)]
+pub struct KernelVfsHandle(pub Arc<dyn KernelVfsObject>);
+
+impl KernelVfsHandle {
+    pub fn new(object: Arc<dyn KernelVfsObject>) -> Self {
+        Self(object)
+    }
+
+    pub fn token_id(&self) -> u64 {
+        self.0.token_id()
+    }
+
+    pub fn kind(&self) -> RemoteVfsHandleKind {
+        self.0.kind()
+    }
+
+    pub fn path(&self) -> &str {
+        self.0.path()
+    }
+
+    pub fn mount_id(&self) -> u64 {
+        self.0.mount_id()
+    }
+
+    pub fn node_id(&self) -> u64 {
+        self.0.node_id()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.0.is_read_only()
+    }
+
+    pub fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    pub fn as_any(&self) -> &dyn core::any::Any {
+        self.0.as_any()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum KernelHandle {
     /// An identity, not ambient authority: install with explicit Job rights.
@@ -199,6 +251,7 @@ pub enum KernelHandle {
     Memfd(MemfdHandle),
     Pipe(PipeHandle),
     RemoteVfs(RemoteVfsHandle),
+    KernelVfs(KernelVfsHandle),
     UnixSocket(UnixSocketHandle),
     VfsDirectory(VfsDirectoryHandle),
     DisplaySurface(DisplaySurfaceHandle),
@@ -266,6 +319,16 @@ impl RemoteVfsOpenDescription {
         next
     }
 
+    /// Change only the live offset under the existing compat cursor gate.
+    /// A checkpoint/epoch is never advanced by a local observation or seek.
+    pub fn update_live_cursor<E>(&self, update: impl FnOnce(u64) -> Result<u64, E>) -> Result<u64, E> {
+        let mut state = self.cursor_state.lock();
+        let next = update(state.cursor)?;
+        assert!(next <= i64::MAX as u64, "invalid regular-file cursor");
+        state.cursor = next;
+        Ok(next)
+    }
+
     pub fn set_synced_cursor(&self, cursor: u64, durable_epoch: u64) {
         let bounded = cursor.min(i64::MAX as u64);
         let mut state = self.cursor_state.lock();
@@ -298,6 +361,8 @@ pub struct RemoteVfsHandle {
     len: u64,
     device_access: u16,
     library: LibraryBinding,
+    local_seek_epoch: u64,
+    immutable_seek_len: bool,
     description: Arc<RemoteVfsOpenDescription>,
 }
 
@@ -310,6 +375,8 @@ impl PartialEq for RemoteVfsHandle {
             && self.len == other.len
             && self.device_access == other.device_access
             && self.library == other.library
+            && self.local_seek_epoch == other.local_seek_epoch
+            && self.immutable_seek_len == other.immutable_seek_len
             && Arc::ptr_eq(&self.description, &other.description)
     }
 }
@@ -358,6 +425,8 @@ impl RemoteVfsHandle {
             len,
             device_access,
             library: LibraryBinding::Unknown,
+            local_seek_epoch: 0,
+            immutable_seek_len: false,
             description: Arc::new(RemoteVfsOpenDescription::new(0)),
         })
     }
@@ -373,6 +442,38 @@ impl RemoteVfsHandle {
         let handle = Self::new(remote_id, kind, path, len, device_access)?;
         handle.description.mark_settled(0, durable_epoch);
         Some(handle)
+    }
+
+    /// Install the provider's explicit seek grant before the handle is
+    /// published. Dup/fork/transfer preserve it, not a later provider epoch.
+    pub fn with_local_seek_epoch(mut self, epoch: u64) -> Self {
+        assert_eq!(self.kind, RemoteVfsHandleKind::File);
+        self.local_seek_epoch = epoch;
+        self
+    }
+
+    pub fn with_positioned_directory(mut self, epoch: u64) -> Self {
+        assert_eq!(self.kind, RemoteVfsHandleKind::Directory);
+        self.local_seek_epoch = epoch;
+        self
+    }
+
+    pub fn uses_positioned_directory(&self) -> bool {
+        self.kind == RemoteVfsHandleKind::Directory && self.local_seek_epoch != 0
+    }
+
+    pub fn with_immutable_seek_len(mut self, epoch: u64) -> Self {
+        self = self.with_local_seek_epoch(epoch);
+        self.immutable_seek_len = true;
+        self
+    }
+
+    pub fn allows_local_seek(&self, live_epoch: Option<u64>) -> bool {
+        self.local_seek_epoch != 0 && live_epoch == Some(self.local_seek_epoch)
+    }
+
+    pub fn immutable_seek_len(&self, live_epoch: Option<u64>) -> Option<u64> {
+        (self.immutable_seek_len && self.allows_local_seek(live_epoch)).then_some(self.len)
     }
 
     pub fn description(&self) -> &Arc<RemoteVfsOpenDescription> {
@@ -517,6 +618,10 @@ impl KernelHandle {
                 HandleToken::from_nonreusable_open_description(HandleOwner::Io, remote.token_id())
                     .expect("remote VFS open-description token is nonzero and nonreusable")
             }
+            Self::KernelVfs(kv) => {
+                HandleToken::from_nonreusable_open_description(HandleOwner::Compat, kv.token_id())
+                    .unwrap_or_else(|| HandleToken::new(HandleOwner::Compat, kv.token_id()))
+            }
             Self::UnixSocket(socket) => HandleToken::from_nonreusable_open_description(
                 HandleOwner::Ps,
                 socket.token_id(),
@@ -607,6 +712,28 @@ impl KernelHandle {
                     HandleRights::File(FileHandleRights::READ.union(FileHandleRights::TRANSFER))
                 }
             },
+            Self::KernelVfs(kv) => match kv.kind() {
+                RemoteVfsHandleKind::File => {
+                    HandleRights::File(file_rights_from_status_flags(status_flags))
+                }
+                RemoteVfsHandleKind::Directory if status_flags & linux_abi::O_PATH != 0 => {
+                    HandleRights::File(FileHandleRights::TRANSFER)
+                }
+                RemoteVfsHandleKind::Directory => {
+                    HandleRights::File(FileHandleRights::READ.union(FileHandleRights::TRANSFER))
+                }
+                RemoteVfsHandleKind::Device if status_flags & linux_abi::O_PATH != 0 => {
+                    HandleRights::File(FileHandleRights::TRANSFER)
+                }
+                RemoteVfsHandleKind::Device => HandleRights::File(
+                    FileHandleRights::READ
+                        .union(FileHandleRights::WRITE)
+                        .union(FileHandleRights::TRANSFER),
+                ),
+                RemoteVfsHandleKind::Inotify => {
+                    HandleRights::File(FileHandleRights::READ.union(FileHandleRights::TRANSFER))
+                }
+            },
             Self::UnixSocket(_) => HandleRights::Socket(
                 SocketHandleRights::SEND
                     .union(SocketHandleRights::RECV)
@@ -647,6 +774,7 @@ impl KernelHandle {
                 | Self::VfsDirectory(_)
                 | Self::Device(_)
                 | Self::RemoteVfs(_)
+                | Self::KernelVfs(_)
                 | Self::DeviceBuffer(_)
         ) && rights.allows_transfer()
     }

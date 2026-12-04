@@ -1,3 +1,4 @@
+use super::checkpoint_slots::Slots;
 use super::session_accounting::SessionLedger;
 use super::provider_billing::ProviderBilling;
 use super::service_health::HealthBook;
@@ -29,9 +30,9 @@ struct StoredRecord {
 /// It authenticates the namespace in the caller and enforces only generic
 /// crash-consistency rules; record contents remain owned by the service.
 pub(crate) struct ServiceCheckpointStore {
-    records: Vec<StoredRecord>,
-    /// Index from `(service_id, key_hi, key_lo)` to index in `records`.
-    /// Maintained on insert and remapped in place on compaction.
+    records: Slots<StoredRecord>,
+    /// Index from `(service_id, key_hi, key_lo)` to a stable live slot.
+    /// An unrelated compaction does not invalidate any slot.
     key_index: BTreeMap<(u64, u64, u64), usize>,
     /// `(service, parent, child)` edges, indexed independently of the scan
     /// order. A leaf tombstone needs only a single empty range lookup.
@@ -81,7 +82,7 @@ impl ServiceCheckpointStore {
         // thousands of wire records from rootd's finite bootstrap heap.
         // Allocate incrementally on successful admission instead.
         Self {
-            records: Vec::new(),
+            records: Slots::new(),
             key_index: BTreeMap::new(),
             child_index: BTreeSet::new(),
             service_counts: BTreeMap::new(),
@@ -93,6 +94,36 @@ impl ServiceCheckpointStore {
             activation: super::activation_owner::ActivationOwner::new(),
             personality: super::personality_policy::PersonalityPolicy::new(),
         }
+    }
+
+    /// Insertion/compaction preserve parent-before-child order. A snapshot
+    /// transfers exact current revisions rather than replaying old mutations.
+    pub(crate) fn snapshot_rows(&self) -> impl ExactSizeIterator<Item = (u64, ServiceCheckpointRecordWire)> + '_ {
+        self.records.iter().map(|record| (record.service_id, record.wire))
+    }
+
+    pub(crate) fn restore_snapshot_row(&mut self, service_id: u64, wire: ServiceCheckpointRecordWire) -> Result<(), i32> {
+        validate_wire(&wire)?;
+        if service_id == 0 || self.find_key(service_id, wire.key_hi, wire.key_lo).is_some() {
+            return Err(EPROTO);
+        }
+        if self.records.len() >= SERVICE_CHECKPOINT_MAX_RECORDS
+            || self.service_counts.get(&service_id).copied().unwrap_or(0) >= MAX_RECORDS_PER_SERVICE
+        {
+            return Err(ENOSPC);
+        }
+        if (wire.parent_hi, wire.parent_lo) != (0, 0) {
+            let parent = self.find_key(service_id, wire.parent_hi, wire.parent_lo).ok_or(ESTALE)?;
+            if self.records[parent].wire.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE != 0
+                && wire.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0
+            {
+                return Err(EPROTO);
+            }
+        }
+        self.apply_plan(service_id, wire, MutatePlan {
+            existing_index: None, descendants: Vec::new(), duplicate: false,
+        })?;
+        Ok(())
     }
 
     /// Evaluate one checkpoint mutation without publishing it.
@@ -108,7 +139,7 @@ impl ServiceCheckpointStore {
     ) -> Result<MutatePlan, i32> {
         let plan = self.plan_mutate(service_id, record)?;
         if !plan.duplicate && plan.existing_index.is_none() {
-            self.records.try_reserve(1).map_err(|_| ENOMEM)?;
+            self.records.reserve_insert().map_err(|_| ENOMEM)?;
         }
         Ok(plan)
     }
@@ -211,9 +242,8 @@ impl ServiceCheckpointStore {
                 // A fallible vector reservation must precede any mutation,
                 // including dependent tombstones. Index insertion below uses
                 // BTreeMap's ordinary allocator-failure behavior.
-                self.records.try_reserve(1).map_err(|_| ENOMEM)?;
-                let new_index = self.records.len();
-                self.records.push(StoredRecord {
+                self.records.reserve_insert().map_err(|_| ENOMEM)?;
+                let new_index = self.records.insert_reserved(StoredRecord {
                     service_id,
                     wire: incoming,
                 });
@@ -375,36 +405,21 @@ impl ServiceCheckpointStore {
         let Some(remove) = remove else {
             return true;
         };
-        let key_index = &mut self.key_index;
-        let child_index = &mut self.child_index;
-        let old_len = self.records.len();
-        let mut cursor = 0;
-        let mut retained = 0;
-        let mut remove = remove.into_iter().peekable();
-        self.records.retain(|record| {
-            let keep = remove.peek() != Some(&cursor);
-            let key = (record.service_id, record.wire.key_hi, record.wire.key_lo);
-            if keep {
-                if retained != cursor {
-                    *key_index.get_mut(&key).expect("checkpoint index") = retained;
-                }
-                retained += 1;
-            } else {
-                remove.next();
-                key_index.remove(&key);
-                let parent = (record.wire.parent_hi, record.wire.parent_lo);
-                if parent != (0, 0) {
-                    child_index.remove(&(record.service_id, parent, (record.wire.key_hi, record.wire.key_lo)));
-                }
+        let removed = remove.len();
+        for index in remove {
+            let record = self.records.remove(index);
+            assert_eq!(record.service_id, service_id);
+            let key = (record.wire.key_hi, record.wire.key_lo);
+            assert_eq!(self.key_index.remove(&(service_id, key.0, key.1)), Some(index));
+            let parent = (record.wire.parent_hi, record.wire.parent_lo);
+            if parent != (0, 0) {
+                assert!(self.child_index.remove(&(service_id, parent, key)));
             }
-            cursor += 1;
-            keep
-        });
-        // The plan only selects this namespace. Stable retention preserves
-        // parent-before-child order; updating existing nodes avoids allocating
-        // a second index after the compaction has already been journaled.
+        }
+        // Only the exact planned subtree is unlinked. Relative replay order
+        // and all unrelated key indices survive, without allocation/remap.
         let count = self.service_counts.get_mut(&service_id).expect("checkpoint count");
-        *count -= old_len - retained;
+        *count -= removed;
         if *count == 0 {
             self.service_counts.remove(&service_id);
         }
@@ -435,7 +450,6 @@ impl ServiceCheckpointStore {
         }
         remove.try_reserve(1).map_err(|_| ENOMEM)?;
         remove.push(index);
-        remove.sort_unstable();
         Ok(Some(remove))
     }
 
@@ -445,8 +459,8 @@ impl ServiceCheckpointStore {
         self.key_index.get(&(service_id, key_hi, key_lo)).copied()
     }
 
-    /// Traverse just this subtree. Every key has one immutable parent and
-    /// parent indices precede child indices, so no visited map is needed.
+    /// Traverse just this subtree. Creation/restore admits only existing
+    /// parents and forbids reparenting, so numeric slot reuse is immaterial.
     fn collect_descendants(&self, service_id: u64, root: usize) -> Result<Vec<usize>, i32> {
         let mut descendants = Vec::new();
         let mut parent = root;
@@ -458,7 +472,10 @@ impl ServiceCheckpointStore {
             let last = (service_id, key, (u64::MAX, u64::MAX));
             for &(_, _, (hi, lo)) in self.child_index.range(first..=last) {
                 let child = self.find_key(service_id, hi, lo).ok_or(EPROTO)?;
-                if child <= parent {
+                let child_wire = &self.records[child].wire;
+                if child == parent || (child_wire.parent_hi, child_wire.parent_lo) != key
+                    || descendants.len() + 1 >= self.records.len()
+                {
                     return Err(EPROTO);
                 }
                 descendants.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -534,6 +551,58 @@ mod tests {
         assert_eq!(store.records.capacity(), 0);
         assert_eq!(store.mutate(3, record((1, 1), (0, 0), 1, 2)), Ok(false));
         assert!(store.records.capacity() < SERVICE_CHECKPOINT_MAX_RECORDS);
+    }
+
+    #[test]
+    fn compacted_slot_can_be_reused_by_a_child_of_a_higher_index() {
+        let mut store = ServiceCheckpointStore::new();
+        let retired = record((3, 1), (0, 0), 1, 10);
+        let parent = record((4, 1), (0, 0), 1, 11);
+        store.mutate(5, retired).unwrap();
+        store.mutate(5, parent).unwrap();
+        let first_slot = store.find_key(5, 3, 1).unwrap();
+        let mut tombstone = record((3, 1), (0, 0), 2, 12);
+        tombstone.flags = SERVICE_CHECKPOINT_FLAG_TOMBSTONE;
+        tombstone.value_len = 0;
+        tombstone.value.fill(0);
+        store.mutate(5, tombstone).unwrap();
+        store.compact(5, tombstone).unwrap();
+        let child = record((5, 1), (4, 1), 1, 13);
+        store.mutate(5, child).unwrap();
+        assert_eq!(store.find_key(5, 5, 1), Some(first_slot));
+        assert_eq!(store.scan(5, 0, 8).unwrap().0, [parent, child]);
+        let dead_parent = ServiceCheckpointRecordWire {
+            key_hi: 4, operation_lo: 14, ..tombstone
+        };
+        store.mutate(5, dead_parent).unwrap();
+        store.compact(5, dead_parent).unwrap();
+        assert_eq!(store.snapshot_rows().len(), 0);
+    }
+
+    #[test]
+    fn checkpoint_snapshot_restores_exact_revisions_and_tombstone_edges() {
+        let mut original = ServiceCheckpointStore::new();
+        let parent = record((1, 1), (0, 0), 1, 10);
+        let child = record((2, 2), (1, 1), 1, 11);
+        original.mutate(5, parent).unwrap();
+        original.mutate(5, child).unwrap();
+        original.mutate(5, record((2, 2), (1, 1), 2, 12)).unwrap();
+        let mut dead = record((1, 1), (0, 0), 2, 13);
+        dead.flags = SERVICE_CHECKPOINT_FLAG_TOMBSTONE;
+        dead.value_len = 0;
+        dead.value.fill(0);
+        original.mutate(5, dead).unwrap();
+        let mut recovered = ServiceCheckpointStore::new();
+        assert_eq!(recovered.restore_snapshot_row(5, child), Err(ESTALE));
+        for (id, wire) in original.snapshot_rows() {
+            recovered.restore_snapshot_row(id, wire).unwrap();
+        }
+        assert_eq!(original.scan(5, 0, 8), recovered.scan(5, 0, 8));
+        assert_eq!(recovered.restore_snapshot_row(5, parent), Err(EPROTO));
+        assert_eq!(recovered.restore_snapshot_row(5, record((3, 3), (1, 1), 1, 14)), Err(EPROTO));
+        assert_eq!(original.compact(5, dead), recovered.compact(5, dead));
+        assert_eq!(original.scan(5, 0, 8), recovered.scan(5, 0, 8));
+        assert_eq!(recovered.snapshot_rows().len(), 0);
     }
 
     #[test]

@@ -73,6 +73,21 @@ pub fn syscall_linux_vfs_fallocate(fd: u64, mode: u64, offset: u64, len: u64) ->
             }
             return Ok(());
         }
+        if let Some((kv, rights)) = current_kvfs_handle_with_rights(fd) {
+            if !rights.allows_write() {
+                return Err(LINUX_EBADF);
+            }
+            if kv.kind() != multitask::RemoteVfsHandleKind::File {
+                return Err(LINUX_ENODEV);
+            }
+            const FALLOC_FL_KEEP_SIZE: u64 = 1;
+            if mode & !FALLOC_FL_KEEP_SIZE != 0 {
+                return Err(LINUX_EOPNOTSUPP);
+            }
+            let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                .ok_or(LINUX_EBADF)?;
+            return desc.fallocate(offset, len, (mode & FALLOC_FL_KEEP_SIZE) != 0);
+        }
         let (remote, rights) = require_remote_vfs_with_rights(fd, LINUX_ENODEV)?;
         if !rights.allows_write() {
             return Err(LINUX_EBADF);
@@ -94,6 +109,17 @@ pub fn syscall_linux_vfs_fallocate(fd: u64, mode: u64, offset: u64, len: u64) ->
 
 pub fn syscall_linux_vfs_fchmod(fd: u64, mode: u64) -> u64 {
     linux_unit_result((|| {
+        if let Some((kv, rights)) = current_kvfs_handle_with_rights(fd) {
+            if !rights.allows_read() && !rights.allows_write() {
+                return Err(LINUX_EBADF);
+            }
+            let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                .ok_or(LINUX_EBADF)?;
+            return desc.chmod(
+                (mode & PERMISSION_BITS) as u32,
+                &super::super::kernel_vfs::types::VfsIdentity::current(),
+            );
+        }
         let (remote, rights) = require_remote_vfs_with_rights(fd, LINUX_EOPNOTSUPP)?;
         // `O_PATH` descriptors grant neither read nor write and cannot `fchmod`.
         if !rights.allows_read() && !rights.allows_write() {
@@ -125,6 +151,17 @@ pub fn syscall_linux_vfs_fchmodat(dirfd: u64, path_ptr: u64, mode: u64, flags: u
         let path = copy_current_user_path_allow_empty(path_ptr, VFS_IPC_PATH_CAPACITY)?;
         if path.is_empty() {
             return if empty_path_allowed {
+                if let Some((kv, rights)) = current_kvfs_handle_with_rights(dirfd) {
+                    if !rights.allows_read() && !rights.allows_write() {
+                        return Err(LINUX_EBADF);
+                    }
+                    let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                        .ok_or(LINUX_EBADF)?;
+                    return desc.chmod(
+                        (mode & PERMISSION_BITS) as u32,
+                        &super::super::kernel_vfs::types::VfsIdentity::current(),
+                    );
+                }
                 let (remote, rights) = require_remote_vfs_with_rights(dirfd, LINUX_EOPNOTSUPP)?;
                 if !rights.allows_read() && !rights.allows_write() {
                     return Err(LINUX_EBADF);
@@ -136,9 +173,18 @@ pub fn syscall_linux_vfs_fchmodat(dirfd: u64, path_ptr: u64, mode: u64, flags: u
                 Err(LINUX_ENOENT)
             };
         }
+        let remote_path = match super::super::kernel_vfs::chmod_path(
+            dirfd as i64,
+            &path,
+            (mode & PERMISSION_BITS) as u32,
+            true,
+        ) {
+            super::super::kernel_vfs::UnitPathOutcome::Local(res) => return res,
+            super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+        };
         let mut request = new_vfs_request(VFS_IPC_OP_CHMOD);
         request.arg0 = mode & PERMISSION_BITS;
-        populate_vfs_path_base(&mut request, dirfd, &path)?;
+        populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
         call_vfs_status(&request)
     })())
 }
@@ -149,6 +195,15 @@ pub fn syscall_linux_vfs_fchmodat(dirfd: u64, path_ptr: u64, mode: u64, flags: u
 
 pub fn syscall_linux_vfs_fchown(fd: u64, owner: u64, group: u64) -> u64 {
     linux_unit_result((|| {
+        if let Some((kv, rights)) = current_kvfs_handle_with_rights(fd) {
+            if !rights.allows_read() && !rights.allows_write() {
+                return Err(LINUX_EBADF);
+            }
+            let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                .ok_or(LINUX_EBADF)?;
+            let (uid, gid) = decode_linux_chown_ids(owner, group);
+            return desc.chown(uid, gid, &super::super::kernel_vfs::types::VfsIdentity::current());
+        }
         let (remote, rights) = require_remote_vfs_with_rights(fd, LINUX_EOPNOTSUPP)?;
         if !rights.allows_read() && !rights.allows_write() {
             return Err(LINUX_EBADF);
@@ -185,6 +240,15 @@ pub fn syscall_linux_vfs_fchownat(
         let path = copy_current_user_path_allow_empty(path_ptr, VFS_IPC_PATH_CAPACITY)?;
         if path.is_empty() {
             return if empty_path_allowed {
+                if let Some((kv, rights)) = current_kvfs_handle_with_rights(dirfd) {
+                    if !rights.allows_read() && !rights.allows_write() {
+                        return Err(LINUX_EBADF);
+                    }
+                    let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                        .ok_or(LINUX_EBADF)?;
+                    let (uid, gid) = decode_linux_chown_ids(owner, group);
+                    return desc.chown(uid, gid, &super::super::kernel_vfs::types::VfsIdentity::current());
+                }
                 let (remote, rights) = require_remote_vfs_with_rights(dirfd, LINUX_EOPNOTSUPP)?;
                 if !rights.allows_read() && !rights.allows_write() {
                     return Err(LINUX_EBADF);
@@ -197,20 +261,40 @@ pub fn syscall_linux_vfs_fchownat(
                 Err(LINUX_ENOENT)
             };
         }
+        let (uid, gid) = decode_linux_chown_ids(owner, group);
+        let follow = flags & linux_abi::AT_SYMLINK_NOFOLLOW == 0;
+        let remote_path = match super::super::kernel_vfs::chown_path(
+            dirfd as i64,
+            &path,
+            uid,
+            gid,
+            follow,
+        ) {
+            super::super::kernel_vfs::UnitPathOutcome::Local(res) => return res,
+            super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+        };
         let mut request = new_vfs_request(VFS_IPC_OP_CHOWN);
         request.arg0 = owner;
         request.arg1 = group;
         request.flags = vfs_flags;
-        populate_vfs_path_base(&mut request, dirfd, &path)?;
+        populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
         call_vfs_status(&request)
     })())
 }
 
 pub fn syscall_linux_vfs_mknodat(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) -> u64 {
-    linux_unit_result(call_vfs_path_status(VFS_IPC_OP_MKNOD, dirfd, path_ptr, |request| {
+    linux_unit_result((|| {
+        let path = copy_current_user_path(path_ptr, VFS_IPC_PATH_CAPACITY)?;
+        let remote_path = match super::super::kernel_vfs::mknodat(dirfd as i64, &path, mode as u32) {
+            super::super::kernel_vfs::UnitPathOutcome::Local(res) => return res,
+            super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+        };
+        let mut request = new_vfs_request(VFS_IPC_OP_MKNOD);
         request.arg0 = mode;
         request.arg1 = dev;
-    }))
+        populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
+        call_vfs_status(&request)
+    })())
 }
 
 fn linkat_flags(flags: u64) -> Result<(bool, u64), i64> {
@@ -275,22 +359,42 @@ pub fn syscall_linux_vfs_linkat(
             if !empty_path_allowed {
                 return Err(LINUX_ENOENT);
             }
+            if let Some((_kv, _)) = current_kvfs_handle_with_rights(olddirfd) {
+                return Err(LINUX_EOPNOTSUPP);
+            }
             let (remote, _rights) = require_remote_vfs_with_rights(olddirfd, LINUX_EOPNOTSUPP)?;
             request.flags = VFS_LINKAT_FLAG_SOURCE_DESCRIPTION;
             request.fd = olddirfd;
             request.remote_id = remote.remote_id();
+            request.arg0 = newdirfd;
+            request.arg1 = follow_flag;
+            request.arg2 = resolve_vfs_dirfd_remote_id(newdirfd, &new_path)?;
+            let encoded_len =
+                encode_two_path_payload(old_path.as_bytes(), new_path.as_bytes(), &mut request.payload)
+                    .ok_or(LINUX_ENAMETOOLONG)?;
+            request.payload_len = encoded_len as u32;
+            call_vfs_status(&request)
         } else {
-            request.dirfd = olddirfd;
-            request.remote_id = resolve_vfs_dirfd_remote_id(olddirfd, &old_path)?;
+            let follow = (follow_flag & linux_abi::AT_SYMLINK_FOLLOW) != 0;
+            let (remote_old, remote_new) = match super::super::kernel_vfs::linkat(
+                olddirfd as i64,
+                &old_path,
+                newdirfd as i64,
+                &new_path,
+                follow,
+            ) {
+                super::super::kernel_vfs::LinkOutcome::Local(res) => return res,
+                super::super::kernel_vfs::LinkOutcome::Remote { old_abs, new_abs } => (old_abs, new_abs),
+            };
+            request.dirfd = linux_abi::AT_FDCWD as u64;
+            request.arg0 = linux_abi::AT_FDCWD as u64;
+            request.arg1 = follow_flag;
+            let encoded_len =
+                encode_two_path_payload(remote_old.as_bytes(), remote_new.as_bytes(), &mut request.payload)
+                    .ok_or(LINUX_ENAMETOOLONG)?;
+            request.payload_len = encoded_len as u32;
+            call_vfs_status(&request)
         }
-        request.arg0 = newdirfd;
-        request.arg1 = follow_flag;
-        request.arg2 = resolve_vfs_dirfd_remote_id(newdirfd, &new_path)?;
-        let encoded_len =
-            encode_two_path_payload(old_path.as_bytes(), new_path.as_bytes(), &mut request.payload)
-                .ok_or(LINUX_ENAMETOOLONG)?;
-        request.payload_len = encoded_len as u32;
-        call_vfs_status(&request)
     })())
 }
 
@@ -361,8 +465,29 @@ fn set_vfs_times(
         Some(path) => path.is_empty() && flags & linux_abi::AT_EMPTY_PATH != 0,
     };
     if by_descriptor {
-        // `futimens`: vfsd addresses the open description's node, which still
+        // `futimens`: address the open description's node directly, which still
         // exists after the name was unlinked.
+        if let Some((kv, rights)) = current_kvfs_handle_with_rights(dirfd) {
+            if !rights.allows_read() && !rights.allows_write() {
+                return Err(LINUX_EBADF);
+            }
+            let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+                .ok_or(LINUX_EBADF)?;
+            let now = super::super::kernel_vfs::types::VfsTimestamp::now();
+            let to_ts = |spec| match spec {
+                TimeSpec::Set(s, n) => Some(super::super::kernel_vfs::types::VfsTimestamp { sec: s, nsec: n }),
+                TimeSpec::Now => Some(now),
+                TimeSpec::Omit => None,
+            };
+            let both_now_or_omit = matches!(atime, TimeSpec::Now | TimeSpec::Omit)
+                && matches!(mtime, TimeSpec::Now | TimeSpec::Omit);
+            return desc.set_times(
+                to_ts(atime),
+                to_ts(mtime),
+                both_now_or_omit,
+                &super::super::kernel_vfs::types::VfsIdentity::current(),
+            );
+        }
         let (remote, rights) = require_remote_vfs_with_rights(dirfd, LINUX_EOPNOTSUPP)?;
         if !rights.allows_read() && !rights.allows_write() {
             return Err(LINUX_EBADF);
@@ -373,7 +498,27 @@ fn set_vfs_times(
         if path.is_empty() {
             return Err(LINUX_ENOENT);
         }
-        populate_vfs_path_base(&mut request, dirfd, path)?;
+        let now = super::super::kernel_vfs::types::VfsTimestamp::now();
+        let to_ts = |spec| match spec {
+            TimeSpec::Set(s, n) => Some(super::super::kernel_vfs::types::VfsTimestamp { sec: s, nsec: n }),
+            TimeSpec::Now => Some(now),
+            TimeSpec::Omit => None,
+        };
+        let both_now_or_omit = matches!(atime, TimeSpec::Now | TimeSpec::Omit)
+            && matches!(mtime, TimeSpec::Now | TimeSpec::Omit);
+        let follow = flags & linux_abi::AT_SYMLINK_NOFOLLOW == 0;
+        let remote_path = match super::super::kernel_vfs::set_times_path(
+            dirfd as i64,
+            path,
+            to_ts(atime),
+            to_ts(mtime),
+            both_now_or_omit,
+            follow,
+        ) {
+            super::super::kernel_vfs::UnitPathOutcome::Local(res) => return res,
+            super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+        };
+        populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
     }
     call_vfs_status(&request)
 }
@@ -441,8 +586,28 @@ pub fn syscall_linux_vfs_futimesat(dirfd: u64, path_ptr: u64, times_ptr: u64) ->
 
 /// One end of a bulk copy: a regular VFS file, memfd, or (for `sendfile`
 /// output) a pinned local pipe/socket or netd socket.
+fn decode_linux_chown_ids(owner: u64, group: u64) -> (Option<u32>, Option<u32>) {
+    let uid = (owner as u32 != u32::MAX).then_some(owner as u32);
+    let gid = (group as u32 != u32::MAX).then_some(group as u32);
+    (uid, gid)
+}
+
+fn current_kvfs_handle_with_rights(
+    fd: u64,
+) -> Option<(multitask::KernelVfsHandle, kernel_object::api::HandleRights)> {
+    multitask::with_current_user_process_state(|_, _, ps| {
+        let entry = ps.handles().get_entry(fd)?;
+        match entry.handle() {
+            multitask::KernelHandle::KernelVfs(kv) => Some((kv.clone(), entry.rights())),
+            _ => None,
+        }
+    })
+    .flatten()
+}
+
 enum CopyEnd {
     Remote { fd: u64, remote: multitask::RemoteVfsHandle },
+    KernelVfs { kv: multitask::KernelVfsHandle },
     Memfd(multitask::MemfdHandle),
     Local(super::local_fd::LocalFd),
     Socket { fd: u64, snapshot: SocketSnapshot },
@@ -458,6 +623,7 @@ impl CopyEnd {
             CopyEnd::Memfd(memfd) => (1, memfd.object_id()),
             CopyEnd::Local(local) => (2, local.token_id()),
             CopyEnd::Socket { snapshot, .. } => (3, snapshot.token()),
+            CopyEnd::KernelVfs { kv } => (4, kv.node_id() ^ (kv.mount_id() << 48)),
         }
     }
 
@@ -468,6 +634,7 @@ impl CopyEnd {
             CopyEnd::Memfd(memfd) => (1, memfd.token_id()),
             CopyEnd::Local(local) => (2, local.token_id()),
             CopyEnd::Socket { snapshot, .. } => (3, snapshot.token()),
+            CopyEnd::KernelVfs { kv } => (4, kv.token_id()),
         }
     }
 
@@ -475,6 +642,11 @@ impl CopyEnd {
         match self {
             CopyEnd::Remote { fd, remote } => {
                 kernel_vfs_pread_bytes_pinned(*fd, remote.remote_id(), offset, dest)
+            }
+            CopyEnd::KernelVfs { kv } => {
+                let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv)
+                    .ok_or(LINUX_EBADF)?;
+                desc.pread(offset, dest)
             }
             CopyEnd::Memfd(memfd) => {
                 let offset = usize::try_from(offset).map_err(|_| LINUX_EINVAL)?;
@@ -520,6 +692,11 @@ impl CopyEnd {
                 }
                 Ok(written)
             }
+            CopyEnd::KernelVfs { kv } => {
+                let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv)
+                    .ok_or(LINUX_EBADF)?;
+                desc.pwrite(offset, data)
+            }
             CopyEnd::Memfd(memfd) => {
                 let offset = usize::try_from(offset).map_err(|_| LINUX_EINVAL)?;
                 memfd.write_at(offset, data).map_err(memfd_error_to_linux_errno)
@@ -531,6 +708,11 @@ impl CopyEnd {
     fn cursor(&mut self) -> Result<u64, i64> {
         match self {
             CopyEnd::Remote { remote, .. } => Ok(remote.cursor()),
+            CopyEnd::KernelVfs { kv } => {
+                let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv)
+                    .ok_or(LINUX_EBADF)?;
+                Ok(desc.cursor())
+            }
             CopyEnd::Memfd(memfd) => memfd
                 .seek(0, multitask::FileHandleSeekWhence::Current)
                 .map_err(|_| LINUX_EINVAL),
@@ -543,6 +725,13 @@ impl CopyEnd {
             CopyEnd::Remote { remote, .. } => {
                 let delta = usize::try_from(copied).map_err(|_| LINUX_EOVERFLOW)?;
                 remote.advance_cursor(delta);
+                Ok(())
+            }
+            CopyEnd::KernelVfs { kv } => {
+                let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv)
+                    .ok_or(LINUX_EBADF)?;
+                let end = start.checked_add(copied).ok_or(LINUX_EOVERFLOW)?;
+                desc.set_cursor(end);
                 Ok(())
             }
             CopyEnd::Memfd(memfd) => {
@@ -581,6 +770,11 @@ impl CopyEnd {
                 remote.set_synced_cursor(response.aux, observed_epoch);
                 Ok(response.value as usize)
             }
+            CopyEnd::KernelVfs { kv } => {
+                let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv)
+                    .ok_or(LINUX_EBADF)?;
+                desc.write(data)
+            }
             CopyEnd::Memfd(memfd) => memfd.write_from(data).map_err(memfd_error_to_linux_errno),
             CopyEnd::Local(local) => super::local_fd::write_pinned_local(local, data),
             CopyEnd::Socket { fd, snapshot } => netd_socket_write_bytes(snapshot, *fd, data),
@@ -605,6 +799,18 @@ fn resolve_copy_end(fd: u64, need_read: bool) -> Result<(CopyEnd, u64), i64> {
             Ok((CopyEnd::Memfd(memfd), status))
         } else {
             Err(LINUX_EBADF)
+        };
+    }
+    if let Some((kv, rights)) = current_kvfs_handle_with_rights(fd) {
+        if !allowed(rights) {
+            return Err(LINUX_EBADF);
+        }
+        return match kv.kind() {
+            multitask::RemoteVfsHandleKind::File => Ok((CopyEnd::KernelVfs { kv }, status)),
+            multitask::RemoteVfsHandleKind::Directory => Err(LINUX_EISDIR),
+            multitask::RemoteVfsHandleKind::Device | multitask::RemoteVfsHandleKind::Inotify => {
+                Err(LINUX_EINVAL)
+            }
         };
     }
     if let Some((remote, rights)) = current_remote_vfs_handle_with_rights(fd) {

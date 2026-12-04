@@ -332,6 +332,8 @@ so a fabricated zero mask cannot shadow the mask that the kernel preserved.
 
 ## Syscalld Residual Surface
 
+- Direct Linux memory management (`mmap`/`mprotect`/`munmap`/`brk`/`mremap`/`madvise`/`mincore` in `mm_direct_ops.rs`), VMA tracking, POSIX signals/masks/`rlimit`/`umask`/UID/GID/PGID/SID/priority/affinity, and `memfd_create` fast paths execute directly against per-process Ring-0 `kernel/ps` and `kernel/mm` state without per-syscall `syscalld` IPC round-trips, while preserving kernel `ProcessSecurityContext` boundaries (`set*id` does not elevate kernel process credentials) and Job memory accounting.
+- `sched_yield` (`request_yield_reschedule` -> `yield_work_pending`) checks `yield_fair_competitor_ready` against `published_candidate_admission` so budget-refused or excluded queued tasks do not force an empty scheduler dispatch trip before resuming the caller.
 - A cached MM policy lease takes the value while retaining its PID B-tree
   slot. The empty occupied slot denotes an outstanding lease and returns
   EAGAIN to a second acquisition; lease drop restores the value even on an

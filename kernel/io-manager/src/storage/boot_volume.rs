@@ -1,6 +1,7 @@
 // Ring0 bootstrap storage is deliberately limited to one immutable,
 // bootloader-authenticated early-system image. Normal files and every mutable
 // block operation belong to vfsd/storaged and the storage DVM.
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use boot_protocol::{
     BootInfo, BootVolumeIdentity, BootVolumeTransport, EARLY_SYSTEM_ENTRY_BYTES,
@@ -8,13 +9,62 @@ use boot_protocol::{
     valid_early_system_path,
 };
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use sha2::{Digest, Sha256};
 use spin::Mutex;
 
 static BOOT_INFO_PTR: AtomicPtr<BootInfo> = AtomicPtr::new(ptr::null_mut());
 static BOOTSTRAP_PHASE: AtomicU8 = AtomicU8::new(BootstrapPhase::EarlyBootstrap as u8);
 const VERIFIED_PAYLOAD_CACHE_CAPACITY: usize = 128;
+
+struct BootstrapEntryState {
+    path: &'static str,
+    payload: &'static [u8],
+    sha256: [u8; 32],
+    verified: AtomicBool,
+}
+
+/// Immutable canonical index over the bootloader-provided `early_system`
+/// payload table. Each entry payload's SHA-256 digest is verified on first read
+/// and remembered atomically for the remainder of the boot.
+pub struct EarlySystemCatalog {
+    image_ptr: usize,
+    image_len: usize,
+    entries: Vec<BootstrapEntryState>,
+}
+
+impl EarlySystemCatalog {
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn entry(&self, index: usize) -> Option<(&'static str, u64, [u8; 32])> {
+        let entry = self.entries.get(index)?;
+        let len = u64::try_from(entry.payload.len()).ok()?;
+        Some((entry.path, len, entry.sha256))
+    }
+
+    pub fn find_index(&self, relative_path: &str) -> Option<usize> {
+        let relative_path = relative_path.strip_prefix('/').unwrap_or(relative_path);
+        self.entries
+            .binary_search_by(|entry| entry.path.cmp(relative_path))
+            .ok()
+    }
+
+    pub fn verified_payload(&self, index: usize) -> Result<&'static [u8], BootstrapImageError> {
+        let entry = self.entries.get(index).ok_or(BootstrapImageError::NotFound)?;
+        if !entry.verified.load(Ordering::Acquire) {
+            let actual: [u8; 32] = Sha256::digest(entry.payload).into();
+            if actual != entry.sha256 {
+                return Err(BootstrapImageError::Invalid);
+            }
+            entry.verified.store(true, Ordering::Release);
+        }
+        Ok(entry.payload)
+    }
+}
+
+static CATALOG_CACHE: Mutex<Option<Arc<EarlySystemCatalog>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct VerifiedPayloadKey {
@@ -61,6 +111,7 @@ impl BootstrapPhase {
 
 pub fn init_boot_info(boot_info_ptr: *const BootInfo) {
     VERIFIED_PAYLOADS.lock().clear();
+    *CATALOG_CACHE.lock() = None;
     BOOT_INFO_PTR.store(boot_info_ptr.cast_mut(), Ordering::Release);
 }
 
@@ -143,6 +194,65 @@ pub fn read_file_range(
     let count = dest.len().min(payload.len() - offset);
     dest[..count].copy_from_slice(&payload[offset..offset + count]);
     Ok(Some(count))
+}
+
+pub fn bootstrap_catalog() -> Result<Option<Arc<EarlySystemCatalog>>, BootstrapImageError> {
+    let Some(image) = early_system_image_bytes()? else {
+        return Ok(None);
+    };
+    let image_ptr = image.as_ptr() as usize;
+    let image_len = image.len();
+    if let Some(cached) = CATALOG_CACHE.lock().as_ref()
+        && cached.image_ptr == image_ptr
+        && cached.image_len == image_len
+    {
+        return Ok(Some(Arc::clone(cached)));
+    }
+    // Validate the full canonical table once before indexing entries.
+    let _ = cached_early_system_payload(image, "/__catalog_probe__")?;
+    let header = EarlySystemHeader::decode(image).ok_or(BootstrapImageError::Invalid)?;
+    let count = usize::try_from(header.entry_count).map_err(|_| BootstrapImageError::Invalid)?;
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let at = EARLY_SYSTEM_HEADER_BYTES
+            .checked_add(index * EARLY_SYSTEM_ENTRY_BYTES)
+            .ok_or(BootstrapImageError::Invalid)?;
+        let entry_bytes = image
+            .get(at..at + EARLY_SYSTEM_ENTRY_BYTES)
+            .ok_or(BootstrapImageError::Invalid)?;
+        let entry = EarlySystemEntry::decode(entry_bytes, header)
+            .ok_or(BootstrapImageError::Invalid)?;
+        let path_len = usize::from(entry.path_len);
+        let path_slice = entry_bytes
+            .get(56..56 + path_len)
+            .ok_or(BootstrapImageError::Invalid)?;
+        let path = core::str::from_utf8(path_slice).map_err(|_| BootstrapImageError::Invalid)?;
+        let start = usize::try_from(entry.payload_offset).map_err(|_| BootstrapImageError::Invalid)?;
+        let len = usize::try_from(entry.payload_len).map_err(|_| BootstrapImageError::Invalid)?;
+        let end = start.checked_add(len).ok_or(BootstrapImageError::Invalid)?;
+        let payload = image.get(start..end).ok_or(BootstrapImageError::Invalid)?;
+        entries.push(BootstrapEntryState {
+            path,
+            payload,
+            sha256: entry.sha256,
+            verified: AtomicBool::new(false),
+        });
+    }
+    let catalog = Arc::new(EarlySystemCatalog {
+        image_ptr,
+        image_len,
+        entries,
+    });
+    *CATALOG_CACHE.lock() = Some(Arc::clone(&catalog));
+    Ok(Some(catalog))
+}
+
+pub fn early_system_object_id(path: &str) -> u64 {
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    let digest = Sha256::digest(relative.as_bytes());
+    let mut prefix = [0_u8; 8];
+    prefix.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(prefix).max(1)
 }
 
 fn normalized_bootstrap_path(path: &str) -> Option<&str> {

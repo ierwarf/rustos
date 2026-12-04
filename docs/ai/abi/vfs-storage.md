@@ -615,6 +615,12 @@ the read-only accelerator; TmpFs has it (next section).
   failures. Invalid syntax and user-copy errors remain distinct. The wire
   capacity is unchanged; Linux's larger pathname limit is not claimed.
 
+### Ring-0 Compat VFS Overlay (`KernelVfs`)
+
+- **Compat namespace & open-description substrate (`kernel/compat/src/user/syscall/linux/kernel_vfs`):** Linux pathname resolution, open file descriptions (`O_PATH`, `O_CLOEXEC`, `O_APPEND`, `O_NONBLOCK`, `O_ACCMODE` flags), `cwd`, `TmpFs` mounts (`/tmp`, `/dev/shm`, `/run`), boot-image `EarlySystemCatalog` (`early_image`), synthetic `/`, `/proc`, `/sys`, `/dev/{null,zero,full,random,urandom}`, and POSIX/OFD/flock advisory locks execute directly in `kernel/compat` without per-syscall IPC round-trips to `vfsd`.
+- **Overlay split preserving Ring-3 owners:** Persistent storage volumes (`/data`, `/apps`, `/system/registry/...`, FAT32/VFS storage), hardware `/dev/*` (`devmgrd`, `/dev/dri*`, `/dev/input*`, DRM compat), and `inotify` remain owned by Ring-3 `vfsd` / `storaged` / `devmgrd` / DVM; requests outside local `KernelVfs` mounts fall back to the existing `vfsd` IPC/checkpoint protocol unchanged.
+- **Immutable `EarlySystemCatalog` & read-only image files:** `kernel/io-manager` stages `EarlySystemCatalog` entries directly from the authenticated boot image, preserving `lseek(SEEK_END)` local cursor updates and `i64` offset overflow checks (`EOVERFLOW`).
+
 ## Storage Surface (`storaged`)
 
 - `COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH` (vfsd owner only; also valid while

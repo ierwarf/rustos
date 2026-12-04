@@ -260,12 +260,14 @@ impl VfsState {
         normalize_absolute_path(base, path)
     }
 
+    /// Only fresh admission from the boot-image branch carries a length
+    /// proof. A path name or replayed description is not provenance.
     fn open_remote_checkpointed(
         &mut self,
         request: &VfsIpcRequest,
         path: &str,
         flags: u64,
-    ) -> Result<(u64, RemoteHandle), i32> {
+    ) -> Result<(u64, RemoteHandle, Option<u64>), i32> {
         let id = request.arg3;
         if id == 0 {
             return Err(EINVAL);
@@ -293,7 +295,7 @@ impl VfsState {
                 // An idempotent open replay may arrive after a lost receipt
                 // or a restarted vfsd. Fund only once per exact description.
                 self.bill_open_description(id, request.pid)?;
-                Ok((id, handle))
+                Ok((id, handle, None))
             } else {
                 Err(EINVAL)
             };
@@ -347,6 +349,7 @@ impl VfsState {
             }
         }
         let mut pending_proc_snapshot: Option<Vec<u8>> = None;
+        let mut immutable_boot_len = None;
         let metadata = match vfsd::proc_fs::lookup(path, request.pid) {
             Some(Ok(node)) => {
                 const LINUX_O_NOFOLLOW: u64 = 0o400_000;
@@ -475,6 +478,7 @@ impl VfsState {
                     if writable || create || truncate {
                         return Err(EROFS);
                     }
+                    immutable_boot_len = Some(image_len);
                     Metadata::plain(RemoteKind::File, image_len, path_inode(path.as_bytes()))
                 } else {
                     let mut storage = lock_vfs_storage();
@@ -530,7 +534,7 @@ impl VfsState {
         if let (Ok(_), Some(bytes)) = (&result, pending_proc_snapshot) {
             insert_proc_snapshot(id, bytes);
         }
-        result
+        result.map(|(id, handle)| (id, handle, immutable_boot_len))
     }
 
     #[allow(clippy::too_many_arguments)]

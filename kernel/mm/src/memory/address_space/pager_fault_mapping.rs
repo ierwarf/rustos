@@ -738,7 +738,8 @@ impl ProcessAddressSpace {
         if !phys::root_admits(root_phys, 1) {
             return Err(AddressSpaceError::OutOfFrames);
         }
-        let ticket = phys::prepare_shared_alias(
+        let mutation = begin_address_space_mutation(root);
+        let Some(ticket) = phys::prepare_shared_alias(
             owner_root,
             owner_va,
             root_phys,
@@ -746,9 +747,10 @@ impl ProcessAddressSpace {
             frame_phys,
             phys::CowFrameKind::PrivateFileSection,
             backing_identity,
-        )
-        .ok_or(AddressSpaceError::InvalidFrameOwnership)?;
-        let mutation = begin_address_space_mutation(root);
+        ) else {
+            drop(mutation);
+            return Err(AddressSpaceError::InvalidFrameOwnership);
+        };
         let installed = (|| {
             let pdpt_phys = ensure_next_table(root_phys, root, p4_index(start))?;
             let pd_phys = ensure_next_table(root_phys, pdpt_phys, p3_index(start))?;
@@ -860,13 +862,16 @@ impl ProcessAddressSpace {
         if !phys::root_admits(root_phys, 1) {
             return Err(AddressSpaceError::OutOfFrames);
         }
-        data_claim_result(phys::claim_data_leaf(
+        let mutation = begin_address_space_mutation(root);
+        if let Err(error) = data_claim_result(phys::claim_data_leaf(
             root_phys,
             virtual_address,
             frame_phys,
-        ))?;
-
-        let mutation = begin_address_space_mutation(root);
+        )) {
+            // SAFETY: no descriptor claim or directory mutation occurred.
+            unsafe { mutation.finish_without_flush(); }
+            return Err(error);
+        }
         let tables = (|| {
             let pdpt_phys = ensure_next_table(root_phys, root, p4_index(start))?;
             let pd_phys = ensure_next_table(root_phys, pdpt_phys, p3_index(start))?;

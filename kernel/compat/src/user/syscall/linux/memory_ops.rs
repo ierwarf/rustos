@@ -20,115 +20,73 @@
 //!   with no timeout that stalled every Chrome thread.
 //! - **Evidence:** `memory-map`.
 
-use core::mem::size_of;
-
 use x86_64::VirtAddr;
 
 use crate::memory::PageTableFlags;
-use crate::user::handles::{KernelHandle, RemoteVfsHandleKind};
 
 use super::*;
 
 const PAGE_SIZE: u64 = 4096;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct SigaltstackRequestExtra {
-    has_new: u8,
-    _pad: [u8; 7],
-    new_ss_sp: u64,
-    new_ss_size: u64,
-    new_ss_flags: u32,
-    _pad2: [u8; 4],
-}
+const LINUX_MINSIGSTKSZ: u64 = 2048;
 
 pub(super) fn syscall_linux_madvise(start: u64, user_len: u64, advice: u64) -> u64 {
-    match advice {
-        linux_abi::MADV_POPULATE_READ => {
-            return mm_query_ops::syscall_linux_madvise_populate(start, user_len, false);
-        }
-        linux_abi::MADV_POPULATE_WRITE => {
-            return mm_query_ops::syscall_linux_madvise_populate(start, user_len, true);
-        }
-        linux_abi::MADV_DONTNEED => {
-            return mm_query_ops::syscall_linux_madvise_dontneed(start, user_len, false);
-        }
-        linux_abi::MADV_DONTNEED_LOCKED => {
-            return mm_query_ops::syscall_linux_madvise_dontneed(start, user_len, true);
-        }
-        linux_abi::MADV_FREE => {
-            return mm_query_ops::syscall_linux_madvise_free(start, user_len);
-        }
-        _ => {}
-    }
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_MADVISE);
-    request.arg0 = start;
-    request.arg1 = user_len;
-    request.flags = advice;
-    linux_unit_result(call_syscalld_empty(&request))
+    mm_direct_ops::direct_madvise(start, user_len, advice)
 }
 
 pub(super) fn syscall_linux_sigaltstack(stack_ptr: u64, old_stack_ptr: u64) -> u64 {
     const SIGALTSTACK_WIRE_SIZE: usize = 24; // ss_sp + ss_flags + (pad) + ss_size
     linux_unit_result((|| {
-        let mut request = new_procd_request(rustos_user_abi::syscall::PROCD_OP_SIGALTSTACK);
-        let mut extra = SigaltstackRequestExtra::default();
         // sigaltstack is per Linux thread. Treating a missing thread state as
         // a disabled stack would manufacture a valid-looking ABI response.
         let old_stack = multitask::current_linux_thread_state()
             .map(|state| state.signal_stack)
             .ok_or(LINUX_EINVAL)?;
-        if stack_ptr != 0 {
+        let new_stack = if stack_ptr != 0 {
             if old_stack.flags & linux_abi::SS_ONSTACK != 0 {
                 return Err(LINUX_EPERM);
             }
             let mut buf = [0_u8; SIGALTSTACK_WIRE_SIZE];
             read_user_bytes(stack_ptr, &mut buf)?;
             let ss_sp = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-            let ss_flags = i32::from_le_bytes(buf[8..12].try_into().unwrap());
+            let ss_flags = i32::from_le_bytes(buf[8..12].try_into().unwrap()) as u32;
             let ss_size = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-            extra.has_new = 1;
-            extra.new_ss_sp = ss_sp;
-            extra.new_ss_flags = ss_flags as u32;
-            extra.new_ss_size = ss_size;
-        }
+            let mode = ss_flags & !linux_abi::SS_AUTODISARM;
+            if !matches!(mode, 0 | linux_abi::SS_ONSTACK | linux_abi::SS_DISABLE)
+                || (mode == linux_abi::SS_DISABLE && ss_flags & linux_abi::SS_AUTODISARM != 0)
+            {
+                return Err(LINUX_EINVAL);
+            }
+            if mode != linux_abi::SS_DISABLE && ss_size < LINUX_MINSIGSTKSZ {
+                return Err(LINUX_ENOMEM);
+            }
+            Some(if ss_flags & linux_abi::SS_DISABLE != 0 {
+                linux_abi::LinuxSignalStack {
+                    sp: 0,
+                    flags: linux_abi::SS_DISABLE,
+                    _pad: 0,
+                    size: 0,
+                }
+            } else {
+                linux_abi::LinuxSignalStack {
+                    sp: ss_sp,
+                    // SS_ONSTACK is a report-only bit that only the kernel knows.
+                    flags: ss_flags & linux_abi::SS_AUTODISARM,
+                    _pad: 0,
+                    size: ss_size,
+                }
+            })
+        } else {
+            None
+        };
         if old_stack_ptr != 0 {
             validate_user_write(old_stack_ptr, SIGALTSTACK_WIRE_SIZE)?;
-            request.flags |= 0x1;
         }
-        // SAFETY: `SigaltstackRequestExtra` is `repr(C)` and spells out both of its
-        // padding runs as `_pad` fields, so every byte in `size_of` is a named
-        // field that `Default` and the assignments above initialized. The slice
-        // borrows `extra`, which outlives `copy_struct_into_payload` below.
-        let _ = core::mem::size_of::<SigaltstackRequestExtra>();
-        copy_struct_into_payload(&mut request.payload, &mut request.payload_len, &extra)?;
-
-        let response = call_procd(&request)?;
-        if response.status != 0 {
-            return Err(response.status.unsigned_abs() as i64);
-        }
-        if extra.has_new != 0 {
+        if let Some(stack) = new_stack {
             let _ = multitask::with_current_user_process_and_linux_thread_state_mut(
                 |_, _, _, _, linux_thread_state| {
-                    let Some(state) = linux_thread_state.as_mut() else {
-                        return;
-                    };
-                    state.signal_stack = if extra.new_ss_flags & linux_abi::SS_DISABLE != 0 {
-                        linux_abi::LinuxSignalStack {
-                            sp: 0,
-                            flags: linux_abi::SS_DISABLE,
-                            _pad: 0,
-                            size: 0,
-                        }
-                    } else {
-                        linux_abi::LinuxSignalStack {
-                            sp: extra.new_ss_sp,
-                            // SS_ONSTACK is a kernel-reported status bit, never stored from input.
-                            flags: extra.new_ss_flags & !linux_abi::SS_ONSTACK,
-                            _pad: 0,
-                            size: extra.new_ss_size,
-                        }
-                    };
+                    if let Some(state) = linux_thread_state.as_mut() {
+                        state.signal_stack = stack;
+                    }
                 },
             );
         }
@@ -143,27 +101,13 @@ pub(super) fn syscall_linux_sigaltstack(stack_ptr: u64, old_stack_ptr: u64) -> u
             out[8..12].copy_from_slice(&old_flags.to_le_bytes());
             out[16..24].copy_from_slice(&old_stack.size.to_le_bytes());
             write_user_bytes(old_stack_ptr, &out)?;
-        } else if response.payload_len != 0 {
-            return Err(LINUX_EINVAL);
         }
         Ok(())
     })())
 }
 
 pub(super) fn syscall_linux_brk(addr: u64) -> u64 {
-    let response = match call_syscalld_fast_mem(SYSCALL_OFFLOAD_OP_LINUX_BRK, addr, 0, 0, 0, 0, 0) {
-        Ok(response) => response,
-        Err(_) if !ipc_ops::service_registered(linux_abi::IPC_SERVICE_LINUX_SYSCALLD) => {
-            return bootstrap_brk(addr);
-        }
-        Err(_) => return 0,
-    };
-    if response.payload_len as usize != size_of::<u64>() {
-        return 0;
-    }
-    let mut bytes = [0_u8; size_of::<u64>()];
-    bytes.copy_from_slice(&response.payload[..size_of::<u64>()]);
-    u64::from_le_bytes(bytes)
+    mm_direct_ops::direct_brk(addr)
 }
 
 fn validate_current_exec_prot(prot: u64) -> Result<(), i64> {
@@ -179,32 +123,6 @@ fn validate_current_exec_prot(prot: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Whether this `mmap` may wait on vfsd/storaged inside syscalld (a descriptor
-/// naming a remote file) and so travels as the deadline-bearing frame that
-/// syscalld runs on a SLOW executor instead of its policy receive thread.
-///
-/// A process holding vfsd's policy capability keeps the compact frame: vfsd must
-/// never wait on syscalld for a mapping that syscalld would resolve through
-/// vfsd. The classification is only a routing hint; syscalld describes the
-/// descriptor itself and the commit re-validates it.
-fn mmap_waits_on_storage(flags: u64, fd: u64) -> bool {
-    if flags & linux_abi::MAP_ANONYMOUS != 0 {
-        return false;
-    }
-    if ipc_ops::current_process_has_service_capability(ServiceCapability::VfsPolicy) {
-        return false;
-    }
-    multitask::with_current_user_process_state_mut(|_, _, state| {
-        state.handles().get_entry(fd).is_some_and(|entry| {
-            matches!(
-                entry.handle(),
-                KernelHandle::RemoteVfs(remote) if remote.kind() == RemoteVfsHandleKind::File
-            )
-        })
-    })
-    .unwrap_or(false)
-}
-
 pub(super) fn syscall_linux_mmap(
     requested_addr: u64,
     user_len: u64,
@@ -215,84 +133,31 @@ pub(super) fn syscall_linux_mmap(
 ) -> u64 {
     linux_result((|| {
         validate_current_exec_prot(prot)?;
-        if prot & linux_abi::PROT_WRITE != 0 && prot & linux_abi::PROT_EXEC != 0
-            && linux_mmap_mapping_type(linux_mmap_effective_flags(flags)) != linux_abi::MAP_PRIVATE {
+        if prot & linux_abi::PROT_WRITE != 0
+            && prot & linux_abi::PROT_EXEC != 0
+            && linux_mmap_mapping_type(linux_mmap_effective_flags(flags)) != linux_abi::MAP_PRIVATE
+        {
             return Err(LINUX_EACCES);
         }
-        if is_plain_anonymous_heap_growth(requested_addr, prot, flags, fd, offset)
-            && ipc_ops::current_process_has_service_capability(ServiceCapability::VfsPolicy)
-        {
-            // vfsd's single receive thread grows its heap while serving a request,
-            // and syscalld's single receive thread can be inside a vfsd call (the
-            // mapping broker's FILE_IDENTITY / PREAD64) at that moment. Routing this
-            // `mmap` through syscalld would leave each waiting on the other forever,
-            // so vfsd's plain anonymous heap growth is mapped by the kernel
-            // directly; every other mapping vfsd makes still goes to syscalld.
-            return bootstrap_mmap(requested_addr, user_len, prot, flags, fd, offset);
-        }
-        let response = match if mmap_waits_on_storage(flags, fd) {
-            call_syscalld_file_map(requested_addr, user_len, prot as u32, flags, fd, offset)
-        } else {
-            call_syscalld_fast_mem(
-                SYSCALL_OFFLOAD_OP_LINUX_MMAP,
-                requested_addr,
-                user_len,
-                prot as u32,
-                flags,
-                fd,
-                offset,
-            )
-        } {
-            Ok(response) => response,
-            Err(_) if !ipc_ops::service_registered(linux_abi::IPC_SERVICE_LINUX_SYSCALLD) => {
-                return bootstrap_mmap(requested_addr, user_len, prot, flags, fd, offset);
-            }
-            Err(errno) => return Err(errno),
-        };
-        decode_exact_payload::<u64>(&response.payload, response.payload_len)
+        mm_direct_ops::direct_mmap(requested_addr, user_len, prot, flags, fd, offset)
     })())
 }
 
 pub(super) fn syscall_linux_mprotect(start: u64, user_len: u64, prot: u64) -> u64 {
-    if let Err(errno) = validate_current_exec_prot(prot) { return linux_errno(errno); }
-    linux_unit_result(
-        match call_syscalld_fast_mem(
-            SYSCALL_OFFLOAD_OP_LINUX_MPROTECT,
-            start,
-            user_len,
-            prot as u32,
-            0,
-            0,
-            0,
-        )
-        .and_then(ensure_empty_fast_response)
-        {
-            Ok(()) => Ok(()),
-            Err(_) if !ipc_ops::service_registered(linux_abi::IPC_SERVICE_LINUX_SYSCALLD) => {
-                bootstrap_mprotect(start, user_len, prot)
-            }
-            Err(errno) => Err(errno),
-        },
-    )
+    if let Err(errno) = validate_current_exec_prot(prot) {
+        return linux_errno(errno);
+    }
+    linux_unit_result(mm_direct_ops::direct_mprotect(start, user_len, prot))
 }
 
 pub(super) fn syscall_linux_munmap(start: u64, user_len: u64) -> u64 {
-    linux_unit_result(
-        match call_syscalld_fast_mem(SYSCALL_OFFLOAD_OP_LINUX_MUNMAP, start, user_len, 0, 0, 0, 0)
-            .and_then(ensure_empty_fast_response)
-        {
-            Ok(()) => Ok(()),
-            Err(_) if !ipc_ops::service_registered(linux_abi::IPC_SERVICE_LINUX_SYSCALLD) => {
-                bootstrap_munmap(start, user_len)
-            }
-            Err(errno) => Err(errno),
-        },
-    )
+    linux_unit_result(mm_direct_ops::direct_munmap(start, user_len))
 }
 
 // RING3-MIGRATION-REFERENCE START: syscalld/pagerd should own bootstrap Linux
 // mmap/brk policy. Ring0 keeps pre-syscalld page-table mutation and initial
 // user address-space substrate only.
+#[cfg_attr(not(test), allow(dead_code))]
 fn bootstrap_brk(addr: u64) -> u64 {
     let Some(result) = multitask::with_current_user_process_state_mut(|_, abi, process_state| {
         if abi != crate::user::abi::UserAbi::Linux {
@@ -342,6 +207,7 @@ fn bootstrap_brk(addr: u64) -> u64 {
     result
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn bootstrap_mmap(
     requested_addr: u64,
     user_len: u64,
@@ -435,6 +301,7 @@ fn bootstrap_mmap(
     result
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn bootstrap_mprotect(start: u64, user_len: u64, prot: u64) -> Result<(), i64> {
     if start & (PAGE_SIZE - 1) != 0 {
         return Err(LINUX_EINVAL);
@@ -458,6 +325,7 @@ fn bootstrap_mprotect(start: u64, user_len: u64, prot: u64) -> Result<(), i64> {
     result
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn bootstrap_munmap(start: u64, user_len: u64) -> Result<(), i64> {
     if start & (PAGE_SIZE - 1) != 0 {
         return Err(LINUX_EINVAL);
@@ -588,6 +456,7 @@ mod aslr_tests {
 /// The exact request shape `rustos_svc_runtime::syscall::mmap_anonymous` issues:
 /// a hint-free, private, anonymous, read-write mapping. Nothing else may take
 /// the syscalld bypass.
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_plain_anonymous_heap_growth(
     requested_addr: u64,
     prot: u64,

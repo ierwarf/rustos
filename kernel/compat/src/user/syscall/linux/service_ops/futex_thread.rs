@@ -791,6 +791,11 @@ fn futex_wait(
         }
         let registration = retained
             .try_with_process_state(|process_state| {
+                assert_eq!(
+                    process_state.address_space().root_phys().as_u64(),
+                    address_space_root,
+                    "futex invariant: scheduler and retained process disagree on address-space root"
+                );
                 let key =
                     futex_key_for_process_state(process_state, address_space_root, uaddr, op)?;
                 // Linearization point: the retained process mapping is faulted/pinned
@@ -1148,13 +1153,6 @@ fn current_futex_binding() -> Result<(u64, u64, multitask::RetainedCurrentUserAd
     }
     let retained =
         usermem::current_user_address_space().map_err(address_space_error_to_linux_errno)?;
-    let retained_root = retained
-        .try_with_address_space(|address_space| address_space.root_phys().as_u64())
-        .ok_or(LINUX_EINTR)?;
-    assert_eq!(
-        retained_root, address_space_root,
-        "futex invariant: scheduler and retained process disagree on address-space root"
-    );
     Ok((task_id, address_space_root, retained))
 }
 
@@ -1229,6 +1227,11 @@ fn current_futex_waiter_context(uaddr: u64, op: u64) -> Result<(u64, FutexKey), 
     let (task_id, address_space_root, retained) = current_futex_binding()?;
     let key = retained
         .try_with_process_state(|process_state| {
+            assert_eq!(
+                process_state.address_space().root_phys().as_u64(),
+                address_space_root,
+                "futex invariant: scheduler and retained process disagree on address-space root"
+            );
             futex_key_for_process_state(process_state, address_space_root, uaddr, op)
         })
         .ok_or(LINUX_EINTR)??;
@@ -1703,14 +1706,44 @@ fn thread_directed_target_error(tid: i64, tgid: Option<i64>) -> Option<i64> {
 }
 
 fn procd_tgkill(tgid: u64, tid: u64, signal: u64) -> u64 {
-    let mut request = new_procd_request(rustos_user_abi::syscall::PROCD_OP_TGKILL);
-    request.arg0 = tgid;
-    request.arg1 = tid;
-    request.arg2 = signal;
-    match call_procd(&request).and_then(|response| ensure_empty_procd_response(&response)) {
-        Ok(()) => 0,
-        Err(errno) => linux_errno(errno),
-    }
+    linux_unit_result((|| {
+        if signal > crate::user::linux::MAX_SIGNAL_NUMBER as u64 || tgid == 0 {
+            return Err(LINUX_EINVAL);
+        }
+        let sender_pid = multitask::current_user_process_id().unwrap_or(0);
+        let queued = if tid == 0 {
+            multitask::queue_linux_process_signal(tgid, signal)
+        } else {
+            multitask::queue_linux_signal(tgid, tid, signal)
+        };
+        if matches!(queued, Ok(true))
+            && tid == 0
+            && signal == linux_abi::SIGKILL
+            && sender_pid != tgid
+        {
+            super::super::terminate_process_once_and_finalize(tgid);
+            return Ok(());
+        }
+        match queued {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if let Some(target_abi) = multitask::user_target_abi_if_alive(tgid, tid) {
+                    if signal == 0 {
+                        return Ok(());
+                    }
+                    if target_abi == multitask::UserAbi::Windows
+                        && sender_pid != tgid
+                        && signal == linux_abi::SIGKILL
+                    {
+                        super::super::terminate_process_once_and_finalize(tgid);
+                        return Ok(());
+                    }
+                }
+                Err(LINUX_ESRCH)
+            }
+            Err(()) => Err(LINUX_EAGAIN),
+        }
+    })())
 }
 
 pub fn syscall_linux_set_robust_list(head_ptr: u64, len: u64) -> u64 {

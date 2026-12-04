@@ -493,7 +493,30 @@ not extension points and must continue to return `ENOSYS`.
   `/proc/<pid>/cgroup` and `/proc/sys/kernel/{ostype,osrelease,hostname}` itself
   (no kernel facts). `renameat2` rejects unknown flags and
   `RENAME_NOREPLACE|RENAME_EXCHANGE` with `EINVAL`; `RENAME_EXCHANGE` alone is
-  `EOPNOTSUPP`. `lseek` `SEEK_DATA`/`SEEK_HOLE` follow the dense-file model in vfsd
+  `EOPNOTSUPP`. For a regular file requiring no live node lookup, a funded
+  `OPENAT` reply may explicitly admit local `lseek(SEEK_SET/SEEK_CUR)` for
+  its exact vfsd endpoint epoch. The kernel pins the same fd and serializes
+  through its existing open-description cursor gate. These seeks update
+  only the live cursor (shared by dup, fork and descriptor transfer);
+  the existing fsync/append/provider-seek paths still settle it. Without a
+  live grant, file seeks use the existing service path. A pinned
+  POSIX inode in a provider-lifetime memory mount can also get the cursor
+  grant; `SEEK_END` there reads the current inode size, never the open size.
+  With a file grant, `SEEK_END` reads live length and computes the result
+  in vfsd, but only the kernel applies the result; the VFS query does not
+  checkpoint. A fresh open sourced from the verified immutable boot image
+  can additionally grant the exact immutable length in its reply. In that
+  case `SEEK_END` is local under the same live epoch, pin and cursor gate;
+  ordinary read-only opens and replayed OPEN receipts do not grant it.
+  `O_PATH` rejects seeks. Epoch-bound directory descriptions use positioned
+  `getdents64` pages with an exclusive kernel cookie; the gate covers the
+  read and copyout, and the cookie advances only after successful copyout.
+  A replacement provider validates the restored description and uses the
+  kernel cookie, never the old durable cursor. An in-flight response that
+  crosses a provider epoch is discarded with `EAGAIN`; already-volatile
+  restored descriptions still fail with `ESTALE`. Legacy descriptions retain
+  prepare/cancel.
+  `SEEK_DATA`/`SEEK_HOLE` follow the dense-file model in vfsd
   (`ENXIO` at/after EOF).
 - `ptrace(2)` (101) is an honest refusal (`linux/ptrace_refusal.rs`): no tracer
   relation exists, so `TRACEME` is `EPERM`, `ATTACH`/`SEIZE` are `EPERM` (or
@@ -714,8 +737,27 @@ rather than untyped payload formats.
   support; kernel retains token/release watermark and rootd process-crash drain.
 - SYS_RUSTOS_JOB_MEMORY_QOS (0x5255_005c): nonblocking memory.high threshold
   event and conservative memory.min policy controls.
-- SYS_RUSTOS_CHECKPOINT_JOURNAL (0x5255_005d): rootd-only memory-resident
-  service checkpoint operation journal, survives process death but not reboot.
+- SYS_RUSTOS_CHECKPOINT_JOURNAL (0x5255_005d), v2: rootd-only in-memory
+  checkpoint journal, survives process death but not reboot. APPEND publishes
+  a retained record and returns its cursor plus the current change generation.
+  Paged READ binds one generation. After 40,960 entries the serialized rootd
+  owner stages its exact current DAG in parent-before-child order. BEGIN binds
+  the old generation/tail and promised seed count; SEED requires the exact
+  transaction and ordinal; COMMIT publishes the complete snapshot atomically.
+  Interrupted staging leaves the old log readable. Rootd restores that prefix
+  then replays ordinary mutations/ACK-authorized compactions. No cap, open/close
+  visibility rule, or replay validation is bypassed. The 49,152-entry bound
+  includes headroom beyond the maximum 32,768 current records. Rootd uses
+  stable, reusable record slots with parent-before-child traversal order;
+  compaction unlinks only the ACK-authorized subtree, without renumbering
+  unrelated records. The post-init main loop publishes its supervision watch
+  once per bounded pass for compact checkpoint and billing requests (which
+  do not mutate watched leases/updates); bootstrap, nested and other requests
+  retain immediate publication. Ordinary visibility ACKs defer while the
+  VFS queue is below 256; a new lane at high water uses the existing exact
+  synchronous ACK path. Same-lane ordering and the larger recovery queue
+  remain available for genuine settlement failures, independently of the
+  fast-path watermark.
 - Generated IDL schemas 514/515/517/518/519/520: authenticated heartbeat, update
   approval, post-init lease snapshot/reclaim, client-billed session control and
   the provider session RPC (ops 25-28); other rootd envelopes are still C-shaped.

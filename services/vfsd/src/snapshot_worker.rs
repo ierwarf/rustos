@@ -462,6 +462,10 @@ extern "C" fn snapshot_worker_entry() -> ! {
         // Frame release and budget refunds happen outside every table/storage
         // lock, on a worker, including cancellation and an abandoned client.
         drop(rejected);
+        // Release the admission slot before notifying the requester: on 1 vCPU
+        // the higher-priority requester/loaderd can preempt immediately on wake
+        // and immediately begin the interpreter or next exec snapshot.
+        SNAPSHOT_JOB_ADMISSION[index].release();
         // The terminal state is published; only now may the requester's wait be
         // ended, so the POLL it issues next cannot see Pending. A refused
         // notify (the requester never opened vfsd, or already exited) costs the
@@ -469,6 +473,5 @@ extern "C" fn snapshot_worker_entry() -> ! {
         if job.request.notify_endpoint != 0 {
             report_completion_notify(ipc::notify_endpoint(job.request.notify_endpoint));
         }
-        SNAPSHOT_JOB_ADMISSION[index].release();
     }
 }

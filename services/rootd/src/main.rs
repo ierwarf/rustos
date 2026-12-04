@@ -27,6 +27,7 @@
 extern crate alloc;
 
 mod control_drain;
+mod control_profile;
 mod component_policy;
 mod provider_billing;
 mod provider_control;
@@ -51,6 +52,7 @@ mod pressure_gate;
 mod scheduling_policy;
 mod service_checkpoint;
 mod checkpoint_journal;
+mod checkpoint_slots;
 mod service_manifest;
 mod kernel_policy;
 mod personality_policy;
@@ -482,15 +484,16 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
         report_supervisor_stall(&mut last_pass_ns, census_now_ns);
         service_memory_pressure(&leases, &post_init_leases, census_now_ns);
         drain_lifecycle_events(&mut leases, &mut post_init_leases, &mut service_checkpoints);
-        // Keep post-init control draining bounded by `control_drain` too.
+        // The supervision snapshot is published at the end of this pass.
         let _ = control_drain::drain_rootd_control_requests(|| {
-            serve_rootd_once(
+            serve_rootd_once_with_watch(
                 endpoint,
                 &leases,
                 &mut post_init_leases,
                 &mut service_checkpoints,
                 false,
                 None,
+                true,
             )
         });
         restart_failed_leases(
@@ -522,13 +525,14 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
             loader_realm_retry_ns, PRESSURE_GATE.supervisor_due_ns(now_ns, MEMORY_CENSUS_INTERVAL_NS),
         );
         let idle_ms = due_ns.saturating_sub(now_ns).div_ceil(1_000_000).max(1);
-        let _ = serve_rootd_once(
+        let _ = serve_rootd_once_with_watch(
             endpoint,
             &leases,
             &mut post_init_leases,
             &mut service_checkpoints,
             false,
             Some(idle_ms),
+            true,
         );
     }
 }
@@ -1223,6 +1227,18 @@ fn serve_rootd_once(
     blocking: bool,
     timeout_ms: Option<u64>,
 ) -> bool {
+    serve_rootd_once_with_watch(endpoint, leases, post_init_leases, service_checkpoints, blocking, timeout_ms, false)
+}
+
+fn serve_rootd_once_with_watch(
+    endpoint: u64,
+    leases: &[Lease],
+    post_init_leases: &mut [PostInitLease],
+    service_checkpoints: &mut ServiceCheckpointStore,
+    blocking: bool,
+    timeout_ms: Option<u64>,
+    main_pass_publishes_watch: bool,
+) -> bool {
     if endpoint == 0 {
         fail_closed(b"rootd: fatal missing supervisor endpoint\n");
     }
@@ -1309,6 +1325,7 @@ fn serve_rootd_once(
         expanded.payload[..payload.len()].copy_from_slice(payload);
         (&expanded, true)
     };
+    let profile_start = control_profile::begin(request.header.op, compact);
     reply_commercial_max_request(
         reply_cap,
         request,
@@ -1321,7 +1338,18 @@ fn serve_rootd_once(
             tid: sender_tid,
         },
     );
-    service_checkpoints.supervision_watch.publish(leases, post_init_leases, &service_checkpoints.updates);
+    let profile_reply = control_profile::mark(profile_start);
+    // Compact checkpoint/billing operations change no lease/update fields
+    // watched by initd. Endpoint liveness can still change independently,
+    // so the post-init loop reconciles it at its next bounded pass, and all
+    // bootstrap/nested paths and non-checkpoint requests publish as before.
+    let defer_watch = compact && main_pass_publishes_watch
+        && option_env!("RUSTOS_ROOTD_EAGER_CHECKPOINT_WATCH").is_none();
+    if !defer_watch {
+        service_checkpoints.supervision_watch.publish(leases, post_init_leases, &service_checkpoints.updates);
+    }
+    control_profile::finish(request.header.op, profile_start, profile_reply);
+    checkpoint_journal::maintain(service_checkpoints);
     true
 }
 

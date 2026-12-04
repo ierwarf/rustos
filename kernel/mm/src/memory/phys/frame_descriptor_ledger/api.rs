@@ -141,17 +141,17 @@ pub fn rollback_shared_alias(ticket: SharedAliasTicket) -> bool {
 /// Claims independent cache custody; caller owns the allocated frame and pays
 /// its source-residency charge before publication.
 pub fn claim_private_file_cache_frame(frame_phys: u64, backing_identity: u64) -> bool {
-    FRAME_DESCRIPTORS.claim_private_file_cache(frame_phys, backing_identity)
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.claim_private_file_cache(frame_phys, backing_identity))
 }
 
 /// Withdraw capability and drain installers before releasing this custody.
 /// Existing mapped leaves retain the frame through their own TLB-safe release.
 pub fn release_private_file_cache_frame(frame_phys: u64, backing_identity: u64) -> Option<DataLeafRelease> {
-    FRAME_DESCRIPTORS.release_private_file_cache(frame_phys, backing_identity)
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.release_private_file_cache(frame_phys, backing_identity))
 }
 
 pub fn data_leaf_is_owned(root_phys: u64, virtual_address: u64, frame_phys: u64) -> bool {
-    FRAME_DESCRIPTORS.data_is_owned(root_phys, virtual_address, frame_phys)
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.data_is_owned(root_phys, virtual_address, frame_phys))
 }
 
 pub fn data_leaf_cow_identity(
@@ -159,7 +159,7 @@ pub fn data_leaf_cow_identity(
     virtual_address: u64,
     frame_phys: u64,
 ) -> Option<(CowFrameKind, u64)> {
-    FRAME_DESCRIPTORS.cow_identity(root_phys, virtual_address, frame_phys)
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.cow_identity(root_phys, virtual_address, frame_phys))
 }
 
 pub fn try_claim_cow_mapping(
@@ -187,13 +187,13 @@ pub fn release_data_leaf(
     virtual_address: u64,
     frame_phys: u64,
 ) -> Option<DataLeafRelease> {
-    FRAME_DESCRIPTORS.release_data(root_phys, virtual_address, frame_phys)
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.release_data(root_phys, virtual_address, frame_phys))
 }
 
 /// Moves one live data mapping's ledger key from `old_va` to `new_va` of the
 /// same root (see `FrameDescriptorLedger::rekey_data`). `false` changes nothing.
 pub fn rekey_data_leaf(root_phys: u64, old_va: u64, new_va: u64, frame_phys: u64) -> bool {
-    FRAME_DESCRIPTORS.rekey_data(root_phys, old_va, new_va, frame_phys)
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.rekey_data(root_phys, old_va, new_va, frame_phys))
 }
 
 pub fn data_leaf_count(root_phys: u64) -> Option<u64> {

@@ -6,7 +6,20 @@ use vfsd::bounded_early_system_chunk;
 
 use super::{EIO, ENOENT, EOVERFLOW};
 
+static EARLY_INFO: vfsd::early_info_cache::EarlyInfoCache =
+    vfsd::early_info_cache::EarlyInfoCache::new();
+
 pub(super) fn file_len(path: &str) -> Result<Option<u64>, i32> {
+    // Compile-time A/B control for the shipping INFO cache. READ, namespace
+    // resolution, permission checks and handle admission are identical.
+    if option_env!("RUSTOS_VFS_EARLY_INFO_UNCACHED").is_some() {
+        return query_file_len(path);
+    }
+    let key = path.strip_prefix('/').unwrap_or(path);
+    EARLY_INFO.get_or_query(key, || query_file_len(path))
+}
+
+fn query_file_len(path: &str) -> Result<Option<u64>, i32> {
     let mut out = 0_u64;
     // A path the broker cannot even name (empty, or longer than its capacity)
     // is not a boot-image entry; it belongs to the volume, so it must not fail

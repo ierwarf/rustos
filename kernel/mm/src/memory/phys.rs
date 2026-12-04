@@ -143,7 +143,7 @@ use frame_cache::{FRAME_CACHE_SLOTS, PHYS_POOL, frame_cache_params};
 use free_word_index::FreeRunIndex;
 
 #[inline]
-fn irq_safe<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn irq_safe<T>(f: impl FnOnce() -> T) -> T {
     // A dependent crate's test binary links this with `cfg(test)` false, which
     // would put `cli`/`sti` in a host process. `rustos_boot_image` is the fact
     // that decides whether we own the CPU.

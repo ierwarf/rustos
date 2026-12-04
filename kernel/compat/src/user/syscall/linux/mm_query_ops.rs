@@ -38,9 +38,7 @@ use rustos_user_abi::pager::{
     PagerVmRegionWire, PAGER_PAGE_BYTES, VM_OBJECT_ANONYMOUS, VM_SHARING_PRIVATE,
 };
 use kernel_ps::user::memlock::{FutureLock, LockRefusal};
-use rustos_user_abi::syscall::{
-    MREMAP_SOURCE_ANON_PRIVATE, MREMAP_SOURCE_HAS_HOLES, SYSCALL_OFFLOAD_OP_LINUX_MREMAP,
-};
+use rustos_user_abi::syscall::{MREMAP_SOURCE_ANON_PRIVATE, MREMAP_SOURCE_HAS_HOLES};
 use x86_64::VirtAddr;
 
 use super::*;
@@ -195,6 +193,7 @@ fn align_up(value: u64) -> Option<u64> {
 // ---- mincore ---------------------------------------------------------------
 
 pub(super) fn syscall_linux_mincore(start: u64, len: u64, vec_ptr: u64) -> u64 {
+    const MINCORE_BATCH_PAGES: usize = 64;
     linux_unit_result((|| {
         if start & (PAGE - 1) != 0 {
             return Err(LINUX_EINVAL);
@@ -208,26 +207,66 @@ pub(super) fn syscall_linux_mincore(start: u64, len: u64, vec_ptr: u64) -> u64 {
             return Ok(());
         }
         validate_user_write(vec_ptr, pages)?;
-        let spans = current_spans()?;
-        let mut buf = alloc::vec![0_u8; pages.min(SCAN_CHUNK_PAGES)];
+        let pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+        let mut buf = [0_u8; MINCORE_BATCH_PAGES];
         let mut done = 0_usize;
         while done < pages {
-            let chunk = (pages - done).min(SCAN_CHUNK_PAGES);
+            let chunk = (pages - done).min(MINCORE_BATCH_PAGES);
             let chunk_start = start + done as u64 * PAGE;
-            let chunk_buf = &mut buf[..chunk];
-            resident_pages(chunk_start, chunk_buf).ok_or(LINUX_ESRCH)?;
+            let (first_unrecorded, has_unrecorded) =
+                multitask::with_current_user_process_state(|_, _, process_state| {
+                    let space = process_state.address_space();
+                    let vmas = process_state.vmas();
+                    let mut first_unrecorded = None;
+                    for (index, slot) in buf[..chunk].iter_mut().enumerate() {
+                        let addr = chunk_start + index as u64 * PAGE;
+                        let present = space.translate_user(VirtAddr::new(addr)).is_some();
+                        *slot = u8::from(present);
+                        if !present && first_unrecorded.is_none() && !vmas.contains_addr(addr) {
+                            first_unrecorded = Some(index);
+                        }
+                    }
+                    (first_unrecorded.unwrap_or(chunk), first_unrecorded.is_some())
+                })
+                .ok_or(LINUX_ESRCH)?;
+
             let mut valid = chunk;
             let mut hole = false;
-            for (index, &present) in chunk_buf.iter().enumerate() {
-                let addr = chunk_start + index as u64 * PAGE;
-                if present == 0 && span_containing(&spans, addr).is_none() {
-                    valid = index;
-                    hole = true;
-                    break;
+            if has_unrecorded {
+                let mut check_idx = first_unrecorded;
+                let mut covered_until = 0_u64;
+                while check_idx < chunk {
+                    if buf[check_idx] == 0 {
+                        let addr = chunk_start + check_idx as u64 * PAGE;
+                        if addr >= covered_until {
+                            let still_uncovered = multitask::with_current_user_process_state(|_, _, ps| {
+                                !ps.vmas().contains_addr(addr)
+                            })
+                            .unwrap_or(true);
+                            if still_uncovered {
+                                match multitask::first_user_mapping_conflict(
+                                    pid,
+                                    None,
+                                    addr,
+                                    chunk_start + chunk as u64 * PAGE,
+                                ) {
+                                    Ok(Some((s, e))) if s <= addr && e > addr => {
+                                        covered_until = e;
+                                    }
+                                    _ => {
+                                        valid = check_idx;
+                                        hole = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    check_idx += 1;
                 }
             }
             if valid > 0 {
-                write_user_bytes(vec_ptr + done as u64, &chunk_buf[..valid])?;
+                write_user_bytes(vec_ptr + done as u64, &buf[..valid])?;
             }
             if hole {
                 return Err(LINUX_ENOMEM);
@@ -247,15 +286,11 @@ pub(super) fn syscall_linux_mincore(start: u64, len: u64, vec_ptr: u64) -> u64 {
 // and live leaves before locking.
 
 fn memlock_limit() -> Result<u64, i64> {
-    let mut request = new_syscalld_request(SYSCALL_OFFLOAD_OP_LINUX_PRLIMIT64);
-    request.flags = linux_abi::RLIMIT_MEMLOCK;
-    request.mask = 0x2;
-    let payload = call_syscalld_payload(&request, LINUX_RLIMIT_SIZE)?;
-    Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
+    Ok(super::syscalld_ops::current_rlimit(linux_abi::RLIMIT_MEMLOCK)?.0)
 }
 
 fn caller_is_privileged() -> bool {
-    multitask::with_current_process_credentials(|security| security.euid() == 0).unwrap_or(false)
+    super::syscalld_ops::current_linux_euid() == Some(0)
 }
 
 /// Linux `can_do_mlock`: privileged, or a nonzero `RLIMIT_MEMLOCK`.
@@ -428,7 +463,7 @@ pub(super) fn syscall_linux_munlock(start: u64, len: u64) -> u64 {
     })())
 }
 
-fn validate_madvise_range(start: u64, len: u64) -> Result<Option<(u64, u64)>, i64> {
+pub(super) fn validate_madvise_range(start: u64, len: u64) -> Result<Option<(u64, u64)>, i64> {
     if start & (PAGE - 1) != 0 {
         return Err(LINUX_EINVAL);
     }
@@ -527,27 +562,12 @@ fn madvise_discard_range(
             return Ok(());
         }
         let holes = unmapped_ranges_with_spans(&spans, start, end)?;
-        if holes.is_empty() || syscalld_vma_covers_range(start, end - start) {
+        if holes.is_empty() || super::mm_direct_ops::current_vma_covers_range(start, end) {
             Ok(())
         } else {
             Err(LINUX_ENOMEM)
         }
     })())
-}
-
-/// Checks with `syscalld` whether `[start, start + len)` is covered by tracked
-/// VMAs (including `MmVmaKind::Reserved` `PROT_NONE` reservations that have not
-/// been materialized in Ring0's `pager_vma` table).
-fn syscalld_vma_covers_range(start: u64, len: u64) -> bool {
-    let mut request = new_syscalld_request(
-        rustos_user_abi::syscall::SYSCALL_OFFLOAD_OP_LINUX_MADVISE,
-    );
-    request.arg0 = start;
-    request.arg1 = len;
-    request.flags = linux_abi::MADV_DONTNEED | (1_u64 << 63);
-    call_syscalld(&request)
-        .and_then(|response| ensure_empty_syscalld_response(&response))
-        .is_ok()
 }
 
 pub(super) fn syscall_linux_madvise_dontneed(start: u64, len: u64, allow_locked: bool) -> u64 {
@@ -847,7 +867,7 @@ pub(super) fn syscall_linux_mremap(
     linux_result((|| {
         let request = validate_mremap(old_addr, old_size, new_size, flags, new_addr)?;
         let old_end = request.old_addr + request.old_len;
-        let hint = source_hint(&current_spans()?, request.old_addr, old_end);
+        let spans = current_spans()?;
         let grows = request.new_len > request.old_len;
         let extension_budget = if grows {
             let (is_locked, locked_bytes) =
@@ -871,22 +891,7 @@ pub(super) fn syscall_linux_mremap(
         } else {
             None
         };
-        let response = match call_syscalld_fast_mem(
-            SYSCALL_OFFLOAD_OP_LINUX_MREMAP,
-            request.old_addr,
-            request.old_len,
-            hint,
-            flags,
-            request.fixed.unwrap_or(0),
-            request.new_len,
-        ) {
-            Ok(response) => response,
-            Err(_) if !ipc_ops::service_registered(linux_abi::IPC_SERVICE_LINUX_SYSCALLD) => {
-                return Err(LINUX_ENOSYS);
-            }
-            Err(errno) => return Err(errno),
-        };
-        let result = decode_exact_payload::<u64>(&response.payload, response.payload_len)?;
+        let result = super::mm_direct_ops::execute_direct_mremap(&request, &spans)?;
         if let Some(budget) = extension_budget {
             let start = result + request.old_len;
             let end = result + request.new_len;

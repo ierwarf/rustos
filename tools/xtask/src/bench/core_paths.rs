@@ -50,6 +50,9 @@ pub(super) mod contract;
 
 pub(super) fn validate(run: &ParsedRun, suite: &str, linux: bool) -> Result<()> {
     ensure!(contract::is_suite(suite), "unknown core-path suite {suite}");
+    if suite == contract::ABI {
+        return validate_abi(run);
+    }
     ensure!(
         run.skipped.is_empty(),
         "core-path suite has skipped operations: {:?}",
@@ -151,6 +154,38 @@ pub(super) fn validate(run: &ParsedRun, suite: &str, linux: bool) -> Result<()> 
     Ok(())
 }
 
+/// The ABI census permits explicit non-timing outcomes, but every registered
+/// scenario must appear exactly once and a failed sample is never a timing row.
+fn validate_abi(run: &ParsedRun) -> Result<()> {
+    use std::collections::BTreeSet;
+    let mut seen = BTreeSet::new();
+    let anchors: Vec<_> = run.results.iter().filter(|row| row.name == HARDWARE_ANCHOR).collect();
+    ensure!(anchors.len() == 1 && anchors[0].iters == 50_000, "ABI census needs its complete hardware anchor");
+    for row in run.results.iter().filter(|row| row.name.starts_with("abi_")) {
+        ensure!(
+            contract::ABI_PROBES.contains(&row.name.as_str())
+                && seen.insert(row.name.as_str()) && row.iters == contract::ITERS as u64,
+            "unknown, duplicated or short ABI timing row: {}", row.name
+        );
+    }
+    for skip in &run.skipped {
+        let (name, reason) = skip.strip_prefix("name=")
+            .and_then(|entry| entry.split_once(" reason="))
+            .ok_or_else(|| anyhow::anyhow!("malformed ABI outcome: {skip}"))?;
+        let valid_reason = matches!(reason, "abi-fixture" | "abi-semantics")
+            || reason.strip_prefix("abi-errno-").and_then(|n| n.parse::<u16>().ok())
+                .is_some_and(|n| (1..=4095).contains(&n));
+        ensure!(
+            valid_reason && contract::ABI_PROBES.contains(&name) && seen.insert(name),
+            "invalid or duplicated ABI outcome: {skip}"
+        );
+    }
+    for name in contract::ABI_PROBES {
+        ensure!(seen.contains(name), "missing ABI scenario {name}");
+    }
+    Ok(())
+}
+
 pub(super) fn render_quality(run: &ParsedRun) -> String {
     let mut table = String::from(
         "\ncore-path tail quality (raw; <=1.5 required, failures are not filtered):\n",
@@ -181,6 +216,7 @@ pub(super) struct Capture {
     app: String,
     kernel: String,
     ui: String,
+    seek_fixture: Option<String>,
     suite: String,
     vcpus: u8,
 }
@@ -188,6 +224,39 @@ pub(super) struct Capture {
 fn file_hash(path: &std::path::Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     Ok(format!("{:x}", Sha256::digest(std::fs::read(path)?)))
+}
+
+/// Bind the Linux initramfs fixture to the exact boot-image entry selected
+/// by vfsd, not just to another file with the same pathname or length.
+fn seek_fixture(config: &crate::config::Config) -> Result<(std::path::PathBuf, String)> {
+    use anyhow::Context;
+    use boot_protocol::{
+        EARLY_SYSTEM_ENTRY_BYTES, EARLY_SYSTEM_HEADER_BYTES, EarlySystemEntry, EarlySystemHeader,
+    };
+    use sha2::{Digest, Sha256};
+    let name = contract::SEEK_IMMUTABLE_PATH.to_str()?.trim_start_matches('/');
+    let path = config.image_dir.join(name);
+    let image = std::fs::read(config.image_dir.join("system/boot/early-system.img"))?;
+    let header = EarlySystemHeader::decode(&image).context("seek fixture boot image header")?;
+    ensure!(usize::try_from(header.total_bytes)? == image.len(), "seek fixture boot image length mismatch");
+    let table_end = EARLY_SYSTEM_HEADER_BYTES.checked_add(
+        usize::try_from(header.entry_count)?.checked_mul(EARLY_SYSTEM_ENTRY_BYTES).context("seek fixture table size")?,
+    ).context("seek fixture table extent")?;
+    let table = image.get(EARLY_SYSTEM_HEADER_BYTES..table_end).context("seek fixture entry table")?;
+    for cell in table.chunks_exact(EARLY_SYSTEM_ENTRY_BYTES) {
+        let entry = EarlySystemEntry::decode(cell, header).context("seek fixture boot image entry")?;
+        if entry.path_bytes() != Some(name.as_bytes()) { continue; }
+        let start = usize::try_from(entry.payload_offset)?;
+        let end = start.checked_add(usize::try_from(entry.payload_len)?).context("seek fixture payload extent")?;
+        let bytes = image.get(start..end).context("seek fixture payload")?;
+        let digest = Sha256::digest(bytes);
+        let actual: [u8; 32] = digest.into();
+        ensure!(actual == entry.sha256, "seek fixture boot image digest mismatch");
+        let sha = format!("{digest:x}");
+        ensure!(sha == file_hash(&path)?, "seek fixture differs from its boot image entry");
+        return Ok((path, sha));
+    }
+    Err(anyhow::anyhow!("seek fixture missing from the boot image"))
 }
 
 impl Capture {
@@ -222,12 +291,21 @@ impl Capture {
             config.artifact_nucleus_elf_path(),
             directory.join("nucleus.elf"),
         )?;
+        let fixture = if suite == contract::SEEK {
+            let (path, hash) = seek_fixture(config)?;
+            fs::copy(path, directory.join("seek-fixture.elf"))?;
+            ensure!(file_hash(&directory.join("seek-fixture.elf"))? == hash, "seek fixture archive mismatch");
+            Some(hash)
+        } else {
+            None
+        };
         Ok(Self {
             directory,
             source,
             app,
             kernel,
             ui,
+            seek_fixture: fixture,
             suite: suite.to_owned(),
             vcpus,
         })
@@ -253,6 +331,10 @@ impl Capture {
         let staged = self.app == file_hash(&config.image_dir.join("apps/ipcbench/ipcbench.elf"))?
             && self.kernel == file_hash(&config.image_dir.join("nucleus.elf"))?
             && self.ui == file_hash(&config.image_dir.join("services/uiserver/uiserver.elf"))?;
+        let staged = staged && match &self.seek_fixture {
+            Some(expected) => seek_fixture(config)?.1 == *expected,
+            None => true,
+        };
         let dvm_log = config.build_dir.join("kvm/linux-dvm-serial.log");
         let dvm_log_hash = if dvm_log.exists() {
             fs::copy(&dvm_log, self.directory.join("linux-dvm-serial.log"))?;
@@ -269,12 +351,20 @@ impl Capture {
             "source_revision":revision.trim(),
             "source_tree_hash":self.source, "ipcbench_sha256":self.app, "nucleus_sha256":self.kernel,
             "uiserver_sha256":self.ui, "dvm_serial_sha256":dvm_log_hash,
+            "seek_fixture_sha256":self.seek_fixture,
             "launch_ok":launch_ok, "source_and_elf_unchanged":unchanged, "staged_elf_match":staged,
             "warmup_counts":{"primitive":contract::WARMUP,"bulk":contract::DATA_WARMUP},
             "host_boot_id":fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
             "profiles":{"ipc":project.ipc_telemetry.phase_profile, "scheduler":project.scheduler_telemetry.phase_profile,
                 "lock":project.lock_telemetry.phase_profile, "syscall":project.syscall_telemetry.phase_profile,
-                "usermem":project.usermem_telemetry.phase_profile, "lifecycle":project.lifecycle_telemetry.phase_profile}});
+                "usermem":project.usermem_telemetry.phase_profile, "lifecycle":project.lifecycle_telemetry.phase_profile,
+                "vfs_control":std::env::var_os("RUSTOS_VFS_CONTROL_PROFILE").is_some(),
+                "rootd_eager_checkpoint_watch":std::env::var_os("RUSTOS_ROOTD_EAGER_CHECKPOINT_WATCH").is_some(),
+                "vfs_remote_seek_control":std::env::var_os("RUSTOS_VFS_REMOTE_SEEK").is_some(),
+                "vfs_durable_seek_end_control":std::env::var_os("RUSTOS_VFS_DURABLE_SEEK_END").is_some(),
+                "vfs_query_immutable_eof_control":std::env::var_os("RUSTOS_VFS_QUERY_IMMUTABLE_EOF").is_some(),
+                "vfs_legacy_directory_and_tmpfs_cursor":std::env::var_os("RUSTOS_VFS_LEGACY_DIRECTORY_AND_TMPFS_CURSOR").is_some(),
+                "vfs_legacy_deferred_ring_shift":std::env::var_os("RUSTOS_VFS_LEGACY_DEFERRED_RING_SHIFT").is_some()}});
         fs::write(
             self.directory.join("metadata.json"),
             serde_json::to_vec_pretty(&report)?,
@@ -314,8 +404,13 @@ pub(crate) fn linux_guest(config: &crate::config::Config, suite: &str, vcpus: u8
     crate::build::build(config, false)?;
     let source = crate::formal_contracts::source_tree_hash(&config.root_dir)?;
     let hash = app_hash(config)?;
-    let output = Command::new("python3")
-        .arg(config.root_dir.join("tools/bench/run-linux-guest.py"))
+    let fixture = if suite == contract::SEEK { Some(seek_fixture(config)?) } else { None };
+    let mut runner = Command::new("python3");
+    runner.arg(config.root_dir.join("tools/bench/run-linux-guest.py"));
+    if let Some((path, hash)) = &fixture {
+        runner.arg("--seek-fixture").arg(path).arg("--seek-fixture-sha256").arg(hash);
+    }
+    let output = runner
         .args(["--binary"])
         .arg(
             config
@@ -347,6 +442,10 @@ pub(crate) fn linux_guest(config: &crate::config::Config, suite: &str, vcpus: u8
             .join("metadata.json"),
     )?)?;
     validate_linux_completion(&metadata, &raw)?;
+    if let Some((_, hash)) = &fixture {
+        ensure!(metadata["seek_fixture_sha256"].as_str() == Some(hash.as_str())
+            && seek_fixture(config)?.1 == *hash, "Linux seek fixture mismatch");
+    }
     println!(
         "{}{}{}",
         super::render(run.tsc_khz, &run.results, &run.skipped),
@@ -408,6 +507,8 @@ pub(super) fn compare_linux(
 ) -> Result<String> {
     use anyhow::Context;
     use std::fs;
+    ensure!(std::env::var_os("RUSTOS_VFS_CONTROL_PROFILE").is_none(),
+        "VFS control profile is diagnostic; no Linux ratio claim");
     let raw = fs::read_to_string(path)?;
     let linux = super::parse_log(&raw)?;
     validate(&linux, suite, true)?;
@@ -441,6 +542,10 @@ pub(super) fn compare_linux(
         metadata["ipcbench_sha256"].as_str() == Some(app_hash(config)?.as_str()),
         "Linux baseline used a different ipcbench ELF"
     );
+    if suite == contract::SEEK {
+        ensure!(metadata["seek_fixture_sha256"].as_str() == Some(seek_fixture(config)?.1.as_str()),
+            "Linux baseline used a different immutable seek fixture");
+    }
     let anchor = |data: &ParsedRun| {
         data.results
             .iter()
@@ -516,6 +621,26 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn abi_census_requires_one_timing_or_explicit_outcome_per_probe() {
+        let mut log = log().lines().take(3).collect::<Vec<_>>().join("\n") + "\n";
+        for name in contract::ABI_PROBES {
+            log.push_str(&format!("ipcbench: skip name={name} reason=abi-errno-38\n"));
+        }
+        log.push_str("ipcbench: end\n");
+        let check = |log: &str| validate(&super::super::parse_log(log).unwrap(), contract::ABI, false);
+        check(&log).unwrap();
+        for broken in [
+            log.replace("ipcbench: skip name=abi_openat2 reason=abi-errno-38\n", ""),
+            log.replace("name=abi_openat2", "name=abi_access"),
+            log.replace("reason=abi-errno-38", "reason=abi-errno-0"),
+            log.replace("name=abi_openat2", "name=unknown"),
+            log.replace("ipcbench: end", "ipcbench: result name=abi_access iters=2000 min=40 p50=100 p99=150 max=500 mean=110 min_ns=10 p50_ns=25\nipcbench: end"),
+        ] {
+            assert!(check(&broken).is_err());
         }
     }
 

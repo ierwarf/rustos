@@ -60,6 +60,7 @@ const LINUX_EOPNOTSUPP_ERRNO: i64 = 95;
 
 #[derive(Clone)]
 enum FileMappingSource {
+    KernelVfs(kernel_ps::api::KernelVfsHandle),
     Remote { remote_id: u64, path: String },
 }
 
@@ -144,6 +145,36 @@ pub(super) fn syscall_linux_rustos_mm_broker(args_ptr: u64) -> u64 {
             record_mm_broker_refusal(&args, errno);
             linux_errno(errno)
         }
+    }
+}
+
+pub(super) fn execute_mm_broker_op(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
+    let outcome = match args.op {
+        MM_BROKER_OP_QUERY_LAYOUT => broker_query_layout(args, t),
+        MM_BROKER_OP_QUERY_CONFLICT => broker_query_conflict(args, t),
+        MM_BROKER_OP_DESCRIBE_FD => broker_describe_fd(args, t),
+        MM_BROKER_OP_BIND_LIBRARY => broker_bind_library(args, t),
+        MM_BROKER_OP_PREPARE_RESIDENT => broker_prepare_resident(args, t),
+        MM_BROKER_OP_MAP_ANON => broker_map_anon(args, t),
+        MM_BROKER_OP_MAP_FILE_PRIVATE => broker_map_file_private(args, t),
+        MM_BROKER_OP_MAP_MEMFD_SHARED => broker_map_memfd_shared(args, t),
+        MM_BROKER_OP_MAP_FILE_SHARED => file_shared::broker_map_file_shared(args, t),
+        MM_BROKER_OP_MAP_DEVICE_SHARED => broker_map_device_shared(args, t),
+        MM_BROKER_OP_PROTECT => broker_protect(args, t),
+        MM_BROKER_OP_UNMAP => broker_unmap(args, t),
+        MM_BROKER_OP_MOVE => broker_move(args, t),
+        _ => Err(LINUX_EINVAL),
+    };
+    match (outcome, args.op) {
+        (
+            Ok(()),
+            MM_BROKER_OP_MAP_ANON
+            | MM_BROKER_OP_MAP_FILE_PRIVATE
+            | MM_BROKER_OP_MAP_FILE_SHARED
+            | MM_BROKER_OP_MAP_MEMFD_SHARED
+            | MM_BROKER_OP_MAP_DEVICE_SHARED,
+        ) => lock_new_mapping_for_mlockall(args, t),
+        (outcome, _) => outcome,
     }
 }
 
@@ -534,6 +565,13 @@ fn bound_library_object(t: MmTarget, fd: u64) -> Option<(u64, u64)> {
                 return None;
             }
             match entry.handle() {
+                KernelHandle::KernelVfs(kv) if kv.kind() == RemoteVfsHandleKind::File => {
+                    let desc = super::kernel_vfs::KernelVfsDescription::as_desc(kv)?;
+                    match desc.library_binding() {
+                        LibraryBinding::Bound { object } => Some((object, kv.len())),
+                        _ => None,
+                    }
+                }
                 KernelHandle::RemoteVfs(remote) if remote.kind() == RemoteVfsHandleKind::File => {
                     match remote.library_binding() {
                         LibraryBinding::Bound { object } => Some((object, remote.len())),
@@ -554,28 +592,72 @@ fn bound_library_object(t: MmTarget, fd: u64) -> Option<(u64, u64)> {
 /// process-state lock held, so the handle is re-checked (same handle token,
 /// same remote id) before the binding is recorded.
 fn broker_bind_library(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
+    let demand_len = if args.flags & MM_BROKER_BIND_FLAG_DEMAND != 0 {
+        args.len
+    } else {
+        0
+    };
+    let result = match broker_bind_library_inner(t, args.fd, demand_len, args.deadline_ns)? {
+        Some((object, len)) => RustosMmLibraryBindBrokerResult {
+            bound: 1,
+            object,
+            len,
+        },
+        None => RustosMmLibraryBindBrokerResult::default(),
+    };
+    write_out(args, &result)
+}
+
+pub(super) fn execute_mm_bind_library(
+    t: MmTarget,
+    fd: u64,
+    demand_len: u64,
+    deadline_ns: u64,
+) -> Result<bool, i64> {
+    Ok(broker_bind_library_inner(t, fd, demand_len, deadline_ns)?.is_some())
+}
+
+fn broker_bind_library_inner(
+    t: MmTarget,
+    fd: u64,
+    demand_len: u64,
+    deadline_ns: u64,
+) -> Result<Option<(u64, u64)>, i64> {
     struct Snapshot {
         token: u64,
         remote_id: u64,
         len: u64,
         binding: LibraryBinding,
+        local_identity: Option<Option<rustos_user_abi::syscall::VfsFileIdentityWire>>,
     }
     let Some(snapshot) = multitask::with_process_state_by_generation_mut(
         t.pid,
         t.process_generation,
         t.mm_generation,
         |process_state| {
-            let entry = process_state.handles().get_entry(args.fd).ok_or(LINUX_EBADF)?;
+            let entry = process_state.handles().get_entry(fd).ok_or(LINUX_EBADF)?;
             if !entry.rights().allows_read() {
                 return Err(LINUX_EACCES);
             }
             match entry.handle() {
+                KernelHandle::KernelVfs(kv) if kv.kind() == RemoteVfsHandleKind::File => {
+                    let desc = super::kernel_vfs::KernelVfsDescription::as_desc(kv)
+                        .ok_or(LINUX_EBADF)?;
+                    Ok(Snapshot {
+                        token: kv.token_id(),
+                        remote_id: 0,
+                        len: kv.len(),
+                        binding: desc.library_binding(),
+                        local_identity: Some(desc.early_file_identity()),
+                    })
+                }
                 KernelHandle::RemoteVfs(remote) if remote.kind() == RemoteVfsHandleKind::File => {
                     Ok(Snapshot {
                         token: remote.token_id(),
                         remote_id: remote.remote_id(),
                         len: remote.len(),
                         binding: remote.library_binding(),
+                        local_identity: None,
                     })
                 }
                 _ => Err(LINUX_EINVAL),
@@ -585,20 +667,14 @@ fn broker_bind_library(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64
         return Err(LINUX_ESRCH);
     };
     let snapshot = snapshot?;
-    let not_bound = RustosMmLibraryBindBrokerResult::default();
-    // syscalld's policy says this mapping is large enough to justify a demand
-    // object; `len` is the mapping length it will ask for next.
-    let demand_requested = args.flags & MM_BROKER_BIND_FLAG_DEMAND != 0 && args.len != 0;
+    let demand_requested = demand_len != 0;
 
     // Already attested: revalidate the generation and answer without IPC.
     match snapshot.binding {
         LibraryBinding::Bound { object } => {
             if let Ok(view) = REGISTRY.lock().view(object) {
                 if view.len == snapshot.len {
-                    return write_out(
-                        args,
-                        &RustosMmLibraryBindBrokerResult { bound: 1, object, len: view.len },
-                    );
+                    return Ok(Some((object, view.len)));
                 }
             }
         }
@@ -606,7 +682,7 @@ fn broker_bind_library(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64
             // A verdict recorded for a small mapping said "no object", not "no
             // object may ever be created"; a demand request re-attests once.
             if registry_epoch == REGISTRY.lock().epoch() && !demand_requested {
-                return write_out(args, &not_bound);
+                return Ok(None);
             }
         }
         LibraryBinding::Unknown => {}
@@ -615,29 +691,37 @@ fn broker_bind_library(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64
     // nothing will be created; do not spend a vfsd round trip.
     if !demand_requested && !REGISTRY.lock().has_sealed_objects() {
         crate::library_cache::note_decline(crate::library_cache::Decline::NothingSealed, 0);
-        return write_out(args, &not_bound);
+        return Ok(None);
     }
 
     // vfsd attestation failing (timeout, ENOENT, a non-volume file) is "not
     // eligible", never an error for the mmap that follows.
     let attested;
-    let decision = match offload_ops::call_remote_vfs_file_identity(
-        snapshot.remote_id,
-        t.pid,
-        CallerDeadline::from_wire(args.deadline_ns),
-    ) {
-        Ok(file) => {
+    let decision = match snapshot.local_identity {
+        Some(Some(file)) => {
             let decision = decide_bind(&REGISTRY.lock(), &file, snapshot.len);
             attested = file;
             decision
         }
-        Err(errno) => {
-            crate::library_cache::note_decline(
-                crate::library_cache::Decline::AttestFailed,
-                errno as u64,
-            );
-            return write_out(args, &not_bound);
-        }
+        Some(None) => return Ok(None),
+        None => match offload_ops::call_remote_vfs_file_identity(
+            snapshot.remote_id,
+            t.pid,
+            CallerDeadline::from_wire(deadline_ns),
+        ) {
+            Ok(file) => {
+                let decision = decide_bind(&REGISTRY.lock(), &file, snapshot.len);
+                attested = file;
+                decision
+            }
+            Err(errno) => {
+                crate::library_cache::note_decline(
+                    crate::library_cache::Decline::AttestFailed,
+                    errno as u64,
+                );
+                return Ok(None);
+            }
+        },
     };
     // No pager-warmed object matches. For a large private mapping of an exactly
     // attested immutable file, create the file's demand object instead; the map
@@ -673,8 +757,14 @@ fn broker_bind_library(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64
         t.process_generation,
         t.mm_generation,
         |process_state| {
-            let slot = process_state.handles_mut().get_mut(args.fd).ok_or(LINUX_EBADF)?;
+            let slot = process_state.handles_mut().get_mut(fd).ok_or(LINUX_EBADF)?;
             match slot {
+                KernelHandle::KernelVfs(kv) if kv.token_id() == snapshot.token => {
+                    if let Some(desc) = super::kernel_vfs::KernelVfsDescription::as_desc(kv) {
+                        desc.set_library_binding(binding);
+                    }
+                    Ok(())
+                }
                 KernelHandle::RemoteVfs(remote)
                     if remote.token_id() == snapshot.token
                         && remote.remote_id() == snapshot.remote_id =>
@@ -691,11 +781,8 @@ fn broker_bind_library(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64
     };
     recorded?;
     match decision {
-        BindDecision::Bound(object) => write_out(
-            args,
-            &RustosMmLibraryBindBrokerResult { bound: 1, object, len: snapshot.len },
-        ),
-        BindDecision::NotEligible { .. } => write_out(args, &not_bound),
+        BindDecision::Bound(object) => Ok(Some((object, snapshot.len))),
+        BindDecision::NotEligible { .. } => Ok(None),
     }
 }
 
@@ -1808,36 +1895,38 @@ fn unmap_process_range(
         return Err(LINUX_ENOMEM);
     }
     let mut external_segments = Vec::new();
-    external_segments.extend(
-        process_state
-            .shared_memfd_overlap_segments(start, end)
-            .into_iter()
-            .map(|(segment_start, segment_len)| {
-                (
-                    segment_start,
-                    segment_start.saturating_add(segment_len as u64),
-                )
-            }),
-    );
-    external_segments.extend(
-        process_state
-            .shared_region_overlap_segments(start, end)
-            .into_iter()
-            .map(|(segment_start, segment_len)| {
-                (segment_start, segment_start.saturating_add(segment_len))
-            }),
-    );
-    external_segments.extend(process_state.external_physical_overlap_segments(start, end));
-    external_segments.extend(process_state.device_buffer_overlap_segments(start, end));
-    external_segments.extend(
-        process_state
-            .handles()
-            .surface_overlap_segments(start, end)
-            .into_iter()
-            .map(|(segment_start, segment_len)| {
-                (segment_start, segment_start.saturating_add(segment_len))
-            }),
-    );
+    if process_state.has_external_backing_in(start, end) {
+        external_segments.extend(
+            process_state
+                .shared_memfd_overlap_segments(start, end)
+                .into_iter()
+                .map(|(segment_start, segment_len)| {
+                    (
+                        segment_start,
+                        segment_start.saturating_add(segment_len as u64),
+                    )
+                }),
+        );
+        external_segments.extend(
+            process_state
+                .shared_region_overlap_segments(start, end)
+                .into_iter()
+                .map(|(segment_start, segment_len)| {
+                    (segment_start, segment_start.saturating_add(segment_len))
+                }),
+        );
+        external_segments.extend(process_state.external_physical_overlap_segments(start, end));
+        external_segments.extend(process_state.device_buffer_overlap_segments(start, end));
+        external_segments.extend(
+            process_state
+                .handles()
+                .surface_overlap_segments(start, end)
+                .into_iter()
+                .map(|(segment_start, segment_len)| {
+                    (segment_start, segment_start.saturating_add(segment_len))
+                }),
+        );
+    }
     // One preflight/commit over the ENTIRE range: per-segment mutation
     // could remove a pager prefix, then fail allocation/ownership checks
     // on a later borrowed segment and restore misleading VMA authority.
@@ -1857,6 +1946,9 @@ fn file_mapping_source(t: MmTarget, fd: u64) -> Result<FileMappingSource, i64> {
             return Err(LINUX_EACCES);
         }
         match entry.handle() {
+            KernelHandle::KernelVfs(kv) if kv.kind() == RemoteVfsHandleKind::File => {
+                Ok(FileMappingSource::KernelVfs(kv.clone()))
+            }
             KernelHandle::RemoteVfs(remote) if remote.kind() == RemoteVfsHandleKind::File => {
                 Ok(FileMappingSource::Remote {
                     remote_id: remote.remote_id(),
@@ -1975,6 +2067,11 @@ fn read_source_range(
         let file_offset = offset.checked_add(filled as u64).ok_or(LINUX_EOVERFLOW)?;
         let count = buf.len() - filled;
         let read = match source {
+            FileMappingSource::KernelVfs(kv) => {
+                let desc = super::kernel_vfs::KernelVfsDescription::as_desc(kv)
+                    .ok_or(LINUX_EBADF)?;
+                desc.pread(file_offset, &mut buf[filled..])?
+            }
             FileMappingSource::Remote { remote_id, path } => {
                 match kernel_io_manager::api::block::read_bootstrap_file_range(
                     path,
