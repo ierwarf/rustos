@@ -941,6 +941,16 @@ path = "kernel/compat/src/user/syscall/linux/mm_query_ops.rs"
 models = ["mm-request-lease/MmRequestLease"]
 
 [[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/mm_direct_ops.rs"
+severity = "critical"
+flows = ["memory-map", "pager-vma-publication"]
+reason = "Direct Linux mappings must preserve exact process/MM authority and keep VMA publication consistent with page-table effects. The owning models route these checks; they do not prove Linux syscall semantics."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/mm_direct_ops.rs"
+models = ["page-table-lifecycle/PageTableLifecycle", "pager-vma-publication/PagerVmaPublication"]
+
+[[risk_surfaces]]
 path = "kernel/compat/src/user/syscall/linux/openat_flags_ops.rs"
 severity = "critical"
 flows = ["vfs-open-description"]
@@ -2832,6 +2842,28 @@ models = [
     "commercial-service-envelope/CommercialServiceEnvelope",
     "service-call-authority/ServiceCallAuthority",
 ]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/vfs_description_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "job-policy-control"]
+reason = "The delegated checkpoint broker must pin the current positive service grant and enforce the provider Job ceiling while committing exact client quota and durable replay custody."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/vfs_description_ops.rs"
+models = ["vfs-delegated-description/VfsDelegatedDescription", "service-call-authority/ServiceCallAuthority", "job-policy-lifecycle/JobPolicyLifecycle"]
+
+[[source_mappings]]
+path = "kernel/ps/src/multitask/process_table/jobs/vfs_description.rs"
+models = ["vfs-delegated-description/VfsDelegatedDescription", "job-lifecycle/JobLifecycle"]
+
+[[source_mappings]]
+path = "services/vfsd/src/state_delegated.rs"
+models = ["vfs-delegated-description/VfsDelegatedDescription", "vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[source_mappings]]
+path = "libs/rustos-user-abi/src/syscall/vfs_description.rs"
+models = ["vfs-delegated-description/VfsDelegatedDescription"]
 
 [[source_mappings]]
 path = "kernel/compat/src/user/syscall/linux/checkpoint_journal_ops.rs"

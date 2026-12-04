@@ -267,7 +267,7 @@ impl VfsState {
         request: &VfsIpcRequest,
         path: &str,
         flags: u64,
-    ) -> Result<(u64, RemoteHandle, Option<u64>), i32> {
+    ) -> Result<(u64, Option<u64>), i32> {
         let id = request.arg3;
         if id == 0 {
             return Err(EINVAL);
@@ -295,7 +295,7 @@ impl VfsState {
                 // An idempotent open replay may arrive after a lost receipt
                 // or a restarted vfsd. Fund only once per exact description.
                 self.bill_open_description(id, request.pid)?;
-                Ok((id, handle, None))
+                Ok((id, None))
             } else {
                 Err(EINVAL)
             };
@@ -534,7 +534,7 @@ impl VfsState {
         if let (Ok(_), Some(bytes)) = (&result, pending_proc_snapshot) {
             insert_proc_snapshot(id, bytes);
         }
-        result.map(|(id, handle)| (id, handle, immutable_boot_len))
+        result.map(|id| (id, immutable_boot_len))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -548,7 +548,7 @@ impl VfsState {
         (mount_id, node): (u64, u64),
         reset_live_len: bool,
         is_tmpfile: bool,
-    ) -> Result<(u64, RemoteHandle), i32> {
+    ) -> Result<u64, i32> {
         let accmode = flags & linux_abi::O_ACCMODE;
         let writable = accmode != linux_abi::O_RDONLY;
         let append = (flags & linux_abi::O_APPEND) != 0;
@@ -575,13 +575,46 @@ impl VfsState {
             last_start: flags,
             last_result: 0,
         };
-        // Never publish a new open description without charging its exact
-        // client Job. The storage metadata lock has been dropped above and
-        // the rootd control IPC runs in the service receiver, not ring0.
+        // Never expose a description before charging the exact client Job.
+        // The storage metadata lock is not held across the custody commit.
+        if self.delegated && request.op == VFS_IPC_OP_OPENAT {
+            self.commit_delegated_open(request, id, &handle)?;
+        } else {
+            // Inotify and pinned-object reopen continue to use rootd, as
+            // does the legacy measurement control.
+            self.commit_legacy_open(request, id, &handle)?;
+        }
+        if self.handles.insert(id, handle).is_some() {
+            debug_line(&format!(
+                "vfsd: open failed stage=install errno={EIO} path={path}"
+            ));
+            return Err(EIO);
+        }
+        let allow_clean_bind =
+            (!writable || (flags & linux_abi::O_ACCMODE) != linux_abi::O_WRONLY)
+                && self.inotify.total_watch_count() == 0;
+        let allow_writable_bind =
+            writable && !append && self.inotify.total_watch_count() == 0;
+        if mount_id != 0 && node == 0 {
+            lock_vfs_storage().note_open_node_and_bind(
+                path,
+                metadata.len,
+                reset_live_len,
+                id,
+                allow_clean_bind,
+                allow_writable_bind,
+            );
+        }
+        Ok(id)
+    }
+
+    fn commit_legacy_open(
+        &mut self, request: &VfsIpcRequest, id: u64, handle: &RemoteHandle,
+    ) -> Result<(), i32> {
         let checkpoint_res = match self.prepare_open_charge(id, request.pid) {
-            Ok(Ok(())) => self.checkpoint_open_description(request, id, &handle),
+            Ok(Ok(())) => self.checkpoint_open_description(request, id, handle),
             Ok(Err(charge_frame)) => {
-                let items = self.checkpoint_open_items(request, id, &handle)?;
+                let items = self.checkpoint_open_items(request, id, handle)?;
                 let (pending, first_limit) = {
                     let mirror = VfsCheckpointMirror {
                         volatile_operations: &mut self.volatile_checkpoint_operations,
@@ -659,30 +692,7 @@ impl VfsState {
             }
             return Err(vfsd::open_billing::failed_open_checkpoint_errno(errno, refund));
         }
-        // This source point remains before the live handle table insert.
-        // No later fallible transition may forget this exact client ticket.
-        if self.handles.insert(id, handle.clone()).is_some() {
-            debug_line(&format!(
-                "vfsd: open failed stage=install errno={EIO} path={path}"
-            ));
-            return Err(EIO);
-        }
-        let allow_clean_bind =
-            (!writable || (flags & linux_abi::O_ACCMODE) != linux_abi::O_WRONLY)
-                && self.inotify.total_watch_count() == 0;
-        let allow_writable_bind =
-            writable && !append && self.inotify.total_watch_count() == 0;
-        if mount_id != 0 && node == 0 {
-            lock_vfs_storage().note_open_node_and_bind(
-                path,
-                metadata.len,
-                reset_live_len,
-                id,
-                allow_clean_bind,
-                allow_writable_bind,
-            );
-        }
-        Ok((id, handle))
+        Ok(())
     }
 
     fn read_remote_into(

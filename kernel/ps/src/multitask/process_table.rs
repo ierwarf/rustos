@@ -416,6 +416,7 @@ struct ProcessTable {
     /// process crash and cannot be forged by a guessed PID/JobId.
     session_tokens: [jobs::SessionToken; jobs::SESSION_TOKEN_SLOTS],
     session_owners: [jobs::SessionOwner; jobs::SESSION_OWNER_SLOTS],
+    vfs_descriptions: jobs::DescriptionLedger,
     reap_queue: [Option<ProcessHandle>; REAP_QUEUE_CAPACITY],
     reap_len: usize,
     reap_scan_pending: bool,
@@ -434,6 +435,7 @@ impl ProcessTable {
             },
             session_tokens: [jobs::SessionToken::EMPTY; jobs::SESSION_TOKEN_SLOTS],
             session_owners: [jobs::SessionOwner::EMPTY; jobs::SESSION_OWNER_SLOTS],
+            vfs_descriptions: jobs::DescriptionLedger::new(),
             reap_queue: [None; REAP_QUEUE_CAPACITY],
             reap_len: 0,
             reap_scan_pending: false,

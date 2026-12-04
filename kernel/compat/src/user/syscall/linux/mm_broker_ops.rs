@@ -1701,19 +1701,7 @@ fn broker_unmap(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
                 // rest present; dropping the record then would hide them from
                 // `unmap_process_range`'s external-segment list, and every later
                 // munmap of the remainder is refused as a foreign leaf.
-                let covered: Vec<(u64, u64)> = state
-                    .handles()
-                    .surface_overlap_segments(0, u64::MAX)
-                    .into_iter()
-                    .filter(|&(seg_start, seg_len)| {
-                        seg_start >= start && seg_start.saturating_add(seg_len) <= end
-                    })
-                    .collect();
-                for (seg_start, seg_len) in covered {
-                    state
-                        .handles_mut()
-                        .clear_surface_mappings_in_range(seg_start, seg_len);
-                }
+                state.handles_mut().clear_covered_surface_mappings(start, end);
             },
         )
     });

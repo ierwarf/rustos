@@ -52,6 +52,9 @@ const FUTEX_KEY_BUCKETS: usize = 128;
 const FUTEX_TASK_BUCKETS: usize = 64;
 const FUTEX_EMPTY: u32 = u32::MAX;
 
+static FUTEX_TASK_BUCKET_COUNTS: [core::sync::atomic::AtomicU32; FUTEX_TASK_BUCKETS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; FUTEX_TASK_BUCKETS];
+
 #[derive(Clone, Copy)]
 struct FutexSlot {
     waiter: FutexWaiter,
@@ -173,6 +176,8 @@ impl FutexWaiterTable {
             self.slots[head as usize].task_prev = slot;
         }
         self.task_buckets[b] = slot;
+        // ORDERING: publish this task-bucket occupancy after linking its slot.
+        FUTEX_TASK_BUCKET_COUNTS[b].fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 
     fn unlink_task(&mut self, slot: u32, task_id: u64) {
@@ -189,6 +194,8 @@ impl FutexWaiterTable {
         }
         self.slots[slot as usize].task_prev = FUTEX_EMPTY;
         self.slots[slot as usize].task_next = FUTEX_EMPTY;
+        // ORDERING: publish reduced occupancy only after unlinking the slot.
+        FUTEX_TASK_BUCKET_COUNTS[b].fetch_sub(1, core::sync::atomic::Ordering::Release);
     }
 
     fn remove_slot(&mut self, slot: u32) {
@@ -866,7 +873,9 @@ fn futex_wait(
     let still_waiting = take_futex_waiter(task_id);
     let timed_out = still_waiting
         && deadline_at.is_some_and(|deadline| deadline.reached());
-    crate::arch::rtc::disarm_sleep_waiter(task_id);
+    if deadline_at.is_some() {
+        crate::arch::rtc::disarm_sleep_waiter(task_id);
+    }
     let interrupted = !timed_out && still_waiting && current_wait_interrupted();
     if timed_out {
         Err(LINUX_ETIMEDOUT)
@@ -1276,6 +1285,13 @@ pub(crate) fn cleanup_retired_task_waiter(task_id: u64) -> bool {
 }
 
 fn take_futex_waiter(task_id: u64) -> bool {
+    let tb = FutexWaiterTable::task_bucket(task_id);
+    // ORDERING: consume the task-bucket hint for a task cleaning up its own
+    // wait or an already-retired task. Neither can register concurrently.
+    // This does not authorize an empty-key WAKE fast path.
+    if FUTEX_TASK_BUCKET_COUNTS[tb].load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     let mut waiters = FUTEX_WAITERS.lock();
     waiters.take_task(task_id)
 }
@@ -1299,6 +1315,9 @@ fn wake_futex_waiters(key: FutexKey, max_wake: usize, bitset: u32) -> usize {
     if max_wake == 0 {
         return 0;
     }
+    // Even an empty result must serialize with WAIT's compare-and-insert.
+    // A waiter in another mm can hold this lock with no slot published yet;
+    // an unlocked empty-count observation would miss that waiter.
     if max_wake <= INLINE_WAKE_CAP {
         let mut task_ids = [0_u64; INLINE_WAKE_CAP];
         let wake_count = {

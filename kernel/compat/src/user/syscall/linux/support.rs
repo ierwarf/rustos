@@ -338,7 +338,7 @@ fn sanitize_signal_mask(mask: u64) -> u64 {
     mask & !unblockable
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn signal_selection_is_current(
     pending: u64,
     mask: u64,

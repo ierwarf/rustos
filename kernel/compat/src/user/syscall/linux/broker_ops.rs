@@ -23,6 +23,8 @@ mod job_ops;
 mod task_capacity_ops;
 #[path = "checkpoint_journal_ops.rs"]
 mod checkpoint_journal_ops;
+#[path = "vfs_description_ops.rs"]
+mod vfs_description_ops;
 #[path = "service_policy_ops.rs"]
 pub(in crate::user::syscall::linux) mod service_policy_ops;
 #[path = "job_policy_ops.rs"]
@@ -43,6 +45,7 @@ use input_broker_ops::*;
 use job_ops::*;
 use task_capacity_ops::*;
 use checkpoint_journal_ops::*;
+use vfs_description_ops::*;
 use service_policy_ops::*;
 use job_policy_ops::*;
 use lifecycle_broker_ops::*;
@@ -84,6 +87,7 @@ pub(super) fn is_linux_rustos_broker_syscall(syscall_number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_EARLY_SYSTEM_BROKER
             | rustos_user_abi::syscall::SYS_RUSTOS_PROC_FACTS_BROKER
             | rustos_user_abi::syscall::SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER
+            | rustos_user_abi::syscall::SYS_RUSTOS_VFS_DESCRIPTION
     )
 }
 
@@ -143,6 +147,9 @@ pub(super) fn dispatch_linux_rustos_broker_syscall(frame: &SyscallFrame) -> u64 
         }
         rustos_user_abi::syscall::SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER => {
             syscall_linux_rustos_vfs_clean_cache_broker(frame.rdi)
+        }
+        rustos_user_abi::syscall::SYS_RUSTOS_VFS_DESCRIPTION => {
+            syscall_linux_rustos_vfs_description(frame.rdi)
         }
         _ => linux_errno(LINUX_ENOSYS),
     }

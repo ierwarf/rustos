@@ -16,6 +16,7 @@
 pub const JOB_POLICY_ABI_VERSION: u16 = 1;
 pub const JOB_POLICY_OP_GET: u16 = 1;
 pub const JOB_POLICY_OP_SET: u16 = 2;
+pub const JOB_POLICY_OP_GET_PROCESS: u16 = 3;
 pub const JOB_POLICY_WORDS: usize = 4;
 pub const JOB_POLICY_OPERATIONS: usize = JOB_POLICY_WORDS * u64::BITS as usize;
 
@@ -75,10 +76,14 @@ impl RustosJobPolicy {
 
 /// Request/reply for `SYS_RUSTOS_JOB_POLICY`, ABI v1 (96 bytes).
 ///
-/// Both operations require a local typed Job descriptor: GET requires INSPECT,
-/// SET requires SET_POLICY. `job`, `effective`, flags and reserved must be zero
-/// on input; GET also requires empty `own`. Replies return exact job identity,
-/// own ceiling and the live ancestor intersection. SET changes only the own
+/// All operations require a local typed Job descriptor: GET requires INSPECT,
+/// SET requires SET_POLICY, and GET_PROCESS requires INSPECT | DUPLICATE on a
+/// descriptor whose subtree contains the live `subject_pid`. GET_PROCESS reads
+/// the process's exact Job identity and policy together without opening a new
+/// descriptor; absent or out-of-scope processes return ESRCH. `flags`, `job`
+/// and `effective` must be zero on input. `subject_pid` is nonzero only for
+/// GET_PROCESS, and the two read operations require empty `own`. Replies return
+/// exact job identity, own ceiling and live ancestor intersection. SET changes only the own
 /// ceiling; it neither grants broker authority nor widens an ancestor ceiling.
 /// Copyout failure does not undo a committed SET, as for SET_LIMITS.
 #[repr(C)]
@@ -91,7 +96,7 @@ pub struct RustosJobPolicyArgs {
     pub job: u64,
     pub own: RustosJobPolicy,
     pub effective: RustosJobPolicy,
-    pub reserved: u64,
+    pub subject_pid: u64,
 }
 
 #[cfg(test)]
@@ -108,7 +113,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(RustosJobPolicyArgs, job), 16);
         assert_eq!(core::mem::offset_of!(RustosJobPolicyArgs, own), 24);
         assert_eq!(core::mem::offset_of!(RustosJobPolicyArgs, effective), 56);
-        assert_eq!(core::mem::offset_of!(RustosJobPolicyArgs, reserved), 88);
+        assert_eq!(core::mem::offset_of!(RustosJobPolicyArgs, subject_pid), 88);
         assert_eq!(super::super::JOB_ABI_VERSION, 4);
     }
 
@@ -151,5 +156,5 @@ mod tests {
 }
 
 // Copy-out safety: no padding bytes (see `wire`).
-crate::user_wire!(RustosJobPolicyArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, job: u64, own: RustosJobPolicy, effective: RustosJobPolicy, reserved: u64 });
+crate::user_wire!(RustosJobPolicyArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, job: u64, own: RustosJobPolicy, effective: RustosJobPolicy, subject_pid: u64 });
 crate::user_wire!(RustosJobPolicy { words: [u64; JOB_POLICY_WORDS] });

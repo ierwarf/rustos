@@ -953,6 +953,54 @@ impl ProcessAddressSpace {
             return Ok(());
         }
 
+        // Fast path for non-writable single-PT protections (e.g. `PROT_READ` /
+        // `PROT_NONE`): one walk validates presence, demotes any huge PDE, and
+        // updates every leaf in place instead of walking 4 levels three times.
+        let start_p1 = p1_index(start);
+        if !page_flags.contains(PageTableFlags::WRITABLE) && page_count <= 512 - start_p1 {
+            // SAFETY: `root_phys` is this address space's own live PML4; `&mut self`
+            // excludes other normal-time writers.
+            let root = unsafe { kernel_vm::phys_to_table_mut(self.root_phys()) };
+            let pml4_entry = &root[p4_index(start)];
+            if pml4_entry.is_unused() || pml4_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                return Err(AddressSpaceError::NotMapped);
+            }
+            let pdpt = unsafe { kernel_vm::phys_to_table_mut(pml4_entry.addr()) };
+            let pdpt_entry = &pdpt[p3_index(start)];
+            if pdpt_entry.is_unused() || pdpt_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                return Err(AddressSpaceError::NotMapped);
+            }
+            let pdpt_phys = pdpt_entry.addr();
+            let pd = unsafe { kernel_vm::phys_to_table_mut(pdpt_phys) };
+            let pd_entry = &pd[p2_index(start)];
+            if pd_entry.is_unused() {
+                return Err(AddressSpaceError::NotMapped);
+            }
+            let pt_phys = if pd_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                self.demote_user_huge_pages(start, page_count)?;
+                let pd = unsafe { kernel_vm::phys_to_table_mut(pdpt_phys) };
+                pd[p2_index(start)].addr()
+            } else {
+                pd_entry.addr()
+            };
+            let pt = unsafe { kernel_vm::phys_to_table_mut(pt_phys) };
+            for offset in 0..page_count {
+                if pt[start_p1 + offset].is_unused() {
+                    return Err(AddressSpaceError::NotMapped);
+                }
+            }
+            let _mutation = begin_address_space_mutation(self.root_phys());
+            for offset in 0..page_count {
+                let entry = &mut pt[start_p1 + offset];
+                if eof_guard::is_guard_leaf(entry.addr().as_u64(), entry.flags()) {
+                    continue;
+                }
+                let updated = preserve_4k_leaf_pat(entry.flags(), page_flags);
+                entry.set_addr(entry.addr(), updated);
+            }
+            return Ok(());
+        }
+
         if !self.all_user_pages_present(start, page_count) {
             return Err(AddressSpaceError::NotMapped);
         }

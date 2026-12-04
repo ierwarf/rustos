@@ -401,6 +401,24 @@ impl ServiceCheckpointStore {
         Ok(self.apply_compact(service_id, remove))
     }
 
+    /// Exact proof per bit. Failure leaves that proof retryable without
+    /// preventing unrelated compactable records in the bounded message.
+    pub(crate) fn compact_batch(
+        &mut self,
+        service: u64,
+        proofs: &[ServiceCheckpointRecordWire],
+        mut journal: impl FnMut(ServiceCheckpointRecordWire) -> Result<(), i32>,
+    ) -> u64 {
+        assert!(proofs.len() <= rustos_user_abi::syscall::VFS_CLOSE_ACK_BATCH_MAX);
+        let mut mask = 0;
+        for (index, &proof) in proofs.iter().enumerate() {
+            if self.compact_journaled(service, proof, || journal(proof)).is_ok() {
+                mask |= 1 << index;
+            }
+        }
+        mask
+    }
+
     fn apply_compact(&mut self, service_id: u64, remove: Option<Vec<usize>>) -> bool {
         let Some(remove) = remove else {
             return true;
@@ -542,6 +560,26 @@ mod tests {
         };
         record.value[0] = revision as u8;
         record
+    }
+
+    #[test]
+    fn compact_batch_only_acknowledges_exact_journaled_proofs() {
+        let mut store = ServiceCheckpointStore::new();
+        let tombstone = |id| ServiceCheckpointRecordWire {
+            flags: SERVICE_CHECKPOINT_FLAG_TOMBSTONE, key_hi: id, operation_lo: id,
+            revision: 1, ..ServiceCheckpointRecordWire::default()
+        };
+        let (a, b, c) = (tombstone(1), tombstone(2), tombstone(3));
+        for row in [a, b, c] { store.mutate(5, row).unwrap(); }
+        let stale = ServiceCheckpointRecordWire { revision: 2, ..b };
+        assert_eq!(store.compact_batch(5, &[a, stale, c], |proof| {
+            if proof == c { Err(ENOSPC) } else { assert_eq!(proof, a); Ok(()) }
+        }), 0b001);
+        assert!(store.find_key(5, 1, 0).is_none());
+        assert!(store.find_key(5, 2, 0).is_some());
+        assert!(store.find_key(5, 3, 0).is_some());
+        assert_eq!(store.compact_batch(5, &[a, b, c], |_| Ok(())), 0b111);
+        assert_eq!(store.records.len(), 0);
     }
 
     #[test]

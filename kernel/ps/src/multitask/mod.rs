@@ -139,12 +139,13 @@ pub use self::process_table::jobs::{
     job_create_strict_child,
     job_exec_memory_policy, job_info, job_is_within,
     job_kill_begin, job_set_limits, JobLimits, LimitMask, LIMIT_UNSET,
-    job_policy_allows, job_policy_info, job_set_policy, JobPolicy, JobPolicyInfo,
+    job_policy_allows, job_policy_info, job_policy_info_for_process, job_set_policy, JobPolicy, JobPolicyInfo,
     job_subtree_contains_process, job_session_info, job_set_session_limit,
     job_charge_client_session, job_release_client_session, JobSessionInfo,
     job_memory_qos, job_set_memory_qos, JobMemoryQos,
     job_kmem_class_info, job_kmem_info, job_set_kmem_class_limit, job_set_kmem_process_limit, JobKmemInfo,
-    job_charge_client_session_token, job_release_client_session_token,
+    acknowledge_vfs_description, reserve_vfs_description_slots, transact_vfs_description,
+    DescriptionError, job_charge_client_session_token, job_release_client_session_token,
     job_drain_client_session_tokens,
     process_job, JobError, JobId, JobInfo, JobState, JOB_MAX_DEPTH, ROOT_JOB,
 };
@@ -315,6 +316,38 @@ impl RetainedCurrentUserProcessState {
         self.process
             .with_visible_state(|_, state| f(state))
             .expect("retained current process crossed an exec staging boundary")
+    }
+
+    pub fn with_process_state_mut<R>(&self, f: impl FnOnce(&mut UserProcessState) -> R) -> R {
+        self.process
+            .with_visible_state_mut(|_, state| f(state))
+            .expect("retained current process crossed an exec staging boundary")
+    }
+
+    pub fn try_with_process_state_mut<R>(
+        &self,
+        f: impl FnOnce(&mut UserProcessState) -> R,
+    ) -> Option<R> {
+        self.process.with_visible_state_mut(|_, state| f(state))
+    }
+
+    pub fn live_identity_generations(&self) -> Option<(u32, u32)> {
+        self.process
+            .live_identity()
+            .map(|id| (id.process_generation(), id.mm_generation()))
+    }
+
+    pub fn visit_pager_vma_regions_in_range(
+        &self,
+        start: u64,
+        end: u64,
+        f: impl FnMut(&rustos_user_abi::pager::PagerVmRegionWire),
+    ) -> Result<(), pager_vma::PagerVmaError> {
+        let (vma_handle, vma_identity) = self
+            .process
+            .vma_owner()
+            .ok_or(pager_vma::PagerVmaError::Stale)?;
+        pager_vma::visit_regions_in_range(vma_handle, vma_identity, start, end, f)
     }
 }
 

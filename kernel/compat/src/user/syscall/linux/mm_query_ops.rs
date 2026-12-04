@@ -47,6 +47,43 @@ const PAGE: u64 = PAGER_PAGE_BYTES;
 /// Pages inspected per process-state section and per `mincore` output write.
 const SCAN_CHUNK_PAGES: usize = 4096;
 
+/// Stack-allocated small list with automatic heap fallback above `N` items.
+pub(super) struct InlineList<T: Copy, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    overflow: Option<Vec<T>>,
+}
+
+impl<T: Copy, const N: usize> InlineList<T, N> {
+    pub(super) fn new(fill: T) -> Self {
+        Self {
+            inline: [fill; N],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    pub(super) fn push(&mut self, item: T) {
+        if let Some(vec) = self.overflow.as_mut() {
+            vec.push(item);
+            return;
+        }
+        if self.len < N {
+            self.inline[self.len] = item;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(N * 2);
+            vec.extend_from_slice(&self.inline);
+            vec.push(item);
+            self.overflow = Some(vec);
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[T] {
+        self.overflow.as_deref().unwrap_or(&self.inline[..self.len])
+    }
+}
+
 /// One published mapping, reduced to what this module decides on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Span {
@@ -83,6 +120,25 @@ fn span_containing(spans: &[Span], addr: u64) -> Option<&Span> {
         .checked_sub(1)
         .map(|i| &spans[i])
         .filter(|span| addr < span.end)
+}
+
+/// Returns whether any byte in `[start, end)` is left uncovered by `spans`
+/// without allocating a `Vec`. Assumes `spans` is sorted by `start`.
+fn spans_have_hole(spans: &[Span], start: u64, end: u64) -> bool {
+    let mut cursor = start;
+    for span in spans {
+        if span.end <= cursor {
+            continue;
+        }
+        if span.start > cursor {
+            return true;
+        }
+        cursor = cursor.max(span.end);
+        if cursor >= end {
+            return false;
+        }
+    }
+    cursor < end
 }
 
 /// Sub-ranges of `[start, end)` that no span covers, ascending.
@@ -511,12 +567,15 @@ pub(super) fn syscall_linux_madvise_populate(start: u64, len: u64, write: bool) 
     })())
 }
 
-fn anonymous_private_pieces(spans: &[Span], start: u64, end: u64) -> Vec<(u64, u64)> {
-    spans
-        .iter()
-        .filter(|span| span.anonymous_private && span.start < end && span.end > start)
-        .map(|span| (span.start.max(start), span.end.min(end)))
-        .collect()
+/// Anonymous private slices clipped to `[start, end)`, ascending.
+fn anonymous_private_pieces(spans: &[Span], start: u64, end: u64) -> InlineList<(u64, u64), 8> {
+    let mut pieces = InlineList::<(u64, u64), 8>::new((0, 0));
+    for span in spans {
+        if span.anonymous_private && span.start < end && span.end > start {
+            pieces.push((span.start.max(start), span.end.min(end)));
+        }
+    }
+    pieces
 }
 
 fn madvise_discard_range(
@@ -529,40 +588,50 @@ fn madvise_discard_range(
         let Some((start, end)) = validate_madvise_range(start, len)? else {
             return Ok(());
         };
-        let spans = current_spans()?;
-        if require_anon_private
-            && spans
-                .iter()
-                .filter(|span| span.start < end && span.end > start)
-                .any(|span| !span.anonymous_private)
-        {
+        let retained = multitask::retain_current_user_process_state().ok_or(LINUX_ESRCH)?;
+        let mut spans = InlineList::<Span, 8>::new(Span {
+            start: 0,
+            end: 0,
+            prot: 0,
+            anonymous_private: false,
+        });
+        retained
+            .visit_pager_vma_regions_in_range(start, end, |region| spans.push(span_of(region)))
+            .map_err(|_| LINUX_ENOMEM)?;
+        let spans = spans.as_slice();
+        if require_anon_private && spans.iter().any(|span| !span.anonymous_private) {
             return Err(LINUX_EINVAL);
         }
-        let pieces = anonymous_private_pieces(&spans, start, end);
-        multitask::with_current_user_process_state_mut(|_, _, process_state| {
+        let pieces = anonymous_private_pieces(spans, start, end);
+        let pieces = pieces.as_slice();
+        retained.with_process_state_mut(|process_state| {
             if !allow_locked && process_state.memlock().locked_bytes_in(start, end) > 0 {
                 return Err(LINUX_EINVAL);
             }
-            for (piece_start, piece_end) in &pieces {
-                let page_count = usize::try_from((*piece_end - *piece_start) / PAGE)
-                    .map_err(|_| LINUX_EINVAL)?;
+            for &(piece_start, piece_end) in pieces {
+                let page_count =
+                    usize::try_from((piece_end - piece_start) / PAGE).map_err(|_| LINUX_EINVAL)?;
                 process_state
                     .address_space_mut()
-                    .unmap_present_user_pages_at(VirtAddr::new(*piece_start), page_count)
+                    .unmap_present_user_pages_at(VirtAddr::new(piece_start), page_count)
                     .map_err(address_space_error_to_linux_errno)?;
             }
-            process_state.sync_mapping_kmem();
+            if !pieces.is_empty() {
+                process_state.sync_mapping_kmem();
+            }
             Ok(())
-        })
-        .ok_or(LINUX_ESRCH)??;
+        })?;
         // Fast path: if published Ring0 `pager_vma` spans alone already cover
-        // `[start, end)`, every page is mapped and we avoid scanning all page-table
-        // leaves or querying `syscalld` across multi-megabyte V8/PartitionAlloc cages.
-        if uncovered_ranges(&spans, start, end).is_empty() {
+        // `[start, end)`, every page is mapped and we avoid scanning `ps.vmas`
+        // or the page table for unmapped holes.
+        if !spans_have_hole(spans, start, end) {
             return Ok(());
         }
-        let holes = unmapped_ranges_with_spans(&spans, start, end)?;
-        if holes.is_empty() || super::mm_direct_ops::current_vma_covers_range(start, end) {
+        if retained.with_process_state(|ps| ps.vmas().is_covered(start, end)) {
+            return Ok(());
+        }
+        let holes = unmapped_ranges_with_spans(spans, start, end)?;
+        if holes.is_empty() {
             Ok(())
         } else {
             Err(LINUX_ENOMEM)
@@ -1056,8 +1125,8 @@ mod tests {
             span(A + 6 * PAGE, A + 8 * PAGE, true, 1),
         ];
         assert_eq!(
-            anonymous_private_pieces(&spans, A + PAGE, A + 7 * PAGE),
-            [(A + PAGE, A + 3 * PAGE), (A + 6 * PAGE, A + 7 * PAGE)]
+            anonymous_private_pieces(&spans, A + PAGE, A + 7 * PAGE).as_slice(),
+            &[(A + PAGE, A + 3 * PAGE), (A + 6 * PAGE, A + 7 * PAGE)]
         );
 
         assert_eq!(

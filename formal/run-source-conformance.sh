@@ -2313,6 +2313,8 @@ vfs-open-description-recovery/VfsOpenDescriptionRecovery|vfsd|tests::open_descri
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|vfsd|tests::seek_position_never_wraps_signed_linux_off_t
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|rustos-user-abi|syscall::syscall_tests::vfs_cursor_sync_constants_are_distinct_and_nonzero
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|kernel-ps|user::handles::table::tests::remote_vfs_cursor_shared_across_dup_and_transfer_but_not_fresh_open
+vfs-delegated-description/VfsDelegatedDescription|kernel-ps|multitask::process_table::jobs::vfs_description::tests::delegated_description_survives_replacement_and_refunds_original_job_once
+vfs-delegated-description/VfsDelegatedDescription|rustos-user-abi|syscall::vfs_description::tests::compact_control_shape_requires_exact_open_path_or_empty_close
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|kernel-compat|user::syscall::linux::service_ops::vfs_socket::tests::remote_vfs_refs_are_local_and_provider_close_is_final_only
 userspace-wait-set/UserspaceWaitSet|kernel-compat|user::syscall::linux::service_ops::vfs_socket::tests::exit_service_refs_come_from_the_exact_closed_handle_set
 userspace-wait-set/UserspaceWaitSet|inputd|tests::readiness_generation_closes_empty_queue_lost_wake_window
@@ -2957,10 +2959,13 @@ runtime-trace-causal-selection/RuntimeTraceCausalSelection|xtask|formal_contract
 job-policy-lifecycle/JobPolicyLifecycle|rootd|job_policy::tests::policy_client_uses_closed_requests_and_preserves_clamped_effective_masks|host-test
 job-policy-lifecycle/JobPolicyLifecycle|rootd|job_policy::tests::policy_client_refuses_wrong_identity_envelope_or_non_subset_reply|host-test
 job-policy-lifecycle/JobPolicyLifecycle|rootd|job_policy::tests::policy_client_distinguishes_linux_errno_from_malformed_success_status|host-test
+job-policy-lifecycle/JobPolicyLifecycle|rootd|job_policy::tests::process_policy_reply_must_echo_the_subject|host-test
+job-policy-lifecycle/JobPolicyLifecycle|rootd|policy_cutover::tests::fused_checkpoint_billing_requires_both_bits_from_the_same_snapshot|host-test
 job-policy-lifecycle/JobPolicyLifecycle|rootd|job_policy_probe::tests::policy_probe_requires_explicit_build_enable_and_is_off_by_default|host-test
 job-policy-lifecycle/JobPolicyLifecycle|xtask|kvm::job_policy_tests::policy_probe_option_is_off_by_default_and_refuses_mixed_stress
 job-policy-lifecycle/JobPolicyLifecycle|xtask|kvm::job_policy_tests::policy_acceptance_refuses_retained_cleanup_or_restore_failure
 job-policy-lifecycle/JobPolicyLifecycle|kernel-ps|multitask::process_table::jobs::policy::tests::live_parent_policy_refreshes_existing_descendants_and_new_children_in_all_words
+job-policy-lifecycle/JobPolicyLifecycle|kernel-ps|multitask::process_table::jobs::policy::tests::scoped_process_query_returns_one_live_binding_and_effective_policy
 job-policy-lifecycle/JobPolicyLifecycle|kernel-ps|multitask::process_table::jobs::policy::tests::kill_denies_every_cached_descendant_and_root_updates_cannot_resurrect_it
 job-policy-lifecycle/JobPolicyLifecycle|kernel-ps|multitask::process_table::jobs::policy::tests::recycled_and_exhausted_job_generations_never_reuse_cached_authority
 job-policy-lifecycle/JobPolicyLifecycle|kernel-compat|user::syscall::linux::broker_ops::job_policy_ops::tests::policy_rights_are_typed_and_do_not_alias_limit_or_process_creation_rights

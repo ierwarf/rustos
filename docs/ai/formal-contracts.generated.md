@@ -2,20 +2,20 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `2becf2167cb6a55d68ce84183ad05eb21912d3decd157ac22c463a6de75c245f`
-- Models: `161`
+- Registry SHA-256: `612b2ca689291568171e56d2515973794de887f87d23a5e1565e513aee959c32`
+- Models: `162`
 - Whole flows: `84`
-- Transitions: `1033`
+- Transitions: `1036`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1589`
+- Exact source witnesses: `1594`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`
 - Intentional-terminal exceptions: `87` (ceiling `87`)
 - Cyclic strongly connected components: `59`
 - Supporting model bindings: `139`
-- Explicit critical/high risk surfaces: `273`
-- Additional source mappings: `422`
+- Explicit critical/high risk surfaces: `275`
+- Additional source mappings: `427`
 
 | Flow | Severity | Owners | Models | Requirements | Hazards | Sinks |
 | --- | --- | --- | --- | ---: | ---: | --- |
@@ -99,7 +99,7 @@
 | `tlb-shootdown-lifecycle` | `critical` | kernel-hal, kernel-mm | tlb-shootdown-lifecycle/TlbShootdownLifecycle | 7 | 7 | invariant-panic, reclaimed |
 | `ui-main-loop-wakeup` | `critical` | kernel-hal, uiserver | ui-main-loop-wakeup/UiMainLoopWakeup | 5 | 5 | presented |
 | `user-memory-access` | `critical` | kernel-mm, kernel-ps | page-table-lifecycle/PageTableLifecycle, process-address-space-lifetime/ProcessAddressSpaceLifetime | 7 | 7 | rejected, returned, revoked |
-| `vfs-open-description` | `critical` | kernel-compat, kernel-ps, vfsd | userspace-wait-set/UserspaceWaitSet, vfs-open-description-recovery/VfsOpenDescriptionRecovery | 19 | 19 | tombstoned |
+| `vfs-open-description` | `critical` | kernel-compat, kernel-ps, vfsd | userspace-wait-set/UserspaceWaitSet, vfs-delegated-description/VfsDelegatedDescription, vfs-open-description-recovery/VfsOpenDescriptionRecovery | 22 | 22 | retired |
 | `waitset` | `critical` | kernel-compat, kernel-ps, vfsd | service-mutation-recovery/ServiceMutationRecovery, userspace-wait-set/UserspaceWaitSet, userspace-wait-set/WaitSetRegistry | 15 | 15 | capacity-rejected, interrupted, ready, restore-rejected, revoked, timed-out |
 | `wayland-client-ingress` | `critical` | uiserver | wayland-accept-isolation/WaylandAcceptIsolation | 9 | 9 | delivered, rejected, revoked |
 | `zero-trust-e2e` | `critical` | caller, kernel-ipc, object-owner, service-owner | zero-trust-service-flow/ZeroTrustServiceFlow | 10 | 10 | admitted, rejected, revoked, timed-out |

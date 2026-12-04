@@ -136,14 +136,85 @@ payload, with no payload on EOF or error. The transport borrows the validated
 bytes for copyout; neither reply framing nor a failed copy advances the file
 cursor. Larger requests and existing fixed-reply read callers are unchanged.
 
-`OPENAT`, `CLOSE`, `CHECKPOINT_ACK`, `WRITE`, `PWRITE64`, and `FSYNC` use
-exact control replies: the same 40-byte response header, plus the resolved
-path for successful `OPENAT`. All others in this set are header-only, as are
-errors. Compat checks length, operation, version and reserved fields before
-publishing anything; fixed legacy replies remain decodable. Compat retains
-only the received allocation and exposes at most the validated payload, so a
-short completion is not expanded into a 64 KiB object. Retry and maintenance
+VFS control and selected metadata operations use exact replies: the same
+40-byte response header followed by the declared payload. `OPENAT` returns the
+resolved path, `GETDENTS64` returns a directory page, `READLINKAT` returns the
+link bytes, and stat/lock queries return only their typed record. `CLOSE`,
+`CHECKPOINT_ACK`, `WRITE`, `PWRITE64`, `FSYNC`, `LSEEK`, `ACCESS`, and errors
+are header-only in this framing. For `FSTAT`, `NEWFSTATAT`, `STATX`, `STATFS`,
+`READLINKAT`, `ACCESS`, and `FILE_LOCK`, the caller opts in through `arg3 =
+VFS_METADATA_REPLY_EXACT`; unmodified callers still receive the fixed frame.
+Compat checks length, operation, version and reserved fields
+before publishing anything; fixed legacy replies remain decodable. Compat
+retains only the received allocation and exposes at most the validated payload,
+so a short completion is not expanded into a 64 KiB object. Retry and maintenance
 ownership do not depend on the chosen response length.
+
+### Delegated description custody
+
+Normal remote `OPENAT` publishes one complete VFS-owned record and its resolved
+path through `SYS_RUSTOS_VFS_DESCRIPTION`. The kernel treats the path and
+checkpoint value as opaque. It grants no pathname, mount, or inode authority.
+Rootd's installed `VfsDescriptionCustody` grant requires the positive session
+and checkpoint grants from the service manifest. The broker pins that live
+policy and the current VFS endpoint publication; the process table checks the
+provider's effective `JobPolicy` for each operation (READ for replay, WRITE
+for update, WRITE and SESSION for open/close). No denied or ambiguous
+operation falls back to another authority. The lock order is installed policy,
+endpoint registry, then process table; the bounded commit does not allocate,
+perform IPC, or access user memory.
+
+One lock covers the actual live client PID → JobId, every ancestor's session
+limit, and publication of the entire open record. There are no unconsumed
+reserved credits: each open row is one charged session. Update is exact
+revision + operation replay, and final CLOSE replaces the live row with a
+terminal receipt before refunding that exact generational Job. The limit of
+4,096 ledger slots includes unsettled tombstones. Mutations have no copyout
+and no partial-commit prefix. This journal survives provider and rootd process
+death, not reboot. A replacement vfsd scans before serving its endpoint;
+charges survive independently of legacy provider-exit drains. As on the
+legacy path, replayed paths are not proof of a live storage binding, so ordinary
+I/O on a restored description is refused until exact OPEN replay. Existing
+volatile-mount staleness still applies. The replacement can always recognize
+or settle an otherwise authorized exact final CLOSE. A tombstone can be erased
+only after compat sees a checked matching successful CLOSE (foreground or
+reconciliation). That receipt erasure is kernel transport custody, not a new
+provider order or refund. A CLOSE rejected because authority was withdrawn
+returns an error and leaves the exact kernel retry queued for an authorized
+replacement. As with rootd compaction, callers never reissue an OPEN for a
+retired description ID.
+
+For short paths, compat sends `OPENAT` as the ordinary header and exactly its
+path; `CLOSE` sends only the header. Both fit the 256-byte rendezvous inline
+payload. `vfsd` zero-fills the omitted suffix before the unchanged operation
+and sender checks. Longer paths and other requests retain existing frames.
+`RUSTOS_VFS_LEGACY_CHECKPOINT=1` and `RUSTOS_VFS_PADDED_OPEN_CLOSE=1`
+independently select the legacy checkpoint and padded request controls.
+Before dispatch, vfsd uses the shared lifecycle `DrainCursor` (as procd and
+syscalld do): only an unchanged sequence after a short successful drain skips
+an empty broker call. A full batch, failure, or overflow keeps the next drain
+armed. Overflow still resets cwd and verifies lock owners; if the notification
+cannot be mapped, vfsd drains as before. `RUSTOS_VFS_POLL_LIFECYCLE=1` selects
+that polling path as a measurement control. Inotify and pinned-object reopen
+still use the rootd checkpoint path below.
+
+### Rootd checkpoint path
+
+Kernel maintenance can send exact, already-confirmed final-CLOSE visibility
+ACKs together (`CHECKPOINT_ACK_BATCH`, wire capacity 16). It keeps backlogs
+below eight entries scalar and limits each catch-up turn to four receipts
+so a long compaction burst cannot occupy the receiver for 16 proofs. Only sender-stamped kernel
+maintenance may submit this frame. The claimed FIFO prefix stays queued until
+its reply is checked: only ready lane heads are eligible, and no cursor or
+other replayer can overtake them. `vfsd` looks up the same exact tombstone
+proofs used for scalar ACKs and sends those proofs together to `rootd`.
+Rootd still grants compaction separately from billing/mutation, validates
+and journals each exact proof before unlinking, and returns one success bit
+per input. A missing or malformed reply retains retry custody; partial success
+releases only confirmed entries. Ordinary scalar ACKs and the synchronous
+high-water fallback remain available. Neither final-close semantics nor Job
+accounting are deferred. `RUSTOS_VFS_CLOSE_ACK_SCALAR=1` selects the old
+maintenance transport for measured controls.
 
 For the same bounded checkpoint operations, `vfsd` uses short `rootd` frames:
 64-byte request and reply prefixes followed by exactly the declared payload

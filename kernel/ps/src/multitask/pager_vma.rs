@@ -808,30 +808,30 @@ mod btree {
             best
         }
 
-        /// Writer-locked O(log N + K) in-order collection of all entries
+        /// Writer-locked O(log N + K) in-order traversal of all entries
         /// intersecting `[start, end)` (`inclusive == false`) or intersecting
         /// or touching `[start, end]` (`inclusive == true`).
-        pub(super) fn collect_range(
+        pub(super) fn visit_range(
             &self,
             start: u64,
             end: u64,
             inclusive: bool,
-            out: &mut Vec<BTreeEntry>,
+            f: &mut impl FnMut(BTreeEntry) -> Result<(), PagerVmaError>,
         ) -> Result<(), PagerVmaError> {
             let root = self.root.load(Ordering::Relaxed);
             if root != BTREE_NO_NODE {
-                self.collect_range_node(root, start, end, inclusive, out)?;
+                self.visit_range_node(root, start, end, inclusive, f)?;
             }
             Ok(())
         }
 
-        fn collect_range_node(
+        fn visit_range_node(
             &self,
             node_idx: u32,
             start: u64,
             end: u64,
             inclusive: bool,
-            out: &mut Vec<BTreeEntry>,
+            f: &mut impl FnMut(BTreeEntry) -> Result<(), PagerVmaError>,
         ) -> Result<(), PagerVmaError> {
             let node = self.node(node_idx);
             let len = node.len();
@@ -839,7 +839,7 @@ mod btree {
             let first = node.lower_bound_end(start, len, inclusive);
             for i in first..len {
                 if !is_leaf {
-                    self.collect_range_node(node.child(i), start, end, inclusive, out)?;
+                    self.visit_range_node(node.child(i), start, end, inclusive, f)?;
                 }
                 let entry = node.key(i);
                 let past = if inclusive {
@@ -850,13 +850,29 @@ mod btree {
                 if past {
                     return Ok(());
                 }
-                out.try_reserve(1).map_err(|_| PagerVmaError::Pressure)?;
-                out.push(entry);
+                f(entry)?;
             }
             if !is_leaf {
-                self.collect_range_node(node.child(len), start, end, inclusive, out)?;
+                self.visit_range_node(node.child(len), start, end, inclusive, f)?;
             }
             Ok(())
+        }
+
+        /// Writer-locked O(log N + K) in-order collection of all entries
+        /// intersecting `[start, end)` (`inclusive == false`) or intersecting
+        /// or touching `[start, end]` (`inclusive == true`).
+        pub(super) fn collect_range(
+            &self,
+            start: u64,
+            end: u64,
+            inclusive: bool,
+            out: &mut Vec<BTreeEntry>,
+        ) -> Result<(), PagerVmaError> {
+            self.visit_range(start, end, inclusive, &mut |entry| {
+                out.try_reserve(1).map_err(|_| PagerVmaError::Pressure)?;
+                out.push(entry);
+                Ok(())
+            })
         }
 
         /// Writer-locked O(L) in-order collection of every live entry.
@@ -2970,6 +2986,40 @@ pub(super) fn snapshot_regions(
         regions.push(region);
     }
     Ok(regions)
+}
+
+/// Visits live regions overlapping `[start, end)` in ascending order without
+/// allocating a full-process `Vec`.
+pub(in crate::multitask) fn visit_regions_in_range(
+    handle: ProcessHandle,
+    identity: ProcessIdentity,
+    start: u64,
+    end: u64,
+    mut f: impl FnMut(&PagerVmRegionWire),
+) -> Result<(), PagerVmaError> {
+    if start >= end {
+        return Ok(());
+    }
+    if handle.generation() != identity.process_generation() {
+        return Err(PagerVmaError::Stale);
+    }
+    let process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
+    let writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
+    let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
+    if writer.live_count == 0 || !writer.matches_owner(process.slot(), identity) {
+        return Ok(());
+    }
+    let Some(index) = slots.index() else {
+        return Ok(());
+    };
+    index.visit_range(start, end, false, &mut |entry| {
+        if let Some(region) = slots[entry.slot as usize].snapshot()?
+            && region_matches_identity(region, process.slot(), identity)
+        {
+            f(&region);
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn revoke(

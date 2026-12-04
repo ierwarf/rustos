@@ -1,28 +1,18 @@
-//! Bootstrap Linux memory syscalls before the MM broker is reachable.
+//! Linux memory and signal-stack entrypoints plus the bootstrap heap placer.
 //!
-//! - **Owner:** `kernel-compat` owns the bootstrap `mmap`/`mprotect`/`munmap`/
-//!   `brk` envelope; `kernel-mm` owns the page-table mechanism it calls.
-//! - **Boundary:** Addresses, lengths, protections, and flags arrive from an
-//!   untrusted guest and are canonicalized before any address-space call.
-//! - **Lifecycle:** Validate and align the request, resolve or reserve the
-//!   range, replace an existing `MAP_FIXED` range by unmapping it first, then
-//!   publish the mapping and advance the cursor.
-//! - **Concurrency:** Every address-space edit runs inside the current
-//!   process-state critical section; no mapping decision is made outside it.
-//! - **Failure:** A refused unmap, a reservation conflict, or an allocation
-//!   shortfall returns a Linux errno and leaves the prior address space intact.
-//! - **Forbidden:** No discarded address-space result, no guest-selected
-//!   frame, no unauthorized W+X protection, and no partial range left published on error.
-//! - **Service heap growth:** vfsd's hint-free anonymous RW `mmap` (the service
-//!   allocator's only growth request) is mapped here directly, never through
-//!   syscalld: syscalld's mapping broker blocks on vfsd (`FILE_IDENTITY`,
-//!   `PREAD64`) while vfsd's single receiver may be growing its heap, a cycle
-//!   with no timeout that stalled every Chrome thread.
-//! - **Evidence:** `memory-map`.
+//! - **Owner:** `kernel-compat` validates the Linux envelope, `mm_direct_ops`
+//!   executes direct mapping operations, and `kernel-mm` owns the page tables.
+//! - **Boundary:** Caller protections are untrusted, including W+X requests.
+//! - **Lifecycle:** Direct syscalls use the current MM; the core-service heap
+//!   placer remains used by the bootstrap offload dispatcher.
+//! - **Concurrency:** Mapping edits and bootstrap reservation checks use the
+//!   corresponding MM transaction or process-state guard.
+//! - **Failure:** Propagate range, protection, and mapping errors to the caller.
+//! - **Forbidden:** No reintroduction of a synchronous syscalld call during its
+//!   own heap growth, nor a bypass of the address-space W+X policy.
+//! - **Evidence:** `memory-map` and the bootstrap stack-guard test below.
 
 use x86_64::VirtAddr;
-
-use crate::memory::PageTableFlags;
 
 use super::*;
 
@@ -154,204 +144,6 @@ pub(super) fn syscall_linux_munmap(start: u64, user_len: u64) -> u64 {
     linux_unit_result(mm_direct_ops::direct_munmap(start, user_len))
 }
 
-// RING3-MIGRATION-REFERENCE START: syscalld/pagerd should own bootstrap Linux
-// mmap/brk policy. Ring0 keeps pre-syscalld page-table mutation and initial
-// user address-space substrate only.
-#[cfg_attr(not(test), allow(dead_code))]
-fn bootstrap_brk(addr: u64) -> u64 {
-    let Some(result) = multitask::with_current_user_process_state_mut(|_, abi, process_state| {
-        if abi != crate::user::abi::UserAbi::Linux {
-            return 0;
-        }
-        let (brk_start, brk_mapped_end) = {
-            let (address_space, linux_process_state) =
-                process_state.address_space_and_linux_process_state_mut();
-            let Some(state) = linux_process_state.as_mut() else {
-                return 0;
-            };
-            if addr == 0 || addr < state.brk_start {
-                return state.brk_current;
-            }
-            let Some(requested_mapped_end) = checked_align_up(addr, PAGE_SIZE) else {
-                return state.brk_current;
-            };
-            if !state.can_grow_brk_to(requested_mapped_end) {
-                return state.brk_current;
-            }
-            if requested_mapped_end > state.brk_mapped_end {
-                let delta = requested_mapped_end - state.brk_mapped_end;
-                let page_count = (delta / PAGE_SIZE) as usize;
-                let flags = PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-                if address_space
-                    .map_zeroed_user_pages_at(
-                        VirtAddr::new(state.brk_mapped_end),
-                        page_count,
-                        flags,
-                    )
-                    .is_err()
-                {
-                    return state.brk_current;
-                }
-                state.brk_mapped_end = requested_mapped_end;
-            }
-            state.brk_current = addr;
-            (state.brk_start, state.brk_mapped_end)
-        };
-        if let Some(memory_map) = process_state.linux_memory_map_mut() {
-            memory_map.set_heap_range(brk_start, brk_mapped_end);
-        }
-        addr
-    }) else {
-        return 0;
-    };
-    result
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn bootstrap_mmap(
-    requested_addr: u64,
-    user_len: u64,
-    prot: u64,
-    flags: u64,
-    fd: u64,
-    offset: u64,
-) -> Result<u64, i64> {
-    let flags = linux_mmap_effective_flags(flags);
-    if offset != 0 || !linux_mmap_fd_is_anonymous(fd) {
-        return Err(LINUX_EINVAL);
-    }
-    if flags & linux_abi::MAP_ANONYMOUS == 0
-        || linux_mmap_mapping_type(flags) != linux_abi::MAP_PRIVATE
-    {
-        return Err(LINUX_EINVAL);
-    }
-    if prot & !(linux_abi::PROT_READ | linux_abi::PROT_WRITE | linux_abi::PROT_EXEC) != 0 {
-        return Err(LINUX_EINVAL);
-    }
-    let fixed = flags & linux_abi::MAP_FIXED != 0;
-    if fixed && (requested_addr == 0 || requested_addr & (PAGE_SIZE - 1) != 0) {
-        return Err(LINUX_EINVAL);
-    }
-    let len = checked_align_up(user_len, PAGE_SIZE).ok_or(LINUX_ENOMEM)?;
-    if len == 0 {
-        return Err(LINUX_EINVAL);
-    }
-    let page_count = usize::try_from(len / PAGE_SIZE).map_err(|_| LINUX_EINVAL)?;
-    let page_flags = linux_mmap_page_flags(prot);
-
-    let Some(result) = multitask::with_current_user_process_state_mut(|_, abi, process_state| {
-        if abi != crate::user::abi::UserAbi::Linux {
-            return Err(LINUX_ENOSYS);
-        }
-        let mapped = {
-            let (address_space, linux_process_state) =
-                process_state.address_space_and_linux_process_state_mut();
-            if !address_space.exec_memory_policy().permits(prot & linux_abi::PROT_WRITE != 0, prot & linux_abi::PROT_EXEC != 0) {
-                return Err(LINUX_EACCES);
-            }
-            let Some(state) = linux_process_state.as_mut() else {
-                return Err(LINUX_ENOSYS);
-            };
-            let start = if fixed {
-                requested_addr
-            } else {
-                find_bootstrap_mmap_start(address_space, state, requested_addr, len)?
-            };
-            let end = checked_bootstrap_mapping_end(state, start, len)?;
-            // The bootstrap mmap area lies wholly above the heap. A range that
-            // starts inside the mapped heap would, for `MAP_FIXED`, unmap live
-            // heap pages the brk state still counts as mapped (a straddling
-            // range passed the old `end <=` test), so refuse any overlap.
-            if start < state.brk_mapped_end {
-                return Err(LINUX_ENOMEM);
-            }
-            if fixed {
-                // `MAP_FIXED` is an implicit unmap of the target range, so a
-                // refusal here means the range is still mapped and the mapping
-                // below would either fail as an overlap or replace a leaf whose
-                // frame nothing released. Discarding the result turned that
-                // into a silent leak.
-                // The all-or-nothing `unmap_user_bytes` answers `NotMapped` for
-                // any hole in the range, and accepting that as success unmapped
-                // nothing, so the mapping below then failed as an overlap. The
-                // present-leaf form tolerates holes and still preflights
-                // ownership before mutating.
-                address_space
-                    .unmap_present_user_pages_at(VirtAddr::new(start), (len / PAGE_SIZE) as usize)
-                    .map_err(address_space_error_to_linux_errno)?;
-                let _ = state.release_reserved_range(start, end);
-            } else if state.has_reserved_overlap(start, end)
-                || !address_space
-                    .user_range_is_unmapped(VirtAddr::new(start), page_count)
-                    .map_err(address_space_error_to_linux_errno)?
-            {
-                return Err(LINUX_ENOMEM);
-            }
-            let region = address_space
-                .map_zeroed_user_pages_at(VirtAddr::new(start), page_count, page_flags)
-                .map_err(address_space_error_to_linux_errno)?;
-            state.mmap_next = state.mmap_next.max(region.end().as_u64());
-            region.start.as_u64()
-        };
-        process_state.set_mapping_cursor(mapped.checked_add(len).ok_or(LINUX_ENOMEM)?);
-        Ok(mapped)
-    }) else {
-        return Err(LINUX_ENOSYS);
-    };
-    result
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn bootstrap_mprotect(start: u64, user_len: u64, prot: u64) -> Result<(), i64> {
-    if start & (PAGE_SIZE - 1) != 0 {
-        return Err(LINUX_EINVAL);
-    }
-    let len = checked_align_up(user_len, PAGE_SIZE).ok_or(LINUX_EINVAL)?;
-    if len == 0 {
-        return Err(LINUX_EINVAL);
-    }
-    let flags = linux_mmap_page_flags(prot);
-    let Some(result) = multitask::with_current_user_process_state_mut(|_, abi, process_state| {
-        if abi != crate::user::abi::UserAbi::Linux {
-            return Err(LINUX_ENOSYS);
-        }
-        process_state
-            .address_space_mut()
-            .protect_user_bytes(VirtAddr::new(start), len as usize, flags)
-            .map_err(address_space_error_to_linux_errno)
-    }) else {
-        return Err(LINUX_ENOSYS);
-    };
-    result
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn bootstrap_munmap(start: u64, user_len: u64) -> Result<(), i64> {
-    if start & (PAGE_SIZE - 1) != 0 {
-        return Err(LINUX_EINVAL);
-    }
-    let len = checked_align_up(user_len, PAGE_SIZE).ok_or(LINUX_EINVAL)?;
-    if len == 0 {
-        return Err(LINUX_EINVAL);
-    }
-    let Some(result) = multitask::with_current_user_process_state_mut(|_, abi, process_state| {
-        if abi != crate::user::abi::UserAbi::Linux {
-            return Err(LINUX_ENOSYS);
-        }
-        // munmap of a range with holes is legal and unmaps the present pages;
-        // the all-or-nothing `unmap_user_bytes` reported `NotMapped` for any
-        // hole, which was then treated as success with nothing unmapped.
-        process_state
-            .address_space_mut()
-            .unmap_present_user_pages_at(VirtAddr::new(start), (len / PAGE_SIZE) as usize)
-            .map(|_| ())
-            .map_err(address_space_error_to_linux_errno)
-    }) else {
-        return Err(LINUX_ENOSYS);
-    };
-    result
-}
-
 pub(super) fn find_bootstrap_mmap_start(
     address_space: &paging::ProcessAddressSpace,
     state: &linux_abi::LinuxProcessState,
@@ -388,39 +180,18 @@ fn checked_bootstrap_mapping_end(
     Ok(end)
 }
 
-#[cfg(test)]
-mod heap_growth_bypass_tests {
-    use super::*;
+fn linux_mmap_effective_flags(flags: u64) -> u64 {
+    flags & !(linux_abi::MAP_DENYWRITE | linux_abi::MAP_EXECUTABLE)
+}
 
-    const RW: u64 = linux_abi::PROT_READ | linux_abi::PROT_WRITE;
-    const ANON: u64 = linux_abi::MAP_PRIVATE | linux_abi::MAP_ANONYMOUS;
+fn linux_mmap_mapping_type(flags: u64) -> u64 {
+    flags & linux_abi::MAP_TYPE
+}
 
-    #[test]
-    fn only_the_service_allocator_request_shape_bypasses_syscalld() {
-        assert!(is_plain_anonymous_heap_growth(0, RW, ANON, u64::MAX, 0));
-        assert!(is_plain_anonymous_heap_growth(0, RW, ANON, u32::MAX as u64, 0));
-        // A hint, a fixed address, a file, a shared mapping, executable or
-        // read-only protections each keep syscalld's policy in the path.
-        assert!(!is_plain_anonymous_heap_growth(0x1000, RW, ANON, u64::MAX, 0));
-        assert!(!is_plain_anonymous_heap_growth(0, RW, ANON | linux_abi::MAP_FIXED, u64::MAX, 0));
-        assert!(!is_plain_anonymous_heap_growth(0, RW, ANON, 3, 0));
-        assert!(!is_plain_anonymous_heap_growth(0, RW, ANON, u64::MAX, 4096));
-        assert!(!is_plain_anonymous_heap_growth(
-            0,
-            RW,
-            linux_abi::MAP_SHARED | linux_abi::MAP_ANONYMOUS,
-            u64::MAX,
-            0
-        ));
-        assert!(!is_plain_anonymous_heap_growth(
-            0,
-            RW | linux_abi::PROT_EXEC,
-            ANON,
-            u64::MAX,
-            0
-        ));
-        assert!(!is_plain_anonymous_heap_growth(0, linux_abi::PROT_READ, ANON, u64::MAX, 0));
-    }
+fn checked_align_up(value: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align.checked_sub(1)?;
+    Some(value.checked_add(mask)? & !mask)
 }
 
 #[cfg(test)]
@@ -435,8 +206,8 @@ mod aslr_tests {
             mapping_limit: guard,
             ..linux_abi::LinuxProcessState::default()
         };
-        // Both MAP_FIXED and nonfixed hint admission use this before touching
-        // page tables, even though the guard itself has no present PTE.
+        // Even though the guard has no present PTE, the bootstrap placer must
+        // reject any range that extends beyond the layout's mapping limit.
         assert_eq!(
             checked_bootstrap_mapping_end(&state, guard, PAGE_SIZE),
             Err(LINUX_ENOMEM)
@@ -452,51 +223,3 @@ mod aslr_tests {
         assert!(!state.can_grow_brk_to(guard + PAGE_SIZE));
     }
 }
-
-/// The exact request shape `rustos_svc_runtime::syscall::mmap_anonymous` issues:
-/// a hint-free, private, anonymous, read-write mapping. Nothing else may take
-/// the syscalld bypass.
-#[cfg_attr(not(test), allow(dead_code))]
-fn is_plain_anonymous_heap_growth(
-    requested_addr: u64,
-    prot: u64,
-    flags: u64,
-    fd: u64,
-    offset: u64,
-) -> bool {
-    requested_addr == 0
-        && offset == 0
-        && linux_mmap_fd_is_anonymous(fd)
-        && prot == linux_abi::PROT_READ | linux_abi::PROT_WRITE
-        && linux_mmap_effective_flags(flags) == linux_abi::MAP_PRIVATE | linux_abi::MAP_ANONYMOUS
-}
-
-fn linux_mmap_fd_is_anonymous(fd: u64) -> bool {
-    fd == u64::MAX || fd == u32::MAX as u64
-}
-
-fn linux_mmap_effective_flags(flags: u64) -> u64 {
-    flags & !(linux_abi::MAP_DENYWRITE | linux_abi::MAP_EXECUTABLE)
-}
-
-fn linux_mmap_mapping_type(flags: u64) -> u64 {
-    flags & linux_abi::MAP_TYPE
-}
-
-fn linux_mmap_page_flags(prot: u64) -> PageTableFlags {
-    let mut flags = PageTableFlags::empty();
-    if prot & linux_abi::PROT_WRITE != 0 {
-        flags |= PageTableFlags::WRITABLE;
-    }
-    if prot & linux_abi::PROT_EXEC == 0 {
-        flags |= PageTableFlags::NO_EXECUTE;
-    }
-    flags
-}
-
-fn checked_align_up(value: u64, align: u64) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
-    let mask = align.checked_sub(1)?;
-    Some(value.checked_add(mask)? & !mask)
-}
-// RING3-MIGRATION-REFERENCE END: syscalld/pagerd-owned bootstrap memory policy.

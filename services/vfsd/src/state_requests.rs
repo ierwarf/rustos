@@ -230,6 +230,7 @@ impl VfsState {
             VFS_IPC_OP_FCNTL => self.vfs_fcntl(request, response),
             VFS_IPC_OP_CURSOR_SETTLE => self.vfs_cursor_settle(request, response),
             VFS_IPC_OP_CHECKPOINT_ACK => self.vfs_checkpoint_ack(request, response),
+            VFS_IPC_OP_CHECKPOINT_ACK_BATCH => self.vfs_checkpoint_ack_batch(request, response),
             VFS_IPC_OP_STATX => self.vfs_path_statx(request, response),
             VFS_IPC_OP_NEWFSTATAT => self.vfs_path_stat(request, response),
             VFS_IPC_OP_READLINKAT => self.vfs_readlinkat(request, response),

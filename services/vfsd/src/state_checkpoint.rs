@@ -4,6 +4,8 @@ impl VfsState {
     fn new() -> Self {
         Self {
             billing: None,
+            delegated: false,
+            delegated_descriptions: BTreeMap::new(),
             cwd: BTreeMap::new(),
             handles: BTreeMap::new(),
             inotify: vfsd::inotify::InotifyRegistry::new(),
@@ -77,20 +79,7 @@ impl VfsState {
                 && record.key_lo == VFSD_CHECKPOINT_HANDLE_TAG
                 && record.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE == 0
         }) {
-            if record.value_len as usize != size_of::<OpenDescriptionCheckpointWire>() {
-                return Err(EIO);
-            }
-            let wire = unsafe {
-                core::ptr::read_unaligned(
-                    record
-                        .value
-                        .as_ptr()
-                        .cast::<OpenDescriptionCheckpointWire>(),
-                )
-            };
-            if !wire.valid(VFS_IPC_PATH_CAPACITY) {
-                return Err(EIO);
-            }
+            let wire = decode_description_checkpoint(record)?;
             // A staging parent is a recoverable interrupted OPEN. It remains
             // unavailable until an exact request completes every path chunk
             // and advances the parent to OPEN.
@@ -127,43 +116,41 @@ impl VfsState {
             if live_children != chunk_count || path_bytes.len() != path_len {
                 return Err(EIO);
             }
-            let path = str::from_utf8(&path_bytes).map_err(|_| EIO)?.to_string();
-            if !path.starts_with('/') || path_inode(path.as_bytes()) != wire.content_identity {
-                return Err(EIO);
-            }
-            let kind = remote_kind_from_u16(wire.kind).ok_or(EIO)?;
-            let writable = (wire.status_flags & linux_abi::O_ACCMODE) != linux_abi::O_RDONLY;
-            let append = (wire.status_flags & linux_abi::O_APPEND) != 0;
-            if self
-                .handles
-                .insert(
-                    record.key_hi,
-                    RemoteHandle {
-                        checkpoint_version: wire.version,
-                        stale: vfsd::mount_table::is_volatile_mount_path(&path)
-                            || (wire.version < VFSD_OPEN_CHECKPOINT_VERSION
-                                && kind == RemoteKind::Directory
-                                && (wire.cursor != 0 || wire.last_mutation == VFSD_OPEN_MUTATION_GETDENTS)),
-                        kind,
-                        mount_id: 0,
-                        writable,
-                        append,
-                        path,
-                        node: 0,
-                        cursor: wire.cursor,
-                        len: wire.len,
-                        refs: u64::from(wire.refs),
-                        status_flags: wire.status_flags,
-                        last_mutation: wire.last_mutation,
-                        last_start: wire.last_start,
-                        last_result: wire.last_result,
-                    },
-                )
-                .is_some()
-            {
-                return Err(EIO);
-            }
+            self.restore_description_handle(record.key_hi, wire, &path_bytes)?;
         }
+        Ok(())
+    }
+
+    fn restore_description_handle(
+        &mut self, id: u64, wire: OpenDescriptionCheckpointWire, path_bytes: &[u8],
+    ) -> Result<(), i32> {
+        let path = str::from_utf8(path_bytes).map_err(|_| EIO)?.to_string();
+        if path.len() != wire.path_len as usize || !path.starts_with('/')
+            || path_inode(path.as_bytes()) != wire.content_identity || self.handles.contains_key(&id)
+        {
+            return Err(EIO);
+        }
+        let kind = remote_kind_from_u16(wire.kind).ok_or(EIO)?;
+        self.handles.insert(id, RemoteHandle {
+            checkpoint_version: wire.version,
+            stale: vfsd::mount_table::is_volatile_mount_path(&path)
+                || (wire.version < VFSD_OPEN_CHECKPOINT_VERSION
+                    && kind == RemoteKind::Directory
+                    && (wire.cursor != 0 || wire.last_mutation == VFSD_OPEN_MUTATION_GETDENTS)),
+            kind,
+            mount_id: 0,
+            writable: (wire.status_flags & linux_abi::O_ACCMODE) != linux_abi::O_RDONLY,
+            append: wire.status_flags & linux_abi::O_APPEND != 0,
+            path,
+            node: 0,
+            cursor: wire.cursor,
+            len: wire.len,
+            refs: u64::from(wire.refs),
+            status_flags: wire.status_flags,
+            last_mutation: wire.last_mutation,
+            last_start: wire.last_start,
+            last_result: wire.last_result,
+        });
         Ok(())
     }
 
@@ -246,6 +233,11 @@ impl VfsState {
             Ok(prepared) => prepared,
             Err(replayed) => return Ok(replayed),
         };
+        if self.delegated_descriptions.contains_key(&prepared.key_hi) {
+            delegated_update(prepared)?;
+            self.publish_checkpoint_record(prepared);
+            return Ok(false);
+        }
         let response = call_rootd_checkpoint(
             COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
             0,

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
-use super::super::{multitask, LINUX_EAGAIN, LINUX_EBADF, LINUX_EINTR, LINUX_EINVAL};
+use super::super::{multitask, LINUX_EAGAIN, LINUX_EINTR, LINUX_EINVAL};
 
 const F_RDLCK: i16 = 0;
 const F_UNLCK: i16 = 2;
@@ -350,9 +350,4 @@ fn coalesce_owner_locks(records: &mut Vec<FileLockRecord>, owner: LockOwner) {
         merged.push(rec);
     }
     records.extend(merged);
-}
-
-#[allow(dead_code)]
-fn _ebadf_marker() -> i64 {
-    LINUX_EBADF
 }

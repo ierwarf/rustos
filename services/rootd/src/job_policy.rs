@@ -9,7 +9,8 @@
 //! - Forbidden: never infer broker roles or widen authority from a reply.
 //! - Evidence: native roundtrip/envelope/status tests and job-policy-lifecycle.
 use rustos_user_abi::syscall::{
-    JOB_POLICY_ABI_VERSION, JOB_POLICY_OP_GET, JOB_POLICY_OP_SET, SYS_RUSTOS_JOB_POLICY,
+    JOB_POLICY_ABI_VERSION, JOB_POLICY_OP_GET, JOB_POLICY_OP_GET_PROCESS, JOB_POLICY_OP_SET,
+    SYS_RUSTOS_JOB_POLICY,
     RustosJobPolicy, RustosJobPolicyArgs,
 };
 
@@ -23,17 +24,17 @@ pub(super) struct Info {
 }
 
 fn call_with(
-    op: u16, handle: u64, own: RustosJobPolicy,
+    op: u16, handle: u64, subject_pid: u64, own: RustosJobPolicy,
     invoke: impl FnOnce(&mut RustosJobPolicyArgs) -> i64,
 ) -> Result<Info, i64> {
     let mut args = RustosJobPolicyArgs {
-        abi_version: JOB_POLICY_ABI_VERSION, op, job_handle: handle, own,
+        abi_version: JOB_POLICY_ABI_VERSION, op, job_handle: handle, subject_pid, own,
         ..RustosJobPolicyArgs::default()
     };
     let status = invoke(&mut args);
     if (-4095..=-1).contains(&status) { return Err(-status); }
     if status != 0 || args.abi_version != JOB_POLICY_ABI_VERSION || args.op != op
-        || args.job_handle != handle || args.flags != 0 || args.reserved != 0
+        || args.job_handle != handle || args.flags != 0 || args.subject_pid != subject_pid
         || args.job == 0 || !args.effective.is_subset_of(args.own)
         || (op == JOB_POLICY_OP_SET && args.own != own)
     {
@@ -42,18 +43,22 @@ fn call_with(
     Ok(Info { id: args.job, own: args.own, effective: args.effective })
 }
 
-fn call(op: u16, handle: u64, own: RustosJobPolicy) -> Result<Info, i64> {
-    call_with(op, handle, own, |args| {
+fn call(op: u16, handle: u64, subject_pid: u64, own: RustosJobPolicy) -> Result<Info, i64> {
+    call_with(op, handle, subject_pid, own, |args| {
         super::syscall1(SYS_RUSTOS_JOB_POLICY, (args as *mut RustosJobPolicyArgs) as u64)
     })
 }
 
 pub(super) fn get(handle: u64) -> Result<Info, i64> {
-    call(JOB_POLICY_OP_GET, handle, RustosJobPolicy::EMPTY)
+    call(JOB_POLICY_OP_GET, handle, 0, RustosJobPolicy::EMPTY)
+}
+
+pub(super) fn get_process(handle: u64, subject_pid: u64) -> Result<Info, i64> {
+    call(JOB_POLICY_OP_GET_PROCESS, handle, subject_pid, RustosJobPolicy::EMPTY)
 }
 
 pub(super) fn set(handle: u64, own: RustosJobPolicy) -> Result<Info, i64> {
-    call(JOB_POLICY_OP_SET, handle, own)
+    call(JOB_POLICY_OP_SET, handle, 0, own)
 }
 
 #[cfg(test)]
@@ -71,11 +76,11 @@ mod tests {
     #[test]
     fn policy_client_uses_closed_requests_and_preserves_clamped_effective_masks() {
         let effective = RustosJobPolicy { words: [1, 2, 4, 8] };
-        let get = call_with(JOB_POLICY_OP_GET, 9, RustosJobPolicy::EMPTY, |args| {
+        let get = call_with(JOB_POLICY_OP_GET, 9, 0, RustosJobPolicy::EMPTY, |args| {
             assert_eq!(args.abi_version, JOB_POLICY_ABI_VERSION);
             assert_eq!(args.op, JOB_POLICY_OP_GET);
             assert_eq!(args.job_handle, 9);
-            assert_eq!((args.flags, args.reserved, args.job), (0, 0, 0));
+            assert_eq!((args.flags, args.subject_pid, args.job), (0, 0, 0));
             assert!(args.own.is_empty() && args.effective.is_empty());
             args.job = 1;
             args.own = RustosJobPolicy::ALL;
@@ -83,7 +88,7 @@ mod tests {
             0
         }).unwrap();
         assert_eq!(get, Info { id: 1, own: RustosJobPolicy::ALL, effective });
-        let set = call_with(JOB_POLICY_OP_SET, 9, RustosJobPolicy::ALL, |args| {
+        let set = call_with(JOB_POLICY_OP_SET, 9, 0, RustosJobPolicy::ALL, |args| {
             assert_eq!(args.own, RustosJobPolicy::ALL);
             assert!(args.effective.is_empty());
             args.job = 1;
@@ -102,14 +107,14 @@ mod tests {
             RustosJobPolicyArgs { op: JOB_POLICY_OP_SET, ..valid },
             RustosJobPolicyArgs { job_handle: 10, ..valid },
             RustosJobPolicyArgs { flags: 1, ..valid },
-            RustosJobPolicyArgs { reserved: 1, ..valid },
+            RustosJobPolicyArgs { subject_pid: 1, ..valid },
             RustosJobPolicyArgs { job: 0, ..valid },
             RustosJobPolicyArgs { own: RustosJobPolicy::EMPTY, ..valid },
         ] {
-            assert_eq!(call_with(JOB_POLICY_OP_GET, 9, RustosJobPolicy::EMPTY,
+            assert_eq!(call_with(JOB_POLICY_OP_GET, 9, 0, RustosJobPolicy::EMPTY,
                                 |args| { *args = invalid; 0 }), Err(EPROTO));
         }
-        assert_eq!(call_with(JOB_POLICY_OP_SET, 9, RustosJobPolicy::ALL, |args| {
+        assert_eq!(call_with(JOB_POLICY_OP_SET, 9, 0, RustosJobPolicy::ALL, |args| {
             args.job = 1;
             args.own = RustosJobPolicy::EMPTY;
             0
@@ -117,12 +122,30 @@ mod tests {
     }
 
     #[test]
+    fn process_policy_reply_must_echo_the_subject() {
+        for subject in [41, 42] {
+            let result = call_with(JOB_POLICY_OP_GET_PROCESS, 9, 41, RustosJobPolicy::EMPTY, |args| {
+                assert_eq!(args.subject_pid, 41);
+                assert_eq!(args.job, 0);
+                args.subject_pid = subject;
+                args.job = 7;
+                0
+            });
+            if subject == 41 {
+                assert_eq!(result.unwrap().id, 7);
+            } else {
+                assert_eq!(result, Err(EPROTO));
+            }
+        }
+    }
+
+    #[test]
     fn policy_client_distinguishes_linux_errno_from_malformed_success_status() {
-        assert_eq!(call_with(JOB_POLICY_OP_GET, 9, RustosJobPolicy::EMPTY, |_| -1), Err(1));
+        assert_eq!(call_with(JOB_POLICY_OP_GET, 9, 0, RustosJobPolicy::EMPTY, |_| -1), Err(1));
         for status in [1, i64::MIN, -4096] {
-            assert_eq!(call_with(JOB_POLICY_OP_GET, 9, RustosJobPolicy::EMPTY,
+            assert_eq!(call_with(JOB_POLICY_OP_GET, 9, 0, RustosJobPolicy::EMPTY,
                                 |args| { *args = reply(); status }), Err(EPROTO));
         }
-        assert_eq!(call_with(JOB_POLICY_OP_GET, 9, RustosJobPolicy::EMPTY, |_| 0), Err(EPROTO));
+        assert_eq!(call_with(JOB_POLICY_OP_GET, 9, 0, RustosJobPolicy::EMPTY, |_| 0), Err(EPROTO));
     }
 }

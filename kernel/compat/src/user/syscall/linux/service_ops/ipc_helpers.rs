@@ -19,7 +19,10 @@ use nucleus_core::util::{
     lockdep::{LockClass, TrackedSpinLock},
     ring::RingBuffer,
 };
-use rustos_user_abi::syscall::{COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY, VFS_IPC_RESPONSE_HEADER_BYTES};
+use rustos_user_abi::syscall::{
+    COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY, VFS_CLOSE_ACK_BATCH_MAX,
+    VFS_IPC_OP_CHECKPOINT_ACK_BATCH, VFS_IPC_RESPONSE_HEADER_BYTES, VfsCloseAck,
+};
 use rustos_user_abi::wire::UserWire;
 
 #[path = "ipc_helpers/bootstrap_spawn.rs"]
@@ -51,6 +54,12 @@ const VFS_DEFERRED_ACK_HIGH_WATER: usize = 256;
 const PENDING_VFS_MUTATION_STORAGE_CAPACITY: usize = PENDING_VFS_MUTATION_CAPACITY + 1;
 const PENDING_VFS_PAYLOAD_CAPACITY: usize = 64;
 const HOUSEKEEPING_VFS_MAINTENANCE_ATTEMPTS: usize = 1;
+// The vfsd receiver is shared with foreground callers. The 16-item wire
+// bound permits bulk transport but holding the receive turn that long hurt
+// caller p99. Keep light queues scalar and bound each catch-up turn.
+const CLOSE_ACK_BATCH_BACKLOG: usize = 8;
+const CLOSE_ACKS_PER_TURN: usize = 4;
+const _: () = assert!(CLOSE_ACKS_PER_TURN <= VFS_CLOSE_ACK_BATCH_MAX);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VfsMutationLane {
@@ -109,6 +118,10 @@ enum VfsCursorClaim {
 struct PendingVfsMutationQueue<const N: usize> {
     entries: RingBuffer<PendingVfsMutation, N>,
     in_flight: Option<PendingVfsMutation>,
+    /// A batch retains custody in the physical FIFO prefix. Leaving it in
+    /// place preserves duplicate/lane detection and reserves all retry slots.
+    close_ack_batch_len: usize,
+    retry_scalar_once: bool,
     /// Descriptions whose foreground cursor transaction (prepare, copy, settle)
     /// is open. vfsd refuses a second cursor operation on a prepared
     /// description with EBUSY, so the compat layer serialises them here.
@@ -117,7 +130,10 @@ struct PendingVfsMutationQueue<const N: usize> {
 
 impl<const N: usize> PendingVfsMutationQueue<N> {
     const fn new() -> Self {
-        Self { entries: RingBuffer::new(), in_flight: None, cursor_owners: [None; VFS_CURSOR_GATE_SLOTS] }
+        Self {
+            entries: RingBuffer::new(), in_flight: None, close_ack_batch_len: 0,
+            retry_scalar_once: false, cursor_owners: [None; VFS_CURSOR_GATE_SLOTS],
+        }
     }
 
     /// A description is claimable only when no foreground transaction owns it
@@ -151,10 +167,47 @@ impl<const N: usize> PendingVfsMutationQueue<N> {
         self.entries.push(pending)
     }
 
+    fn claim_close_ack_batch(&mut self) -> Option<([PendingVfsMutation; CLOSE_ACKS_PER_TURN], usize)> {
+        if self.in_flight.is_some() || self.close_ack_batch_len != 0 {
+            return None;
+        }
+        if core::mem::take(&mut self.retry_scalar_once) {
+            return None;
+        }
+        let head = self.entries.peek()?;
+        if !head.is_close_ack_head() || self.entries.len() < 2 {
+            return None;
+        }
+        let mut batch = [head; CLOSE_ACKS_PER_TURN];
+        let copied = self.entries.copy_into(&mut batch);
+        let count = batch[..copied].iter().take_while(|entry| entry.is_close_ack_head()).count();
+        if count < 2 {
+            return None;
+        }
+        self.close_ack_batch_len = count;
+        Some((batch, count))
+    }
+
+    fn finish_close_ack_batch(&mut self, settled: u64) -> usize {
+        let count = core::mem::take(&mut self.close_ack_batch_len);
+        assert!((2..=CLOSE_ACKS_PER_TURN).contains(&count) && settled >> count == 0);
+        for i in 0..count {
+            let pending = self.entries.pop().expect("in-flight ACK is still the FIFO head");
+            assert!(pending.is_close_ack_head());
+            self.in_flight = Some(pending);
+            self.finish(pending, (settled & (1 << i) == 0).then_some(pending));
+        }
+        // Mixed-version providers or partial failure must not starve scalar
+        // replay; validated successes are never put back in custody.
+        let completed = settled.count_ones() as usize;
+        self.retry_scalar_once = completed != count;
+        completed
+    }
+
     /// Claims the single replay owner for the first lane head (optionally of
     /// one lane). Returns `None` while another replayer holds the owner.
     fn pop(&mut self, lane: Option<VfsMutationLane>) -> Option<PendingVfsMutation> {
-        if self.in_flight.is_some() { return None; }
+        if self.in_flight.is_some() || self.close_ack_batch_len != 0 { return None; }
         let pending = self.entries.remove_first(|entry| entry.lane_head && lane.is_none_or(|lane| entry.lane == lane));
         assert!(pending.is_some() || lane.is_some() || self.entries.is_empty(), "nonempty VFS queue needs a lane head");
         self.in_flight = pending;
@@ -532,8 +585,12 @@ pub fn ensure_empty_procd_response(response: &ProcdIpcResponse) -> Result<(), i6
 
 pub fn new_vfs_request(op: u16) -> alloc::boxed::Box<VfsIpcRequest> {
     let mut request = alloc_box_zeroed::<VfsIpcRequest>();
+    use rustos_user_abi::syscall::{VFS_METADATA_REPLY_EXACT, vfs_metadata_allows_exact_reply};
     request.version = VFS_IPC_ABI_VERSION;
     request.op = op;
+    if vfs_metadata_allows_exact_reply(op) {
+        request.arg3 = VFS_METADATA_REPLY_EXACT;
+    }
     let mut operation = [0_u8; 16];
     nucleus_core::util::random::Random::new().fill_bytes(&mut operation);
     request.operation_hi = u64::from_le_bytes(operation[..8].try_into().unwrap());
@@ -795,6 +852,45 @@ mod ipc_helpers_audit_tests {
     }
 
     #[test]
+    fn short_vfs_metadata_replies_preserve_exact_typed_payloads() {
+        use rustos_user_abi::syscall::{
+            LINUX_STAT_SIZE, LINUX_STATX_SIZE, VFS_IPC_OP_FILE_LOCK, VFS_IPC_OP_FSTAT,
+            VFS_IPC_OP_NEWFSTATAT, VFS_IPC_OP_STATFS, VFS_IPC_OP_STATX, VfsFileLockWire, VfsStatFsWire,
+        };
+        let mut resp = alloc_box_zeroed::<VfsIpcResponse>();
+        resp.version = VFS_IPC_ABI_VERSION;
+        let mut request = alloc_box_zeroed::<VfsIpcRequest>();
+        for (op, len) in [
+            (VFS_IPC_OP_FSTAT, LINUX_STAT_SIZE),
+            (VFS_IPC_OP_NEWFSTATAT, LINUX_STAT_SIZE),
+            (VFS_IPC_OP_STATX, LINUX_STATX_SIZE),
+            (VFS_IPC_OP_STATFS, VfsStatFsWire::WIRE_BYTES),
+            (VFS_IPC_OP_FILE_LOCK, VfsFileLockWire::WIRE_BYTES),
+        ] {
+            request.op = op;
+            request.arg3 = 0;
+            assert!(!request.wants_exact_control_reply());
+            request.arg3 = rustos_user_abi::syscall::VFS_METADATA_REPLY_EXACT;
+            assert!(request.wants_exact_control_reply());
+            resp.op = op;
+            resp.status = 0;
+            resp.payload_len = len as u32;
+            resp.payload[..len].fill(0x42);
+            let end = VFS_IPC_RESPONSE_HEADER_BYTES + len;
+            assert!(decode_vfs_reply_header(op, &as_bytes(&*resp)[..end - 1]).is_err());
+            let received = decode_vfs_reply(op, as_bytes(&*resp)[..end].to_vec()).unwrap();
+            assert_eq!(&received.payload[..], &resp.payload[..len]);
+            resp.status = -(LINUX_EINVAL as i32);
+            assert!(decode_vfs_reply_header(op, &as_bytes(&*resp)[..end]).is_err());
+            resp.payload_len = 0;
+            assert_eq!(decode_and_check_vfs_reply(op, &as_bytes(&*resp)[..VFS_IPC_RESPONSE_HEADER_BYTES]), Err(LINUX_EINVAL));
+            resp.status = 0;
+            resp.payload_len = len as u32 - 1;
+            assert!(decode_vfs_reply_header(op, &as_bytes(&*resp)[..end - 1]).is_err());
+        }
+    }
+
+    #[test]
     fn decode_and_check_vfs_reply_validates_size_envelope_and_status() {
         assert_eq!(decode_and_check_vfs_reply(VFS_IPC_OP_CLOSE, &[0_u8; 4]), Err(LINUX_EINVAL));
 
@@ -970,10 +1066,12 @@ fn vfs_request_service_class(request: &VfsIpcRequest) -> ipc_ops::ServiceIpcClas
 }
 
 fn vfs_response_needs_reconciliation(request: &VfsIpcRequest, status: i32) -> bool {
-    // The local final fd reference is already gone. A prepared cursor can
-    // reject provider close with EBUSY; that rejection must retain the exact
-    // close owner until the preceding settlement permits retirement.
-    request.op == VFS_IPC_OP_CLOSE && status.unsigned_abs() == LINUX_EBUSY as u32
+    // The local final fd reference is already gone. Retain the exact close
+    // when a prepared cursor blocks retirement or when the provider's grant
+    // was withdrawn. In the latter case a replacement authorized provider
+    // can settle the same charged description without losing custody.
+    request.op == VFS_IPC_OP_CLOSE
+        && matches!(i64::from(status).abs(), LINUX_EBUSY | LINUX_EPERM | LINUX_EACCES)
 }
 
 fn call_service_bytes_with_optional_deadline(
@@ -1129,8 +1227,16 @@ fn call_vfs_ipc_request_impl(
                 | VFS_POLL_QUERY_EPOLL_RETIRE
                 | VFS_POLL_QUERY_EPOLL_PURGE_OBJECT
         );
-    let close_sample = vfs_close_profile_start(request.op);
+    let id = match request.op {
+        VFS_IPC_OP_OPENAT => request.arg3,
+        VFS_IPC_OP_CLOSE => request.remote_id,
+        _ => 0,
+    };
+    let sample = (option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some()
+        && rustos_user_abi::syscall::vfs_sample_control_description(id))
+        .then(crate::arch::rtc::monotonic_nanos);
     let response = exchange_vfs(request, request_bytes, timeout_ms, start_ticks, deferred_reconcile, replay_safe_request)?;
+    let reply = sample.map(|_| crate::arch::rtc::monotonic_nanos());
     let response = match decode_vfs_reply(request.op, response) {
         Ok(decoded) => decoded,
         Err(errno) => {
@@ -1147,33 +1253,40 @@ fn call_vfs_ipc_request_impl(
             request.tid, LINUX_EBUSY, vfs_log_detail(request).as_deref());
     }
     if response.status == 0 && vfs_checkpoint_ack_required(request) {
-        let before_ack = close_sample.map(|start| {
-            (start, crate::arch::rtc::monotonic_nanos(), PENDING_VFS_MUTATIONS.lock().len())
+        let before_ack = sample.map(|_| {
+            (crate::arch::rtc::monotonic_nanos(), PENDING_VFS_MUTATIONS.lock().len())
         });
         let ack = acknowledge_vfs_checkpoint_mutation(request);
-        if let Some((start, split, backlog)) = before_ack {
+        if let Some((begin, backlog)) = before_ack {
             let end = crate::arch::rtc::monotonic_nanos();
             crate::debug::write_debugcon_only_line(alloc::format!(
-                "vfs close-profile pid={} provider_ns={} ack_ns={} backlog={} ack_errno={}",
-                request.pid, split.saturating_sub(start), end.saturating_sub(split),
-                backlog, ack.err().unwrap_or(0)).as_bytes());
+                "vfs-turn stage=ack op={} pid={} id={id:016x} begin={begin} end={end} backlog={backlog} status={}",
+                request.op, request.pid, ack.err().unwrap_or(0)).as_bytes());
         }
     }
+    if let Some((begin, end)) = sample.zip(reply) {
+        crate::debug::write_debugcon_only_line(alloc::format!(
+            "vfs-turn stage=kernel-call op={} pid={} id={id:016x} begin={begin} end={end} status={}",
+            request.op, request.pid, response.status).as_bytes());
+    }
     Ok(response)
-}
-
-#[inline]
-fn vfs_close_profile_start(op: u16) -> Option<u64> {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static CLOSE_SAMPLES: AtomicU64 = AtomicU64::new(0);
-    (option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some() && op == VFS_IPC_OP_CLOSE
-        && CLOSE_SAMPLES.fetch_add(1, Ordering::Relaxed) % 64 == 0)
-        .then(crate::arch::rtc::monotonic_nanos)
 }
 
 pub(super) fn call_vfs_small_read(request: &VfsIpcRequest) -> LinuxResult<Vec<u8>> {
     debug_assert!(request.wants_small_read_reply());
     exchange_vfs(request, as_bytes(request), None, crate::arch::rtc::ticks(), false, true)
+}
+
+fn vfs_request_wire<'a>(request: &VfsIpcRequest, bytes: &'a [u8]) -> &'a [u8] {
+    if option_env!("RUSTOS_VFS_PADDED_OPEN_CLOSE").is_none()
+        && bytes.len() == core::mem::size_of::<VfsIpcRequest>()
+        && let Some(len) = rustos_user_abi::syscall::vfs_short_request_len(request)
+    {
+        const _: () = assert!(rustos_user_abi::syscall::VFS_SHORT_REQUEST_LIMIT
+            <= kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES);
+        return &bytes[..len];
+    }
+    bytes
 }
 
 fn exchange_vfs(
@@ -1193,6 +1306,7 @@ fn exchange_vfs(
     let total_timeout_ms = timeout_ms
         .or(control_timeout_ms)
         .or(replay_safe_request.then_some(service_class.timeout_ms()));
+    let request_bytes = vfs_request_wire(request, request_bytes);
     let attempts = if replay_safe_request { 3 } else { 1 };
     let mut response = None;
     let mut last_errno = LINUX_ETIMEDOUT;
@@ -1274,7 +1388,19 @@ fn vfs_checkpoint_ack_required(request: &VfsIpcRequest) -> bool {
                     && request.arg1 == linux_abi::EPOLL_CTL_DEL)
 }
 
+fn settle_delegated_vfs_close(request: &VfsIpcRequest) -> bool {
+    request.op == VFS_IPC_OP_CLOSE && multitask::acknowledge_vfs_description(
+        request.remote_id, request.operation_hi, request.operation_lo,
+    )
+}
+
 fn acknowledge_vfs_checkpoint_mutation(original: &VfsIpcRequest) -> Result<(), i64> {
+    // The authenticated reply has been decoded and final CLOSE confirmed.
+    // The delegated ledger can now forget this exact terminal receipt in
+    // place. No provider policy, refund or live handle is touched here.
+    if settle_delegated_vfs_close(original) {
+        return Ok(());
+    }
     let ack = vfs_checkpoint_ack_request(original);
     let pending = PendingVfsMutation::capture_ack(original, &ack)?;
     // The mutation is already confirmed; the ACK only releases replay
@@ -1354,6 +1480,11 @@ pub fn settle_vfs_cursor_sync(fd: u64, remote_id: u64, cursor: u64) -> Result<u6
 }
 
 impl PendingVfsMutation {
+    fn is_close_ack_head(&self) -> bool {
+        self.lane_head && self.op == VFS_IPC_OP_CHECKPOINT_ACK
+            && self.arg2 == u64::from(VFS_IPC_OP_CLOSE) && self.payload_len == 0
+    }
+
     fn capture(request: &VfsIpcRequest) -> Result<Self, i64> {
         Self::capture_in_lane(request, VfsMutationLane::for_request(request)?)
     }
@@ -1451,7 +1582,56 @@ fn admit_deferred_vfs<const N: usize>(
 }
 
 pub(super) fn service_deferred_vfs_mutations() -> usize {
+    let batch = if option_env!("RUSTOS_VFS_CLOSE_ACK_SCALAR").is_none() {
+        let mut queue = PENDING_VFS_MUTATIONS.lock();
+        if queue.len() >= CLOSE_ACK_BATCH_BACKLOG {
+            queue.claim_close_ack_batch()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((batch, count)) = batch {
+        // The queue guard is dropped before entering the provider. Until the
+        // result is validated, every receipt in the prefix is still ours.
+        let mask = exchange_vfs_close_ack_batch(&batch[..count]).unwrap_or(0);
+        if option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some()
+            && rustos_user_abi::syscall::vfs_sample_control_description(batch[0].remote_id)
+        {
+            crate::debug::write_debugcon_only_line(alloc::format!(
+                "vfs-ack-batch count={count} settled={}", mask.count_ones()
+            ).as_bytes());
+        }
+        return PENDING_VFS_MUTATIONS.lock().finish_close_ack_batch(mask);
+    }
     drain_pending_vfs_mutations()
+}
+
+fn exchange_vfs_close_ack_batch(batch: &[PendingVfsMutation]) -> Result<u64, i64> {
+    let mut request = new_vfs_request(VFS_IPC_OP_CHECKPOINT_ACK_BATCH);
+    request.payload_len = (batch.len() * VfsCloseAck::BYTES) as u32;
+    for (pending, dst) in batch.iter().zip(request.payload.chunks_exact_mut(VfsCloseAck::BYTES)) {
+        dst.copy_from_slice(&VfsCloseAck {
+            remote_id: pending.remote_id,
+            operation_hi: pending.arg0,
+            operation_lo: pending.arg1,
+        }.to_bytes());
+    }
+    let response = ipc_ops::call_service_endpoint_with_class_deadline(
+        IPC_SERVICE_VFSD,
+        as_bytes(request.as_ref()),
+        ipc_ops::ServiceIpcClass::StateMutation,
+        rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS,
+    )?;
+    let response = decode_vfs_reply(request.op, response)?;
+    ensure_vfs_status(&response)?;
+    if response.payload_len != 0 || response.aux != 0 || response.remote_id != 0
+        || response.handle_kind != 0 || response.value >> batch.len() != 0
+    {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(response.value)
 }
 
 fn drain_pending_vfs_mutations() -> usize {
@@ -1479,7 +1659,7 @@ fn replay_pending_vfs_mutation(lane: Option<VfsMutationLane>) -> Option<bool> {
     pending.restore_into(&mut request);
     let completed = ipc_ops::call_service_endpoint_with_class_deadline(
         IPC_SERVICE_VFSD,
-        as_bytes(request.as_ref()),
+        vfs_request_wire(&request, as_bytes(request.as_ref())),
         ipc_ops::ServiceIpcClass::StateMutation,
         rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS,
     )
@@ -1489,7 +1669,7 @@ fn replay_pending_vfs_mutation(lane: Option<VfsMutationLane>) -> Option<bool> {
         retry_vfs_mutation_later(&mut *PENDING_VFS_MUTATIONS.lock(), pending);
         return Some(false);
     }
-    let next = if vfs_checkpoint_ack_required(&request) {
+    let next = if vfs_checkpoint_ack_required(&request) && !settle_delegated_vfs_close(&request) {
         // Replace the confirmed mutation by its exact ACK in the same
         // lane, using the reserved retry slot rather than fresh admission.
         let ack = vfs_checkpoint_ack_request(&request);
@@ -1512,12 +1692,14 @@ impl Drop for VfsCursorGate {
 /// Reconciliation is driven here rather than left to housekeeping latency,
 /// because vfsd would answer the next cursor operation with EBUSY.
 pub(super) fn acquire_vfs_cursor_gate(remote_id: u64) -> Result<VfsCursorGate, i64> {
-    let start_ticks = crate::arch::rtc::ticks();
+    let mut start_ticks = None;
     loop {
         if matches!(PENDING_VFS_MUTATIONS.lock().try_claim_cursor(remote_id), VfsCursorClaim::Claimed) {
             return Ok(VfsCursorGate(remote_id));
         }
-        if ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks()) >= VFS_CURSOR_GATE_WAIT_MS {
+        let now = crate::arch::rtc::ticks();
+        let started = *start_ticks.get_or_insert(now);
+        if ticks_elapsed_ms(started, now) >= VFS_CURSOR_GATE_WAIT_MS {
             return Err(LINUX_ETIMEDOUT);
         }
         if replay_pending_vfs_mutation(Some(VfsMutationLane::Description(remote_id))).is_none() {

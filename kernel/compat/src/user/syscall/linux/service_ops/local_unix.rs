@@ -1127,13 +1127,12 @@ fn write_recv_control(
 
 // ---- send / recv / read / write -------------------------------------------
 
-fn send_core_bytes(
+fn send_core_loop(
     sock: &UnixSocketHandle,
-    data: &[u8],
+    total_len: usize,
     rights: Vec<PassedHandle>,
-    creds: SocketCredentials,
     flags: u64,
-    target_key: Option<&UnixNamespaceKey>,
+    mut try_one: impl FnMut(usize, Vec<PassedHandle>) -> Result<kernel_ps::api::UnixSendOutcome, (UnixSocketError, Vec<PassedHandle>)>,
 ) -> Result<usize, i64> {
     let nonblocking = sock.nonblocking() || flags & linux_abi::MSG_DONTWAIT != 0;
     let nosignal = flags & linux_abi::MSG_NOSIGNAL != 0;
@@ -1142,13 +1141,12 @@ fn send_core_bytes(
     let mut sent = 0_usize;
 
     loop {
-        let slice = &data[sent..];
         let to_send_rights = rights.take();
-        match sock.try_send(slice, to_send_rights, creds, target_key) {
+        match try_one(sent, to_send_rights) {
             Ok(outcome) => {
                 publish_wake(outcome.wake);
                 sent += outcome.bytes;
-                if sock.socket_type() != UnixSocketType::Stream || sent >= data.len() {
+                if sock.socket_type() != UnixSocketType::Stream || sent >= total_len {
                     return Ok(sent);
                 }
             }
@@ -1194,6 +1192,33 @@ fn send_core_bytes(
     }
 }
 
+fn send_core_bytes(
+    sock: &UnixSocketHandle,
+    data: &[u8],
+    rights: Vec<PassedHandle>,
+    creds: SocketCredentials,
+    flags: u64,
+    target_key: Option<&UnixNamespaceKey>,
+) -> Result<usize, i64> {
+    send_core_loop(sock, data.len(), rights, flags, |sent, to_send_rights| {
+        sock.try_send(&data[sent..], to_send_rights, creds, target_key)
+    })
+}
+
+fn send_core_owned(
+    sock: &UnixSocketHandle,
+    buf: Vec<u8>,
+    flags: u64,
+    target_key: Option<&UnixNamespaceKey>,
+) -> Result<usize, i64> {
+    let total_len = buf.len();
+    let creds = current_credentials();
+    let mut owned = Some(buf);
+    send_core_loop(sock, total_len, Vec::new(), flags, |sent, to_send_rights| {
+        sock.try_send_owned(&mut owned, sent, to_send_rights, creds, target_key)
+    })
+}
+
 pub(super) fn unix_socket_write_bytes_handle(
     sock: &UnixSocketHandle,
     data: &[u8],
@@ -1226,6 +1251,88 @@ fn recv_core(
     }
 }
 
+fn with_user_send_slice<R>(
+    buf_ptr: u64,
+    len: usize,
+    f: impl FnOnce(&[u8]) -> Result<R, i64>,
+) -> Result<R, i64> {
+    const SMALL: usize = 256;
+    const STACK: usize = 4096;
+    if len == 0 {
+        return f(&[]);
+    }
+    if len <= SMALL {
+        let mut small = [0_u8; SMALL];
+        read_user_bytes(buf_ptr, &mut small[..len])?;
+        return f(&small[..len]);
+    }
+    if len <= STACK {
+        let mut stack = [0_u8; STACK];
+        read_user_bytes(buf_ptr, &mut stack[..len])?;
+        return f(&stack[..len]);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| LINUX_ENOMEM)?;
+    read_user_bytes_uninit_as(buf_ptr, &mut buf.spare_capacity_mut()[..len])?;
+    // SAFETY: `read_user_bytes_uninit_as` initialized all `len` bytes within `buf`'s capacity.
+    unsafe { buf.set_len(len) };
+    f(&buf)
+}
+
+fn recv_into_buf(
+    sock: &UnixSocketHandle,
+    dst: &mut [u8],
+    flags: u64,
+) -> Result<(usize, usize), i64> {
+    let nonblocking = sock.nonblocking() || flags & linux_abi::MSG_DONTWAIT != 0;
+    let deadline = deadline_from_us(sock.rcvtimeo_us());
+    loop {
+        match sock.try_recv_into(dst) {
+            Ok(out) => {
+                publish_wake(out.wake);
+                release_passed_handles(out.rights);
+                return Ok((out.bytes, out.original_len));
+            }
+            Err(UnixSocketError::WouldBlock { generation }) => {
+                wait_local_wouldblock(sock.token_id(), generation, nonblocking, deadline)?;
+            }
+            Err(err) => return Err(unix_error_errno(err)),
+        }
+    }
+}
+
+fn recv_into_user_bytes(
+    sock: &UnixSocketHandle,
+    user_ptr: u64,
+    len: usize,
+    flags: u64,
+) -> Result<(usize, usize), i64> {
+    const SMALL: usize = 256;
+    const STACK: usize = 4096;
+    if len <= SMALL {
+        let mut small = [0_u8; SMALL];
+        let (bytes, orig) = recv_into_buf(sock, &mut small[..len], flags)?;
+        if bytes > 0 {
+            write_user_bytes(user_ptr, &small[..bytes])?;
+        }
+        return Ok((bytes, orig));
+    }
+    if len <= STACK {
+        let mut stack = [0_u8; STACK];
+        let (bytes, orig) = recv_into_buf(sock, &mut stack[..len], flags)?;
+        if bytes > 0 {
+            write_user_bytes(user_ptr, &stack[..bytes])?;
+        }
+        return Ok((bytes, orig));
+    }
+    let msg = recv_core(sock, len, flags)?;
+    release_passed_handles(msg.rights);
+    if !msg.data.is_empty() {
+        write_user_bytes(user_ptr, &msg.data)?;
+    }
+    Ok((msg.data.len(), msg.original_len))
+}
+
 pub(super) fn read_unix_socket(sock: &UnixSocketHandle, user_ptr: u64, user_len: u64) -> u64 {
     linux_result((|| {
         let len = usize::try_from(user_len).map_err(|_| LINUX_EINVAL)?;
@@ -1234,12 +1341,8 @@ pub(super) fn read_unix_socket(sock: &UnixSocketHandle, user_ptr: u64, user_len:
         }
         let capped = len.min(MAX_UNIX_IO_BYTES);
         validate_user_write(user_ptr, capped.min(4096))?;
-        let msg = recv_core(sock, capped, 0)?;
-        release_passed_handles(msg.rights);
-        if !msg.data.is_empty() {
-            write_user_bytes(user_ptr, &msg.data)?;
-        }
-        Ok(msg.data.len() as u64)
+        let (bytes, _) = recv_into_user_bytes(sock, user_ptr, capped, 0)?;
+        Ok(bytes as u64)
     })())
 }
 
@@ -1247,15 +1350,29 @@ pub(super) fn write_unix_socket(sock: &UnixSocketHandle, user_ptr: u64, user_len
     linux_result((|| {
         let len = usize::try_from(user_len).map_err(|_| LINUX_EINVAL)?;
         let capped = len.min(MAX_UNIX_IO_BYTES);
-        let mut buf = Vec::new();
-        if capped > 0 {
-            buf.try_reserve_exact(capped).map_err(|_| LINUX_ENOMEM)?;
-            buf.resize(capped, 0);
-            read_user_bytes(user_ptr, &mut buf)?;
-        }
-        let sent = send_core_bytes(sock, &buf, Vec::new(), current_credentials(), 0, None)?;
+        let sent = send_user_bytes(sock, user_ptr, capped, 0, None)?;
         Ok(sent as u64)
     })())
+}
+
+fn send_user_bytes(
+    sock: &UnixSocketHandle,
+    buf_ptr: u64,
+    len: usize,
+    flags: u64,
+    target_key: Option<&UnixNamespaceKey>,
+) -> Result<usize, i64> {
+    if len <= 4096 {
+        return with_user_send_slice(buf_ptr, len, |slice| {
+            send_core_bytes(sock, slice, Vec::new(), current_credentials(), flags, target_key)
+        });
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| LINUX_ENOMEM)?;
+    read_user_bytes_uninit_as(buf_ptr, &mut buf.spare_capacity_mut()[..len])?;
+    // SAFETY: `read_user_bytes_uninit_as` initialized all `len` bytes within `buf`'s capacity.
+    unsafe { buf.set_len(len) };
+    send_core_owned(sock, buf, flags, target_key)
 }
 
 pub(in crate::user::syscall::linux) fn try_sendto(
@@ -1273,25 +1390,12 @@ pub(in crate::user::syscall::linux) fn try_sendto(
             return Err(LINUX_EMSGSIZE);
         }
         let capped = len.min(MAX_UNIX_IO_BYTES);
-        let mut buf = Vec::new();
-        if capped > 0 {
-            buf.try_reserve_exact(capped).map_err(|_| LINUX_ENOMEM)?;
-            buf.resize(capped, 0);
-            read_user_bytes(buf_ptr, &mut buf)?;
-        }
         let target_key = if dest_addr != 0 {
             Some(resolve_target_key(dest_addr, addrlen)?)
         } else {
             None
         };
-        let sent = send_core_bytes(
-            &sock.0,
-            &buf,
-            Vec::new(),
-            current_credentials(),
-            flags,
-            target_key.as_ref(),
-        )?;
+        let sent = send_user_bytes(&sock.0, buf_ptr, capped, flags, target_key.as_ref())?;
         Ok(sent as u64)
     })()))
 }
@@ -1310,6 +1414,15 @@ pub(in crate::user::syscall::linux) fn try_recvfrom(
         let capped = len.min(MAX_UNIX_IO_BYTES);
         if capped > 0 {
             validate_user_write(buf_ptr, capped.min(4096))?;
+        }
+        if flags & linux_abi::MSG_PEEK == 0 && src_addr == 0 {
+            let (bytes, orig) = recv_into_user_bytes(&sock.0, buf_ptr, capped, flags)?;
+            let ret = if flags & linux_abi::MSG_TRUNC != 0 {
+                orig
+            } else {
+                bytes
+            };
+            return Ok(ret as u64);
         }
         let msg = recv_core(&sock.0, capped, flags)?;
         release_passed_handles(msg.rights);

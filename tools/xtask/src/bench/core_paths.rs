@@ -364,7 +364,11 @@ impl Capture {
                 "vfs_durable_seek_end_control":std::env::var_os("RUSTOS_VFS_DURABLE_SEEK_END").is_some(),
                 "vfs_query_immutable_eof_control":std::env::var_os("RUSTOS_VFS_QUERY_IMMUTABLE_EOF").is_some(),
                 "vfs_legacy_directory_and_tmpfs_cursor":std::env::var_os("RUSTOS_VFS_LEGACY_DIRECTORY_AND_TMPFS_CURSOR").is_some(),
-                "vfs_legacy_deferred_ring_shift":std::env::var_os("RUSTOS_VFS_LEGACY_DEFERRED_RING_SHIFT").is_some()}});
+                "vfs_legacy_deferred_ring_shift":std::env::var_os("RUSTOS_VFS_LEGACY_DEFERRED_RING_SHIFT").is_some(),
+                "vfs_scalar_close_ack":std::env::var_os("RUSTOS_VFS_CLOSE_ACK_SCALAR").is_some(),
+                "vfs_legacy_checkpoint":std::env::var_os("RUSTOS_VFS_LEGACY_CHECKPOINT").is_some(),
+                "vfs_padded_open_close":std::env::var_os("RUSTOS_VFS_PADDED_OPEN_CLOSE").is_some(),
+                "vfs_poll_lifecycle":std::env::var_os("RUSTOS_VFS_POLL_LIFECYCLE").is_some()}});
         fs::write(
             self.directory.join("metadata.json"),
             serde_json::to_vec_pretty(&report)?,

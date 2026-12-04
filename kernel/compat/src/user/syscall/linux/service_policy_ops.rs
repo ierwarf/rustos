@@ -187,6 +187,16 @@ pub(in crate::user::syscall::linux) fn registration_decision(pid: u64, service: 
     POLICY.lock().registration(pid, service)
 }
 
+/// Pin a current positive grant across a bounded service-publication commit.
+/// Lock order: installed policy, service endpoint registry, then process table.
+pub(super) fn with_registration_capability<T>(
+    pid: u64, service: u64, cap: ServiceCapability, commit: impl FnOnce() -> T,
+) -> Option<T> {
+    let policy = POLICY.lock();
+    let allowed = policy.registration(pid, service)?.ok()?;
+    allowed.contains(cap).then(commit)
+}
+
 pub(super) fn syscall_linux_rustos_service_policy(ptr: u64) -> u64 {
     linux_unit_result((|| {
         let args: RustosServicePolicyArgs =

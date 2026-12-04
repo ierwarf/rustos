@@ -67,6 +67,9 @@ pub const UNIX_MAX_QUEUED_MESSAGES: usize = 4096;
 /// state), independent of queued data.
 pub const UNIX_SOCKET_OBJECT_PAGES: u64 = 1;
 const UNIX_PAGE_SIZE: usize = 4096;
+// One small scratch allocation per side is bounded object overhead. Payload
+// buffers larger than this must not survive their sender's queued-data lease.
+const UNIX_SPARE_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnixSocketType {
@@ -148,6 +151,14 @@ pub struct UnixReceivedMessage {
     pub wake: Option<LocalWake>,
 }
 
+#[derive(Debug)]
+pub struct UnixRecvIntoOutcome {
+    pub bytes: usize,
+    pub original_len: usize,
+    pub rights: Vec<PassedHandle>,
+    pub wake: Option<LocalWake>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnixSendOutcome {
     pub bytes: usize,
@@ -176,9 +187,33 @@ impl UnixQueuedMessage {
     }
 }
 
+enum SendBuffer<'a> {
+    Borrowed(&'a [u8]),
+    Owned(&'a mut Option<Vec<u8>>),
+}
+
+impl SendBuffer<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(slot) => slot.as_deref().expect("owned send starts with a buffer"),
+        }
+    }
+
+    fn into_chunk(self, take: usize, peer: &mut UnixChannelSide) -> Result<Vec<u8>, UnixSocketError> {
+        if take == self.bytes().len() && let Self::Owned(slot) = self {
+            return Ok(slot.take().expect("owned send starts with a buffer"));
+        }
+        let mut chunk = peer.take_buffer(take)?;
+        chunk.extend_from_slice(&self.bytes()[..take]);
+        Ok(chunk)
+    }
+}
+
 struct UnixChannelSide {
     token: u64,
     recv_queue: VecDeque<UnixQueuedMessage>,
+    spare_buf: Option<Vec<u8>>,
     queued_bytes: usize,
     max_bytes: usize,
     shut_rd: bool,
@@ -196,6 +231,7 @@ impl UnixChannelSide {
         Self {
             token,
             recv_queue: VecDeque::new(),
+            spare_buf: None,
             queued_bytes: 0,
             max_bytes,
             shut_rd: false,
@@ -206,6 +242,28 @@ impl UnixChannelSide {
             generation: 1,
             in_generation: 1,
             out_generation: 1,
+        }
+    }
+
+    fn take_buffer(&mut self, exact_cap: usize) -> Result<Vec<u8>, UnixSocketError> {
+        if exact_cap <= UNIX_SPARE_BYTES && let Some(mut buf) = self.spare_buf.take() {
+            buf.clear();
+            if buf.capacity() < exact_cap && buf.try_reserve_exact(exact_cap).is_err() {
+                return Err(UnixSocketError::NoMemory);
+            }
+            return Ok(buf);
+        }
+        let mut owned = Vec::new();
+        if owned.try_reserve_exact(exact_cap).is_err() {
+            return Err(UnixSocketError::NoMemory);
+        }
+        Ok(owned)
+    }
+
+    fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
+        if self.spare_buf.is_none() && buf.capacity() != 0 && buf.capacity() <= UNIX_SPARE_BYTES {
+            buf.clear();
+            self.spare_buf = Some(buf);
         }
     }
 
@@ -1105,12 +1163,45 @@ impl UnixSocketHandle {
         creds: SocketCredentials,
         target_key: Option<&UnixNamespaceKey>,
     ) -> Result<UnixSendOutcome, (UnixSocketError, Vec<PassedHandle>)> {
+        self.try_send_core(SendBuffer::Borrowed(data), rights, creds, target_key)
+    }
+
+    /// Sends from an already heap-allocated payload when `owned_buf` is `Some`,
+    /// transferring its allocation directly into the peer queue when the entire
+    /// message fits as a standalone chunk (avoiding a second copy and alloc).
+    /// On error, coalescing, or partial stream write, `owned_buf` remains `Some`.
+    pub fn try_send_owned(
+        &self,
+        owned_buf: &mut Option<Vec<u8>>,
+        sent_offset: usize,
+        rights: Vec<PassedHandle>,
+        creds: SocketCredentials,
+        target_key: Option<&UnixNamespaceKey>,
+    ) -> Result<UnixSendOutcome, (UnixSocketError, Vec<PassedHandle>)> {
+        let Some(bytes) = owned_buf.as_deref().and_then(|buf| buf.get(sent_offset..)) else {
+            return Err((UnixSocketError::InvalidArgument, rights));
+        };
+        let data = if sent_offset == 0 {
+            SendBuffer::Owned(owned_buf)
+        } else {
+            SendBuffer::Borrowed(bytes)
+        };
+        self.try_send_core(data, rights, creds, target_key)
+    }
+
+    fn try_send_core(
+        &self,
+        data: SendBuffer<'_>,
+        rights: Vec<PassedHandle>,
+        creds: SocketCredentials,
+        target_key: Option<&UnixNamespaceKey>,
+    ) -> Result<UnixSendOutcome, (UnixSocketError, Vec<PassedHandle>)> {
         if rights.len() > UNIX_MAX_SCM_RIGHTS {
             return Err((UnixSocketError::InvalidArgument, rights));
         }
 
         if self.endpoint.socket_type == UnixSocketType::Dgram {
-            return self.try_send_dgram(data, rights, creds, target_key);
+            return self.try_send_dgram(data.bytes(), rights, creds, target_key);
         }
 
         if target_key.is_some() {
@@ -1133,11 +1224,12 @@ impl UnixSocketHandle {
         }
 
         let max_bytes = ch.sides[peer_side].max_bytes;
+        let data_len = data.bytes().len();
         if socket_type == UnixSocketType::SeqPacket {
-            if data.len() > max_bytes {
+            if data_len > max_bytes {
                 return Err((UnixSocketError::MessageTooLong, rights));
             }
-            if ch.sides[peer_side].queued_bytes.saturating_add(data.len()) > max_bytes
+            if ch.sides[peer_side].queued_bytes.saturating_add(data_len) > max_bytes
                 && ch.sides[peer_side].queued_bytes > 0
             {
                 let observed = ch.sides[side].generation;
@@ -1158,15 +1250,14 @@ impl UnixSocketHandle {
                 ));
             }
             let Some(lease) =
-                PageLease::acquire(self.endpoint.charge_group, pages_for_bytes(data.len()))
+                PageLease::acquire(self.endpoint.charge_group, pages_for_bytes(data_len))
             else {
                 return Err((UnixSocketError::NoBufferSpace, rights));
             };
-            let mut owned = Vec::new();
-            if owned.try_reserve_exact(data.len()).is_err() {
-                return Err((UnixSocketError::NoMemory, rights));
-            }
-            owned.extend_from_slice(data);
+            let owned = match data.into_chunk(data_len, &mut ch.sides[peer_side]) {
+                Ok(chunk) => chunk,
+                Err(err) => return Err((err, rights)),
+            };
             ch.sides[peer_side].queued_bytes =
                 ch.sides[peer_side].queued_bytes.saturating_add(owned.len());
             ch.sides[peer_side].recv_queue.push_back(UnixQueuedMessage {
@@ -1179,20 +1270,20 @@ impl UnixSocketHandle {
             });
             let wake = ch.sides[peer_side].bump_in();
             return Ok(UnixSendOutcome {
-                bytes: data.len(),
+                bytes: data_len,
                 wake: Some(wake),
             });
         }
 
         // SOCK_STREAM
-        if data.is_empty() && rights.is_empty() {
+        if data_len == 0 && rights.is_empty() {
             return Ok(UnixSendOutcome {
                 bytes: 0,
                 wake: None,
             });
         }
         let avail = max_bytes.saturating_sub(ch.sides[peer_side].queued_bytes);
-        if avail == 0 && !data.is_empty() {
+        if avail == 0 && data_len != 0 {
             let observed = ch.sides[side].generation;
             return Err((
                 UnixSocketError::WouldBlock {
@@ -1201,11 +1292,7 @@ impl UnixSocketHandle {
                 rights,
             ));
         }
-        let take = if data.is_empty() {
-            0
-        } else {
-            data.len().min(avail)
-        };
+        let take = data_len.min(avail);
         // Plain bytes extend the tail chunk (the receiver merges equal-creds
         // chunks anyway), so many small writes bill by bytes, not one page each.
         if rights.is_empty() && take > 0 {
@@ -1223,7 +1310,7 @@ impl UnixSocketHandle {
                     if !tail.lease.resize(pages_for_bytes(new_len)) {
                         return Err((UnixSocketError::NoBufferSpace, rights));
                     }
-                    tail.data.extend_from_slice(&data[..take]);
+                    tail.data.extend_from_slice(&data.bytes()[..take]);
                     ch.sides[peer_side].queued_bytes =
                         ch.sides[peer_side].queued_bytes.saturating_add(take);
                     let wake = ch.sides[peer_side].bump_in();
@@ -1247,11 +1334,10 @@ impl UnixSocketHandle {
         else {
             return Err((UnixSocketError::NoBufferSpace, rights));
         };
-        let mut owned = Vec::new();
-        if owned.try_reserve_exact(take).is_err() {
-            return Err((UnixSocketError::NoMemory, rights));
-        }
-        owned.extend_from_slice(&data[..take]);
+        let owned = match data.into_chunk(take, &mut ch.sides[peer_side]) {
+            Ok(chunk) => chunk,
+            Err(err) => return Err((err, rights)),
+        };
         ch.sides[peer_side].queued_bytes = ch.sides[peer_side].queued_bytes.saturating_add(take);
         ch.sides[peer_side].recv_queue.push_back(UnixQueuedMessage {
             data: owned,
@@ -1503,7 +1589,9 @@ impl UnixSocketHandle {
             let empty = front.remaining() == 0;
             ch.sides[side].queued_bytes = ch.sides[side].queued_bytes.saturating_sub(take);
             if empty {
-                ch.sides[side].recv_queue.pop_front();
+                if let Some(popped) = ch.sides[side].recv_queue.pop_front() {
+                    ch.sides[side].recycle_buffer(popped.data);
+                }
             }
             if remaining == 0 || !rights.is_empty() {
                 break;
@@ -1517,6 +1605,112 @@ impl UnixSocketHandle {
             rights,
             creds,
             sender_addr: UnixAddress::Unnamed,
+            wake: Some(wake),
+        })
+    }
+
+    /// Zero-allocation receive directly into caller slice `dst` for non-peek
+    /// connected sockets (`SOCK_STREAM` / `SOCK_SEQPACKET`). Falls back or handles
+    /// `Dgram` separately when needed.
+    pub fn try_recv_into(
+        &self,
+        dst: &mut [u8],
+    ) -> Result<UnixRecvIntoOutcome, UnixSocketError> {
+        let (channel, side) = {
+            let state = self.endpoint.state.lock();
+            match &state.role {
+                EndpointRole::Connected { channel, side, .. } => (channel.clone(), *side),
+                _ => {
+                    drop(state);
+                    let msg = self.try_recv(dst.len(), false)?;
+                    let copy_len = msg.data.len().min(dst.len());
+                    dst[..copy_len].copy_from_slice(&msg.data[..copy_len]);
+                    return Ok(UnixRecvIntoOutcome {
+                        bytes: copy_len,
+                        original_len: msg.original_len,
+                        rights: msg.rights,
+                        wake: msg.wake,
+                    });
+                }
+            }
+        };
+
+        let mut ch = channel.state.lock();
+        let socket_type = ch.socket_type;
+        let peer_side = 1 - side;
+        let peer_closed_or_shut = ch.sides[peer_side].closed || ch.sides[peer_side].shut_wr;
+        let self_shut_rd = ch.sides[side].shut_rd;
+
+        if ch.sides[side].recv_queue.is_empty() {
+            if self_shut_rd || peer_closed_or_shut {
+                return Ok(UnixRecvIntoOutcome {
+                    bytes: 0,
+                    original_len: 0,
+                    rights: Vec::new(),
+                    wake: None,
+                });
+            }
+            return Err(UnixSocketError::WouldBlock {
+                generation: ch.sides[side].generation,
+            });
+        }
+
+        if socket_type == UnixSocketType::SeqPacket {
+            let msg = ch.sides[side].recv_queue.pop_front().unwrap();
+            let orig_len = msg.data.len();
+            ch.sides[side].queued_bytes = ch.sides[side].queued_bytes.saturating_sub(orig_len);
+            let copy_len = orig_len.min(dst.len());
+            dst[..copy_len].copy_from_slice(&msg.data[..copy_len]);
+            let rights = msg.rights;
+            ch.sides[side].recycle_buffer(msg.data);
+            let wake = ch.sides[peer_side].bump_out();
+            return Ok(UnixRecvIntoOutcome {
+                bytes: copy_len,
+                original_len: orig_len,
+                rights,
+                wake: Some(wake),
+            });
+        }
+
+        // SOCK_STREAM
+        let passcred = ch.sides[side].passcred;
+        let mut copied = 0_usize;
+        let mut rights = Vec::new();
+        let mut creds = None;
+
+        while let Some(front) = ch.sides[side].recv_queue.front_mut() {
+            if copied > 0 && (!front.rights.is_empty() || (passcred && front.creds != creds)) {
+                break;
+            }
+            if creds.is_none() && passcred {
+                creds = front.creds;
+            }
+            if rights.is_empty() && !front.rights.is_empty() {
+                rights = core::mem::take(&mut front.rights);
+            }
+            let avail = front.remaining();
+            let take = avail.min(dst.len() - copied);
+            if take > 0 {
+                dst[copied..copied + take].copy_from_slice(&front.data[front.offset..front.offset + take]);
+                front.offset += take;
+                copied += take;
+            }
+            let empty = front.remaining() == 0;
+            ch.sides[side].queued_bytes = ch.sides[side].queued_bytes.saturating_sub(take);
+            if empty {
+                if let Some(popped) = ch.sides[side].recv_queue.pop_front() {
+                    ch.sides[side].recycle_buffer(popped.data);
+                }
+            }
+            if copied >= dst.len() || !rights.is_empty() {
+                break;
+            }
+        }
+        let wake = ch.sides[peer_side].bump_out();
+        Ok(UnixRecvIntoOutcome {
+            bytes: copied,
+            original_len: copied,
+            rights,
             wake: Some(wake),
         })
     }
@@ -2027,6 +2221,24 @@ mod tests {
         drop((a, b, c));
         assert_eq!(charge::usage(g), 0, "every socket page is refunded exactly once");
         assert_eq!(charge::retainers(g), 0);
+    }
+
+    #[test]
+    fn owned_send_moves_only_a_complete_chunk_and_large_buffers_are_not_retained() {
+        let mut peer = UnixChannelSide::new(1, test_creds(2), false, UNIX_DEFAULT_BUF_SIZE);
+        let mut slot = Some(alloc::vec![7; 8192]);
+        let original = slot.as_ref().unwrap().as_ptr();
+        let first = SendBuffer::Owned(&mut slot).into_chunk(100, &mut peer).unwrap();
+        assert_eq!(first, [7; 100]);
+        assert_eq!(slot.as_ref().unwrap().as_ptr(), original);
+        peer.recycle_buffer(first);
+        let queued = SendBuffer::Owned(&mut slot).into_chunk(8192, &mut peer).unwrap();
+        assert_eq!(queued.as_ptr(), original);
+        assert!(slot.is_none());
+        peer.recycle_buffer(queued);
+        assert!(peer.spare_buf.take().unwrap().capacity() <= UNIX_SPARE_BYTES);
+        peer.recycle_buffer(alloc::vec![0; 8192]);
+        assert!(peer.spare_buf.is_none());
     }
 
     #[test]

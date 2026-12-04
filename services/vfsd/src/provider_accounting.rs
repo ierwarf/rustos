@@ -64,6 +64,13 @@ impl VfsState {
         remote_id: u64,
         client_pid: u64,
     ) -> Result<(), i32> {
+        if let Some(description) = self.delegated_descriptions.get_mut(&remote_id) {
+            if description.client_pid != client_pid {
+                return Err(EACCES);
+            }
+            description.active = true;
+            return Ok(());
+        }
         self.billing_mut()?
             .ensure_open(remote_id, client_pid)
             .map(|_| ())
@@ -104,6 +111,9 @@ impl VfsState {
     /// so any process holding a kernel-verified descriptor to a `Funded`
     /// description in this `vfsd` incarnation may use it.
     pub(super) fn has_funded_open_description(&self, id: u64) -> bool {
-        self.billing.as_ref().is_some_and(|b| b.is_funded(id))
+        self.delegated_descriptions.get(&id).map_or_else(
+            || self.billing.as_ref().is_some_and(|b| b.is_funded(id)),
+            |description| description.active,
+        )
     }
 }

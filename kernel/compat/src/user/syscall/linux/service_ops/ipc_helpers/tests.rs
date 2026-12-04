@@ -294,10 +294,11 @@ fn vfs_cursor_and_checkpoint_mutations_are_control_not_readiness_work() {
 }
 
 #[test]
-fn a_prepared_cursor_cannot_orphan_a_rejected_final_close() {
+fn a_prepared_cursor_or_revocation_cannot_orphan_a_rejected_final_close() {
     let mut request = VfsIpcRequest { op: VFS_IPC_OP_CLOSE, ..VfsIpcRequest::default() };
-    for status in [LINUX_EBUSY as i32, -(LINUX_EBUSY as i32)] {
-        assert!(vfs_response_needs_reconciliation(&request, status));
+    for errno in [LINUX_EBUSY, LINUX_EPERM, LINUX_EACCES] {
+        assert!(vfs_response_needs_reconciliation(&request, errno as i32));
+        assert!(vfs_response_needs_reconciliation(&request, -(errno as i32)));
     }
     for status in [0, LINUX_EBADF as i32, LINUX_EINVAL as i32] {
         assert!(!vfs_response_needs_reconciliation(&request, status));
@@ -396,6 +397,33 @@ fn deferred_ack_pressure_preserves_same_lane_order_and_recovery_capacity() {
     let next = queue.pop(Some(VfsMutationLane::Description(1))).unwrap();
     assert_eq!(next.arg0, 11);
     queue.finish(next, None);
+}
+
+#[test]
+fn close_ack_batch_keeps_capacity_and_retries_only_unacknowledged_lanes() {
+    let ack = |id, op| PendingVfsMutation::capture(&VfsIpcRequest {
+        op: VFS_IPC_OP_CHECKPOINT_ACK, remote_id: id, arg0: op,
+        arg2: u64::from(VFS_IPC_OP_CLOSE), ..VfsIpcRequest::default()
+    }).unwrap();
+    let mut queue = PendingVfsMutationQueue::<5>::new();
+    for id in 1..=2 { assert!(queue.push(ack(id, id))); }
+    let (batch, count) = queue.claim_close_ack_batch().unwrap();
+    assert_eq!(count, 2);
+    assert_eq!((batch[0].remote_id, batch[1].remote_id), (1, 2));
+    assert!(queue.pop(None).is_none());
+    assert!(queue.pop(Some(VfsMutationLane::Description(2))).is_none());
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(2, 2), 4, None), Ok(false));
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(2, 20), 4, None), Ok(true));
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(3, 3), 4, None), Ok(true));
+    assert_eq!(admit_deferred_vfs(&mut queue, ack(4, 4), 4, None), Err(LINUX_ENOSPC));
+    assert_eq!(queue.finish_close_ack_batch(0b01), 1);
+    assert!(queue.claim_close_ack_batch().is_none(), "partial reply forces a scalar turn");
+    for expected in [(3, 3), (2, 2), (2, 20)] {
+        let next = queue.pop(None).unwrap();
+        assert_eq!((next.remote_id, next.arg0), expected);
+        queue.finish(next, None);
+    }
+    assert!(queue.pop(None).is_none());
 }
 
 #[test]

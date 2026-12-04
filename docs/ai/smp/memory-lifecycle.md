@@ -197,9 +197,11 @@ queues, timers, IPC donation, and current/ready ownership on every CPU.
   aliases therefore match across processes while unmap/remap and allocator
   reuse cannot create ABA. WAIT and CMP_REQUEUE retain the exact process/VMA
   generation, acquire the futex bucket, atomically compare the word, and
-  publish or mutate queues in that single critical section. Signal wake that
-  leaves a waiter in the table completes with EINTR/restart semantics, not
-  success.
+  publish or mutate queues in that single critical section. Even an empty
+  WAKE result must synchronize with that section: on another mm, WAIT can
+  already have compared the word without publishing a slot yet. Signal wake
+  that leaves a waiter in the table completes with EINTR/restart semantics,
+  not success.
 - MSI-X installation is a revocable transaction. Function mask/enable writes
   require config-space readback. Device unmask, handler/vector ownership, and
   transport/provider publication either all commit, or rollback disables and

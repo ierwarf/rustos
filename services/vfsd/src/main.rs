@@ -29,7 +29,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::mem::{size_of, MaybeUninit};
-use rustos_user_abi::syscall::{vfs_exact_control_reply_len, vfs_uses_exact_control_reply};
+use rustos_user_abi::syscall::vfs_exact_control_reply_len;
 #[cfg(all(not(test), not(clippy)))]
 use core::panic::PanicInfo;
 use core::str;
@@ -40,7 +40,7 @@ use rustos_svc_runtime::syscall::monotonic_nanos;
 use rustos_user_abi::deadline::AbsoluteDeadline;
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    LifecycleDrainBrokerArgs, LifecycleEventWire, LifecyclePidProbeWire, ProcFactsBrokerArgs,
+    LifecycleDrainBrokerArgs, LifecyclePidProbeWire, ProcFactsBrokerArgs,
     LIFECYCLE_BROKER_MODE_PROBE_PIDS, LIFECYCLE_DRAIN_BROKER_ABI_VERSION,
     LIFECYCLE_DRAIN_MAX_EVENTS, PROC_FACTS_BROKER_ABI_VERSION, SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER,
     SYS_RUSTOS_PROC_FACTS_BROKER, CommercialMaxCapabilityLeaseWire,
@@ -51,6 +51,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
     COMMERCIAL_MAX_PROTOCOL_MAX_DESCRIPTORS, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
     COMMERCIAL_MAX_PROTOCOL_VFSD, COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT,
+    COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH,
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH,
@@ -73,6 +74,7 @@ use rustos_user_abi::syscall::{
     VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC, VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION,
     VFS_EXECUTABLE_SNAPSHOT_OP_OPEN,
     VFS_IPC_ABI_VERSION, VFS_IPC_OP_ACCESS, VFS_IPC_OP_CHDIR, VFS_IPC_OP_CHECKPOINT_ACK,
+    VFS_IPC_OP_CHECKPOINT_ACK_BATCH,
     VFS_IPC_OP_CLOSE, VFS_IPC_OP_CURSOR_SETTLE, VFS_IPC_OP_DUP, VFS_IPC_OP_FCNTL, VFS_IPC_OP_FSTAT,
     VFS_IPC_OP_FILE_IDENTITY, VFS_IPC_OP_FSYNC, VFS_IPC_OP_FTRUNCATE, VFS_IPC_OP_GETCWD,
     VFS_IPC_OP_GETDENTS64, VFS_IPC_OP_LSEEK, VFS_IPC_OP_MKDIR, VFS_IPC_OP_MOUNT,
@@ -267,6 +269,9 @@ fn linux_response_for_op(op: u16) -> LinuxSyscallOffloadResponse {
 /// sender thread must match, the sender must be the live syscalld owner, and
 /// vfsd still requires the named pid to own a funded description of that id.
 fn vfs_request_identity_admitted(request: &VfsIpcRequest, sender_pid: u64, sender_tid: u64) -> bool {
+    if request.op == VFS_IPC_OP_CHECKPOINT_ACK_BATCH && sender_pid != 0 {
+        return false;
+    }
     if sender_tid != 0 && request.pid == sender_pid && request.tid == sender_tid {
         return true;
     }
@@ -365,6 +370,10 @@ fn service_main() {
         ipc::debug_line("vfsd: endpoint register failed");
         return;
     }
+    if state.restore_delegated_descriptions().is_err() {
+        ipc::debug_line("vfsd: delegated description replay failed");
+        return;
+    }
     ipc::debug_line("vfsd: vfs policy endpoint registered");
     if let Err(errno) =
         rustos_svc_runtime::heartbeat::spawn_thread(rustos_user_abi::syscall::IPC_SERVICE_VFSD)
@@ -418,6 +427,10 @@ fn receive_request(
 fn serve(endpoint: u64, mut state: VfsState) {
     let mut reply_failures = 0_u64;
     let mut lifecycle_drain_failures = 0_u64;
+    let mut lifecycle = rustos_svc_runtime::lifecycle::DrainCursor::new();
+    if option_env!("RUSTOS_VFS_POLL_LIFECYCLE").is_none() && !lifecycle.init() {
+        ipc::debug_line("vfsd: lifecycle notify unavailable; using broker drain");
+    }
     let mut request = MaybeUninit::<VfsRecvBuffer>::uninit();
     let mut reply_cap = 0_u64;
     let mut sender_pid = 0_u64;
@@ -452,13 +465,30 @@ fn serve(endpoint: u64, mut state: VfsState) {
         }
         receive_backoff.reset();
 
-        state.drain_lifecycle_events(&mut lifecycle_drain_failures);
+        let frame_len = received as usize;
+        // Normalize compact OPEN/CLOSE into the existing receive buffer.
+        // SAFETY: receive initialized exactly this prefix of the aligned
+        // buffer. The omitted suffix is exclusively owned by this thread.
+        let frame_len = if frame_len <= rustos_user_abi::syscall::VFS_SHORT_REQUEST_LIMIT
+            && rustos_user_abi::syscall::valid_vfs_short_request(unsafe {
+                core::slice::from_raw_parts(request.as_ptr().cast::<u8>(), frame_len)
+            })
+        {
+            unsafe {
+                request.as_mut_ptr().cast::<u8>().add(frame_len)
+                    .write_bytes(0, size_of::<VfsIpcRequest>() - frame_len);
+            }
+            size_of::<VfsIpcRequest>()
+        } else {
+            frame_len
+        };
+        state.drain_lifecycle_events(&mut lifecycle, &mut lifecycle_drain_failures);
+        let mut turn = None;
         let served = {
-            // SAFETY: `received` is the length the kernel reported for this receive, bounded
-            // by VFS_RECV_BYTES, and those bytes were written by the kernel; the slice is
-            // read-only and dropped before the buffer is reused by the next receive.
+            // SAFETY: all bytes within frame_len were initialized by receive or
+            // normalization above. The slice ends before the next buffer reuse.
             let request = unsafe {
-                core::slice::from_raw_parts(request.as_ptr() as *const u8, received as usize)
+                core::slice::from_raw_parts(request.as_ptr() as *const u8, frame_len)
             };
             if received as usize == size_of::<VfsExecutableSnapshotRequest>() {
                 // SAFETY: `received` equals size_of VfsExecutableSnapshotRequest exactly; the
@@ -493,7 +523,8 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 // lives in the 8-aligned receive buffer. The suffix is separate.
                 let request = unsafe { &*request.as_ptr().cast::<VfsIpcRequest>() };
                 if !extra.is_empty() && !request.large_write_shape(extra.len()) {
-                    let len = vfs_exact_control_reply_len(request.op, 0);
+                    let len = request.wants_exact_control_reply()
+                        .then_some(rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES);
                     let response = reset_vfs_response_slot(request.op, len.is_some());
                     // SAFETY: only this receive owner uses the response slot.
                     unsafe { (*response).status = EINVAL };
@@ -511,8 +542,9 @@ fn serve(endpoint: u64, mut state: VfsState) {
                         },
                     )
                 } else {
+                    turn = control_profile::Turn::begin(request);
                     let small_read = request.wants_small_read_reply();
-                    let exact_control = vfs_uses_exact_control_reply(request.op);
+                    let exact_control = request.wants_exact_control_reply();
                     let response = reset_vfs_response_slot(request.op, small_read || exact_control);
                     if !vfs_request_identity_admitted(request, sender_pid, sender_tid)
                         || !netd_namespace_request_admitted(request)
@@ -620,6 +652,7 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 )
             }
             Served::Reply(response, response_len) => {
+                let reply_start = turn.as_ref().map(|_| monotonic_nanos());
                 // SAFETY: the response lives in a static slot or a local that
                 // outlives this call; the request buffer is disjoint and every
                 // output is exclusively borrowed.
@@ -637,6 +670,10 @@ fn serve(endpoint: u64, mut state: VfsState) {
                         ipc::debug_line_static,
                     )
                 };
+                if let Some((turn, reply_start)) = turn.zip(reply_start) {
+                    // Both endpoints have already attempted the measured reply.
+                    turn.finish(reply_start, next);
+                }
                 if next < 0 {
                     receive_request(
                         endpoint,
@@ -912,50 +949,30 @@ pub(crate) fn probe_lifecycle_pids(pids: &[u64]) -> Option<Vec<u64>> {
 }
 
 impl VfsState {
-    /// Applies every queued exit/fork before the next request is interpreted,
-    /// so cwd ownership follows process lifetime in kernel order (see
-    /// `vfsd::lifecycle`). The drain is a bounded local broker call that never
-    /// waits on another service.
-    fn drain_lifecycle_events(&mut self, failures: &mut u64) {
-        let mut events = [LifecycleEventWire::default(); LIFECYCLE_DRAIN_MAX_EVENTS];
-        let mut count = 0_u32;
-        let args = LifecycleDrainBrokerArgs {
-            abi_version: LIFECYCLE_DRAIN_BROKER_ABI_VERSION,
-            out_events_ptr: events.as_mut_ptr() as u64,
-            out_capacity: LIFECYCLE_DRAIN_MAX_EVENTS as u32,
-            out_count_ptr: &mut count as *mut u32 as u64,
-            ..LifecycleDrainBrokerArgs::default()
-        };
-        // SAFETY: `args` and the buffers it names are live and exclusively
-        // owned by this frame for the whole synchronous call.
-        let ret = unsafe {
-            rustos_svc_runtime::syscall::syscall1(
-                SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER,
-                (&args as *const LifecycleDrainBrokerArgs) as u64,
-            )
-        };
-        if ret == -(EOVERFLOW as i64) {
+    /// Apply the next bounded batch before interpreting the request. Only
+    /// an unchanged notification after a short successful drain skips the
+    /// broker; a full batch, failure or overflow still requires a drain.
+    fn drain_lifecycle_events(
+        &mut self, cursor: &mut rustos_svc_runtime::lifecycle::DrainCursor, failures: &mut u64,
+    ) {
+        let Err(errno) = cursor.drain(|event| {
+            vfsd::lifecycle::apply_lifecycle_event(&mut self.cwd, event);
+            // POSIX record locks die with the process; a fork of a pid also
+            // retires any lock a lost-exit predecessor left under it.
+            self.locks.apply_lifecycle_event(event);
+        }) else { return; };
+        if errno == i64::from(EOVERFLOW) {
             // At least one exit/fork was lost, so no pid's cwd can be trusted
             // to belong to its current process: forget them all (default `/`).
             self.cwd.clear();
             self.locks
                 .verify_all_owners(monotonic_nanos(), &mut probe_lifecycle_pids);
             ipc::debug_line("vfsd: lifecycle evidence overflow; cwd table reset");
-            return;
-        }
-        if ret < 0 {
+        } else {
             *failures = failures.saturating_add(1);
             if vfsd::reply_failure_diagnostic_due(*failures) {
-                ipc::debug_line(&format!("vfsd: lifecycle drain failed errno={}", -ret));
+                ipc::debug_line(&format!("vfsd: lifecycle drain failed errno={errno}"));
             }
-            return;
-        }
-        // The count is kernel-written; never let it index past the local buffer.
-        for event in &events[..(count as usize).min(LIFECYCLE_DRAIN_MAX_EVENTS)] {
-            vfsd::lifecycle::apply_lifecycle_event(&mut self.cwd, event);
-            // POSIX record locks die with the process; a fork of a pid also
-            // retires any lock a lost-exit predecessor left under it.
-            self.locks.apply_lifecycle_event(event);
         }
     }
 }
@@ -964,6 +981,8 @@ struct VfsState {
     /// Per-provider client-funded open-description tickets. This is NOT
     /// transferred into a kernel allocation or used in a syscall hotpath.
     billing: Option<provider_accounting::OpenDescriptionBilling>,
+    delegated: bool,
+    delegated_descriptions: BTreeMap<u64, DelegatedDescription>,
     cwd: BTreeMap<u64, String>,
     handles: BTreeMap<u64, RemoteHandle>,
     inotify: vfsd::inotify::InotifyRegistry,
@@ -1069,6 +1088,7 @@ use storage_owner::{
 
 mod provider_accounting;
 include!("state_checkpoint.rs");
+include!("state_delegated.rs");
 include!("state_requests.rs");
 include!("state_files.rs");
 include!("state_locks.rs");
@@ -1183,7 +1203,6 @@ fn rootd_checkpoint_transact(
 
     let header = request.prefix.header;
     let op = header.op;
-    let _control_profile = control_profile::Span::rootd(op);
     let request_len = request.wire_len().ok_or(EIO)?;
     let payload_capacity = match op {
         COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN => COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY,
@@ -1197,6 +1216,8 @@ fn rootd_checkpoint_transact(
     for attempt in 0..2 {
         let (endpoint, cached) = rootd_endpoint()?;
         let mut response = RootdCheckpointResponse::new(CommercialMaxProtocolHeader::default());
+        let start = (option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some() && header.ticket != 0)
+            .then(monotonic_nanos);
         // SAFETY: Both buffers cover their advertised lengths and remain live
         // across the synchronous call; the kernel retains neither pointer.
         let received = unsafe {
@@ -1208,6 +1229,7 @@ fn rootd_checkpoint_transact(
                 reply_capacity,
             )
         };
+        control_profile::root_exchange(op, header.ticket, start, received);
         if received >= RootdCheckpointResponse::PREFIX_LEN as i64
             && received as usize <= reply_capacity
             && response.header == header
@@ -1230,6 +1252,24 @@ fn rootd_checkpoint_transact(
     Err(EIO)
 }
 
+fn call_rootd_compact_batch(proofs: &[ServiceCheckpointRecordWire]) -> Result<u64, i32> {
+    let mut data = Vec::new();
+    for proof in proofs {
+        rustos_svc_runtime::checkpoint_idl::append_framed(&mut data, proof).map_err(|_| EIO)?;
+    }
+    let mut request = rootd_checkpoint_request(COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH)?;
+    request.payload.get_mut(..data.len()).ok_or(EIO)?.copy_from_slice(&data);
+    request.prefix.payload_len = data.len() as u32;
+    let response = rootd_checkpoint_transact(&request)?;
+    if response.status != 0 {
+        return Err(response.status);
+    }
+    if response.payload_len != 0 || response.value1 != 0 || response.value0 >> proofs.len() != 0 {
+        return Err(EPROTO);
+    }
+    Ok(response.value0)
+}
+
 fn call_rootd_checkpoint(
     op: u16,
     cursor: u64,
@@ -1238,6 +1278,11 @@ fn call_rootd_checkpoint(
     let mut request = rootd_checkpoint_request(op)?;
     request.prefix.cursor = cursor;
     if let Some(record) = record {
+        if op == COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT
+            && record.key_lo == VFSD_CHECKPOINT_HANDLE_TAG
+        {
+            request.prefix.header.ticket = control_profile::ticket(record.key_hi);
+        }
         let bytes = rustos_svc_runtime::checkpoint_idl::encode(record).map_err(|_| EIO)?;
         if bytes.len() > request.payload.len() {
             return Err(EIO);
@@ -1300,6 +1345,7 @@ fn call_rootd_charge_and_checkpoint_batch(
     let encoded_frame = provider_wire::encode(frame).map_err(|_| EINVAL)?;
     let mut request =
         rootd_checkpoint_request(COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH)?;
+    request.prefix.header.ticket = control_profile::ticket(frame.session);
     let total = encoded_frame.len().checked_add(checkpoint_payload.len()).ok_or(EIO)?;
     if checkpoint_payload.is_empty() || total > request.payload.len() {
         return Err(EIO);
@@ -1355,6 +1401,7 @@ fn call_rootd_checkpoint_mutate_and_release(
     let encoded_record = rustos_svc_runtime::checkpoint_idl::encode(record).map_err(|_| EIO)?;
     let mut request =
         rootd_checkpoint_request(COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE)?;
+    request.prefix.header.ticket = control_profile::ticket(record.key_hi);
     let total = encoded_frame.len().checked_add(encoded_record.len()).ok_or(EIO)?;
     if total > request.payload.len() {
         return Err(EIO);

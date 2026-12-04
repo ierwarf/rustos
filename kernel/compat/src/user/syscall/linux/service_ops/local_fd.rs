@@ -215,10 +215,7 @@ pub(super) fn wait_for_local_generation(
     if deadline_at.is_some_and(|d| d.reached()) {
         return Err(LINUX_EAGAIN);
     }
-    let Some(task_id) = multitask::current_task_id() else {
-        return Err(LINUX_EINVAL);
-    };
-    let Some(process_id) = multitask::current_user_process_id() else {
+    let Some((process_id, task_id)) = multitask::current_user_log_ids() else {
         return Err(LINUX_EINVAL);
     };
     let observation = [ProviderObservation {
@@ -639,6 +636,7 @@ pub(in crate::user::syscall::linux) fn write(fd: u64, user_ptr: u64, user_len: u
     })
 }
 
+const LOCAL_FD_SMALL_SCRATCH_BYTES: usize = 256;
 const LOCAL_FD_STACK_SCRATCH_BYTES: usize = 4096;
 
 fn pipe_read(pipe: &PipeHandle, user_ptr: u64, user_len: u64) -> u64 {
@@ -650,29 +648,64 @@ fn pipe_read(pipe: &PipeHandle, user_ptr: u64, user_len: u64) -> u64 {
         if user_len == 0 {
             return Ok(0);
         }
-        let mut stack = [0_u8; LOCAL_FD_STACK_SCRATCH_BYTES];
+        if user_len <= LOCAL_FD_SMALL_SCRATCH_BYTES {
+            let mut small = [0_u8; LOCAL_FD_SMALL_SCRATCH_BYTES];
+            loop {
+                let copied = pipe
+                    .shared()
+                    .read_with(&mut small[..user_len], |bytes| write_user_bytes(user_ptr, bytes));
+                match copied {
+                    Ok(progress) => {
+                        publish(progress.wake);
+                        return Ok(progress.bytes as u64);
+                    }
+                    Err(PipeReadError::CopyOut(errno)) => return Err(errno),
+                    Err(PipeReadError::Pipe(PipeError::WouldBlock { generation })) => {
+                        validate_user_write(user_ptr, user_len)?;
+                        wait_local_wouldblock(pipe.token_id(), generation, pipe.nonblocking(), None)?;
+                    }
+                    Err(PipeReadError::Pipe(err)) => return Err(pipe_error_errno(err)),
+                }
+            }
+        }
+        if user_len <= LOCAL_FD_STACK_SCRATCH_BYTES {
+            let mut stack = [0_u8; LOCAL_FD_STACK_SCRATCH_BYTES];
+            loop {
+                validate_user_write(user_ptr, user_len)?;
+                let copied = pipe.shared().read_with(&mut stack[..user_len], |bytes| {
+                    write_user_bytes(user_ptr, bytes)
+                });
+                match copied {
+                    Ok(progress) => {
+                        publish(progress.wake);
+                        return Ok(progress.bytes as u64);
+                    }
+                    Err(PipeReadError::CopyOut(errno)) => return Err(errno),
+                    Err(PipeReadError::Pipe(PipeError::WouldBlock { generation })) => {
+                        wait_local_wouldblock(pipe.token_id(), generation, pipe.nonblocking(), None)?;
+                    }
+                    Err(PipeReadError::Pipe(err)) => return Err(pipe_error_errno(err)),
+                }
+            }
+        }
         let mut heap = Vec::new();
         loop {
-            // Size scratch by the queued bytes, sampling again after each wake.
-            // The one-byte minimum lets read_with distinguish EOF from an empty
-            // live pipe and return the wait generation under its own lock.
+            // Size scratch by queued bytes so reads with a 64 KiB user buffer do
+            // not reserve a 64 KiB bounce buffer when only a few bytes are ready.
             let want = user_len
                 .min(LOCAL_FD_IO_CHUNK_BYTES)
                 .min(pipe.shared().bytes_available().max(1));
             validate_user_write(user_ptr, want.min(LOCAL_FD_STACK_SCRATCH_BYTES))?;
-            let scratch = if want <= LOCAL_FD_STACK_SCRATCH_BYTES {
-                &mut stack[..want]
-            } else {
-                if want > heap.len() {
-                    heap.try_reserve_exact(want - heap.len())
-                        .map_err(|_| LINUX_ENOMEM)?;
-                    heap.resize(want, 0);
-                }
-                &mut heap[..want]
-            };
-            let copied = pipe
-                .shared()
-                .read_with(scratch, |bytes| write_user_bytes(user_ptr, bytes));
+            if want > heap.capacity() {
+                // `try_reserve_exact` sizes relative to `heap.len()` (which stays 0),
+                // not `heap.capacity()`.
+                heap.try_reserve_exact(want)
+                    .map_err(|_| LINUX_ENOMEM)?;
+            }
+            let copied = pipe.shared().read_with_uninit(
+                &mut heap.spare_capacity_mut()[..want],
+                |bytes| write_user_bytes(user_ptr, bytes),
+            );
             match copied {
                 Ok(progress) => {
                     publish(progress.wake);
@@ -761,28 +794,38 @@ fn pipe_write(pipe: &PipeHandle, user_ptr: u64, user_len: u64) -> u64 {
         if user_len == 0 {
             return Ok(0);
         }
-        let mut stack = [0_u8; LOCAL_FD_STACK_SCRATCH_BYTES];
-        let mut heap = Vec::new();
-        if user_len > LOCAL_FD_STACK_SCRATCH_BYTES {
-            heap.try_reserve_exact(user_len.min(LOCAL_FD_IO_CHUNK_BYTES))
-                .map_err(|_| LINUX_ENOMEM)?;
+        if user_len <= LOCAL_FD_SMALL_SCRATCH_BYTES {
+            let mut small = [0_u8; LOCAL_FD_SMALL_SCRATCH_BYTES];
+            read_user_bytes(user_ptr, &mut small[..user_len])?;
+            return match pipe_push_chunk(pipe, &small[..user_len]) {
+                Ok(n) => Ok(n as u64),
+                Err((sent, errno)) => completed_or_result(sent, errno),
+            };
         }
+        if user_len <= LOCAL_FD_STACK_SCRATCH_BYTES {
+            let mut stack = [0_u8; LOCAL_FD_STACK_SCRATCH_BYTES];
+            read_user_bytes(user_ptr, &mut stack[..user_len])?;
+            return match pipe_push_chunk(pipe, &stack[..user_len]) {
+                Ok(n) => Ok(n as u64),
+                Err((sent, errno)) => completed_or_result(sent, errno),
+            };
+        }
+        let mut heap = Vec::new();
+        heap.try_reserve_exact(user_len.min(LOCAL_FD_IO_CHUNK_BYTES))
+            .map_err(|_| LINUX_ENOMEM)?;
         let mut total = 0_usize;
         while total < user_len {
             let chunk_len = (user_len - total).min(LOCAL_FD_IO_CHUNK_BYTES);
-            let chunk: &mut [u8] = if chunk_len <= LOCAL_FD_STACK_SCRATCH_BYTES {
-                &mut stack[..chunk_len]
-            } else {
-                heap.resize(chunk_len, 0);
-                &mut heap[..chunk_len]
-            };
             let Some(source) = user_ptr.checked_add(total as u64) else {
                 return completed_or_result(total, LINUX_EFAULT);
             };
-            if let Err(errno) = read_user_bytes(source, chunk) {
+            heap.clear();
+            if let Err(errno) = read_user_bytes_uninit_as(source, &mut heap.spare_capacity_mut()[..chunk_len]) {
                 return completed_or_result(total, errno);
             }
-            match pipe_push_chunk(pipe, chunk) {
+            // SAFETY: `read_user_bytes_uninit_as` initialized all `chunk_len` bytes within reserved capacity.
+            unsafe { heap.set_len(chunk_len) };
+            match pipe_push_chunk(pipe, &heap[..chunk_len]) {
                 Ok(n) => total += n,
                 Err((sent, errno)) => return completed_or_result(total + sent, errno),
             }

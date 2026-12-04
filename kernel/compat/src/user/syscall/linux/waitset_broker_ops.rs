@@ -87,6 +87,9 @@ fn bump_signal_epoch() {
 const WAITSET_NO_SLOT: u32 = u32::MAX;
 const WAITSET_INDEX_BUCKETS: usize = 256;
 
+static TASK_WAITER_COUNTS: [AtomicUsize; WAITSET_INDEX_BUCKETS] =
+    [const { AtomicUsize::new(0) }; WAITSET_INDEX_BUCKETS];
+
 fn object_bucket(provider: u16, object_id: u64) -> usize {
     let mixed = object_id
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -206,6 +209,8 @@ impl WaiterTable {
             self.task_prev[old_tb as usize] = idx as u32;
         }
         self.task_heads[tb] = idx as u32;
+        // ORDERING: publish occupancy only after linking the slot by task.
+        TASK_WAITER_COUNTS[tb].fetch_add(1, Ordering::Release);
     }
 
     fn remove_slot(&mut self, idx: usize) {
@@ -244,6 +249,8 @@ impl WaiterTable {
         }
         self.task_prev[idx] = WAITSET_NO_SLOT;
         self.task_next[idx] = WAITSET_NO_SLOT;
+        // ORDERING: publish reduced occupancy after removing the task link.
+        TASK_WAITER_COUNTS[tb].fetch_sub(1, Ordering::Release);
 
         self.next_free[idx] = self.free_head;
         self.free_head = idx as u32;
@@ -514,6 +521,11 @@ fn register_waitset_waiters_faultable(
 }
 
 pub(crate) fn remove_waitset_waiters(task_id: u64) -> usize {
+    // ORDERING: an owning or retired task cannot concurrently install its
+    // own observations. Use the bucket hint only to skip an empty cleanup.
+    if TASK_WAITER_COUNTS[task_bucket(task_id)].load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     WAITSET_WAITERS.lock().remove_for_task(task_id)
 }
 
@@ -528,6 +540,11 @@ pub(crate) fn waitset_waiters_match(
 ) -> bool {
     if observations.is_empty() {
         return true;
+    }
+    // ORDERING: these are already-installed observations of the waiting
+    // caller. A nonempty bucket still requires exact validation under lock.
+    if TASK_WAITER_COUNTS[task_bucket(task_id)].load(Ordering::Acquire) == 0 {
+        return false;
     }
     let waiters = WAITSET_WAITERS.lock();
     let mut matched = 0usize;

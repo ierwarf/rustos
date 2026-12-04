@@ -6,17 +6,57 @@ use rustos_svc_runtime::syscall::monotonic_nanos;
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
-    Open,
-    Close,
     Seek,
     Getdents,
-    RootOpen,
-    RootClose,
-    RootMutate,
-    RootCompact,
 }
 
-static TICKETS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static TICKETS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+pub(super) fn ticket(id: u64) -> u64 {
+    if option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some()
+        && rustos_user_abi::syscall::vfs_sample_control_description(id)
+    {
+        id
+    } else {
+        0
+    }
+}
+
+pub(super) fn root_exchange(op: u16, id: u64, start: Option<u64>, received: i64) {
+    let Some(start) = start else { return };
+    let end = monotonic_nanos();
+    super::debug_line(&alloc::format!(
+        "vfs-turn stage=root-client op={op} id={id:016x} begin={start} end={end} reply={received}"
+    ));
+}
+
+pub(super) struct Turn {
+    op: u16,
+    id: u64,
+    pid: u64,
+    begin: u64,
+}
+
+impl Turn {
+    pub(super) fn begin(request: &rustos_user_abi::syscall::VfsIpcRequest) -> Option<Self> {
+        use rustos_user_abi::syscall::*;
+        let id = ticket(match request.op {
+            VFS_IPC_OP_OPENAT => request.arg3,
+            VFS_IPC_OP_CLOSE | VFS_IPC_OP_CHECKPOINT_ACK => request.remote_id,
+            _ => return None,
+        });
+        (id != 0).then(|| Self {
+            op: request.op, id, pid: request.pid, begin: monotonic_nanos(),
+        })
+    }
+
+    pub(super) fn finish(self, end: u64, reply_recv: i64) {
+        super::debug_line(&alloc::format!(
+            "vfs-turn stage=provider op={} id={:016x} pid={} begin={} end={end} next={reply_recv}",
+            self.op, self.id, self.pid, self.begin,
+        ));
+    }
+}
 
 pub(super) struct Span {
     kind: Kind,
@@ -46,22 +86,6 @@ impl Span {
         }
     }
 
-    pub(super) fn rootd(op: u16) -> Option<Self> {
-        use rustos_user_abi::syscall::*;
-        if option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_none() {
-            return None;
-        }
-        Some(Self::new(
-            match op {
-                COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH => Kind::RootOpen,
-                COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE => Kind::RootClose,
-                COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE => Kind::RootMutate,
-                COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT => Kind::RootCompact,
-                _ => return None,
-            },
-            0,
-        ))
-    }
 }
 
 impl Drop for Span {
@@ -75,14 +99,8 @@ impl Drop for Span {
             return;
         };
         let kind = match self.kind {
-            Kind::Open => "open",
-            Kind::Close => "close",
             Kind::Seek => "seek",
             Kind::Getdents => "getdents",
-            Kind::RootOpen => "rootd-open",
-            Kind::RootClose => "rootd-close",
-            Kind::RootMutate => "rootd-mutate",
-            Kind::RootCompact => "rootd-compact",
         };
         super::debug_line(&alloc::format!(
             "vfsd: control-profile op={kind} pid={} first_ns={first} total_ns={total}",

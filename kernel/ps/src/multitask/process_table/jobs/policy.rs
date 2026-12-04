@@ -141,7 +141,7 @@ pub(super) fn invalidate_job(index: usize) {
     EFFECTIVE_POLICY[index].invalidate();
 }
 
-fn info_locked(table: &ProcessTable, job: JobId) -> Result<JobPolicyInfo, JobError> {
+pub(super) fn info_locked(table: &ProcessTable, job: JobId) -> Result<JobPolicyInfo, JobError> {
     let slot = table.job_slot(job).ok_or(JobError::Stale)?;
     let effective = if slot.state == JobState::Killing {
         JobPolicy::EMPTY
@@ -153,6 +153,19 @@ fn info_locked(table: &ProcessTable, job: JobId) -> Result<JobPolicyInfo, JobErr
 
 pub fn job_policy_info(job: JobId) -> Result<JobPolicyInfo, JobError> {
     info_locked(&PROCESS_TABLE.lock(), job)
+}
+
+/// Inspect an exact live process binding within a generation-checked subtree.
+/// The binding, scope check and policy snapshot share the lifecycle guard.
+pub fn job_policy_info_for_process(scope: JobId, pid: u64) -> Option<(JobId, JobPolicyInfo)> {
+    let table = PROCESS_TABLE.lock();
+    table.job_slot(scope)?;
+    let index = table.find_pid_slot(pid, |object| !object.exiting)?;
+    let job = table.slots[index].object.as_deref()?.job;
+    if !table.job_contains(scope.index, job.index) {
+        return None;
+    }
+    Some((job, info_locked(&table, job).ok()?))
 }
 
 /// Own masks may be wider than their ancestors. Every existing descendant is
@@ -225,6 +238,28 @@ mod tests {
         let late = job_create_child(parent).unwrap();
         assert_eq!(job_policy_info(late).unwrap().effective, mask.intersection(root_mask));
         assert_eq!(job_policy_info(sibling).unwrap().effective, root_mask);
+    }
+
+    #[test]
+    fn scoped_process_query_returns_one_live_binding_and_effective_policy() {
+        let _isolation = isolate_process_table();
+        let scope = job_create_child(ROOT_JOB).unwrap();
+        let member = job_create_child(scope).unwrap();
+        let foreign = job_create_child(ROOT_JOB).unwrap();
+        let stale_scope = job_create_child(ROOT_JOB).unwrap();
+        job_kill_begin(stale_scope).unwrap();
+        let _handle = spawn_in(406, None, member);
+        let deny = JobPolicy::ALL.with_operation(129, false).unwrap();
+        job_set_policy(scope, deny).unwrap();
+        let (job, info) = job_policy_info_for_process(scope, 406).unwrap();
+        assert_eq!(job, member);
+        assert_eq!(info.own, JobPolicy::ALL);
+        assert_eq!(info.effective, deny);
+        assert_eq!(job_policy_info_for_process(foreign, 406), None);
+        assert_eq!(job_policy_info_for_process(stale_scope, 406), None);
+        assert_eq!(job_policy_info_for_process(scope, 407), None);
+        job_set_policy(scope, JobPolicy::EMPTY).unwrap();
+        assert_eq!(job_policy_info_for_process(scope, 406).unwrap().1.effective, JobPolicy::EMPTY);
     }
 
     #[test]

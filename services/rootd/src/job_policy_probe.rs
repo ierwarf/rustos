@@ -91,6 +91,8 @@ pub(super) fn run() -> Result<(), (u32, i64)> {
     let root = at(job_policy::get(JOB_BOOTSTRAP_ROOT_FD), 1)?;
     require(root.id == JOB_ID_ROOT && root.own == RustosJobPolicy::ALL
             && root.effective == RustosJobPolicy::ALL, 2)?;
+    let subject = at(u64::try_from(super::syscall0(super::SYS_GETPID)).map_err(|_| 3), 37)?;
+    require(at(job_policy::get_process(JOB_BOOTSTRAP_ROOT_FD, subject), 38)? == root, 39)?;
     let mut restore = RootRestore { own: root.own, armed: true };
     let last = JOB_POLICY_OPERATIONS as u16 - 1;
     let denied_own = root.own.with_operation(last, false).ok_or((3, 71))?;
@@ -98,11 +100,14 @@ pub(super) fn run() -> Result<(), (u32, i64)> {
     let denied = at(job_policy::get(JOB_BOOTSTRAP_ROOT_FD), 5)?;
     require(denied.id == root.id && denied.own == denied_own
             && !denied.effective.allows(last), 6)?;
+    require(at(job_policy::get_process(JOB_BOOTSTRAP_ROOT_FD, subject), 40)? == denied, 41)?;
     at(job_policy::set(JOB_BOOTSTRAP_ROOT_FD, root.own), 7)?;
     require(at(job_policy::get(JOB_BOOTSTRAP_ROOT_FD), 8)? == root, 9)?;
+    require(at(job_policy::get_process(JOB_BOOTSTRAP_ROOT_FD, subject), 42)? == root, 43)?;
     restore.armed = false;
 
     let mut parent = at(ProbeJob::create(JOB_BOOTSTRAP_ROOT_FD), 10)?;
+    require(job_policy::get_process(parent.raw(), subject) == Err(3), 44)?;
     let mut child = at(ProbeJob::create(parent.raw()), 11)?;
     let child_initial = at(job_policy::get(child.raw()), 12)?;
     require(child_initial.own == RustosJobPolicy::ALL
@@ -120,6 +125,7 @@ pub(super) fn run() -> Result<(), (u32, i64)> {
     let inspect = Inspector(at(jobs::duplicate(child.raw(), JOB_RIGHT_INSPECT), 22)?);
     require(at(job_policy::get(inspect.0), 23)?.id == child_initial.id, 24)?;
     require(job_policy::set(inspect.0, RustosJobPolicy::ALL) == Err(1), 25)?;
+    require(job_policy::get_process(inspect.0, subject) == Err(1), 45)?;
     drop(inspect);
     require(at(jobs::kill(child.raw()), 26)? == 0, 27)?;
     require(job_policy::get(child.raw()) == Err(3), 28)?;

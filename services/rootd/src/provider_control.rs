@@ -216,7 +216,7 @@ pub(super) fn execute_authorized_frame(
     })
 }
 
-pub(super) fn authorize_provider_kind(
+fn authorize_provider_kind(
     sender: IpcSenderIdentity,
     leases: &[Lease],
     post_init: &[PostInitLease],
@@ -227,6 +227,24 @@ pub(super) fn authorize_provider_kind(
         sender,
         SlowBrokerOperation::ChargeClientSession,
     )?;
+    Ok((service, kind(service)?))
+}
+
+/// A fused billing/checkpoint turn still needs both grants. Authorize them
+/// for the same authenticated sender and one current, noncached Job snapshot.
+pub(super) fn authorize_checkpoint_provider(
+    sender: IpcSenderIdentity,
+    leases: &[Lease],
+    post_init: &[PostInitLease],
+    requested_service: u64,
+) -> Result<(u64, ProviderKind), i32> {
+    let service = authorize_sender_slow_grants(leases, post_init, sender, &[
+        SlowBrokerOperation::ChargeClientSession,
+        SlowBrokerOperation::WriteRecoveryCheckpoint,
+    ])?;
+    if requested_service != service {
+        return Err(13);
+    }
     Ok((service, kind(service)?))
 }
 

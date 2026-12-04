@@ -50,7 +50,8 @@ pub fn syscall_linux_vfs_lseek(fd: u64, offset: i64, whence: u64) -> u64 {
                 _ => None,
             };
             if fixed_base.is_some() || whence == linux_abi::SEEK_CUR {
-                let _pin = super::vfs_socket::RemoteVfsRefGuard::acquire(fd, remote.remote_id())?;
+                // Local in-memory cursor updates never block or issue `vfsd` IPC,
+                // and `remote` already pins the Ring0 description Arc under `_cursor`.
                 return remote.description().update_live_cursor(|current| {
                     checked_local_seek(fixed_base.unwrap_or(current), offset)
                 });

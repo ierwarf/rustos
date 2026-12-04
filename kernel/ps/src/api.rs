@@ -133,7 +133,8 @@ pub use crate::user::vma_map::{
 };
 pub use crate::user::socket::{PassedHandle, SocketCredentials};
 pub use crate::user::unix_socket::{
-    UnixAddress, UnixNamespaceKey, UnixReceivedMessage, UnixSendOutcome, UnixSocketError,
+    UnixAddress, UnixNamespaceKey, UnixReceivedMessage, UnixRecvIntoOutcome, UnixSendOutcome,
+    UnixSocketError,
     UnixSocketHandle, UnixSocketType, UNIX_DEFAULT_BACKLOG, UNIX_DEFAULT_BUF_SIZE,
     UNIX_MAX_BACKLOG, UNIX_MAX_BUF_SIZE, UNIX_MAX_PATH_LEN, UNIX_MAX_SCM_RIGHTS,
     UNIX_MIN_BUF_SIZE, UNIX_SOCK_SEQPACKET,
@@ -183,9 +184,10 @@ pub use crate::multitask::{
     job_release_client_session, JobSessionInfo,
     job_memory_qos, job_set_memory_qos, JobMemoryQos,
     job_kmem_class_info, job_kmem_info, job_set_kmem_class_limit, job_set_kmem_process_limit, JobKmemInfo,
-    job_charge_client_session_token, job_release_client_session_token,
+    acknowledge_vfs_description, reserve_vfs_description_slots, transact_vfs_description,
+    DescriptionError, job_charge_client_session_token, job_release_client_session_token,
     job_drain_client_session_tokens,
-    job_policy_allows, job_policy_info, job_set_policy, JobPolicy, JobPolicyInfo,
+    job_policy_allows, job_policy_info, job_policy_info_for_process, job_set_policy, JobPolicy, JobPolicyInfo,
     job_subtree_contains_process,
     process_job, JobError, JobId, JobInfo, JobState, ROOT_JOB,
 };

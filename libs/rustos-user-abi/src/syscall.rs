@@ -3,6 +3,7 @@ mod affinity;
 mod bootstrap_spawn;
 mod loader_job_realm;
 mod job_policy;
+mod vfs_description;
 mod task_capacity;
 mod ipc_reply_recv;
 mod ipc_handle_receive;
@@ -22,6 +23,7 @@ pub use affinity::*;
 pub use bootstrap_spawn::*;
 pub use loader_job_realm::*;
 pub use job_policy::*;
+pub use vfs_description::*;
 pub use task_capacity::*;
 pub use ipc_reply_recv::*;
 pub use ipc_handle_receive::*;
@@ -613,6 +615,8 @@ pub enum ServiceCapability {
     PagerPolicy = 11,
     UiPolicy = 13,
     InitPolicy = 14,
+    /// Allows the published VFS provider to commit its own description checkpoints.
+    VfsDescriptionCustody = 15,
 }
 
 impl ServiceCapability {
@@ -622,7 +626,7 @@ impl ServiceCapability {
         Self::ALL.iter().copied().find(|capability| *capability as u8 == id)
     }
 
-    pub const ALL: [ServiceCapability; 13] = [
+    pub const ALL: [ServiceCapability; 14] = [
         Self::LinuxSyscallPolicy,
         Self::VfsPolicy,
         Self::NetPolicy,
@@ -636,6 +640,7 @@ impl ServiceCapability {
         Self::PagerPolicy,
         Self::UiPolicy,
         Self::InitPolicy,
+        Self::VfsDescriptionCustody,
     ];
     /// The fixed wire bit of this capability.
     pub const fn bit(self) -> u64 {
@@ -1085,6 +1090,41 @@ pub const VFS_IPC_OP_INOTIFY_RM_WATCH: u16 = 45;
 /// `vfsd` can reply from a transient worker thread without head-of-line
 /// blocking its receive loop.
 pub const VFS_IPC_OP_BULK_READ: u16 = 46;
+/// Kernel maintenance publishes at most this many already-observed CLOSEs
+/// at once. A reply bit acknowledges the corresponding exact receipt.
+pub const VFS_IPC_OP_CHECKPOINT_ACK_BATCH: u16 = 47;
+pub const VFS_CLOSE_ACK_BATCH_MAX: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfsCloseAck {
+    pub remote_id: u64,
+    pub operation_hi: u64,
+    pub operation_lo: u64,
+}
+
+impl VfsCloseAck {
+    pub const BYTES: usize = 24;
+
+    pub fn to_bytes(self) -> [u8; Self::BYTES] {
+        let mut out = [0; Self::BYTES];
+        out[..8].copy_from_slice(&self.remote_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.operation_hi.to_le_bytes());
+        out[16..].copy_from_slice(&self.operation_lo.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let result = Self {
+            remote_id: u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?),
+            operation_hi: u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?),
+            operation_lo: u64::from_le_bytes(bytes.get(16..)?.try_into().ok()?),
+        };
+        (result.remote_id != 0 && (result.operation_hi != 0 || result.operation_lo != 0))
+            .then_some(result)
+    }
+}
+
+const _: () = assert!(VFS_CLOSE_ACK_BATCH_MAX * VfsCloseAck::BYTES <= VFS_IPC_REQUEST_PAYLOAD_CAPACITY);
 /// Minimum read size where callers prefer `VFS_IPC_OP_BULK_READ` over inline `PREAD64`.
 pub const VFS_BULK_READ_MIN_BYTES: usize = 256 * 1024;
 /// Maximum bytes transferred in one `VFS_IPC_OP_BULK_READ` call (4 MiB).
@@ -1121,6 +1161,8 @@ pub const VFS_WRITE_FLAG_CURSOR_SYNC: u32 = 1 << 0;
 /// Stateless `PREAD64` reads up to `VFS_IPC_PAYLOAD_CAPACITY` can request a
 /// header followed by exact payload instead of a zero-padded 64 KiB reply.
 pub const VFS_PREAD_FLAG_SMALL_REPLY: u32 = 1 << 0;
+/// Opt in to short metadata replies using the previously unused `arg3`.
+pub const VFS_METADATA_REPLY_EXACT: u64 = 1;
 pub const VFS_SMALL_READ_MAX_BYTES: usize = VFS_IPC_PAYLOAD_CAPACITY;
 /// Batched fd readiness: `payload_len` is `n * size_of::<LinuxPollFd>()` for
 /// `1 <= n <= VFS_POLL_BATCH_MAX` and the reply echoes the same array with
@@ -1410,6 +1452,12 @@ pub const fn vfs_large_write_wire_len(len: usize) -> bool {
 /// Keeping the response exactly one maximum inline IPC message lets a remote
 /// file mapping consume one transport reply per kernel copy window without
 /// creating a second shared-memory data plane.
+/// Stable 1/64 selection for diagnostic-only VFS control timings. Every
+/// participant selects the same boot-unique description; never use as authority.
+pub const fn vfs_sample_control_description(remote_id: u64) -> bool {
+    remote_id != 0 && remote_id & 63 == 0
+}
+
 pub const VFS_IPC_RESPONSE_HEADER_BYTES: usize = 40;
 pub const VFS_IPC_PAYLOAD_CAPACITY: usize = IPC_MAX_INLINE_BYTES - VFS_IPC_RESPONSE_HEADER_BYTES;
 pub const VFS_IPC_HANDLE_KIND_FILE: u16 = 1;
@@ -2176,6 +2224,8 @@ pub const COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH: u16 = 33;
 /// Reply carries `value0 = record.revision`, and if checkpoint committed while
 /// RELEASE/CANCEL failed, sets `value1 = 1` on error so caller does not replay close.
 pub const COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE: u16 = 34;
+/// IDL-framed exact compaction proofs; `value0` is a per-proof success bitmap.
+pub const COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH: u16 = 35;
 pub const SERVICE_CHECKPOINT_ABI_VERSION: u16 = 1;
 pub const SERVICE_CHECKPOINT_FLAG_TOMBSTONE: u16 = 1 << 0;
 pub const SERVICE_CHECKPOINT_VALUE_CAPACITY: usize = 64;
@@ -2665,6 +2715,7 @@ impl RootdCheckpointRequestPrefix {
                 COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE
                 | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH
                 | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT
+                | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH
                 | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN
                 | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH
                 | COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE)
@@ -3311,6 +3362,14 @@ pub struct VfsIpcRequest {
 }
 
 impl VfsIpcRequest {
+    pub const fn wants_exact_control_reply(&self) -> bool {
+        if vfs_metadata_allows_exact_reply(self.op) {
+            self.arg3 == VFS_METADATA_REPLY_EXACT
+        } else {
+            vfs_exact_control_reply_len(self.op, 0).is_some()
+        }
+    }
+
     pub fn wants_small_read_reply(&self) -> bool {
         self.op == VFS_IPC_OP_PREAD64
             && self.flags == VFS_PREAD_FLAG_SMALL_REPLY
@@ -3375,26 +3434,30 @@ pub struct VfsIpcResponse {
     pub payload: [u8; VFS_IPC_PAYLOAD_CAPACITY],
 }
 
-/// These control replies use the ordinary header and only their declared
-/// payload. OPENAT carries its resolved path, GETDENTS64 carries a directory
-/// page, and the other ops carry no data.
-pub const fn vfs_uses_exact_control_reply(op: u16) -> bool {
-    matches!(op, VFS_IPC_OP_OPENAT | VFS_IPC_OP_CLOSE | VFS_IPC_OP_CHECKPOINT_ACK
-        | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64 | VFS_IPC_OP_FSYNC | VFS_IPC_OP_LSEEK
-        | VFS_IPC_OP_GETDENTS64)
+/// Only these metadata requests assign `arg3` to reply format negotiation.
+pub const fn vfs_metadata_allows_exact_reply(op: u16) -> bool {
+    matches!(op, VFS_IPC_OP_FSTAT | VFS_IPC_OP_NEWFSTATAT | VFS_IPC_OP_STATX
+        | VFS_IPC_OP_STATFS | VFS_IPC_OP_READLINKAT | VFS_IPC_OP_ACCESS | VFS_IPC_OP_FILE_LOCK)
 }
 
+/// Exact frames carry only the ordinary header and declared payload. Errors
+/// send no payload; the consumer still validates the operation's success result.
+
 pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<usize> {
-    let max_data = match op {
-        VFS_IPC_OP_OPENAT => VFS_IPC_PATH_CAPACITY,
-        VFS_IPC_OP_GETDENTS64 => VFS_IPC_PAYLOAD_CAPACITY,
-        _ => 0,
+    let len = payload_len as usize;
+    let valid = match op {
+        VFS_IPC_OP_OPENAT => len <= VFS_IPC_PATH_CAPACITY,
+        VFS_IPC_OP_GETDENTS64 | VFS_IPC_OP_READLINKAT => len <= VFS_IPC_PAYLOAD_CAPACITY,
+        VFS_IPC_OP_FSTAT | VFS_IPC_OP_NEWFSTATAT => len == 0 || len == LINUX_STAT_SIZE,
+        VFS_IPC_OP_STATX => len == 0 || len == LINUX_STATX_SIZE,
+        VFS_IPC_OP_STATFS => len == 0 || len == VfsStatFsWire::WIRE_BYTES,
+        VFS_IPC_OP_FILE_LOCK => len == 0 || len == VfsFileLockWire::WIRE_BYTES,
+        VFS_IPC_OP_CLOSE | VFS_IPC_OP_CHECKPOINT_ACK | VFS_IPC_OP_CHECKPOINT_ACK_BATCH
+        | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64
+        | VFS_IPC_OP_FSYNC | VFS_IPC_OP_LSEEK | VFS_IPC_OP_ACCESS => len == 0,
+        _ => false,
     };
-    if vfs_uses_exact_control_reply(op) && payload_len as usize <= max_data {
-        Some(VFS_IPC_RESPONSE_HEADER_BYTES + payload_len as usize)
-    } else {
-        None
-    }
+    if valid { Some(VFS_IPC_RESPONSE_HEADER_BYTES + len) } else { None }
 }
 
 /// Borrow a small read's actual bytes directly from the IPC receive buffer.

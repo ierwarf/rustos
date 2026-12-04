@@ -335,9 +335,16 @@ count page tables or kernel objects. Design and limits:
 `SYS_RUSTOS_JOB_POLICY` (`0x5255_005a`) has an independent 96-byte v1
 `RustosJobPolicyArgs` wire in `libs/rustos-user-abi/src/syscall/job_policy.rs`.
 GET requires `INSPECT`, SET requires `SET_POLICY` (not `SET_LIMITS`) on the typed
-Job descriptor. Flags, reserved, output job identity and effective mask must be
-zero on entry; GET also requires an empty own mask. Own/effective masks each
-have four 64-bit words; effective is the intersection of every live ancestor.
+Job descriptor. GET_PROCESS (op 3) requires both `INSPECT` and `DUPLICATE` on
+an ancestor-or-self descriptor, and uses the last wire word for the nonzero
+subject PID (zero for GET/SET). It resolves the exact live process binding,
+checks subtree scope, and reads the current ceiling under one lifecycle guard.
+An absent or out-of-scope PID returns `ESRCH`; there is no descriptor allocation.
+Flags, output job identity and effective mask must be zero on entry; reads also
+require an empty own mask. Own/effective masks each have four 64-bit words;
+effective is the intersection of every live ancestor. Rootd uses one fresh result
+per authenticated slow-control request, checking both independent grants and
+both ceiling bits for a fused billing/checkpoint turn.
 New jobs default to ALL, so existing behavior is unchanged. A ceiling never
 grants a broker role; broker roles are the typed `ServiceCapability` values the kernel holds (see `SYS_RUSTOS_SERVICE_POLICY`).
 SET refreshes every descendant before returning, but racing single-operation
@@ -737,6 +744,10 @@ rather than untyped payload formats.
   support; kernel retains token/release watermark and rootd process-crash drain.
 - SYS_RUSTOS_JOB_MEMORY_QOS (0x5255_005c): nonblocking memory.high threshold
   event and conservative memory.min policy controls.
+- SYS_RUSTOS_VFS_DESCRIPTION (0x5255_0075), v1: delegates bounded boot-life
+  description custody to the live VfsDescriptionCustody holder. Exact Job
+  charging and refund commit with the opaque record under the process-table
+  lock. See [VFS cursor/checkpoint custody](vfs-cursor-checkpoint.md).
 - SYS_RUSTOS_CHECKPOINT_JOURNAL (0x5255_005d), v2: rootd-only in-memory
   checkpoint journal, survives process death but not reboot. APPEND publishes
   a retained record and returns its cursor plus the current change generation.

@@ -85,12 +85,13 @@ impl VfsState {
             false,
             false,
         ) {
-            Ok((id, handle)) => {
+            Ok(id) => {
                 if let Err(errno) = self.inotify.create_instance(id) {
                     self.handles.remove(&id);
                     response.status = errno;
                     return;
                 }
+                let handle = &self.handles[&id];
                 response.remote_id = id;
                 response.handle_kind = handle_kind_u16(handle.kind);
                 write_vfs_payload_bytes(response, handle.path.as_bytes());
@@ -173,7 +174,6 @@ impl VfsState {
     }
 
     fn vfs_openat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
-        let mut profile = control_profile::Span::new(control_profile::Kind::Open, request.pid);
         let Some(path) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -199,7 +199,6 @@ impl VfsState {
                     return;
                 }
             };
-        profile.mark();
         let path = resolved_path.as_str();
         // Kernel-fact `/proc/<pid>` nodes have no vfsd-side description: the
         // kernel builds a snapshot for the caller and holds it locally.
@@ -221,7 +220,8 @@ impl VfsState {
             None
         };
         match self.open_remote_checkpointed(request, path, request.arg0) {
-            Ok((id, handle, immutable_boot_len)) => {
+            Ok((id, immutable_boot_len)) => {
+                let handle = &self.handles[&id];
                 response.remote_id = id;
                 response.handle_kind = handle_kind_u16(handle.kind);
                 // Node-backed descriptions require a live volume/node check.
@@ -267,11 +267,18 @@ impl VfsState {
     }
 
     fn vfs_close(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
-        let mut profile = control_profile::Span::new(control_profile::Kind::Close, request.pid);
         let key = checkpoint_handle_key(request.remote_id);
-        let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
+        let Some(handle) = self.handles.get(&request.remote_id) else {
             let Some(record) = self.checkpoint_records.get(&key).copied() else {
-                response.status = EBADF;
+                response.status = if self.delegated {
+                    match self.close_delegated_description(request) {
+                        Ok(()) => 0,
+                        Err(ENOENT | ESTALE) => EBADF,
+                        Err(errno) => errno,
+                    }
+                } else {
+                    EBADF
+                };
                 return;
             };
             if record.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE != 0 {
@@ -295,8 +302,14 @@ impl VfsState {
             }
             return;
         };
-        if cursor_mutation_prepared(&handle) {
+        if cursor_mutation_prepared(handle) {
             response.status = EBUSY;
+            return;
+        }
+        if self.delegated_descriptions.contains_key(&request.remote_id) {
+            if let Err(errno) = self.close_delegated_description(request) {
+                response.status = errno;
+            }
             return;
         }
         let tombstone = match checkpoint_handle_tombstone(request.remote_id)
@@ -309,7 +322,6 @@ impl VfsState {
                 return;
             }
         };
-        profile.mark();
         let combined = match (tombstone, self.prepare_close_refund(request.remote_id)) {
             (Some(prepared), Ok(Some(release_frame))) => {
                 match call_rootd_checkpoint_mutate_and_release(&prepared, release_frame) {
@@ -1106,7 +1118,7 @@ impl VfsState {
         // suboperation token while using the requested flags for this record.
         let mut open_request = *request;
         open_request.arg0 = flags;
-        let result = if let Some(existing) = self.handles.get(&id).cloned() {
+        let result = if let Some(existing) = self.handles.get(&id) {
             let chunks = existing.path.len().div_ceil(SERVICE_CHECKPOINT_VALUE_CAPACITY);
             let operation = checkpoint_suboperation(&open_request, chunks as u64 + 1);
             let record = self.checkpoint_records.get(&checkpoint_handle_key(id));
@@ -1116,7 +1128,7 @@ impl VfsState {
             {
                 Err(EINVAL)
             } else {
-                Ok((id, existing))
+                Ok(id)
             }
         } else {
             let retained = lock_vfs_storage().node_volume(source.mount_id)
@@ -1134,7 +1146,8 @@ impl VfsState {
             }
         };
         match result {
-            Ok((id, handle)) => {
+            Ok(id) => {
+                let handle = &self.handles[&id];
                 response.remote_id = id;
                 response.handle_kind = handle_kind_u16(handle.kind);
                 response.aux = device_access_for_path(&handle.path);
@@ -1249,27 +1262,87 @@ impl VfsState {
             response.status = EINVAL;
             return;
         }
-        // Parent records are unique by (parent, key). A close ACK names that
-        // exact key; scanning and collecting every live checkpoint is needless
-        // work on each descriptor close.
-        let proof = self
-            .checkpoint_records
-            .get(&checkpoint_handle_key(request.remote_id))
-            .copied()
-            .filter(|record| {
-                record.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE != 0
-                    && (record.operation_hi, record.operation_lo) == (request.arg0, request.arg1)
-                    && record.parent_hi == 0
-                    && record.parent_lo == 0
-                    && record.key_hi == request.remote_id
-                    && record.key_lo == VFSD_CHECKPOINT_HANDLE_TAG
-            });
-        if let Some(proof) = proof {
+        let receipt = rustos_user_abi::syscall::VfsCloseAck {
+            remote_id: request.remote_id,
+            operation_hi: request.arg0,
+            operation_lo: request.arg1,
+        };
+        if let Some(proof) = self.confirmed_close_proof(receipt) {
             if let Err(errno) = self.compact_checkpoint_proof(proof) {
                 response.status = errno;
-                return;
             }
         }
+    }
+
+    fn confirmed_close_proof(&self, receipt: rustos_user_abi::syscall::VfsCloseAck)
+        -> Option<ServiceCheckpointRecordWire>
+    {
+        self.checkpoint_records.get(&checkpoint_handle_key(receipt.remote_id)).copied().filter(|record| {
+            record.flags & SERVICE_CHECKPOINT_FLAG_TOMBSTONE != 0
+                && (record.operation_hi, record.operation_lo) == (receipt.operation_hi, receipt.operation_lo)
+                && record.parent_hi == 0 && record.parent_lo == 0
+                && record.key_hi == receipt.remote_id && record.key_lo == VFSD_CHECKPOINT_HANDLE_TAG
+        })
+    }
+
+    fn vfs_checkpoint_ack_batch(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        use rustos_user_abi::syscall::{VFS_CLOSE_ACK_BATCH_MAX, VfsCloseAck};
+        let len = request.payload_len as usize;
+        let count = len / VfsCloseAck::BYTES;
+        if request.pid != 0 || request.flags != 0 || request.path_len != 0
+            || request.fd != 0 || request.dirfd != 0 || request.remote_id != 0
+            || request.arg0 != 0 || request.arg1 != 0 || request.arg2 != 0 || request.arg3 != 0
+            || !len.is_multiple_of(VfsCloseAck::BYTES) || !(2..=VFS_CLOSE_ACK_BATCH_MAX).contains(&count)
+        {
+            response.status = EINVAL;
+            return;
+        }
+        let mut receipts = [VfsCloseAck::default(); VFS_CLOSE_ACK_BATCH_MAX];
+        for (index, bytes) in request.payload[..len].chunks_exact(VfsCloseAck::BYTES).enumerate() {
+            let Some(receipt) = VfsCloseAck::decode(bytes) else {
+                response.status = EINVAL;
+                return;
+            };
+            if receipts[..index].iter().any(|earlier| earlier.remote_id == receipt.remote_id) {
+                response.status = EINVAL;
+                return;
+            }
+            receipts[index] = receipt;
+        }
+
+        let mut proofs = Vec::new();
+        if proofs.try_reserve_exact(count).is_err() {
+            response.status = ENOMEM;
+            return;
+        }
+        let mut indices = [0; VFS_CLOSE_ACK_BATCH_MAX];
+        let mut settled = 0;
+        for (index, &receipt) in receipts[..count].iter().enumerate() {
+            if let Some(proof) = self.confirmed_close_proof(receipt) {
+                indices[proofs.len()] = index;
+                proofs.push(proof);
+            } else {
+                // Same as scalar ACK replay: no matching tombstone to compact.
+                settled |= 1 << index;
+            }
+        }
+        if !proofs.is_empty() {
+            match call_rootd_compact_batch(&proofs) {
+                Ok(mask) => {
+                    for (bit, proof) in proofs.into_iter().enumerate() {
+                        if mask & (1 << bit) != 0 {
+                            self.forget_compacted_record(proof);
+                            settled |= 1 << indices[bit];
+                        }
+                    }
+                }
+                Err(errno) => {
+                    response.status = errno;
+                    return;
+                }
+            }
+        }
+        response.value = settled;
     }
 
     fn vfs_path_statx(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {

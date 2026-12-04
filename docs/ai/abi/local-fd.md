@@ -73,6 +73,9 @@ in a ring-3 service"; revisit only if pipes need names (FIFOs) or policy.
   in netd), `RemoteVfs` (object lives in vfsd; the `path` is an `Arc<str>` shared by dup/fork/transfer
   clones) and `VfsDirectory` (no production constructor). Their fd-table slots are billed through the
   handle table's `kmem_charge::Class::HandleTable` binding, the only ring0 cost they add.
+- Connected AF_UNIX ends may keep one scratch allocation of at most 256 bytes
+  per side as socket-object overhead. Larger consumed payloads are freed as
+  their sender's queue charge is refunded, not retained as unbilled storage.
 - AF_UNIX readiness follows `unix_poll`: a direction is shut by a local `shutdown` or by the peer's
   shutdown/close; `EPOLLIN|EPOLLRDHUP` when receive is shut, `EPOLLHUP` when both are, `EPOLLOUT`
   stays set while send is shut (the write fails at once). A full datagram receiver blocks the sender on

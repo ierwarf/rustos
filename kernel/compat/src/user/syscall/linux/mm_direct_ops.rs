@@ -1,9 +1,18 @@
-//! Direct Ring 0 Linux memory-mapping policy and execution (`mmap`, `mprotect`,
-//! `munmap`, `brk`, `mremap`, `madvise`).
+//! Direct Linux MM adapter (`mmap`, `mprotect`, `munmap`, `brk`, `mremap`, `madvise`).
 //!
-//! Replaces synchronous `syscalld` IPC round-trips for Linux memory management
-//! while preserving exact `pager_vma`, page-table, library-cache, shared-memfd,
-//! external-backing, and `MemlockLedger` semantics.
+//! - **Owner:** compat owns the Linux envelope; kernel-ps/mm own VMA and PTE effects.
+//! - **Boundary:** Retain exact process/MM authority before effects. Remote file
+//!   identity, page-in and provider metadata remain subject to their owners.
+//! - **Lifecycle:** Direct VMA edits use `MmOpGuard`; publish accounting and
+//!   metadata for accepted effects and retire the guard. Advice and queries
+//!   delegate to `mm_query_ops`.
+//! - **Concurrency:** Do not carry the process-state lock across provider IPC;
+//!   broker effects revalidate the process/MM generation at their commit edge.
+//! - **Failure:** Reject stale targets, invalid flags and unsatisfied ranges;
+//!   propagate checked broker errors and release the guard on every exit.
+//! - **Forbidden:** No untrusted frame identity or writable-executable upgrade
+//!   that bypasses address-space policy or backing protections.
+//! - **Evidence:** `page-table-lifecycle`, `pager-vma-publication`, `core_memory`.
 
 use alloc::vec::Vec;
 use kernel_ps::api::{
@@ -20,8 +29,8 @@ use rustos_user_abi::syscall::{
 use crate::user::handles::{KernelHandle, RemoteVfsHandleKind};
 
 use super::mm_broker_ops::{execute_mm_bind_library, execute_mm_broker_op};
-use super::mm_query_ops::{source_hint, validate_madvise_range, MremapRequest, Span};
-use super::mm_request_lease::{current_mm_target, MmTarget};
+use super::mm_query_ops::{source_hint, validate_madvise_range, InlineList, MremapRequest, Span};
+use super::mm_request_lease::MmTarget;
 use super::*;
 
 const PAGE_SIZE: u64 = 4096;
@@ -30,38 +39,99 @@ const MMAP_NEAR_ELF_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const LIBRARY_DEMAND_MIN_MAP_BYTES: u64 = 1 << 20;
 const FILE_MAP_REPREPARE_LIMIT: usize = 2;
 
-struct MmOpGuard;
+struct MmOpGuard {
+    retained: Option<multitask::RetainedCurrentUserProcessState>,
+    target: MmTarget,
+}
 
 impl MmOpGuard {
-    fn acquire() -> Result<Self, i64> {
-        loop {
-            match multitask::with_current_user_process_state_mut(|_, abi, state| {
-                if abi != crate::user::abi::UserAbi::Linux {
-                    return Err(LINUX_ENOSYS);
-                }
-                if state.try_begin_mm_op() {
-                    state.ensure_mmap_layout_initialized();
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }) {
-                Some(Ok(true)) => return Ok(Self),
-                Some(Ok(false)) => {
-                    multitask::yield_now();
-                }
-                Some(Err(errno)) => return Err(errno),
-                None => return Err(LINUX_ESRCH),
-            }
+    fn acquire_with<R>(
+        f: impl FnOnce(MmTarget, &mut multitask::UserProcessState) -> Result<R, i64>,
+    ) -> Result<(Self, R), i64> {
+        let retained = multitask::retain_current_user_process_state().ok_or(LINUX_ESRCH)?;
+        if retained.abi() != crate::user::abi::UserAbi::Linux {
+            return Err(LINUX_ENOSYS);
         }
+        let mut f = Some(f);
+        loop {
+            let attempt = retained.with_process_state_mut(|state| {
+                if !state.try_begin_mm_op() {
+                    return Ok(None);
+                }
+                state.ensure_mmap_layout_initialized();
+                let Some((process_generation, mm_generation)) =
+                    retained.live_identity_generations()
+                else {
+                    state.finish_mm_op();
+                    return Err(LINUX_ESRCH);
+                };
+                let target = MmTarget {
+                    pid: retained.process_id(),
+                    process_generation,
+                    mm_generation,
+                };
+                let callback = f.take().expect("mm callback already consumed");
+                match callback(target, state) {
+                    Ok(value) => Ok(Some((target, value))),
+                    Err(errno) => {
+                        state.finish_mm_op();
+                        Err(errno)
+                    }
+                }
+            })?;
+            if let Some((target, value)) = attempt {
+                return Ok((
+                    Self {
+                        retained: Some(retained),
+                        target,
+                    },
+                    value,
+                ));
+            }
+            multitask::yield_now();
+        }
+    }
+
+    fn acquire() -> Result<Self, i64> {
+        let (guard, ()) = Self::acquire_with(|_, _| Ok(()))?;
+        Ok(guard)
+    }
+
+    fn target(&self) -> MmTarget {
+        self.target
+    }
+
+    fn with_state<R>(&self, f: impl FnOnce(&multitask::UserProcessState) -> R) -> R {
+        self.retained
+            .as_ref()
+            .expect("mm guard consumed")
+            .with_process_state(f)
+    }
+
+    fn with_state_mut<R>(&self, f: impl FnOnce(&mut multitask::UserProcessState) -> R) -> R {
+        self.retained
+            .as_ref()
+            .expect("mm guard consumed")
+            .with_process_state_mut(f)
+    }
+
+    fn finish_with<R>(mut self, f: impl FnOnce(&mut multitask::UserProcessState) -> R) -> R {
+        let retained = self.retained.take().expect("mm guard consumed");
+        retained.with_process_state_mut(|state| {
+            let value = f(state);
+            state.finish_mm_op();
+            value
+        })
     }
 }
 
 impl Drop for MmOpGuard {
     fn drop(&mut self) {
-        let _ = multitask::with_current_user_process_state_mut(|_, _, state| {
-            state.finish_mm_op();
-        });
+        if let Some(retained) = self.retained.take() {
+            let _ = retained.try_with_process_state_mut(|state| {
+                state.finish_mm_op();
+            });
+        }
     }
 }
 
@@ -173,30 +243,31 @@ fn broker_args(
 }
 
 fn find_free_region(
+    guard: &MmOpGuard,
     target: MmTarget,
     requested: u64,
     len: u64,
     brk_mapped_end: u64,
-    mmap_next: u64,
     user_range_end: u64,
+    first_candidate: Option<u64>,
 ) -> Result<u64, i64> {
-    let (lower_bound, hint) = if in_hint_window(user_range_end, requested) {
-        let lower = paging::USER_SPACE_BASE;
-        (lower, requested.max(lower))
+    let lower_bound = if in_hint_window(user_range_end, requested) {
+        paging::USER_SPACE_BASE
     } else {
-        let lower = brk_mapped_end
+        brk_mapped_end
             .max(paging::USER_SPACE_BASE)
             .checked_add(PAGE_SIZE - 1)
             .map(|v| v & !(PAGE_SIZE - 1))
-            .ok_or(LINUX_ENOMEM)?;
-        (lower, mmap_next)
+            .ok_or(LINUX_ENOMEM)?
     };
     let expected = Some(target.expected());
-    let first = multitask::with_current_user_process_state(|_, _, ps| {
-        ps.vmas()
-            .next_fit_with_wrap(lower_bound, user_range_end, hint, len, PAGE_SIZE)
-    })
-    .flatten()
+    let first = match first_candidate {
+        Some(addr) => Some(addr),
+        None => guard.with_state(|ps| {
+            ps.vmas()
+                .next_fit_with_wrap(lower_bound, user_range_end, requested.max(lower_bound), len, PAGE_SIZE)
+        }),
+    }
     .ok_or(LINUX_ENOMEM)?;
     let mut candidate = first;
     let mut wrapped = false;
@@ -215,12 +286,12 @@ fn find_free_region(
         {
             return Err(LINUX_EIO);
         }
-        let next = multitask::with_current_user_process_state(|_, _, ps| {
-            ps.vmas()
-                .next_fit_with_wrap(lower_bound, user_range_end, c_end, len, PAGE_SIZE)
-        })
-        .flatten()
-        .ok_or(LINUX_ENOMEM)?;
+        let next = guard
+            .with_state(|ps| {
+                ps.vmas()
+                    .next_fit_with_wrap(lower_bound, user_range_end, c_end, len, PAGE_SIZE)
+            })
+            .ok_or(LINUX_ENOMEM)?;
         if next <= candidate {
             if wrapped {
                 return Err(LINUX_ENOMEM);
@@ -235,21 +306,21 @@ fn find_free_region(
 }
 
 fn replace_fixed_range_after_prevalidation(
+    guard: &MmOpGuard,
     target: MmTarget,
     start: u64,
     end: u64,
     new_kind: UserVmaKind,
 ) -> Result<(), i64> {
-    let has_non_reserved = multitask::with_current_user_process_state(|_, _, ps| {
+    let has_non_reserved = guard.with_state(|ps| {
         let vmas = ps.vmas();
         !vmas.is_covered(start, end)
             || vmas
                 .overlapping(start, end)
                 .any(|vma| vma.kind != UserVmaKind::Reserved)
-    })
-    .unwrap_or(true);
+    });
     if !has_non_reserved && new_kind == UserVmaKind::Reserved {
-        let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+        guard.with_state_mut(|ps| {
             ps.vmas_mut().remove_range(start, end);
         });
         return Ok(());
@@ -258,28 +329,22 @@ fn replace_fixed_range_after_prevalidation(
         let args = broker_args(target, MM_BROKER_OP_UNMAP, start, end - start, 0, 0, u64::MAX, 0);
         execute_mm_broker_op(&args, target)?;
     }
-    let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+    guard.with_state_mut(|ps| {
         ps.vmas_mut().remove_range(start, end);
     });
     Ok(())
 }
 
 pub(super) fn direct_brk(addr: u64) -> u64 {
-    let Ok(_guard) = MmOpGuard::acquire() else {
-        return 0;
-    };
-    let Some(target) = current_mm_target() else {
-        return 0;
-    };
-    let Some((brk_start, brk_current, brk_mapped_end, mmap_next, limit, has_overlap)) =
-        multitask::with_current_user_process_state(|_, _, ps| {
-            let linux = ps.linux_process_state()?;
+    let Ok((guard, (brk_start, brk_current, brk_mapped_end, mmap_next, limit, has_overlap))) =
+        MmOpGuard::acquire_with(|_, ps| {
+            let linux = ps.linux_process_state().ok_or(LINUX_EINVAL)?;
             let requested_end = addr.checked_add(PAGE_SIZE - 1).map(|v| v & !(PAGE_SIZE - 1));
             let has_overlap = requested_end.is_some_and(|end| {
                 end > linux.brk_mapped_end
                     && ps.vmas().overlapping(linux.brk_mapped_end, end).next().is_some()
             });
-            Some((
+            Ok((
                 linux.brk_start,
                 linux.brk_current,
                 linux.brk_mapped_end,
@@ -288,10 +353,10 @@ pub(super) fn direct_brk(addr: u64) -> u64 {
                 has_overlap,
             ))
         })
-        .flatten()
     else {
         return 0;
     };
+    let target = guard.target();
     if addr == 0 || addr < brk_start {
         return brk_current;
     }
@@ -332,7 +397,7 @@ pub(super) fn direct_brk(addr: u64) -> u64 {
         if execute_mm_broker_op(&args, target).is_err() {
             return brk_current;
         }
-        let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+        guard.finish_with(|ps| {
             if let Some(linux) = ps.address_space_and_linux_process_state_mut().1.as_mut() {
                 linux.brk_mapped_end = requested_end;
                 linux.brk_current = addr;
@@ -360,7 +425,7 @@ pub(super) fn direct_brk(addr: u64) -> u64 {
                 return brk_current;
             }
         }
-        let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+        guard.finish_with(|ps| {
             ps.vmas_mut().remove_range(requested_end, brk_mapped_end);
             if let Some(linux) = ps.address_space_and_linux_process_state_mut().1.as_mut() {
                 linux.brk_mapped_end = requested_end;
@@ -392,49 +457,78 @@ pub(super) fn direct_mmap(
     validate_prot(prot)?;
     let shared = parse_mmap_sharing(flags)?;
     let anonymous = flags & linux_abi::MAP_ANONYMOUS != 0;
+    let fixed = flags & linux_abi::MAP_FIXED != 0;
+    let noreplace = !fixed && flags & MAP_FIXED_NOREPLACE != 0;
+    if (fixed || noreplace) && (requested_addr == 0 || !requested_addr.is_multiple_of(PAGE_SIZE)) {
+        return Err(LINUX_EINVAL);
+    }
 
-    let _guard = MmOpGuard::acquire()?;
-    let target = current_mm_target().ok_or(LINUX_ESRCH)?;
-
-    let (vma_count, brk_mapped_end, mmap_next, user_range_end, fd_info) =
-        multitask::with_current_user_process_state(|_, _, ps| {
-            let linux = ps.linux_process_state().ok_or(LINUX_EINVAL)?;
-            if ps.vmas().len().saturating_add(1 + USER_VMA_SPLIT_HEADROOM) > MAX_USER_VMA_RECORDS {
-                return Err(LINUX_ENOMEM);
-            }
-            let fd_info = if !anonymous {
-                let entry = ps.handles().get_entry(fd).ok_or(LINUX_EBADF)?;
-                let kind = match entry.handle() {
-                    KernelHandle::RemoteVfs(r) if r.kind() == RemoteVfsHandleKind::File => {
-                        MmapFdKind::File
-                    }
-                    KernelHandle::KernelVfs(r) if r.kind() == RemoteVfsHandleKind::File => {
-                        MmapFdKind::File
-                    }
-                    KernelHandle::Memfd(_) => MmapFdKind::Memfd,
-                    KernelHandle::DisplaySurface(_) => MmapFdKind::DisplaySurface,
-                    KernelHandle::DeviceBuffer(_) => MmapFdKind::DeviceBuffer,
-                    KernelHandle::Device(_) => MmapFdKind::Device,
-                    _ => MmapFdKind::Other,
-                };
-                Some((
-                    kind,
-                    entry.rights().allows_read(),
-                    entry.rights().allows_write(),
-                ))
-            } else {
-                None
+    let (
+        guard,
+        (brk_mapped_end, mmap_next, user_range_end, fd_info, noreplace_overlap, free_candidate),
+    ) = MmOpGuard::acquire_with(|_, ps| {
+        let linux = ps.linux_process_state().ok_or(LINUX_EINVAL)?;
+        if ps.vmas().len().saturating_add(1 + USER_VMA_SPLIT_HEADROOM) > MAX_USER_VMA_RECORDS {
+            return Err(LINUX_ENOMEM);
+        }
+        let fd_info = if !anonymous {
+            let entry = ps.handles().get_entry(fd).ok_or(LINUX_EBADF)?;
+            let kind = match entry.handle() {
+                KernelHandle::RemoteVfs(r) if r.kind() == RemoteVfsHandleKind::File => {
+                    MmapFdKind::File
+                }
+                KernelHandle::KernelVfs(r) if r.kind() == RemoteVfsHandleKind::File => {
+                    MmapFdKind::File
+                }
+                KernelHandle::Memfd(_) => MmapFdKind::Memfd,
+                KernelHandle::DisplaySurface(_) => MmapFdKind::DisplaySurface,
+                KernelHandle::DeviceBuffer(_) => MmapFdKind::DeviceBuffer,
+                KernelHandle::Device(_) => MmapFdKind::Device,
+                _ => MmapFdKind::Other,
             };
-            Ok((
-                ps.vmas().len(),
-                linux.brk_mapped_end,
-                linux.mmap_next,
-                linux.brk_limit(),
-                fd_info,
+            Some((
+                kind,
+                entry.rights().allows_read(),
+                entry.rights().allows_write(),
             ))
-        })
-        .ok_or(LINUX_ESRCH)??;
-    let _ = vma_count;
+        } else {
+            None
+        };
+        let noreplace_overlap = if noreplace {
+            let end = requested_addr.checked_add(map_len).ok_or(LINUX_EEXIST)?;
+            ps.vmas().overlapping(requested_addr, end).next().is_some()
+        } else {
+            false
+        };
+        let user_range_end = linux.brk_limit();
+        let free_candidate = if !fixed && !noreplace {
+            let (lower_bound, hint) = if in_hint_window(user_range_end, requested_addr) {
+                let lower = paging::USER_SPACE_BASE;
+                (lower, requested_addr.max(lower))
+            } else {
+                let lower = linux
+                    .brk_mapped_end
+                    .max(paging::USER_SPACE_BASE)
+                    .checked_add(PAGE_SIZE - 1)
+                    .map(|v| v & !(PAGE_SIZE - 1))
+                    .ok_or(LINUX_ENOMEM)?;
+                (lower, linux.mmap_next)
+            };
+            ps.vmas()
+                .next_fit_with_wrap(lower_bound, user_range_end, hint, map_len, PAGE_SIZE)
+        } else {
+            None
+        };
+        Ok((
+            linux.brk_mapped_end,
+            linux.mmap_next,
+            user_range_end,
+            fd_info,
+            noreplace_overlap,
+            free_candidate,
+        ))
+    })?;
+    let target = guard.target();
 
     let fd_kind = fd_info.map(|(k, _, _)| k);
     let plan = classify_mmap_plan(
@@ -463,21 +557,12 @@ pub(super) fn direct_mmap(
         return Err(LINUX_EACCES);
     }
 
-    let fixed = flags & linux_abi::MAP_FIXED != 0;
-    let noreplace = !fixed && flags & MAP_FIXED_NOREPLACE != 0;
     let addr = if fixed || noreplace {
-        if requested_addr == 0 || !requested_addr.is_multiple_of(PAGE_SIZE) {
-            return Err(LINUX_EINVAL);
-        }
         if noreplace {
-            let end = requested_addr.checked_add(map_len).ok_or(LINUX_EEXIST)?;
-            let vma_overlap = multitask::with_current_user_process_state(|_, _, ps| {
-                ps.vmas().overlapping(requested_addr, end).next().is_some()
-            })
-            .unwrap_or(true);
-            if vma_overlap {
+            if noreplace_overlap {
                 return Err(LINUX_EEXIST);
             }
+            let end = requested_addr.checked_add(map_len).ok_or(LINUX_EEXIST)?;
             if multitask::first_user_mapping_conflict(
                 target.pid,
                 Some(target.expected()),
@@ -493,12 +578,13 @@ pub(super) fn direct_mmap(
         requested_addr
     } else {
         find_free_region(
+            &guard,
             target,
             requested_addr,
             map_len,
             brk_mapped_end,
-            mmap_next,
             user_range_end,
+            Some(free_candidate.ok_or(LINUX_ENOMEM)?),
         )?
     };
     if !range_below_ceiling(user_range_end, addr, map_len) {
@@ -515,12 +601,12 @@ pub(super) fn direct_mmap(
     };
 
     if fixed {
-        replace_fixed_range_after_prevalidation(target, addr, addr + map_len, kind)?;
+        replace_fixed_range_after_prevalidation(&guard, target, addr, addr + map_len, kind)?;
     }
 
     let use_cursor = !fixed && !noreplace && !in_hint_window(user_range_end, requested_addr);
     if plan == MmapPlan::Reserved {
-        let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+        guard.finish_with(|ps| {
             ps.vmas_mut().insert_replacing(UserVma {
                 start: addr,
                 end: addr + map_len,
@@ -591,18 +677,20 @@ pub(super) fn direct_mmap(
                 }
             }
         }
-        outcome.inspect_err(|_| {
-            restore_mmap_next(mmap_next);
-        })?;
+        if let Err(errno) = outcome {
+            guard.finish_with(|ps| restore_mmap_next_in(ps, mmap_next));
+            return Err(errno);
+        }
     } else {
         let mut args = broker_args(target, op, addr, map_len, prot, 0, fd, offset);
         args.deadline_ns = deadline_ns;
-        execute_mm_broker_op(&args, target).inspect_err(|_| {
-            restore_mmap_next(mmap_next);
-        })?;
+        if let Err(errno) = execute_mm_broker_op(&args, target) {
+            guard.finish_with(|ps| restore_mmap_next_in(ps, mmap_next));
+            return Err(errno);
+        }
     }
 
-    let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+    guard.finish_with(|ps| {
         ps.vmas_mut().insert_replacing(UserVma {
             start: addr,
             end: addr + map_len,
@@ -619,12 +707,10 @@ pub(super) fn direct_mmap(
     Ok(addr)
 }
 
-fn restore_mmap_next(mmap_next: u64) {
-    let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
-        if let Some(linux) = ps.address_space_and_linux_process_state_mut().1.as_mut() {
-            linux.mmap_next = mmap_next;
-        }
-    });
+fn restore_mmap_next_in(ps: &mut multitask::UserProcessState, mmap_next: u64) {
+    if let Some(linux) = ps.address_space_and_linux_process_state_mut().1.as_mut() {
+        linux.mmap_next = mmap_next;
+    }
 }
 
 pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<(), i64> {
@@ -635,48 +721,13 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
     validate_prot(prot)?;
     let end = start.checked_add(map_len).ok_or(LINUX_EINVAL)?;
 
-    let _guard = MmOpGuard::acquire()?;
-    let target = current_mm_target().ok_or(LINUX_ESRCH)?;
-
     #[derive(Clone, Copy)]
     enum EditCheck {
         Uncovered,
         AllProtected,
     }
-    struct InlineRanges<const N: usize> {
-        inline: [(u64, u64); N],
-        inline_len: usize,
-        overflow: Option<Vec<(u64, u64)>>,
-    }
-    impl<const N: usize> InlineRanges<N> {
-        fn new() -> Self {
-            Self {
-                inline: [(0, 0); N],
-                inline_len: 0,
-                overflow: None,
-            }
-        }
-        fn push(&mut self, span: (u64, u64)) {
-            if let Some(vec) = self.overflow.as_mut() {
-                vec.push(span);
-                return;
-            }
-            if self.inline_len < N {
-                self.inline[self.inline_len] = span;
-                self.inline_len += 1;
-            } else {
-                let mut vec = Vec::with_capacity(N * 2);
-                vec.extend_from_slice(&self.inline);
-                vec.push(span);
-                self.overflow = Some(vec);
-            }
-        }
-        fn as_slice(&self) -> &[(u64, u64)] {
-            self.overflow.as_deref().unwrap_or(&self.inline[..self.inline_len])
-        }
-    }
-    let (check, reserved_segments, protect_segments) =
-        multitask::with_current_user_process_state(|_, _, ps| {
+    let (guard, (check, reserved_segments, protect_segments)) =
+        MmOpGuard::acquire_with(|_, ps| {
             let vmas = ps.vmas();
             if vmas.len().saturating_add(USER_VMA_SPLIT_HEADROOM) > MAX_USER_VMA_RECORDS {
                 return Err(LINUX_ENOMEM);
@@ -702,7 +753,7 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
             {
                 return Err(LINUX_EACCES);
             }
-            let mut reserved = InlineRanges::<8>::new();
+            let mut reserved = InlineList::<(u64, u64), 8>::new((0, 0));
             if prot != 0 {
                 for vma in vmas.overlapping(start, end) {
                     if vma.kind == UserVmaKind::Reserved {
@@ -711,9 +762,13 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
                 }
             }
             if !vmas.is_covered(start, end) {
-                Ok((EditCheck::Uncovered, reserved, InlineRanges::<8>::new()))
+                Ok((
+                    EditCheck::Uncovered,
+                    reserved,
+                    InlineList::<(u64, u64), 8>::new((0, 0)),
+                ))
             } else {
-                let mut protect = InlineRanges::<8>::new();
+                let mut protect = InlineList::<(u64, u64), 8>::new((0, 0));
                 for vma in vmas.overlapping(start, end) {
                     if vma.kind != UserVmaKind::Reserved {
                         protect.push((vma.start.max(start), vma.end.min(end)));
@@ -721,8 +776,8 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
                 }
                 Ok((EditCheck::AllProtected, reserved, protect))
             }
-        })
-        .ok_or(LINUX_ESRCH)??;
+        })?;
+    let target = guard.target();
 
     for &(seg_start, seg_end) in reserved_segments.as_slice() {
         let args = broker_args(
@@ -740,7 +795,8 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
 
     match check {
         EditCheck::Uncovered => {
-            let args = broker_args(target, MM_BROKER_OP_PROTECT, start, map_len, prot, 0, u64::MAX, 0);
+            let args =
+                broker_args(target, MM_BROKER_OP_PROTECT, start, map_len, prot, 0, u64::MAX, 0);
             execute_mm_broker_op(&args, target)?;
         }
         EditCheck::AllProtected => {
@@ -760,7 +816,7 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
         }
     }
 
-    let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+    guard.finish_with(|ps| {
         ps.vmas_mut().modify_range(start, end, |vma| {
             if vma.kind == UserVmaKind::Reserved && prot != 0 {
                 vma.kind = UserVmaKind::Anonymous;
@@ -778,19 +834,14 @@ pub(super) fn direct_munmap(start: u64, user_len: u64) -> Result<(), i64> {
     let map_len = align_up_page(user_len)?;
     let end = start.checked_add(map_len).ok_or(LINUX_EINVAL)?;
 
-    let _guard = MmOpGuard::acquire()?;
-    let target = current_mm_target().ok_or(LINUX_ESRCH)?;
+    let guard = MmOpGuard::acquire()?;
+    let target = guard.target();
     let args = broker_args(target, MM_BROKER_OP_UNMAP, start, map_len, 0, 0, u64::MAX, 0);
     execute_mm_broker_op(&args, target)?;
-    let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+    guard.finish_with(|ps| {
         ps.vmas_mut().remove_range(start, end);
     });
     Ok(())
-}
-
-pub(super) fn current_vma_covers_range(start: u64, end: u64) -> bool {
-    multitask::with_current_user_process_state(|_, _, ps| ps.vmas().is_covered(start, end))
-        .unwrap_or(false)
 }
 
 pub(super) fn direct_madvise(start: u64, user_len: u64, advice: u64) -> u64 {
@@ -834,8 +885,8 @@ pub(super) fn execute_direct_mremap(
     spans: &[Span],
 ) -> Result<u64, i64> {
     let hint = source_hint(spans, request.old_addr, request.old_addr + request.old_len);
-    let _guard = MmOpGuard::acquire()?;
-    let target = current_mm_target().ok_or(LINUX_ESRCH)?;
+    let guard = MmOpGuard::acquire()?;
+    let target = guard.target();
 
     let (
         vma_count,
@@ -848,7 +899,7 @@ pub(super) fn execute_direct_mremap(
         recorded_covered,
         ext_vma_overlap,
         ext_prot,
-    ) = multitask::with_current_user_process_state(|_, _, ps| {
+    ) = guard.with_state(|ps| {
         let linux = ps.linux_process_state().ok_or(LINUX_EINVAL)?;
         let vmas = ps.vmas();
         let old_addr = request.old_addr;
@@ -897,8 +948,7 @@ pub(super) fn execute_direct_mremap(
             ext_vma_overlap,
             ext_prot,
         ))
-    })
-    .ok_or(LINUX_ESRCH)??;
+    })?;
 
     if vma_count.saturating_add(2 + USER_VMA_SPLIT_HEADROOM) > MAX_USER_VMA_RECORDS {
         return Err(LINUX_ENOMEM);
@@ -983,10 +1033,10 @@ pub(super) fn execute_direct_mremap(
                     0,
                 );
                 execute_mm_broker_op(&args, target).inspect_err(|_| {
-                    restore_mmap_next(mmap_next);
+                    guard.with_state_mut(|ps| restore_mmap_next_in(ps, mmap_next));
                 })?;
             }
-            let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+            guard.with_state_mut(|ps| {
                 ps.vmas_mut().insert_replacing(UserVma {
                     start: old_end,
                     end: old_end + ext_len,
@@ -1012,7 +1062,25 @@ pub(super) fn execute_direct_mremap(
     let total = moved_len + extension_len;
     let destination = match request.fixed {
         Some(dest) => dest,
-        None => find_free_region(target, 0, total, brk_mapped_end, mmap_next, user_range_end)?,
+        None => {
+            let candidate = guard.with_state(|ps| {
+                let lower = brk_mapped_end
+                    .max(paging::USER_SPACE_BASE)
+                    .checked_add(PAGE_SIZE - 1)
+                    .map(|v| v & !(PAGE_SIZE - 1))?;
+                ps.vmas()
+                    .next_fit_with_wrap(lower, user_range_end, mmap_next, total, PAGE_SIZE)
+            });
+            find_free_region(
+                &guard,
+                target,
+                0,
+                total,
+                brk_mapped_end,
+                user_range_end,
+                candidate,
+            )?
+        }
     };
     if !range_below_ceiling(user_range_end, destination, total) {
         return Err(LINUX_ENOMEM);
@@ -1020,7 +1088,7 @@ pub(super) fn execute_direct_mremap(
     if request.fixed.is_some() {
         let args = broker_args(target, MM_BROKER_OP_UNMAP, destination, total, 0, 0, u64::MAX, 0);
         execute_mm_broker_op(&args, target)?;
-        let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+        guard.with_state_mut(|ps| {
             ps.vmas_mut().remove_range(destination, destination + total);
         });
     }
@@ -1037,7 +1105,7 @@ pub(super) fn execute_direct_mremap(
             0,
         );
         execute_mm_broker_op(&args, target)?;
-        let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+        guard.with_state_mut(|ps| {
             ps.vmas_mut().remove_range(drop_start, old_end);
         });
     }
@@ -1054,10 +1122,10 @@ pub(super) fn execute_direct_mremap(
                 0,
             );
             execute_mm_broker_op(&args, target).inspect_err(|_| {
-                restore_mmap_next(mmap_next);
+                guard.with_state_mut(|ps| restore_mmap_next_in(ps, mmap_next));
             })?;
         }
-        let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+        guard.with_state_mut(|ps| {
             ps.vmas_mut().insert_replacing(UserVma {
                 start: destination + moved_len,
                 end: destination + total,
@@ -1092,16 +1160,18 @@ pub(super) fn execute_direct_mremap(
                 );
                 let _ = execute_mm_broker_op(&undo, target);
             }
-            let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+            guard.finish_with(|ps| {
                 ps.vmas_mut()
                     .remove_range(destination + moved_len, destination + total);
+                restore_mmap_next_in(ps, mmap_next);
             });
+        } else {
+            guard.finish_with(|ps| restore_mmap_next_in(ps, mmap_next));
         }
-        restore_mmap_next(mmap_next);
         return Err(errno);
     }
 
-    let _ = multitask::with_current_user_process_state_mut(|_, _, ps| {
+    guard.finish_with(|ps| {
         let moved: Vec<UserVma> = ps
             .vmas()
             .overlapping(old_addr, old_addr + moved_len)

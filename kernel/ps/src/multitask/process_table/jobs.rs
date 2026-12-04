@@ -18,8 +18,14 @@
 use super::*;
 use kernel_mm::api::address_space::ExecMemoryPolicy;
 mod policy;
+mod vfs_description;
+pub(super) use vfs_description::DescriptionLedger;
+pub use vfs_description::{
+    acknowledge_vfs_description, reserve_vfs_description_slots, transact_vfs_description,
+    DescriptionError,
+};
 pub use rustos_user_abi::syscall::RustosJobPolicy as JobPolicy;
-pub use policy::{JobPolicyInfo, job_policy_allows, job_policy_info, job_set_policy};
+pub use policy::{JobPolicyInfo, job_policy_allows, job_policy_info, job_policy_info_for_process, job_set_policy};
 
 /// Slab capacity of the job table. An internal bound of this implementation, not
 /// an ABI value: it moves into the root job's `jobs.max` policy when the process

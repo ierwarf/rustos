@@ -928,6 +928,30 @@ impl HandleTable {
         }
     }
 
+    /// Clears surface mappings completely contained within `[start, end)` in
+    /// one pass without allocating a temporary vector.
+    pub fn clear_covered_surface_mappings(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        for entry in self.standard.iter_mut().chain(self.entries.iter_mut()) {
+            let Some(entry) = entry.as_mut() else {
+                continue;
+            };
+            let KernelHandle::DisplaySurface(surface) = entry.handle_mut() else {
+                continue;
+            };
+            let Some(region) = surface.mapped_region() else {
+                continue;
+            };
+            let region_start = region.start.as_u64();
+            let region_end = region.end().as_u64();
+            if region_start >= start && region_end <= end {
+                surface.clear_mapping();
+            }
+        }
+    }
+
     pub fn surface_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         let mut segments = Vec::new();
         if start >= end {

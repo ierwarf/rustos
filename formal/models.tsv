@@ -97,7 +97,8 @@ persistent-mutation-admission/PersistentMutationAdmission	safety	intentional-ter
 post-init-leases/PostInitLeases	safety	intentional-terminal	service lease may terminate	120	900	exhaustive	no	no	no
 post-init-bootstrap-barrier/PostInitBootstrapBarrier	safety	check	consumer success failure and fail-closed early admission stutter while exact endpoint ownership remains checked	30	120	exhaustive	no	no	no
 service-mutation-recovery/ServiceMutationRecovery	safety	check	explicit terminal stutter preserves deadlock checking	120	900	exhaustive	no	no	no
-vfs-open-description-recovery/VfsOpenDescriptionRecovery	safety	intentional-terminal	bounded open-description sequence may terminate	120	900	exhaustive	no	no	no
+vfs-delegated-description/VfsDelegatedDescription	safety	check	denial or lost-reply stutter remains enabled	60	120	exhaustive	no	no	no
+vfs-open-description-recovery/VfsOpenDescriptionRecovery	temporal	intentional-terminal	bounded open-description sequence may terminate	120	900	exhaustive	no	no	no
 post-init-supervisor-recovery/PostInitSupervisorRecovery	temporal	intentional-terminal	recovery outcome may terminate	120	900	exhaustive	no	no	no
 proc-broker-session/ProcBrokerSession	safety	intentional-terminal	prepare session outcome is terminal	120	900	exhaustive	no	no	no
 process-address-space-lifetime/ProcessAddressSpaceLifetime	temporal	intentional-terminal	process state may exit and reclaim	30	120	exhaustive	no	no	no

@@ -244,7 +244,7 @@ fn affinity_error_to_linux_errno(error: multitask::AffinityError) -> i64 {
 const _: () =
     assert!(CPU_TOPOLOGY_MAX_LOGICAL_CPUS >= kernel_hal::api::cpu::MAX_SUPPORTED_CPUS as u64);
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn stamp_affinity_topology(
     request: &mut LinuxSyscallOffloadRequest,
     online_mask: u64,
@@ -455,34 +455,6 @@ pub(super) fn call_syscalld_file_map(
             other => return other,
         }
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn call_syscalld_fast_id(op: u16) -> Result<LinuxSyscallOffloadFastResponse, i64> {
-    if !matches!(
-        op,
-        SYSCALL_OFFLOAD_OP_LINUX_GETUID
-            | SYSCALL_OFFLOAD_OP_LINUX_GETGID
-            | SYSCALL_OFFLOAD_OP_LINUX_GETEUID
-            | SYSCALL_OFFLOAD_OP_LINUX_GETEGID
-    ) {
-        return Err(LINUX_EINVAL);
-    }
-    let full = new_syscalld_request(op);
-    let request = LinuxSyscallOffloadFastRequest {
-        version: full.version,
-        op,
-        reserved0: 0,
-        pid: full.pid,
-        tid: full.tid,
-        uid: full.uid,
-        gid: full.gid,
-        euid: full.euid,
-        egid: full.egid,
-    };
-    let response = call_syscalld_fast_rpc(op, &request)?;
-    exact_payload(&response.payload, response.payload_len, size_of::<u32>())?;
-    Ok(response)
 }
 
 pub(super) fn syscall_linux_syscalld_setid(op: u16, id: u64) -> u64 {
@@ -1051,23 +1023,6 @@ pub(super) fn call_syscalld_empty(request: &LinuxSyscallOffloadRequest) -> Linux
     ensure_empty_syscalld_response(&response)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn call_syscalld_payload(
-    request: &LinuxSyscallOffloadRequest,
-    expected_len: usize,
-) -> LinuxResult<alloc::vec::Vec<u8>> {
-    let response = call_syscalld(request)?;
-    ensure_syscalld_payload(&response, expected_len)?;
-    Ok(response.payload[..expected_len].to_vec())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn call_syscalld_value<T: Copy>(request: &LinuxSyscallOffloadRequest) -> LinuxResult<T> {
-    let response = call_syscalld(request)?;
-    ensure_syscalld_status(&response)?;
-    decode_exact_payload::<T>(&response.payload, response.payload_len)
-}
-
 fn validate_syscalld_response_envelope(
     request_op: u16,
     response: &LinuxSyscallOffloadResponse,
@@ -1095,14 +1050,6 @@ pub(super) fn ensure_empty_syscalld_response(
 ) -> Result<(), i64> {
     ensure_syscalld_status(response)?;
     exact_payload(&response.payload, response.payload_len, 0).map(|_| ())
-}
-
-pub(super) fn ensure_syscalld_payload(
-    response: &LinuxSyscallOffloadResponse,
-    expected_len: usize,
-) -> Result<(), i64> {
-    ensure_syscalld_status(response)?;
-    exact_payload(&response.payload, response.payload_len, expected_len).map(|_| ())
 }
 
 pub(super) fn ensure_syscalld_status(response: &LinuxSyscallOffloadResponse) -> Result<(), i64> {

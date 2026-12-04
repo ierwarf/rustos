@@ -98,23 +98,15 @@ struct PipePage {
 }
 
 impl PipePage {
-    fn new(group: Option<usize>) -> Result<Self, PipeError> {
-        if group.is_some_and(|group| !charge::try_charge(group, 1)) {
-            return Err(PipeError::NoMemory);
-        }
+    fn new_uncharged() -> Result<Self, PipeError> {
         let mut data = Vec::new();
-        if data.try_reserve_exact(PIPE_PAGE_SIZE).is_err() {
-            if let Some(group) = group {
-                charge::uncharge(group, 1);
-            }
-            return Err(PipeError::NoMemory);
-        }
-        data.resize(PIPE_PAGE_SIZE, 0);
+        data.try_reserve_exact(PIPE_PAGE_SIZE)
+            .map_err(|_| PipeError::NoMemory)?;
         Ok(Self {
             data,
             start: 0,
             end: 0,
-            group,
+            group: None,
         })
     }
 }
@@ -127,7 +119,7 @@ impl Drop for PipePage {
     }
 }
 
-/// Pages released under the guard, dropped (refunded and freed) after it.
+/// Bounded stack container of `PipePage`s for batched staging and deferred reclaim.
 struct Graveyard {
     pages: [Option<PipePage>; MAX_PAGES],
     len: usize,
@@ -144,6 +136,61 @@ impl Graveyard {
     fn bury(&mut self, page: PipePage) {
         self.pages[self.len] = Some(page);
         self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<PipePage> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        self.pages[self.len].take()
+    }
+
+    fn reserve_pages(&mut self, group: Option<usize>, count: usize) -> Result<(), PipeError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if let Some(group) = group
+            && !charge::try_charge(group, count as u64)
+        {
+            return Err(PipeError::NoMemory);
+        }
+        for allocated in 0..count {
+            match PipePage::new_uncharged() {
+                Ok(mut page) => {
+                    page.group = group;
+                    self.bury(page);
+                }
+                Err(err) => {
+                    if let Some(group) = group {
+                        charge::uncharge(group, (count - allocated) as u64);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Graveyard {
+    fn drop(&mut self) {
+        let mut count = 0usize;
+        let mut group = None;
+        for slot in &mut self.pages[..self.len] {
+            if let Some(mut page) = slot.take() {
+                if let Some(page_group) = page.group.take() {
+                    debug_assert!(group.is_none() || group == Some(page_group));
+                    group = Some(page_group);
+                    count += 1;
+                }
+            }
+        }
+        if let Some(group) = group
+            && count > 0
+        {
+            charge::uncharge(group, count as u64);
+        }
     }
 }
 
@@ -175,8 +222,8 @@ impl PipeState {
     }
 
     /// Appends `src`, taking any needed pages from `staged`.
-    fn append(&mut self, src: &[u8], staged: &mut Vec<PipePage>) {
-        debug_assert!(staged.len() >= self.pages_needed(src.len()));
+    fn append(&mut self, src: &[u8], staged: &mut Graveyard) {
+        debug_assert!(staged.len >= self.pages_needed(src.len()));
         let mut copied = 0;
         while copied < src.len() {
             if self.tail_room() == 0 {
@@ -186,7 +233,8 @@ impl PipeState {
             }
             let page = self.pages.back_mut().expect("tail page exists");
             let take = (src.len() - copied).min(PIPE_PAGE_SIZE - page.end);
-            page.data[page.end..page.end + take].copy_from_slice(&src[copied..copied + take]);
+            debug_assert_eq!(page.data.len(), page.end);
+            page.data.extend_from_slice(&src[copied..copied + take]);
             page.end += take;
             copied += take;
         }
@@ -214,15 +262,23 @@ impl PipeState {
     }
 
     /// Copies up to `dest.len()` buffered bytes without consuming them.
-    fn peek(&self, dest: &mut [u8]) -> usize {
+    fn peek_uninit(&self, dest: &mut [core::mem::MaybeUninit<u8>]) -> usize {
         let mut copied = 0;
         for page in &self.pages {
             if copied == dest.len() {
                 break;
             }
             let take = (page.end - page.start).min(dest.len() - copied);
-            dest[copied..copied + take]
-                .copy_from_slice(&page.data[page.start..page.start + take]);
+            // SAFETY: `page.data[page.start..page.start + take]` is initialized,
+            // `dest[copied..copied + take]` is in bounds (`MaybeUninit<u8>` has
+            // identical layout to `u8`), and the regions are non-overlapping.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    page.data[page.start..page.start + take].as_ptr(),
+                    dest[copied..copied + take].as_mut_ptr().cast::<u8>(),
+                    take,
+                );
+            }
             copied += take;
         }
         copied
@@ -274,7 +330,7 @@ impl PipeShared {
     /// zero-length writes, which Linux completes without touching the pipe).
     pub fn try_write(&self, src: &[u8]) -> Result<PipeProgress, PipeError> {
         debug_assert!(!src.is_empty());
-        let mut staged: Vec<PipePage> = Vec::new();
+        let mut staged = Graveyard::new();
         loop {
             let mut state = self.state.lock();
             if !state.reader_open {
@@ -297,7 +353,7 @@ impl PipeShared {
                 src.len().min(free)
             };
             let need = state.pages_needed(want);
-            if need <= staged.len() {
+            if need <= staged.len {
                 state.append(&src[..want], &mut staged);
                 state.read_generation += 1;
                 let wake = self.wake(PipeRole::Read, state.read_generation);
@@ -310,13 +366,8 @@ impl PipeShared {
                 });
             }
             drop(state);
-            let missing = need - staged.len();
-            staged
-                .try_reserve(missing)
-                .map_err(|_| PipeError::NoMemory)?;
-            for _ in 0..missing {
-                staged.push(PipePage::new(self.charge_group)?);
-            }
+            let missing = need - staged.len;
+            staged.reserve_pages(self.charge_group, missing)?;
         }
     }
 
@@ -340,6 +391,23 @@ impl PipeShared {
     pub fn read_with<E>(
         &self,
         scratch: &mut [u8],
+        copy_out: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<PipeProgress, PipeReadError<E>> {
+        // SAFETY: `[u8]` and `[MaybeUninit<u8>]` have identical layout, and
+        // `read_with_uninit` never reads uninitialized elements.
+        let uninit = unsafe {
+            core::slice::from_raw_parts_mut(
+                scratch.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+                scratch.len(),
+            )
+        };
+        self.read_with_uninit(uninit, copy_out)
+    }
+
+    /// Copy-then-commit read into uninitialized scratch space.
+    pub fn read_with_uninit<E>(
+        &self,
+        scratch: &mut [core::mem::MaybeUninit<u8>],
         mut copy_out: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<PipeProgress, PipeReadError<E>> {
         if scratch.is_empty() {
@@ -356,9 +424,13 @@ impl PipeShared {
                         generation: state.read_generation,
                     }));
                 }
-                (state.peek(scratch), state.read_total)
+                (state.peek_uninit(scratch), state.read_total)
             };
-            copy_out(&scratch[..peeked]).map_err(PipeReadError::CopyOut)?;
+            // SAFETY: `peek_uninit` initialized `scratch[..peeked]`.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), peeked)
+            };
+            copy_out(bytes).map_err(PipeReadError::CopyOut)?;
             let mut grave = Graveyard::new();
             let mut state = self.state.lock();
             if state.read_total != epoch {

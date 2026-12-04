@@ -225,6 +225,7 @@ pub fn syscall_linux_vfs_openat_str(
     flags: u64,
     mode: u64,
 ) -> Result<u64, i64> {
+    let timing = vfs_outer_timing_start();
     if path.contains("startup-programs") || path.contains("runtime-env") {
         crate::debug::info!(
             compat,
@@ -258,7 +259,23 @@ pub fn syscall_linux_vfs_openat_str(
     if let Some(result) = proc_identity::complete_open(response.aux, flags) {
         return result;
     }
-    install_remote_vfs_response(response, request.arg3, flags, true, epoch)
+    let result = install_remote_vfs_response(response, request.arg3, flags, true, epoch);
+    vfs_outer_timing_finish(VFS_IPC_OP_OPENAT, request.arg3, timing);
+    result
+}
+
+#[inline]
+fn vfs_outer_timing_start() -> Option<u64> {
+    option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some().then(crate::arch::rtc::monotonic_nanos)
+}
+
+fn vfs_outer_timing_finish(op: u16, id: u64, begin: Option<u64>) {
+    if let Some(begin) = begin.filter(|_| rustos_user_abi::syscall::vfs_sample_control_description(id)) {
+        let end = crate::arch::rtc::monotonic_nanos();
+        crate::debug::write_debugcon_only_line(alloc::format!(
+            "vfs-turn stage=kernel-outer op={op} id={id:016x} begin={begin} end={end}"
+        ).as_bytes());
+    }
 }
 
 fn install_remote_vfs_response(
@@ -389,6 +406,7 @@ pub(super) fn reopen_remote_vfs(fd: u64, remote_id: u64, flags: u64) -> Result<u
 
 pub fn syscall_linux_vfs_close(fd: u64) -> u64 {
     linux_unit_result((|| {
+        let timing = vfs_outer_timing_start();
         let (closed_handle, release_now) =
             multitask::with_current_user_process_state_mut(|_, _, process_state| {
                 process_state.close_handle_respecting_fork_pin(fd)
@@ -411,6 +429,7 @@ pub fn syscall_linux_vfs_close(fd: u64) -> u64 {
                 request.remote_id = id;
                 let result = call_vfs_ipc_request(&request).and_then(|r| ensure_vfs_status(&r));
                 purge_kernel_epoll_object(WAITSET_PROVIDER_VFSD, id);
+                vfs_outer_timing_finish(VFS_IPC_OP_CLOSE, id, timing);
                 return result;
             }
             return Ok(());

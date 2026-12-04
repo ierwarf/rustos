@@ -6,6 +6,154 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Delegated VFS description custody (2026-12-05)
+
+- Normal remote OPENAT and final CLOSE now use a rootd-delegated VFS custody
+  syscall, not foreground rootd IPC. Charge + full record, and tombstone +
+  exact refund, commit under the process table; compat clears terminal
+  receipts only after confirming CLOSE. vfsd scans live records on restart
+  but retains the previous fail-closed storage binding semantics. Inotify
+  and pinned-object reopen remain on the legacy path. Short OPEN/CLOSE
+  requests also fit the inline IPC frame. See
+  [owner contract](abi/vfs-cursor-checkpoint.md#delegated-description-custody).
+- vfsd now reuses `DrainCursor` to skip empty lifecycle drains under the
+  existing sequence/short-batch contract, and reads reply fields from the
+  installed handle instead of cloning it. Signed controls: enable all three
+  `RUSTOS_VFS_LEGACY_CHECKPOINT=1`, `RUSTOS_VFS_PADDED_OPEN_CLOSE=1`, and
+  `RUSTOS_VFS_POLL_LIFECYCLE=1` to reproduce the final comparison.
+- [Final signed 1-vCPU B3/A3/B4/A4](../../build/bench-vfs-delegated/results-notify.md)
+  used the same source, staged `ipcbench` ELF, remote executable fixture and
+  2,000 samples per probe. Raw OPEN p50 **42.810–44.724 → 7.163–7.424 µs**,
+  p99 **106.860–136.906 → 40.346–60.474 µs**. Final CLOSE p50
+  **35.787–38.803 → 4.348–4.478 µs**, p99 **115.997–124.653 → 4.719–6.152 µs**.
+  Adjacent-pair p50 speedups ~6.0× OPEN, 8.0–8.9× CLOSE: CLOSE met the absolute
+  6 µs goal, OPEN did not, and neither reached 10× against this control.
+  [Separate first-candidate profile](../../build/bench-vfs-delegated/profile-phases.txt)
+  joined 119 exact OPENs without a rootd span; dispatch-to-reply was 2.625 µs
+  p50 and return to compat 1.493 µs p50. Diagnose the remaining provider and
+  caller handoff before changing more policy or framing.
+- Workspace check, scoped native tests, 1,594 source witnesses registered
+  (static conformance passed), and `VfsDelegatedDescription` TLC (303,030
+  distinct states) passed. The final signed 2-vCPU Chrome probe passed with
+  50% host CPU pressure (compatibility, not loaded latency evidence). No
+  real vfsd crash/reply-loss injection was performed. The pre-existing `/dev`
+  policy-boundary guard still stops `formal/selftest.sh`; no PR seal.
+
+## Correlated VFS control timing and ACK batching (2026-12-05)
+
+- The 10× target for the existing remote `abi_open` / final `abi_close`
+  workload is roughly 6 µs p50, without repackaging its executable into the
+  local immutable catalog or relaxing final-close semantics. The old mixed
+  medians did not identify each call's missing time. `RUSTOS_VFS_CONTROL_PROFILE=1`
+  now joins exact description IDs across compat, vfsd and rootd on the guest's
+  monotonic clock. `tools/bench/vfs-turns.py` rejects incomplete/ambiguous turns
+  and runs without the timing profile remain the latency acceptance evidence.
+- [Correlated control](../../build/bench-vfs-10x/phase-A.txt), 123 OPEN / 121
+  CLOSE complete turns of the identified `ipcbench` process: OPEN rootd work
+  before reply 10.68 µs p50, vfsd before its root call 8.04 µs. CLOSE visibility
+  ACK 45.16 µs p50 at the 256-entry high-water mark (20 turns), 2.66 µs below
+  it (101 turns). These are diagnostics under sampling; transport intervals
+  include delivery, ingress and handoff, not exclusively scheduler time.
+- Added a bounded batch of confirmed final-CLOSE visibility ACKs, not a
+  deferred CLOSE. The kernel retains the exact FIFO receipts until it has
+  validated the returned mask, vfsd matches each operation ID to its own
+  tombstone, and rootd journals each accepted proof before acknowledging that
+  bit. Policy, quotas, retry rights and source ordering are unchanged. In the
+  [16-receipt ABAB](../../build/bench-vfs-10x/results-abab.md), CLOSE p50 fell
+  61.79–63.32 → 33.24–34.61 µs but p99 grew 135.70–224.37 →
+  430.42–542.95 µs. All 124 joined CLOSE turns in the batched profile were
+  below the high-water mark. The retained configuration batches at backlog ≥8
+  with at most four receipts per turn. [Final same-source/ELF cohort](../../build/bench-vfs-10x/results-final.md):
+  scalar A3 → candidate C1/C2, OPEN p50 55.75 → 44.08–44.09 µs, p99
+  153.39 → 133.14–163.21 µs; CLOSE p50 61.10 → 38.84–40.16 µs, p99
+  140.22 → 119.73–143.88 µs. No tail outliers removed; no complete latency
+  target or 10× claim. `RUSTOS_VFS_CLOSE_ACK_SCALAR=1` remains the control.
+  Workspace check, kernel-compat/vfsd/rootd/user-ABI native tests, registry
+  and static source conformance (1592 witnesses, 161 models) passed. The final
+  signed 2-vCPU Chrome compatibility smoke passed under 50% host CPU pressure;
+  the timing comparisons are the unloaded 1-vCPU cohort, not a loaded claim.
+- The measured OPEN bottleneck is structural: even before caller handoff,
+  rootd's measured work alone exceeds the 10× target. To continue toward it,
+  design a positive, revocable provider grant for bounded exact-Job credits
+  and provider-side durable publication/replay. Removing the nested root
+  interval on each joined batched-profile invocation still leaves 25.76 µs
+  OPEN p50; for CLOSE, excluding both nested root and visibility ACK leaves
+  17.91 µs. These are observed residuals (diagnostic overhead included), not a
+  prediction of speed after deleting the work. The remaining vfsd/app turn
+  needs its own optimization. Do not gain speed by granting credits without quota custody,
+  dropping recovery under a lost reply, changing the benchmark path, or using
+  profile samples as production latency evidence.
+
+## Remote syscall follow-up (2026-12-04)
+
+- Resumed the local performance batch and then targeted the largest measured
+  gaps: remote VFS open/final close and metadata. A scoped `GET_PROCESS`
+  JobPolicy query now takes the sender's exact binding and ceiling in one
+  kernel call with existing descriptor rights. Rootd uses one fresh snapshot
+  and requires both grants/bits before a fused billing/checkpoint turn; quota,
+  journal append ordering, ACK custody, and restart behavior are unchanged.
+  Compat opts in to exact-size remote stat/access/readlink/lock replies; old
+  requesters still receive the padded frame.
+- Restored the required futex WAKE lock even on an empty table: another mm can
+  be inside WAIT's compare/insert critical section with no advertised waiter.
+  Supersedes the `FUTEX_TOTAL_WAITERS` optimization below. Connected AF_UNIX
+  moves owned payloads safely and bounds recycled scratch to 256 bytes; larger
+  payloads do not outlive their queue charge. Neither change moves policy.
+- [Two before/two after signed 1-vCPU runs](../../build/bench-syscall-resume/results.md)
+  with identical `ipcbench` ELF: p50 `fstat` 6.16–6.25 → 4.72–4.76 µs,
+  `stat` 6.81–7.07 → 5.30 µs, `flock` 7.77–7.84 → 6.26–6.35 µs,
+  final `close` 65.37–65.87 → 58.85–59.60 µs; `open` 54.03–59.98 →
+  58.68–59.54 µs (overlap; no caller-visible win). RustOS CPUID p50
+  0.932 → 0.922 µs; historical same-ELF Linux/CH CPUID 0.812 µs, so
+  Linux values are raw reference only. Mixed-control profiling saw the
+  `vfsd → rootd` open span p50 21.01 → 16.31 µs and close span
+  14.98 → 10.61 µs. These are different cohorts, not subtractions from
+  isolated syscall timings.
+- The signed `core_abi`, `core_chrome`, `core_lifecycle`, `core_memory`,
+  `core_data` (retry), 8-vCPU `core_scheduler`, opt-in JobPolicy, Chrome and
+  8-vCPU local-fd proofs completed. Do not interpret collection as tail-target
+  acceptance. The first `core_data` produced all samples but failed independent
+  boot acceptance: the Linux DVM serial stream interleaved its block-ready
+  line into the GPU-ready record (`dvm-gpu-ready=false`). The QMP/HMP-based
+  failure snapshot was partial because Cloud Hypervisor has no QMP monitor
+  socket here. Keep the archived failed run; a separate DVM/harness fix needs
+  an uninterleavable readiness record and backend-aware diagnostics, not a
+  relaxed parser or acceptance on the benchmark end marker alone.
+- Workspace check, native tests, formal registry and static source witnesses
+  passed; four targeted TLC models passed (JobPolicy, futex, pager VMA
+  publication and VFS recovery). The post-benchmark cleanup registers VFS
+  recovery's already-configured temporal properties without dropping them
+  and removes unused pre-direct-MM/syscalld helpers. Workspace check, compat
+  tests (617), static source witnesses (1592), VFS TLC and the signed 1-vCPU
+  Chrome compatibility probe passed again on that cleanup.
+  `formal/selftest.sh` still fails at the independent Ring-0 policy guard:
+  unchanged `kernel_vfs/mod.rs` (HEAD `88939ae3`) classifies `/dev` and
+  `/dev/shm` by pathname. The guard was not weakened. Resolving it requires a
+  separate namespace-ownership change (provider-issued grants, not scattered
+  literal exceptions); no PR seal is claimed.
+- Outstanding performance: caller-visible cold OPEN, final-close replay
+  compaction, `fork`/`exec`/thread lifecycle and futex/pipe/socket handoff
+  tails. The 8-vCPU `wake_to_run_futex` p50 was 17.14 µs and p99 96.31 µs;
+  do not trade compare-and-register correctness for the previous 15.86 µs
+  p50. A rootd IPC reduction beyond this batch needs replay-safe bounded
+  credits and record publication, not bypassing the quota/journal.
+- MM concurrency audit item left outside this batch: `madvise_discard_range`
+  derives anonymous-private slices from a pager VMA snapshot, releases the
+  VMA guard, then acquires the process-state lock to discard PTEs. This gap
+  already existed in the pre-optimization `current_spans()` path. A racing
+  fixed replacement needs a regression and a generation-bound snapshot/effect
+  transaction across both direct and broker edits; the single-thread memory
+  suite does not exercise it.
+
+## Non-IPC Ring-0 Syscall & Wait/Pipe/MM Optimizations (2026-12-04)
+
+- **MM & madvise:** Added `RetainedCurrentUserProcessState::{with_process_state_mut, try_with_process_state_mut, live_identity_generations, visit_pager_vma_regions_in_range}` (`kernel/ps/src/multitask/mod.rs`), zero-alloc `pager_vma::visit_regions_in_range` (`pager_vma.rs`), and `HandleTable::clear_covered_surface_mappings` (`user/handles/table.rs`). Collapsed lock acquisitions and stack-allocated spans/pieces (`InlineList`) in `madvise_discard_range` (`mm_query_ops.rs`) and `MmOpGuard` (`mm_direct_ops.rs`), used zero-alloc surface clearing in `broker_unmap` (`mm_broker_ops.rs`), and added a single-PT fast walk for non-writable `protect_user_pages_at` (`kernel/mm/src/memory/address_space.rs`).
+- **Pipe, AF_UNIX, futex/waitset, & local VFS seek:** Eliminated heap `Vec<PipePage>` staging, 4 KiB page zero-fills, and per-page charge/uncharge calls in `PipeShared`/`PipePage`/`Graveyard` (`kernel/ps/src/user/pipe.rs`) and 64 KiB bounce zero-fills in `pipe_read`/`pipe_write` (`local_fd.rs`). Added `UnixSocketHandle::try_send_owned` + `try_recv_into` / `spare_buf` reuse (`unix_socket.rs`, `local_unix.rs`), `FUTEX_TOTAL_WAITERS` / `FUTEX_TASK_BUCKET_COUNTS` & `TASK_WAITER_COUNTS` empty-table lock skips (`futex_thread.rs`, `waitset_broker_ops.rs`), lazy `rtc::ticks()` in `acquire_vfs_cursor_gate` (`ipc_helpers.rs`), and dropped redundant `RemoteVfsRefGuard` on pure in-memory `RemoteVfs` `SEEK_SET`/`SEEK_CUR` (`vfs_meta.rs`).
+- **Measured 1-vCPU KVM improvements (pre-opt -> post-final-edit, same `~921-931 ns` `vmexit_cpuid` anchor, vs Linux KVM p50):**
+  `abi_madvise` `2,113 -> 791 ns` (Linux `771 ns`), `mmap_reserve_only` `1,132 -> 881 ns` (Linux `861 ns`), `munmap_resident_page` `1,412 -> 1,332 ns` (Linux `1,322 ns`), `mprotect_readonly` `1,452 -> 1,242 ns` (Linux `661 ns`), `seek_set_zero` `400 -> 330 ns` (Linux `270 ns`), `abi_lseek` `400 -> 350 ns` (Linux `250 ns`), `pipe_latency_1b` `7,253 -> 7,063 ns` (Linux `3,506 ns`), `socket_latency_1b` `7,063 -> 6,712 ns` (Linux `3,696 ns`), `pipe_transfer_64k` `41,448 -> 39,954 ns` (Linux `21,360 ns`), `socket_buffered_read_4k` `450 -> 420 ns` (Linux `641 ns`); 8-vCPU `wake_to_run_futex` `21,179 -> 15,859 ns`.
+- **Verification on final code:** `cargo xtask check`, `cargo xtask formal-contracts check`, `bash formal/run-source-conformance.sh --static-only` (`1589` checks, `161` models), host unit tests (`kernel-compat` 617, `kernel-io-manager` 90, `kernel-mm` 216, `kernel-ps` 1309, `syscalld` 73, `vfsd` 286, `procd` 30, `rootd` 203), signed KVM smoke (`--chrome-compat-probe`, `--local-fd-probe`, `--storage-dvm-only`, `--gui-dvm-surfaces --rustos-vcpus 2`), and isolated `ipcbench` suites (`core_data`, `core_memory`, `core_abi`, `core_socket_buffered`, `core_seek`, `core_scheduler` 1&8 vCPU, `core_lifecycle`, `core_chrome`, `core_syscalls`) all passed.
+- **Remaining non-IPC gaps & unverified gates:** `wake_to_run_futex` (`4,578 ns` vs Linux `2,685 ns`), `pipe_latency_1b`/`socket_latency_1b`, `pipe_transfer_1m` (`672 us` vs `332 us`), `socket_transfer_1m` (`582 us` vs `299 us`), and `thread_clone_exit_join` (`51.6 us` vs `15.6 us`) remain constrained by generic `dispatcher::dispatch` / `ReturnArchitecture` formal source contracts (vs `ipc_lane`'s `~881 ns` handoff) and `try_send`/page-allocation boundaries. `formal/verify-all.sh --profile pr` was not run (tree remains unsealed for PR gate).
+
 ## Ring-0 Compat VFS Overlay & Syscall Latency Optimization (2026-12-04)
 
 - **Architecture split preserved:** Moved non-hardware filesystem state into

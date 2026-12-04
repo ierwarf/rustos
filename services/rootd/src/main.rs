@@ -91,6 +91,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_RECLAIM_IDL, COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL,
     COMMERCIAL_MAX_ROOTD_OP_RESTART_POLICY, COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT,
+    COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN,
@@ -1325,7 +1326,6 @@ fn serve_rootd_once_with_watch(
         expanded.payload[..payload.len()].copy_from_slice(payload);
         (&expanded, true)
     };
-    let profile_start = control_profile::begin(request.header.op, compact);
     reply_commercial_max_request(
         reply_cap,
         request,
@@ -1338,7 +1338,6 @@ fn serve_rootd_once_with_watch(
             tid: sender_tid,
         },
     );
-    let profile_reply = control_profile::mark(profile_start);
     // Compact checkpoint/billing operations change no lease/update fields
     // watched by initd. Endpoint liveness can still change independently,
     // so the post-init loop reconciles it at its next bounded pass, and all
@@ -1348,7 +1347,6 @@ fn serve_rootd_once_with_watch(
     if !defer_watch {
         service_checkpoints.supervision_watch.publish(leases, post_init_leases, &service_checkpoints.updates);
     }
-    control_profile::finish(request.header.op, profile_start, profile_reply);
     checkpoint_journal::maintain(service_checkpoints);
     true
 }
@@ -1403,6 +1401,7 @@ fn reply_commercial_max_request(
     service_checkpoints: &mut ServiceCheckpointStore,
     sender: IpcSenderIdentity,
 ) {
+    let profile_start = control_profile::begin(request.header.ticket, compact);
     let mut response = CommercialMaxProtocolResponse {
         header: request.header,
         value0: reply_preamble_value0(request.header.op, leases.len()),
@@ -1450,6 +1449,7 @@ fn reply_commercial_max_request(
     if request.header.op == COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL && response.status != 0 {
         debug_line(b"rootd: readiness denied\n");
     }
+    let profile_end = profile_start.map(|_| rustos_svc_runtime::syscall::monotonic_nanos());
     let replied = if compact {
         let mut short = RootdCheckpointResponse::new(response.header);
         short.status = response.status;
@@ -1467,6 +1467,7 @@ fn reply_commercial_max_request(
             size_of::<CommercialMaxProtocolResponse>() as u64,
         )
     };
+    control_profile::finish(request.header.op, request.header.ticket, profile_start, profile_end);
     if request.header.op == COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL && replied < 0 {
         debug_line(b"rootd: readiness reply failed\n");
     }
@@ -1502,6 +1503,7 @@ fn validate_commercial_max_request(
             | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE
             | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH
             | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT
+            | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH
             | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN
             | COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_CHARGE
             | COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_RELEASE
@@ -2162,18 +2164,8 @@ fn fill_commercial_max_response(
             {
                 return Err(22);
             }
-            let (service, kind) = provider_control::authorize_provider_kind(
-                sender, leases, post_init_leases,
-            )?;
-            if request.arg0 != service {
-                return Err(13);
-            }
-            authorize_service_slow_grant(
-                leases,
-                post_init_leases,
-                service,
-                sender,
-                rustos_component_model::policy_ops::SlowBrokerOperation::WriteRecoveryCheckpoint,
+            let (service, kind) = provider_control::authorize_checkpoint_provider(
+                sender, leases, post_init_leases, request.arg0,
             )?;
             provider_control::validate_control_frame(frame, sender.pid, service)?;
             let ack = provider_control::execute_authorized_frame(
@@ -2241,18 +2233,8 @@ fn fill_commercial_max_response(
                 &request.payload[provider_wire::BYTES..payload_len],
             )
             .map_err(|_| 22)?;
-            let (service, kind) = provider_control::authorize_provider_kind(
-                sender, leases, post_init_leases,
-            )?;
-            if request.arg0 != service {
-                return Err(13);
-            }
-            authorize_service_slow_grant(
-                leases,
-                post_init_leases,
-                service,
-                sender,
-                rustos_component_model::policy_ops::SlowBrokerOperation::WriteRecoveryCheckpoint,
+            let (service, kind) = provider_control::authorize_checkpoint_provider(
+                sender, leases, post_init_leases, request.arg0,
             )?;
             provider_control::validate_control_frame(frame, sender.pid, service)?;
             let commit = match service_checkpoints.mutate_batch(service, &[record], |record| {
@@ -2323,6 +2305,35 @@ fn fill_commercial_max_response(
             })?;
             response.value0 = proof.revision;
             response.value1 = u64::from(already_compacted);
+            Ok(())
+        }
+        COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH => {
+            authorize_service_slow_grant(
+                leases, post_init_leases, request.arg0, sender,
+                rustos_component_model::policy_ops::SlowBrokerOperation::CompactRecoveryCheckpoint,
+            )?;
+            let len = request.payload_len as usize;
+            if request.path_len != 0 || len == 0 || len > request.payload.len()
+                || request.arg1 != 0 || request.arg2 != 0 || request.arg3 != 0
+            {
+                return Err(22);
+            }
+            // Decode the entire batch before touching any proof. Each bit
+            // represents an independent exact journaled compaction; an invalid
+            // or stale proof cannot authorize another proof's slot.
+            let proofs = rustos_svc_runtime::checkpoint_idl::decode_framed(&request.payload[..len])
+                .map_err(|_| 22)?;
+            if proofs.is_empty() || proofs.len() > rustos_user_abi::syscall::VFS_CLOSE_ACK_BATCH_MAX {
+                return Err(22);
+            }
+            let service = request.arg0;
+            response.value0 = service_checkpoints.compact_batch(service, &proofs, |proof| {
+                checkpoint_journal::append(
+                    service,
+                    rustos_user_abi::syscall::CHECKPOINT_JOURNAL_RECORD_COMPACT,
+                    proof,
+                ).map(|_| ())
+            });
             Ok(())
         }
         COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN => {
@@ -3461,11 +3472,20 @@ fn authorize_sender_slow_grant(
     sender: IpcSenderIdentity,
     operation: rustos_component_model::policy_ops::SlowBrokerOperation,
 ) -> Result<u64, i32> {
+    authorize_sender_slow_grants(leases, post_init, sender, &[operation])
+}
+
+fn authorize_sender_slow_grants(
+    leases: &[Lease],
+    post_init: &[PostInitLease],
+    sender: IpcSenderIdentity,
+    operations: &[rustos_component_model::policy_ops::SlowBrokerOperation],
+) -> Result<u64, i32> {
     let service = current_service_id_for_sender(leases, post_init, sender)?;
-    if !service_policy::permits(service, operation) {
+    if operations.iter().any(|&op| !service_policy::permits(service, op)) {
         return Err(13);
     }
-    policy_cutover::authorize_job_slow_op(sender.pid, operation)?;
+    policy_cutover::authorize_job_slow_ops(sender.pid, operations)?;
     Ok(service)
 }
 

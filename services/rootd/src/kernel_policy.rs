@@ -17,7 +17,21 @@ use rustos_user_abi::syscall::{
     SYS_RUSTOS_SERVICE_POLICY,
 };
 
-use super::component_policy;
+use super::{component_policy, service_policy};
+use rustos_component_model::policy_ops::SlowBrokerOperation as Op;
+use rustos_user_abi::syscall::{
+    IPC_SERVICE_VFSD, ServiceCapability, VFS_DESCRIPTION_POLICY_READ,
+    VFS_DESCRIPTION_POLICY_SESSION, VFS_DESCRIPTION_POLICY_WRITE,
+};
+
+const _: () = assert!(VFS_DESCRIPTION_POLICY_READ == Op::ReadRecoveryCheckpoint as u16
+    && VFS_DESCRIPTION_POLICY_WRITE == Op::WriteRecoveryCheckpoint as u16
+    && VFS_DESCRIPTION_POLICY_SESSION == Op::ChargeClientSession as u16);
+
+fn grant_description_custody(service: u64) -> bool {
+    service == IPC_SERVICE_VFSD && [Op::ReadRecoveryCheckpoint, Op::WriteRecoveryCheckpoint,
+        Op::ChargeClientSession].iter().all(|&op| service_policy::permits(service, op))
+}
 
 /// The policy generation the kernel holds; zero until `install` succeeds.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +70,10 @@ pub(super) fn build_policy(generation: u64) -> Result<RustosServicePolicyArgs, i
             ..Default::default()
         };
         list.capabilities[0] = capability as u8;
+        if grant_description_custody(service) {
+            list.capabilities[1] = ServiceCapability::VfsDescriptionCustody as u8;
+            list.count += 1;
+        }
         args.capabilities[lists] = list;
         lists += 1;
     }
@@ -130,7 +148,11 @@ mod tests {
         assert_eq!(usize::from(args.route_count), expected);
         assert!(expected > 0);
         for entry in &args.capabilities[..usize::from(args.capability_count)] {
-            assert_eq!(entry.count, 1, "a role is exactly one capability");
+            let vfsd = u64::from(entry.service) == IPC_SERVICE_VFSD;
+            assert_eq!(entry.count, if vfsd { 2 } else { 1 });
+            if vfsd {
+                assert_eq!(entry.capabilities[1], ServiceCapability::VfsDescriptionCustody as u8);
+            }
             let typed = rustos_user_abi::syscall::ServiceCapability::from_id(entry.capabilities[0]);
             assert_eq!(
                 typed,
