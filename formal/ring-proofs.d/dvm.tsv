@@ -10,3 +10,4 @@ proof	dvm-block-waiter-custody	loom+shuttle	dvm_waiters	dvm_block_concurrent_wai
 mirror	dvm_waiters	kernel/io-manager/src/io/dvm_block.rs	IRQ_PENDING.store(true, Ordering::Release);
 mirror	dvm_waiters	kernel/io-manager/src/io/dvm_block.rs	WAITERS.wake_all(crate::multitask::wake_task)
 mirror	dvm_waiters	kernel/compat/src/user/syscall/linux/block_broker_ops.rs	if !block_api::arm_dvm_waiter(task_id) {
+proof	dvm-block-waiter-zero-refusal	loom+shuttle	dvm_waiters	dvm_block_invalid_zero_cannot_disarm_a_live_waiter	Zero is the vacant sentinel and never a successful disarm even during an IRQ wake sweep

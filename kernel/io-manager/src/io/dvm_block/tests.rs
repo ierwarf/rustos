@@ -593,6 +593,17 @@ fn retired_task_disarm_releases_block_waiter_exactly_once() {
 }
 
 #[test]
+fn block_waiter_zero_is_never_a_registered_or_removed_task() {
+    let table = WaiterTable::new();
+    assert!(!table.arm(0, |_| true));
+    assert!(!table.disarm(0));
+    assert!(table.arm(17, |_| true));
+    assert!(!table.disarm(0));
+    assert!(table.disarm(17));
+    assert!(!table.disarm(0));
+}
+
+#[test]
 fn block_waiter_chunks_grow_past_legacy_limits() {
     let table = WaiterTable::new();
     for i in 0..1500_u64 {

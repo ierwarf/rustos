@@ -102,8 +102,13 @@ impl WaiterTable {
             if chunks >= MAX_WAITER_CHUNKS {
                 return false;
             }
-            let fresh: Box<WaiterChunk> =
-                Box::new([const { AtomicU64::new(0) }; WAITER_CHUNK_LEN]);
+            let Ok(fresh): Result<Box<WaiterChunk>, _> =
+                Box::try_new([const { AtomicU64::new(0) }; WAITER_CHUNK_LEN])
+            else {
+                // A waiter allocation failure must be a bounded refusal,
+                // never an allocator abort in the device wait path.
+                return false;
+            };
             // ORDERING: Relaxed initialization inside uniquely owned chunk before publication.
             fresh[0].store(task_id, Ordering::Relaxed);
             let raw = Box::into_raw(fresh);
@@ -122,6 +127,9 @@ impl WaiterTable {
     }
 
     pub(super) fn disarm(&self, task_id: u64) -> bool {
+        if task_id == 0 {
+            return false;
+        }
         let mut removed = false;
         for idx in 0..self.chunk_count() {
             let Some(chunk) = self.chunk(idx) else {
