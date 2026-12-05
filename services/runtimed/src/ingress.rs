@@ -351,6 +351,19 @@ mod tests {
         ready: Receiver<PendingRuntimeClient>,
     }
 
+    impl Harness {
+        /// The hand-over queues the request first and notifies second, so a
+        /// receiver can hold the request before the wake is counted: wait for
+        /// the counted wake instead of sampling it right after `recv`.
+        fn wait_for_wakes(&self, count: u64) -> u64 {
+            let deadline = std::time::Instant::now() + WAIT;
+            while self.wake.notifications() < count && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            self.wake.notifications()
+        }
+    }
+
     impl Drop for Harness {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
@@ -400,7 +413,7 @@ mod tests {
             1,
             "the slot is held until the broker finishes with the request"
         );
-        assert_eq!(h.wake.notifications(), 1, "one wake per hand-over, after the queue holds it");
+        assert_eq!(h.wait_for_wakes(1), 1, "one wake per hand-over, after the queue holds it");
         drop(delivered);
         assert_eq!(h.limits.queue(RequestClass::Query).in_flight(), 0);
         assert_eq!(h.limits.accept.in_flight(), 0, "framing slot released at hand-over");
@@ -419,7 +432,7 @@ mod tests {
         stream.write_all(&bytes[bytes.len() / 2..]).expect("second half");
         let delivered = h.ready.recv_timeout(WAIT).expect("handed over once whole");
         assert_eq!(delivered.request.op, OP_NOTIFY_READY);
-        assert_eq!(h.wake.notifications(), 1);
+        assert_eq!(h.wait_for_wakes(1), 1);
     }
 
     #[test]

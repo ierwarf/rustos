@@ -15,7 +15,12 @@ Historical entries prior to 2026-11-25 live in `git log` (e.g.
   `loom-proof-kernel` paths in `formal/vfs-clean-cache-audit.md`
   (`phys-refill-audit.md` moved to `ring-proof-kernel/phys_refill_evidence.md`),
   and a runtimed test race (`volume_ready::WORD` was process-global; it is now
-  thread-local under `cfg(test)` only).
+  thread-local under `cfg(test)` only). A second runtimed race: the ingress
+  tests sampled `Wake::notifications()` right after `recv`, but hand-over queues
+  first and notifies second (the documented order), so CI runners with 1-2 CPUs
+  read 0; they now use `Harness::wait_for_wakes`. After both fixes
+  `cargo test -p runtimed --locked` passes 198 and 36 runs pinned to 1/2/4 CPUs
+  plus a `--test-threads` 2/8/32 matrix on 1 CPU show 0 failures (was ~3/8).
 - Verified: `cargo xtask check`; serial ring-proof suite 520 tests + 1 doctest;
   native tests for compat, io-manager, mm, ps, svc-runtime, syscalld,
   uiserver, vfsd, netd, initd, runtimed (5 parallel runs), `cargo host-test`;
