@@ -96,6 +96,7 @@ impl BufferData {
                 read_start,
                 read_len,
                 layout,
+                premap: None,
             })
         })();
         spec.map_or(DamagePlan::NeedsFull, DamagePlan::Read)
@@ -126,6 +127,7 @@ impl BufferData {
                 stride: self.shared.stride,
                 has_alpha: self.shared.has_alpha,
             },
+            premap: None,
         })
     }
 

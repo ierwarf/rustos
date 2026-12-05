@@ -9,7 +9,7 @@
 //! Mutter a transaction: a commit becomes visible only once its content
 //! dependency is satisfied. Nothing in this file waits on a client fd.
 
-use super::snapshot::{blit_damage, Completion};
+use super::snapshot::{blit_damage, Completion, PremapSpec, Premapped, SnapshotLayout};
 use super::snapshot_queue::{JobId, Refused};
 use super::viewport::{damage_scale, filter_upscale_damage, map_buffer_for_output, ViewportError};
 use super::*;
@@ -96,6 +96,32 @@ struct Outcome {
     dirty: bool,
     trigger_initial_configure: bool,
     release: Option<wl_buffer::WlBuffer>,
+}
+
+/// Split one commit's submit-to-applied time into its stages for the profiler.
+/// Costs nothing while profiling is off: the worker leaves `timing` empty.
+fn record_snapshot_profile(
+    full: bool,
+    bytes: usize,
+    submitted: Instant,
+    timing: super::snapshot::SnapshotTiming,
+    apply_start: Instant,
+) {
+    let (Some(run_start), Some(run_end)) = (timing.run_start, timing.run_end) else {
+        return;
+    };
+    let apply_end = Instant::now();
+    crate::profile::record_snapshot(crate::profile::SnapshotSample {
+        full,
+        bytes,
+        reads: timing.reads,
+        wait: run_start.saturating_duration_since(submitted),
+        read: timing.read,
+        convert: run_end.saturating_duration_since(run_start).saturating_sub(timing.read),
+        pickup: apply_start.saturating_duration_since(run_end),
+        apply: apply_end.saturating_duration_since(apply_start),
+        total: apply_end.saturating_duration_since(submitted),
+    });
 }
 
 fn initial_configure_due(surface: &WaylandSurfaceState, mapped: bool) -> bool {
@@ -292,7 +318,7 @@ impl WaylandState {
                     })
                 });
                 if let Some((pixels, width, height)) = retained {
-                    if !self.present_original(resource, shared, pixels, width, height, &mut outcome)
+                    if !self.present_original(resource, shared, pixels, width, height, None, &mut outcome)
                     {
                         return;
                     }
@@ -348,7 +374,8 @@ impl WaylandState {
                     &mut outcome,
                 ) {
                     Planned::Done => {}
-                    Planned::InFlight(spec) => {
+                    Planned::InFlight(mut spec) => {
+                        spec.premap = self.premap_spec(shared, &spec);
                         self.submit_commit(resource, shared, source, spec, outcome);
                         return;
                     }
@@ -358,6 +385,26 @@ impl WaylandState {
         }
         self.finish_commit(shared, outcome);
         self.start_queued_commit(resource, shared);
+    }
+
+    /// The output mapping a worker can compute for this read. The surface
+    /// already holds this commit's viewport and buffer mapping (promoted before
+    /// planning); `present_original` re-checks them, and the output scale,
+    /// against the live state before using the result.
+    fn premap_spec(
+        &self,
+        shared: &Arc<Mutex<WaylandSurfaceState>>,
+        spec: &super::snapshot::SnapshotSpec,
+    ) -> Option<PremapSpec> {
+        if !matches!(spec.layout, SnapshotLayout::Full { .. }) {
+            return None;
+        }
+        let surface = shared.lock().ok()?;
+        Some(PremapSpec {
+            mapping: surface.buffer_mapping,
+            viewport: surface.viewport,
+            output_scale: self.output_scale.max(1) as usize,
+        })
     }
 
     /// Decide how a commit's pixels are obtained. Damage that lies outside the
@@ -384,6 +431,7 @@ impl WaylandState {
                 Arc::new(vec![pixel]),
                 1,
                 1,
+                None,
                 &mut present_outcome,
             ) {
                 return Planned::Abort;
@@ -518,6 +566,9 @@ impl WaylandState {
             // Cancelled or retired while the read ran.
             return;
         };
+        let apply_start = Instant::now();
+        let submitted = flight.started;
+        let timing = completion.timing;
         let mut outcome = Outcome {
             release: flight.release,
             ..Outcome::default()
@@ -533,12 +584,14 @@ impl WaylandState {
                 super::dmabuf::note_snapshot(&flight.source, bytes);
                 // Include the UI-side application of the completed read;
                 // measuring before blit hid copy-on-write and patch costs.
-                self.record_buffer_copy(flight.started.elapsed(), bytes);
+                self.record_buffer_copy(submitted.elapsed(), bytes);
+                record_snapshot_profile(false, bytes, submitted, timing, apply_start);
             }
             Ok(SnapshotPixels::Full {
                 pixels,
                 width,
                 height,
+                premapped,
             }) => {
                 let bytes = pixels.len().saturating_mul(std::mem::size_of::<u32>());
                 if !self.present_original(
@@ -547,6 +600,7 @@ impl WaylandState {
                     Arc::new(pixels),
                     width,
                     height,
+                    premapped,
                     &mut outcome,
                 ) {
                     return;
@@ -555,7 +609,8 @@ impl WaylandState {
                     surface.current_buffer = Some(flight.source.clone());
                 }
                 super::dmabuf::note_snapshot(&flight.source, bytes);
-                self.record_buffer_copy(flight.started.elapsed(), bytes);
+                self.record_buffer_copy(submitted.elapsed(), bytes);
+                record_snapshot_profile(true, bytes, submitted, timing, apply_start);
             }
             Err(err) => {
                 // An expired or unreadable buffer is not a successful
@@ -633,7 +688,7 @@ impl WaylandState {
         // from the patched original if the new mapping cannot take a patch.
         let original = surface.original_pixels.clone();
         drop(surface);
-        if !self.present_original(resource, shared, original, width, height, outcome) {
+        if !self.present_original(resource, shared, original, width, height, None, outcome) {
             return false;
         }
         if let Ok(mut surface) = shared.lock() {
@@ -649,6 +704,7 @@ impl WaylandState {
         original: Arc<Vec<u32>>,
         width: usize,
         height: usize,
+        premapped: Option<Premapped>,
         outcome: &mut Outcome,
     ) -> bool {
         let (viewport, mapping, viewport_resource) = match shared.lock() {
@@ -660,14 +716,27 @@ impl WaylandState {
             Err(_) => return false,
         };
         let (original_width, original_height) = (width, height);
-        let (pixels, width, height) = match map_buffer_for_output(
-            &original,
-            width,
-            height,
-            mapping,
-            &viewport,
-            self.output_scale.max(1) as usize,
-        ) {
+        let output_scale = self.output_scale.max(1) as usize;
+        let live = PremapSpec { mapping, viewport, output_scale };
+        let mapped = match premapped.filter(|premapped| premapped.spec == live) {
+            Some(premapped) => Ok(premapped.output),
+            None => {
+                let map_started = crate::profile::enabled().then(Instant::now);
+                let mapped = map_buffer_for_output(
+                    &original,
+                    width,
+                    height,
+                    mapping,
+                    &viewport,
+                    output_scale,
+                );
+                if let Some(map_started) = map_started {
+                    crate::profile::record_snapshot_map(map_started.elapsed());
+                }
+                mapped
+            }
+        };
+        let (pixels, width, height) = match mapped {
             Ok(None) => (original.clone(), width, height),
             Ok(Some((pixels, width, height))) => (Arc::new(pixels), width, height),
             Err(ViewportError::BufferSize) => {

@@ -372,6 +372,7 @@ fn copy_pixels(buffer: &super::BufferData) -> Option<(Arc<Vec<u32>>, usize, usiz
             pixels,
             width,
             height,
+            ..
         } => Some((Arc::new(pixels), width, height, width)),
         super::SnapshotPixels::Damage { .. } => None,
     }

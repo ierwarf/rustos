@@ -51,6 +51,26 @@ pub(super) struct SnapshotSpec {
     pub(super) read_start: usize,
     pub(super) read_len: usize,
     pub(super) layout: SnapshotLayout,
+    /// Output mapping to compute on the worker for a full snapshot, so the UI
+    /// thread only applies the result.
+    pub(super) premap: Option<PremapSpec>,
+}
+
+/// Every input of `map_buffer_for_output` besides the pixels. The UI thread
+/// uses a premapped result only if these still equal its own at apply time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PremapSpec {
+    pub(super) mapping: BufferMapping,
+    pub(super) viewport: ViewportState,
+    pub(super) output_scale: usize,
+}
+
+/// `map_buffer_for_output` computed off the UI thread. `output` is `None` for
+/// the zero-copy identity mapping.
+#[derive(Debug)]
+pub(super) struct Premapped {
+    pub(super) spec: PremapSpec,
+    pub(super) output: Option<(Vec<u32>, usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,9 +94,46 @@ pub(super) enum SnapshotPixels {
         pixels: Vec<u32>,
         width: usize,
         height: usize,
+        premapped: Option<Premapped>,
     },
     /// `rows` is `damage.width * damage.height` pixels, row-major.
     Damage { damage: Rect, rows: Vec<u32> },
+}
+
+/// Worker-side cost of one snapshot job. Filled only while the UI profiler is
+/// enabled; otherwise every field stays at its default and no clock is read.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SnapshotTiming {
+    pub(super) run_start: Option<Instant>,
+    pub(super) run_end: Option<Instant>,
+    /// Time inside `pread` calls, and how many were issued.
+    pub(super) read: Duration,
+    pub(super) reads: u32,
+}
+
+thread_local! {
+    /// `pread` time of the job a worker thread is running; taken by `worker`.
+    static READ_STATS: std::cell::Cell<(Duration, u32)> = const { std::cell::Cell::new((Duration::ZERO, 0)) };
+}
+
+/// Run one positioned read, charging its wall time to the current job when the
+/// profiler is on.
+fn timed_read<T>(read: impl FnOnce() -> T) -> T {
+    if !crate::profile::enabled() {
+        return read();
+    }
+    let started = Instant::now();
+    let result = read();
+    let elapsed = started.elapsed();
+    READ_STATS.with(|stats| {
+        let (total, count) = stats.get();
+        stats.set((total.saturating_add(elapsed), count.saturating_add(1)));
+    });
+    result
+}
+
+fn take_read_stats() -> (Duration, u32) {
+    READ_STATS.with(|stats| stats.replace((Duration::ZERO, 0)))
 }
 
 /// Largest staging buffer a snapshot worker keeps between jobs.
@@ -123,11 +180,31 @@ impl SnapshotSpec {
         };
         let pixels = self.read_pixels(width, height, stride, has_alpha, scratch)?;
         Ok(match self.layout {
-            SnapshotLayout::Full { .. } => SnapshotPixels::Full {
-                pixels,
-                width,
-                height,
-            },
+            SnapshotLayout::Full { .. } => {
+                // A mapping error is not reported here: the UI thread maps again
+                // and posts the protocol error to the client exactly as before.
+                let premapped = self.premap.and_then(|spec| {
+                    let started = crate::profile::enabled().then(Instant::now);
+                    let mapped = super::viewport::map_buffer_for_output(
+                        &pixels,
+                        width,
+                        height,
+                        spec.mapping,
+                        &spec.viewport,
+                        spec.output_scale,
+                    );
+                    if let Some(started) = started {
+                        crate::profile::record_snapshot_map(started.elapsed());
+                    }
+                    mapped.ok().map(|output| Premapped { spec, output })
+                });
+                SnapshotPixels::Full {
+                    pixels,
+                    width,
+                    height,
+                    premapped,
+                }
+            }
             SnapshotLayout::Damage { damage, .. } => SnapshotPixels::Damage {
                 damage,
                 rows: pixels,
@@ -177,14 +254,18 @@ impl SnapshotSpec {
                     let offset = row.checked_mul(stride)
                         .and_then(|offset| self.read_start.checked_add(offset))
                         .ok_or_else(bad)?;
-                    super::shm::read_shm_snapshot_into_uninit(self.fd.as_raw_fd(), offset, dst)?;
+                    timed_read(|| {
+                        super::shm::read_shm_snapshot_into_uninit(self.fd.as_raw_fd(), offset, dst)
+                    })?;
                 }
             } else {
-                super::shm::read_shm_snapshot_into_uninit(
-                    self.fd.as_raw_fd(),
-                    self.read_start,
-                    spare_bytes,
-                )?;
+                timed_read(|| {
+                    super::shm::read_shm_snapshot_into_uninit(
+                        self.fd.as_raw_fd(),
+                        self.read_start,
+                        spare_bytes,
+                    )
+                })?;
             }
             // SAFETY: pread initialized every byte, and all u32 bit patterns
             // are valid. No partially read allocation is ever published.
@@ -197,12 +278,14 @@ impl SnapshotSpec {
                 }
             }
         } else {
-            super::shm::read_shm_snapshot_into(
-                self.fd.as_raw_fd(),
-                self.read_start,
-                self.read_len,
-                scratch,
-            )?;
+            timed_read(|| {
+                super::shm::read_shm_snapshot_into(
+                    self.fd.as_raw_fd(),
+                    self.read_start,
+                    self.read_len,
+                    scratch,
+                )
+            })?;
             let spare = &mut pixels.spare_capacity_mut()[..count];
             for (row, dst) in spare.chunks_exact_mut(width).enumerate() {
                 let start = row * stride;
@@ -257,6 +340,7 @@ pub(super) fn blit_damage(
 pub(super) struct Completion {
     pub(super) id: JobId,
     pub(super) result: io::Result<SnapshotPixels>,
+    pub(super) timing: SnapshotTiming,
 }
 
 struct Shared {
@@ -426,7 +510,15 @@ fn worker(shared: Arc<Shared>, mut run: impl FnMut(SnapshotSpec) -> io::Result<S
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
+        let run_start = crate::profile::enabled().then(Instant::now);
         let result = run(spec);
+        let timing = match run_start {
+            Some(run_start) => {
+                let (read, reads) = take_read_stats();
+                SnapshotTiming { run_start: Some(run_start), run_end: Some(Instant::now()), read, reads }
+            }
+            None => SnapshotTiming::default(),
+        };
         let mut state = shared.lock();
         state.running -= 1;
         let ServiceState { queue, releases, .. } = &mut *state;
@@ -438,7 +530,7 @@ fn worker(shared: Arc<Shared>, mut run: impl FnMut(SnapshotSpec) -> io::Result<S
         };
         let mut notify = false;
         if let Some(result) = result {
-            state.done.push(Completion { id, result });
+            state.done.push(Completion { id, result, timing });
             notify = true;
         }
         if release_ready {
@@ -609,7 +701,8 @@ mod tests {
         let id = {
             let mut state = service.shared.lock();
             let spec = SnapshotSpec { fd, read_start: 0, read_len: 4,
-                layout: SnapshotLayout::Full { width: 1, height: 1, stride: 4, has_alpha: true } };
+                layout: SnapshotLayout::Full { width: 1, height: 1, stride: 4, has_alpha: true },
+                premap: None };
             let id = state.queue.submit(client.id(), spec, 4, Duration::ZERO).unwrap();
             assert!(state.queue.next().is_some());
             id
@@ -683,6 +776,7 @@ mod tests {
                         pixels: vec![spec.read_start as u32],
                         width: 1,
                         height: 1,
+                        premapped: None,
                     })
                 })
             });
@@ -698,6 +792,7 @@ mod tests {
                 stride: 4,
                 has_alpha: true,
             },
+            premap: None,
         };
         let (stuck, good) = {
             let mut state = shared.lock();
@@ -753,6 +848,7 @@ mod tests {
                 read_start: 0,
                 read_len,
                 layout: SnapshotLayout::Full { width: 2, height: 2, stride, has_alpha },
+                premap: None,
             }
             .run()
             .unwrap()
@@ -778,6 +874,7 @@ mod tests {
             read_start: 0,
             read_len: 16,
             layout: SnapshotLayout::Full { width: 2, height: 2, stride: 8, has_alpha: true },
+            premap: None,
         };
         assert!(spec.run().is_err());
     }
@@ -815,6 +912,7 @@ mod tests {
                 stride: STRIDE,
                 has_alpha: false,
             },
+            premap: None,
         };
         let mut scratch = vec![0x5a; 32];
         let SnapshotPixels::Damage { damage, rows } =
@@ -824,6 +922,43 @@ mod tests {
         assert_eq!(rows, (0..16_u32).map(|value| value | 0xff00_0000).collect::<Vec<_>>());
         assert_eq!(scratch, vec![0x5a; 32], "sparse reads never stage full padded rows");
         assert!(spec(tempfile_with(&contents[..contents.len() - 1])).run().is_err());
+    }
+
+    #[test]
+    fn a_full_snapshot_carries_its_output_mapping_and_it_matches_the_ui_thread_result() {
+        let tight: Vec<u8> = (0..16_u8).collect();
+        let fd = Arc::new(tempfile_with(&tight));
+        let premap = PremapSpec {
+            mapping: BufferMapping { transform: 0, scale: 1 },
+            viewport: ViewportState::default(),
+            output_scale: 2,
+        };
+        let spec = || SnapshotSpec {
+            fd: Arc::clone(&fd),
+            read_start: 0,
+            read_len: 16,
+            layout: SnapshotLayout::Full { width: 2, height: 2, stride: 8, has_alpha: true },
+            premap: Some(premap),
+        };
+        let SnapshotPixels::Full { pixels, width, height, premapped } = spec().run().unwrap() else { panic!() };
+        let premapped = premapped.expect("a mappable full snapshot is premapped");
+        assert!(premapped.spec == premap);
+        let expected = super::super::viewport::map_buffer_for_output(
+            &pixels, width, height, premap.mapping, &premap.viewport, premap.output_scale,
+        )
+        .unwrap();
+        assert_eq!(premapped.output, expected, "same function, same pixels");
+        assert!(expected.is_some(), "a 1x buffer on a 2x output is resampled");
+
+        let mut unmappable = spec();
+        unmappable.premap = Some(PremapSpec { mapping: BufferMapping { transform: 9, scale: 1 }, ..premap });
+        let SnapshotPixels::Full { premapped, .. } = unmappable.run().unwrap() else { panic!() };
+        assert!(premapped.is_none(), "a mapping error is left for the UI thread to report");
+
+        let mut plain = spec();
+        plain.premap = None;
+        let SnapshotPixels::Full { premapped, .. } = plain.run().unwrap() else { panic!() };
+        assert!(premapped.is_none());
     }
 
     fn limits_big() -> Limits {

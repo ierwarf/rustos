@@ -249,6 +249,7 @@ pub(super) fn map_buffer_for_output(
         _ => unreachable!(),
     };
     columns.extend((0..dw).map(|x| horizontal.at(x).map(x_offset)));
+    let mut lines = HorizontalLines::new(dw)?;
     let mut previous = None;
     for y in 0..dh {
         let rows = vertical.at(y).map(y_offset);
@@ -256,15 +257,85 @@ pub(super) fn map_buffer_for_output(
             let start = out.len() - dw;
             out.extend_from_within(start..);
         } else {
-            out.extend(
-                columns
-                    .iter()
-                    .map(|&col| sample_bilinear(pixels, col, rows)),
-            );
+            // Same values as `sample_bilinear` per pixel: each source row is
+            // resampled horizontally once and shared by every output row that
+            // blends it, instead of once per output pixel.
+            let hi = if rows.weight == 0 { rows.lo } else { rows.hi };
+            let (lo_slot, hi_slot) = lines.rows(rows.lo, hi, pixels, &columns);
+            let (a, b) = (&lines.lines[lo_slot], &lines.lines[hi_slot]);
+            if rows.weight == 0 {
+                out.extend_from_slice(a);
+            } else {
+                out.extend(
+                    a.iter()
+                        .zip(b)
+                        .map(|(&a, &b)| interpolate(a, b, rows.weight)),
+                );
+            }
             previous = Some(rows);
         }
     }
     Ok(Some((out, dw, dh)))
+}
+
+/// Two horizontally resampled source rows, keyed by their pixel base offset.
+/// Output rows advance monotonically through the source, so the upper row of
+/// one output row is normally the lower row of the next.
+struct HorizontalLines {
+    bases: [Option<usize>; 2],
+    lines: [Vec<u32>; 2],
+}
+
+impl HorizontalLines {
+    fn new(width: usize) -> Result<Self, ViewportError> {
+        let line = || {
+            let mut line = Vec::new();
+            line.try_reserve_exact(width)
+                .map_err(|_| ViewportError::BadSize)?;
+            Ok(line)
+        };
+        Ok(Self {
+            bases: [None, None],
+            lines: [line()?, line()?],
+        })
+    }
+
+    fn fill(&mut self, slot: usize, base: usize, pixels: &[u32], columns: &[Taps]) {
+        let line = &mut self.lines[slot];
+        line.clear();
+        line.extend(columns.iter().map(|x| {
+            let a = pixels[base + x.lo];
+            if x.weight == 0 {
+                a
+            } else {
+                interpolate(a, pixels[base + x.hi], x.weight)
+            }
+        }));
+        self.bases[slot] = Some(base);
+    }
+
+    /// Slots holding the resampled rows at `lo` and `hi`, filling what is
+    /// missing without evicting the other row.
+    fn rows(&mut self, lo: usize, hi: usize, pixels: &[u32], columns: &[Taps]) -> (usize, usize) {
+        let find = |lines: &Self, base: usize| lines.bases.iter().position(|b| *b == Some(base));
+        let lo_slot = match find(self, lo) {
+            Some(slot) => slot,
+            None => {
+                let slot = find(self, hi).map_or(0, |held| 1 - held);
+                self.fill(slot, lo, pixels, columns);
+                slot
+            }
+        };
+        let hi_slot = match find(self, hi) {
+            Some(slot) => slot,
+            None => {
+                let slot = 1 - lo_slot;
+                self.fill(slot, hi, pixels, columns);
+                slot
+            }
+        };
+        (lo_slot, hi_slot)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -620,6 +691,75 @@ mod tests {
 
     fn gradient(width: usize, height: usize) -> Vec<u32> {
         (0..width * height).map(|index| index as u32).collect()
+    }
+
+    /// The per-pixel formulation the row-cached resampler replaced.
+    fn per_pixel_reference(
+        pixels: &[u32],
+        width: usize,
+        height: usize,
+        transform: u8,
+        output_scale: usize,
+    ) -> (Vec<u32>, usize, usize) {
+        let rotated = matches!(transform, 1 | 3 | 5 | 7);
+        let (tw, th) = if rotated { (height, width) } else { (width, height) };
+        let (dw, dh) = (tw * output_scale, th * output_scale);
+        let horizontal = FilterAxis::new(0.0, tw as f64, dw, tw);
+        let vertical = FilterAxis::new(0.0, th as f64, dh, th);
+        let x_offset = |x: usize| match transform {
+            0 | 6 => x,
+            1 | 7 => (height - 1 - x) * width,
+            2 | 4 => width - 1 - x,
+            _ => x * width,
+        };
+        let y_offset = |y: usize| match transform {
+            0 | 4 => y * width,
+            1 | 5 => y,
+            2 | 6 => (height - 1 - y) * width,
+            _ => width - 1 - y,
+        };
+        let mut out = Vec::new();
+        for y in 0..dh {
+            let rows = vertical.at(y).map(y_offset);
+            for x in 0..dw {
+                out.push(sample_bilinear(pixels, horizontal.at(x).map(x_offset), rows));
+            }
+        }
+        (out, dw, dh)
+    }
+
+    #[test]
+    fn row_cached_upscale_is_bit_identical_to_per_pixel_sampling() {
+        let mut seed = 0x9e37_79b9_u32;
+        for (width, height) in [(1, 1), (3, 2), (7, 5), (16, 9), (4, 11)] {
+            let pixels: Vec<u32> = (0..width * height)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed
+                })
+                .collect();
+            for transform in 0..8_u8 {
+                for output_scale in [2_usize, 3] {
+                    let mapped = map_buffer_for_output(
+                        &pixels,
+                        width,
+                        height,
+                        BufferMapping { transform: transform.into(), scale: 1 },
+                        &ViewportState::default(),
+                        output_scale,
+                    )
+                    .unwrap()
+                    .expect("1x buffer on a scaled output is resampled");
+                    let expected = per_pixel_reference(&pixels, width, height, transform, output_scale);
+                    assert_eq!(
+                        mapped, expected,
+                        "{width}x{height} transform {transform} output scale {output_scale}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

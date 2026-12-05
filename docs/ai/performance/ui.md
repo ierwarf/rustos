@@ -60,6 +60,24 @@
   its own IPC endpoint.
 - Detailed `uiserver profile: ...` and cursor/render pipeline diagnostics stay
   behind `RUSTOS_UI_PROFILE=1`.
+- With the profiler on, each second with at least one `wl_surface.commit` pixel
+  transaction adds `uiserver profile snapshots: jobs full kb preads us_avg/max
+  wait read conv pickup apply total`: submit until a worker started (`wait`),
+  time inside `pread` (`read`), other worker time (`conv`), worker done until
+  the UI thread began applying (`pickup`), UI-thread application (`apply`) and
+  submit until applied (`total`). `map_us_sum/max` is the output-mapping share
+  of full-buffer `apply`. Workers read no clock when profiling is off.
+  KVM, 800x520 1x client on the default 2x output: the first full-buffer commit
+  cost ~15 ms in `map_buffer_for_output` (per-pixel bilinear), and ~3.7 ms after
+  it resampled each source row once. A full snapshot now carries its output
+  mapping computed on the snapshot worker (`Premapped`, counted in `conv`); the
+  UI thread uses it only if the buffer mapping, viewport and output scale still
+  equal the live ones, otherwise it maps again (and reports mapping errors).
+  KVM full-buffer `apply` on the UI thread: max 17.5 ms before, 0.13 ms after;
+  the ~5 ms mapping now runs on a worker. 2 samples per run, so treat it as a
+  direction, not a distribution.
+  It is a separate short line so it fits one debugcon chunk and the summary
+  line's fields stay unchanged.
 - Profile summaries are emitted after accounting through the bounded,
   nonblocking diagnostics queue (`sys::profile_line`). Queue saturation may
   lose records and must fail the host's sample gate. Once-per-second liveness

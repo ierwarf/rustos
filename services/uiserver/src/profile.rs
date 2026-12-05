@@ -65,6 +65,62 @@ struct ProfileWindow {
     its_count: u64,
     its_micros_sum: u64,
     its_micros_max: u64,
+    snap: SnapshotWindow,
+}
+
+/// One stage of the commit pipeline: sum and maximum in microseconds.
+#[derive(Default, Clone, Copy)]
+struct Stage {
+    sum: u64,
+    max: u64,
+}
+
+impl Stage {
+    fn add(&mut self, duration: Duration) {
+        let micros = duration_micros(duration);
+        self.sum = self.sum.saturating_add(micros);
+        self.max = self.max.max(micros);
+    }
+
+    fn avg(self, jobs: u64) -> u64 {
+        self.sum.checked_div(jobs).unwrap_or(0)
+    }
+}
+
+/// `wl_surface.commit` pixel transactions finished in this window.
+#[derive(Default)]
+struct SnapshotWindow {
+    jobs: u64,
+    full_jobs: u64,
+    bytes: u64,
+    reads: u64,
+    wait: Stage,
+    read: Stage,
+    convert: Stage,
+    pickup: Stage,
+    apply: Stage,
+    total: Stage,
+    /// Output mapping inside a full-buffer `apply` (sum over full commits).
+    map: Stage,
+}
+
+/// One finished commit transaction split into its stages.
+pub(crate) struct SnapshotSample {
+    pub(crate) full: bool,
+    pub(crate) bytes: usize,
+    pub(crate) reads: u32,
+    /// Submit until a worker started the job.
+    pub(crate) wait: Duration,
+    /// Time inside `pread`.
+    pub(crate) read: Duration,
+    /// Worker time outside `pread` (allocation, alpha fix, row copy).
+    pub(crate) convert: Duration,
+    /// Worker finished until the UI thread began applying it.
+    pub(crate) pickup: Duration,
+    /// UI-thread application of the pixels.
+    pub(crate) apply: Duration,
+    /// Submit until applied.
+    pub(crate) total: Duration,
 }
 
 /// One bounded Wayland protocol turn, as measured by the compositor.
@@ -318,6 +374,56 @@ pub(crate) fn record_input_to_submit(elapsed: Duration) {
     window.its_micros_max = window.its_micros_max.max(duration_micros(elapsed));
 }
 
+/// Account one finished commit transaction. Callers skip it when profiling is
+/// off, so the stage clocks are never read in a normal run.
+pub(crate) fn record_snapshot(sample: SnapshotSample) {
+    if !enabled() {
+        return;
+    }
+    let mut window = window().lock().unwrap();
+    let snap = &mut window.snap;
+    snap.jobs = snap.jobs.saturating_add(1);
+    snap.full_jobs = snap.full_jobs.saturating_add(u64::from(sample.full));
+    snap.bytes = snap.bytes.saturating_add(u64::try_from(sample.bytes).unwrap_or(u64::MAX));
+    snap.reads = snap.reads.saturating_add(u64::from(sample.reads));
+    snap.wait.add(sample.wait);
+    snap.read.add(sample.read);
+    snap.convert.add(sample.convert);
+    snap.pickup.add(sample.pickup);
+    snap.apply.add(sample.apply);
+    snap.total.add(sample.total);
+}
+
+/// Time one full-buffer commit spent mapping its pixels to the output.
+pub(crate) fn record_snapshot_map(elapsed: Duration) {
+    if !enabled() {
+        return;
+    }
+    window().lock().unwrap().snap.map.add(elapsed);
+}
+
+/// A separate, short record so the stage split fits one debugcon chunk and the
+/// long summary line keeps its existing fields.
+fn snapshot_line(snap: &SnapshotWindow) -> Option<String> {
+    if snap.jobs == 0 {
+        return None;
+    }
+    let stage = |name: &str, stage: Stage| format!("{name}={}/{}", stage.avg(snap.jobs), stage.max);
+    Some(format!(
+        "uiserver profile snapshots: jobs={} full={} kb={} preads={} us_avg/max {} {} {} {} {} {}",
+        snap.jobs,
+        snap.full_jobs,
+        snap.bytes / 1024,
+        snap.reads,
+        stage("wait", snap.wait),
+        stage("read", snap.read),
+        stage("conv", snap.convert),
+        stage("pickup", snap.pickup),
+        stage("apply", snap.apply),
+        stage("total", snap.total),
+    ) + &format!(" map_us_sum/max={}/{}", snap.map.sum, snap.map.max))
+}
+
 pub(crate) fn record_backpressure_retry() {
     if !enabled() {
         return;
@@ -331,7 +437,7 @@ pub(crate) fn maybe_emit() {
         return;
     }
 
-    let line = {
+    let (line, snapshot_line) = {
         let mut window = window().lock().unwrap();
         let now = Instant::now();
         let started_at = window.started_at.get_or_insert(now);
@@ -402,6 +508,7 @@ pub(crate) fn maybe_emit() {
             window.its_micros_sum.checked_div(window.its_count).unwrap_or(0),
             window.its_micros_max,
         );
+        let snapshot_line = snapshot_line(&window.snap);
         let last_input_at = window.last_input_at;
         let input_counter_baseline_valid = window.input_counter_baseline_valid;
         let last_input_drops = window.last_input_drops;
@@ -418,21 +525,36 @@ pub(crate) fn maybe_emit() {
             last_input_errors,
             ..ProfileWindow::default()
         };
-        line
+        (line, snapshot_line)
     };
     // The nonblocking profile channel is deliberately used after releasing
     // the accounting lock: observability can never hold up render statistics
     // or a future profiling consumer.
     profile_line(&line);
+    if let Some(snapshot_line) = snapshot_line {
+        profile_line(&snapshot_line);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         accumulate_wayland_dispatch, record_input_arrival, record_input_counter_sample,
-        ProfileWindow, WaylandDispatchSample,
+        snapshot_line, ProfileWindow, SnapshotWindow, WaylandDispatchSample,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn snapshot_stages_report_average_and_maximum_per_job() {
+        assert!(snapshot_line(&SnapshotWindow::default()).is_none(), "no commits, no line");
+        let mut snap = SnapshotWindow { jobs: 2, full_jobs: 1, bytes: 4096, reads: 3, ..SnapshotWindow::default() };
+        snap.read.add(Duration::from_micros(100));
+        snap.read.add(Duration::from_micros(300));
+        let line = snapshot_line(&snap).expect("line");
+        assert!(line.contains("jobs=2 full=1 kb=4 preads=3"), "{line}");
+        assert!(line.contains("read=200/300"), "{line}");
+        assert!(line.contains("wait=0/0"), "{line}");
+    }
 
     #[test]
     fn input_gap_is_measured_at_queue_consumption() {
