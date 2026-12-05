@@ -20,6 +20,9 @@ pub fn offset_from_entropy(start: u64, span: u64, alignment: u64, entropy: u64) 
     {
         return None;
     }
+    // Admit the entire slot window, not just the entropy-selected address.
+    // Otherwise an overflowing window succeeds or fails depending on entropy.
+    start.checked_add(span - 1)?;
     start.checked_add((entropy & (span / alignment - 1)) * alignment)
 }
 
@@ -87,5 +90,7 @@ mod tests {
         assert_eq!(offset_from_entropy(0, 8191, 4096, 0), None);
         assert_eq!(offset_from_entropy(0, 4096, 8192, 0), None);
         assert_eq!(offset_from_entropy(u64::MAX - 4095, 8192, 4096, 1), None);
+        assert_eq!(offset_from_entropy(u64::MAX - 4095, 8192, 4096, 0), None);
+        assert_eq!(offset_from_entropy(u64::MAX - 4095, 4096, 4096, 0), Some(u64::MAX - 4095));
     }
 }

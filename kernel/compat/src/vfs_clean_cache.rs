@@ -681,6 +681,10 @@ impl Drop for PinBatchGuard {
 }
 
 pub(crate) fn set_inotify_active(active: bool) {
+    // Serialize the admission boundary with writes committing under CACHE
+    // and reads acquiring a new batch of pins. In-flight, admitted reads may
+    // finish copying their pins, but no new batch bypasses an active watch.
+    let _cache = CACHE.lock();
     INOTIFY_WATCHES_ACTIVE.store(active, Ordering::Release);
 }
 
@@ -899,6 +903,7 @@ pub(crate) fn supply_pages(
     remote_id: u64,
     mut copy_from_src: impl FnMut(usize, &mut [u8]) -> Result<(), i64>,
 ) -> Result<(), CleanCacheError> {
+    let end = offset.checked_add(data_len as u64).ok_or(CleanCacheError::Invalid)?;
     if vfsd_epoch == 0
         || volume == 0
         || object == 0
@@ -908,8 +913,8 @@ pub(crate) fn supply_pages(
         || !offset.is_multiple_of(PAGE_SIZE as u64)
         || data_len == 0
         || data_len > 512 * 1024
-        || offset.saturating_add(data_len as u64) > file_len
-        || (!data_len.is_multiple_of(PAGE_SIZE) && offset.saturating_add(data_len as u64) != file_len)
+        || end > file_len
+        || (!data_len.is_multiple_of(PAGE_SIZE) && end != file_len)
     {
         return Err(CleanCacheError::Invalid);
     }
@@ -1122,6 +1127,9 @@ pub(crate) fn try_read_range(
 
         let (batch_meta, eof_after_batch) = {
             let mut cache = CACHE.lock();
+            if inotify_active() {
+                break;
+            }
             let Some(binding) = cache.bindings.get(&remote_id).copied() else {
                 break;
             };
@@ -1557,6 +1565,26 @@ mod tests {
         cache.buckets.clear();
         cache.clock_hand = 0;
         guard
+    }
+
+    #[test]
+    fn overflowing_supply_is_rejected_before_copying_or_publishing() {
+        // Saturating addition used to admit this range when file_len == MAX.
+        // The copy callback must not run, and no backing allocation is needed.
+        assert!(matches!(
+            supply_pages(7, 10, 20, 3, 1, 5, u64::MAX,
+                u64::MAX - 4095, 4096, 0, |_, _| {
+                    panic!("overflowing supply reached the copy callback")
+                }),
+            Err(CleanCacheError::Invalid)
+        ));
+        assert!(matches!(
+            supply_pages(7, 10, 20, 3, 1, 5, u64::MAX,
+                u64::MAX - 4095, 4097, 0, |_, _| {
+                    panic!("overflowing short EOF supply reached the copy callback")
+                }),
+            Err(CleanCacheError::Invalid)
+        ));
     }
 
     #[test]

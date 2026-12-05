@@ -1098,7 +1098,14 @@ impl PhysAllocatorState {
             while filled < out.len() && available != 0 {
                 let bit = available.trailing_zeros() as usize;
                 available &= available - 1;
-                let (frame, after) = refill_transition::refill_frame(self, word_index, used, bit);
+                let Some((frame, after)) =
+                    refill_transition::refill_frame(self, word_index, used, bit)
+                else {
+                    // A racing release owns the cached bit. Refill is optional;
+                    // return the completed prefix without spinning under the
+                    // central lock or touching the other path's claim.
+                    return filled;
+                };
                 used = after;
                 out[filled] = frame;
                 filled += 1;
@@ -1131,8 +1138,8 @@ impl PhysAllocatorState {
 }
 
 impl refill_transition::RefillBackend for PhysAllocatorState {
-    fn mark_cached(&mut self, frame: usize) {
-        self.geo.cached.test_and_set(frame);
+    fn try_mark_cached(&mut self, frame: usize) -> bool {
+        !self.geo.cached.test_and_set(frame)
     }
 
     fn mark_used(&mut self, word: usize, before: u64, after: u64) {

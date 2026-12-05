@@ -22,13 +22,21 @@ at Loom atomics would not instrument the production accesses. The proof is regis
 `formal/ring-proofs.d/phys_refill_audit.tsv` and runs under both Loom and
 Shuttle with the rest of `formal/ring-proof-kernel`.
 
-A separate unresolved race deserves follow-up: a duplicate cache release may
+A separate source-level race was identified: a duplicate cache release may
 claim a central-free frame's cached bit, observe `used == 0`, and delay clearing
-that bit while a refill (which ignores the cached-bit claim result) marks the
-same frame used and cached. The delayed clear can leave the refilled frame in a
-magazine without its cached bit. This is a source-level interleaving, not a
-modeled or reproduced result here; the refill conservation test excludes
-concurrent invalid releases and does not establish duplicate-release safety.
+that bit while a refill tries to claim the same frame. Refill now refuses an
+existing claim before changing `used`, the free count, or the allocation hint;
+the caller returns its completed prefix without spinning under the central
+lock. This preserves optional refill behavior and prevents the delayed clear
+from erasing a refill's custody. The new dual-backend witness exercises the
+production refill transition against a modeled duplicate-release claim and
+checks both bitmaps and accounting. A native allocator regression simulates a
+paused release at the second refill frame and checks prefix publication,
+subsequent allocation, the free-run index and conservation.
+
+The new witness and native regression have been added but not executed in the
+editing environment. They do not model all release, direct allocation, and
+reuse races; raw physical addresses still have no generation.
 
 Observed 2026-12-05: the serial ring-proof suite (520 tests) and
 `cargo test -p kernel-mm` (220 tests) pass.

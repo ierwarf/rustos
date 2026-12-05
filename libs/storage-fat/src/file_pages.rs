@@ -91,6 +91,9 @@ impl FilePages {
         }
         let slab_idx = idx / SLAB_PAGES;
         if slab_idx == self.slabs.len() {
+            // The accelerator is optional; failure to grow either the slab
+            // directory or its data must leave the normal read path usable.
+            self.slabs.try_reserve(1).ok()?;
             let mut slab = Vec::new();
             slab.try_reserve_exact(SLAB_BYTES).ok()?;
             slab.resize(SLAB_BYTES, 0);
@@ -119,7 +122,9 @@ impl FilePages {
     }
 
     pub(super) fn insert(&mut self, file: FileIdentity, offset: u64, data: &[u8], file_len: u64) {
-        if !offset.is_multiple_of(PAGE_BYTES as u64) || data.is_empty() { return; }
+        if !offset.is_multiple_of(PAGE_BYTES as u64) || data.is_empty()
+            || offset.checked_add(data.len() as u64).is_none_or(|end| end > file_len)
+        { return; }
         if self.slots.is_empty() {
             if self.slots.try_reserve_exact(SLOTS).is_err() { return; }
             self.slots.resize(SLOTS, None);
@@ -166,6 +171,26 @@ mod tests {
         let mut one = [0; PAGE_BYTES];
         assert!(pages.read(id, 0, &mut one));
         assert_eq!(one, [7; PAGE_BYTES]);
+    }
+
+    #[test]
+    fn overflowing_and_past_eof_inserts_do_not_publish_pages() {
+        let mut pages = FilePages::new();
+        pages.observe(1);
+        let id = FileIdentity { volume: 1, object: 1, generation: 1 };
+        let data = [7; PAGE_BYTES];
+        pages.insert(id, 0, &data, (PAGE_BYTES - 1) as u64);
+        pages.insert(id, u64::MAX - (PAGE_BYTES as u64 - 1), &data, u64::MAX);
+        assert!(pages.slots.is_empty());
+        assert!(pages.slabs.is_empty());
+        assert!(!pages.read(id, 0, &mut [0; PAGE_BYTES]));
+
+        // Exact EOF and a valid partial EOF page remain cacheable.
+        pages.insert(id, 0, &data, PAGE_BYTES as u64);
+        assert!(pages.read(id, 0, &mut [0; PAGE_BYTES]));
+        pages.insert(id, PAGE_BYTES as u64, &data[..3], PAGE_BYTES as u64 + 3);
+        assert!(pages.read(id, PAGE_BYTES as u64, &mut [0; 3]));
+        assert!(!pages.read(id, PAGE_BYTES as u64, &mut [0; 4]));
     }
 
     #[test]

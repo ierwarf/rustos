@@ -142,12 +142,21 @@ impl VfsState {
                 return;
             }
         };
+        // Stop admitting kernel cache bypass operations before publishing the
+        // first watch. A refused broker transition must not leave a watch
+        // whose events can be bypassed while reporting successful admission.
+        if let Err(errno) = clean_cache::sync_inotify(true) {
+            response.status = errno;
+            return;
+        }
         match self.inotify.add_watch(request.remote_id, target, mask) {
-            Ok(wd) => {
-                clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
-                response.value = wd as u64;
+            Ok(wd) => response.value = wd as u64,
+            Err(errno) => {
+                if self.inotify.total_watch_count() == 0 {
+                    let _ = clean_cache::sync_inotify(false);
+                }
+                response.status = errno;
             }
-            Err(errno) => response.status = errno,
         }
     }
 
@@ -163,7 +172,8 @@ impl VfsState {
         let wd = request.arg0 as u32 as i32;
         match self.inotify.rm_watch(request.remote_id, wd) {
             Ok(changed) => {
-                clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
+                // A failed deactivation leaves cache bypass disabled.
+                let _ = clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
                 if changed {
                     self.advance_readiness_generation(&[request.remote_id]);
                 }
@@ -379,7 +389,8 @@ impl VfsState {
             self.locks.release_description(remote_id);
             if closed.kind == RemoteKind::Inotify {
                 self.inotify.remove_instance(remote_id);
-                clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
+                // A failed deactivation leaves cache bypass disabled.
+                let _ = clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
             } else if matches!(closed.kind, RemoteKind::File | RemoteKind::Directory)
                 && !had_proc_snap
                 && self.inotify.total_watch_count() > 0

@@ -51,7 +51,7 @@ pub const fn classify(op: u16) -> WorkClass {
 
 /// Executor threads wanted for `queued` waiting plus `running` executing jobs.
 pub const fn executors_needed(queued: usize, running: u32) -> usize {
-    let wanted = queued + running as usize;
+    let wanted = queued.saturating_add(running as usize);
     if wanted > SLOW_EXECUTORS as usize {
         SLOW_EXECUTORS as usize
     } else {
@@ -142,6 +142,7 @@ mod tests {
         assert_eq!(executors_needed(1, 2), 3);
         assert_eq!(executors_needed(SLOW_QUEUE_DEPTH as usize, SLOW_EXECUTORS), SLOW_EXECUTORS as usize);
         assert_eq!(executors_needed(usize::MAX / 2, 0), SLOW_EXECUTORS as usize);
+        assert_eq!(executors_needed(usize::MAX, u32::MAX), SLOW_EXECUTORS as usize);
     }
 
     #[test]

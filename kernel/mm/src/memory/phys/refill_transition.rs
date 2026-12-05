@@ -1,10 +1,11 @@
 //! One central-to-cache frame transfer. Caller holds the central and slot locks.
 //!
-//! The cached claim precedes the central used-bit and accounting changes. The
-//! caller owns selection and appending the returned frame to its magazine.
+//! A successful cached claim precedes the central used-bit and accounting
+//! changes. An existing claim belongs to another path; leave all state intact.
+//! The caller owns selection and appending the returned frame to its magazine.
 
 pub(super) trait RefillBackend {
-    fn mark_cached(&mut self, frame: usize);
+    fn try_mark_cached(&mut self, frame: usize) -> bool;
     fn mark_used(&mut self, word: usize, before: u64, after: u64);
     fn accounting(&mut self) -> (&mut usize, &mut usize);
 }
@@ -15,13 +16,15 @@ pub(super) fn refill_frame(
     word: usize,
     used: u64,
     bit: usize,
-) -> (usize, u64) {
+) -> Option<(usize, u64)> {
     let frame = word * 64 + bit;
-    backend.mark_cached(frame);
+    if !backend.try_mark_cached(frame) {
+        return None;
+    }
     let after = used | (1_u64 << bit);
     backend.mark_used(word, used, after);
     let (free_frames, next_hint) = backend.accounting();
     *free_frames -= 1;
     *next_hint = frame + 1;
-    (frame, after)
+    Some((frame, after))
 }

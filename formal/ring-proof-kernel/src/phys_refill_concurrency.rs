@@ -23,12 +23,12 @@ macro_rules! refill {
             }
             use source::RefillBackend;
             struct Central {
-                used: AtomicU64, cached: AtomicU64, free: usize, hint: usize,
+                used: Arc<AtomicU64>, cached: Arc<AtomicU64>, free: usize, hint: usize,
                 payload: [Payload; 2],
             }
             impl RefillBackend for Central {
-                fn mark_cached(&mut self, frame: usize) {
-                    assert_eq!(self.cached.fetch_or(1 << frame, Ordering::AcqRel) & (1 << frame), 0);
+                fn try_mark_cached(&mut self, frame: usize) -> bool {
+                    self.cached.fetch_or(1 << frame, Ordering::AcqRel) & (1 << frame) == 0
                 }
                 fn mark_used(&mut self, word: usize, before: u64, after: u64) {
                     assert_eq!(word, 0);
@@ -39,10 +39,41 @@ macro_rules! refill {
                 fn accounting(&mut self) -> (&mut usize, &mut usize) { (&mut self.free, &mut self.hint) }
             }
             #[test]
+            fn production_refill_respects_a_racing_release_claim() {
+                $run(|| {
+                    let used = Arc::new(AtomicU64::new(!1));
+                    let cached = Arc::new(AtomicU64::new(0));
+                    let state = Arc::new(Mutex::new(Central {
+                        used: used.clone(), cached: cached.clone(),
+                        free: 1, hint: 0, payload: [Payload::new(), Payload::new()],
+                    }));
+                    let release = thread::spawn(move || {
+                        // The production duplicate-release path claims first,
+                        // checks used, and clears its own claim if already free.
+                        if cached.fetch_or(1, Ordering::AcqRel) & 1 == 0 {
+                            assert_eq!(used.load(Ordering::Relaxed) & 1, 0);
+                            cached.fetch_and(!1, Ordering::Release);
+                        }
+                    });
+                    let result = {
+                        let mut central = state.lock().unwrap();
+                        let before = central.used.load(Ordering::Relaxed);
+                        source::refill_frame(&mut *central, 0, before, 0)
+                    };
+                    release.join().unwrap();
+                    let central = state.lock().unwrap();
+                    let expected = u64::from(result.is_some());
+                    assert_eq!(central.used.load(Ordering::Relaxed) & 1, expected);
+                    assert_eq!(central.cached.load(Ordering::Relaxed) & 1, expected);
+                    assert_eq!(central.free, 1 - expected as usize);
+                    assert_eq!(central.hint, expected as usize);
+                });
+            }
+            #[test]
             fn production_refill_conserves_two_frames() {
                 $run(|| {
                     let state = Arc::new(Mutex::new(Central {
-                        used: AtomicU64::new(!3), cached: AtomicU64::new(0),
+                        used: Arc::new(AtomicU64::new(!3)), cached: Arc::new(AtomicU64::new(0)),
                         free: 2, hint: 0, payload: [Payload::new(), Payload::new()],
                     }));
                     let refill = |state: Arc<Mutex<Central>>, owner| {
@@ -50,7 +81,7 @@ macro_rules! refill {
                         let used = central.used.load(Ordering::Relaxed);
                         let bit = (!used).trailing_zeros() as usize;
                         assert!(bit < 2);
-                        let (frame, _) = source::refill_frame(&mut *central, 0, used, bit);
+                        let (frame, _) = source::refill_frame(&mut *central, 0, used, bit).unwrap();
                         central.payload[frame].store(owner);
                         frame
                     };

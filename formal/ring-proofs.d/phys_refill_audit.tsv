@@ -2,3 +2,4 @@
 source	phys_refill_transfer	lane_phys_refill	0	loom,shuttle	kernel/mm/src/memory/phys/refill_transition.rs	per-frame central-to-cache transfer order and accounting
 rule	phys_refill_transfer	//!	//
 proof	phys-refill-conservation	loom+shuttle	phys_refill_transfer	production_refill_conserves_two_frames	two serialized transfers publish cache custody before central use and conserve free count without duplicate selection in the bounded bitmap
+proof	phys-refill-release-claim	loom+shuttle	phys_refill_transfer	production_refill_respects_a_racing_release_claim	refill never takes or clears a competing release claim and preserves bitmap and accounting on refusal
