@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use rustos_svc_runtime::admission::Permit;
 
-use crate::classes::{ClassLimits, RequestClass, READY_QUEUE_CAPACITY};
+use crate::classes::{ClassLimits, RequestClass, ACCEPT_LIMIT, READY_QUEUE_CAPACITY};
 use crate::socket::{
     accept_runtime_client, read_request_progress, write_runtime_error, PendingRuntimeClient,
     RequestReadProgress,
@@ -52,6 +52,15 @@ struct Incoming {
     /// Held while the frame is incomplete; released when it is handed over,
     /// refused, expired or abandoned.
     _accept: Permit<'static>,
+}
+
+/// Round the *remaining* finite budget up to epoll's millisecond unit.
+/// A retry never starts a new timeout, and an elapsed deadline polls once.
+fn wait_budget_ms(timeout: Option<Duration>, elapsed: Duration) -> i32 {
+    timeout.map_or(-1, |budget| {
+        let remaining = budget.saturating_sub(elapsed);
+        i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+    })
 }
 
 struct Epoll {
@@ -97,11 +106,10 @@ impl Epoll {
         events: &mut [libc::epoll_event],
         timeout: Option<Duration>,
     ) -> std::io::Result<usize> {
-        let timeout_ms = timeout.map_or(-1, |timeout| {
-            // Round up: waking early would spin until the deadline.
-            i32::try_from(timeout.as_millis().saturating_add(1)).unwrap_or(i32::MAX)
-        });
+        let started = timeout.map(|_| Instant::now());
         loop {
+            let elapsed = started.map_or(Duration::ZERO, |start| start.elapsed());
+            let timeout_ms = wait_budget_ms(timeout, elapsed);
             // SAFETY: `events` is a live buffer of exactly `len` entries.
             let ready = unsafe {
                 libc::epoll_wait(
@@ -117,6 +125,13 @@ impl Epoll {
             let err = std::io::Error::last_os_error();
             if err.kind() != ErrorKind::Interrupted {
                 return Err(err);
+            }
+            // Repeated signals must not postpone the incomplete-frame expiry
+            // sweep. With an elapsed finite deadline, return to the owner.
+            if timeout_ms == 0 || timeout.is_some_and(|budget| {
+                started.is_some_and(|start| start.elapsed() >= budget)
+            }) {
+                return Ok(0);
             }
         }
     }
@@ -151,11 +166,13 @@ pub(crate) fn start(
     epoll
         .add(listener.as_raw_fd(), LISTENER_TOKEN)
         .map_err(|err| err.raw_os_error().unwrap_or(libc::EIO))?;
+    let mut incoming = HashMap::new();
+    incoming.try_reserve(ACCEPT_LIMIT as usize).map_err(|_| libc::ENOMEM)?;
     let (ready, receiver) = mpsc::sync_channel(READY_QUEUE_CAPACITY);
     let mut ingress = Ingress {
         listener,
         epoll,
-        incoming: HashMap::new(),
+        incoming,
         next_token: LISTENER_TOKEN + 1,
         ready,
         wake,
@@ -191,9 +208,10 @@ impl Ingress {
                     continue;
                 }
             };
-            // Copy tokens out first: servicing mutates `incoming`.
-            let tokens: Vec<u64> = events[..ready].iter().map(|event| event.u64).collect();
-            for token in tokens {
+            // The event array is local, independent of the incoming table.
+            // Read packed tokens by value without allocating a second batch.
+            for event in &events[..ready] {
+                let token = event.u64;
                 if token == LISTENER_TOKEN {
                     self.accept_batch();
                 } else {
@@ -227,7 +245,13 @@ impl Ingress {
                         continue;
                     };
                     let token = self.next_token;
-                    self.next_token = self.next_token.wrapping_add(1).max(LISTENER_TOKEN + 1);
+                    let Some(next_token) = token.checked_add(1) else {
+                        // Stale epoll events must never name a new connection.
+                        let mut stream = stream;
+                        write_runtime_error(&mut stream, libc::EOVERFLOW);
+                        continue;
+                    };
+                    self.next_token = next_token;
                     if let Err(error) = self.epoll.add(stream.as_raw_fd(), token) {
                         let mut stream = stream;
                         write_runtime_error(&mut stream, error.raw_os_error().unwrap_or(libc::EIO));
@@ -253,6 +277,9 @@ impl Ingress {
                     self.advance(token);
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => return,
+                // A signal is not an accept failure; the batch still bounds
+                // retries and we need not stall already-accepted clients.
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => {
                     observability_client::error!(
                         "runtimed",
@@ -312,18 +339,17 @@ impl Ingress {
     }
 
     fn expire(&mut self, now: Instant) {
-        let expired: Vec<u64> = self
-            .incoming
-            .iter()
-            .filter(|(_, incoming)| now >= incoming.client.deadline)
-            .map(|(token, _)| *token)
-            .collect();
-        for token in expired {
-            if let Some(mut incoming) = self.incoming.remove(&token) {
-                self.epoll.remove(incoming.client.stream.as_raw_fd());
-                write_runtime_error(&mut incoming.client.stream, libc::ETIMEDOUT);
+        let epoll = &self.epoll;
+        // Retire the expired connection and its accept permit in one pass.
+        // In particular, an expiry sweep never needs a fresh allocation.
+        self.incoming.retain(|_, incoming| {
+            if now < incoming.client.deadline {
+                return true;
             }
-        }
+            epoll.remove(incoming.client.stream.as_raw_fd());
+            write_runtime_error(&mut incoming.client.stream, libc::ETIMEDOUT);
+            false
+        });
     }
 }
 
@@ -343,6 +369,18 @@ mod tests {
     };
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn epoll_retries_keep_the_original_deadline_and_round_up_only_fractional_ms() {
+        let budget = Some(Duration::from_millis(10));
+        assert_eq!(wait_budget_ms(budget, Duration::ZERO), 10);
+        assert_eq!(wait_budget_ms(budget, Duration::from_micros(1)), 10);
+        assert_eq!(wait_budget_ms(budget, Duration::from_micros(9_001)), 1);
+        assert_eq!(wait_budget_ms(budget, Duration::from_millis(10)), 0);
+        assert_eq!(wait_budget_ms(budget, Duration::from_secs(20)), 0);
+        assert_eq!(wait_budget_ms(None, Duration::from_secs(20)), -1);
+        assert_eq!(wait_budget_ms(Some(Duration::MAX), Duration::ZERO), i32::MAX);
+    }
 
     struct Harness {
         path: std::path::PathBuf,

@@ -9,6 +9,8 @@
 //! - **Forbidden:** a hand-written copy of a production state machine.
 // TEST-HARNESS: the included production files export more than any one proof uses.
 #![allow(dead_code, unused_imports)]
+// The Loom/Shuttle DVM waiter lane retains the production fallible Box allocation.
+#![cfg_attr(test, feature(allocator_api))]
 
 extern crate alloc;
 

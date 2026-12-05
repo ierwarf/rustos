@@ -24,6 +24,19 @@ macro_rules! tests {
                 });
             }
             #[test]
+            fn dvm_block_invalid_zero_cannot_disarm_a_live_waiter() {
+                $run(|| {
+                    let table = Arc::new(WaiterTable::new());
+                    assert!(table.arm(1, |_| true));
+                    let other = table.clone();
+                    let invalid = thread::spawn(move || assert!(!other.disarm(0)));
+                    let woke = table.wake_all(|id| { assert_eq!(id, 1); true });
+                    invalid.join().unwrap();
+                    assert!(woke);
+                    assert!(!table.disarm(0));
+                });
+            }
+            #[test]
             fn dvm_block_irq_registration_or_recheck_observes_completion() {
                 $run(|| {
                     let table = Arc::new(WaiterTable::new());

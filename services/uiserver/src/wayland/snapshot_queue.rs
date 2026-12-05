@@ -10,6 +10,8 @@ pub(super) enum Refused {
     ClientJobs,
     ClientBytes,
     TotalBytes,
+    Resources,
+    IdExhausted,
 }
 
 pub(super) type JobId = u64;
@@ -87,18 +89,24 @@ impl<K: Clone + Eq + Hash, T> FairQueue<K, T> {
         if jobs >= self.limits.client_jobs {
             return Err(Refused::ClientJobs);
         }
-        if held.saturating_add(bytes) > self.limits.client_bytes {
-            return Err(Refused::ClientBytes);
-        }
-        if self.total_bytes.saturating_add(bytes) > self.limits.total_bytes {
-            return Err(Refused::TotalBytes);
-        }
+        let new_held = held.checked_add(bytes).filter(|&n| n <= self.limits.client_bytes)
+            .ok_or(Refused::ClientBytes)?;
+        let new_total = self.total_bytes.checked_add(bytes).filter(|&n| n <= self.limits.total_bytes)
+            .ok_or(Refused::TotalBytes)?;
         let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let next_id = id.checked_add(1).ok_or(Refused::IdExhausted)?;
+        // Reserve every backing container before transferring payload custody
+        // or changing any live accounting. OOM is a refusal, not a panic.
+        if load.is_none() {
+            self.clients.try_reserve(1).map_err(|_| Refused::Resources)?;
+        }
+        self.live.try_reserve(1).map_err(|_| Refused::Resources)?;
+        self.queue.try_reserve(1).map_err(|_| Refused::Resources)?;
+        self.next_id = next_id;
         let load = self.clients.entry(key.clone()).or_default();
         load.jobs += 1;
-        load.bytes += bytes;
-        self.total_bytes += bytes;
+        load.bytes = new_held;
+        self.total_bytes = new_total;
         self.oldest_submitted_at = Some(self.oldest_submitted_at.map_or(now, |old| old.min(now)));
         self.live.insert(
             id,
@@ -160,6 +168,11 @@ impl<K: Clone + Eq + Hash, T> FairQueue<K, T> {
     /// Completion publication and the expiry sweep share this lock. The
     /// worker winning the lock after the deadline cannot publish success.
     pub(super) fn finish(&mut self, id: JobId, now: Duration) -> Finish {
+        // Only a worker that took the job may complete it. A stale or
+        // premature completion must not uncharge a queued payload.
+        if !self.live.get(&id).is_some_and(|live| live.running) {
+            return Finish::Cancelled;
+        }
         match self.release(id) {
             None => Finish::Cancelled,
             Some(live) if live.cancelled => Finish::Cancelled,
@@ -219,5 +232,40 @@ impl<K: Clone + Eq + Hash, T> FairQueue<K, T> {
     #[cfg(test)]
     pub(super) fn held_bytes(&self) -> usize {
         self.total_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflowing_budgets_refuse_without_changing_custody() {
+        let limits = Limits { client_jobs: 2, client_bytes: usize::MAX, total_bytes: usize::MAX };
+        let mut queue = FairQueue::new(limits);
+        let first = queue.submit(1, 11, usize::MAX, Duration::ZERO).unwrap();
+        assert_eq!(queue.submit(1, 12, 1, Duration::ZERO), Err(Refused::ClientBytes));
+        assert_eq!(queue.submit(2, 13, 1, Duration::ZERO), Err(Refused::TotalBytes));
+        assert_eq!(queue.held_bytes(), usize::MAX);
+        assert_eq!(queue.next(), Some((first, 11)));
+        assert_eq!(queue.finish(first, Duration::ZERO), Finish::Wanted);
+        assert_eq!(queue.held_bytes(), 0);
+        assert!(!queue.has_queued());
+    }
+
+    #[test]
+    fn ids_never_wrap_and_a_queued_payload_cannot_be_completed_early() {
+        let limits = Limits { client_jobs: 2, client_bytes: 8, total_bytes: 8 };
+        let mut queue = FairQueue::new(limits);
+        queue.next_id = u64::MAX - 1;
+        let last = queue.submit(1, 7, 4, Duration::ZERO).unwrap();
+        assert_eq!(last, u64::MAX - 1);
+        assert_eq!(queue.submit(1, 8, 1, Duration::ZERO), Err(Refused::IdExhausted));
+        assert_eq!(queue.finish(last, Duration::ZERO), Finish::Cancelled);
+        assert_eq!(queue.held_bytes(), 4);
+        assert_eq!(queue.next(), Some((last, 7)));
+        assert_eq!(queue.finish(last, Duration::ZERO), Finish::Wanted);
+        assert_eq!(queue.held_bytes(), 0);
+        assert_eq!(queue.submit(2, 9, 1, Duration::ZERO), Err(Refused::IdExhausted));
     }
 }

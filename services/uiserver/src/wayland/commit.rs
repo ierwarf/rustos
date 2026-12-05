@@ -501,6 +501,8 @@ impl WaylandState {
                     Refused::ClientJobs => "too many snapshots in flight",
                     Refused::ClientBytes => "client snapshot byte budget exceeded",
                     Refused::TotalBytes => "compositor snapshot byte budget exceeded",
+                    Refused::Resources => "snapshot queue allocation failed",
+                    Refused::IdExhausted => "snapshot identity space exhausted",
                 };
                 resource.post_error(
                     wl_shm::Error::InvalidFd,
