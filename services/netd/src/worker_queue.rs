@@ -18,6 +18,11 @@ impl<T> WorkerQueue<T> {
 
     pub(crate) fn push(&self, item: T) -> Result<(), T> {
         let Ok(mut items) = self.items.lock() else { return Err(item); };
+        // Preserve reply custody on allocation failure as well as lock
+        // failure; the admission caller rolls back its reserved charges.
+        if items.try_reserve(1).is_err() {
+            return Err(item);
+        }
         items.push_back(item);
         drop(items);
         // Notify for every insertion, not just empty -> nonempty: existing

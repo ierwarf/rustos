@@ -127,11 +127,14 @@ pub(crate) fn supply(
     data: &[u8],
     remote_id: u64,
 ) {
+    let Some(end) = offset.checked_add(data.len() as u64) else {
+        return;
+    };
     if !is_enabled()
         || data.is_empty()
         || !offset.is_multiple_of(4096)
-        || (!data.len().is_multiple_of(4096)
-            && offset.saturating_add(data.len() as u64) != file_len)
+        || end > file_len
+        || (!data.len().is_multiple_of(4096) && end != file_len)
     {
         return;
     }
@@ -176,13 +179,12 @@ pub(crate) fn supply(
     );
 }
 
-pub(crate) fn sync_inotify(active: bool) {
-    if !is_enabled() {
-        return;
-    }
-    let prev = INOTIFY_SYNCED.swap(active, Ordering::AcqRel);
-    if prev == active {
-        return;
+/// Called with the VFS state serialized. Cache only an acknowledged state,
+/// never an attempted transition. Activation failures must prevent admission;
+/// deactivation failures conservatively leave the bypass disabled.
+pub(crate) fn sync_inotify(active: bool) -> Result<(), i32> {
+    if !is_enabled() || INOTIFY_SYNCED.load(Ordering::Acquire) == active {
+        return Ok(());
     }
     #[cfg(not(test))]
     {
@@ -197,8 +199,13 @@ pub(crate) fn sync_inotify(active: bool) {
             flags,
             ..RustosVfsCleanCacheArgs::default()
         };
-        let _ = call_broker(&args);
+        let status = call_broker(&args);
+        if status < 0 {
+            return Err((-status) as i32);
+        }
+        INOTIFY_SYNCED.store(active, Ordering::Release);
     }
+    Ok(())
 }
 
 pub(crate) fn prewarm(pages: usize) {
