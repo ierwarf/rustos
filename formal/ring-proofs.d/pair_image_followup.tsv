@@ -1,0 +1,7 @@
+# Owner-only PairImage payload and its real control protocol.
+source	pair_image_followup	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/scheduler/pair/image.rs	owner pair payload installation switch and dissolution
+rule	pair_image_followup	pub(super)	pub
+proof	pair-image-break-publication	loom	pair_image_followup	pair_image_cold_publish_switch_and_remote_break	owner installs and switches the tracked payload while a remote exact wake races; dissolution returns the matching member and loans
+mirror	pair-cold-publish	kernel/ps/src/multitask/scheduler/pair.rs	img.install(pair_gen, [caller_member, server_member], c_pin, c_permit, c_placement);\n    });\n    ctrl.make_live();
+mirror	pair-call-switch	kernel/ps/src/multitask/scheduler/pair.rs	img.switched(active_member, partner_member, out_pin, out_permit, out_placement);\n    });\n    ctrl.end_switch(c, c_paired.generation);
+mirror	pair-reply-switch	kernel/ps/src/multitask/scheduler/pair.rs	img.switched(server_member, caller_member, out_pin, out_permit, out_placement);\n    });\n    ctrl.end_switch(s, s_paired.generation);

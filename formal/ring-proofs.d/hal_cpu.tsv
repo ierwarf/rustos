@@ -1,0 +1,8 @@
+# CPU lifecycle registry: boot publication and generation are modeled; hardware startup is excluded.
+source	hal_cpu_registry	lane_hal_cpu	0	loom,shuttle	kernel/hal/src/arch/smp.rs	production CPU lifecycle registry
+rule	hal_cpu_registry	[const { CpuLifecycleSlot::empty() }; MAX_SUPPORTED_CPUS]	[CpuLifecycleSlot::empty(), CpuLifecycleSlot::empty()]
+rule	hal_cpu_registry	CPU_LIFECYCLE	CPU_LIFECYCLE.table()
+rule	hal_cpu_registry	static CPU_LIFECYCLE.table(): CpuLifecycleRegistry = CpuLifecycleRegistry::new();	static CPU_LIFECYCLE: crate::ProofTable<CpuLifecycleRegistry> = crate::ProofTable::new();
+proof	hal-cpu-publication	loom+shuttle	hal_cpu_registry	cpu_registry_publication_and_generation	Acquire observation sees complete immutable descriptors and generation; failed CPUs cannot restart
+rule	hal_cpu_registry	use super::acpi::{CpuDescriptor, CpuTopology, MAX_SUPPORTED_CPUS};	use super::nucleus_core; use super::acpi::{CpuDescriptor, CpuTopology, MAX_SUPPORTED_CPUS};
+proof	hal-cpu-parked-payload	loom	hal_cpu_registry	cpu_online_parked_publishes_cpu_local_payload_loom	tracked non-atomic setup payload is visible after OnlineParked acquire

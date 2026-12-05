@@ -1,0 +1,2 @@
+# Two donor reservations sharing a dirty word, using the existing production source registration.
+proof	sched-policy-lazy-shared-dirty	loom+shuttle	lfe_lazy_protocol	two_donors_shared_dirty_word_survive_settle	two distinct donor reservations sharing a bitmap word survive concurrent settlement with exact slot and donor payload

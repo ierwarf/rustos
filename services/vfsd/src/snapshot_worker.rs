@@ -5,7 +5,10 @@ use alloc::{format, sync::Arc};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::{size_of, MaybeUninit};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[path = "snapshot_handoff.rs"]
+mod snapshot_handoff;
 
 use rustos_svc_runtime::ipc;
 use rustos_user_abi::linux as linux_abi;
@@ -73,7 +76,7 @@ const SNAPSHOT_WORKERS: usize = 2;
 
 static SNAPSHOT_JOB_ADMISSION: [SnapshotWorkerAdmission; SNAPSHOT_WORKERS] =
     [const { SnapshotWorkerAdmission::new() }; SNAPSHOT_WORKERS];
-static SNAPSHOT_WORKERS_STARTED: AtomicBool = AtomicBool::new(false);
+static SNAPSHOT_WORKERS_STARTED: snapshot_handoff::Startup = snapshot_handoff::Startup::new();
 static SNAPSHOT_WORK_SIGNAL: SnapshotWorkerSignal = SnapshotWorkerSignal::new();
 static SNAPSHOT_JOB: [SnapshotJobSlot; SNAPSHOT_WORKERS] =
     [const { SnapshotJobSlot(UnsafeCell::new(MaybeUninit::uninit())) }; SNAPSHOT_WORKERS];
@@ -146,29 +149,29 @@ pub(super) fn enqueue_executable_snapshot(
         Ok(admission) => admission,
         Err(error) => return reply_snapshot_status(reply_cap, request.op, session_errno(error)),
     };
-    let Some(index) = SNAPSHOT_JOB_ADMISSION
+    let mut job = Some(SnapshotJob {
+        id,
+        control,
+        request,
+    });
+    let published = SNAPSHOT_JOB_ADMISSION
         .iter()
-        .position(SnapshotWorkerAdmission::try_reserve)
-    else {
-        // Every worker is busy. The caller is told the provider is saturated
-        // rather than being left to time out, so it can distinguish "no
-        // capacity right now" from "this open failed".
+        .enumerate()
+        .any(|(index, admission)| {
+            snapshot_handoff::publish(admission, || {
+                // SAFETY: reservation grants exclusive access to this slot.
+                unsafe {
+                    (*SNAPSHOT_JOB[index].0.get()).write(job.take().unwrap());
+                }
+            })
+        });
+    if !published {
         let rejected = { SESSIONS.lock().finish(id, Err(EAGAIN), now) };
         drop(rejected);
         let _ = SESSIONS.lock().cancel(id, owner, request.deadline_ns);
         wake_snapshot_workers(SNAPSHOT_WORK_SIGNAL.publish());
         return reply_snapshot_status(reply_cap, request.op, EAGAIN);
-    };
-    // SAFETY: WRITING grants the receive owner exclusive access to this exact
-    // slot; no other admission can be in WRITING for the same index.
-    unsafe {
-        (*SNAPSHOT_JOB[index].0.get()).write(SnapshotJob {
-            id,
-            control,
-            request,
-        });
     }
-    SNAPSHOT_JOB_ADMISSION[index].publish_ready();
     wake_snapshot_workers(SNAPSHOT_WORK_SIGNAL.publish());
     let response = VfsExecutableSnapshotResponse {
         version: VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION,
@@ -317,35 +320,35 @@ fn wait_snapshot_work(word: &AtomicU32, expected: u32) {
 /// job rather than for its lifetime, so the pool needs no per-worker identity
 /// and every worker can run the same entry.
 #[cfg(not(test))]
-fn claim_any_ready_job() -> Option<usize> {
+fn claim_any_ready_job() -> Option<(usize, SnapshotJob)> {
     SNAPSHOT_JOB_ADMISSION
         .iter()
-        .position(SnapshotWorkerAdmission::try_claim)
+        .enumerate()
+        .find_map(|(index, admission)| {
+            snapshot_handoff::claim(admission, || {
+                // SAFETY: claiming READY acquires the initialized slot exclusively.
+                unsafe { (*SNAPSHOT_JOB[index].0.get()).assume_init_read() }
+            })
+            .map(|job| (index, job))
+        })
 }
 
 pub(super) fn ensure_snapshot_worker() -> Result<(), i64> {
-    if SNAPSHOT_WORKERS_STARTED.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    if SNAPSHOT_WORKERS_STARTED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Ok(());
-    }
-    for index in 0..SNAPSHOT_WORKERS {
-        if let Err(errno) = spawn_snapshot_worker(index) {
-            // A partially started pool is still a correct pool: the workers
-            // that did start claim any slot. Only a pool with no worker at all
-            // is a failure, because then nothing would ever claim a job.
-            if index == 0 {
-                SNAPSHOT_WORKERS_STARTED.store(false, Ordering::Release);
-                return Err(errno);
+    SNAPSHOT_WORKERS_STARTED.ensure(
+        || {
+            for index in 0..SNAPSHOT_WORKERS {
+                if let Err(errno) = spawn_snapshot_worker(index) {
+                    // A partially started pool can service every slot.
+                    if index == 0 {
+                        return Err(errno);
+                    }
+                    break;
+                }
             }
-            break;
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+        EAGAIN as i64,
+    )
 }
 
 #[cfg(not(test))]
@@ -419,7 +422,7 @@ extern "C" fn snapshot_worker_entry() -> ! {
     let mut demoted = false;
     loop {
         reap_expired_sessions();
-        let Some(index) =
+        let Some((index, job)) =
             SNAPSHOT_WORK_SIGNAL.claim_or_wait(claim_any_ready_job, wait_snapshot_work)
         else {
             continue;
@@ -428,10 +431,6 @@ extern "C" fn snapshot_worker_entry() -> ! {
             demote_current_thread_or_exit("snapshot-worker");
             demoted = true;
         }
-        // SAFETY: Acquire of READY observes the complete fixed job, and BUSY
-        // excludes the receive owner from this exact slot until the move below
-        // has completed.
-        let job = unsafe { (*SNAPSHOT_JOB[index].0.get()).assume_init_read() };
         // Storage is acquired inside, per phase, never held across the bulk
         // read.
         // The caller of this snapshot stops waiting at the request's end; every

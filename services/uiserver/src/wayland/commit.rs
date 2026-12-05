@@ -9,7 +9,8 @@
 //! Mutter a transaction: a commit becomes visible only once its content
 //! dependency is satisfied. Nothing in this file waits on a client fd.
 
-use super::snapshot::{blit_damage, Completion, JobId, Refused};
+use super::snapshot::{blit_damage, Completion};
+use super::snapshot_queue::{JobId, Refused};
 use super::viewport::{damage_scale, filter_upscale_damage, map_buffer_for_output, ViewportError};
 use super::*;
 
@@ -888,8 +889,7 @@ impl WaylandState {
     /// Drop every commit a retiring surface still owns and cancel its read.
     pub(super) fn abandon_commits(&mut self, surface: &mut WaylandSurfaceState) {
         if let Some(flight) = surface.commit.in_flight.take() {
-            self.snapshots.cancel(flight.job);
-            if let Some(buffer) = flight.release {
+            if let Some(buffer) = self.snapshots.cancel_with_release(flight.job, flight.release) {
                 surface.pending_buffer_releases.push(buffer);
             }
         }
@@ -907,6 +907,10 @@ impl WaylandState {
     /// must restore its window snapshots before rendering, including on an
     /// error that leaves the compositor's previous complete pixels intact.
     pub(super) fn pump_snapshots(&mut self, windows: &mut [WaylandWindowSnapshot]) -> bool {
+        for buffer in self.snapshots.take_cancelled_releases() {
+            super::dmabuf::note_release(&buffer);
+            buffer.release();
+        }
         let mut completions = self.snapshots.take_completions();
         let pixels_released = !completions.is_empty();
         if pixels_released {
@@ -920,6 +924,10 @@ impl WaylandState {
             let Some((_, flight)) = self.take_in_flight(expired) else {
                 continue;
             };
+            if let Some(buffer) = self.snapshots.cancel_with_release(flight.job, flight.release) {
+                super::dmabuf::note_release(&buffer);
+                buffer.release();
+            }
             flight.resource.post_error(
                 wl_shm::Error::InvalidFd,
                 "wl_surface.commit: shm snapshot exceeded its time budget".to_string(),

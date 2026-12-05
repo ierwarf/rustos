@@ -1,0 +1,7 @@
+# Snapshot ring ownership: production source, geometry supplied from lane_r3.
+source	vfs_snapshot_ring	lane_r3	3	loom,shuttle	services/vfsd/src/snapshot_ring.rs	snapshot reader writer hasher slot ownership and publication
+rule	vfs_snapshot_ring	use super::RingGeometry;	use super::r3_snapshot_geometry::RingGeometry;
+proof	vfs-snapshot-ring-payload	loom+shuttle	vfs_snapshot_ring	snapshot_ring_slot_reuse_waits_for_both_consumers	production ring publication and one-slot reuse with writer and hasher payload accesses
+rule	vfs_snapshot_ring	taken: [const { AtomicBool::new(false) }; 3],	taken: core::array::from_fn(|_| AtomicBool::new(false)),
+proof	vfs-snapshot-worker-payload	loom+shuttle	snapshot_signal	snapshot_worker_admission_publishes_job_payload	production admission publishes a receiver job to a worker before slot reuse
+proof	vfs-snapshot-ring-invalid-finish	loom+shuttle	vfs_snapshot_ring	snapshot_ring_rejects_double_finish	consumer cannot release a second window without first borrowing it

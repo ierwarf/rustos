@@ -217,6 +217,7 @@ kernel/compat/src/user/syscall/linux/input_broker_ops.rs	1	0
 kernel/compat/src/user/syscall/windows/api.rs	0	0
 kernel/compat/src/user/syscall/windows/dispatch.rs	0	0
 kernel/io-manager/src/io/dvm_block.rs	15	47
+kernel/io-manager/src/io/dvm_block/waiters.rs	0	0
 kernel/io-manager/src/io/dvm_network.rs	6	12
 kernel/io-manager/src/input/dvm_ring.rs	10	76
 kernel/io-manager/src/io/dvm_display.rs	3	132

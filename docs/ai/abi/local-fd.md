@@ -56,7 +56,9 @@ in a ring-3 service"; revisit only if pipes need names (FIFOs) or policy.
   allocation-free, no wake or user copy inside).
 - Waits use the waitset with `WAITSET_PROVIDER_KERNEL = 5`, keyed by object token and
   generation; epoll/poll read readiness straight from the registry. `wake_local_fd_object`
-  skips the waiter slab when no KERNEL observer exists.
+  skips the waiter slab when no KERNEL observer exists. Before scheduler commit,
+  the registry match checks the exact task/process and observation multiset,
+  including duplicate multiplicity; removal by a signal or revoke forces recheck.
 - Memory: pipe pages are charged as resident pages to the creating Job's charge
   group (`kernel_mm::api::charge`), outside the guard; the buffer is freed when the
   reader closes. eventfd allocates nothing beyond the object. Fd count is bounded by

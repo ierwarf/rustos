@@ -454,11 +454,25 @@ fn clock_gettime_with_writer(
 }
 
 pub fn syscall_linux_clock_gettime(clock_id: u64, timespec_ptr: u64) -> u64 {
-    linux_unit_result(clock_gettime_with_writer(
-        clock_id,
-        timespec_ptr,
-        write_user_bytes,
-    ))
+    let result = clock_gettime_with_writer(clock_id, timespec_ptr, |ptr, bytes| {
+        #[cfg(rustos_lifecycle_trace)]
+        return usermem::write_current_user_bytes(ptr, bytes)
+            .inspect_err(|error| crate::debug::println_serialized(format_args!(
+                "clock-gettime-copyout: pid={:?} tid={:?} clock={clock_id} ptr={ptr:#x} error={error:?}",
+                multitask::current_user_process_id(), multitask::current_user_thread_id(),
+            )))
+            .map_err(user_pointer_error_to_linux_errno);
+        #[cfg(not(rustos_lifecycle_trace))]
+        write_user_bytes(ptr, bytes)
+    });
+    #[cfg(rustos_lifecycle_trace)]
+    if let Err(errno) = result {
+        crate::debug::println_serialized(format_args!(
+            "clock-gettime-refused: pid={:?} tid={:?} clock={clock_id} ptr={timespec_ptr:#x} errno={errno}",
+            multitask::current_user_process_id(), multitask::current_user_thread_id(),
+        ));
+    }
+    linux_unit_result(result)
 }
 
 /// Linux `time(tloc)`: returns wall-clock seconds since the Unix epoch and

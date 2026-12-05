@@ -18,8 +18,6 @@
 //!
 //! Prior art and invariants: `docs/ai/ui-startup-readiness.md`.
 
-use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -44,221 +42,8 @@ pub(super) const SNAPSHOT_MAX_WORKERS: usize = 4;
 /// (`IPC_BOOT_CONTROL_HARD_LIMIT_MS`).
 pub(super) const SNAPSHOT_JOB_BUDGET: Duration = Duration::from_secs(12);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Refused {
-    ClientJobs,
-    ClientBytes,
-    TotalBytes,
-}
-
-pub(super) type JobId = u64;
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Limits {
-    pub(super) client_jobs: usize,
-    pub(super) client_bytes: usize,
-    pub(super) total_bytes: usize,
-}
-
-struct Entry<K, T> {
-    id: JobId,
-    key: K,
-    payload: T,
-}
-
-struct Live<K> {
-    key: K,
-    bytes: usize,
-    submitted_at: Duration,
-    running: bool,
-    cancelled: bool,
-}
-
-#[derive(Default)]
-struct Load {
-    jobs: usize,
-    bytes: usize,
-    running: usize,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum Finish {
-    Wanted,
-    Expired,
-    Cancelled,
-}
-
-/// The scheduling and admission core, independent of threads and clocks.
-pub(super) struct FairQueue<K, T> {
-    queue: VecDeque<Entry<K, T>>,
-    live: HashMap<JobId, Live<K>>,
-    clients: HashMap<K, Load>,
-    total_bytes: usize,
-    /// Earliest non-cancelled submission. Readiness checks are much more
-    /// frequent than job retirement, so keep their deadline query O(1).
-    oldest_submitted_at: Option<Duration>,
-    next_id: JobId,
-    limits: Limits,
-}
-
-impl<K: Clone + Eq + Hash, T> FairQueue<K, T> {
-    pub(super) fn new(limits: Limits) -> Self {
-        Self {
-            queue: VecDeque::new(),
-            live: HashMap::new(),
-            clients: HashMap::new(),
-            total_bytes: 0,
-            oldest_submitted_at: None,
-            next_id: 1,
-            limits,
-        }
-    }
-
-    pub(super) fn submit(
-        &mut self,
-        key: K,
-        payload: T,
-        bytes: usize,
-        now: Duration,
-    ) -> Result<JobId, Refused> {
-        let load = self.clients.get(&key);
-        let (jobs, held) = load.map_or((0, 0), |load| (load.jobs, load.bytes));
-        if jobs >= self.limits.client_jobs {
-            return Err(Refused::ClientJobs);
-        }
-        if held.saturating_add(bytes) > self.limits.client_bytes {
-            return Err(Refused::ClientBytes);
-        }
-        if self.total_bytes.saturating_add(bytes) > self.limits.total_bytes {
-            return Err(Refused::TotalBytes);
-        }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let load = self.clients.entry(key.clone()).or_default();
-        load.jobs += 1;
-        load.bytes += bytes;
-        self.total_bytes += bytes;
-        self.oldest_submitted_at = Some(self.oldest_submitted_at.map_or(now, |old| old.min(now)));
-        self.live.insert(
-            id,
-            Live {
-                key: key.clone(),
-                bytes,
-                submitted_at: now,
-                running: false,
-                cancelled: false,
-            },
-        );
-        self.queue.push_back(Entry { id, key, payload });
-        Ok(id)
-    }
-
-    /// The oldest queued job whose client has nothing running.
-    pub(super) fn next(&mut self) -> Option<(JobId, T)> {
-        let position = self.queue.iter().position(|entry| {
-            self.clients
-                .get(&entry.key)
-                .is_none_or(|load| load.running == 0)
-        })?;
-        let entry = self.queue.remove(position)?;
-        if let Some(load) = self.clients.get_mut(&entry.key) {
-            load.running += 1;
-        }
-        if let Some(live) = self.live.get_mut(&entry.id) {
-            live.running = true;
-        }
-        Some((entry.id, entry.payload))
-    }
-
-    fn release(&mut self, id: JobId) -> Option<Live<K>> {
-        let live = self.live.remove(&id)?;
-        if self.oldest_submitted_at == Some(live.submitted_at) {
-            self.refresh_oldest_submission();
-        }
-        self.total_bytes = self.total_bytes.saturating_sub(live.bytes);
-        if let Some(load) = self.clients.get_mut(&live.key) {
-            load.jobs = load.jobs.saturating_sub(1);
-            load.bytes = load.bytes.saturating_sub(live.bytes);
-            if live.running {
-                load.running = load.running.saturating_sub(1);
-            }
-            if load.jobs == 0 && load.running == 0 {
-                self.clients.remove(&live.key);
-            }
-        }
-        Some(live)
-    }
-
-    fn refresh_oldest_submission(&mut self) {
-        self.oldest_submitted_at = self.live.values()
-            .filter(|live| !live.cancelled)
-            .map(|live| live.submitted_at)
-            .min();
-    }
-
-    /// Completion publication and the expiry sweep share this lock. The
-    /// worker winning the lock after the deadline cannot publish success.
-    fn finish(&mut self, id: JobId, now: Duration) -> Finish {
-        match self.release(id) {
-            None => Finish::Cancelled,
-            Some(live) if live.cancelled => Finish::Cancelled,
-            Some(live) if now.saturating_sub(live.submitted_at) >= SNAPSHOT_JOB_BUDGET => Finish::Expired,
-            Some(_) => Finish::Wanted,
-        }
-    }
-
-    fn has_worker_demand(&self, available: usize) -> bool {
-        self.clients.values().filter(|load| load.jobs != 0 && load.running == 0)
-            .nth(available).is_some()
-    }
-
-    /// Cancel a job. A queued job vanishes at once; a running one cannot be
-    /// interrupted (the read is a blocking call), so it keeps its budget and its
-    /// client's running slot until it returns and its result is then dropped.
-    pub(super) fn cancel(&mut self, id: JobId) {
-        let running = match self.live.get_mut(&id) {
-            Some(live) if live.running => {
-                live.cancelled = true;
-                let submitted_at = live.submitted_at;
-                if self.oldest_submitted_at == Some(submitted_at) {
-                    self.refresh_oldest_submission();
-                }
-                return;
-            }
-            Some(_) => false,
-            None => return,
-        };
-        debug_assert!(!running);
-        self.queue.retain(|entry| entry.id != id);
-        self.release(id);
-    }
-
-    /// Jobs older than `budget` that nobody has cancelled yet.
-    pub(super) fn expired(&self, now: Duration, budget: Duration) -> Vec<JobId> {
-        if !self.has_expired(now, budget) {
-            return Vec::new();
-        }
-        self.live
-            .iter()
-            .filter(|(_, live)| !live.cancelled && now.saturating_sub(live.submitted_at) >= budget)
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
-    pub(super) fn has_expired(&self, now: Duration, budget: Duration) -> bool {
-        self.oldest_submitted_at
-            .is_some_and(|oldest| now.saturating_sub(oldest) >= budget)
-    }
-
-    pub(super) fn has_queued(&self) -> bool {
-        !self.queue.is_empty()
-    }
-
-    #[cfg(test)]
-    fn held_bytes(&self) -> usize {
-        self.total_bytes
-    }
-}
+use super::snapshot_queue::{FairQueue, Finish, JobId, Limits, Refused};
+use super::snapshot_releases::SnapshotReleases;
 
 /// What to read, fully planned on the UI thread and executable anywhere.
 pub(super) struct SnapshotSpec {
@@ -483,6 +268,7 @@ struct Shared {
 struct ServiceState {
     queue: FairQueue<ClientId, SnapshotSpec>,
     done: Vec<Completion>,
+    releases: SnapshotReleases<wl_buffer::WlBuffer>,
     workers: usize,
     running: usize,
     waker: Option<UiWakeSender>,
@@ -513,6 +299,7 @@ impl SnapshotService {
                         total_bytes: SNAPSHOT_TOTAL_BYTES,
                     }),
                     done: Vec::new(),
+                    releases: SnapshotReleases::new(),
                     workers: 0,
                     running: 0,
                     waker: None,
@@ -570,8 +357,16 @@ impl SnapshotService {
         Ok(id)
     }
 
-    pub(super) fn cancel(&self, id: JobId) {
-        self.shared.lock().queue.cancel(id);
+    /// A running read still uses the client buffer after cancellation. Keep
+    /// its release on the UI thread until that read has actually returned.
+    pub(super) fn cancel_with_release(&self, id: JobId, release: Option<wl_buffer::WlBuffer>) -> Option<wl_buffer::WlBuffer> {
+        let mut state = self.shared.lock();
+        let running = state.queue.cancel(id);
+        state.releases.cancel(id, running, release)
+    }
+
+    pub(super) fn take_cancelled_releases(&self) -> Vec<wl_buffer::WlBuffer> {
+        self.shared.lock().releases.take()
     }
 
     pub(super) fn take_completions(&self) -> Vec<Completion> {
@@ -611,7 +406,7 @@ impl SnapshotService {
     /// submission makes the common no-completion path independent of job count.
     pub(super) fn needs_service(&self) -> bool {
         let state = self.shared.lock();
-        !state.done.is_empty()
+        !state.done.is_empty() || state.releases.has_ready()
             || state.queue.has_expired(self.shared.now(), SNAPSHOT_JOB_BUDGET)
     }
 }
@@ -639,9 +434,15 @@ fn worker(shared: Arc<Shared>, mut run: impl FnMut(SnapshotSpec) -> io::Result<S
             Finish::Expired => Some(Err(io::ErrorKind::TimedOut.into())),
             Finish::Cancelled => None,
         };
-        let waker = result.map(|result| {
+        let mut notify = false;
+        if let Some(result) = result {
             state.done.push(Completion { id, result });
-        }).and_then(|()| state.waker.clone());
+            notify = true;
+        }
+        if state.releases.finished(id) {
+            notify = true;
+        }
+        let waker = notify.then(|| state.waker.clone()).flatten();
         let more = state.queue.has_queued();
         drop(state);
         if more {
@@ -783,6 +584,53 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_running_snapshot_defers_buffer_release_until_finish() {
+        assert_running_snapshot_defers_buffer_release(false);
+    }
+
+    #[test]
+    fn expired_running_snapshot_defers_buffer_release_until_finish() {
+        assert_running_snapshot_defers_buffer_release(true);
+    }
+
+    fn assert_running_snapshot_defers_buffer_release(expire_first: bool) {
+        use wayland_server::protocol::wl_buffer::WlBuffer;
+        let display = super::super::tests::test_display();
+        let mut handle = display.handle();
+        let (server, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let client = handle.insert_client(server, Arc::new(WaylandClientState::default())).unwrap();
+        let buffer = client.create_resource::<WlBuffer, _, WaylandState>(
+            &handle, 1, super::super::dmabuf::RefusedDmabufBuffer,
+        ).unwrap();
+        let service = SnapshotService::new();
+        let fd = Arc::new(tempfile_with(&[0; 4]));
+        let id = {
+            let mut state = service.shared.lock();
+            let spec = SnapshotSpec { fd, read_start: 0, read_len: 4,
+                layout: SnapshotLayout::Full { width: 1, height: 1, stride: 4, has_alpha: true } };
+            let id = state.queue.submit(client.id(), spec, 4, Duration::ZERO).unwrap();
+            assert!(state.queue.next().is_some());
+            id
+        };
+        if expire_first {
+            let mut state = service.shared.lock();
+            let expired = state.queue.expired(SNAPSHOT_JOB_BUDGET, SNAPSHOT_JOB_BUDGET);
+            assert_eq!(expired, vec![id]);
+            assert!(state.queue.cancel(id));
+        }
+        assert!(service.cancel_with_release(id, Some(buffer)).is_none());
+        assert!(service.take_cancelled_releases().is_empty());
+        {
+            let mut state = service.shared.lock();
+            assert_eq!(state.queue.finish(id, Duration::ZERO), Finish::Cancelled);
+            assert!(state.releases.finished(id));
+        }
+        assert!(service.needs_service());
+        assert_eq!(service.take_cancelled_releases().len(), 1);
+        assert!(service.take_cancelled_releases().is_empty());
+    }
+
+    #[test]
     fn blit_damage_is_transactional() {
         let mut dst = Arc::new(vec![0_u32; 4 * 4]);
         let damage = Rect { x: 1, y: 1, width: 2, height: 2 };
@@ -812,6 +660,7 @@ mod tests {
             state: Mutex::new(ServiceState {
                 queue: FairQueue::new(limits_big()),
                 done: Vec::new(),
+                releases: SnapshotReleases::new(),
                 workers: 0,
                 running: 0,
                 waker: None,

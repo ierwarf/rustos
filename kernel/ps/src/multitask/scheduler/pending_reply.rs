@@ -17,8 +17,8 @@
 //! - **Evidence:** `tests` below; the differential against the unfused path is the
 //!   `ipc_rt_intra_process` probe.
 use super::{resident, runqueue, task_directory};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+mod cell;
+use cell::Cell;
 use kernel_ipc_runtime::api::ReplyCompletion;
 use nucleus_core::util::cache_padded::CachePadded;
 use nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
@@ -30,16 +30,8 @@ struct Pending {
     completion: ReplyCompletion,
 }
 
-struct Cell {
-    present: AtomicBool,
-    value: UnsafeCell<Option<Pending>>,
-}
-
-// SAFETY: element `cpu` is read and written only by `cpu` with its IRQs masked.
-unsafe impl Sync for Cell {}
-
 static CELLS: [CachePadded<Cell>; MAX_TRACKED_CPUS] = [const {
-    CachePadded::new(Cell { present: AtomicBool::new(false), value: UnsafeCell::new(None) })
+    CachePadded::new(Cell::new())
 }; MAX_TRACKED_CPUS];
 
 fn masked<R>(f: impl FnOnce(usize) -> R) -> R {
@@ -61,7 +53,7 @@ fn masked<R>(f: impl FnOnce(usize) -> R) -> R {
 pub(in crate::multitask) fn present() -> bool {
     let cpu = nucleus_core::util::lockdep::current_cpu_index();
     // ORDERING: Relaxed; CPU-private, written by this CPU only.
-    CELLS.get(cpu).is_some_and(|cell| cell.present.load(Ordering::Relaxed))
+    CELLS.get(cpu).is_some_and(|cell| cell.present())
 }
 
 /// The caller sits Blocked on a reply wait on `cpu`: the case where holding its wake
@@ -99,29 +91,15 @@ pub(in crate::multitask) fn stash(
     }
     masked(|cpu| {
         let Some(cell) = CELLS.get(cpu) else { return false };
-        // SAFETY: see `Cell`.
-        let slot = unsafe { &mut *cell.value.get() };
-        if slot.is_some() || !caller_parked_on(completion.caller_task_id, cpu) {
-            return false;
-        }
-        *slot = Some(Pending { replier, reply, completion });
-        // ORDERING: Relaxed; CPU-private.
-        cell.present.store(true, Ordering::Relaxed);
-        true
+        cell.stash(Pending { replier, reply, completion }, || {
+            caller_parked_on(completion.caller_task_id, cpu)
+        })
     })
 }
 
 fn take_with(cpu: usize, only_for: Option<u64>) -> Option<(u64, ReplyCompletion)> {
     let cell = CELLS.get(cpu)?;
-    // SAFETY: see `Cell`.
-    let slot = unsafe { &mut *cell.value.get() };
-    let pending = (*slot)?;
-    if only_for.is_some_and(|task| task != pending.replier) {
-        return None;
-    }
-    *slot = None;
-    // ORDERING: Relaxed; CPU-private.
-    cell.present.store(false, Ordering::Relaxed);
+    let pending = cell.take(only_for)?;
     Some((pending.reply, pending.completion))
 }
 
@@ -144,9 +122,7 @@ pub(in crate::multitask) fn take_any() -> Option<(u64, ReplyCompletion)> {
 /// Forget every cell (boot reset, before any CPU publishes).
 pub(in crate::multitask) fn reset() {
     for cell in &CELLS {
-        // SAFETY: boot reset precedes any other CPU's access.
-        unsafe { *cell.value.get() = None };
-        cell.present.store(false, Ordering::Relaxed);
+        cell.reset();
     }
 }
 
@@ -159,20 +135,16 @@ mod tests {
         reset();
         masked(|cpu| {
             let cell = &CELLS[cpu];
-            // SAFETY: test owns this CPU index.
-            unsafe {
-                *cell.value.get() = Some(Pending {
-                    replier: 7,
-                    reply: 9,
-                    completion: ReplyCompletion { caller_task_id: 3, scheduling_context: None },
-                })
-            };
-            cell.present.store(true, Ordering::Relaxed);
+            assert!(cell.stash(Pending {
+                replier: 7,
+                reply: 9,
+                completion: ReplyCompletion { caller_task_id: 3, scheduling_context: None },
+            }, || true));
             assert!(take_with(cpu, Some(8)).is_none());
-            assert!(cell.present.load(Ordering::Relaxed));
+            assert!(cell.present());
             assert_eq!(take_with(cpu, Some(7)).map(|(reply, _)| reply), Some(9));
             assert!(take_with(cpu, None).is_none());
-            assert!(!cell.present.load(Ordering::Relaxed));
+            assert!(!cell.present());
         });
         // Same test: the cells are process-wide statics.
         let completion = ReplyCompletion { caller_task_id: 3, scheduling_context: None };

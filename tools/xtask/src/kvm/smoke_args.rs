@@ -33,6 +33,8 @@ struct SmokeOptions {
     /// Persistent `/data` disk image reused across runs (kvm-run, kvm-smoke).
     data_disk: Option<PathBuf>,
     rustos_vcpus: u8,
+    /// Interactive desktop runs need room for real applications, not just boot.
+    desktop_memory_default: bool,
     smp_iteration: bool,
     /// Keep both guests up this many seconds after readiness was accepted
     /// (`--hold-seconds`, `guest.rs::hold_after_readiness`). The run passes only
@@ -153,6 +155,7 @@ where
         writable_storage: false,
         data_disk: None,
         rustos_vcpus: DEFAULT_RUSTOS_VCPUS,
+        desktop_memory_default: false,
         smp_iteration: false,
         hold_seconds: None,
         launch_desktop: None,
@@ -444,14 +447,16 @@ where
         options.dvm_block_shmem = true;
         options.dvm_network_shmem = true;
         options.writable_storage = true;
-        if options.launch_desktop.is_none() {
-            options.launch_desktop = Some(String::from("chrome.desktop"));
+        match options.launch_desktop.as_deref() {
+            None => options.launch_desktop = Some(String::from("chrome.desktop")),
+            Some("chrome.desktop") => {},
+            Some(other) => bail!("--chrome-web-probe cannot launch {other} instead of chrome.desktop"),
         }
         if options.hold_seconds.is_none()
             && options.min_ui_fps.is_none()
             && matches!(options.recovery_probe, RecoveryProbe::None)
         {
-            options.hold_seconds = Some(8);
+            options.hold_seconds = Some(30);
         }
         // Chrome's first window arrives tens of seconds after the launch is
         // accepted; capturing at the `launched` marker photographs the desktop.

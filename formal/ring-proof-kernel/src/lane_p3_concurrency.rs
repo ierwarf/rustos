@@ -13,6 +13,37 @@ macro_rules! netd_concurrency {
             use rustos_user_abi::syscall::net_broker_batch_frame;
 
             #[test]
+            fn exact_ack_races_completion_without_retiring_other_custody() {
+                use crate::lane_p3::$variant::{RefReplayEntry, netd_ref_ack::acknowledge_ref_result_in};
+                use rustos_user_abi::syscall::NetdRefAckWire;
+                use std::collections::HashMap;
+                $run(|| {
+                    let mut log = HashMap::new();
+                    log.insert((7, 1, 2), RefReplayEntry { op: 3, socket_token: 9, complete: false });
+                    log.insert((8, 1, 2), RefReplayEntry { op: 3, socket_token: 9, complete: true });
+                    let log = Arc::new(Mutex::new(log));
+                    let completion = {
+                        let log = log.clone();
+                        thread::spawn(move || log.lock().unwrap().get_mut(&(7, 1, 2)).unwrap().complete = true)
+                    };
+                    let ack = NetdRefAckWire { operation_hi: 1, operation_lo: 2, socket_token: 9, op: 3, ..Default::default() };
+                    {
+                        let mut guard = log.lock().unwrap();
+                        let wrong = NetdRefAckWire { socket_token: 10, ..ack };
+                        assert_eq!(acknowledge_ref_result_in(&mut guard, 7, &wrong), 71);
+                        assert!(guard.contains_key(&(7, 1, 2)));
+                        let result = acknowledge_ref_result_in(&mut guard, 7, &ack);
+                        assert!(result == 0 || result == 16);
+                    }
+                    completion.join().unwrap();
+                    let mut guard = log.lock().unwrap();
+                    assert_eq!(acknowledge_ref_result_in(&mut guard, 7, &ack), 0);
+                    assert!(!guard.contains_key(&(7, 1, 2)));
+                    assert!(guard.contains_key(&(8, 1, 2)));
+                });
+            }
+
+            #[test]
             fn refund_publication_cannot_be_slept_through() {
                 $run(|| {
                     let state = Arc::new((EpochWake::<false>::new(), Mutex::new(None)));

@@ -1,0 +1,7 @@
+# Storaged readiness book, serialized by its production book lock.
+source	net_storage_readiness_book	lane_net_storage	3	loom,shuttle	services/storaged/src/readiness_book.rs	Storaged readiness proof and subscriber enrolment
+mirror	net_storage_readiness_book	services/storaged/src/readiness_subscription.rs	let target = lock().publish(generation);
+mirror	net_storage_readiness_book	services/storaged/src/readiness_subscription.rs	lock().enrol(endpoint)
+proof	net-storage-readiness-enrol	loom+shuttle	net_storage_readiness_book	readiness_enrol_racing_publish_observes_proof_or_notification	An enrolment racing publication sees its proof or is selected for notification
+proof	net-storage-stale-refusal	loom+shuttle	net_storage_readiness_book	refused_old_endpoint_cannot_remove_replacement	A refused old endpoint cannot erase a different replacement enrolment
+proof	net-storage-readiness-recovery	loom+shuttle	net_storage_readiness_book	enrol_racing_same_generation_recovery_tracks_each_transition	A racing enrolment samples or is selected for each revoke and same generation republish

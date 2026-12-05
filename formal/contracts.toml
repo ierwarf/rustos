@@ -1021,6 +1021,10 @@ path = "kernel/io-manager/src/io/dvm_display/app_buffer_event.rs"
 models = ["app-buffer-custody/AppBufferCustody", "scheduler-wakeup/SchedulerWakeup"]
 
 [[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_display/app_buffer_waiters.rs"
+models = ["app-buffer-custody/AppBufferCustody", "scheduler-wakeup/SchedulerWakeup"]
+
+[[source_mappings]]
 path = "kernel/ps/src/user/handles/device_buffer.rs"
 models = ["app-buffer-custody/AppBufferCustody"]
 
@@ -1081,6 +1085,12 @@ path = "kernel/io-manager/src/io/dvm_block.rs"
 severity = "critical"
 flows = ["dvm-block-ingress", "dvm-block-startup", "dvm-volume-io", "durable-block-mutation"]
 reason = "Shared-ring storage authority, slot reuse, mutation durability, and revoke are data-loss boundaries."
+
+[[risk_surfaces]]
+path = "kernel/io-manager/src/io/dvm_block/waiters.rs"
+severity = "critical"
+flows = ["dvm-block-ingress", "dvm-block-startup"]
+reason = "Completion or startup readiness must not strand a waiter racing registration."
 
 [[risk_surfaces]]
 path = "kernel/io-manager/src/driver/mmio.rs"
@@ -1439,6 +1449,13 @@ models = ["cpu-online-lifecycle/CpuOnlineLifecycle"]
 
 [[source_mappings]]
 path = "kernel/io-manager/src/io/dvm_block.rs"
+models = [
+    "dvm-block-startup/DvmBlockStartup",
+    "dvm-block-transport/DvmBlockTransport",
+]
+
+[[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_block/waiters.rs"
 models = [
     "dvm-block-startup/DvmBlockStartup",
     "dvm-block-transport/DvmBlockTransport",

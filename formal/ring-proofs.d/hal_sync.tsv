@@ -1,0 +1,11 @@
+# LocalDescription source is retained; unrelated global registry and token singleton are disabled in the model.
+source	hal_local_wait	lane_hal_sync	0	kani,loom,shuttle	kernel/ps/src/user/local_wait.rs	LocalDescription reference and close authority
+rule	hal_local_wait	use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};	// The registry-only lock is not part of this witness.
+rule	hal_local_wait	crate::user::linux::EPOLLIN	1
+rule	hal_local_wait	crate::user::linux::EPOLLOUT	4
+rule	hal_local_wait	static NEXT_TOKEN: AtomicU64	#[cfg(any())] static NEXT_TOKEN: AtomicU64
+rule	hal_local_wait	pub fn allocate_token() -> Option<u64> {	#[cfg(any())] pub fn allocate_token() -> Option<u64> {
+rule	hal_local_wait	const REGISTRY_CAPACITY: usize = 8192;	#[cfg(any())] mod registry { use super::*; const REGISTRY_CAPACITY: usize = 8192;
+rule	hal_local_wait	/// Active timer deadline of `token` in monotonic nanoseconds, if any.	} /// Active timer deadline of `token` in monotonic nanoseconds, if any.
+rule	hal_local_wait	pub fn deadline_ns_of(token: u64) -> Option<u64> {	#[cfg(any())] pub fn deadline_ns_of(token: u64) -> Option<u64> {
+proof	hal-local-description-close	loom+shuttle	hal_local_wait	hal_local_description_close_races_acquire	A successful pin keeps the description open until its own release; a final close prevents resurrection

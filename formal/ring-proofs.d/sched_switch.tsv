@@ -1,0 +1,3 @@
+# Pair control source is registered in lf_d.tsv; these are deliberately quiescent-owner witnesses.
+proof	sched-switch-post-boundaries	loom+shuttle	lfd_pair_control	pair_switch_refuses_posts_until_successor_is_published	With the owner quiescent during each remote post, switching refuses old-partner posts and a successor wake is captured on break
+proof	sched-switch-cancel-wake	loom+shuttle	lfd_pair_control	pair_cancel_restores_old_partner_and_preserves_remote_wake	With the owner quiescent during the remote post, cancellation preserves old-partner identity and its recorded wake blocks a later switch

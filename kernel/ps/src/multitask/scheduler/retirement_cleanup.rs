@@ -15,20 +15,14 @@ use super::{FIRST_DYNAMIC_TASK_SLOT, TaskRetireReason, reclaim::RetirementSideEf
 use crate::multitask::RetiredTaskCleanup;
 
 mod busy;
+mod kernel_ack;
+use kernel_ack::KernelState;
 pub(in crate::multitask) mod executor;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CleanupState {
     Vacant,
     Pending(RetiredTaskCleanup),
     Claimed(RetiredTaskCleanup),
-    Complete,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KernelState {
-    Vacant,
-    Pending(RetirementSideEffect),
-    Claimed(RetirementSideEffect),
     Complete,
 }
 
@@ -40,7 +34,7 @@ struct SlotState {
     deferred: Option<TaskRetireReason>,
     producing: bool,
     cleanup: CleanupState,
-    kernel: KernelState,
+    kernel: KernelState<RetirementSideEffect>,
     reset_seal: Option<u64>,
     reset_nonce: u64,
     producer: Option<producer::Record>,
@@ -279,23 +273,18 @@ impl CleanupCell {
 
     fn claim_kernel(&self) -> Option<(u64, RetirementSideEffect)> {
         let mut state = self.state.lock();
-        if state.producer.is_some() {
-            return None;
-        }
-        let KernelState::Pending(effects) = state.kernel else {
-            return None;
-        };
-        state.kernel = KernelState::Claimed(effects);
-        Some((state.generation, effects))
+        let generation = state.generation;
+        let producer_present = state.producer.is_some();
+        state.kernel.claim(generation, producer_present)
     }
 
     fn complete_kernel(&self, generation: u64, effects: RetirementSideEffect) -> bool {
         let mut state = self.state.lock();
-        if state.generation != generation || state.kernel != KernelState::Claimed(effects) {
+        let current_generation = state.generation;
+        if !state.kernel.complete(current_generation, generation, effects) {
             return false;
         }
         state.kernel_done_generation = generation;
-        state.kernel = KernelState::Complete;
         true
     }
 

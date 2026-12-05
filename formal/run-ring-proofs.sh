@@ -12,7 +12,9 @@ artifact_dir="${RING_PROOFS_ARTIFACT_DIR:-$repo_root/build/formal/ring-proofs}"
 mkdir -p "$artifact_dir"
 python3 formal/check-ring-proofs.py
 crate=formal/ring-proof-kernel
-if ! cargo test -q --manifest-path "$crate/Cargo.toml" >"$artifact_dir/loom-shuttle.log" 2>&1; then
+# Parallel test runs have emitted Shuttle execution-state diagnostics while
+# returning success. Use the clean serial execution mode for gate evidence.
+if ! cargo test -q --manifest-path "$crate/Cargo.toml" -- --test-threads=1 >"$artifact_dir/loom-shuttle.log" 2>&1; then
     tail -n 60 "$artifact_dir/loom-shuttle.log" >&2
     echo "ring-proofs: loom/shuttle failed" >&2
     exit 1

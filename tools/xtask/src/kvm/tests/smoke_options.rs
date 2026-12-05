@@ -323,6 +323,20 @@
         assert_eq!(probe.launch_desktop.as_deref(), Some("chrome.desktop"));
         assert!(probe.expected_markers.contains(&super::launch_desktop_launched_marker("chrome.desktop")));
         assert!(probe.expected_markers.iter().any(|m| m == "wayland_windows=2"));
-        assert_eq!(probe.hold_seconds, Some(8));
+        assert_eq!(probe.hold_seconds, Some(30));
         assert!(parse(&["--chrome-web-probe", "--storage-dvm-only"]).is_err());
+        assert!(parse(&["--chrome-web-probe", "--launch-desktop", "shell.desktop"]).is_err());
+    }
+
+    #[test]
+    fn desktop_memory_does_not_change_benchmark_or_pressure_profiles() {
+        let default = parse(&[]).unwrap();
+        assert_eq!(super::select_rustos_guest_memory_mib(&default, None).unwrap(), 2048);
+        let mut browser = parse(&["--chrome-web-probe"]).unwrap();
+        assert_eq!(super::select_rustos_guest_memory_mib(&browser, None).unwrap(), 4096);
+        assert_eq!(super::select_rustos_guest_memory_mib(&browser, Some("2048")).unwrap(), 2048);
+        assert!(super::select_rustos_guest_memory_mib(&browser, Some("1024")).is_err());
+        browser = default;
+        browser.desktop_memory_default = true;
+        assert_eq!(super::select_rustos_guest_memory_mib(&browser, None).unwrap(), 4096);
     }

@@ -1,0 +1,9 @@
+# Range-rewrite interval, with the process directory replaced by one initialized cell.
+source	pager_rewrite_epoch	lane_pager_epoch	0	loom,shuttle	kernel/ps/src/multitask/pager_vma/rewrite_epoch.rs	whole-range rewrite epoch
+rule	pager_rewrite_epoch	use crate::multitask::slot_dir::AtomicDir;	use super::AtomicDir;
+rule	pager_rewrite_epoch	pub(super) static REWRITE_EPOCHS: AtomicDir<AtomicU64> = AtomicDir::new();	pub static REWRITE_EPOCHS: crate::ProofTable<AtomicDir<AtomicU64>> = crate::ProofTable::new();
+rule	pager_rewrite_epoch	REWRITE_EPOCHS.ensure	REWRITE_EPOCHS.table().ensure
+rule	pager_rewrite_epoch	.get(handle.index())	.table().get(handle.index())
+rule	pager_rewrite_epoch	pub(in crate::multitask)	pub
+rule	pager_rewrite_epoch	pub(super)	pub
+proof	pager-rewrite-scan	loom+shuttle	pager_rewrite_epoch	rewrite_gap_never_returns_as_stable	an observed temporary empty publication cannot pass the whole-range epoch recheck

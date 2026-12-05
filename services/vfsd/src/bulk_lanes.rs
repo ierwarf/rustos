@@ -118,106 +118,21 @@ struct LaneJob {
     operation_end_ns: u64,
 }
 
-/// Rendezvous between one caller and the helpers for one [`LaneJob`].
-struct JobSlot {
-    /// The slot is reserved by a caller (published or not).
-    owned: AtomicBool,
-    /// `PUBLISHED` bit plus the number of pinned helpers; also the futex word a
-    /// retiring caller waits on.
-    state: AtomicU32,
-    job: AtomicPtr<LaneJob>,
-}
-
-const PUBLISHED: u32 = 1 << 31;
-
-/// A helper's pin on a published job; the caller cannot retire while it lives.
-struct Pinned<'a> {
-    slot: &'a JobSlot,
-    job: &'a LaneJob,
-}
-
-impl Deref for Pinned<'_> {
-    type Target = LaneJob;
-    fn deref(&self) -> &LaneJob {
-        self.job
-    }
-}
-
-impl Drop for Pinned<'_> {
-    fn drop(&mut self) {
-        // ORDERING: Release orders every access to the job before the caller's
-        // Acquire observation of a zero pin count.
-        let previous = self.slot.state.fetch_sub(1, Ordering::AcqRel);
-        if previous & !PUBLISHED == 1 {
-            futex_wake(&self.slot.state, 1);
-        }
-    }
-}
-
-impl JobSlot {
-    const fn new() -> Self {
-        Self {
-            owned: AtomicBool::new(false),
-            state: AtomicU32::new(0),
-            job: AtomicPtr::new(core::ptr::null_mut()),
-        }
-    }
-
-    fn reserve(&self) -> bool {
-        self.owned
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    /// Makes `job` visible to helpers. The caller must `retire` before `job`
-    /// goes out of scope.
-    fn publish(&self, job: &LaneJob) {
-        self.job
-            .store(core::ptr::from_ref(job).cast_mut(), Ordering::Relaxed);
-        // ORDERING: Release publishes the job pointer and its fields to a
-        // helper whose pinning CAS Acquires this state.
-        self.state.fetch_or(PUBLISHED, Ordering::Release);
-    }
-
-    fn pin(&self) -> Option<Pinned<'_>> {
-        loop {
-            let state = self.state.load(Ordering::Acquire);
-            if state & PUBLISHED == 0 {
-                return None;
-            }
-            if self
-                .state
-                .compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                // SAFETY: the pin was taken while PUBLISHED was set, and the
-                // owner keeps the job alive until the pin count is zero.
-                let job = unsafe { &*self.job.load(Ordering::Acquire) };
-                return Some(Pinned { slot: self, job });
+// Loom supplies a non-const constructor for the same slot implementation.
+macro_rules! slot_constructor {
+    () => {
+        pub(super) const fn new() -> Self {
+            Self {
+                owned: AtomicBool::new(false),
+                state: AtomicU32::new(0),
+                job: AtomicPtr::new(core::ptr::null_mut()),
             }
         }
-    }
-
-    /// Unpublishes, waits for every pinned helper to let go, and frees the slot.
-    fn retire(&self) {
-        self.state.fetch_and(!PUBLISHED, Ordering::AcqRel);
-        for _ in 0..RETIRE_SPIN_BEFORE_PARK {
-            if self.state.load(Ordering::Acquire) == 0 {
-                self.owned.store(false, Ordering::Release);
-                return;
-            }
-            core::hint::spin_loop();
-        }
-        loop {
-            let state = self.state.load(Ordering::Acquire);
-            if state == 0 {
-                break;
-            }
-            futex_wait(&self.state, state, PARK_NS);
-        }
-        self.owned.store(false, Ordering::Release);
-    }
+    };
 }
+#[path = "bulk_lanes_slot.rs"]
+mod bulk_lanes_slot;
+use bulk_lanes_slot::*;
 
 static JOB_SLOTS_TABLE: [JobSlot; JOB_SLOTS] = [const { JobSlot::new() }; JOB_SLOTS];
 /// Bumped on every publish; idle helpers park on it.
@@ -243,7 +158,7 @@ pub(super) fn read_parallel(
     if !ensure_helpers() {
         return None;
     }
-    let slot = JOB_SLOTS_TABLE.iter().find(|slot| slot.reserve())?;
+    let slot = JOB_SLOTS_TABLE.iter().find_map(JobSlot::reserve)?;
     let job = LaneJob {
         cursor,
         generation,
@@ -255,14 +170,14 @@ pub(super) fn read_parallel(
         out_len: out.len(),
         operation_end_ns,
     };
-    slot.publish(&job);
-    WORK.fetch_add(1, Ordering::Release);
-    futex_wake(&WORK, HELPER_LANES);
-    let mut caller_request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
-    run_lane(&job, &mut caller_request, caller_response);
-    job.cursor
-        .wait_until_finished(|word, expected| futex_wait(word, expected, PARK_NS));
-    slot.retire();
+    slot.with_job(&job, || {
+        WORK.fetch_add(1, Ordering::Release);
+        futex_wake(&WORK, HELPER_LANES);
+        let mut caller_request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
+        run_lane(&job, &mut caller_request, caller_response);
+        job.cursor
+            .wait_until_finished(|word, expected| futex_wait(word, expected, PARK_NS));
+    });
     let error = job.cursor.error();
     Some(if error == 0 { Ok(()) } else { Err(error) })
 }

@@ -237,6 +237,36 @@ fn prepared_grant_keeps_its_funder_after_donation_publication_changes() {
 }
 
 #[test]
+fn lane_forward_moves_original_funding_and_charge_span_until_one_settlement() {
+    let _runtime = scheduling_runtime::test_serial_guard();
+    let _queue = runqueue::test_serial_guard();
+    scheduling_runtime::reset_for_test();
+    runqueue::reset_before_publication();
+    let (stamp, policy, identity) = runtime(61, 93021);
+    let pin = scheduling_runtime::pin_published_funding(stamp, 0, 93021, 0xaaa).unwrap();
+    install(0, ExecutionInterval { slot: 60, task_id: 93022, running_generation: 1,
+        start_ticks: 1, start_local_ns: 100, charge_from_ticks: 1,
+        charge_from_local_ns: 100, funding: Some(pin) });
+    assert!(!scheduling_runtime::close_for_reclaim(61, identity));
+    assert!(!can_forward(0, 60, 93022, 999));
+    assert!(can_forward(0, 60, 93022, 93021));
+    let clock = crate::arch::rtc::ClockSample { ticks: 2, monotonic_nanos: 200, local_nanos: Some(200) };
+    assert_eq!(forward(0, (60, 93022), (62, 93023, 2), 0xbbb, &clock), 100);
+    assert!(!can_forward(0, 60, 93022, 93021));
+    assert!(can_forward(0, 62, 93023, 93021));
+    assert!(!scheduling_runtime::close_for_reclaim(61, identity));
+    let ConsumedInterval::Active(interval) = consume(0, 62, 93023) else { panic!("lost forwarded interval"); };
+    assert_eq!(interval.charge_elapsed_ns(3, Some(4_600), |_, _| panic!("wrong clock")), 4_500);
+    let (owner, outcome) = interval.charge(100, 4_500).unwrap();
+    assert_eq!(owner, 93021);
+    assert!(outcome.exhausted);
+    assert_eq!(scheduling_runtime::runtime_snapshot(61, identity, policy).unwrap().timeout_fault_reply, 0xbbb);
+    assert!(matches!(consume(0, 62, 93023), ConsumedInterval::AlreadySettled));
+    assert!(scheduling_runtime::close_for_reclaim(61, identity));
+    scheduling_runtime::reset_for_test();
+}
+
+#[test]
 fn original_current_snapshot_retains_exact_timeout_reply_and_pair_after_shared_exhaustion() {
     let _runtime = scheduling_runtime::test_serial_guard();
     let _queue = runqueue::test_serial_guard();

@@ -1,0 +1,4 @@
+# runtimed launch progress publication and broker wake
+source	runtime_progress_notify	lane_runtime_wake	3	kani,loom,shuttle	services/runtimed/src/progress_notify.rs	launch worker publish-before-notify seam
+proof	runtime-progress-notify	loom+shuttle	runtime_progress_notify	progress_wake_observes_published_record	a latched wake following successful queue publication cannot leave the record unseen
+proof	runtime-progress-notify-failure	loom+shuttle	runtime_progress_notify	failed_publish_never_notifies	failed publication does not emit a notification

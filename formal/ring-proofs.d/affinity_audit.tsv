@@ -1,0 +1,5 @@
+source	affinity_audit_publication	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/scheduler/runqueue/affinity_payload/publication.rs	versioned affinity snapshot under a serialized writer
+rule	affinity_audit_publication	pub(super)	pub(crate)
+mirror	affinity_audit_publication	kernel/ps/src/multitask/scheduler/runqueue/affinity_payload.rs	publication::store(&affinity.version, &affinity.task_mask, &affinity.process_mask,
+mirror	affinity_audit_publication	kernel/ps/src/multitask/scheduler/runqueue/affinity_payload.rs	publication::snapshot(&affinity.version, &affinity.task_mask, &affinity.process_mask,
+proof	affinity-audit-coherent-snapshot	loom+shuttle	affinity_audit_publication	affinity_audit_snapshot_races_writer	An unlocked reader observes a complete old or new commit or the fail-closed record while a serialized writer replaces the masks

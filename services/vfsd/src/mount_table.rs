@@ -312,6 +312,14 @@ impl MountTable {
         None
     }
 
+    /// Remove a writable /data mount whose recovery could not be completed.
+    /// Store its error so neither mount selection nor readiness can fall back
+    /// to the boot volume for this path.
+    pub fn quarantine_data(&mut self, errno: i32) {
+        self.entries.retain(|entry| entry.mount_point != "/data");
+        self.data_mount = DataMountStatus::Unavailable(errno);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -424,6 +432,9 @@ impl MountTable {
     /// Resolves an absolute normalized path to `(mount_entry, relative_path)`
     /// using longest mount-point prefix matching.
     pub fn resolve<'a>(&'a self, abs_path: &'a str) -> Option<(&'a MountEntry, &'a str)> {
+        if self.data_mount_error(abs_path).is_some() {
+            return None;
+        }
         let mut best: Option<(&MountEntry, &str)> = None;
         for entry in &self.entries {
             let rel = if entry.mount_point == "/" {
@@ -775,6 +786,22 @@ mod tests {
         assert_eq!(table.data_mount_error("/data"), Some(errno));
         assert_eq!(table.data_mount_error("/data/home"), Some(errno));
         assert_eq!(table.data_mount_error("/database"), None);
+    }
+
+    #[test]
+    fn failed_dirty_recovery_quarantines_data_without_root_fallback() {
+        let disk = build_mbr_two_partition_disk(4096, 4096);
+        let mut table = MountTable::new();
+        table.mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9).unwrap();
+        let (mounted, _) = table.resolve("/data").unwrap();
+        let id = mounted.id;
+        table.quarantine_data(116);
+        assert_eq!(table.data_status(), DataMountStatus::Unavailable(116));
+        assert!(table.by_id(id).is_none());
+        assert!(table.resolve("/data/home").is_none());
+        assert!(table.resolve("/database").is_some());
+        assert!(table.has_root());
+        assert!(!table.submount_names_at("/").contains(&"data"));
     }
 
     #[test]

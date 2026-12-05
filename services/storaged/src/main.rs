@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 mod block;
 mod read_engine;
 mod read_pump_wake;
+mod readiness_book;
 mod readiness_subscription;
 
 use rustos_user_abi::performance::DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS;

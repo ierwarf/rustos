@@ -640,8 +640,11 @@ fn run_one_smoke_unarchived(
     }
     if options.chrome_web_probe {
         let log = rejoin_user_debug_records(&read_runtime_log_if_present(&layout.debugcon_log)?);
+        let browser_pid = chrome_browser_lifetime(&log)?
+            .context("Chrome web probe did not identify its launched browser PID")?;
         let verdict = verify_chrome_pixels(&log)
             .with_context(|| format!("Chrome pixel evidence; inspect {}", layout.debugcon_log.display()))?;
+        println!("xtask: no termination observed for Chrome browser pid={browser_pid}");
         println!(
             "xtask: chrome pixels verified surface={} title={:?} {}x{} non_black={} colors={} reports={} frames={}",
             verdict.surface,
@@ -906,6 +909,7 @@ pub(crate) fn kvm_run_command(
         writable_storage,
         data_disk,
         rustos_vcpus,
+        desktop_memory_default: true,
         // Interactive SMP uses the same exact-tree bounded evidence profile as
         // the topology smoke run. It is observation, not a release/FPS claim.
         smp_iteration: rustos_vcpus > 1,

@@ -1,0 +1,3 @@
+source	io_wait_protocol	lane_io_wait	0	loom,shuttle	kernel/io-manager/src/sync/wait_protocol.rs	IO manager waiter queue, acquire/release and armed recheck transaction
+rule	io_wait_protocol	pub(super)	pub(crate)
+proof	io-wait-enqueue-park	loom+shuttle	io_wait_protocol	io_wait_enqueue_recheck_and_park_survive_unlock	actual queue and acquire/release with one armed waiter and one unlock; scheduler wake and park abstracted by a sticky token

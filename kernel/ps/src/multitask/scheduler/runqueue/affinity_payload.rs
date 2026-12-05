@@ -4,7 +4,7 @@
 //! Copied seqlock snapshots remain observations, never an execution grant.
 
 use crate::multitask::task_table;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{RunOwnerState, owner};
 use nucleus_core::util::lockdep::LockClass;
@@ -204,24 +204,11 @@ fn replace_affinity(
     .is_some()
 }
 
+mod publication;
+
 fn store(affinity: &SlotAffinity, task_mask: u64, process_mask: u64, migration_pending: bool) {
-    let version = affinity.version.load(Ordering::Relaxed);
-    assert_eq!(
-        version & 1,
-        0,
-        "scheduler affinity replacement has an odd writer version"
-    );
-    let committed = version
-        .checked_add(2)
-        .expect("affinity publication epoch exhausted");
-    affinity.version.store(version + 1, Ordering::Relaxed);
-    fence(Ordering::Release);
-    affinity.task_mask.store(task_mask, Ordering::Relaxed);
-    affinity.process_mask.store(process_mask, Ordering::Relaxed);
-    affinity
-        .migration_pending
-        .store(migration_pending, Ordering::Relaxed);
-    affinity.version.store(committed, Ordering::Release);
+    publication::store(&affinity.version, &affinity.task_mask, &affinity.process_mask,
+        &affinity.migration_pending, task_mask, process_mask, migration_pending);
 }
 
 /// Identity51 -> Affinity54 joins pending cohort exclusion and the current
@@ -306,18 +293,8 @@ mod admission_tests;
 #[inline]
 pub(crate) fn affinity_snapshot(slot: usize) -> (u64, u64, bool) {
     let affinity = &task_table::get(slot).affinity;
-    let version = affinity.version.load(Ordering::Acquire);
-    if version & 1 != 0 {
-        return (0, 0, true);
-    }
-    let task_mask = affinity.task_mask.load(Ordering::Relaxed);
-    let process_mask = affinity.process_mask.load(Ordering::Relaxed);
-    let migration_pending = affinity.migration_pending.load(Ordering::Relaxed);
-    fence(Ordering::Acquire);
-    if affinity.version.load(Ordering::Relaxed) != version {
-        return (0, 0, true);
-    }
-    (task_mask, process_mask, migration_pending)
+    publication::snapshot(&affinity.version, &affinity.task_mask, &affinity.process_mask,
+        &affinity.migration_pending)
 }
 
 #[inline]

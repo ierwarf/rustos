@@ -146,23 +146,24 @@ impl PublishedAnonymousPolicy {
         }
 
         self.fault_run_pages
-            .store(u64::from(policy.fault_run_pages), Ordering::Relaxed);
+            .store(u64::from(policy.fault_run_pages), Ordering::Release);
         self.process_vma_ceiling
-            .store(u64::from(policy.process_vma_ceiling), Ordering::Relaxed);
+            .store(u64::from(policy.process_vma_ceiling), Ordering::Release);
         self.demand_enabled
-            .store(u64::from(policy.demand_enabled), Ordering::Relaxed);
+            .store(u64::from(policy.demand_enabled), Ordering::Release);
         self.huge_page_enabled
-            .store(u64::from(policy.huge_page_enabled), Ordering::Relaxed);
+            .store(u64::from(policy.huge_page_enabled), Ordering::Release);
         for (slot, service_id) in self
             .wired_services
             .iter()
             .zip(policy.wired_services.iter().copied())
         {
-            slot.store(service_id, Ordering::Relaxed);
+            slot.store(service_id, Ordering::Release);
         }
-        // ORDERING: Release publishes every Relaxed payload store before the
-        // next stable even sequence. Readers accept the payload only when two
-        // acquire observations agree on this exact sequence.
+        // ORDERING: Each payload Release pairs with its reader Acquire. If a
+        // reader observes any new field, the preceding odd sequence claim
+        // happens-before its final sequence check, which cannot accept the old
+        // stable sequence. The final Release publishes the completed snapshot.
         self.sequence.store(stable + 2, Ordering::Release);
         true
     }
@@ -179,7 +180,7 @@ impl PublishedAnonymousPolicy {
 
             let payload = read_payload();
 
-            // ORDERING: the Acquire fence keeps the Relaxed payload loads above
+            // ORDERING: the Acquire fence keeps the payload loads above
             // from being reordered after the second sequence load (an Acquire
             // load alone only orders later accesses); equality with the first
             // Acquire then proves no writer invalidated or committed the
@@ -197,16 +198,16 @@ impl PublishedAnonymousPolicy {
         self.read_payload(|| {
             let mut wired_services = [0_u64; PAGER_MAX_WIRED_SERVICES];
             for (destination, slot) in wired_services.iter_mut().zip(self.wired_services.iter()) {
-                *destination = slot.load(Ordering::Relaxed);
+                *destination = slot.load(Ordering::Acquire);
             }
             PagerAnonymousPolicyWire {
                 version: PAGER_ANONYMOUS_POLICY_ABI_VERSION,
                 reserved0: 0,
-                fault_run_pages: self.fault_run_pages.load(Ordering::Relaxed) as u32,
-                process_vma_ceiling: self.process_vma_ceiling.load(Ordering::Relaxed) as u32,
-                demand_enabled: self.demand_enabled.load(Ordering::Relaxed) as u32,
+                fault_run_pages: self.fault_run_pages.load(Ordering::Acquire) as u32,
+                process_vma_ceiling: self.process_vma_ceiling.load(Ordering::Acquire) as u32,
+                demand_enabled: self.demand_enabled.load(Ordering::Acquire) as u32,
                 wired_services,
-                huge_page_enabled: self.huge_page_enabled.load(Ordering::Relaxed) as u32,
+                huge_page_enabled: self.huge_page_enabled.load(Ordering::Acquire) as u32,
                 reserved1: 0,
                 reserved2: 0,
             }
@@ -215,8 +216,8 @@ impl PublishedAnonymousPolicy {
 
     fn read_fault(&self) -> Result<Option<AnonymousFaultPolicy>, ()> {
         self.read_payload(|| AnonymousFaultPolicy {
-            fault_run_pages: self.fault_run_pages.load(Ordering::Relaxed) as u32,
-            huge_page_enabled: self.huge_page_enabled.load(Ordering::Relaxed) as u32,
+            fault_run_pages: self.fault_run_pages.load(Ordering::Acquire) as u32,
+            huge_page_enabled: self.huge_page_enabled.load(Ordering::Acquire) as u32,
         })
     }
 }

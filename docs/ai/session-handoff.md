@@ -6,6 +6,84 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Loom/Shuttle integration audit (in progress, baseline `b5cfb041`)
+
+- Audit requested for scheduler, MM, HAL/synchronization, DVM/IPC and user
+  services. Thirteen GPT-6.1 Terra High lanes are working in isolated
+  worktrees; parent workflow `ce8e8641-a673-49ad-ba16-4b04c999a452`.
+  The primary checkout already had eight unrelated modified files; preserve
+  them. No commit or push was authorized.
+- Baseline registry closure (81 sources, 277 proofs) and triangle structural
+  validation (45 scenarios, 8 litmus entries; no model execution) passed.
+  The ring-proof test crate failed to compile: the retargeted frame-descriptor API reached a
+  missing host `phys::irq_safe` shim. Restored the production non-boot
+  behavior in `formal/ring-proof-kernel/src/lane_lf_shim.rs`; this is a
+  harness repair, not a kernel fix or proof of local IRQ exclusion. With
+  the shim, offline `cargo test --manifest-path formal/ring-proof-kernel/Cargo.toml`
+  passed 351 tests and one compile-fail doctest. Kani was not run.
+- First wave integrated all 13 lane patches: 89 sources and 299 registered
+  proofs; serial combined suite passed 394 tests + one compile-fail doctest.
+  `cargo xtask check` and focused native VFS, Wayland, storaged, DVM block
+  and pager-policy tests passed. Follow-up full-query pager witnesses passed
+  both backends (300 registered proofs); static source conformance passed.
+  The pre-existing ambiguous wake-retry mutation anchor now names the exact
+  dispatch branch and the focused mutation was killed (1/1). The four
+  production repairs are described in [ring-proofs](ring-proofs.md). No
+  KVM/DMA evidence or PR seal.
+- Second wave `9f43d2e2-e81d-4d31-be2b-1ff4e38235ba` patches are integrated:
+  registered witnesses now cover bounded pair payload, SIMD under modeled
+  serialization, deferred reply, KernelWaitLock handoff, VFS bulk slot and
+  completion-pool transitions. Frame cache contributed a native regression,
+  not a Loom/Shuttle proof. The second-wave native checks and signed 1-vCPU
+  storage-DVM smoke passed (`storage-boot` terminal 439 ms); this is boot
+  and transport evidence, not an IRQ race or DMA-lifetime proof. The
+  post-integration model run passed 412 tests and one doctest (before the
+  last bulk slot API hardening; four focused Loom/Shuttle and nine native
+  bulk tests passed afterward).
+- Third wave `a4f480a4-8c76-4e79-abdc-0afeb73c4649` integrated bounded
+  affinity, bank/turn-word, display-waiter, waitset, and snapshot startup
+  witnesses (317 ring-proof entries plus three display tests per backend
+  in separate crates). The waitset multiplicity mismatch is the fifth
+  confirmed product defect; snapshot startup is hardened, but current
+  callers share a single receive owner. Combined verification is pending.
+  Frame-cache
+  follow-up found a candidate involving a duplicate raw-address free racing
+  refill (`phys/frame_cache.rs::release_to_cache` claims the cached bit,
+  `phys.rs::take_frames_for_cache_locked` ignores a previous claim). No
+  witness established reachability from valid owners. Model it with the
+  real bitmap and distinguish half-published refill from stale raw-address
+  reuse, which cannot be rejected by an address-only API after reallocation.
+- Stack lifetime follow-up: `kernel_stack.rs` observes `SLOT_ACTIVE` before
+  allocating a backing frame and updating the PTE. Drop independently sets
+  `SLOT_RECLAIMING`, clears mappings, shoots down and recycles the freelist
+  slot. Reaper seals exclude legitimate scheduler readers/pins, but the
+  kernel page-fault hook sees only CR2; foreign-stack access custody was not
+  fully audited. This is not a demonstrated reachable bug. Verify the
+  upstream pin/custody contract first; if reachable, defer reclamation until
+  the last fault loan leaves rather than assuming Drop can safely wait.
+- Wake-retry follow-up ran native tests but withdrew a modeled schedule not
+  shown reachable under local IRQ exclusion. Runtime allocator follow-up
+  injects only the mapping callback and adds native regressions for
+  concurrent growth and failed/moving realloc; all 14 focused native
+  allocator tests passed, with no Loom/Shuttle evidence.
+- Fourth wave `a64a7565-58cb-44fe-9609-5f80bbd74b7a` integrated through
+  108 sources and 328 registered proofs. Serial suite passed 447 tests +
+  one doctest. Native placement/funding, cleanup executor, netd replay,
+  runtimed progress and waitset tests passed. Display peer/install races
+  remain candidates, documented in `formal/ring-proof-kernel/dvm_peer_audit.md`.
+  Native placement witnesses were integrated; the worker's standalone
+  projection assumed an exact receipt and was not registered as proof.
+- Sixth confirmed product defect: orphaned dirty pages could be ACKed after
+  vfsd restart without being written. Refuse batches with unknown live
+  targets and reject short writes before ACK; quarantine `/data` if the
+  initial drain fails, without falling back to the boot filesystem. Native
+  dirty-focused (2) and mount-table (15) tests and workspace check passed.
+  Generation-bound restart reconstruction and live recovery were not done;
+  see `formal/vfs-clean-cache-audit.md`.
+- Full `formal/selftest.sh` stops at the pre-existing `/dev` classifier
+  policy violation (`kernel/compat/src/user/syscall/linux/kernel_vfs/mod.rs`,
+  unchanged from `b5cfb041`). No PR seal; no hardware IRQ/DMA race evidence.
+
 ## Delegated VFS description custody (2026-12-05)
 
 - Normal remote OPENAT and final CLOSE now use a rootd-delegated VFS custody

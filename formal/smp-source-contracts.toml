@@ -2507,7 +2507,7 @@ tokens = [
 
 # SIMD byte access is guarded independently of Scheduler and exact-UID bound.
 [[required_sequences]]
-path = "kernel/ps/src/multitask/scheduler/runqueue/simd_tls.rs"
+path = "kernel/ps/src/multitask/scheduler/runqueue/simd_image.rs"
 tokens = [
     "fn claim(&self) -> SimdAccess",
     ".compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)",
@@ -2520,14 +2520,18 @@ tokens = [
     "assert_eq!(image.task_id, Some(task_id)",
     "fn replace(&self",
     "image.task_id = None",
+    "fn access_has_custody(",
+    "current || (restoring && prepared)",
+]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/runqueue/simd_tls.rs"
+tokens = [
     "fn initialize_simd_state(slot: usize, task_id: u64)",
     "cpu_leases::simd_unpublished_custody(slot)",
     "task_table::get(slot).simd.initialize(task_id)",
     "fn reset_simd_state(slot: usize)",
     "cpu_leases::simd_reset_custody(slot)",
     "task_table::get(slot).simd.replace(task_id, terminal)",
-    "fn access_has_custody(",
-    "current || (restoring && prepared)",
     "fn live_identity(",
     "access_has_custody(current, prepared, restoring)",
     "fn save_simd_state(",
@@ -2564,7 +2568,7 @@ tokens = [
 # Register IPC elides only lane hardware custody; generic/asynchronous access
 # remains full. The marker belongs to the exact image, never a bare CPU flag.
 [[required_sequences]]
-path = "kernel/ps/src/multitask/scheduler/runqueue/simd_tls.rs"
+path = "kernel/ps/src/multitask/scheduler/runqueue/simd_image.rs"
 tokens = [
     "register_ipc: bool",
     "fn replace(&self",
@@ -2573,6 +2577,10 @@ tokens = [
     "assert_eq!(", "image.task_id,", "Some(task_id),",
     "assert_ne!(", "image.register_ipc, active,",
     "image.register_ipc = active",
+]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/runqueue/simd_tls.rs"
+tokens = [
     "impl Drop for IpcRegisterSimdGuard",
     "live_identity(self.slot, false)",
     "set_register_ipc(image, self.task_id, false)",

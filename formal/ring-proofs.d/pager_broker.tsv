@@ -1,0 +1,13 @@
+source	pb_pager_policy	lane_pb	0	loom,shuttle	kernel/compat/src/pager_policy.rs	pager anonymous policy atomic snapshot
+rule	pb_pager_policy	struct PublishedAnonymousPolicy {	pub struct PublishedAnonymousPolicy {
+rule	pb_pager_policy	    const fn empty() -> Self {	    pub const fn empty() -> Self {
+rule	pb_pager_policy	    fn publish(&self,	    pub fn publish(&self,
+rule	pb_pager_policy	    fn read(&self)	    pub(crate) fn read(&self)
+rule	pb_pager_policy	    fn read_fault(&self)	    pub(crate) fn read_fault(&self)
+rule	pb_pager_policy	[const { AtomicU64::new(0) }; PAGER_MAX_WIRED_SERVICES]	core::array::from_fn(|_| AtomicU64::new(0))
+rule	pb_pager_policy	static ANONYMOUS_POLICY: PublishedAnonymousPolicy = PublishedAnonymousPolicy::empty();	static ANONYMOUS_POLICY: crate::ProofTable<PublishedAnonymousPolicy> = crate::ProofTable::new();
+rule	pb_pager_policy	ANONYMOUS_POLICY.read()	ANONYMOUS_POLICY.table().read()
+rule	pb_pager_policy	    ANONYMOUS_POLICY	    ANONYMOUS_POLICY.table()
+rule	pb_pager_policy	ANONYMOUS_POLICY.publish(policy)	ANONYMOUS_POLICY.table().publish(policy)
+proof	pb-policy-fault-snapshot	loom+shuttle	pb_pager_policy	pager_policy_fault_snapshot_is_not_torn	one concurrent policy replacement cannot produce a fault snapshot mixing two published epochs
+proof	pb-policy-full-snapshot	loom+shuttle	pb_pager_policy	pager_policy_full_snapshot_is_not_torn	one concurrent replacement cannot mix limits, flags or wired service identity in a full stable snapshot

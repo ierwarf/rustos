@@ -17,6 +17,10 @@
 
 use super::*;
 
+#[path = "ref_replay_ack.rs"]
+mod ref_replay_ack;
+use ref_replay_ack::acknowledge_ref_result_in;
+
 pub(super) fn ref_replay_log() -> &'static Mutex<HashMap<(u64, u64, u64), RefReplayEntry>> {
     static LOG: OnceLock<Mutex<HashMap<(u64, u64, u64), RefReplayEntry>>> = OnceLock::new();
     LOG.get_or_init(|| Mutex::new(HashMap::with_capacity(REF_REPLAY_CAPACITY)))
@@ -132,22 +136,6 @@ pub(super) fn acknowledge_ref_result(request: &NetdIpcRequest) -> i32 {
     })
 }
 
-pub(super) fn acknowledge_ref_result_in(
-    log: &mut HashMap<(u64, u64, u64), RefReplayEntry>, pid: u64, ack: &NetdRefAckWire,
-) -> i32 {
-    let key = (pid, ack.operation_hi, ack.operation_lo);
-    let Some(entry) = log.get(&key) else {
-        return 0;
-    };
-    if entry.op != ack.op || entry.socket_token != ack.socket_token {
-        return libc::EPROTO;
-    }
-    if !entry.complete {
-        return libc::EBUSY;
-    }
-    log.remove(&key);
-    0
-}
 
 fn decode_ref_ack_batch(request: &NetdIpcRequest) -> Result<Vec<NetdRefAckWire>, i32> {
     let count = usize::try_from(request.arg0).map_err(|_| libc::EINVAL)?;
@@ -227,6 +215,7 @@ pub(super) fn increment_socket_refs(refs: &mut usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     fn ack(operation: u64, token: u64) -> NetdRefAckWire {
         NetdRefAckWire {

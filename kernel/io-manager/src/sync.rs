@@ -3,14 +3,13 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
 use core::panic::Location;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use spin::Mutex as RawSpinMutex;
 use x86_64::instructions::interrupts;
 
-const UNLOCKED: usize = 0;
-const LOCKED: usize = 1;
+mod wait_protocol;
+use wait_protocol::{LOCKED, UNLOCKED, WaitNode, WaitQueue};
 const PRE_BLOCK_SPINS: usize = 256;
 const IRQ_OFF_SPIN_LIMIT: usize = 100_000;
 const SCHED_SPIN_LIMIT: usize = 1_000_000;
@@ -44,178 +43,6 @@ pub(crate) struct KernelWaitGuard<'a, T: ?Sized, const CLASS: u8> {
     external_raw: Option<nucleus_core::util::lockdep::ExternalRawLockGuard>,
     acquire_site: &'static Location<'static>,
     acquire_tsc: u64,
-}
-
-struct WaitNode {
-    task_id: u64,
-    next: Option<NonNull<WaitNode>>,
-    prev: Option<NonNull<WaitNode>>,
-}
-
-impl WaitNode {
-    fn new(task_id: u64) -> Self {
-        Self {
-            task_id,
-            next: None,
-            prev: None,
-        }
-    }
-}
-
-struct WaitQueue {
-    head: Option<NonNull<WaitNode>>,
-    tail: Option<NonNull<WaitNode>>,
-    free_head: Option<NonNull<WaitNode>>,
-    len: usize,
-}
-
-// SAFETY: `WaitQueue` is guarded by `RawSpinMutex` and owns every linked `WaitNode`.
-unsafe impl Send for WaitQueue {}
-
-impl WaitQueue {
-    const fn new() -> Self {
-        Self {
-            head: None,
-            tail: None,
-            free_head: None,
-            len: 0,
-        }
-    }
-
-    fn contains(&self, task_id: u64) -> bool {
-        let mut cursor = self.head;
-        while let Some(node) = cursor {
-            // SAFETY: `node` is owned by this `WaitQueue` while linked.
-            let n = unsafe { node.as_ref() };
-            if n.task_id == task_id {
-                return true;
-            }
-            cursor = n.next;
-        }
-        false
-    }
-
-    fn push_unique_with_spare(&mut self, task_id: u64, spare: Box<WaitNode>) -> Option<Box<WaitNode>> {
-        if self.contains(task_id) {
-            return Some(spare);
-        }
-        let raw = Box::into_raw(spare);
-        // SAFETY: `raw` was produced by `Box::into_raw` and is non-null.
-        let mut node_ptr = unsafe { NonNull::new_unchecked(raw) };
-        {
-            // SAFETY: exclusive ownership of fresh `node_ptr`.
-            let node = unsafe { node_ptr.as_mut() };
-            node.task_id = task_id;
-            node.prev = self.tail;
-            node.next = None;
-        }
-        if let Some(mut tail) = self.tail {
-            // SAFETY: `tail` is a live linked node in this `WaitQueue`.
-            unsafe { tail.as_mut() }.next = Some(node_ptr);
-        } else {
-            self.head = Some(node_ptr);
-        }
-        self.tail = Some(node_ptr);
-        self.len += 1;
-        None
-    }
-
-    fn unlink_node(&mut self, mut node_ptr: NonNull<WaitNode>) -> Box<WaitNode> {
-        // SAFETY: `node_ptr` is linked in this `WaitQueue`.
-        let node = unsafe { node_ptr.as_ref() };
-        let prev = node.prev;
-        let next = node.next;
-        if let Some(mut p) = prev {
-            // SAFETY: `p` is a live linked node in this `WaitQueue`.
-            unsafe { p.as_mut() }.next = next;
-        } else {
-            self.head = next;
-        }
-        if let Some(mut n) = next {
-            // SAFETY: `n` is a live linked node in this `WaitQueue`.
-            unsafe { n.as_mut() }.prev = prev;
-        } else {
-            self.tail = prev;
-        }
-        self.len -= 1;
-        // SAFETY: `node_ptr` is unlinked and was originally created with `Box::into_raw`.
-        unsafe {
-            node_ptr.as_mut().prev = None;
-            node_ptr.as_mut().next = None;
-            Box::from_raw(node_ptr.as_ptr())
-        }
-    }
-
-    fn remove(&mut self, task_id: u64) -> Option<Box<WaitNode>> {
-        let mut cursor = self.head;
-        while let Some(node_ptr) = cursor {
-            // SAFETY: `node_ptr` is a live linked node in this `WaitQueue`.
-            let node = unsafe { node_ptr.as_ref() };
-            if node.task_id == task_id {
-                return Some(self.unlink_node(node_ptr));
-            }
-            cursor = node.next;
-        }
-        None
-    }
-
-    fn take_retired_spare(&mut self) -> Option<Box<WaitNode>> {
-        let mut head = self.free_head?;
-        // SAFETY: `free_head` nodes remain owned `WaitNode` allocations until reclaimed here.
-        let next = unsafe { head.as_ref().next };
-        self.free_head = next;
-        // SAFETY: `head` was originally allocated with `Box::into_raw` and is now detached.
-        Some(unsafe {
-            head.as_mut().next = None;
-            head.as_mut().prev = None;
-            Box::from_raw(head.as_ptr())
-        })
-    }
-
-    fn pop_front_to_freelist(&mut self) -> Option<u64> {
-        let mut head_ptr = self.head?;
-        // SAFETY: `head_ptr` is linked in this `WaitQueue`.
-        let task_id = unsafe { head_ptr.as_ref().task_id };
-        let next = unsafe { head_ptr.as_ref().next };
-        if let Some(mut n) = next {
-            // SAFETY: `n` is the successor in this `WaitQueue`.
-            unsafe { n.as_mut() }.prev = None;
-        } else {
-            self.tail = None;
-        }
-        self.head = next;
-        self.len -= 1;
-        // Park the popped node on the lock-local freelist so IRQ-context unlocks
-        // never call into the kernel heap allocator.
-        // SAFETY: `head_ptr` was unlinked above and stays owned by `self.free_head`.
-        unsafe {
-            head_ptr.as_mut().prev = None;
-            head_ptr.as_mut().next = self.free_head;
-        }
-        self.free_head = Some(head_ptr);
-        Some(task_id)
-    }
-
-    #[cfg(test)]
-    fn push_unique(&mut self, task_id: u64) -> bool {
-        let spare = self
-            .take_retired_spare()
-            .unwrap_or_else(|| Box::new(WaitNode::new(task_id)));
-        let _unused = self.push_unique_with_spare(task_id, spare);
-        true
-    }
-}
-
-#[cfg(test)]
-impl Drop for WaitQueue {
-    fn drop(&mut self) {
-        while let Some(head) = self.head {
-            drop(self.unlink_node(head));
-        }
-        while let Some(spare) = self.take_retired_spare() {
-            drop(spare);
-        }
-    }
 }
 
 // SAFETY: the raw-spin state plus scheduler-owned waiter handoff serializes
@@ -369,10 +196,7 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
         owner: usize,
         acquire_site: &'static Location<'static>,
     ) -> Option<u64> {
-        let acquired = self
-            .state
-            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok();
+        let acquired = wait_protocol::try_acquire(&self.state);
         if acquired {
             Some(self.record_acquire(owner, acquire_site))
         } else {
@@ -390,41 +214,52 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
         // wait-queue insertion never invokes the heap allocator.
         let preallocated = Box::new(WaitNode::new(task_id));
 
-        let mut acquired_tsc = None;
-        let mut waiter_published = false;
-        let mut unused_node = Some(preallocated);
-        let mut removed_node = None;
-        without_interrupts(|| {
-            // Arm the scheduler state before publishing the waiter. Another
-            // CPU may unlock at any point below; wake_task() must then cancel
-            // the armed block instead of observing a still-running task and
-            // letting us block after the only wake was consumed.
-            if !crate::multitask::arm_block_current_task() {
-                return;
+        struct Preparation<'a, T: ?Sized, const CLASS: u8> {
+            lock: &'a KernelWaitLock<T, CLASS>,
+            task_id: u64,
+            owner: usize,
+            site: &'static Location<'static>,
+            unused: Option<Box<WaitNode>>,
+            removed: Option<Box<WaitNode>>,
+        }
+        impl<T: ?Sized, const CLASS: u8> wait_protocol::PrepareWait for Preparation<'_, T, CLASS> {
+            type Acquired = u64;
+            fn arm(&mut self) -> bool {
+                crate::multitask::arm_block_current_task()
             }
-            {
-                let mut waiters = self.waiters.lock();
-                unused_node = waiters.push_unique_with_spare(task_id, unused_node.take().unwrap());
-                if unused_node.is_none() {
-                    // Reclaim at most one parked node outside the masked section.
-                    unused_node = waiters.take_retired_spare();
+            fn publish(&mut self) {
+                let mut waiters = self.lock.waiters.lock();
+                self.unused =
+                    waiters.push_unique_with_spare(self.task_id, self.unused.take().unwrap());
+                if self.unused.is_none() {
+                    self.unused = waiters.take_retired_spare();
                 }
             }
-
-            if let Some(tsc) = self.try_acquire_at(owner, acquire_site) {
-                removed_node = self.waiters.lock().remove(task_id);
-                let _ = crate::multitask::cancel_block_current_task();
-                acquired_tsc = Some(tsc);
-                return;
+            fn try_acquire(&mut self) -> Option<u64> {
+                self.lock.try_acquire_at(self.owner, self.site)
             }
-            waiter_published = true;
-        });
-        drop(unused_node);
-        drop(removed_node);
-
-        if acquired_tsc.is_some() {
-            return acquired_tsc;
+            fn remove(&mut self) {
+                self.removed = self.lock.waiters.lock().remove(self.task_id);
+            }
+            fn cancel(&mut self) {
+                let _ = crate::multitask::cancel_block_current_task();
+            }
         }
+        let mut preparation = Preparation {
+            lock: self,
+            task_id,
+            owner,
+            site: acquire_site,
+            unused: Some(preallocated),
+            removed: None,
+        };
+        let prepared = without_interrupts(|| wait_protocol::prepare(&mut preparation));
+        drop(preparation);
+        let waiter_published = match prepared {
+            wait_protocol::Prepared::Acquired(tsc) => return Some(tsc),
+            wait_protocol::Prepared::Refused => false,
+            wait_protocol::Prepared::Published => true,
+        };
         if waiter_published {
             let _ = crate::multitask::commit_block_current_task_and_yield();
             // A racing unlock, unrelated wake, or resumed lock waiter may have
@@ -447,7 +282,7 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
 
     fn unlock(&self) {
         self.clear_owner();
-        self.state.store(UNLOCKED, Ordering::Release);
+        wait_protocol::unlock(&self.state);
     }
 
     fn wake_waiter(&self) {
@@ -474,8 +309,10 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
         acquire_site: &'static Location<'static>,
         acquire_tsc: u64,
     ) {
-        self.owner_acquire_site
-            .store(core::ptr::from_ref(acquire_site).cast_mut(), Ordering::Release);
+        self.owner_acquire_site.store(
+            core::ptr::from_ref(acquire_site).cast_mut(),
+            Ordering::Release,
+        );
         self.owner_acquire_tsc.store(acquire_tsc, Ordering::Release);
         self.owner_depth.store(1, Ordering::Release);
         self.owner.store(owner, Ordering::Release);
@@ -484,7 +321,8 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
     fn clear_owner(&self) {
         self.owner.store(0, Ordering::Release);
         self.owner_depth.store(0, Ordering::Release);
-        self.owner_acquire_site.store(core::ptr::null_mut(), Ordering::Release);
+        self.owner_acquire_site
+            .store(core::ptr::null_mut(), Ordering::Release);
         self.owner_acquire_tsc.store(0, Ordering::Release);
     }
 
@@ -543,16 +381,7 @@ fn wake_first_live_waiter(
     waiters: &RawSpinMutex<WaitQueue>,
     mut wake: impl FnMut(u64) -> bool,
 ) -> usize {
-    let mut stale = 0usize;
-    loop {
-        let Some(task_id) = waiters.lock().pop_front_to_freelist() else {
-            return stale;
-        };
-        if wake(task_id) {
-            return stale;
-        }
-        stale += 1;
-    }
+    wait_protocol::wake_first_live_waiter(|| waiters.lock().pop_front_to_freelist(), &mut wake)
 }
 
 impl<T: ?Sized, const CLASS: u8> Deref for KernelWaitGuard<'_, T, CLASS> {
@@ -737,7 +566,10 @@ mod tests {
         let lock = super::KernelWaitLock::<(), 0>::new(());
         let site = core::panic::Location::caller();
         lock.record_owner_metadata(1, site, 1);
-        assert_eq!(lock.owner_acquire_site(), (site.file(), site.line() as usize));
+        assert_eq!(
+            lock.owner_acquire_site(),
+            (site.file(), site.line() as usize)
+        );
         lock.clear_owner();
         assert_eq!(lock.owner_acquire_site(), ("<unknown>", 0));
     }

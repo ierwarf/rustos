@@ -253,3 +253,121 @@ mod lane_lf_c_concurrency;
 mod lane_lf_d_concurrency;
 #[cfg(test)]
 mod lane_lf_e_concurrency;
+
+#[cfg(test)]
+lane!(lane_dvm, "lane_dvm_shim.rs");
+lane!(lane_cp, "lane_cp_shim.rs");
+lane!(lane_hal_cpu, "lane_hal_cpu_shim.rs");
+lane!(lane_hal_sync, "lane_hal_sync_shim.rs");
+lane!(lane_io_wait, "lane_io_wait_shim.rs");
+lane!(lane_net_storage, "lane_net_storage_shim.rs");
+lane!(lane_pb, "lane_pb_shim.rs");
+lane!(lane_pager_epoch, "lane_pager_epoch_shim.rs");
+lane!(lane_runtime_wake, "lane_runtime_wake_shim.rs");
+lane!(lane_vfs_sessions_audit, "lane_vfs_sessions_audit_shim.rs");
+lane!(lane_ps_retry_reply, "lane_ps_retry_reply_shim.rs");
+lane!(lane_waitset, "lane_waitset_shim.rs");
+
+#[cfg(test)]
+mod lane_simd {
+    pub mod lv {
+        pub use loom::cell::UnsafeCell;
+        #[derive(Clone, Copy)]
+        pub struct SimdState(pub u64);
+        impl SimdState {
+            pub fn new() -> Self {
+                Self(0)
+            }
+        }
+        pub fn compiler_barrier() {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        include!(concat!(env!("OUT_DIR"), "/mods_loom_lane_simd.rs"));
+    }
+}
+
+// Keep the mailbox source intact while substituting the scheduler's mutex.
+pub mod lane_lifecycle_svc {
+    pub mod kv {
+        pub use spin::Mutex;
+        include!(concat!(env!("OUT_DIR"), "/mods_kani_lane_lifecycle_svc.rs"));
+    }
+    macro_rules! model_variant {
+        ($name:ident, $tool:ident, $mods:literal) => {
+            #[cfg(test)]
+            pub mod $name {
+                pub struct Mutex<T>($tool::sync::Mutex<T>);
+                impl<T> Mutex<T> {
+                    pub fn new(value: T) -> Self {
+                        Self($tool::sync::Mutex::new(value))
+                    }
+                    pub fn lock(&self) -> $tool::sync::MutexGuard<'_, T> {
+                        self.0.lock().unwrap()
+                    }
+                }
+                include!(concat!(env!("OUT_DIR"), $mods));
+            }
+        };
+    }
+    model_variant!(lv, loom, "/mods_loom_lane_lifecycle_svc.rs");
+    model_variant!(sv, shuttle, "/mods_shuttle_lane_lifecycle_svc.rs");
+}
+
+#[cfg(test)]
+mod affinity_audit_concurrency;
+#[cfg(test)]
+mod display_waiters_concurrency;
+#[cfg(test)]
+mod execution_custody_concurrency;
+#[cfg(test)]
+mod lane_dvm_concurrency;
+#[cfg(test)]
+mod lane_hal_sync_concurrency;
+#[cfg(test)]
+mod lane_lifecycle_svc_concurrency;
+#[cfg(test)]
+mod lane_net_storage_concurrency;
+#[cfg(test)]
+mod lane_pb_concurrency;
+#[cfg(test)]
+mod lane_sched_identity_concurrency;
+#[cfg(test)]
+mod lane_sched_policy_concurrency;
+#[cfg(test)]
+mod lane_ui_snapshot_concurrency;
+#[cfg(test)]
+mod lane_vfs_concurrency;
+#[cfg(test)]
+mod mm_alloc_concurrency;
+#[cfg(test)]
+mod runtime_lifetime_concurrency;
+#[cfg(test)]
+mod sched_switch_concurrency;
+#[cfg(test)]
+mod sched_wake_concurrency;
+#[cfg(test)]
+mod lane_cp_concurrency;
+#[cfg(test)]
+mod lane_io_wait_concurrency;
+#[cfg(test)]
+mod lane_ps_retry_reply_concurrency;
+#[cfg(test)]
+mod lane_simd_concurrency;
+#[cfg(test)]
+mod pair_image_followup_concurrency;
+#[cfg(test)]
+mod vfs_bulk_lifetime_concurrency;
+#[cfg(test)]
+mod snapshot_handoff_concurrency;
+#[cfg(test)]
+mod lane_waitset_audit_concurrency;
+#[cfg(test)]
+mod lane_hal_cpu_concurrency;
+#[cfg(test)]
+mod lane_pager_epoch_concurrency;
+#[cfg(test)]
+mod lane_runtime_wake_concurrency;
+#[cfg(test)]
+mod lane_vfs_sessions_audit_concurrency;
+#[cfg(test)]
+mod retirement_ack_concurrency;

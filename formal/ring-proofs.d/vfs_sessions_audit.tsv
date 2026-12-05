@@ -1,0 +1,4 @@
+# Snapshot session owner and worker race; actual table and control implementation.
+source	vfs_sessions_audit	lane_vfs_sessions_audit	3	loom,shuttle	services/vfsd/src/snapshot_sessions.rs	Owner-bound snapshot session cancellation and worker completion
+rule	vfs_sessions_audit	use alloc::sync::Arc;	use super::tool::sync::Arc;
+proof	vfs-sessions-cancel-finish	loom+shuttle	vfs_sessions_audit	snapshot_cancel_and_finish_preserve_generation_and_payload	Cancellation and completion serialize on the table; retired work cannot alter a reused session and every payload has one owner

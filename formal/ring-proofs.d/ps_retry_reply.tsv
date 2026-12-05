@@ -1,0 +1,7 @@
+# CPU-private deferred reply cell; mutex models same-CPU IRQ exclusion, not an SMP publication primitive.
+source	ps_retry_reply_cell	lane_ps_retry_reply	0	loom	kernel/ps/src/multitask/scheduler/pending_reply/cell.rs	actual deferred reply payload cell, with loom-tracked raw storage
+rule	ps_retry_reply_cell	use core::cell::UnsafeCell;	use loom::cell::UnsafeCell;
+rule	ps_retry_reply_cell	pub(super)	pub(crate)
+rule	ps_retry_reply_cell	f(unsafe { &mut *self.value.get() })	self.value.with_mut(|ptr| f(unsafe { &mut *ptr }))
+mirror	ps-retry-reply-pending	kernel/ps/src/multitask/scheduler/pending_reply.rs	struct Pending {\n    replier: u64,\n    reply: u64,\n    completion: ReplyCompletion,\n}
+proof	ps-retry-reply-cell-once	loom	ps_retry_reply_cell	pending_reply_cell_cpu_exclusion_preserves_rebound_payload_once	CPU-serialized stash and competing takes preserve the complete payload and do not consume a rebound reply for a different replier

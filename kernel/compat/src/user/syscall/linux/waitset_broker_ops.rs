@@ -84,201 +84,9 @@ fn bump_signal_epoch() {
     WAITSET_SIGNAL_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
-const WAITSET_NO_SLOT: u32 = u32::MAX;
-const WAITSET_INDEX_BUCKETS: usize = 256;
-
-static TASK_WAITER_COUNTS: [AtomicUsize; WAITSET_INDEX_BUCKETS] =
-    [const { AtomicUsize::new(0) }; WAITSET_INDEX_BUCKETS];
-
-fn object_bucket(provider: u16, object_id: u64) -> usize {
-    let mixed = object_id
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (u64::from(provider) << 48);
-    ((mixed ^ (mixed >> 24) ^ (mixed >> 48)) as usize) & (WAITSET_INDEX_BUCKETS - 1)
-}
-
-fn task_bucket(task_id: u64) -> usize {
-    let mixed = task_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    ((mixed ^ (mixed >> 24) ^ (mixed >> 48)) as usize) & (WAITSET_INDEX_BUCKETS - 1)
-}
-
-struct WaiterTable {
-    slots: alloc::vec::Vec<Option<WaitSetWaiter>>,
-    active_count: usize,
-    free_head: u32,
-    next_free: alloc::vec::Vec<u32>,
-    object_heads: [u32; WAITSET_INDEX_BUCKETS],
-    object_prev: alloc::vec::Vec<u32>,
-    object_next: alloc::vec::Vec<u32>,
-    task_heads: [u32; WAITSET_INDEX_BUCKETS],
-    task_prev: alloc::vec::Vec<u32>,
-    task_next: alloc::vec::Vec<u32>,
-}
-
-impl WaiterTable {
-    fn boxed() -> alloc::boxed::Box<Self> {
-        alloc::boxed::Box::new(Self {
-            slots: alloc::vec::Vec::new(),
-            active_count: 0,
-            free_head: WAITSET_NO_SLOT,
-            next_free: alloc::vec::Vec::new(),
-            object_heads: [WAITSET_NO_SLOT; WAITSET_INDEX_BUCKETS],
-            object_prev: alloc::vec::Vec::new(),
-            object_next: alloc::vec::Vec::new(),
-            task_heads: [WAITSET_NO_SLOT; WAITSET_INDEX_BUCKETS],
-            task_prev: alloc::vec::Vec::new(),
-            task_next: alloc::vec::Vec::new(),
-        })
-    }
-
-    fn free_count(&self) -> usize {
-        self.slots.len() - self.active_count
-    }
-
-    fn try_reserve_slots(&mut self, additional: usize) -> Result<(), i64> {
-        if additional == 0 {
-            return Ok(());
-        }
-        let Some(new_total) = self.slots.len().checked_add(additional) else {
-            return Err(LINUX_ENOMEM);
-        };
-        if u32::try_from(new_total).is_err() || new_total >= WAITSET_NO_SLOT as usize {
-            return Err(LINUX_ENOMEM);
-        }
-        self.slots.try_reserve(additional).map_err(|_| LINUX_ENOMEM)?;
-        self.next_free.try_reserve(additional).map_err(|_| LINUX_ENOMEM)?;
-        self.object_prev.try_reserve(additional).map_err(|_| LINUX_ENOMEM)?;
-        self.object_next.try_reserve(additional).map_err(|_| LINUX_ENOMEM)?;
-        self.task_prev.try_reserve(additional).map_err(|_| LINUX_ENOMEM)?;
-        self.task_next.try_reserve(additional).map_err(|_| LINUX_ENOMEM)?;
-        Ok(())
-    }
-
-    fn count_for_task(&self, task_id: u64) -> usize {
-        let mut count = 0;
-        let mut cur = self.task_heads[task_bucket(task_id)];
-        while cur != WAITSET_NO_SLOT {
-            let idx = cur as usize;
-            if let Some(waiter) = self.slots[idx]
-                && waiter.task_id == task_id
-            {
-                count += 1;
-            }
-            cur = self.task_next[idx];
-        }
-        count
-    }
-
-    fn install(&mut self, waiter: WaitSetWaiter) {
-        let idx = if self.free_head != WAITSET_NO_SLOT {
-            let idx = self.free_head as usize;
-            self.free_head = self.next_free[idx];
-            self.next_free[idx] = WAITSET_NO_SLOT;
-            idx
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(None);
-            self.next_free.push(WAITSET_NO_SLOT);
-            self.object_prev.push(WAITSET_NO_SLOT);
-            self.object_next.push(WAITSET_NO_SLOT);
-            self.task_prev.push(WAITSET_NO_SLOT);
-            self.task_next.push(WAITSET_NO_SLOT);
-            idx
-        };
-        debug_assert!(self.slots[idx].is_none());
-        self.slots[idx] = Some(waiter);
-        self.active_count += 1;
-        if waiter.observation.provider == WAITSET_PROVIDER_KERNEL {
-            KERNEL_OBSERVERS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let ob = object_bucket(waiter.observation.provider, waiter.observation.object_id);
-        let old_ob = self.object_heads[ob];
-        self.object_prev[idx] = WAITSET_NO_SLOT;
-        self.object_next[idx] = old_ob;
-        if old_ob != WAITSET_NO_SLOT {
-            self.object_prev[old_ob as usize] = idx as u32;
-        }
-        self.object_heads[ob] = idx as u32;
-
-        let tb = task_bucket(waiter.task_id);
-        let old_tb = self.task_heads[tb];
-        self.task_prev[idx] = WAITSET_NO_SLOT;
-        self.task_next[idx] = old_tb;
-        if old_tb != WAITSET_NO_SLOT {
-            self.task_prev[old_tb as usize] = idx as u32;
-        }
-        self.task_heads[tb] = idx as u32;
-        // ORDERING: publish occupancy only after linking the slot by task.
-        TASK_WAITER_COUNTS[tb].fetch_add(1, Ordering::Release);
-    }
-
-    fn remove_slot(&mut self, idx: usize) {
-        let Some(waiter) = self.slots[idx].take() else {
-            return;
-        };
-        self.active_count -= 1;
-        if waiter.observation.provider == WAITSET_PROVIDER_KERNEL {
-            KERNEL_OBSERVERS.fetch_sub(1, Ordering::Relaxed);
-        }
-
-        let ob = object_bucket(waiter.observation.provider, waiter.observation.object_id);
-        let op = self.object_prev[idx];
-        let on = self.object_next[idx];
-        if op != WAITSET_NO_SLOT {
-            self.object_next[op as usize] = on;
-        } else {
-            self.object_heads[ob] = on;
-        }
-        if on != WAITSET_NO_SLOT {
-            self.object_prev[on as usize] = op;
-        }
-        self.object_prev[idx] = WAITSET_NO_SLOT;
-        self.object_next[idx] = WAITSET_NO_SLOT;
-
-        let tb = task_bucket(waiter.task_id);
-        let tp = self.task_prev[idx];
-        let tn = self.task_next[idx];
-        if tp != WAITSET_NO_SLOT {
-            self.task_next[tp as usize] = tn;
-        } else {
-            self.task_heads[tb] = tn;
-        }
-        if tn != WAITSET_NO_SLOT {
-            self.task_prev[tn as usize] = tp;
-        }
-        self.task_prev[idx] = WAITSET_NO_SLOT;
-        self.task_next[idx] = WAITSET_NO_SLOT;
-        // ORDERING: publish reduced occupancy after removing the task link.
-        TASK_WAITER_COUNTS[tb].fetch_sub(1, Ordering::Release);
-
-        self.next_free[idx] = self.free_head;
-        self.free_head = idx as u32;
-    }
-
-    fn remove_for_task(&mut self, task_id: u64) -> usize {
-        let mut removed = 0;
-        let mut cur = self.task_heads[task_bucket(task_id)];
-        while cur != WAITSET_NO_SLOT {
-            let idx = cur as usize;
-            let next = self.task_next[idx];
-            if self.slots[idx].is_some_and(|waiter| waiter.task_id == task_id) {
-                self.remove_slot(idx);
-                removed += 1;
-            }
-            cur = next;
-        }
-        removed
-    }
-
-    fn remove_for_process(&mut self, process_id: u64) {
-        for idx in 0..self.slots.len() {
-            if self.slots[idx].is_some_and(|waiter| waiter.process_id == process_id) {
-                self.remove_slot(idx);
-            }
-        }
-    }
-}
+#[path = "waitset_table.rs"]
+mod waitset_table;
+use waitset_table::*;
 
 lazy_static! {
     static ref WAITSET_WAITERS: TrackedSpinLock<
@@ -497,21 +305,7 @@ fn register_waitset_waiters_faultable(
         return Err(LINUX_EBUSY);
     }
     let mut waiters = WAITSET_WAITERS.lock();
-    let existing = waiters.count_for_task(task_id);
-    let free = waiters.free_count();
-    let needed = observations.len().saturating_sub(free.saturating_add(existing));
-    waiters.try_reserve_slots(needed)?;
-    // Replacement is one bounded transaction: storage is reserved first, the
-    // prior set is removed, then the complete new set is installed without any
-    // fallible step mid-update.
-    waiters.remove_for_task(task_id);
-    for observation in observations.iter().copied() {
-        waiters.install(WaitSetWaiter {
-            task_id,
-            process_id,
-            observation,
-        });
-    }
+    waiters.replace(task_id, process_id, observations)?;
     drop(waiters);
     // ORDERING: pairs with the fence in `wake_local_fd_object`: either its counter load
     // sees this registration, or the caller's post-registration recheck of the
@@ -546,22 +340,7 @@ pub(crate) fn waitset_waiters_match(
     if TASK_WAITER_COUNTS[task_bucket(task_id)].load(Ordering::Acquire) == 0 {
         return false;
     }
-    let waiters = WAITSET_WAITERS.lock();
-    let mut matched = 0usize;
-    let mut cur = waiters.task_heads[task_bucket(task_id)];
-    while cur != WAITSET_NO_SLOT {
-        let idx = cur as usize;
-        if let Some(waiter) = waiters.slots[idx] {
-            if waiter.task_id == task_id && waiter.process_id == process_id {
-                if !observations.contains(&waiter.observation) {
-                    return false;
-                }
-                matched += 1;
-            }
-        }
-        cur = waiters.task_next[idx];
-    }
-    matched == observations.len()
+    WAITSET_WAITERS.lock().matches(task_id, process_id, observations)
 }
 
 pub(crate) fn remove_waitset_waiters_for_process(process_id: u64) {
@@ -700,68 +479,16 @@ fn take_matching_waiters(
     generation: Option<u64>,
 ) -> alloc::vec::Vec<u64> {
     let mut task_ids = alloc::vec::Vec::new();
-    let batch_cap = 32usize;
     loop {
         let mut batch = [0_u64; 32];
-        let mut count = 0usize;
-        let mut has_more = false;
-        {
-            let mut waiters = WAITSET_WAITERS.lock();
-            if let Some(object) = object_id {
-                let mut cur = waiters.object_heads[object_bucket(provider, object)];
-                while cur != WAITSET_NO_SLOT {
-                    let idx = cur as usize;
-                    let next = waiters.object_next[idx];
-                    if let Some(waiter) = waiters.slots[idx] {
-                        let observation = waiter.observation;
-                        if observation.provider == provider
-                            && observation.object_id == object
-                            && generation.is_none_or(|value| {
-                                generation_advances(observation.generation, value)
-                            })
-                            && !batch[..count].contains(&waiter.task_id)
-                        {
-                            if count == batch_cap {
-                                has_more = true;
-                                break;
-                            }
-                            batch[count] = waiter.task_id;
-                            count += 1;
-                        }
-                    }
-                    cur = next;
-                }
-            } else {
-                for waiter in waiters.slots.iter().flatten() {
-                    let observation = waiter.observation;
-                    if observation.provider == provider
-                        && generation
-                            .is_none_or(|value| generation_advances(observation.generation, value))
-                        && !batch[..count].contains(&waiter.task_id)
-                    {
-                        if count == batch_cap {
-                            has_more = true;
-                            break;
-                        }
-                        batch[count] = waiter.task_id;
-                        count += 1;
-                    }
-                }
-            }
-            for &task_id in &batch[..count] {
-                waiters.remove_for_task(task_id);
-            }
-        }
+        let (count, has_more) = WAITSET_WAITERS.lock()
+            .take_matching_batch(provider, object_id, generation, &mut batch);
         task_ids.extend_from_slice(&batch[..count]);
         if !has_more {
             break;
         }
     }
     task_ids
-}
-
-fn generation_advances(observed: u64, published: u64) -> bool {
-    observed != 0 && published > observed
 }
 
 fn service_for_provider(provider: u16) -> Option<u64> {
@@ -1028,6 +755,19 @@ mod tests {
             take_matching_waiters(WAITSET_PROVIDER_NETD, Some(43), Some(10));
         assert_eq!(wake_tasks.as_slice(), &[task_a]);
         assert!(!waitset_waiters_match(task_a, process_a, &observations));
+    }
+
+    #[test]
+    fn waitset_match_checks_observation_multiplicity() {
+        let _guard = WAITSET_TEST_GUARD.lock();
+        let task = u64::MAX - 121;
+        let process = u64::MAX - 122;
+        let a = ProviderObservation { provider: WAITSET_PROVIDER_NETD, object_id: 41, generation: 7 };
+        let b = ProviderObservation { object_id: 42, ..a };
+        register_waitset_waiters(task, process, &[a, a]).unwrap();
+        assert!(waitset_waiters_match(task, process, &[a, a]));
+        assert!(!waitset_waiters_match(task, process, &[a, b]));
+        remove_waitset_waiters(task);
     }
 
     #[test]

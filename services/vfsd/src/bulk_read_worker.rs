@@ -65,90 +65,17 @@ const WORKER_IDLE_RETIRE_NS: u64 = 2_000_000_000;
 #[cfg(not(test))]
 const IDLE_FUTEX_STEP_NS: u64 = 250_000_000;
 
-const STATE_EMPTY: u32 = 0;
-const STATE_STARTING: u32 = 1;
-const STATE_READY: u32 = 2;
-const STATE_RUNNING: u32 = 3;
-const STATE_IDLE: u32 = 4;
-const STATE_WRITING: u32 = 5;
-const STATE_EXITING: u32 = 6;
-
-/// Lock-free ownership gate for one bulk-read worker slot and its static stack.
-struct BulkReadSlotState(AtomicU32);
-
-impl BulkReadSlotState {
-    const fn new() -> Self {
-        Self(AtomicU32::new(STATE_EMPTY))
-    }
-
-    fn try_claim_idle(&self) -> bool {
-        // ORDERING: AcqRel acquires the worker's completed job drop before the
-        // producer writes the next job into the slot.
-        self.0
-            .compare_exchange(
-                STATE_IDLE,
-                STATE_WRITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn publish_ready(&self) {
-        // ORDERING: Release publishes the initialized job to the parked worker.
-        self.0.store(STATE_READY, Ordering::Release);
-    }
-
-    fn try_claim_empty(&self) -> bool {
-        // ORDERING: AcqRel pairs with `exit_releasing_stack`'s store of
-        // `STATE_EMPTY` so the stack is completely unused before cloning.
-        self.0
-            .compare_exchange(
-                STATE_EMPTY,
-                STATE_STARTING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn abort_starting(&self) {
-        // ORDERING: Release returns the unused stack slot after clone failure.
-        self.0.store(STATE_EMPTY, Ordering::Release);
-    }
-
-    fn mark_running(&self) {
-        // ORDERING: Release marks the job claimed and running.
-        self.0.store(STATE_RUNNING, Ordering::Release);
-    }
-
-    fn park_idle(&self) {
-        // ORDERING: Release publishes completion/drop of the prior job before
-        // allowing a producer to claim `STATE_IDLE -> STATE_WRITING`.
-        self.0.store(STATE_IDLE, Ordering::Release);
-    }
-
-    fn load(&self) -> u32 {
-        self.0.load(Ordering::Acquire)
-    }
-
-    fn try_begin_exit(&self) -> bool {
-        // ORDERING: AcqRel arbitrates exclusively against `try_claim_idle`.
-        self.0
-            .compare_exchange(
-                STATE_IDLE,
-                STATE_EXITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    #[cfg(not(test))]
-    fn as_atomic(&self) -> &AtomicU32 {
-        &self.0
-    }
+// Loom supplies a non-const constructor for the same slot implementation.
+macro_rules! slot_constructor {
+    () => {
+        pub(super) const fn new() -> Self {
+            Self(AtomicU32::new(STATE_EMPTY))
+        }
+    };
 }
+#[path = "bulk_read_worker_slot.rs"]
+mod bulk_read_worker_slot;
+use bulk_read_worker_slot::*;
 
 #[repr(C, align(16))]
 struct BulkReadStack([u8; BULK_READ_STACK_BYTES]);

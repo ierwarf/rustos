@@ -659,6 +659,31 @@ fn newly_visible_root_abandonment_retains_actual_process_pin_and_poisoned_join_w
     });
 }
 #[test]
+fn registered_root_without_slot_ack_remains_pending_and_retains_process_on_abandonment() {
+    kernel(|_, _| {
+        let reservation = process_table::reserve_spawn().unwrap();
+        let handle = reservation.process_handle();
+        let ticket = root_slots::reserve(1, ID).unwrap();
+        let mut join = crate::multitask::process_placement::root_membership::RootJoin::prepare(
+            reservation, (1, ID), ticket.generation(), 1,
+        ).unwrap();
+        assert_eq!(join.publish(None, state()), Ok(handle));
+        assert!(crate::multitask::process_placement::root_membership::pending(handle));
+        assert!(join.register().is_some());
+        // Registration is not the actual slot publication receipt.
+        assert!(crate::multitask::process_placement::root_membership::pending(handle));
+        assert!(crate::multitask::process_placement::root_membership::RootJoin::begin(
+            handle, (1, ID), ticket.generation(), 1,
+        ).is_none());
+        drop(join);
+        assert!(crate::multitask::process_placement::root_membership::pending(handle));
+        assert!(!process_table::cancel_spawn(reservation));
+        crate::multitask::process_placement::root_membership::recover_fixture(handle);
+        root_slots::cancel_unpublished(ticket);
+        process_table::detach_task(handle).unwrap();
+    });
+}
+#[test]
 fn actual_fork_parent_cohort_retains_original_policy_and_mask_through_child_root_ack() {
     kernel(|actor, turn| {
         let root_admission = Admission::capture(actor, None, Some(policy())).unwrap();

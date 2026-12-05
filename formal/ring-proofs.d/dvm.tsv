@@ -1,0 +1,12 @@
+# DVM block waiter registry; reduced chunk geometry for bounded exploration.
+source	dvm_waiters	lane_dvm	0	loom,shuttle	kernel/io-manager/src/io/dvm_block/waiters.rs	Block broker dynamically published waiter slots
+rule	dvm_waiters	pub(super)	pub
+rule	dvm_waiters	const WAITER_CHUNK_LEN: usize = 64;	const WAITER_CHUNK_LEN: usize = 2;
+rule	dvm_waiters	const MAX_WAITER_CHUNKS: usize = 4096;	const MAX_WAITER_CHUNKS: usize = 1;
+rule	dvm_waiters	[const { AtomicPtr::new(ptr::null_mut()) }; MAX_WAITER_CHUNKS]	core::array::from_fn(|_| AtomicPtr::new(ptr::null_mut()))
+rule	dvm_waiters	[const { AtomicU64::new(0) }; WAITER_CHUNK_LEN]	core::array::from_fn(|_| AtomicU64::new(0))
+proof	dvm-block-irq-wait	loom+shuttle	dvm_waiters	dvm_block_irq_registration_or_recheck_observes_completion	A completion concurrent with waiter registration is observed by recheck or by the wake sweep
+proof	dvm-block-waiter-custody	loom+shuttle	dvm_waiters	dvm_block_concurrent_waiters_retain_distinct_registrations	Two distinct tasks concurrently claim slots in a published chunk and retain independent registrations
+mirror	dvm_waiters	kernel/io-manager/src/io/dvm_block.rs	IRQ_PENDING.store(true, Ordering::Release);
+mirror	dvm_waiters	kernel/io-manager/src/io/dvm_block.rs	WAITERS.wake_all(crate::multitask::wake_task)
+mirror	dvm_waiters	kernel/compat/src/user/syscall/linux/block_broker_ops.rs	if !block_api::arm_dvm_waiter(task_id) {

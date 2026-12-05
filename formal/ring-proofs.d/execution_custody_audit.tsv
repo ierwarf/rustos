@@ -1,0 +1,3 @@
+# Bounded execution custody composition; production seams registered by lf_d/lf_e.
+proof	execution-custody-identities	loom+shuttle	lfe_exec_units	changed_return_preserves_exact_bank_identities_until_commit	changed-return bank order retains exact old and incoming identities across phase publication and modeled post-RSP commit
+proof	execution-custody-raw-image	loom	lfe_exec_units	outgoing_permit_keeps_old_image_live_until_raw_read_finishes	tracked raw old-image read and zero-count reap write cannot race when the outgoing unit remains held through the read

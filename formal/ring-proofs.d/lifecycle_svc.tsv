@@ -1,0 +1,6 @@
+# Rootd loader mailbox: real production slot transitions, scheduler-tracked lock.
+source	lifecycle_loader_mailbox	lane_lifecycle_svc	3	loom,shuttle	services/rootd/src/loader_transaction.rs	Single-flight loader job and terminal result custody
+rule	lifecycle_loader_mailbox	use spin::Mutex;	use super::Mutex;
+rule	lifecycle_loader_mailbox	pub(super)	pub
+proof	lifecycle-loader-custody	loom+shuttle	lifecycle_loader_mailbox	lifecycle_loader_mailbox_keeps_one_job_and_one_result	Competing submitters and workers cannot duplicate or replace an admitted job or terminal result
+proof	lifecycle-loader-completion-take	loom+shuttle	lifecycle_loader_mailbox	lifecycle_loader_completion_and_take_cannot_duplicate_result	A take racing terminal completion cannot lose or duplicate its result

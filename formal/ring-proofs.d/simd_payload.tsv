@@ -1,0 +1,16 @@
+source	simd_payload	lane_simd	0	loom	kernel/ps/src/multitask/scheduler/runqueue/simd_image.rs	Reusable SIMD payload task binding and exclusive access under CPU and lifecycle custody
+rule	simd_payload	// SIMD payload implementation shared with the scheduler proof harness.	use super::{SimdState, UnsafeCell}; use core::sync::atomic::{AtomicBool, Ordering};
+rule	simd_payload	#[cfg(test)] pub(in crate::multitask) const fn new()	pub(crate) const fn new()
+rule	simd_payload	pub(in crate::multitask)	pub(crate)
+rule	simd_payload	#[cfg(test)]	#[cfg(any())]
+rule	simd_payload	#[cfg(not(test))]	#[cfg(all())]
+rule	simd_payload	core::sync::atomic::compiler_fence(Ordering::SeqCst)	super::compiler_barrier()
+rule	simd_payload	f(unsafe { &mut *self.image.get() })	self.image.with_mut(|p| f(unsafe { &mut *p }))
+rule	simd_payload	struct SimdImage	pub(crate) struct SimdImage
+rule	simd_payload	    fn initialize(	    pub(crate) fn initialize(
+rule	simd_payload	    fn bound<	    pub(crate) fn bound<
+rule	simd_payload	    fn replace(	    pub(crate) fn replace(
+rule	simd_payload	    fn with<	    pub(crate) fn with<
+rule	simd_payload	fn set_register_ipc(	pub(crate) fn set_register_ipc(
+rule	simd_payload	fn access_has_custody(	pub(crate) fn access_has_custody(
+proof	simd-payload-rebind	loom	simd_payload	simd_payload_cpu_handoff_and_terminal_rebind	Tracked payload follows serialized CPU custody and terminal slot rebinding

@@ -1,0 +1,5 @@
+# netd exact reference acknowledgement
+source	netd_ref_ack	lane_p3	3	loom,shuttle	services/netd/src/ref_replay_ack.rs	Exact retirement of completed replay records under the ledger lock
+mirror	netd_ref_ack	services/netd/src/ref_replay.rs	acknowledge_ref_result_in(&mut log, request.pid,
+proof	netd-ref-ack-exact	loom+shuttle	netd_ref_ack	exact_ack_races_completion_without_retiring_other_custody	Only a completed exact identity is removed while completion races acknowledgement
+rule	netd_ref_ack	pub(super) fn acknowledge_ref_result_in(	pub(crate) fn acknowledge_ref_result_in(

@@ -138,12 +138,12 @@ options:
                        `screendump` to this P6 PPM path before shutting down and
                        verify non-blank multi-color UI pixels (implies
                        --gui-dvm-surfaces; refused with --physical-gpu)
-  --chrome-web-probe   boot Chrome (`chrome.desktop`) with `--dvm-network-shmem`
-                       and writable storage, wait for its Wayland window, hold
-                       briefly, then require uiserver's `pixel-probe` report of a
-                       Chrome-titled window with real (non-blank, multi-color)
-                       committed pixels. No host screendump: virgl scanouts leave
-                       QEMU no surface
+  --chrome-web-probe   boot Chrome (`chrome.desktop`) with DVM networking and
+                       writable storage. Default RustOS RAM is 4096 MiB here
+                       and in kvm-run (override: KVM_RUSTOS_MEMORY_MIB). Require
+                       real committed Chrome pixels and no browser exit through
+                       the hold (30 s by default). No host screendump: virgl
+                       scanouts leave QEMU no surface
   --smp-iteration      require framed, checksummed per-CPU scheduler lifecycle
                        evidence; restricted to a bounded 30-second KVM smoke
   --smp-ring3-qualification

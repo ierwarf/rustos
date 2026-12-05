@@ -1,0 +1,3 @@
+# Runtime lifetime witnesses; kernel endpoint latch and syscalls remain model boundaries.
+proof	runtime-delayed-notification	loom+shuttle	slot_pool	delayed_notification_during_slot_reuse_is_only_an_extra_poll	production slot reuse publishes endpoint and grant state while a model stale latch cannot replace the result read
+proof	runtime-allocator-tracked-payload	loom	r3_alloc_lock	loom_allocator_lock_tracks_protected_payload_lifetime	production allocator lock serializes a tracked payload across its entire access

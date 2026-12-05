@@ -1,0 +1,5 @@
+# Include generated production slot children; the test parent supplies Loom tracked payloads and Shuttle atomic payloads.
+source	vfs_lane_slot	lane_vfs_bulk	3	loom,shuttle	services/vfsd/src/bulk_lanes_slot.rs	caller-owned lane job publication pins and retirement
+source	vfs_worker_slot	lane_vfs_bulk	3	loom,shuttle	services/vfsd/src/bulk_read_worker_slot.rs	bulk worker slot ownership and warm publication
+proof	vfs-lane-lifetime	loom+shuttle	vfs_lane_slot	vfs_lane_publication_pin_and_retire_track_payload	bounded pin versus retirement and slot reuse orders caller-frame accesses
+proof	vfs-worker-lifetime	loom+shuttle	vfs_worker_slot	vfs_worker_warm_job_and_exit_arbitrate_payload	bounded idle exit versus warm submission exclusively owns job payload

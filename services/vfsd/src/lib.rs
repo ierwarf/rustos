@@ -108,6 +108,35 @@ const ENODEV: i32 = 19;
 const ENOSYS: i32 = 38;
 const ETIMEDOUT: i32 = 110;
 
+/// Do not start a dirty batch if any page has no known live backing target.
+pub fn dirty_drain_targets_known(
+    pages: &[rustos_user_abi::syscall::RustosVfsCleanDirtyEntry],
+    has_target: impl FnMut(&rustos_user_abi::syscall::RustosVfsCleanDirtyEntry) -> bool,
+) -> bool {
+    pages.iter().all(has_target)
+}
+
+/// A short write cannot settle the requested dirty bytes.
+pub fn dirty_drain_exact_write(written: usize, requested: usize) -> Result<(), i32> {
+    if written == requested { Ok(()) } else { Err(EIO) }
+}
+
+#[cfg(test)]
+mod dirty_drain_tests {
+    use super::*;
+    use rustos_user_abi::syscall::RustosVfsCleanDirtyEntry;
+
+    #[test]
+    fn dirty_drain_refuses_orphaned_pages_and_short_writes() {
+        let a = RustosVfsCleanDirtyEntry { volume: 1, object: 1, ..Default::default() };
+        let b = RustosVfsCleanDirtyEntry { object: 2, ..a };
+        assert!(dirty_drain_targets_known(&[a], |p| p.object == 1));
+        assert!(!dirty_drain_targets_known(&[a, b], |p| p.object == 1));
+        assert!(dirty_drain_exact_write(4096, 4096).is_ok());
+        assert_eq!(dirty_drain_exact_write(4095, 4096), Err(EIO));
+    }
+}
+
 /// Whether a snapshot planned against `plan_generation` may still be sealed.
 ///
 /// The bulk read runs with storage released, so a remount can land between the

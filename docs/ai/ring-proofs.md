@@ -54,7 +54,69 @@
 - **Not covered:** the kernel crates are not built by `cargo kani` (the
   `x86_64`/`kernel-hal` dependencies do not compile on Kani's toolchain), so
   Ring 0 proofs target self-contained files; locking around the endpoint object
-  is modelled as one Mutex, not proved.
+  is modelled as one Mutex, not proved. The frame-descriptor ledger uses the
+  host behavior of `phys::irq_safe` (run the closure directly): its Loom runs
+  exercise the ledger's cross-thread synchronization, not same-CPU IRQ
+  exclusion.
+
+## Concurrency audit against `b5cfb041`
+
+The first audit batch added 21 dual-backend witnesses and one Loom-only
+witness. See `formal/ring-proof-kernel/*_evidence.md` for each lane's checked
+invariants and open paths. Production transitions with modeled payload or
+wake delivery do not certify their production callers or hardware plumbing.
+The combined proof runner uses serial test execution: parallel focused runs
+reported Shuttle execution-state diagnostics despite returning success.
+
+- **Pager policy:** observing a field from a new publication must invalidate
+  the old snapshot sequence. Each policy field now publishes with Release and
+  is read with Acquire. Loom caught a mixed two-field anonymous-fault policy;
+  the witness is not an end-to-end pager fault or revoke test.
+- **DVM block:** registration and the wake sweep use paired SeqCst fences
+  between publication and recheck so an IRQ readiness hint and its waiter
+  cannot both go unobserved. The source witness models the readiness bit and
+  wake callback; it does not run the Linux relay, scheduler or real IRQ/DMA.
+- **VFS snapshots:** a consumer may return a ring slot only after acquiring the
+  corresponding window. The witness exercises the production slot transitions
+  with tracked Loom access, not the futex/IPC worker plumbing.
+- **Wayland snapshots:** abandoning or expiring a snapshot must not send
+  `wl_buffer.release` while a worker's read remains active. The queue and
+  deferred-release tracker have bounded custody witnesses; the compositor's
+  actual `pread`, client disconnect and DMA-BUF revocation remain runtime
+  boundaries.
+
+Second-wave boundaries:
+
+| Witness | Runs real source for | Not established |
+| --- | --- | --- |
+| `pair-image-break-publication` | Pair image install, switch and dissolution against remote exact wake | Actual frame, pin/grant lifetimes and full IPC path; Loom only because the real control performs atomic loads inside `fetch_update` |
+| `simd-payload-rebind` | Tracked SIMD image accesses under modeled serialized custody | CPU bank/pin admission, assembly and IRQ exclusion |
+| `ps-retry-reply-cell-once` | Tracked deferred-reply cell under modeled local serialization | IRQ exclusion, delivery, and retry epoch; custody identities are stand-ins |
+| `io-wait-enqueue-park` | Wait queue and lock arm/publish/recheck against unlock | Actual scheduler, IRQs and multiple waiters |
+| `vfs-{lane,worker}-lifetime` | Lane pin/retire and worker warm submission vs exit | Full jobs, futex, clone and stack release; only Loom tracks non-atomic payload |
+| `cp-*` | Completion checkout, grant, wait and return with platform hooks | Kernel syscalls, real endpoint and capability enforcement |
+
+The frame-cache reserve/uniqueness regression runs on the native allocator;
+no frame-cache/central-allocator model evidence is implied.
+
+Third-wave additions:
+
+- Affinity store/snapshot uses the extracted production publication protocol.
+  Removing the existing writer fence yielded a mixed tuple in Loom; admission,
+  migration, and grant ACK remain outside this witness.
+- Execution-custody checks compose production unit and turn-phase operations
+  with a model post-RSP consumer. They do not execute `Banks::publish` or the
+  construction/transfer of real `ExecutionPermit` values.
+- Snapshot startup separates unstarted, starting, and ready states. A
+  concurrent admission can retry rather than accept work while the first
+  spawn is unresolved. The current service invokes startup from its single
+  receive owner, so this is an API hardening, not a demonstrated production
+  race. The model also checks job publication under tracked Loom access.
+- Waitset matching now compares multiplicity as well as values: an installed
+  `[A, A]` cannot satisfy a query for `[A, B]`. The two backends execute the
+  extracted table transitions with a model mutex, not real IPC or park/wake.
+- Display app-buffer waiter tests run both backends in the ring-proof lane;
+  the notification edge is modeled, not MMIO or scheduler IRQ.
 
 ## Findings
 

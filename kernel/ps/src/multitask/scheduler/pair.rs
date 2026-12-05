@@ -64,49 +64,8 @@ use control::{FLAG_BREAK_REQUESTED, PHASE_BREAKING, PHASE_PREPARING};
 static PAIR_CONTROLS: [CachePadded<PairControl>; MAX_TRACKED_CPUS] =
     [const { CachePadded::new(PairControl::new()) }; MAX_TRACKED_CPUS];
 
-#[derive(Clone, Copy)]
-struct PairedMember {
-    slot: usize,
-    id: u64,
-    owner_generation: u64,
-    view: PublishedFrameView,
-    arch: ArchitectureState,
-    saved_rsp: usize,
-    wait_reason: (u8, u64),
-}
-
-struct PairImage {
-    pair_gen: u64,
-    active_idx: usize,
-    members: [Option<PairedMember>; 2],
-    partner_pin: Option<StackPin>,
-    partner_permit: Option<identity_execution::ExecutionPermit>,
-    partner_placement: Option<PlacementGrant>,
-}
-
-#[cfg(test)]
-// SAFETY: under host tests, `PAIR_IMAGES` is protected by `IrqLeaf`, and
-// `PlacementGrant`'s `!Send` marker only prevents migration across CPUs in real execution.
-unsafe impl Send for PairImage {}
-
-impl PairImage {
-    const fn empty() -> Self {
-        Self {
-            pair_gen: 0,
-            active_idx: 0,
-            members: [None, None],
-            partner_pin: None,
-            partner_permit: None,
-            partner_placement: None,
-        }
-    }
-
-    fn clear_metadata(&mut self) {
-        self.pair_gen = 0;
-        self.active_idx = 0;
-        self.members = [None, None];
-    }
-}
+mod image;
+use image::{PairImage, PairedMember};
 
 #[cfg(not(test))]
 struct CpuPairCell(UnsafeCell<PairImage>);
@@ -226,15 +185,7 @@ pub(in crate::multitask) fn dissolve_if_live(scope: &DispatchPreemption<'_>) {
         return;
     };
 
-    let (partner, pin, permit, placement) = with_pair_image(cpu, |img| {
-        let partner_idx = img.active_idx ^ 1;
-        let partner = img.members[partner_idx].take();
-        let pin = img.partner_pin.take();
-        let permit = img.partner_permit.take();
-        let placement = img.partner_placement.take();
-        img.clear_metadata();
-        (partner, pin, permit, placement)
-    });
+    let (partner, pin, permit, placement) = with_pair_image(cpu, |img| img.take_partner());
 
     if let Some(partner) = partner {
         let wake_partner = (final_word & FLAG_WAKE_PARTNER) != 0;
@@ -516,14 +467,7 @@ fn try_warm_call(
     );
 
     with_pair_image(cpu, |img| {
-        let act_idx = img.active_idx;
-        let part_idx = act_idx ^ 1;
-        img.members[act_idx] = Some(active_member);
-        img.members[part_idx] = Some(partner_member);
-        img.active_idx = part_idx;
-        img.partner_pin = Some(out_pin);
-        img.partner_permit = Some(out_permit);
-        img.partner_placement = out_placement;
+        img.switched(active_member, partner_member, out_pin, out_permit, out_placement);
     });
     ctrl.end_switch(c, c_paired.generation);
 
@@ -672,12 +616,7 @@ fn try_cold_call(
 
     let _ = &mut caller_member;
     with_pair_image(cpu, |img| {
-        img.pair_gen = pair_gen;
-        img.active_idx = 1;
-        img.members = [Some(caller_member), Some(server_member)];
-        img.partner_pin = Some(c_pin);
-        img.partner_permit = Some(c_permit);
-        img.partner_placement = c_placement;
+        img.install(pair_gen, [caller_member, server_member], c_pin, c_permit, c_placement);
     });
     ctrl.make_live();
 
@@ -837,14 +776,7 @@ pub(in crate::multitask::scheduler) fn try_reply(
     );
 
     with_pair_image(cpu, |img| {
-        let act_idx = img.active_idx;
-        let part_idx = act_idx ^ 1;
-        img.members[act_idx] = Some(server_member);
-        img.members[part_idx] = Some(caller_member);
-        img.active_idx = part_idx;
-        img.partner_pin = Some(out_pin);
-        img.partner_permit = Some(out_permit);
-        img.partner_placement = out_placement;
+        img.switched(server_member, caller_member, out_pin, out_permit, out_placement);
     });
     ctrl.end_switch(s, s_paired.generation);
 

@@ -58,8 +58,7 @@ fn spawn_guests(
         bins,
         config,
         layout,
-        options.rustos_vcpus,
-        smp_formal_profile(options),
+        options,
         false,
     )?;
 
@@ -115,23 +114,31 @@ fn spawn_guests(
     Ok((rustos, dvm))
 }
 
-/// RustOS guest RAM. The default is the documented 2 GiB profile; a larger
-/// `KVM_RUSTOS_MEMORY_MIB` (>= 2048) is for measuring workloads, such as Chrome,
-/// that exhaust it. `maxmem` stays 1 GiB above the initial size.
-fn rustos_guest_memory_mib() -> Result<u64> {
-    match std::env::var("KVM_RUSTOS_MEMORY_MIB") {
-        Err(_) => Ok(DEFAULT_GUEST_MIB),
-        Ok(text) => text
-            .parse::<u64>()
-            .ok()
+/// Keep existing smoke/benchmark memory fixed. Reserve a distinct default
+/// for desktop sessions and real Chrome, which can exhaust the 2 GiB profile.
+/// An explicit smaller profile remains available for pressure reproduction.
+fn rustos_guest_memory_mib(options: &SmokeOptions) -> Result<u64> {
+    let requested = match std::env::var("KVM_RUSTOS_MEMORY_MIB") {
+        Ok(text) => Some(text),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("read KVM_RUSTOS_MEMORY_MIB"),
+    };
+    select_rustos_guest_memory_mib(options, requested.as_deref())
+}
+
+fn select_rustos_guest_memory_mib(options: &SmokeOptions, requested: Option<&str>) -> Result<u64> {
+    match requested {
+        Some(text) => text.parse::<u64>().ok()
             .filter(|mib| (DEFAULT_GUEST_MIB..=32 * 1024).contains(mib))
-            .with_context(|| {
-                format!("KVM_RUSTOS_MEMORY_MIB={text:?} must be an integer in 2048..=32768")
-            }),
+            .with_context(|| format!("KVM_RUSTOS_MEMORY_MIB={text:?} must be an integer in 2048..=32768")),
+        None if options.desktop_memory_default || options.chrome_web_probe
+            || options.launch_desktop.as_deref() == Some("chrome.desktop") => Ok(DESKTOP_GUEST_MIB),
+        None => Ok(DEFAULT_GUEST_MIB),
     }
 }
 
 const DEFAULT_GUEST_MIB: u64 = 2048;
+const DESKTOP_GUEST_MIB: u64 = 4096;
 
 /// Guest-physical address where Cloud Hypervisor places the virtio-pmem windows
 /// for a guest with `ram_mib` of RAM: Cloud Hypervisor reserves 3 GiB..4 GiB for
@@ -150,10 +157,11 @@ fn spawn_rustos_guest(
     bins: &CloudHypervisorBins,
     config: &Config,
     layout: &KvmLayout,
-    rustos_vcpus: u8,
-    evidence_profile: &'static str,
+    options: &SmokeOptions,
     append_logs: bool,
 ) -> Result<Child> {
+    let rustos_vcpus = options.rustos_vcpus;
+    let evidence_profile = smp_formal_profile(options);
     let readiness = RustosSmpReadiness {
         rustos_vcpus,
         ..RUSTOS_SMP_READINESS
@@ -167,7 +175,8 @@ fn spawn_rustos_guest(
             })
     });
     readiness.validate(smp_evidence.as_ref())?;
-    let rustos_ram_mib = rustos_guest_memory_mib()?;
+    let rustos_ram_mib = rustos_guest_memory_mib(options)?;
+    println!("xtask: RustOS guest RAM={rustos_ram_mib} MiB");
     let mut rustos_command = Command::new(&bins.vmm);
     rustos_command
         .arg("--cpus")
@@ -766,6 +775,9 @@ fn wait_for_parallel_boot(
                 with_display_topology_hint(failure, options.gui_dvm_surfaces)
             );
         }
+        if options.chrome_web_probe {
+            chrome_browser_lifetime(&rustos_log).context("Chrome web probe failed before readiness")?;
+        }
         if options.expect_block_flush_fault && rustos_log.contains(RUSTOS_DVM_BLOCK_E2E_MARKER) {
             bail!(
                 "storage-DVM flush fault proof observed an impossible media-barrier success marker"
@@ -1066,6 +1078,9 @@ fn held_state_failure(rustos_log: &str, dvm_log: &str, options: &SmokeOptions) -
     if let Some(failure) = launch_desktop_failure(rustos_log) {
         return Some(failure);
     }
+    if options.chrome_web_probe && let Err(failure) = chrome_browser_lifetime(rustos_log) {
+        return Some(failure.to_string());
+    }
     if options.gui_dvm_surfaces
         && let Some(failure) = dvm_display_failure(dvm_log, options.physical_gpu_bdf.is_some())
     {
@@ -1203,8 +1218,7 @@ impl RecoveryHarness<'_> {
                 self.bins,
                 self.config,
                 self.layout,
-                self.options.rustos_vcpus,
-                smp_formal_profile(self.options),
+                self.options,
                 false,
             )?;
             self.input_doorbell

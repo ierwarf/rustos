@@ -1718,11 +1718,19 @@ impl VfsStorage {
                 DATA_FAT_MOUNTED.store(false, core::sync::atomic::Ordering::Release);
                 debug_line(&format!("vfsd: /data volume unavailable stage=fat-admission errno={errno}"));
             } else if matches!(data, vfsd::mount_table::DataMountStatus::Mounted) {
-                DATA_FAT_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
-                if !device_read_only && use_ring0_clean_cache {
+                let recovery = if !device_read_only && use_ring0_clean_cache {
                     clean_cache::prewarm(8192);
-                    let _ = self.drain_dirty_all(true);
+                    self.drain_dirty_all(true)
+                } else {
+                    Ok(())
+                };
+                if let Err(errno) = recovery {
+                    // Preserve unacknowledged broker entries. Never fall through
+                    // to the root filesystem for an unavailable /data mount.
+                    self.mounts.quarantine_data(errno);
+                    debug_line(&format!("vfsd: /data volume unavailable stage=dirty-recovery errno={errno}"));
                 }
+                DATA_FAT_MOUNTED.store(recovery.is_ok(), core::sync::atomic::Ordering::Release);
             }
             self.dvm_storage_epoch = storage_epoch;
             self.dvm_cache_proof = cache_proof;
@@ -2274,6 +2282,13 @@ impl VfsStorage {
         descs: &[rustos_user_abi::syscall::RustosVfsCleanDirtyEntry],
         data: &[u8],
     ) -> Result<(), i32> {
+        if !vfsd::dirty_drain_targets_known(descs, |entry| {
+            self.dirty_targets.get(&(entry.volume, entry.object)).is_some_and(
+                |(mount, _, _)| self.mounts.by_id(*mount).is_some(),
+            )
+        }) {
+            return Err(ESTALE);
+        }
         let mut i = 0usize;
         while i < descs.len() {
             let first = descs[i];
@@ -2318,16 +2333,20 @@ impl VfsStorage {
                     }
                     if let Some(wmap) = self.write_maps.get(&key).cloned() {
                         match rms.write_mapped_at_drained(&wmap, offset, slice) {
-                            Ok(_) => wrote = true,
+                            Ok(bytes) => {
+                                vfsd::dirty_drain_exact_write(bytes, slice.len())?;
+                                wrote = true;
+                            }
                             Err(storage_core::file_io::RangeError::Stale) => {
                                 self.write_maps.remove(&key);
                                 if let Ok(wmap2) = rms.plan_write_map(
                                     &rel_path,
                                     vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES,
                                 ) {
-                                    let _ = rms.write_mapped_at_drained(&wmap2, offset, slice).map(|_| {
+                                    if let Ok(bytes) = rms.write_mapped_at_drained(&wmap2, offset, slice) {
+                                        vfsd::dirty_drain_exact_write(bytes, slice.len())?;
                                         wrote = true;
-                                    });
+                                    }
                                     self.write_maps.insert(key.clone(), alloc::sync::Arc::new(wmap2));
                                 }
                             }
@@ -2339,11 +2358,14 @@ impl VfsStorage {
                     }
                 }
                 if !wrote {
-                    volume
+                    let (bytes, _) = volume
                         .write_at(&rel_path, offset, slice)
                         .map_err(vfsd::map_fs_error)?;
+                    vfsd::dirty_drain_exact_write(bytes, slice.len())?;
                 }
                 self.invalidate_write_data_caches_keep_clean(&key);
+            } else {
+                return Err(ESTALE);
             }
             i = end_idx + 1;
         }

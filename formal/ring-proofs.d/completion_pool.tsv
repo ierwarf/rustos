@@ -1,0 +1,19 @@
+source	cp_slot_pool	lane_cp	3	loom,shuttle	libs/rustos-svc-runtime/src/slot_pool.rs	slot ownership dependency
+source	cp_wake_audit	lane_cp	3	loom,shuttle	libs/rustos-svc-runtime/src/wake_audit.rs	wake audit dependency
+source	cp_completion_wait	lane_cp	3	loom,shuttle	libs/rustos-svc-runtime/src/completion_wait.rs	actual completion endpoint checkout and return with model platform hooks
+rule	cp_completion_wait	use crate::ipc;	use super::ipc;
+rule	cp_completion_wait	use crate::slot_pool::{claim_slot, release_slot};	use super::cp_slot_pool::{claim_slot, release_slot};
+rule	cp_completion_wait	use crate::wake_audit::WakeAudit;	use super::cp_wake_audit::WakeAudit;
+rule	cp_completion_wait	crate::syscall::	super::syscall::
+rule	cp_completion_wait	static BUSY: AtomicU32 = AtomicU32::new(0);	/* model-local busy word */
+rule	cp_completion_wait	static ENDPOINT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];	/* model-local endpoints */
+rule	cp_completion_wait	static ALLOWED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];	/* model-local grants */
+rule	cp_completion_wait	static MISSED_WAKES: AtomicU32 = AtomicU32::new(0);	/* model-local wake audit */
+rule	cp_completion_wait	&BUSY	&super::pool().busy
+rule	cp_completion_wait	ENDPOINT[	super::pool().endpoint[
+rule	cp_completion_wait	ALLOWED[	super::pool().allowed[
+rule	cp_completion_wait	MISSED_WAKES.	super::pool().missed_wakes.
+proof	cp-checkout-return	loom+shuttle	cp_completion_wait	completion_pool_checkout_register_drain_return	actual checkout and drop with a bounded model of endpoint creation, grants and latched bounded receive
+proof	cp-failure-retry	loom+shuttle	cp_completion_wait	completion_pool_failures_return_slot_and_retry	create and grant failure return the claimed slot and successful grants are cached
+proof	cp-slot-integration	loom+shuttle	cp_slot_pool	completion_pool_slot_integration	slot ownership integrated with actual endpoint checkout and drop
+proof	cp-audit-integration	loom+shuttle	cp_wake_audit	completion_pool_audit_integration	pacer exercises the wake audit after checkout

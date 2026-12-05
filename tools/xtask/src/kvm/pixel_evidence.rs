@@ -64,6 +64,37 @@ struct ChromePixelVerdict {
     distinct_hashes: usize,
 }
 
+/// Tie survival to the browser process runtimed launched, not to a renderer,
+/// the VM as a whole, or an old framebuffer still present in the transcript.
+/// During a live hold, None means launch evidence has not arrived yet.
+fn chrome_browser_lifetime(log: &str) -> Result<Option<u64>> {
+    const LAUNCH: &str = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/apps/chrome/chrome pid=Some(";
+    const EXIT: &str = "user-debug payload=runtimed: reaped child pid=";
+    let mut launches = log.lines().filter_map(|line| line.strip_prefix(LAUNCH));
+    let Some(first) = launches.next() else { return Ok(None) };
+    let pid = first.split_once(") rpc=").and_then(|(pid, _)| pid.parse::<u64>().ok())
+        .filter(|&pid| pid != 0).context("invalid Chrome launch PID")?;
+    if launches.next().is_some() {
+        bail!("ambiguous Chrome browser launch evidence");
+    }
+    for (index, line) in log.lines().enumerate() {
+        if let Some(exit) = line.strip_prefix(EXIT)
+            && exit.split_whitespace().next().and_then(|field| field.parse::<u64>().ok()) == Some(pid)
+        {
+            bail!("Chrome browser exited: {exit}");
+        }
+        if (line.contains("name=linux-process-termination ") || line.contains("name=linux-user-fault "))
+            && let Some(frame) = parse_verified_milestone_frame(line, index + 1)
+            && frame.category == "compat"
+            && ((frame.event == "linux-process-termination" && frame.event_arg0 == pid)
+                || (frame.event == "linux-user-fault" && frame.event_arg0 >> 32 == pid))
+        {
+            bail!("Chrome browser pid={pid} terminated: {} ({:#x})", frame.event, frame.event_arg1);
+        }
+    }
+    Ok(Some(pid))
+}
+
 /// Judge the `pixel-probe` lines in a (rejoined) debugcon log. Passes when one
 /// Chrome-titled window of browser size reports non-uniform, non-blank content.
 fn verify_chrome_pixels(log: &str) -> Result<ChromePixelVerdict> {
@@ -162,6 +193,20 @@ mod pixel_evidence_tests {
         let verdict = verify_chrome_pixels(&log.replace("\\n", "\n")).expect("verdict");
         assert_eq!((verdict.surface, verdict.distinct, verdict.frames_seen), (5, 52, 3));
         assert_eq!(verdict.distinct_hashes, 2);
+    }
+
+    #[test]
+    fn chrome_historical_pixels_cannot_hide_the_launched_browser_exit() {
+        let launch = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/apps/chrome/chrome pid=Some(158) rpc=false\\n\n";
+        let frame = line(3, "YouTube - Google Chrome", 1712, 1248, 1918186, "1144", "41e2064e1dce718a");
+        let log = format!("{launch}{frame}\nuser-debug payload=runtimed: reaped child pid=15 status=0x0\\n\n");
+        assert_eq!(chrome_browser_lifetime(&log).unwrap(), Some(158));
+        assert!(verify_chrome_pixels(&log).is_ok());
+        let oom = format!("{log}user-debug payload=runtimed: reaped child pid=158 status=0x9 (signal(9)) desktop_id=chrome.desktop exec=/apps/chrome/chrome\\n\n");
+        assert!(verify_chrome_pixels(&oom).is_ok(), "the historical frame is still there");
+        assert!(chrome_browser_lifetime(&oom).unwrap_err().to_string().contains("signal(9)"));
+        assert!(chrome_browser_lifetime(&format!("{log}{launch}")).is_err());
+        assert_eq!(chrome_browser_lifetime(&frame).unwrap(), None);
     }
 
     #[test]

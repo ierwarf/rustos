@@ -1,0 +1,5 @@
+# Registry storage only; owner serialization is represented by the backend mutex.
+source	waitset_table_audit	lane_waitset	0	loom,shuttle	kernel/compat/src/user/syscall/linux/waitset_table.rs	waitset enrollment, exact matching and bounded generation/revocation removal
+rule	waitset_table_audit	pub(super)	pub
+proof	waitset-enroll-revoke-audit	loom+shuttle	waitset_table_audit	waitset_enrollment_recheck_and_revoke_are_serialized	enrollment versus revocation leaves either a removed waiter or a post-revocation registration whose recheck detects the change
+proof	waitset-stale-generation-audit	loom+shuttle	waitset_table_audit	waitset_stale_signal_does_not_remove_new_observation	a stale signal racing replacement cannot remove the successor observation

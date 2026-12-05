@@ -1,0 +1,2 @@
+# mm allocator execution-ref payload witness
+proof	mm-alloc-exec-payload	loom+shuttle	mm_execution_refs	exec_payload_is_visible_to_concurrent_cold_reclaimer	last physical release and retirement queue hand a holder payload to a concurrent cold consumer; Loom tracks cell access, Shuttle checks schedules and values

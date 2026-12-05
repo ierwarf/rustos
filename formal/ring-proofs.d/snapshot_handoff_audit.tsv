@@ -1,0 +1,5 @@
+source	snapshot_handoff_audit	root	3	loom,shuttle	services/vfsd/src/snapshot_handoff.rs	snapshot worker startup and publication transitions
+rule	snapshot_handoff_audit	use vfsd::SnapshotWorkerAdmission;	use super::snapshot_signal::SnapshotWorkerAdmission;
+proof	snapshot-startup-audit	loom+shuttle	snapshot_handoff_audit	snapshot_startup_rollback_never_reports_unstarted_success	concurrent startup refusal and retry after failure cannot report an unstarted pool
+proof	snapshot-payload-audit	loom+shuttle	snapshot_handoff_audit	snapshot_slot_real_handoff_publishes_and_reuses_payload	claim sees initialized payload and reuse follows worker release
+rule	snapshot_handoff_audit	pub(super)	pub(crate)

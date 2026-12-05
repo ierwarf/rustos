@@ -728,6 +728,50 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_user_allocations_preserve_reserve_after_cache_spill() {
+        const FRAMES: usize = 96;
+        const RESERVE: usize = 24;
+        let pool = test_pool(FRAMES, 4, 16, RESERVE);
+        let mut warm = [PhysAddr::new(0); 32];
+        assert_eq!(pool.alloc_frames(0, &mut warm, false, || false), warm.len());
+        for frame in warm {
+            free_one(pool, 0, frame).unwrap();
+        }
+        assert!(pool.stats().spills > 0);
+        assert!(pool.cached_total() > 0);
+
+        let barrier = std::sync::Barrier::new(2);
+        let held = std::thread::scope(|scope| {
+            let run = |slot| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut frames = alloc::vec::Vec::new();
+                    barrier.wait();
+                    while let Some(frame) = alloc_one(pool, slot, true) {
+                        frames.push(frame);
+                    }
+                    frames
+                })
+            };
+            let a = run(0);
+            let b = run(1);
+            let mut held = a.join().unwrap();
+            held.extend(b.join().unwrap());
+            held
+        });
+        assert_eq!(held.len(), FRAMES - RESERVE);
+        let mut unique: alloc::vec::Vec<_> = held.iter().map(|p| p.as_u64()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), held.len(), "duplicate allocated frame");
+        assert_eq!(pool.free_total(), RESERVE);
+        for frame in held {
+            free_one(pool, 1, frame).unwrap();
+        }
+        assert_fully_free(pool, FRAMES);
+    }
+
+    #[test]
     fn exhaustion_is_reported_only_after_other_cpus_caches_are_drained() {
         let pool = test_pool(128, 8, 32, 0);
         // Slot 0 parks frames in its magazine.

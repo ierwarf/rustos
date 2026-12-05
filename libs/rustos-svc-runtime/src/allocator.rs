@@ -407,6 +407,33 @@ impl ReclaimingAllocator {
         self.unlock();
         allocation
     }
+
+    // The growth callback has the same ownership contract as allocate_with_growth.
+    // The caller must also satisfy GlobalAlloc::realloc's pointer/layout contract.
+    unsafe fn reallocate_with_growth<F>(
+        &self,
+        allocation: *mut u8,
+        layout: Layout,
+        new_size: usize,
+        grow: F,
+    ) -> *mut u8
+    where
+        F: FnOnce(usize) -> Option<usize>,
+    {
+        let state = &mut *self.lock();
+        let resized = state.resize_in_place(allocation, new_size);
+        self.unlock();
+        if resized {
+            return allocation;
+        }
+        let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
+        let moved = self.allocate_with_growth(new_layout, grow);
+        if !moved.is_null() {
+            ptr::copy_nonoverlapping(allocation, moved, layout.size().min(new_size));
+            self.dealloc(allocation, layout);
+        }
+        moved
+    }
 }
 
 #[cfg(feature = "global-allocator")]
@@ -434,19 +461,14 @@ unsafe impl GlobalAlloc for ReclaimingAllocator {
     unsafe fn realloc(&self, allocation: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY (caller contract): `new_size` is non-zero and, rounded up to
         // `layout.align()`, does not overflow `isize`.
-        let state = &mut *self.lock();
-        let resized = state.resize_in_place(allocation, new_size);
-        self.unlock();
-        if resized {
-            return allocation;
-        }
-        let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
-        let moved = self.alloc(new_layout);
-        if !moved.is_null() {
-            ptr::copy_nonoverlapping(allocation, moved, layout.size().min(new_size));
-            self.dealloc(allocation, layout);
-        }
-        moved
+        self.reallocate_with_growth(allocation, layout, new_size, |chunk| {
+            let mapped = syscall::mmap_anonymous(chunk);
+            if mapped > 0 {
+                Some(mapped as usize)
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -825,6 +847,102 @@ mod tests {
         unsafe {
             allocator.dealloc(allocation, layout);
             System.dealloc(backing, backing_layout);
+        }
+    }
+
+    #[test]
+    fn realloc_growth_failure_preserves_old_allocation_then_move_copies_it() {
+        let mut heap = TestHeap([0; 32 * 1024]);
+        let allocator = ReclaimingAllocator::new();
+        let original = Layout::from_size_align(1024, 64).unwrap();
+        let new_size = 48 * 1024;
+        let backing_layout = Layout::from_size_align(GROW_CHUNK_BYTES, 4096).unwrap();
+        // SAFETY: both regions remain live and disjoint until all allocator use
+        // finishes; every successful allocation is released exactly once.
+        unsafe {
+            assert!(allocator.initialize(heap.0.as_mut_ptr() as usize, heap.0.len()));
+            let block = allocator.allocate_with_growth(original, |_| panic!("bootstrap fits"));
+            assert!(!block.is_null());
+            ptr::write_bytes(block, 0xa5, original.size());
+            let failed = allocator.reallocate_with_growth(block, original, new_size, |chunk| {
+                assert_eq!(chunk, backing_layout.size());
+                assert_eq!(allocator.lock.word().load(Ordering::Acquire), UNLOCKED);
+                None
+            });
+            assert!(failed.is_null());
+            assert!((0..original.size()).all(|i| *block.add(i) == 0xa5));
+
+            let backing = System.alloc(backing_layout);
+            assert!(!backing.is_null());
+            let moved = allocator.reallocate_with_growth(block, original, new_size, |chunk| {
+                assert_eq!(chunk, backing_layout.size());
+                assert_eq!(allocator.lock.word().load(Ordering::Acquire), UNLOCKED);
+                Some(backing as usize)
+            });
+            assert!(!moved.is_null());
+            assert_ne!(moved, block);
+            assert!((0..original.size()).all(|i| *moved.add(i) == 0xa5));
+            let reused = allocator.allocate_with_growth(original, |_| panic!("freed span fits"));
+            assert!(!reused.is_null());
+            assert_ne!(reused, moved);
+            assert!((0..original.size()).all(|i| *moved.add(i) == 0xa5));
+            allocator.dealloc(reused, original);
+            allocator.dealloc(moved, Layout::from_size_align(new_size, 64).unwrap());
+            System.dealloc(backing, backing_layout);
+        }
+    }
+
+    #[test]
+    fn concurrent_growth_admits_both_owned_mappings_without_overlapping_live_allocations() {
+        use std::sync::{atomic::AtomicUsize, Barrier};
+
+        let allocator = ReclaimingAllocator::new();
+        let mapping_layout = Layout::from_size_align(GROW_CHUNK_BYTES, 4096).unwrap();
+        let layout = Layout::from_size_align(48 * 1024, 64).unwrap();
+        // SAFETY: both System allocations are retained until the threads join;
+        // each closure admits a different, exclusively owned region exactly once.
+        let regions = unsafe {
+            [
+                System.alloc(mapping_layout) as usize,
+                System.alloc(mapping_layout) as usize,
+            ]
+        };
+        assert!(regions.iter().all(|&region| region != 0));
+        let growth_barrier = Barrier::new(2);
+        let live_barrier = Barrier::new(2);
+        let addresses = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        std::thread::scope(|scope| {
+            for (index, &region) in regions.iter().enumerate() {
+                let allocator = &allocator;
+                let growth_barrier = &growth_barrier;
+                let live_barrier = &live_barrier;
+                let addresses = &addresses;
+                scope.spawn(move || unsafe {
+                    let block = allocator.allocate_with_growth(layout, |chunk| {
+                        assert_eq!(chunk, mapping_layout.size());
+                        growth_barrier.wait();
+                        Some(region)
+                    });
+                    addresses[index].store(block as usize, Ordering::Relaxed);
+                    live_barrier.wait();
+                    let first = addresses[0].load(Ordering::Relaxed);
+                    let second = addresses[1].load(Ordering::Relaxed);
+                    assert!(first != 0 && second != 0);
+                    assert!(first + layout.size() <= second || second + layout.size() <= first);
+                    let stamp = (index + 1) as u8;
+                    ptr::write_bytes(block, stamp, layout.size());
+                    live_barrier.wait();
+                    assert!((0..layout.size()).all(|i| *block.add(i) == stamp));
+                    // Keep both allocations live through both checks.
+                    live_barrier.wait();
+                    allocator.dealloc(block, layout);
+                });
+            }
+        });
+        unsafe {
+            for region in regions {
+                System.dealloc(region as *mut u8, mapping_layout);
+            }
         }
     }
 

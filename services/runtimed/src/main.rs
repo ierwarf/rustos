@@ -27,6 +27,7 @@ mod kvm_launch_desktop;
 mod kvm_smp_qualification;
 mod launch_profile;
 mod launch_worker;
+mod progress_notify;
 mod offload;
 mod runtime_transactions;
 mod session;

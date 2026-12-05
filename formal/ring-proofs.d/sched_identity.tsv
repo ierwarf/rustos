@@ -1,0 +1,2 @@
+# Scheduler identity turn payload, explicit same-CPU ACK model
+proof	sched-identity-turn-bank-ack	loom+shuttle	lfd_turn_phase	turn_publishes_outgoing_bank_until_ack	production phase and execution bank words retain outgoing until modeled ACK and publish sealed payload

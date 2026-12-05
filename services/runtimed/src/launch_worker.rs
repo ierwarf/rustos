@@ -166,9 +166,10 @@ struct WakingProgress {
 
 impl ProgressSink for WakingProgress {
     fn send(&self, progress: LaunchProgress) -> Result<(), ()> {
-        self.sender.send(progress).map_err(|_| ())?;
-        self.wake.notify();
-        Ok(())
+        crate::progress_notify::publish_then_notify(
+            || self.sender.send(progress).map_err(|_| ()),
+            || self.wake.notify(),
+        )
     }
 }
 

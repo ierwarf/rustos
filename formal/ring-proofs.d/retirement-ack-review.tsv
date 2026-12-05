@@ -1,0 +1,6 @@
+# Real ACK state, with terminal locking/reuse/watermark modeled by the harness.
+source	retirement_kernel_ack	lane_retirement_projection	0	loom,shuttle	kernel/ps/src/multitask/scheduler/retirement_cleanup/kernel_ack.rs	kernel cleanup claim and exact-generation/effects ACK
+proof	retirement-ack-custody	loom+shuttle	retirement_kernel_ack	production_kernel_ack_fence_and_reuse	an ACK for a different generation or effects cannot complete this claim
+mirror	retirement-ack-claim-call	kernel/ps/src/multitask/scheduler/retirement_cleanup.rs	state.kernel.claim(generation, producer_present)
+mirror	retirement-ack-complete-call	kernel/ps/src/multitask/scheduler/retirement_cleanup.rs	state.kernel.complete(current_generation, generation, effects)
+mirror	retirement-ack-fence-watermark	kernel/ps/src/multitask/scheduler/retirement_cleanup/executor.rs	generation == 0 || cell(slot).state.lock().kernel_done_generation >= generation

@@ -1,0 +1,5 @@
+# Sources included under a backend parent supplying the model atomics.
+source	display_waiters	lane_display_waiters	0	loom,shuttle	kernel/io-manager/src/io/dvm_display/app_buffer_waiters.rs	display app-buffer waiter registration, sweep, and disarm
+proof	display-waiter-arm	loom+shuttle	display_waiters	display_completion_arm_recheck_or_wake	completion is observed by recheck or wakes the registered task
+proof	display-waiter-competition	loom+shuttle	display_waiters	display_completion_with_competing_observer	a second observer does not strand the registering task
+proof	display-waiter-stale-disarm	loom+shuttle	display_waiters	display_stale_disarm_does_not_remove_replacement	old disarm cannot clear the replacement task registration
