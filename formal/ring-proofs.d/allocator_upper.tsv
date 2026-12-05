@@ -1,0 +1,20 @@
+# Allocator source with mapped host backing and tracked metadata access scopes.
+source	allocator_upper	allocator_upper	3	loom,shuttle	libs/rustos-svc-runtime/src/allocator.rs	service allocator real locking and mapped free-list operations
+source	allocator_upper_lock	allocator_upper	3	loom,shuttle	libs/rustos-svc-runtime/src/alloc_lock.rs	allocator futex lock protocol
+rule	allocator_upper	#[cfg(feature = "global-allocator")]	/* enable the production allocator body in the host proof */
+rule	allocator_upper	#[cfg(not(feature = "global-allocator"))]	#[cfg(any())]
+rule	allocator_upper	#[cfg(all(test, feature = "global-allocator"))]	#[cfg(any())]
+rule	allocator_upper	use crate::alloc_lock::{AllocLock, CONTENDED};	use super::allocator_upper_lock::{AllocLock, CONTENDED};
+rule	allocator_upper	use crate::syscall;	use super::syscall;
+rule	allocator_upper	use crate::BootstrapHeap;	use super::BootstrapHeap;
+rule	allocator_upper	pub unsafe fn init(heap: BootstrapHeap)	#[cfg(any())] pub unsafe fn init(heap: BootstrapHeap)
+rule	allocator_upper	#[global_allocator]	#[cfg(any())]
+rule	allocator_upper	struct ReclaimingAllocator {	pub(crate) struct ReclaimingAllocator { pub(crate) backing: super::TrackedBacking,
+rule	allocator_upper	state: UnsafeCell::new(AllocatorState::EMPTY),	state: UnsafeCell::new(AllocatorState::EMPTY), backing: super::TrackedBacking::new(),
+rule	allocator_upper	let result = f(&mut *state);	let result = self.backing.with_mut(|| f(&mut *state));
+rule	allocator_upper	const fn new() -> Self {	pub(crate) const fn new() -> Self {
+rule	allocator_upper	unsafe fn initialize(&self,	pub(crate) unsafe fn initialize(&self,
+rule	allocator_upper	unsafe fn allocate_with_growth<F>(	pub(crate) unsafe fn allocate_with_growth<F>(
+rule	allocator_upper	word.as_ptr()	core::ptr::null()
+proof	allocator-upper-mapped-concurrent	loom+shuttle	allocator_upper	allocator_upper_mapped_concurrent	concurrent allocation and free use the production lock; two live ranges do not overlap and Loom tracks metadata under the lock
+proof	allocator-upper-real-lock	loom+shuttle	allocator_upper_lock	allocator_upper_lock_integration	production lock drives allocator mapped metadata operations

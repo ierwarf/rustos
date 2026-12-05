@@ -908,11 +908,16 @@ for anchor in ['scheduler_mut(', 'scheduler_ref(', 'pin_published_funding(',
     if anchor in current_terminal:
         raise SystemExit('Current terminal regained scalar/catalog/fresh admission: ' + anchor)
 interval = (base / 'execution_interval.rs').read_text()
-ordered(body(interval, 'consume'), ['assert!(!cell.current_borrowed', 'cell.active.as_ref()',
-    'cell.active.take()', 'cell.settled = Some((slot, task_id))'],
+interval_transfer = (base / 'execution_interval/transition.rs').read_text()
+ordered(body(interval, 'consume'), ['with_interval(cpu', 'cell.consume(slot, task_id)'],
+    'original interval consumption holds the CPU cell')
+ordered(body(interval_transfer, 'consume'), ['assert!(!self.current_borrowed', 'self.active.as_ref()',
+    'self.active.take()', 'self.settled = Some((slot, task_id))'],
     'same original interval excludes early settlement before take and once-only charge')
-ordered(body(interval, 'install'), ['assert!(!cell.current_borrowed', 'cell.active',
-    'cell.active = incoming.take()'], 'no replacement during original Current effects')
+ordered(body(interval, 'install'), ['let mut incoming = Some(interval)', 'with_interval(cpu',
+    'cell.install(&mut incoming)'], 'prepare the original interval before taking the CPU cell')
+ordered(body(interval_transfer, 'install'), ['assert!(!self.current_borrowed', 'self.active',
+    'self.active = incoming.take()'], 'no replacement during original Current effects')
 group_api = (base.parent / 'current/group_exit.rs').read_text()
 if re.search(r'\bfn\s+request\s*\(', group_api):
     raise SystemExit('second group admission entry beside request_marked')

@@ -416,7 +416,6 @@ fn populate_resident(
     use crate::pager::{PopulateOutcome, populate_current_anonymous_page};
     use rustos_user_abi::pager::{VM_PROT_READ, VM_PROT_WRITE};
 
-    const RETRIES: usize = 256;
     let mut page = start;
     while page < end {
         let Some(span) = span_containing(spans, page) else {
@@ -436,14 +435,11 @@ fn populate_resident(
                 continue;
             }
         };
-        let mut attempts = 0;
+        let mut backoff = usermem::PopulateRetryBackoff::new();
         loop {
             match populate_current_anonymous_page(page, write) {
                 PopulateOutcome::Resident => break,
-                PopulateOutcome::Retry if attempts < RETRIES => {
-                    attempts += 1;
-                    core::hint::spin_loop();
-                }
+                PopulateOutcome::Retry if backoff.wait() => {}
                 PopulateOutcome::Retry | PopulateOutcome::NoMemory => return Err(LINUX_ENOMEM),
                 // A concurrent unmap or protection change removed the right to
                 // populate this page; it is no longer something to make resident.

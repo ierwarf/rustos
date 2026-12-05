@@ -937,7 +937,9 @@ pub(crate) fn with_current_user_copy_mm<R>(
         // SAFETY: interrupts are masked, so the current slot is stable.
         owned_current_user_binding()
     })?;
-    let identity = process_table::published_live_process_identity(process_handle)?;
+    // Nothing is held here, so a revoked or mid-republish slot may take the
+    // lifecycle fallback instead of failing the copy of a live process.
+    let identity = process_table::live_process_identity(process_handle)?;
     super::process_table::with_own_exact_visible_state(process_handle, identity, |state| {
         f(&super::UserCopyAddressSpace::new(
             state.address_space(),

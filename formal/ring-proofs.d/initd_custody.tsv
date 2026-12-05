@@ -1,0 +1,18 @@
+source	initd_child_signals	lane_initd_custody	3	loom,shuttle	services/initd/src/child_signals.rs	Child supervisor epoch words
+source	initd_child_events	lane_initd_custody	3	loom,shuttle	services/initd/src/child_events.rs	Production child exit queue and reaper transitions
+rule	initd_child_signals	pub(crate)	pub
+rule	initd_child_events	use std::sync::atomic::AtomicU32;	use core::sync::atomic::AtomicU32;
+rule	initd_child_events	.lock().unwrap_or_else(|poisoned| poisoned.into_inner())	.lock().unwrap()
+rule	initd_child_events	use std::sync::Mutex;	use super::Mutex;
+rule	initd_child_events	super::child_signals::ChildSignals	super::initd_child_signals::ChildSignals
+rule	initd_child_events	pub(super)	pub
+rule	initd_child_events	    fn note_supervisor_change_with	    pub fn note_supervisor_change_with
+rule	initd_child_events	    fn wait_for_exit_with	    pub fn wait_for_exit_with
+rule	initd_child_events	    fn reap_once_with	    pub fn reap_once_with
+source	initd_watch_state	lane_initd_custody	3	loom,shuttle	services/initd/src/supervision_watch_state.rs	Watch changed flag and receive disposition
+rule	initd_watch_state	pub(super)	pub
+proof	initd-watch-exit-custody	loom+shuttle	initd_child_events	initd_watch_and_exit_are_reconciled_across_reenrollment	Watch reconciliation racing terminal exit preserves production queue custody and both wake epochs
+rule	initd_child_events	word.as_ptr()	panic!("real futex unavailable in model")
+proof	initd-watch-flag	loom+shuttle	initd_watch_state	initd_watch_dispositions_and_flag	watch flag is consumed once and receive failure/expiry choose the correct reenrollment behavior
+proof	initd-watch-racing-take	loom+shuttle	initd_watch_state	initd_single_watch_change_survives_a_racing_take	one publication raced by one taker is consumed either during the race or after producer join, never twice
+proof	initd-exit-epoch	loom+shuttle	initd_child_signals	initd_signal_words_remain_independent	Spawn and exit epoch decisions remain independent

@@ -1,0 +1,7 @@
+# Actual frame grant claim/cancellation wrappers with the production registry.
+source	mm_grant_claim	lane_mm	0	loom,shuttle	kernel/mm/src/memory/frame_capability/grant_claim.rs	frame grant take and cancellation custody
+rule	mm_grant_claim	use super::*;	use super::{mm_grant_registry::{FrameGrantBinding, FrameGrantError}, FRAME_GRANTS, FAULT_FRAME_POOL, PhysAddr, phys};
+rule	mm_grant_claim	FRAME_GRANTS.take(	FRAME_GRANTS.table().take(
+rule	mm_grant_claim	FAULT_FRAME_POOL.return_frame(	FAULT_FRAME_POOL.table().return_frame(
+proof	mm-grant-claim-cancel-custody	loom+shuttle	mm_grant_claim	grant_claim_and_cancel_return_exactly_one_frame	actual take and cancel wrappers race over the actual grant registry; exactly one obtains frame custody
+rule	mm_grant_registry	    frames: [AtomicU64; MAX_PREALLOCATED_PAGER_FAULT_FRAMES],	    pub(crate) frames: [AtomicU64; MAX_PREALLOCATED_PAGER_FAULT_FRAMES],

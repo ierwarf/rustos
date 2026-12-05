@@ -1,0 +1,7 @@
+# Real software request and policy-state transitions; kernel ticket exclusion modeled.
+source	syscalld_file_map_transition	lane_syscalld_map	3	loom,shuttle	services/syscalld/src/file_map_transition.rs	file-map prepare, bounded retry and commit policy
+source	syscalld_mm_table	lane_syscalld_map	3	loom,shuttle	services/syscalld/src/mm_table.rs	borrowed per-process policy state and retirement
+rule	syscalld_file_map_transition	//!	//
+rule	syscalld_mm_table	//!	//
+proof	syscalld-map-retirement	loom+shuttle	syscalld_mm_table	syscalld_real_file_map_driver_races_close	prepared mapping raced with model kernel close cannot republish retired policy state
+proof	syscalld-map-bounded-commit	loom+shuttle	syscalld_file_map_transition	syscalld_real_file_map_driver_limits_reprepare_and_deadline	terminal prepare failure or deadline forbids commit; bounded eviction retry falls back to waiting commit

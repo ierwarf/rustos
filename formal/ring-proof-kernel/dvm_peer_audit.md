@@ -35,7 +35,16 @@ established.
 
 ## Installation versus offline processing
 
-`try_install_serialized` unmasks the vectors before installation completes;
+A defensive pre-publication gate in `drain_dvm_control` now returns before
+consuming either pending bit when `INSTALLED` is false. The native regression
+checks that both bits survive such a call. This prevents a first-install drain
+from entering the Detached lifecycle before the initial publication; it does
+not establish that an IRQ is promptly serviced after publication, or exclude a
+drainer that already observed an older installation before provider replacement.
+No concurrency proof of installation, replacement, or pending-edge delivery is
+claimed.
+
+Before that gate, `try_install_serialized` unmasked the vectors before installation completed;
 `gui_dvm_offline_interrupt` may set the offline pending bit. A concurrent ioctl
 preflight can enter `drain_dvm_control` without waiting for `INSTALLING` or
 `INSTALLED`. If that drain executes while the lifecycle is Detached,
@@ -46,7 +55,9 @@ reset before publishing `INSTALLED`; later normal processing must retry it. If
 the drain instead intersects activation, activation can fail and the install
 assertion can fire. Whether either ordering is reachable on a booted system
 depends on IRQ delivery and ioctl/device availability during installation; no
-runtime witness is claimed. `INSTALLING` serializes installers, not drainers.
+runtime witness is claimed. `INSTALLING` serializes installers, not drainers. The gate removes this
+particular first-install entry to the drainer but is not an installation or
+provider-replacement transaction lock.
 
 ## Design and verification boundary
 

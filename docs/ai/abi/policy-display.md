@@ -33,6 +33,10 @@ attach a sealed-`memfd` shared-memory stream ring (`STREAM_RING_REGION_BYTES`:
 and socket state remain in Ring 3 `netd`; the per-description slot is shared by
 `dup`/`fork` aliases, pinned across Ring 0 copies, and fenced on synchronous
 flagged/ancillary sends, `shutdown`, or close via `NET_BROKER_OP_STREAM_DETACH`.
+For close/shutdown, `netd` captures remaining TX bytes after PAUSE has
+excluded the producer and before returning ring credit. If RETIRE fails,
+those bytes remain owned for retry and do not authorize a periodic TCP
+shutdown. Successful retry preserves the order of any earlier shutdown bytes.
 
 Only `NetPolicy` in the exact live `netd` publication (`epoch`) can map slots
 (`NET_BROKER_OP_STREAM_SLOT_MAP` `0x8015`), attach/detach socket tokens

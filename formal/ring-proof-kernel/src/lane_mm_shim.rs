@@ -3,3 +3,21 @@
 
 /// `frame_capability::note_fault_reserve_empty`: a diagnostic hook with no authority.
 pub fn note_fault_reserve_empty(_empty: u64) {}
+
+#[cfg(test)]
+pub(crate) static FRAME_GRANTS: crate::ProofTable<mm_grant_registry::FrameGrantTable> = crate::ProofTable::new();
+#[cfg(test)]
+pub(crate) static FAULT_FRAME_POOL: crate::ProofTable<mm_grant_registry::FaultFramePool> = crate::ProofTable::new();
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysAddr(u64);
+#[cfg(test)]
+impl PhysAddr {
+    pub fn new(value: u64) -> Self { Self(value) }
+    pub fn as_u64(self) -> u64 { self.0 }
+}
+#[cfg(test)]
+pub mod phys {
+    use super::PhysAddr;
+    pub fn free_frame(_: PhysAddr) { panic!("test uses pool frames and an empty pool") }
+}

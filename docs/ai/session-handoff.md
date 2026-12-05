@@ -6,7 +6,156 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
-## Loom/Shuttle integration audit (in progress, baseline `b5cfb041`)
+## Wave-3 integration close-out (2026-12-05, baseline `4dbf4f6b`, uncommitted)
+
+- Wave-3 lanes (resident custody audit, phys refill transfer, DVM block
+  ticket, VFS dirty identity, pager completion custody) are merged into the
+  primary tree. Fixed while closing: a no-op `//!` rule in
+  `ring-proofs.d/vfs_dirty_identity.tsv` that broke the ring-proof build, stale
+  `loom-proof-kernel` paths in `formal/vfs-clean-cache-audit.md`
+  (`phys-refill-audit.md` moved to `ring-proof-kernel/phys_refill_evidence.md`),
+  and a runtimed test race (`volume_ready::WORD` was process-global; it is now
+  thread-local under `cfg(test)` only).
+- Verified: `cargo xtask check`; serial ring-proof suite 520 tests + 1 doctest;
+  native tests for compat, io-manager, mm, ps, svc-runtime, syscalld,
+  uiserver, vfsd, netd, initd, runtimed (5 parallel runs), `cargo host-test`;
+  registry/SMP/dispatch/contract checks; PR-profile mutation lane 80/80 killed.
+- Not verified: PR seal (blocked), KVM smoke, Kani lane, nightly mutation audit.
+- Blocker (pre-existing at HEAD, kernel_vfs/mod.rs untouched): the
+  `formal/check-kernel-policy-boundary.sh` `/dev` guard fails because
+  `kernel/compat/.../kernel_vfs/mod.rs` (lines ~766, 788, 1803, 1838) classifies
+  `/dev/*` by path. Fix is a VFS policy move to vfsd and needs namespace and
+  bootstrap verification; do not bypass the guard.
+- Unproven race candidate (source-level only, from the phys-refill note): a
+  duplicate cache release can claim a central-free frame's cached bit and clear
+  it late while a refill marks the same frame used and cached. Needs a proof or
+  fix in `kernel/mm/src/memory/phys/frame_cache.rs`.
+- `cargo fmt --check` fails repo-wide (834 files); not addressed.
+- KVM interactive panic 2026-12-05 23:52 (`build/kvm/rustos-debugcon.log`, ~636 s
+  into a Chrome session): `cpu_local.rs:654` "one task has duplicate
+  current/transition owners". The assert predates this work (`7d0cd016`). The
+  per-CPU owner scan is not atomic, so a task migrating from a lower to a higher
+  CPU index (transition clear, then current publish on the other CPU) can be seen
+  as stale Transition on one CPU and fresh Current on the other. Fixed by
+  re-scanning up to 8 passes before fail-stopping
+  (`task_execution_owner_in`/`scan_task_execution_owner`); regression test
+  `a_task_migrating_between_cpu_reads_is_not_a_duplicate_owner` fails with one
+  pass. Not reproduced in KVM; a true double owner would still persist and panic.
+
+- Chrome browser crash 2026-12-06 00:07 (same KVM run family): pid 160 tid 160
+  `!EX:03` (int3) at `rip=0x88a3ce9c83`. Image base `0x8897800000` (2 MiB-aligned
+  ASLR; only candidate whose preceding bytes are `cc 0f 0b`), image vaddr
+  `0xc4e9c83`, stripped Chrome `apps/chrome/bundle/chrome`. The site is a
+  `read(fd, buf, 2)` wrapper that `IMMEDIATE_CRASH`es when the read returns 0 or an
+  errno other than EINTR (a wake-up fd read). Root cause NOT yet known: errno and fd are
+  not logged. Memory pressure milestones (`pager-pressure-fault-frame-reserve-empty`)
+  preceded it; pid 317's later `#PF` (`pager-user-fault-vma-rejected`) came 2 ms after
+  and looks like teardown fallout. Added a bounded diagnostic
+  `linux-read2-nonpositive` (arg0 = fd<<32 | result, arg1 = pid<<32 | tid) in
+  `kernel/compat/.../error_ops.rs::note_short_read_failure`; remove it once the
+  cause is fixed. Rerun Chrome and read that milestone before changing any fix.
+- Second Chrome repro (00:25): same pid 160 tid 160 `!EX:03`, but at image vaddr
+  `0xc4e9817` (base `0x8dba400000`): `clock_gettime(CLOCK_MONOTONIC)` returned nonzero
+  and `TimeTicks::Now` `IMMEDIATE_CRASH`ed. `linux-read2-nonpositive` did not fire, so
+  that crash is not the read one. Both crashes are a failed syscall on the browser main
+  thread that writes a stack buffer. Hypothesis (unproven): `usermem::write_current_user_bytes`
+  fails when `populate_anonymous_ranges` spins 256 times on `Retry`/`NoMemory`
+  (`OutOfFrames`) instead of waiting for frames. Added `linux-clock-gettime-failed`
+  (arg0 = clock<<56 | copyout_started<<48 | AddressSpaceError code<<40 | errno,
+  arg1 = ptr; code 9 = OutOfFrames, 6 = NotMapped) plus `-id` (pid<<32|tid). Both
+  diagnostics are no-ops under `cfg(test)` (they SIGSEGV host tests otherwise).
+
+- Static fix for the Chrome main-thread syscall failures (unverified in KVM): (1)
+  `usermem::PopulateRetryBackoff` replaces the 256-spin cap in
+  `populate_anonymous_ranges` and `mm_query_ops::populate_resident`; `Retry` (VMA writer
+  or frame-shortage grace window) now yields up to 2 s outside raw locks, instead of
+  failing a valid copy-out with ENOMEM. (2) `published_live_process_identity` rereads
+  on a seqlock mismatch instead of returning `None`. (3) New
+  `published_pinned_process_identity` waits out a revoke window for the running
+  task's own process (used by `with_own_visible_state` and
+  `with_own_exact_visible_state`); `with_current_user_copy_mm` now uses
+  `live_process_identity` (locked fallback) since it holds nothing. Tests:
+  `a_pinned_identity_read_waits_out_a_revoke_window` fails with a single read.
+  Still do: rerun Chrome; the two diagnostics stay in until a clean run.
+
+- WebGL attempt 2026-12-06 (reverted): adding `--enable-unsafe-swiftshader
+  --ignore-gpu-blocklist` made the GPU process (pids 207, 484) die twice with a user `#UD`
+  at the same rip `0xc80cbd1c07`, then `linux-fork-procd-refused errno=12` (ENOMEM) made
+  the zygote (pid 180) fail to fork a renderer and die on int3 (`0x8c35280e39`, image
+  vaddr `0x4c80e39`, base `0x8c30600000`). New tab then did nothing. Flags removed from
+  both manifests. Added `user #UD code at rip: [..16 bytes..]` to
+  `kernel/hal/src/arch/idt/handlers.rs` to name the instruction next time. Open
+  questions: which instruction (SwiftShader JIT vs XCR0/CPUID mismatch; the kernel only
+  enables x87/SSE/AVX/AVX2 state), and whether GPU-process deaths leak frames (6 GiB VM).
+  Also seen: `ssl handshake failed net_error -100` in the network service (pid 239).
+
+## Loom/Shuttle continuation (baseline `4dbf4f6b`)
+
+- User reauthorized the full remaining defensive audit with GPT-6.1 Terra
+  High. Seventeen lanes launched from clean `4dbf4f6b` via workflow
+  `96092fe2-6da9-4ccb-9ef2-7adad65ca6f2`; wake-retry was resumed as
+  `eec4f33a-db28-4b11-a9bb-210f22ae592c` after clarifying that proof harness
+  changes are in scope.
+- Parent retargeted the previous PR-blocking retirement ACK source rule to
+  check both caller locking/watermark order and the extracted generation,
+  exact effects, and producer checks. SMP source conformance passed (6,214
+  checks). `formal/selftest.sh` now reaches the existing `/dev` policy guard
+  and stops there. No bypass or PR seal.
+- Integrated initial native regressions for frame-cache, heap, and DVM
+  block ticket reuse plus reviewed defensive changes in stack fault
+  classification, preinstall DVM IRQ handling, and clean-cache retirement.
+  Integrated native tests passed: stack (3), frame-cache (13), heap (16),
+  io-manager (92), clean-cache (7). These are not Loom/Shuttle closure
+  of the real cache/allocator, foreign-stack lifetime, or display peer
+  publication paths. Netd retirement now separates retry-owned TX bytes
+  from committed shutdown intent, after rejecting an early draft that closed
+  asynchronously after a failed retire. Integrated netd tests: 142 passed,
+  one ignored; broker failures were injected via a production call seam,
+  not exercised via the kernel broker or modeled shared ring.
+- Bounded production-source procd SLOW queue, service heartbeat startup,
+  and device-buffer mapping admission/reclaim witnesses were integrated.
+  The initial procd native run omitted `host-test`; the correct
+  native entry passed (2), as did heartbeat (4). Device-buffer provider ACK,
+  physical DMA, and TLB completion remain harness actions.
+- First continuation workflow integrated 342 proofs across 119 sources,
+  adding real bank role transfer, task publication, wake-retry queue,
+  DVM network TX/lease, host-backed runtime allocator and pager grant
+  take/cancel, in addition to the above. Native checks and targeted suites
+  passed. These do not execute TurnCell non-atomic custody, full scheduler
+  retry/IPC path, PTE fault completion, DVM reset or actual IRQ/DMA. Serial
+  ring-proof suite passed 474 tests and one doctest. Signed 2-vCPU virtual
+  DVM GUI/network/storage/input smoke passed without a PR seal; three
+  advisory boot deadlines were exceeded (terminal 5,794 ms), so no timing
+  acceptance claim. Four bank/retry implementation mutants were killed.
+- Eleven further lanes started via `b07a6bc5-c40e-421a-92c1-92c89886a3d4`
+  for upper transitions. Provider accounting scope was clarified and resumed
+  in `0ec025c0-2afa-4437-ab13-3f9a2f55b42a`. The resident IPC lane returned
+  no implementation: `ps2.tsv` deliberately removes the owner-transition
+  hook, so it cannot establish the actual resident CAS/payload invariant.
+- The second continuation workflow completed. Integrated preemption parking,
+  process-state wait order/real slab queue (Shuttle SC lane), funding interval,
+  DVM input admission, initd child queue, Wayland snapshot custody, netd poll
+  batch, syscalld file-map, runtimed exit ledger, and rootd billing witnesses.
+  The combined batch passed 506 tests and one doctest before the separate
+  initd recheck, four focused moved-anchor mutants were killed, and static
+  source conformance passed (including its native relay witnesses). A
+  minimal flag set-versus-take witness reproduces the earlier Loom-only
+  discrepancy; the revised RMW publication passed both backends. This does
+  not establish an old-code runtime failure. Final serial rerun passed 508
+  tests and one doctest (360 proof entries); initd native passed 53 tests.
+  Upper-batch signed 2-vCPU virtual DVM boot passed (`interactive-boot`
+  terminal 814 ms); still no PR seal or hardware race evidence. No full update to the actual
+  IPC owner CAS and resident cell, frame-cache allocator, stack fault/reuse,
+  DVM peer publication or dirty-page restart reconstruction was completed.
+- Third continuation workflow `a246f5a4-8a20-4b74-a4b7-0b26934caf12` has
+  five isolated lanes for real resident-cell custody, central frame/cache
+  transfers, DVM ticket custody, exact dirty backing, and pager completion.
+  No third-wave evidence is integrated yet. A fresh PR gate passed the
+  updated SMP source checks (6,296) and stopped at the unchanged `/dev`
+  policy guard. Do not bypass the guard; a VFS policy move needs separate
+  verification of namespace and bootstrap semantics.
+
+## Loom/Shuttle integration audit (baseline `b5cfb041`)
 
 - Audit requested for scheduler, MM, HAL/synchronization, DVM/IPC and user
   services. Thirteen GPT-6.1 Terra High lanes are working in isolated

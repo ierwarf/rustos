@@ -1,0 +1,4 @@
+source	uiserver_buffer_custody_audit	lane_ui	3	loom,shuttle	services/uiserver/src/wayland/snapshot_custody.rs	Serialized buffer cancellation and worker completion custody
+rule	uiserver_buffer_custody_audit	pub(super)	pub
+rule	uiserver_buffer_custody_audit	super::snapshot_queue	 super::ui_snapshot_queue
+rule	uiserver_buffer_custody_audit	super::snapshot_releases	 super::ui_snapshot_releases

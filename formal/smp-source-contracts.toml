@@ -530,10 +530,16 @@ tokens = [
     "fn take_deferred(&self)",
     "state.producing = true;",
     "fn claim_kernel(&self)",
-    "state.kernel = KernelState::Claimed(effects);",
+    "let mut state = self.state.lock();",
+    "let generation = state.generation;",
+    "let producer_present = state.producer.is_some();",
+    "state.kernel.claim(generation, producer_present)",
     "fn complete_kernel(&self, generation:",
-    "state.generation != generation",
-    "state.kernel = KernelState::Complete;",
+    "let mut state = self.state.lock();",
+    "let current_generation = state.generation;",
+    "if !state.kernel.complete(current_generation, generation, effects)",
+    "return false;",
+    "state.kernel_done_generation = generation;",
     "pub(in crate::multitask) struct KernelClaim",
     "self.complete_with(|effects| effects.complete(wake_task))",
     "fn complete_with(self, external:",
@@ -542,6 +548,20 @@ tokens = [
     "cell(self.slot).complete_kernel(self.generation, self.effects)",
     "REAP_PENDING.swap(false, Ordering::AcqRel)",
     "REAP_PENDING.store(true, Ordering::Release)",
+]
+
+# Keep the claim and exact ACK checks coupled to the extracted transition.
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/kernel_ack.rs"
+tokens = [
+    "fn claim(&mut self, generation:",
+    "if producer_present { return None; }",
+    "let Self::Pending(effects) = *self else { return None; };",
+    "*self = Self::Claimed(effects);",
+    "Some((generation, effects))",
+    "fn complete(&mut self, current_generation:",
+    "if current_generation != generation || *self != Self::Claimed(effects) { return false; }",
+    "*self = Self::Complete;",
 ]
 
 # These patterns have no valid runtime interpretation in the supported SMP
@@ -911,9 +931,17 @@ tokens = [
 path = "kernel/io-manager/src/input/dvm_ring.rs"
 tokens = [
     "fn claim_installed_mapping()",
-    "INPUT_LIFECYCLE.try_claim(generation)?",
-    "let mapped = SHARED_ADDR.load(Ordering::Acquire)",
-    "!lifecycle.validate_current()",
+    "mapping::claim_mapping(",
+    "&INSTALLED, &GENERATION, &SHARED_ADDR, &INPUT_LIFECYCLE,",
+]
+
+[[required_sequences]]
+path = "kernel/io-manager/src/input/dvm_ring/mapping.rs"
+tokens = [
+    "pub(super) fn claim_mapping",
+    "lifecycle.try_claim(epoch)?",
+    "let mapped = address.load(Ordering::Acquire)",
+    "!claim.validate_current()",
 ]
 
 [[required_sequences]]
@@ -1003,10 +1031,15 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/io-manager/src/input/dvm_ring.rs"
+path = "kernel/io-manager/src/input/dvm_ring/mapping.rs"
 tokens = [
     "fn try_claim_drain(owner: &AtomicBool) -> bool",
     ".compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)",
+]
+
+[[required_sequences]]
+path = "kernel/io-manager/src/input/dvm_ring.rs"
+tokens = [
     "if !try_claim_drain(&DRAIN_IN_PROGRESS)",
     "let reset_generation = RESET_PENDING_GENERATION.swap(0, Ordering::AcqRel);",
 ]
@@ -1850,13 +1883,16 @@ tokens = [
     "capture_funding(slot, cpu)",
     "funding: None",
     "fn install(",
-    "assert!(",
-    "cell.active.is_none()",
+    "with_interval(cpu, |cell| cell.install(&mut incoming))",
     "pub(super) fn consume(",
-    "interval.task_id, task_id",
-    "cell.active.take()",
-    "cell.settled = Some((slot, task_id));",
+    "with_interval(cpu, |cell| cell.consume(slot, task_id))",
 ]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/execution_interval/transition.rs"
+tokens = ["fn install(", "assert!(!self.current_borrowed", "self.active.is_none()",
+    "self.active = incoming.take()", "fn consume(", "assert!(!self.current_borrowed",
+    "interval.task_id, task_id", "self.active.take()", "self.settled = Some((slot, task_id));"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/scheduling_runtime.rs"
@@ -2505,6 +2541,11 @@ tokens = [
     "finish_write(slot, version)",
 ]
 
+# Parking transfers the publishing turn's preemption owner intact.
+[[required_sequences]]
+path = "kernel/ps/src/multitask/cpu_local/dispatch_turn/park.rs"
+tokens = ["fn park<P>", "assert!(parked.is_none()", "*parked = preemption.take()"]
+
 # SIMD byte access is guarded independently of Scheduler and exact-UID bound.
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/simd_image.rs"
@@ -2954,7 +2995,7 @@ tokens = [
 path = "kernel/ps/src/multitask/cpu_local/dispatch_turn.rs"
 tokens = [
     "fn finish(", "PUBLISHING", "current_lock_class()", "Some(LockClass::Scheduler as u8)",
-    "preemption.retain_irq_mask()", "self.cell.parked.get()", "*parked = self.preemption.take()",
+    "preemption.retain_irq_mask()", "park::park(&mut *self.cell.parked.get(), &mut self.preemption)",
     "self.cell.phase.publish_installed()", "self.live = false", "drop(self.preemption.take())",
     "struct CpuReturnCompletion", "after_directory_unlock", "finish(self.changed)",
 ]
@@ -3043,7 +3084,7 @@ tokens = [
     "drop(preemption)",
     "self.cell.phase.finish_commit()",
     "fn finish",
-    "*parked = self.preemption.take()",
+    "park::park(&mut *self.cell.parked.get(), &mut self.preemption)",
     "self.cell.phase.publish_installed()",
     "activation.get()).take()",
     "drop(activation)",
@@ -3089,7 +3130,11 @@ tokens = ["fn with_claim_activation_for_reader", "execution::with_claim", "try_r
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current_identity/execution/banks.rs"
-tokens = ["fn publish", "Self::take(&self.prepared)", "incoming.slot(),", "to,", "Self::take(&self.current)", "Self::put(&self.outgoing, outgoing)", "Self::put(&self.current, incoming)", "fn commit", "Self::take(&self.outgoing)"]
+tokens = ["impl PermitCodec for ExecutionCodec", "type Permit = ExecutionPermit", "ExecutionPermit::take(encoded)", "fn publish", "BANKS[cpu].publish(from, to)", "fn commit", "BANKS[cpu].commit()", "fn take_outgoing", "BANKS[cpu].take(&BANKS[cpu].outgoing)"]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/current_identity/execution/bank_transfer.rs"
+tokens = ["fn publish", "self.take(&self.prepared)", "C::slot(&incoming),", "to,", "self.take(&self.current)", "self.put(&self.outgoing, outgoing)", "self.put(&self.current, incoming)", "fn commit", "self.take(&self.outgoing)"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current_identity/exec_intent.rs"

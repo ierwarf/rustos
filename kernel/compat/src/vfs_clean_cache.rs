@@ -21,6 +21,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
+#[path = "vfs_clean_cache_identity.rs"]
+mod identity;
+use identity::{DirtyIdentity, dirty_identity_allows_rebind};
+
 pub(crate) const PAGE_SIZE: usize = 4096;
 pub(crate) const MAX_CLEAN_PAGES: usize = 8192;
 pub(crate) const MAX_DIRTY_PAGES: usize = 2048;
@@ -348,6 +352,9 @@ impl CacheState {
             slot.file_prev = NO_SLOT;
             slot.file_next = NO_SLOT;
             match slot.state {
+                SlotState::Resident | SlotState::Dirty if slot.pin_count > 0 => {
+                    slot.state = SlotState::RetiredPinned;
+                }
                 SlotState::Resident | SlotState::Dirty => {
                     slot.state = SlotState::Free;
                     slot.volume = 0;
@@ -364,6 +371,18 @@ impl CacheState {
                 SlotState::Filling | SlotState::RetiredPinned => {}
             }
         }
+    }
+
+    fn dirty_identity_allows(&self, key: (u64, u64), requested: DirtyIdentity) -> bool {
+        let mut dirty = self.dirty_index.range((key.0, key.1, 0)..=(key.0, key.1, u64::MAX));
+        let Some((_, &first)) = dirty.next() else { return true };
+        let Some(meta) = self.files.get(&key) else { return false };
+        let existing = DirtyIdentity { generation: meta.generation, dvm_generation: meta.dvm_generation, proof_serial: meta.proof_serial };
+        let matches = |idx: u32| {
+            let slot = &self.slots[idx as usize];
+            slot.state == SlotState::Dirty && slot.generation == requested.generation && slot.proof_serial == requested.proof_serial
+        };
+        dirty_identity_allows_rebind(existing, requested, matches(first) && dirty.all(|(_, &idx)| matches(idx)))
     }
 
     fn retire_file(&mut self, volume: u64, object: u64, generation: u64, discard_dirty: bool) {
@@ -674,7 +693,17 @@ pub(crate) fn retire(vfsd_epoch: u64, volume: u64, object: u64, generation: u64)
     let mut cache = CACHE.lock();
     cache.sync_epoch(vfsd_epoch);
     if volume == 0 && object == 0 {
-        cache.clear_all(vfsd_epoch);
+        // Global retirement is not an acknowledgement: dirty pages must stay
+        // drainable, and pinned readers must retain their frames until unpin.
+        cache.bindings.clear();
+        let keys: Vec<(u64, u64)> = cache.files.keys().copied().collect();
+        for (volume, object) in keys {
+            cache.retire_file(volume, object, 0, false);
+            if let Some(meta) = cache.files.get_mut(&(volume, object)) {
+                // Reject a fill already copying outside the lock.
+                meta.proof_serial = 0;
+            }
+        }
         return;
     }
     cache.retire_file(volume, object, generation, false);
@@ -731,6 +760,9 @@ pub(crate) fn bind_remote_with_mode(
     if generation <= cache.tombstones.retired_through(key) {
         return Ok(());
     }
+    if !cache.dirty_identity_allows(key, DirtyIdentity { generation, dvm_generation, proof_serial }) {
+        return Err(CleanCacheError::Invalid);
+    }
     if let Some(existing) = cache.files.get(&key).copied() {
         if existing.generation != generation
             || existing.dvm_generation != dvm_generation
@@ -750,16 +782,6 @@ pub(crate) fn bind_remote_with_mode(
                     head: surviving_head,
                 },
             );
-            // Migrate any surviving Dirty slots from an earlier epoch cleanly onto the bound generation.
-            let mut cur = surviving_head;
-            while cur != NO_SLOT {
-                let slot = &mut cache.slots[cur as usize];
-                if slot.state == SlotState::Dirty {
-                    slot.generation = generation;
-                    slot.proof_serial = proof_serial;
-                }
-                cur = slot.file_next;
-            }
         } else if let Some(entry) = cache.files.get_mut(&key) {
             entry.file_len = file_len;
             if writable {
@@ -908,6 +930,9 @@ pub(crate) fn supply_pages(
         cache.ensure_buckets();
         if generation <= cache.tombstones.retired_through(key) {
             return Ok(());
+        }
+        if !cache.dirty_identity_allows(key, DirtyIdentity { generation, dvm_generation, proof_serial }) {
+            return Err(CleanCacheError::Invalid);
         }
         if let Some(existing) = cache.files.get(&key).copied() {
             if existing.generation != generation
@@ -1495,25 +1520,18 @@ pub(crate) fn ack_dirty(
             slot.state == SlotState::Dirty && slot.write_seq == entry.write_seq
         };
         if matches {
-            let has_file = cache.files.contains_key(&(entry.volume, entry.object));
-            cache.dirty_index.remove(&dkey);
-            if has_file && cache.slots[slot_idx as usize].proof_serial != 0 {
+            let slot = &cache.slots[slot_idx as usize];
+            let live_file = cache.files.get(&(entry.volume, entry.object)).is_some_and(|meta| {
+                meta.proof_serial != 0 && meta.proof_serial == slot.proof_serial
+                    && meta.generation == slot.generation
+            });
+            if live_file {
+                cache.dirty_index.remove(&dkey);
                 cache.slots[slot_idx as usize].state = SlotState::Resident;
                 cache.slots[slot_idx as usize].referenced = true;
             } else {
-                // Orphan dirty slot migrated from a prior crashed vfsd: retire back to Free after flush.
-                cache.detach_slot(slot_idx, false);
-                if cache.slots[slot_idx as usize].state == SlotState::Dirty {
-                    cache.slots[slot_idx as usize].state = SlotState::Free;
-                    cache.slots[slot_idx as usize].volume = 0;
-                    cache.slots[slot_idx as usize].object = 0;
-                    cache.slots[slot_idx as usize].generation = 0;
-                    cache.slots[slot_idx as usize].proof_serial = 0;
-                    cache.slots[slot_idx as usize].valid_bytes = 0;
-                    cache.slots[slot_idx as usize].file_prev = NO_SLOT;
-                    cache.slots[slot_idx as usize].file_next = NO_SLOT;
-                    cache.free_slots.push(slot_idx);
-                }
+                // A retired page may still be pinned by a concurrent drain.
+                cache.detach_slot(slot_idx, true);
             }
         }
     }
@@ -1733,6 +1751,76 @@ mod tests {
     }
 
     #[test]
+    fn global_retire_preserves_dirty_and_pinned_frames() {
+        let _test_guard = reset_test_cache();
+        let page = vec![0x5a_u8; 4096];
+        bind_remote_with_mode(5, 88, 10, 30, 42, 1, 9, 4096, true).unwrap();
+        assert_eq!(try_write_range(88, 0, 4096, |_, _, _| true, |off, dst| {
+            let len = dst.len();
+            for (d, &s) in dst.iter_mut().zip(&page[off..off + len]) {
+                d.write(s);
+            }
+            Ok(())
+        }).unwrap(), CacheWriteOutcome::Hit { written: 4096 });
+        let mut seen = Vec::new();
+        assert_eq!(try_read_range(88, 0, 4096, |_, _, _| true, |_, bytes| {
+            retire(5, 0, 0, 0);
+            seen.extend_from_slice(bytes);
+            Ok(())
+        }).unwrap(), CacheReadOutcome::Hit { copied: 4096, eof: true });
+        assert_eq!(seen, page);
+        assert_eq!(try_read_range(88, 0, 1, |_, _, _| true, |_, _| Ok(())).unwrap(), CacheReadOutcome::Miss);
+        let mut entries = Vec::new();
+        assert_eq!(drain_dirty(5, 0, 0, 8, |_, entry, bytes| {
+            assert_eq!(bytes, &page);
+            entries.push(entry);
+            Ok(())
+        }).unwrap(), 1);
+        ack_dirty(5, &entries).unwrap();
+        assert_eq!(drain_dirty(5, 0, 0, 8, |_, _, _| Ok(())).unwrap(), 0);
+    }
+
+    #[test]
+    fn retired_dirty_ack_keeps_concurrent_drain_pin() {
+        let _test_guard = reset_test_cache();
+        bind_remote_with_mode(5, 88, 10, 30, 42, 1, 9, 4096, true).unwrap();
+        assert_eq!(try_write_range(88, 0, 4096, |_, _, _| true, |_, dst| {
+            for byte in dst { byte.write(0x71); }
+            Ok(())
+        }).unwrap(), CacheWriteOutcome::Hit { written: 4096 });
+        retire(5, 0, 0, 0);
+        assert_eq!(drain_dirty(5, 0, 0, 8, |_, entry, bytes| {
+            ack_dirty(5, &[entry]).unwrap();
+            let cache = CACHE.lock();
+            assert!(cache.slots.iter().any(|slot| slot.state == SlotState::RetiredPinned && slot.pin_count == 1));
+            drop(cache);
+            assert!(bytes.iter().all(|&byte| byte == 0x71));
+            Ok(())
+        }).unwrap(), 1);
+        let cache = CACHE.lock();
+        assert!(cache.slots.iter().all(|slot| slot.pin_count == 0));
+        assert!(cache.slots.iter().all(|slot| slot.state == SlotState::Free));
+    }
+
+    #[test]
+    fn epoch_reset_keeps_a_pinned_clean_frame() {
+        let _test_guard = reset_test_cache();
+        let page = vec![0x3c; 4096];
+        supply_pages(5, 10, 30, 42, 1, 9, 4096, 0, 4096, 88, |off, dst| {
+            dst.copy_from_slice(&page[off..off + dst.len()]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(try_read_range(88, 0, 4096, |_, _, _| true, |_, bytes| {
+            bind_remote(6, 89, 11, 31, 1, 9, 4096).unwrap();
+            let cache = CACHE.lock();
+            assert!(cache.slots.iter().any(|slot| slot.state == SlotState::RetiredPinned && slot.pin_count == 1));
+            drop(cache);
+            assert_eq!(bytes, &page);
+            Ok(())
+        }).unwrap(), CacheReadOutcome::Hit { copied: 4096, eof: true });
+    }
+
+    #[test]
     fn dirty_write_read_drain_ack_and_epoch_recovery() {
         let _test_guard = reset_test_cache();
         // Bind writable 8 KiB file (map file_gen=42, dvm_gen=1).
@@ -1850,8 +1938,14 @@ mod tests {
         assert_eq!(c2, 1);
         assert_eq!(&after_stale_ack[0].1[..8], &overwrite);
 
-        // Epoch change migrates dirty slots instead of losing un-flushed data on vfsd restart.
-        bind_remote_with_mode(6, 99, 10, 30, 43, 1, 10, 8192, true).unwrap();
+        // A restart cannot relabel dirty bytes as a different generation or proof.
+        assert_eq!(bind_remote_with_mode(6, 99, 10, 30, 43, 1, 9, 8192, true), Err(CleanCacheError::Invalid));
+        assert_eq!(bind_remote_with_mode(6, 99, 10, 30, 42, 2, 9, 8192, true), Err(CleanCacheError::Invalid));
+        assert_eq!(bind_remote_with_mode(6, 99, 10, 30, 42, 1, 10, 8192, true), Err(CleanCacheError::Invalid));
+        assert_eq!(supply_pages(6, 10, 30, 43, 1, 9, 8192, 0, 4096, 99, |_, _| Ok(())), Err(CleanCacheError::Invalid));
+        assert_eq!(supply_pages(6, 10, 30, 42, 2, 9, 8192, 0, 4096, 99, |_, _| Ok(())), Err(CleanCacheError::Invalid));
+        assert_eq!(supply_pages(6, 10, 30, 42, 1, 10, 8192, 0, 4096, 99, |_, _| Ok(())), Err(CleanCacheError::Invalid));
+        bind_remote_with_mode(6, 99, 10, 30, 42, 1, 9, 8192, true).unwrap();
         let mut after_restart = Vec::new();
         let c3 = drain_dirty(6, 0, 0, 8, |_, entry, bytes| {
             after_restart.push((entry, bytes.to_vec()));

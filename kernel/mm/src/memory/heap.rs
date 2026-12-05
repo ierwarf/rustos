@@ -18,8 +18,9 @@
 //!   layout mismatch fail without freeing an unowned span.
 //! - **Forbidden:** No unbounded scan on successful allocation, allocator
 //!   recursion, free-before-validation, fabricated span, or policy work. A
-//!   cached block is never tracked live and never handed out twice; caches
-//!   are drained before the buddy reports exhaustion.
+//!   cached block is never tracked live and never handed out twice. Before
+//!   reporting exhaustion, the heap attempts to drain each cache, but skips
+//!   busy slots to avoid deadlock; their idle blocks may remain unavailable.
 //! - **Evidence:** `kernel-resource-lifecycle` and `physical-frame-lifecycle`.
 
 #[cfg(not(test))]
@@ -326,8 +327,8 @@ impl<B: BlockBackend> HeapCore<B> {
         if !ptr.is_null() {
             return ptr;
         }
-        // Idle cached blocks keep the buddy from coalescing; reclaim them
-        // before growing or reporting exhaustion.
+        // Idle cached blocks keep the buddy from coalescing; attempt to
+        // reclaim available slots before growing or reporting exhaustion.
         self.drain_all();
         let ptr = self.backend.alloc(layout);
         if !ptr.is_null() {
@@ -437,7 +438,8 @@ impl<B: BlockBackend> HeapCore<B> {
         magazine.push(ptr as usize);
     }
 
-    /// Returns every cached block to the backend, one slot at a time.
+    /// Returns cached blocks from currently available slots to the backend,
+    /// one slot at a time. Busy slots are skipped, even on exhaustion.
     fn drain_all(&self) {
         for slot in &self.caches {
             let Some(mut cache) = slot.try_lock() else {
@@ -1175,6 +1177,25 @@ mod tests {
             seen_pages,
             [(kernel_vm::DIRECT_MAP_PHYS_LIMIT as usize) / PAGE_SIZE]
         );
+    }
+
+    #[test]
+    fn exhaustion_can_skip_busy_cache_and_recover_after_unlock() {
+        let core = core_with_limit(8 * 1024);
+        let small = Layout::from_size_align(512, 8).unwrap();
+        let block = core.alloc(0, small);
+        assert!(!block.is_null());
+        free(core, 0, block, small);
+
+        let held_slot = core.caches[0].lock();
+        let large = Layout::from_size_align(8 * 1024, 8).unwrap();
+        assert!(core.alloc(1, large).is_null(), "busy cache cannot be drained");
+        drop(held_slot);
+
+        let block = core.alloc(1, large);
+        assert!(!block.is_null(), "unlocked cache must be reclaimed");
+        free(core, 1, block, large);
+        assert_eq!(core.backend.outstanding.load(Ordering::Relaxed), 0);
     }
 
     #[test]

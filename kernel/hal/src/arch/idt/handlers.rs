@@ -175,6 +175,14 @@ fn rustos_default_handler_aligned(
             index, error_code, stack_frame.instruction_pointer.as_u64(),
             stack_frame.stack_pointer.as_u64(), cr2,
         ));
+        if index == 6 {
+            // An invalid opcode in user code is almost always an instruction
+            // the CPU or its enabled state (XCR0) cannot run; the bytes name it.
+            let mut code = [0u8; 16];
+            if crate::arch::user_access::copy_from_user(&mut code, stack_frame.instruction_pointer.as_u64()) {
+                crate::debug::println_serialized(format_args!("user #UD code at rip: {code:02x?}"));
+            }
+        }
         crate::debug::dump_recent_trace_locations_tail("user-exception", 8);
     } else {
         crate::debug::dump_recent_trace_locations("exception");

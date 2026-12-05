@@ -1,0 +1,1 @@
+proof	pager-completion-custody-injected	loom+shuttle	lf_pager_fault	slot_election_owns_mock_frame_on_map_and_rollback	production slot election with mock frame and mapper effects; no production compat completion or IRQ implementation

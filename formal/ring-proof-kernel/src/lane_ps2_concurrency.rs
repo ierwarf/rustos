@@ -352,11 +352,29 @@ macro_rules! ps2_sc_concurrency {
             ps2_task_model!($tool, $src);
             use crate::lane_ps::sv::ps_process_state_word::LockWord;
             use crate::lane_ps::sv::ps_vfork_table::VforkTable;
+            use crate::lane_ps::sv::ps_irq_pool::{SlabPool, SlabQueue};
+            use crate::lane_ps2::sv::ps2_state_wait::{self, Publication, WaitOperations};
 
             struct Lock {
                 word: LockWord,
-                queue: Mutex<std::vec::Vec<usize>>,
+                pool: SlabPool<usize>,
+                queue: Mutex<SlabQueue<usize>>,
                 tasks: std::vec::Vec<Arc<Task>>,
+            }
+
+            struct PublicationOps<'a>(&'a Lock, usize);
+            impl WaitOperations for PublicationOps<'_> {
+                fn arm(&self) -> bool { self.0.tasks[self.1].arm() }
+                fn enqueue(&self) -> bool {
+                    let mut queue = self.0.queue.lock().unwrap();
+                    queue.any(&self.0.pool, |&queued| queued == self.1)
+                        || queue.push_back(&self.0.pool, self.1)
+                }
+                fn acquire(&self) -> bool { self.0.word.try_acquire() }
+                fn remove(&self) {
+                    self.0.queue.lock().unwrap().retain(&self.0.pool, |queued| *queued != self.1);
+                }
+                fn cancel(&self) { let _ = self.0.tasks[self.1].cancel(); }
             }
 
             /// `ProcessStateLock::lock_at` after the spin phase: register, arm,
@@ -367,20 +385,18 @@ macro_rules! ps2_sc_concurrency {
                         return;
                     }
                     shared.word.waiter_enter();
-                    let mut acquired = false;
-                    if shared.tasks[index].arm() {
-                        shared.queue.lock().unwrap().push(index);
-                        if shared.word.try_acquire() {
-                            shared.queue.lock().unwrap().retain(|queued| *queued != index);
-                            let _ = shared.tasks[index].cancel();
-                            acquired = true;
-                        } else {
+                    let ops = PublicationOps(shared, index);
+                    let publication = ps2_state_wait::publish(&ops);
+                    match publication {
+                        Publication::Queued => {
                             let _ = shared.tasks[index].sleep(true);
-                            shared.queue.lock().unwrap().retain(|queued| *queued != index);
+                            ops.remove();
                         }
+                        Publication::QueueFull => panic!("one slab node reserved per blocker"),
+                        Publication::Acquired | Publication::NotArmed => {}
                     }
                     shared.word.waiter_leave();
-                    if acquired {
+                    if publication == Publication::Acquired {
                         return;
                     }
                 }
@@ -390,10 +406,7 @@ macro_rules! ps2_sc_concurrency {
             fn unlock(shared: &Lock) {
                 if shared.word.release() {
                     loop {
-                        let next = {
-                            let mut queue = shared.queue.lock().unwrap();
-                            if queue.is_empty() { None } else { Some(queue.remove(0)) }
-                        };
+                        let next = shared.queue.lock().unwrap().pop_front(&shared.pool);
                         let Some(waiter) = next else { return };
                         if shared.tasks[waiter].wake() {
                             return;
@@ -405,9 +418,11 @@ macro_rules! ps2_sc_concurrency {
             fn blocking_lock(blockers: usize) {
                 let shared = Arc::new(Lock {
                     word: LockWord::new(),
-                    queue: Mutex::new(std::vec::Vec::new()),
+                    pool: SlabPool::new(),
+                    queue: Mutex::new(SlabQueue::new()),
                     tasks: (0..blockers).map(|_| Task::running()).collect(),
                 });
+                shared.pool.preallocate_reserve(blockers);
                 assert!(shared.word.try_acquire(), "owner takes the free word");
                 let handles: std::vec::Vec<_> = (0..blockers)
                     .map(|index| {

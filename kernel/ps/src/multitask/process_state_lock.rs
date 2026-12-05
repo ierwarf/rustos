@@ -13,6 +13,7 @@ use core::panic::Location;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::process_state_word::LockWord;
+use super::process_state_wait::{self, Publication, WaitOperations};
 
 use spin::Mutex as RawSpinMutex;
 use x86_64::instructions::interrupts;
@@ -58,6 +59,21 @@ impl Drop for WaitingGuard<'_> {
 
 struct WaitQueue {
     tasks: SlabQueue<u64>,
+}
+
+struct BlockPublication<'a, T: ?Sized> {
+    lock: &'a ProcessStateLock<T>,
+    task_id: u64,
+    owner: usize,
+    acquire_site: &'static Location<'static>,
+}
+
+impl<T: ?Sized> WaitOperations for BlockPublication<'_, T> {
+    fn arm(&self) -> bool { super::arm_block_current_task() }
+    fn enqueue(&self) -> bool { self.lock.waiters.lock().push_unique(self.task_id) }
+    fn acquire(&self) -> bool { self.lock.try_acquire(self.owner, self.acquire_site) }
+    fn remove(&self) { self.lock.waiters.lock().remove(self.task_id); }
+    fn cancel(&self) { let _ = super::cancel_block_current_task(); }
 }
 
 impl WaitQueue {
@@ -222,45 +238,28 @@ impl<T: ?Sized> ProcessStateLock<T> {
         // Registered before the queue push; pairs with the release in `unlock`.
         self.word.waiter_enter();
         let _waiting = WaitingGuard(&self.word);
-        let mut acquired = false;
-        let mut waiter_published = false;
-
-        interrupts::without_interrupts(|| {
-            // Arm before publishing. An unlock racing with publication can
-            // then cancel the armed block instead of losing the sole wake.
-            if !super::arm_block_current_task() {
-                return;
+        let publication = interrupts::without_interrupts(|| {
+            let publication = process_state_wait::publish(&BlockPublication {
+                lock: self, task_id, owner, acquire_site,
+            });
+            if publication == Publication::QueueFull {
+                panic!(
+                    "ProcessStateLock waiter queue full task_id={} wait_at={}:{}",
+                    task_id, acquire_site.file(), acquire_site.line()
+                );
             }
-            {
-                let mut waiters = self.waiters.lock();
-                if !waiters.push_unique(task_id) {
-                    let _ = super::cancel_block_current_task();
-                    panic!(
-                        "ProcessStateLock waiter queue full task_id={} wait_at={}:{}",
-                        task_id,
-                        acquire_site.file(),
-                        acquire_site.line()
-                    );
-                }
-            }
-            if self.try_acquire(owner, acquire_site) {
-                self.waiters.lock().remove(task_id);
-                let _ = super::cancel_block_current_task();
-                acquired = true;
-                return;
-            }
-            waiter_published = true;
+            publication
         });
-
-        if acquired {
-            return true;
+        match publication {
+            Publication::Acquired => return true,
+            Publication::NotArmed => return false,
+            Publication::QueueFull => unreachable!(),
+            Publication::Queued => {}
         }
-        if waiter_published {
-            let _ = super::commit_block_current_task_and_yield();
-            // Unrelated wakes and retired waiters make removal necessarily
-            // idempotent. Never leave a stale entry to steal a later unlock.
-            interrupts::without_interrupts(|| self.waiters.lock().remove(task_id));
-        }
+        let _ = super::commit_block_current_task_and_yield();
+        // Unrelated wakes and retired waiters make removal necessarily
+        // idempotent. Never leave a stale entry to steal a later unlock.
+        interrupts::without_interrupts(|| self.waiters.lock().remove(task_id));
         false
     }
 

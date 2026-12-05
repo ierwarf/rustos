@@ -454,6 +454,8 @@ fn clock_gettime_with_writer(
 }
 
 pub fn syscall_linux_clock_gettime(clock_id: u64, timespec_ptr: u64) -> u64 {
+    let copyout_started = core::cell::Cell::new(false);
+    let copyout_error = core::cell::Cell::new(0_u64);
     let result = clock_gettime_with_writer(clock_id, timespec_ptr, |ptr, bytes| {
         #[cfg(rustos_lifecycle_trace)]
         return usermem::write_current_user_bytes(ptr, bytes)
@@ -463,8 +465,24 @@ pub fn syscall_linux_clock_gettime(clock_id: u64, timespec_ptr: u64) -> u64 {
             )))
             .map_err(user_pointer_error_to_linux_errno);
         #[cfg(not(rustos_lifecycle_trace))]
-        write_user_bytes(ptr, bytes)
+        {
+            copyout_started.set(true);
+            usermem::write_current_user_bytes(ptr, bytes).map_err(|error| {
+                copyout_error.set(address_space_error_code(error));
+                user_pointer_error_to_linux_errno(error)
+            })
+        }
     });
+    #[cfg(not(rustos_lifecycle_trace))]
+    if let Err(errno) = result {
+        note_clock_gettime_failure(
+            clock_id,
+            timespec_ptr,
+            errno,
+            copyout_started.get(),
+            copyout_error.get(),
+        );
+    }
     #[cfg(rustos_lifecycle_trace)]
     if let Err(errno) = result {
         crate::debug::println_serialized(format_args!(

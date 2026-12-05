@@ -6,8 +6,8 @@
 # sites from being replaced by inline copies.
 source	lfa_task_slot_protocol	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/task_table/slot_protocol.rs	task-table dynamic slot freelist (ABA-tagged) and single-winner chunk/task publication with its scanner bound
 rule	lfa_task_slot_protocol	pub(super)	pub(crate)
-mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	publish_once(cell, &PUBLISHED_CHUNK_BOUND, chunk_idx, candidate)
-mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	publish_once(cell, &ALLOCATED_SLOT_BOUND, slot, candidate)
+mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	ensure_published(cell, &PUBLISHED_CHUNK_BOUND, chunk_idx, TaskChunk::boxed)
+mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	ensure_published(cell, &ALLOCATED_SLOT_BOUND, slot, || {
 mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	FREE_SLOTS.pop(|slot| &get(slot as usize).next_free)
 mirror	lfa_task_slot_protocol	kernel/ps/src/multitask/task_table.rs	FREE_SLOTS.push(slot as u32, &task.next_free);
 proof	lfa-freelist-no-double-owner	loom+shuttle	lfa_task_slot_protocol	lfa_freelist_never_hands_a_slot_to_two_owners	a stale freelist head never matches after a pop and push of the same slot (tag); no slot is owned twice and none is lost

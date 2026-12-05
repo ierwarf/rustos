@@ -33,7 +33,35 @@ const ENROL_RETRY_CAP_MS: u64 = 5_000;
 /// watch's audit interval, which re-enrols.
 const NO_DEADLINE_NS: u64 = u64::MAX / 2;
 
+#[cfg(not(test))]
 static WORD: AtomicU64 = AtomicU64::new(NOT_LIVE);
+
+// Tests install verdicts with `set_for_test`; one process-wide word would let
+// concurrently running tests overwrite each other's verdict.
+#[cfg(test)]
+thread_local! {
+    static WORD: AtomicU64 = const { AtomicU64::new(NOT_LIVE) };
+}
+
+#[cfg(not(test))]
+fn word_store(value: u64) {
+    WORD.store(value, Ordering::Release);
+}
+
+#[cfg(not(test))]
+fn word_load() -> u64 {
+    WORD.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+fn word_store(value: u64) {
+    WORD.with(|w| w.store(value, Ordering::Release));
+}
+
+#[cfg(test)]
+fn word_load() -> u64 {
+    WORD.with(|w| w.load(Ordering::Acquire))
+}
 
 fn pack(epoch: u64, state: u64) -> u64 {
     (epoch << STATE_BITS) | state
@@ -45,7 +73,7 @@ fn publish(snapshot: Option<Snapshot>) {
         Some(s) if s.root_ready() => pack(s.epoch, LIVE_READY),
         Some(s) => pack(s.epoch, LIVE_NOT_READY),
     };
-    WORD.store(word, Ordering::Release);
+    word_store(word);
 }
 
 /// Test hook: install a verdict without a watcher thread.
@@ -56,23 +84,23 @@ pub(crate) fn set_for_test(snapshot: Option<Snapshot>) {
 
 /// Whether the watcher currently holds a verdict from vfsd.
 pub(crate) fn feed_live() -> bool {
-    WORD.load(Ordering::Acquire) & STATE_MASK != NOT_LIVE
+    word_load() & STATE_MASK != NOT_LIVE
 }
 
 /// vfsd says the boot volume is mounted and ready.
 pub(crate) fn root_ready() -> bool {
-    WORD.load(Ordering::Acquire) & STATE_MASK == LIVE_READY
+    word_load() & STATE_MASK == LIVE_READY
 }
 
 /// vfsd says the boot volume is not mounted for the current provider. False
 /// when the feed is not live: no verdict is not a "not ready" verdict.
 pub(crate) fn confirmed_not_ready() -> bool {
-    WORD.load(Ordering::Acquire) & STATE_MASK == LIVE_NOT_READY
+    word_load() & STATE_MASK == LIVE_NOT_READY
 }
 
 /// The epoch of the last published verdict (zero before the first).
 pub(crate) fn epoch() -> u64 {
-    WORD.load(Ordering::Acquire) >> STATE_BITS
+    word_load() >> STATE_BITS
 }
 
 /// Drive `watch` until `apply` breaks. `apply(Some)` receives each verdict

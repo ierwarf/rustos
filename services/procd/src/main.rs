@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod admission;
+mod slow_queue;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use core::mem::size_of;

@@ -9,6 +9,17 @@ cell; it does not check non-atomic reference lifetimes or weak memory. Neither
 witness tests task teardown, multiple slots, tag wrap, or a claimant that does
 not return. Existing `lfa-freelist-no-double-owner` checks two-slot custody.
 
+`sched-wake-task-chunk-ensure` races two callers through the production
+`ensure_published` allocation, fast-path, CAS and loser-drop transaction at
+both directory levels. It checks common winner pointers and allocation/drop
+accounting; Loom tracks an initialized non-atomic stand-in task payload through
+publication, while Shuttle uses an atomic stand-in. The actual `TaskChunk::boxed`
+zeroed allocation, `Task::boxed` initialization, real task fields, growth
+notification, reclaim and hardware are not executed. Only one chunk and one
+slot are modeled; allocation failures and a separate scanner are not exercised.
+A complete proof of real intrusive fields requires modeling their real runqueue
+lock ownership and retirement/reuse protocol, not assuming exclusive custody.
+
 File-specific boundaries (existing registered proofs are not new runs here):
 
 - `wake_retry.rs`: existing native queue tests cover selected epoch/refusal
@@ -24,9 +35,9 @@ File-specific boundaries (existing registered proofs are not new runs here):
   word and scheduler wait transitions with modeled queue/park; the SeqCst
   lost-wake pair is Shuttle-only because Loom maps SeqCst too weakly. Full lock,
   IRQ masking and real scheduling are not modeled.
-- `task_table.rs`: new witness covers freelist slot handoff only; prior
-  `lfa-publish-*` cover the isolated real publication leaf. Actual task reset,
-  chunk growth, reader lifetime and retirement are not integrated here.
+- `task_table.rs`: the two-level witness covers the extracted production ensure
+  transaction using stand-in allocations; actual task reset, real chunk growth
+  hooks, permanent reader lifetime and retirement are not integrated here.
 - `deferred_wake.rs`: native queue/dedup/drain/request tests exist; no new
   actual queue and reschedule/IRQ integration witness.
 - `vfork_wait.rs`: prior `ps-vfork-*` and `ps2-vfork-*` cover table generation,

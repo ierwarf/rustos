@@ -54,7 +54,8 @@ pub(crate) fn retire_hook(volume: u64, object: u64, generation: u64) {
 }
 
 pub(crate) fn retire_all() {
-    WRITABLE_BOUND.store(false, Ordering::Release);
+    // Retirement preserves unacknowledged dirty pages, so later ordinary
+    // drains must not be suppressed merely because bindings were retired.
     retire_hook(0, 0, 0);
 }
 
@@ -68,12 +69,9 @@ pub(crate) fn bind(
     proof_serial: u64,
     file_len: u64,
     writable: bool,
-) {
+) -> bool {
     if !is_enabled() || remote_id == 0 {
-        return;
-    }
-    if writable {
-        WRITABLE_BOUND.store(true, Ordering::Release);
+        return false;
     }
     #[cfg(not(test))]
     {
@@ -94,7 +92,13 @@ pub(crate) fn bind(
             },
             ..RustosVfsCleanCacheArgs::default()
         };
-        let _ = call_broker(&args);
+        if call_broker(&args) < 0 {
+            return false;
+        }
+        if writable {
+            WRITABLE_BOUND.store(true, Ordering::Release);
+        }
+        true
     }
     #[cfg(test)]
     let _ = (
@@ -107,6 +111,8 @@ pub(crate) fn bind(
         file_len,
         writable,
     );
+    #[cfg(test)]
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

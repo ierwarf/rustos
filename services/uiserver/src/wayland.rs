@@ -76,6 +76,7 @@ mod popup;
 mod seat;
 mod shm;
 mod snapshot;
+mod snapshot_custody;
 mod snapshot_queue;
 mod snapshot_releases;
 mod state;

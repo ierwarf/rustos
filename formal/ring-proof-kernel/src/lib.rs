@@ -256,7 +256,11 @@ mod lane_lf_e_concurrency;
 
 #[cfg(test)]
 lane!(lane_dvm, "lane_dvm_shim.rs");
+#[cfg(test)]
+lane!(lane_dvm_network_tx, "lane_dvm_network_tx_shim.rs");
 lane!(lane_cp, "lane_cp_shim.rs");
+#[cfg(test)]
+lane!(lane_device_buffer_custody, "device_buffer_custody_shim.rs");
 lane!(lane_hal_cpu, "lane_hal_cpu_shim.rs");
 lane!(lane_hal_sync, "lane_hal_sync_shim.rs");
 lane!(lane_io_wait, "lane_io_wait_shim.rs");
@@ -320,6 +324,8 @@ mod display_waiters_concurrency;
 #[cfg(test)]
 mod execution_custody_concurrency;
 #[cfg(test)]
+mod execution_bank_transfer_concurrency;
+#[cfg(test)]
 mod lane_dvm_concurrency;
 #[cfg(test)]
 mod lane_hal_sync_concurrency;
@@ -371,3 +377,99 @@ mod lane_runtime_wake_concurrency;
 mod lane_vfs_sessions_audit_concurrency;
 #[cfg(test)]
 mod retirement_ack_concurrency;
+#[cfg(test)]
+mod heartbeat_start_concurrency;
+#[cfg(test)]
+mod procd_queue_concurrency;
+#[cfg(test)]
+mod device_buffer_custody_concurrency;
+#[cfg(test)]
+mod dvm_network_tx_concurrency;
+#[cfg(test)]
+mod allocator_upper_concurrency;
+#[cfg(test)]
+mod lane_pager_grant_claim_concurrency;
+
+#[cfg(test)]
+mod lane_wake_retry_audit {
+    pub mod lv {
+        pub(crate) use crate::lane_ps2::lv::{
+            Leaf, ps2_irq_pool_cell::{SlabPool, SlabQueue}, ps2_ownership::RunOwnerWord,
+        };
+        include!(concat!(env!("OUT_DIR"), "/mods_loom_lane_wake_retry_audit.rs"));
+    }
+    pub mod sv {
+        pub(crate) use crate::lane_ps::sv::ps_irq_pool::{SlabPool, SlabQueue};
+        pub(crate) use crate::lane_ps2::sv::{Leaf, ps2_ownership::RunOwnerWord};
+        include!(concat!(env!("OUT_DIR"), "/mods_shuttle_lane_wake_retry_audit.rs"));
+    }
+}
+#[cfg(test)]
+mod wake_retry_queue_audit_concurrency;
+#[cfg(test)]
+mod runtimed_exit_custody_concurrency;
+#[cfg(test)]
+mod dvm_input_mapping_concurrency;
+#[cfg(test)]
+mod syscalld_file_map_concurrency;
+#[cfg(test)]
+mod turn_park_audit_concurrency;
+#[cfg(test)]
+mod turn_park_shuttle_audit_concurrency;
+#[cfg(test)]
+mod netd_local_poll_batch_concurrency;
+#[cfg(test)]
+mod provider_billing_concurrency;
+#[cfg(test)]
+mod execution_interval_concurrency;
+
+#[cfg(test)]
+pub mod lane_initd_custody {
+    pub mod lv {
+        pub struct Mutex<T>(loom::sync::Mutex<loom::cell::UnsafeCell<T>>);
+        pub struct Guard<'a, T> {
+            ptr: loom::cell::MutPtr<T>,
+            _guard: loom::sync::MutexGuard<'a, loom::cell::UnsafeCell<T>>,
+        }
+        impl<T> Mutex<T> {
+            pub fn new(value: T) -> Self {
+                Self(loom::sync::Mutex::new(loom::cell::UnsafeCell::new(value)))
+            }
+            pub fn lock(&self) -> Result<Guard<'_, T>, ()> {
+                let guard = self.0.lock().unwrap();
+                let ptr = guard.get_mut();
+                Ok(Guard { ptr, _guard: guard })
+            }
+        }
+        // The model mutex excludes other guards; the tracked pointer is
+        // dropped before its mutex guard.
+        impl<T> std::ops::Deref for Guard<'_, T> {
+            type Target = T;
+            fn deref(&self) -> &T { unsafe { self.ptr.deref() } }
+        }
+        impl<T> std::ops::DerefMut for Guard<'_, T> {
+            fn deref_mut(&mut self) -> &mut T { unsafe { self.ptr.deref() } }
+        }
+        pub fn boot_line(_: &str) {}
+        pub fn last_errno() -> i32 { 0 }
+        include!(concat!(env!("OUT_DIR"), "/mods_loom_lane_initd_custody.rs"));
+    }
+    pub mod sv {
+        pub use shuttle::sync::Mutex;
+        pub fn boot_line(_: &str) {}
+        pub fn last_errno() -> i32 { 0 }
+        include!(concat!(env!("OUT_DIR"), "/mods_shuttle_lane_initd_custody.rs"));
+    }
+}
+#[cfg(test)]
+mod initd_custody_concurrency;
+#[cfg(test)]
+mod resident_custody_audit_concurrency;
+#[cfg(test)]
+mod pager_completion_custody_concurrency;
+#[cfg(test)]
+mod dvm_block_ticket_concurrency;
+#[cfg(test)]
+mod phys_refill_concurrency;
+#[cfg(test)]
+mod vfs_dirty_identity_concurrency;

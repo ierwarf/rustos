@@ -304,23 +304,5 @@ pub fn reserve_preallocated_zeroed_frame_grant(
     }
 }
 
-pub fn take_frame_grant(
-    handle: u64,
-    binding: FrameGrantBinding,
-    required_rights: u64,
-) -> Result<PhysAddr, FrameGrantError> {
-    if required_rights == 0 {
-        return Err(FrameGrantError::Malformed);
-    }
-    FRAME_GRANTS
-        .take(handle, binding, required_rights)
-        .map(|grant| PhysAddr::new(grant.frame_phys))
-}
-
-pub fn cancel_frame_grant(handle: u64, binding: FrameGrantBinding) -> Result<(), FrameGrantError> {
-    let grant = FRAME_GRANTS.take(handle, binding, 0)?;
-    if !grant.from_fault_pool || !FAULT_FRAME_POOL.return_frame(grant.frame_phys) {
-        phys::free_frame(PhysAddr::new(grant.frame_phys));
-    }
-    Ok(())
-}
+mod grant_claim;
+pub use grant_claim::{cancel_frame_grant, take_frame_grant};

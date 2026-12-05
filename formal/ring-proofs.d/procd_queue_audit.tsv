@@ -1,0 +1,6 @@
+source	procd_slow_queue	lane_p2	3	loom,shuttle	services/procd/src/slow_queue.rs	procd bounded FIFO queue and permit custody
+rule	procd_slow_queue	use rustos_svc_runtime::admission::{ClassLimit, Permit};	use super::p2_class_limit::{ClassLimit, Permit};
+rule	procd_slow_queue	use spin::Mutex;	use super::tool::sync::Mutex;
+rule	procd_slow_queue	self.ring.lock()	self.ring.lock().unwrap()
+proof	procd-queue-payload-custody	loom+shuttle	procd_slow_queue	procd_queue_payload_custody	actual queue preserves accepted payloads across racing consumers and refuses capacity without losing ownership
+proof	procd-queue-push-pop-race	loom+shuttle	procd_slow_queue	procd_queue_push_pop_race	actual queue conserves ownership of accepted or refused payload during concurrent push and pop and permits reuse

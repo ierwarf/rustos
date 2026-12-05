@@ -192,6 +192,51 @@ fn republishing_an_unchanged_slot_never_revokes_the_identity() {
     assert_eq!(publication_divergence_count(), 0);
 }
 
+/// A republish that really changes the publication revokes the identity for a
+/// moment. A caller that already pinned its own process (the running task's
+/// copy-out and state binds) must wait that window out instead of reporting a
+/// live process absent, which surfaced as a spurious `EFAULT` in a syscall.
+#[test]
+fn a_pinned_identity_read_waits_out_a_revoke_window() {
+    use super::super::identity::{
+        identity_word_for_test, published_pinned_process_identity, set_identity_word_for_test,
+    };
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let _isolation = isolate_process_table();
+    let handle = create_process(80_120, new_state()).expect("process");
+    let expected = live_process_identity(handle).expect("initial identity");
+    let word = identity_word_for_test(handle.index());
+    assert_ne!(word, 0);
+
+    let revoked = AtomicBool::new(false);
+    let reading = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            set_identity_word_for_test(handle.index(), 0);
+            revoked.store(true, Ordering::Release);
+            while !reading.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            set_identity_word_for_test(handle.index(), word);
+        });
+        while !revoked.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        assert_eq!(
+            super::super::published_live_process_identity(handle),
+            None,
+            "the window must be observable for the test to mean anything"
+        );
+        reading.store(true, Ordering::Release);
+        assert_eq!(published_pinned_process_identity(handle), Some(expected));
+    });
+
+    // A process that really is gone still answers `None`.
+    assert_eq!(mark_process_exiting(80_120), Some(()));
+    assert_eq!(published_pinned_process_identity(handle), None);
+}
+
 /// The out-of-guard sweep detects publication damage while the exact locked
 /// fallback continues to preserve correctness for the affected access.
 #[test]

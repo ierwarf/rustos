@@ -1,0 +1,48 @@
+# Production resident-cell custody with tracked architecture payload.
+source	resident_audit_cell	lane_resident_audit	0	loom	kernel/ps/src/multitask/scheduler/resident.rs	resident park take and eviction with tracked payload
+rule	resident_audit_cell	use crate::multitask::current_identity::execution::ExecutionPermit;	use super::ExecutionPermit;
+rule	resident_audit_cell	use crate::multitask::task_table;	use super::task_table;
+rule	resident_audit_cell	use core::{cell::UnsafeCell, sync::atomic::{AtomicU64, AtomicUsize, Ordering}};	use loom::{cell::UnsafeCell, sync::atomic::{AtomicU64, AtomicUsize, Ordering}};
+rule	resident_audit_cell	pub(in crate::multitask)	pub(crate)
+rule	resident_audit_cell	unsafe { (*self.arch.get()).take() }	self.arch.with_mut(|p| unsafe { (*p).take() })
+rule	resident_audit_cell	unsafe { *cell.arch.get() = Some(arch) };	cell.arch.with_mut(|p| unsafe { *p = Some(arch) });
+rule	resident_audit_cell	pub(crate) fn commit_outgoing(	#[cfg(any())] pub(crate) fn commit_outgoing(
+rule	resident_audit_cell	pub(crate) fn commit_outgoing_lane(	#[cfg(any())] pub(crate) fn commit_outgoing_lane(
+rule	resident_audit_cell	fn parkable(	#[cfg(any())] fn parkable(
+rule	resident_audit_cell	fn kernel_frame_rsp(	#[cfg(any())] fn kernel_frame_rsp(
+proof	resident-audit-completed-park	loom	resident_audit_owner	resident_completed_park_take_races_eviction	actual resident Cell with tracked architecture and retained take custody versus the owner hook
+
+source	resident_audit_owner	lane_resident_audit	0	loom	kernel/ps/src/multitask/scheduler/runqueue/ownership.rs	owner CAS and resident row settlement
+rule	resident_audit_owner	const fn row(	const  fn row(
+rule	resident_audit_owner	use crate::multitask::task_table;	use super::task_table;
+rule	resident_audit_owner	pub(in crate::multitask) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	resident_audit_owner	pub(in crate::multitask::scheduler)	pub(crate)
+rule	resident_audit_owner	pub(in crate::multitask)	pub(crate)
+rule	resident_audit_owner	pub(super)	pub(crate)
+rule	resident_audit_owner	ring: [const { AtomicU64::new(0) }; FLIGHT_DEPTH],	ring: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	resident_audit_owner	const _: () = assert!(core::mem::size_of::<RunOwnerWord>() == 64);	/* host atomic representation differs */
+rule	resident_audit_owner	super::super::resident::on_owner_transition(slot, left_generation);	super::resident_audit_cell::on_owner_transition(slot, left_generation);
+rule	resident_audit_owner	u8::try_from(nucleus_core::util::lockdep::current_cpu_index()).unwrap_or(ACTOR_IS_TARGET - 1)	0
+source	resident_shuttle_cell	lane_resident_shuttle	0	shuttle	kernel/ps/src/multitask/scheduler/resident.rs	resident park take and eviction with tracked payload
+rule	resident_shuttle_cell	use crate::multitask::current_identity::execution::ExecutionPermit;	use super::ExecutionPermit;
+rule	resident_shuttle_cell	use crate::multitask::task_table;	use super::task_table;
+rule	resident_shuttle_cell	use core::{cell::UnsafeCell, sync::atomic::{AtomicU64, AtomicUsize, Ordering}};	use core::cell::UnsafeCell; use shuttle::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+rule	resident_shuttle_cell	pub(in crate::multitask)	pub(crate)
+rule	resident_shuttle_cell	pub(crate) fn commit_outgoing(	#[cfg(any())] pub(crate) fn commit_outgoing(
+rule	resident_shuttle_cell	pub(crate) fn commit_outgoing_lane(	#[cfg(any())] pub(crate) fn commit_outgoing_lane(
+rule	resident_shuttle_cell	fn parkable(	#[cfg(any())] fn parkable(
+rule	resident_shuttle_cell	fn kernel_frame_rsp(	#[cfg(any())] fn kernel_frame_rsp(
+source	resident_shuttle_owner	lane_resident_shuttle	0	shuttle	kernel/ps/src/multitask/scheduler/runqueue/ownership.rs	owner CAS and resident row settlement
+rule	resident_shuttle_owner	const fn row(	const  fn row(
+rule	resident_shuttle_owner	use crate::multitask::task_table;	use super::task_table;
+rule	resident_shuttle_owner	pub(in crate::multitask) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	resident_shuttle_owner	pub(in crate::multitask::scheduler)	pub(crate)
+rule	resident_shuttle_owner	pub(in crate::multitask)	pub(crate)
+rule	resident_shuttle_owner	pub(super)	pub(crate)
+rule	resident_shuttle_owner	ring: [const { AtomicU64::new(0) }; FLIGHT_DEPTH],	ring: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	resident_shuttle_owner	const _: () = assert!(core::mem::size_of::<RunOwnerWord>() == 64);	/* host atomic representation differs */
+rule	resident_shuttle_owner	super::super::resident::on_owner_transition(slot, left_generation);	super::resident_shuttle_cell::on_owner_transition(slot, left_generation);
+rule	resident_shuttle_owner	u8::try_from(nucleus_core::util::lockdep::current_cpu_index()).unwrap_or(ACTOR_IS_TARGET - 1)	0
+proof	resident-shuttle-completed-park	shuttle	resident_shuttle_owner	resident_shuttle_completed_park_take_races_eviction	actual resident and owner transitions after completed publication
+proof	resident-shuttle-publication	shuttle	resident_shuttle_cell	resident_publication_races_wake	actual resident publication races owner transition and its eviction hook
+proof	resident-audit-direct-take	loom	resident_audit_cell	resident_park_then_take_preserves_payload	actual park and take transfer tracked payload and permit once

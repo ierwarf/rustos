@@ -32,7 +32,7 @@ use nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
 use super::{current_identity, scheduler};
 
 mod slot_protocol;
-use slot_protocol::{SlotFreelist, publish_once};
+use slot_protocol::{SlotFreelist, ensure_published};
 
 pub(in crate::multitask) const NO_SLOT: u32 = u32::MAX;
 pub(in crate::multitask) const NO_BORROWED_OWNER: u32 = u32::MAX;
@@ -288,21 +288,7 @@ fn chunk_for(chunk_idx: usize) -> Option<&'static TaskChunk> {
 
 fn ensure_chunk(chunk_idx: usize) -> Option<&'static TaskChunk> {
     let cell = TASK_CHUNKS.get(chunk_idx)?;
-    // ORDERING: Acquire pairs with Release chunk publication in `publish_once`.
-    let existing = cell.load(Ordering::Acquire);
-    if !existing.is_null() {
-        // SAFETY: published `TaskChunk` allocations remain valid for `'static`.
-        return Some(unsafe { &*existing });
-    }
-    let candidate = Box::into_raw(TaskChunk::boxed()?);
-    let ptr = match publish_once(cell, &PUBLISHED_CHUNK_BOUND, chunk_idx, candidate) {
-        Ok(published) => published,
-        Err(winner) => {
-            // SAFETY: `candidate` lost publication race and has no readers.
-            drop(unsafe { Box::from_raw(candidate) });
-            winner
-        }
-    };
+    let (ptr, _) = ensure_published(cell, &PUBLISHED_CHUNK_BOUND, chunk_idx, TaskChunk::boxed)?;
     // SAFETY: `ptr` points to a permanently published `TaskChunk`.
     Some(unsafe { &*ptr })
 }
@@ -317,25 +303,12 @@ pub(in crate::multitask) fn ensure_slot(slot: usize) -> Option<&'static Task> {
     }
     let chunk = ensure_chunk(slot / TASK_CHUNK_SIZE)?;
     let cell = &chunk.tasks[slot % TASK_CHUNK_SIZE];
-    // ORDERING: Acquire pairs with Release `Task` publication below.
-    let existing = cell.load(Ordering::Acquire);
-    if !existing.is_null() {
-        // SAFETY: published `Task` allocations remain valid for `'static`.
-        return Some(unsafe { &*existing });
+    let (ptr, published) = ensure_published(cell, &ALLOCATED_SLOT_BOUND, slot, || {
+        Task::boxed(u32::try_from(slot).ok()?)
+    })?;
+    if published {
+        notify_slot_growth(slot + 1);
     }
-    let slot_u32 = u32::try_from(slot).ok()?;
-    let candidate = Box::into_raw(Task::boxed(slot_u32)?);
-    let ptr = match publish_once(cell, &ALLOCATED_SLOT_BOUND, slot, candidate) {
-        Ok(published) => {
-            notify_slot_growth(slot + 1);
-            published
-        }
-        Err(winner) => {
-            // SAFETY: `candidate` lost publication race and has no readers.
-            drop(unsafe { Box::from_raw(candidate) });
-            winner
-        }
-    };
     // SAFETY: `ptr` points to a permanently published `Task`.
     Some(unsafe { &*ptr })
 }

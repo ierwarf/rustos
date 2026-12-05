@@ -93,6 +93,9 @@ pub(super) struct StreamTx {
     slots: Vec<MappedSlot>,
     attached: BTreeMap<u64, usize>,
     pending_shutdown: BTreeMap<u64, VecDeque<u8>>,
+    // Bytes captured after PAUSE but before a successful RETIRE are not a
+    // committed shutdown. An empty entry still blocks periodic draining.
+    retry_tx: BTreeMap<u64, VecDeque<u8>>,
 }
 
 fn broker(op: u16, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, i32> {
@@ -388,23 +391,31 @@ impl StreamTx {
         (moved > 0 || flags_added != 0, wake_egress, more)
     }
 
-    pub(super) fn retire(&mut self, token: u64) -> Result<(), i32> {
+    fn retire_with(
+        &mut self,
+        token: u64,
+        call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
+    ) -> Result<(), i32> {
         if let Some(&slot_idx) = self.attached.get(&token) {
-            broker(
-                NET_BROKER_OP_STREAM_DETACH,
-                slot_idx as u64,
-                token,
-                NET_STREAM_DETACH_RETIRE,
-                0,
-            )?;
+            call(NET_BROKER_OP_STREAM_DETACH, slot_idx as u64, token, NET_STREAM_DETACH_RETIRE, 0)?;
             self.slots[slot_idx].token = 0;
             self.attached.remove(&token);
         }
         Ok(())
     }
 
+    pub(super) fn retire(&mut self, token: u64) -> Result<(), i32> {
+        self.retire_with(token, &mut broker)?;
+        self.retry_tx.remove(&token);
+        self.pending_shutdown.remove(&token);
+        Ok(())
+    }
+
     /// Fence synchronous IPC `send`/`sendmsg` behind bytes in `tx_ring`.
     pub(super) fn fence(&mut self, token: u64, socket: &mut tcp::Socket) -> Result<(), i32> {
+        if self.retry_tx.contains_key(&token) {
+            return Err(libc::EAGAIN);
+        }
         let Some(&slot_idx) = self.attached.get(&token) else {
             return Ok(());
         };
@@ -448,32 +459,35 @@ impl StreamTx {
         Ok(())
     }
 
-    fn drain_tx_into_remainder(
-        slot: &mut MappedSlot,
-        socket: &mut tcp::Socket,
-    ) -> VecDeque<u8> {
+    // The caller must have completed PAUSE_TX. Capture the whole suffix
+    // without sending it: a committed shutdown queue, if present, precedes it.
+    fn capture_paused_tx(slot: &mut MappedSlot, socket: &tcp::Socket, queue: &mut VecDeque<u8>) {
         let hdr = slot.header();
         let tx_head = hdr.tx_head.load(Ordering::Acquire);
-        let mut tx_tail = hdr.tx_tail.load(Ordering::Relaxed);
+        let tx_tail = hdr.tx_tail.load(Ordering::Relaxed);
         let avail = tx_head.wrapping_sub(tx_tail) as usize;
-        let mut remainder = VecDeque::new();
         if avail > 0 && socket.may_send() {
             let (s1, s2) = slot.read_tx_slices(tx_tail, avail);
-            let mut sent = socket.send_slice(s1).unwrap_or(0);
-            if sent == s1.len() && !s2.is_empty() {
-                sent += socket.send_slice(s2).unwrap_or(0);
-            }
-            tx_tail = tx_tail.wrapping_add(sent as u32);
-            hdr.tx_tail.store(tx_tail, Ordering::Release);
-            let left = avail - sent;
-            if left > 0 {
-                let (r1, r2) = slot.read_tx_slices(tx_tail, left);
-                remainder.reserve_exact(left);
-                remainder.extend(r1);
-                remainder.extend(r2);
-            }
+            queue.reserve_exact(avail);
+            queue.extend(s1);
+            queue.extend(s2);
+            hdr.tx_tail.store(tx_head, Ordering::Release);
         }
-        remainder
+    }
+
+    fn pause_capture_retire_with(
+        &mut self,
+        token: u64,
+        socket: &tcp::Socket,
+        call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
+    ) -> Result<(), i32> {
+        if let Some(&slot_idx) = self.attached.get(&token) {
+            call(NET_BROKER_OP_STREAM_DETACH, slot_idx as u64, token, NET_STREAM_DETACH_PAUSE_TX, 0)?;
+            let queue = self.retry_tx.entry(token).or_default();
+            Self::capture_paused_tx(&mut self.slots[slot_idx], socket, queue);
+            self.retire_with(token, call)?;
+        }
+        Ok(())
     }
 
     pub(super) fn fence_and_retire_for_shutdown(
@@ -481,27 +495,22 @@ impl StreamTx {
         token: u64,
         socket: &mut tcp::Socket,
     ) -> Result<bool, i32> {
-        let Some(&slot_idx) = self.attached.get(&token) else {
-            return Ok(self.pending_shutdown.contains_key(&token));
-        };
-        broker(
-            NET_BROKER_OP_STREAM_DETACH,
-            slot_idx as u64,
-            token,
-            NET_STREAM_DETACH_PAUSE_TX,
-            0,
-        )?;
-        let remainder = Self::drain_tx_into_remainder(&mut self.slots[slot_idx], socket);
-        self.retire(token)?;
-        if remainder.is_empty() {
-            Ok(self.pending_shutdown.contains_key(&token))
-        } else {
-            self.pending_shutdown
-                .entry(token)
-                .or_default()
-                .extend(remainder);
-            Ok(true)
+        self.shutdown_with(token, socket, &mut broker)
+    }
+
+    fn shutdown_with(
+        &mut self,
+        token: u64,
+        socket: &tcp::Socket,
+        call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
+    ) -> Result<bool, i32> {
+        self.pause_capture_retire_with(token, socket, call)?;
+        if let Some(retry) = self.retry_tx.remove(&token) {
+            if !retry.is_empty() {
+                self.pending_shutdown.entry(token).or_default().extend(retry);
+            }
         }
+        Ok(self.pending_shutdown.contains_key(&token))
     }
 
     pub(super) fn fence_and_retire_for_close(
@@ -509,40 +518,23 @@ impl StreamTx {
         token: u64,
         socket: &mut tcp::Socket,
     ) -> Result<VecDeque<u8>, i32> {
+        self.close_with(token, socket, &mut broker)
+    }
+
+    fn close_with(
+        &mut self,
+        token: u64,
+        socket: &tcp::Socket,
+        call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
+    ) -> Result<VecDeque<u8>, i32> {
+        self.pause_capture_retire_with(token, socket, call)?;
         let mut pending = self.pending_shutdown.remove(&token).unwrap_or_default();
-        if !pending.is_empty() && socket.may_send() {
-            let (s1, s2) = pending.as_slices();
-            let mut sent = socket.send_slice(s1).unwrap_or(0);
-            if sent == s1.len() && !s2.is_empty() {
-                sent += socket.send_slice(s2).unwrap_or(0);
-            }
-            pending.drain(..sent);
-        }
-        if let Some(&slot_idx) = self.attached.get(&token) {
-            broker(
-                NET_BROKER_OP_STREAM_DETACH,
-                slot_idx as u64,
-                token,
-                NET_STREAM_DETACH_PAUSE_TX,
-                0,
-            )?;
-            if pending.is_empty() {
-                pending = Self::drain_tx_into_remainder(&mut self.slots[slot_idx], socket);
-            } else {
-                let hdr = self.slots[slot_idx].header();
-                let tx_head = hdr.tx_head.load(Ordering::Acquire);
-                let tx_tail = hdr.tx_tail.load(Ordering::Relaxed);
-                let avail = tx_head.wrapping_sub(tx_tail) as usize;
-                if avail > 0 && socket.may_send() {
-                    let (s1, s2) = self.slots[slot_idx].read_tx_slices(tx_tail, avail);
-                    pending.extend(s1);
-                    pending.extend(s2);
-                }
-            }
-            self.retire(token)?;
+        if let Some(retry) = self.retry_tx.remove(&token) {
+            pending.extend(retry);
         }
         Ok(pending)
     }
+
 }
 
 impl NetState {
@@ -556,6 +548,9 @@ impl NetState {
         if !self.stream_tx.pending_shutdown.is_empty() {
             let tokens: Vec<u64> = self.stream_tx.pending_shutdown.keys().copied().collect();
             for token in tokens {
+                if self.stream_tx.retry_tx.contains_key(&token) {
+                    continue;
+                }
                 let Some(inet) = self.inet_sockets.get(&token) else {
                     self.stream_tx.pending_shutdown.remove(&token);
                     continue;
@@ -592,7 +587,8 @@ impl NetState {
         }
         for i in 0..self.stream_tx.slots.len() {
             let token = self.stream_tx.slots[i].token;
-            if token == 0 || self.stream_tx.pending_shutdown.contains_key(&token) {
+            if token == 0 || self.stream_tx.pending_shutdown.contains_key(&token)
+                || self.stream_tx.retry_tx.contains_key(&token) {
                 continue;
             }
             let Some(inet) = self.inet_sockets.get(&token) else {
@@ -645,5 +641,100 @@ impl NetState {
             any_more |= more;
         }
         (any_moved, any_egress, any_more)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_ring() -> (NetState, SocketHandle) {
+        let (iface, _, sockets, _, client, _) =
+            crate::inet_tcp::tests::established_with_capacity(16);
+        let mut state = crate::inet_tcp::tests::state_with_tcp(iface, sockets, client);
+        let base = unsafe {
+            libc::mmap(core::ptr::null_mut(), STREAM_RING_REGION_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let slot = MappedSlot { base: base.cast(), token: 7, rx_tail_seen: 0 };
+        unsafe { core::ptr::copy_nonoverlapping(b"ring".as_ptr(), slot.tx_ptr() as *mut u8, 4) };
+        slot.header().tx_head.store(4, Ordering::Release);
+        state.stream_tx.slots.push(slot);
+        state.stream_tx.attached.insert(7, 0);
+        (state, client)
+    }
+
+    fn attempt(state: &mut NetState, handle: SocketHandle, shutdown: bool, fail: u64) -> Result<VecDeque<u8>, i32> {
+        let socket = state.inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(handle);
+        let mut call = |_: u16, _: u64, _: u64, mode: u64, _: u64| {
+            if mode == fail { Err(libc::EBUSY) } else { Ok(0) }
+        };
+        if shutdown {
+            state.stream_tx.shutdown_with(7, socket, &mut call).map(|_| VecDeque::new())
+        } else {
+            state.stream_tx.close_with(7, socket, &mut call)
+        }
+    }
+
+    #[test]
+    fn failed_pause_keeps_ring_owned_and_does_not_close() {
+        for shutdown in [false, true] {
+            let (mut state, handle) = state_with_ring();
+            assert_eq!(attempt(&mut state, handle, shutdown, NET_STREAM_DETACH_PAUSE_TX), Err(libc::EBUSY));
+            assert_eq!(state.stream_tx.slots[0].header().tx_tail.load(Ordering::Acquire), 0);
+            // No copied remainder or new shutdown intent exists after failed PAUSE.
+            assert!(!state.stream_tx.retry_tx.contains_key(&7));
+            assert!(!state.stream_tx.pending_shutdown.contains_key(&7));
+            state.drain_stream_tx();
+            let socket = state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle);
+            assert!(socket.may_send());
+            assert_eq!(socket.send_queue(), 4);
+            assert!(attempt(&mut state, handle, shutdown, u64::MAX).unwrap().is_empty());
+            assert!(!state.stream_tx.attached.contains_key(&7));
+            assert!(!state.stream_tx.pending_shutdown.contains_key(&7));
+        }
+    }
+
+    #[test]
+    fn failed_retire_without_prior_shutdown_does_not_close() {
+        for shutdown in [false, true] {
+            let (mut state, handle) = state_with_ring();
+            assert_eq!(attempt(&mut state, handle, shutdown, NET_STREAM_DETACH_RETIRE), Err(libc::EBUSY));
+            assert!(!state.stream_tx.pending_shutdown.contains_key(&7));
+            state.drain_stream_tx();
+            assert!(state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle).may_send());
+            let result = attempt(&mut state, handle, shutdown, u64::MAX).unwrap();
+            if shutdown {
+                assert_eq!(state.stream_tx.pending_shutdown[&7].iter().copied().collect::<Vec<_>>(), b"ring");
+            } else {
+                assert_eq!(result.iter().copied().collect::<Vec<_>>(), b"ring");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_retire_preserves_order_and_does_not_commit_shutdown() {
+        for shutdown in [false, true] {
+            let (mut state, handle) = state_with_ring();
+            state.stream_tx.pending_shutdown.insert(7, VecDeque::from(b"old".to_vec()));
+            assert_eq!(attempt(&mut state, handle, shutdown, NET_STREAM_DETACH_RETIRE), Err(libc::EBUSY));
+            assert_eq!(state.stream_tx.slots[0].header().tx_tail.load(Ordering::Acquire), 4);
+            assert_eq!(state.stream_tx.retry_tx[&7].iter().copied().collect::<Vec<_>>(), b"ring");
+            state.drain_stream_tx();
+            assert!(state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle).may_send());
+            assert_eq!(state.stream_tx.pending_shutdown[&7].iter().copied().collect::<Vec<_>>(), b"old");
+            let result = attempt(&mut state, handle, shutdown, u64::MAX).unwrap();
+            assert!(!state.stream_tx.retry_tx.contains_key(&7));
+            assert!(!state.stream_tx.attached.contains_key(&7));
+            if shutdown {
+                assert_eq!(state.stream_tx.pending_shutdown[&7].iter().copied().collect::<Vec<_>>(), b"oldring");
+                state.drain_stream_tx();
+                assert!(!state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle).may_send());
+            } else {
+                assert_eq!(result.iter().copied().collect::<Vec<_>>(), b"oldring");
+                assert!(!state.stream_tx.pending_shutdown.contains_key(&7));
+            }
+        }
     }
 }

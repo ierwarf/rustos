@@ -43,13 +43,54 @@ fn with_current_write_address_space<R>(
     multitask::with_current_user_copy_mm(f).ok_or(paging::AddressSpaceError::NotMapped)?
 }
 
+/// Backoff for a populate that answered `Retry`.
+///
+/// `Retry` is transient by definition: another thread of this process holds the
+/// VMA range, or the frame supply is inside its shortage grace window. A user
+/// fault answers it by resuming and re-faulting, which lets the other thread
+/// run. A kernel copy that only spun a few hundred times would fail a valid
+/// syscall (`ENOMEM`/`EFAULT`) whenever a multi-threaded process (a browser
+/// allocator maps and unmaps constantly) edited its VMAs at the wrong moment,
+/// so outside a raw lock it yields and waits up to a deadline instead.
+pub struct PopulateRetryBackoff {
+    attempts: usize,
+    started_ns: u64,
+}
+
+impl PopulateRetryBackoff {
+    const SPIN_RETRIES: usize = 256;
+    const DEADLINE_NS: u64 = 2_000_000_000;
+
+    pub const fn new() -> Self {
+        Self { attempts: 0, started_ns: 0 }
+    }
+
+    /// Waits for one retry; `false` once the caller must give up.
+    pub fn wait(&mut self) -> bool {
+        if lockdep::preemption_depth() != 0 {
+            // A raw lock is held: yielding would be an invariant violation.
+            self.attempts += 1;
+            core::hint::spin_loop();
+            return self.attempts <= Self::SPIN_RETRIES;
+        }
+        let now = crate::arch::clock::monotonic_nanos().max(1);
+        if self.started_ns == 0 {
+            self.started_ns = now;
+        }
+        if now.saturating_sub(self.started_ns) > Self::DEADLINE_NS {
+            return false;
+        }
+        multitask::yield_now();
+        true
+    }
+}
+
 /// Faults in missing lazy anonymous pages across `ranges`, returning `Ok(true)`
 /// if any page is a committed anonymous mapping that is now resident.
 fn populate_anonymous_ranges(
     ranges: &[(u64, usize)],
     write: bool,
 ) -> Result<bool, paging::AddressSpaceError> {
-    const RETRIES: usize = 256;
     let mut populated_any = false;
     for &(user_ptr, len) in ranges {
         if len == 0 {
@@ -59,17 +100,14 @@ fn populate_anonymous_ranges(
         let mut page = start.as_u64() & !(USER_PAGE_SIZE as u64 - 1);
         let last_page = (start.as_u64() + len as u64 - 1) & !(USER_PAGE_SIZE as u64 - 1);
         while page <= last_page {
-            let mut attempts = 0usize;
+            let mut backoff = PopulateRetryBackoff::new();
             loop {
                 match kernel_hal::api::populate_current_anonymous_page(page, write) {
                     kernel_hal::api::AnonymousPopulateStatus::Resident => {
                         populated_any = true;
                         break;
                     }
-                    kernel_hal::api::AnonymousPopulateStatus::Retry if attempts < RETRIES => {
-                        attempts += 1;
-                        core::hint::spin_loop();
-                    }
+                    kernel_hal::api::AnonymousPopulateStatus::Retry if backoff.wait() => {}
                     kernel_hal::api::AnonymousPopulateStatus::Retry
                     | kernel_hal::api::AnonymousPopulateStatus::NoMemory => {
                         return Err(paging::AddressSpaceError::OutOfFrames);

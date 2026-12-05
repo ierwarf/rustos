@@ -1,0 +1,8 @@
+source	dvm_input_mapping	root	0	loom,shuttle	kernel/io-manager/src/input/dvm_ring/mapping.rs	Input aperture claim and single-consumer admission
+rule	dvm_input_mapping	crate::transport_lifecycle	super::transport_lifecycle
+rule	dvm_input_mapping	pub(super)	pub
+proof	dvm-input-mapping-pinned	loom+shuttle	dvm_input_mapping	dvm_input_mapping_claim_pins_aperture_through_drain	A live mapping claim blocks drain completion and stale or absent mappings are refused
+mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring.rs	mapping::claim_mapping(
+mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring.rs	INPUT_LIFECYCLE.finish_drain()
+proof	dvm-input-drain-custody	loom+shuttle	dvm_input_mapping	dvm_input_drain_owner_serializes_payload_custody	Single drain ownership serializes tracked payload between successive turns
+mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring.rs	mapping::release_drain(&DRAIN_IN_PROGRESS);

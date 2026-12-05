@@ -707,6 +707,15 @@ pub fn describe_fault_address(addr: u64) -> Option<KernelStackFaultDiagnostic> {
     }
 }
 
+// Only not-present data faults can demand-commit a stack page. In particular,
+// a protection fault must not be converted into a commit if its PTE was revoked
+// after the CPU raised the exception.
+#[cfg(any(rustos_boot_image, test))]
+fn demand_commit_fault(error_code: Option<u64>) -> bool {
+    const INVALID: u64 = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 15);
+    !error_code.is_some_and(|error| error & INVALID != 0)
+}
+
 /// Handles supervisor `#PF` on `PML4[259]` kernel stack addresses.
 pub fn handle_page_fault(error_code: Option<u64>, cr2: u64) -> KernelStackFaultOutcome {
     #[cfg(rustos_boot_image)]
@@ -731,14 +740,7 @@ pub fn handle_page_fault(error_code: Option<u64>, cr2: u64) -> KernelStackFaultO
             return KernelStackFaultOutcome::GuardOrInvalid(diag);
         }
         const PRESENT: u64 = 1 << 0;
-        const RESERVED: u64 = 1 << 3;
-        const INSTRUCTION: u64 = 1 << 4;
-        const PROTECTION_KEY: u64 = 1 << 5;
-        const SHADOW_STACK: u64 = 1 << 6;
-        const SGX: u64 = 1 << 15;
-        if let Some(err) = error_code
-            && err & (RESERVED | INSTRUCTION | PROTECTION_KEY | SHADOW_STACK | SGX) != 0
-        {
+        if !demand_commit_fault(error_code) {
             return KernelStackFaultOutcome::GuardOrInvalid(diag);
         }
 
@@ -753,9 +755,6 @@ pub fn handle_page_fault(error_code: Option<u64>, cr2: u64) -> KernelStackFaultO
         let pte = unsafe { leaf_pte_atomic(PhysAddr::new(pt_raw), page_va) };
         // ORDERING: Acquire checks whether another access already mapped `page_va`.
         if pte.load(Ordering::Acquire) & PRESENT != 0 {
-            if error_code.is_some_and(|e| e & PRESENT != 0) {
-                return KernelStackFaultOutcome::GuardOrInvalid(diag);
-            }
             x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
             return KernelStackFaultOutcome::Resumed;
         }
@@ -819,6 +818,17 @@ pub fn used_bytes_in_slice(slice: &[u8], guard_prefix_bytes: usize) -> Option<us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protection_fault_never_becomes_a_demand_commit_after_pte_revoke() {
+        assert!(demand_commit_fault(None));
+        assert!(demand_commit_fault(Some(0)));
+        assert!(demand_commit_fault(Some(1 << 1))); // not-present write
+        for bit in [0, 3, 4, 5, 6, 15] {
+            assert!(!demand_commit_fault(Some(1 << bit)));
+            assert!(!demand_commit_fault(Some((1 << bit) | (1 << 1))));
+        }
+    }
 
     #[test]
     fn meta_chunk_initializes_all_slots_free_with_no_free_sentinel() {

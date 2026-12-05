@@ -2126,7 +2126,7 @@ impl VfsStorage {
                                 });
                             if let Some(id) = bind_id {
                                 if let Ok(Some(proof)) = rms.current_cache_proof() {
-                                    clean_cache::bind(
+                                    if clean_cache::bind(
                                         remote_id,
                                         id.volume,
                                         id.object,
@@ -2135,12 +2135,13 @@ impl VfsStorage {
                                         proof,
                                         len,
                                         true,
-                                    );
-                                    self.dirty_targets.insert(
-                                        (id.volume, id.object),
-                                        (resolved.mount_id, resolved.rel_path.clone(), key.clone()),
-                                    );
-                                    self.dirty_keys.insert(key.clone(), (id.volume, id.object));
+                                    ) {
+                                        self.dirty_targets.insert(
+                                            (id.volume, id.object),
+                                            (resolved.mount_id, resolved.rel_path.clone(), key.clone()),
+                                        );
+                                        self.dirty_keys.insert(key.clone(), (id.volume, id.object));
+                                    }
                                 }
                             }
                         } else if allow_clean_bind {

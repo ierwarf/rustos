@@ -1,0 +1,5 @@
+source	execution_bank_transfer	lane_lf	0	loom,shuttle	kernel/ps/src/multitask/current_identity/execution/bank_transfer.rs	actual generic execution bank transfer over opaque permit codec
+rule	execution_bank_transfer	use super::units;	use super::lfe_exec_units as units;
+rule	execution_bank_transfer	pub(super)	pub
+proof	execution-bank-actual-transfer	loom+shuttle	execution_bank_transfer	actual_bank_transfer_retains_permits_until_admitted_ack	actual bank publish with opaque modeled permits and production phase admission
+proof	execution-bank-tracked-payload	loom	execution_bank_transfer	actual_bank_outgoing_guards_tracked_image	actual bank transfer retains modeled permit over tracked old image access and concurrent zero-count reclaim

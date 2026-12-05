@@ -39,7 +39,9 @@ proof	ps2-wait-wake-vs-rehome	loom+shuttle	ps2_ownership	wait_wake_never_strands
 proof	ps2-wait-cancel-vs-wake	loom+shuttle	ps2_wait_protocol	wait_cancel_and_wake_exactly_one_effect	a cancel and a wake of one arm leave the task running with intent, no claim, and the wait word reusable
 proof	ps2-wait-two-wakers	loom+shuttle	ps2_ownership	wait_two_wakers_claim_exactly_once	wake and timeout of one wait: exactly one claims the blocked task, the loser is a no-op
 proof	ps2-wait-wake-after-exit	loom+shuttle	ps2_ownership	wait_wake_after_exit_never_resurrects_the_task	a wake racing the terminal Withdraw ends Retiring in every order; a wake after the exit is refused without a write
-proof	ps2-state-lock-real-wake	shuttle	ps2_ownership	state_lock_blocker_survives_the_real_scheduler_wake	ProcessStateLock blocker and unlock over the real lock word and real arm/commit/wake: no stranded blocker
+source	ps2_state_wait	lane_ps2	0	shuttle	kernel/ps/src/multitask/process_state_wait.rs	ProcessStateLock arm, publish and acquire/recheck transition
+rule	ps2_state_wait	pub(super)	pub(crate)
+proof	ps2-state-lock-real-wake	shuttle	ps2_state_wait	state_lock_blocker_survives_the_real_scheduler_wake	production arm/publish logic and slab queue over the real lock word and modeled scheduler turn: no stranded blocker
 proof	ps2-state-lock-two-blockers	shuttle	ps2_ownership	state_lock_two_blockers_survive_the_real_scheduler_wake	two blockers and the owner over the real wait protocol: every blocker acquires and the word ends free
 proof	ps2-vfork-take-generation	shuttle	ps_vfork_table	vfork_take_does_not_consume_a_reused_slots_completion	a taker rechecking DONE must retain the generation whose identities it matched
 proof	ps2-vfork-real-wake	shuttle	ps2_ownership	vfork_parent_survives_the_real_scheduler_wake	vfork parent take/arm/take/commit against the child completion over the real wait protocol

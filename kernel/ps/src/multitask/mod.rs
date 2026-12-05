@@ -29,6 +29,7 @@ mod pager_fault;
 mod pager_vma;
 mod process_placement;
 mod process_state_lock;
+mod process_state_wait;
 mod process_state_word;
 mod process_table;
 mod reschedule_observation;

@@ -1,0 +1,2 @@
+source	heartbeat_start	root	3	loom,shuttle	libs/rustos-svc-runtime/src/heartbeat_start.rs	heartbeat worker claim publication and rollback
+proof	heartbeat-start-rollback-publication	loom+shuttle	heartbeat_start	heartbeat_start_rollback_and_child_publication	failed clone rolls back while a successful child observes its service and excludes another worker

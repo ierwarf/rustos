@@ -1,0 +1,6 @@
+source	dvm_network_tx_ring	lane_dvm_network_tx	0	loom,shuttle	kernel/io-manager/src/io/network_tx_ring.rs	DVM network TX batch credit and publication
+source	dvm_network_lease	lane_dvm_network_tx	0	loom,shuttle	kernel/io-manager/src/io/network_lease.rs	DVM network exact lease transitions
+rule	dvm_network_tx_ring	pub(super)	pub
+rule	dvm_network_lease	pub(super)	pub
+proof	dvm-network-tx-custody	loom+shuttle	dvm_network_lease	dvm_network_tx_custody_and_exact_revoke	TX publication and slot reuse follow consumer credit under modeled serialized lease custody
+proof	dvm-network-tx-publication	loom+shuttle	dvm_network_tx_ring	dvm_network_tx_publication_and_failed_copy	TX payload publication and failed-copy nonpublication with tracked Loom payload

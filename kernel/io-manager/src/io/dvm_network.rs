@@ -32,6 +32,11 @@ use crate::sync::{KernelWaitGuard, KernelWaitLock};
 const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
 const IVSHMEM_DEVICE_ID: u16 = 0x1110;
 const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
+#[path = "network_lease.rs"]
+mod network_lease;
+use network_lease::TransportLease;
+#[path = "network_tx_ring.rs"]
+mod tx_ring;
 #[path = "network_notification.rs"]
 mod notification;
 const TX_PRODUCER_OFFSET: usize = 40;
@@ -66,12 +71,6 @@ struct DvmNetworkState {
     header: DvmNetHeader,
     tx_producer: u32,
     rx_consumer: u32,
-}
-
-#[derive(Clone, Copy)]
-struct TransportLease {
-    epoch: u32,
-    revision: u64,
 }
 
 /// Pins the predecessor lease while a rootd-authorized netd publication is
@@ -112,42 +111,6 @@ pub(crate) fn begin_transport_publication() -> DvmTransportPublicationGuard<'sta
     DvmTransportPublicationGuard {
         lease: Some(TRANSPORT_LEASE.lock()),
         retired: false,
-    }
-}
-
-impl TransportLease {
-    const fn inactive() -> Self {
-        Self { epoch: 0, revision: 0 }
-    }
-
-    fn activate(&mut self, epoch: u32) -> bool {
-        if epoch == 0 {
-            return false;
-        }
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            self.revision = self.revision.wrapping_add(1);
-        }
-        true
-    }
-
-    fn clear(&mut self) {
-        if self.is_active() {
-            self.epoch = 0;
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
-
-    fn revoke_exact(&mut self, epoch: u32) -> bool {
-        if epoch == 0 || self.epoch != epoch {
-            return false;
-        }
-        self.clear();
-        true
-    }
-
-    const fn is_active(self) -> bool {
-        self.epoch != 0
     }
 }
 
@@ -693,34 +656,30 @@ fn transmit_batch_from(
     let mut state = STATE.lock();
     let state = state.as_mut().ok_or(PacketError::NoDevice)?;
     let mtu = state.header.mtu as usize;
-    let consumer = read_u32(state.base, TX_CONSUMER_OFFSET);
-    let used = state.tx_producer.wrapping_sub(consumer);
-    if used > state.header.slot_count {
-        return Err(PacketError::Invalid);
-    }
-    let free = (state.header.slot_count - used) as usize;
-    if free == 0 {
-        return Err(PacketError::Busy);
-    }
-    let accepted = frames.min(free);
-    for (index, (body, frame_len)) in ranges.iter().take(accepted).enumerate() {
-        let len = *frame_len as usize;
-        if len > mtu {
-            return Err(PacketError::TooLarge);
-        }
-        let slot = tx_slot(state, state.tx_producer.wrapping_add(index as u32)).ok_or(PacketError::Invalid)?;
-        write_u32(slot, 0, *frame_len);
-        // SAFETY: `slot` spans DVM_NET_SLOT_BYTES inside the admitted aperture
-        // and `len <= mtu` was checked above.
-        unsafe { source.copy_to_shared(*body as usize, len, slot.add(SLOT_LEN_BYTES)) };
-    }
-    // ORDERING: Release fence orders every volatile slot length and payload
-    // write before the TX producer store below (itself a Release store); it
-    // pairs with the Linux relay's Acquire read of the TX producer, so the
-    // DVM never sees the new producer before the slot bytes.
-    fence(Ordering::Release);
-    state.tx_producer = state.tx_producer.wrapping_add(accepted as u32);
-    write_u32(state.base, TX_PRODUCER_OFFSET, state.tx_producer);
+    // SAFETY: the admitted aperture has aligned, live atomic control words.
+    let consumer = unsafe { &*state.base.add(TX_CONSUMER_OFFSET).cast::<AtomicU32>() };
+    let producer = unsafe { &*state.base.add(TX_PRODUCER_OFFSET).cast::<AtomicU32>() };
+    let mut tx_producer = state.tx_producer;
+    let accepted = tx_ring::publish_batch(
+        consumer, producer, &mut tx_producer, state.header.slot_count, frames,
+        |sequence, index| {
+            let (body, frame_len) = ranges[index];
+            let len = frame_len as usize;
+            if len > mtu {
+                return Err(PacketError::TooLarge);
+            }
+            let slot = tx_slot(state, sequence).ok_or(PacketError::Invalid)?;
+            write_u32(slot, 0, frame_len);
+            // SAFETY: the admitted slot spans the validated frame.
+            unsafe { source.copy_to_shared(body as usize, len, slot.add(SLOT_LEN_BYTES)) };
+            Ok(())
+        },
+    ).map_err(|error| match error {
+        tx_ring::PublishError::Corrupt => PacketError::Invalid,
+        tx_ring::PublishError::Full => PacketError::Busy,
+        tx_ring::PublishError::Copy(error) => error,
+    })?;
+    state.tx_producer = tx_producer;
     if let Some(doorbell) = &state.notification {
         doorbell.after_transmit(wait_arm(state.base, DVM_NET_TX_WAIT_ARMED_OFFSET));
     }

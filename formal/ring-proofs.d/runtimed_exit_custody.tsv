@@ -1,0 +1,4 @@
+# The host model serializes operations with a model mutex and supplies TAKE records.
+source	runtimed_exit_ledger	lane_runtimed_exit	3	loom,shuttle	services/runtimed/src/exit_watch_ledger.rs	actual exit watch enrollment, cancellation and exact record consumption
+rule	runtimed_exit_ledger	//!	//
+proof	runtimed-exit-watch-winner	loom+shuttle	runtimed_exit_ledger	runtimed_exit_watch_cancel_and_take_have_one_ledger_winner	exact-generation TAKE and cancellation settle one watch at most once; stale and duplicate records do not win

@@ -49,6 +49,14 @@ impl Drop for GpuEpochResetGuard {
 /// a host acknowledgement. Unsupported focus changes fail closed because the
 /// current single-domain input broker has no multi-domain focus authority.
 pub(super) fn drain_dvm_control() {
+    // IRQs can arrive after the vectors are unmasked but before the initial
+    // lifecycle activation. Leave both pending bits untouched until the install
+    // publication makes the mapping and lifecycle available to the drainer.
+    // A provider replacement may also clear INSTALLED; this check does not
+    // serialize a drainer that already observed the old installation.
+    if !INSTALLED.load(Ordering::Acquire) {
+        return;
+    }
     // ORDERING: AcqRel swap claims the offline pending bit exactly once; Release partner is the store in
     // gui_dvm_offline_interrupt. The IRQ leaf carries no data: the DVM's own shared-memory writes are read via volatile accesses.
     if GUI_DVM_OFFLINE_IRQ_PENDING.swap(false, Ordering::AcqRel) {

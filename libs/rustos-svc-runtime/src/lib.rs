@@ -22,6 +22,7 @@ pub mod mount_ready;
 pub mod lifecycle;
 pub mod checkpoint_idl;
 pub mod heartbeat;
+mod heartbeat_start;
 pub mod worker;
 pub mod syscall;
 

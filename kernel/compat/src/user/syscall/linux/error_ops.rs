@@ -125,3 +125,88 @@ mod user_pointer_errno_tests {
         );
     }
 }
+
+/// Bounded diagnostic for a two-byte `read` that returned EOF or an error
+/// other than `EINTR`. Chrome's wake-up readers `IMMEDIATE_CRASH` on exactly
+/// that outcome without logging the errno, so the debug log is the only place
+/// the failing fd and result are visible.
+pub(super) fn note_short_read_failure(fd: u64, len: u64, result: u64) {
+    // Host unit tests have no per-CPU identity to record.
+    if cfg!(test) {
+        return;
+    }
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let signed = result as i64;
+    if len != 2 || signed > 0 || signed == -LINUX_EINTR {
+        return;
+    }
+    let count = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 64 && !count.is_power_of_two() {
+        return;
+    }
+    let identity = multitask::current_user_snapshot()
+        .map(|s| (s.process_id() << 32) | (s.thread_id() & 0xffff_ffff))
+        .unwrap_or(0);
+    use nucleus_core::debug::{record_milestone, LogCategory};
+    record_milestone(
+        LogCategory::Compat,
+        "linux-read2-nonpositive",
+        (fd << 32) | (result & 0xffff_ffff),
+        identity,
+    );
+}
+
+/// Stable small code for an address-space error, for numeric milestones.
+pub(super) fn address_space_error_code(err: paging::AddressSpaceError) -> u64 {
+    use paging::AddressSpaceError as E;
+    match err {
+        E::ZeroSizedAllocation => 1,
+        E::AddressOverflow => 2,
+        E::AddressOutOfRange => 3,
+        E::AddressNotPageAligned => 4,
+        E::AlreadyMapped => 5,
+        E::NotMapped => 6,
+        E::ProtectionViolation => 7,
+        E::HugePageConflict => 8,
+        E::OutOfFrames => 9,
+        E::InvalidFrameOwnership => 10,
+    }
+}
+
+/// Bounded diagnostic for a failed `clock_gettime`. Chrome's `TimeTicks::Now`
+/// `IMMEDIATE_CRASH`es on any failure and logs nothing, so the failing stage
+/// (admission/clock read versus copy-out) and the copy-out error are recorded
+/// here.
+pub(super) fn note_clock_gettime_failure(
+    clock_id: u64,
+    ptr: u64,
+    errno: i64,
+    copyout_started: bool,
+    copyout_error: u64,
+) {
+    // Host unit tests have no per-CPU identity to record.
+    if cfg!(test) {
+        return;
+    }
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let count = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 32 && !count.is_power_of_two() {
+        return;
+    }
+    let identity = multitask::current_user_snapshot()
+        .map(|s| (s.process_id() << 32) | (s.thread_id() & 0xffff_ffff))
+        .unwrap_or(0);
+    use nucleus_core::debug::{record_milestone, LogCategory};
+    record_milestone(
+        LogCategory::Compat,
+        "linux-clock-gettime-failed",
+        ((clock_id & 0xff) << 56)
+            | ((copyout_started as u64) << 48)
+            | ((copyout_error & 0xff) << 40)
+            | (errno.unsigned_abs() & 0xffff),
+        ptr,
+    );
+    record_milestone(LogCategory::Compat, "linux-clock-gettime-failed-id", identity, 0);
+}

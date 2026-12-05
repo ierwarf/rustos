@@ -6,7 +6,7 @@
 //! - **Concurrency:** Queue mutex plus a run/request flag pair that serializes passes so a commit during a pass is never missed.
 //! - **Failure:** Queue poison drains into bounded `EIO` replies; expired waiters reply `ETIMEDOUT`.
 //! - **Forbidden:** No waiter without a reservation, no second reply, no pass that can strand a requested rerun.
-//! - **Evidence:** `local_socket_poll_tests`, `hardening_tests`, `netd-deferred-reply-lifecycle`.
+//! - **Evidence:** `local_socket_poll_tests`, `hardening_tests`, `netd-deferred-reply-lifecycle`, and the `netd-local-poll-detach-rerun` ring proof.
 
 use super::*;
 
@@ -107,10 +107,8 @@ pub(super) fn service_local_poll_waiters_pass() {
     // Visit exactly the detached batch once. Requeue live entries into its
     // existing allocation; appending behind the unvisited prefix preserves
     // FIFO without allocating a second deque on every readiness pass.
-    let batch_len = pending.len();
-    for _ in 0..batch_len {
-        let waiter = pending.pop_front().unwrap();
-        if let Some(waiter) = service_one_local_poll_waiter(
+    local_poll_batch::service_batch(&mut pending, |waiter| {
+        service_one_local_poll_waiter(
             waiter,
             queue_poisoned,
             rustos_svc_runtime::syscall::monotonic_nanos(),
@@ -118,19 +116,11 @@ pub(super) fn service_local_poll_waiters_pass() {
                 let _ = publish_reply(reply_cap, response);
             },
             |pid| release_local_poll_slot(pid),
-        ) {
-            pending.push_back(waiter);
-        }
-    }
+        )
+    });
     match local_poll_waiters().lock() {
         Ok(mut waiters) => {
-            if waiters.is_empty() {
-                // Retain the high-water allocation even when all entries
-                // completed. New arrivals, if any, stay ahead as before.
-                *waiters = pending;
-            } else {
-                waiters.extend(pending);
-            }
+            local_poll_batch::reattach_batch(&mut waiters, pending);
         }
         Err(_) => {
             // The queue is no longer usable. Resolve every detached

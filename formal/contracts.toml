@@ -1462,6 +1462,14 @@ models = [
 ]
 
 [[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_block/ticket_reuse_tests.rs"
+models = ["dvm-block-transport/DvmBlockTransport"]
+
+[[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_block/ticket.rs"
+models = ["dvm-block-transport/DvmBlockTransport"]
+
+[[source_mappings]]
 path = "kernel/io-manager/src/driver/mmio.rs"
 models = [
     "dvm-block-startup/DvmBlockStartup",
@@ -2563,6 +2571,14 @@ models = [
 ]
 
 [[source_mappings]]
+path = "kernel/io-manager/src/input/dvm_ring/mapping.rs"
+models = [
+    "dvm-input-ring/DvmInputRing",
+    "dvm-transport-lifecycle/DvmTransportLifecycle",
+    "input-ingestion-worker/InputIngestionWorker",
+]
+
+[[source_mappings]]
 path = "kernel/io-manager/src/io/dvm_display.rs"
 models = [
     "dvm-display-readiness/DvmDisplayReadiness",
@@ -3539,6 +3555,10 @@ models = ["lifecycle-execution-claim/LifecycleExecutionClaim"]
 
 [[source_mappings]]
 path = "kernel/ps/src/multitask/current_identity/execution/banks.rs"
+models = ["lifecycle-execution-claim/LifecycleExecutionClaim"]
+
+[[source_mappings]]
+path = "kernel/ps/src/multitask/current_identity/execution/bank_transfer.rs"
 models = ["lifecycle-execution-claim/LifecycleExecutionClaim"]
 
 [[source_mappings]]

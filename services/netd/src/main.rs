@@ -97,6 +97,7 @@ use inet_stack::*;
 mod inet_tcp;
 use inet_tcp::*;
 mod local_poll;
+mod local_poll_batch;
 use local_poll::*;
 mod serialized_pass;
 use serialized_pass::*;

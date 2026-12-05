@@ -614,6 +614,15 @@ fn slot_is_running_in(
     task_execution_owner_in(slots, active, transition_slots, transition_active, slot).is_some()
 }
 
+/// Scans every CPU for the slot's execution owner.
+///
+/// The per-CPU words are read one CPU at a time, so a task migrating from a
+/// lower to a higher CPU index can be observed as the stale transition owner
+/// on the first CPU and the fresh current owner on the second: dispatch only
+/// installs it as current after the first CPU release-clears its transition.
+/// A duplicate seen in one pass is therefore not yet a violation. Only a
+/// duplicate that persists across several consecutive passes (a task cannot
+/// keep migrating between the same reads) is a fatal ownership violation.
 fn task_execution_owner_in(
     slots: &[CpuSlot],
     active: &[CpuFlag],
@@ -621,9 +630,29 @@ fn task_execution_owner_in(
     transition_active: &[CpuFlag],
     slot: usize,
 ) -> Option<TaskExecutionOwner> {
+    const DUPLICATE_OWNER_PASSES: usize = 8;
     assert_eq!(slots.len(), active.len());
     assert_eq!(slots.len(), transition_slots.len());
     assert_eq!(slots.len(), transition_active.len());
+    for _ in 0..DUPLICATE_OWNER_PASSES {
+        if let Ok(owner) =
+            scan_task_execution_owner(slots, active, transition_slots, transition_active, slot)
+        {
+            return owner;
+        }
+        core::hint::spin_loop();
+    }
+    panic!("scheduler invariant: one task has duplicate current/transition owners");
+}
+
+/// One pass over the CPUs; `Err` when the slot was seen with two owners.
+fn scan_task_execution_owner(
+    slots: &[CpuSlot],
+    active: &[CpuFlag],
+    transition_slots: &[CpuSlot],
+    transition_active: &[CpuFlag],
+    slot: usize,
+) -> Result<Option<TaskExecutionOwner>, ()> {
     let mut owner = None;
     for (logical_index, (((current, active), transition), transition_is_active)) in slots
         .iter()
@@ -644,20 +673,19 @@ fn task_execution_owner_in(
             // A slot may briefly be both the published current and the
             // transition-from slot on the *same* CPU. Prefer Transition: its
             // saved frame has been published and a wake must survive the
-            // imminent transition clear. Seeing the slot on two CPUs remains
-            // a fatal ownership violation.
+            // imminent transition clear. Seeing the slot on two CPUs in every
+            // pass of the scan remains a fatal ownership violation.
             let observed = if owns_transition {
                 TaskExecutionOwner::Transition(logical_index)
             } else {
                 TaskExecutionOwner::Current(logical_index)
             };
-            assert!(
-                owner.replace(observed).is_none(),
-                "scheduler invariant: one task has duplicate current/transition owners"
-            );
+            if owner.replace(observed).is_some() {
+                return Err(());
+            }
         }
     }
-    owner
+    Ok(owner)
 }
 
 #[cfg(test)]
@@ -850,6 +878,57 @@ mod tests {
             .is_err(),
             "one slot published by two current/transition owners must fail-stop"
         );
+    }
+
+    #[test]
+    fn a_task_migrating_between_cpu_reads_is_not_a_duplicate_owner() {
+        // The task moves from CPU 0 (transition) to CPU 1 (current) the way
+        // dispatch does: the transition clears before the incoming CPU
+        // publishes it. A scan that reads CPU 0 and then CPU 1 may see both.
+        const SLOT: usize = 77;
+        const OTHER: usize = 5;
+        let slots = [slot_word(OTHER), slot_word(OTHER)];
+        let active = [flag_word(true), flag_word(true)];
+        let transition_slots = [slot_word(SLOT), slot_word(OTHER)];
+        let transition_active = [flag_word(true), flag_word(false)];
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // A failing scan must still release the mover or the scope hangs.
+            let _stop_guard = StopOnDrop(&stop);
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    // A real migration costs a context switch, orders of
+                    // magnitude longer than one scan pass.
+                    for _ in 0..200 {
+                        core::hint::spin_loop();
+                    }
+                    transition_active[0].store(false, Ordering::Release);
+                    slots[1].store(SLOT, Ordering::Release);
+                    // Back to CPU 0 through CPU 1's transition.
+                    transition_slots[1].store(SLOT, Ordering::Release);
+                    transition_active[1].store(true, Ordering::Release);
+                    slots[1].store(OTHER, Ordering::Release);
+                    transition_active[1].store(false, Ordering::Release);
+                    transition_slots[0].store(SLOT, Ordering::Release);
+                    transition_active[0].store(true, Ordering::Release);
+                }
+            });
+            for _ in 0..200_000 {
+                let _ = task_execution_owner_in(
+                    &slots,
+                    &active,
+                    &transition_slots,
+                    &transition_active,
+                    SLOT,
+                );
+            }
+        });
     }
 
     #[test]

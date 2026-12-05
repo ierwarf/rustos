@@ -71,6 +71,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-domain-protocol"
+version = "0.1.0"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -290,6 +294,10 @@ name = "ring-proof-kernel-mm-stub"
 version = "0.1.0"
 
 [[package]]
+name = "rustos-component-model"
+version = "0.1.0"
+
+[[package]]
 name = "rustos-kani-stubs"
 version = "0.1.0"
 
@@ -297,8 +305,11 @@ version = "0.1.0"
 name = "rustos-ring-proof-kernel"
 version = "0.1.0"
 dependencies = [
+ "driver-domain-protocol",
+ "libc",
  "loom",
  "ring-proof-kernel-mm-stub",
+ "rustos-component-model",
  "rustos-kani-stubs",
  "rustos-user-abi",
  "shuttle",

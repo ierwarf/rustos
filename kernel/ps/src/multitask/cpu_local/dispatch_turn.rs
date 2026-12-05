@@ -3,6 +3,7 @@
 use super::*;
 use core::marker::PhantomData;
 mod turn_phase;
+mod park;
 use turn_phase::{OPEN, PUBLISHING, TurnPhase, VACANT};
 #[cfg(test)]
 use turn_phase::{AWAITING_RSP, COMMITTING, POISONED};
@@ -345,9 +346,7 @@ impl<'a> CpuDispatchTurn<'a> {
             // SAFETY: this is the unique Publishing producer; consumers cannot
             // touch parked until the following Awaiting-RSP release publication.
             unsafe {
-                let parked = &mut *self.cell.parked.get();
-                assert!(parked.is_none(), "CPU overwrote parked preemption custody");
-                *parked = self.preemption.take();
+                park::park(&mut *self.cell.parked.get(), &mut self.preemption);
             }
             self.cell.phase.publish_installed();
         } else {

@@ -118,6 +118,31 @@ Third-wave additions:
 - Display app-buffer waiter tests run both backends in the ring-proof lane;
   the notification edge is modeled, not MMIO or scheduler IRQ.
 
+## Continuation against `4dbf4f6b`
+
+The execution-bank transfer now runs the actual production role changes with
+an opaque model permit codec. Actual permit admission/reap, `TurnCell` payloads
+and assembly arrival remain separate boundaries. The task-table publication
+and retry-queue witnesses use production install/enqueue/pop code; they do not
+cover real intrusive queue reuse or scheduler `record_on`/`service_with`.
+
+The service allocator exercises its real lock and free list on host memory;
+Loom tracks the metadata access and both backends check two live ranges for
+overlap. Real futex, growth and realloc are not included in that witness.
+Additional witnesses cover procd SLOW queue custody, heartbeat startup rollback,
+DVM network TX publication and lease, device-buffer mapping/reclaim and pager
+grant take/cancel. Retargeted MMIO/syscall/IRQ/ACK events are model inputs, not
+runtime evidence. See the individual evidence files for bounds.
+
+The next batch exercises the preemption park-to-modeled-ACK transfer; the
+process-state wait publication with the real slab queue and lock word
+(Shuttle only for that SC pair); funding interval install, forward and
+settlement with a model loan; DVM input drain ownership; and software
+custody in initd, rootd billing, syscalld file-map, runtimed exit watches,
+netd poll reattachment, and Wayland snapshot release. None of those proves
+external broker/HAL/IPC behavior; the remaining resident IPC transition
+still needs the actual owner CAS and resident hook in the same witness.
+
 ## Findings
 
 - **`transport_lifecycle.rs` store-buffering (fixed, 2026-11-30).** `try_claim`

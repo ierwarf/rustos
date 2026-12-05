@@ -94,7 +94,11 @@ impl ChildHub {
 
     /// Ends the supervisor park after rootd-watch state is published.
     pub(super) fn note_supervisor_change(&self) {
-        self.signals.publish_exit(futex_wake);
+        self.note_supervisor_change_with(futex_wake);
+    }
+
+    fn note_supervisor_change_with(&self, wake: impl FnOnce(&AtomicU32)) {
+        self.signals.publish_exit(wake);
     }
 
     /// The supervisor's pass boundary. Returns the epoch to hand to
@@ -108,21 +112,29 @@ impl ChildHub {
 
     /// Parks until an exit was published after `epoch` or `timeout` elapses.
     pub(super) fn wait_for_exit(&self, epoch: u32, timeout: Duration) {
+        self.wait_for_exit_with(epoch, timeout, futex_park);
+    }
+
+    fn wait_for_exit_with(&self, epoch: u32, timeout: Duration, park: impl FnOnce(&AtomicU32, u32, u64)) {
         let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX - 1).min(u64::MAX - 1);
-        self.signals.wait_exit(epoch, timeout_ns, futex_park);
+        self.signals.wait_exit(epoch, timeout_ns, park);
     }
 
     /// One reaper step. `wait4` blocks in the kernel until a child changes
     /// state or none exists.
     pub(super) fn reap_once(&self, wait4: impl FnOnce() -> Wait4) -> Wait4 {
+        self.reap_once_with(wait4, futex_wake, futex_park)
+    }
+
+    fn reap_once_with(&self, wait4: impl FnOnce() -> Wait4, wake: impl FnOnce(&AtomicU32), park: impl FnOnce(&AtomicU32, u32, u64)) -> Wait4 {
         let seen_spawns = self.signals.spawn_epoch();
         let outcome = wait4();
         match outcome {
             Wait4::Exited { pid, status } => {
                 self.exits.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((pid, status));
-                self.signals.publish_exit(futex_wake);
+                self.signals.publish_exit(wake);
             }
-            Wait4::NoChildren => self.signals.wait_spawn(seen_spawns, u64::MAX, futex_park),
+            Wait4::NoChildren => self.signals.wait_spawn(seen_spawns, u64::MAX, park),
             Wait4::Interrupted | Wait4::Failed(_) => {}
         }
         outcome
@@ -240,6 +252,18 @@ mod tests {
         assert!(!reaper.is_finished(), "must park, not spin");
         hub.note_spawn();
         assert_eq!(reaper.join().unwrap(), Wait4::NoChildren);
+    }
+
+    #[test]
+    fn wait4_errors_do_not_fabricate_an_exit_or_wake() {
+        let hub = ChildHub::new();
+        let (epoch, _) = hub.begin_pass();
+        for outcome in [Wait4::Interrupted, Wait4::Failed(libc::EIO)] {
+            let expected = format!("{outcome:?}");
+            let result = hub.reap_once_with(|| outcome, |_| panic!("unexpected wake"), |_, _, _| panic!("unexpected park"));
+            assert_eq!(format!("{result:?}"), expected);
+            assert_eq!(hub.begin_pass(), (epoch, Vec::new()));
+        }
     }
 
     #[test]

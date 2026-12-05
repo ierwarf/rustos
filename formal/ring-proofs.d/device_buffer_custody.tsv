@@ -1,0 +1,12 @@
+source	device_buffer_custody	lane_device_buffer_custody	0	loom,shuttle	kernel/ps/src/user/handles/device_buffer.rs	production device-buffer capability mapping and pool custody with platform shims
+rule	device_buffer_custody	use alloc::sync::Arc;	use super::tool::sync::Arc;
+rule	device_buffer_custody	use super::teardown_gate::TeardownGate;	use super::TeardownGate;
+rule	device_buffer_custody	use driver_domain_protocol::DVM_APP_BUFFER_APERTURE_BYTES;	use super::DVM_APP_BUFFER_APERTURE_BYTES;
+rule	device_buffer_custody	kernel_mm::api::kmem_charge	super::kmem_charge
+rule	device_buffer_custody	crate::multitask::	super::multitask::
+rule	device_buffer_custody	Arc::try_new(Allocation {	Arc::new(Allocation {
+rule	device_buffer_custody	        .map_err(|_| BufferError::NoMemory)?;	        ;
+rule	device_buffer_custody	.try_reserve(1)	.try_reserve(1).map_err(|_| BufferError::NoMemory)?
+rule	device_buffer_custody	static APP_BUFFER_POOL: Mutex<BufferPool> =	#[cfg(not(test))] static APP_BUFFER_POOL: Mutex<BufferPool> =
+rule	device_buffer_custody	pub fn app_buffer_pool() -> MutexGuard<'static, BufferPool> {	#[cfg(not(test))] pub fn app_buffer_pool() -> MutexGuard<'static, BufferPool> {
+proof	device-buffer-custody-race	loom+shuttle	device_buffer_custody	device_buffer_revoke_mapping_and_reuse	production pool capability mapping admission and retirement races under modeled provider ACK and scrub

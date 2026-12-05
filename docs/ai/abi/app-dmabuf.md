@@ -161,6 +161,12 @@ probe (stale/revoked -> reject). `create` failures send `failed`;
 `create_immed` raises `invalid_format`/`out_of_bounds`/`invalid_wl_buffer`
 after consuming the new id. The imported fd is the pool of an ordinary
 `BufferData`; `wl_buffer.release` follows the `wl_shm` snapshot-complete rule.
+Cancellation of a queued snapshot can release immediately, but cancellation of
+an in-progress read defers release until the worker returns. Queue cancellation,
+worker completion, and deferred-release custody are serialized by the snapshot
+service lock. A cancelled late completion is discarded. The Loom/Shuttle
+custody witness models these software transitions and a tracked read payload;
+it does not model kernel `pread`, revoke, Wayland event delivery, or GPU fences.
 A second use of a params object is `already_used`.
 
 ## DVM exporter (C)

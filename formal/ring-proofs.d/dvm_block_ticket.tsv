@@ -1,0 +1,2 @@
+source	dvm_block_ticket	lane_dvm_block_ticket	0	loom,shuttle	kernel/io-manager/src/io/dvm_block/ticket.rs	serialized block ticket transitions
+proof	dvm-block-ticket-reuse	loom+shuttle	dvm_block_ticket	dvm_block_ticket_cancel_completion_reuse	cancel and exact completion preserve slot custody against stale tickets and transfer

@@ -32,87 +32,29 @@ use crate::multitask::irq_pool::{SlabPool, SlabQueue};
 /// diagnostics, not permission to discard a still-live waiter.
 const RETRY_WINDOW_TICKS: u64 = 4 * crate::arch::rtc::ticks_per_second();
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Token {
-    task_id: u64,
-    slot: usize,
-    serial: u64,
-    kind: u8,
-    id: u64,
-    expires_tick: u64,
-}
+mod queue;
+use queue::{Queue, Token};
 
-/// One retry token per task, backed by a lock-free chunked slab pool preallocated
-/// outside IRQ/masked paths so enqueue never allocates inside IRQ context.
+/// One token per task, preallocated outside IRQ/masked paths.
 static WAKE_RETRY_POOL: SlabPool<Token> = SlabPool::new();
 
 pub(super) fn preallocate_pool(min_free: usize) {
     SlabQueue::<Token>::preallocate_for_pool(&WAKE_RETRY_POOL, min_free);
 }
 
-struct Queue {
-    tokens: SlabQueue<Token>,
-}
-
+#[cfg(test)]
 impl Queue {
-    const fn new() -> Self {
-        Self { tokens: SlabQueue::new() }
-    }
-
-    /// One token per task, but ordering is by the *wait epoch*, not by the
-    /// time a producer finally acquired this CPU's retry queue. A producer
-    /// can capture an old epoch, lose a race to a new refused wake, and only
-    /// then enqueue its stale observation. Never replace the newer token.
-    ///
-    /// Repeated refusals of the same epoch also retain the original expiry
-    /// (including the u64::MAX "already reported" sentinel), so an active
-    /// producer cannot indefinitely postpone or repeat the prolonged-wait
-    /// diagnostic by refreshing the timer on every retry.
-    fn insert(&mut self, mut token: Token) -> bool {
-        let task_id = token.task_id;
-        if self.tokens.update_first(
-            &WAKE_RETRY_POOL,
-            |existing| existing.task_id == task_id,
-            |existing| {
-                if existing.slot == token.slot {
-                    if existing.serial > token.serial {
-                        return;
-                    }
-                    if existing.serial == token.serial {
-                        if (existing.kind, existing.id) != (token.kind, token.id) {
-                            // One wait serial has one exact typed identity. A
-                            // stale or torn observation must not replace it.
-                            return;
-                        }
-                        token.expires_tick = existing.expires_tick;
-                    }
-                }
-                *existing = token;
-            },
-        ) {
-            return true;
-        }
-        self.tokens.push_back(&WAKE_RETRY_POOL, token)
-    }
-
-    #[cfg(test)]
     fn sized() -> Self {
         preallocate_pool(64);
         Self::new()
     }
 
-    #[cfg(test)]
     fn take(&mut self) -> Self {
         let mut taken = Self::new();
-        while let Some(token) = self.pop_front() {
-            assert!(taken.insert(token));
+        while let Some(token) = self.pop_front(&WAKE_RETRY_POOL) {
+            assert!(taken.insert(&WAKE_RETRY_POOL, token));
         }
         taken
-    }
-
-    /// Removes the oldest token, preserving the order of the rest.
-    fn pop_front(&mut self) -> Option<Token> {
-        self.tokens.pop_front(&WAKE_RETRY_POOL)
     }
 }
 
@@ -220,7 +162,7 @@ unsafe fn record_on(cpu: usize, task_id: u64, expected: Option<(u8, u64)>) -> bo
         expires_tick: crate::arch::rtc::ticks().saturating_add(RETRY_WINDOW_TICKS),
     };
     // SAFETY: forwarded from the caller's masked custody of `cpu`.
-    let recorded = unsafe { with_cpu_queue(cpu, |queue| queue.insert(token)) };
+    let recorded = unsafe { with_cpu_queue(cpu, |queue| queue.insert(&WAKE_RETRY_POOL, token)) };
     if !recorded {
         crate::debug::record_milestone(
             crate::debug::LogCategory::Sched,
@@ -329,7 +271,7 @@ pub(super) fn service_with(
     let now = crate::arch::rtc::ticks();
     let mut resolved = 0;
     for _ in 0..pass {
-        let Some(token) = with_queue(scope, Queue::pop_front) else {
+        let Some(token) = with_queue(scope, |queue| queue.pop_front(&WAKE_RETRY_POOL)) else {
             break;
         };
         match retry(scope, token, eligible_cpus) {
@@ -350,7 +292,7 @@ pub(super) fn service_with(
                 with_queue(scope, |queue| {
                     if !queue.tokens.any(&WAKE_RETRY_POOL, |newer| newer.task_id == token.task_id) {
                         assert!(
-                            queue.insert(token),
+                            queue.insert(&WAKE_RETRY_POOL, token),
                             "scheduler exact wake retry silently lost token task={} slot={} epoch={}",
                             token.task_id,
                             token.slot,

@@ -361,8 +361,8 @@ impl SnapshotService {
     /// its release on the UI thread until that read has actually returned.
     pub(super) fn cancel_with_release(&self, id: JobId, release: Option<wl_buffer::WlBuffer>) -> Option<wl_buffer::WlBuffer> {
         let mut state = self.shared.lock();
-        let running = state.queue.cancel(id);
-        state.releases.cancel(id, running, release)
+        let ServiceState { queue, releases, .. } = &mut *state;
+        super::snapshot_custody::cancel(queue, releases, id, release)
     }
 
     pub(super) fn take_cancelled_releases(&self) -> Vec<wl_buffer::WlBuffer> {
@@ -429,7 +429,9 @@ fn worker(shared: Arc<Shared>, mut run: impl FnMut(SnapshotSpec) -> io::Result<S
         let result = run(spec);
         let mut state = shared.lock();
         state.running -= 1;
-        let result = match state.queue.finish(id, shared.now()) {
+        let ServiceState { queue, releases, .. } = &mut *state;
+        let (finish, release_ready) = super::snapshot_custody::finish(queue, releases, id, shared.now());
+        let result = match finish {
             Finish::Wanted => Some(result),
             Finish::Expired => Some(Err(io::ErrorKind::TimedOut.into())),
             Finish::Cancelled => None,
@@ -439,7 +441,7 @@ fn worker(shared: Arc<Shared>, mut run: impl FnMut(SnapshotSpec) -> io::Result<S
             state.done.push(Completion { id, result });
             notify = true;
         }
-        if state.releases.finished(id) {
+        if release_ready {
             notify = true;
         }
         let waker = notify.then(|| state.waker.clone()).flatten();

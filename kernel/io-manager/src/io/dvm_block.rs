@@ -75,6 +75,8 @@ static IRQ_PENDING: AtomicBool = AtomicBool::new(false);
 static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static IRQ_VECTOR: AtomicU8 = AtomicU8::new(0);
 static FIRST_COMPLETION_REPORTED: AtomicBool = AtomicBool::new(false);
+#[path = "dvm_block/ticket.rs"]
+mod ticket;
 mod waiters;
 use waiters::WaiterTable;
 
@@ -434,7 +436,7 @@ impl DvmBlockState {
                 self.revoke(DvmBlockRevokeReason::Duplicate);
                 return Err(DvmBlockError::Protocol);
             }
-            if !completion.is_valid_for(self.geometry, pending.request) {
+            if !ticket::completion_matches(self.geometry, pending.request, completion) {
                 self.revoke(DvmBlockRevokeReason::Mismatch);
                 return Err(DvmBlockError::Protocol);
             }
@@ -447,8 +449,7 @@ impl DvmBlockState {
             } else {
                 completion
             };
-            pending.completion = Some(completion);
-            let cancelled = pending.cancelled;
+            let cancelled = ticket::accept_completion(pending, completion);
             self.completion_consumer += 1;
             store_u64(
                 self.base,
@@ -496,151 +497,7 @@ impl DvmBlockState {
         }
     }
 
-    // Observe without consuming the collect right, including completions drained
-    // by a different waiter. All three ticket fields protect against slot reuse.
-    fn ticket_pending(&mut self, ticket: DvmBlockTicket) -> Result<bool, DvmBlockError> {
-        if ticket.generation != self.geometry.generation || ticket.data_slot >= DVM_BLOCK_QUEUE_DEPTH {
-            return Err(DvmBlockError::Revoked);
-        }
-        self.drain_completions()?;
-        let pending = self.pending[ticket.data_slot as usize].ok_or(DvmBlockError::Revoked)?;
-        if pending.request.request_id != ticket.request_id {
-            return Err(DvmBlockError::Revoked);
-        }
-        if pending.cancelled {
-            return Err(DvmBlockError::Cancelled);
-        }
-        Ok(pending.completion.is_none())
-    }
 
-    fn poll_ready(
-        &mut self,
-        ticket: DvmBlockTicket,
-        expected_len: usize,
-    ) -> Result<DvmBlockPoll, DvmBlockError> {
-        if ticket.generation != self.geometry.generation
-            || ticket.data_slot >= DVM_BLOCK_QUEUE_DEPTH
-        {
-            return Err(DvmBlockError::Revoked);
-        }
-        self.drain_completions()?;
-        let slot = ticket.data_slot as usize;
-        let Some(pending) = self.pending[slot] else {
-            return Err(DvmBlockError::Revoked);
-        };
-        if pending.request.request_id != ticket.request_id {
-            return Err(DvmBlockError::Revoked);
-        }
-        if pending.cancelled {
-            return Err(DvmBlockError::Cancelled);
-        }
-        let Some(completion) = pending.completion else {
-            return Ok(DvmBlockPoll::Pending);
-        };
-        match completion.status {
-            DvmBlockCompletionStatus::IoError => Err(DvmBlockError::DeviceFault),
-            DvmBlockCompletionStatus::Unsupported => Err(DvmBlockError::Unsupported),
-            DvmBlockCompletionStatus::Success => {
-                if matches!(pending.request.operation, DvmBlockOperation::Read) {
-                    let len = pending.request.data_len as usize;
-                    if expected_len != len {
-                        return Err(DvmBlockError::Invalid);
-                    }
-                    Ok(DvmBlockPoll::Completed(len))
-                } else if expected_len == 0 {
-                    Ok(DvmBlockPoll::Completed(0))
-                } else {
-                    Err(DvmBlockError::Invalid)
-                }
-            }
-        }
-    }
-
-    fn poll(
-        &mut self,
-        ticket: DvmBlockTicket,
-        out: &mut [u8],
-    ) -> Result<DvmBlockPoll, DvmBlockError> {
-        if ticket.generation != self.geometry.generation
-            || ticket.data_slot >= DVM_BLOCK_QUEUE_DEPTH
-        {
-            return Err(DvmBlockError::Revoked);
-        }
-        self.drain_completions()?;
-        let slot = ticket.data_slot as usize;
-        let Some(pending) = self.pending[slot] else {
-            return Err(DvmBlockError::Revoked);
-        };
-        if pending.request.request_id != ticket.request_id {
-            return Err(DvmBlockError::Revoked);
-        }
-        if pending.cancelled {
-            return Err(DvmBlockError::Cancelled);
-        }
-        let Some(completion) = pending.completion else {
-            return Ok(DvmBlockPoll::Pending);
-        };
-        match completion.status {
-            DvmBlockCompletionStatus::IoError => Err(DvmBlockError::DeviceFault),
-            DvmBlockCompletionStatus::Unsupported => Err(DvmBlockError::Unsupported),
-            DvmBlockCompletionStatus::Success => {
-                if matches!(pending.request.operation, DvmBlockOperation::Read) {
-                    let len = pending.request.data_len as usize;
-                    if out.len() != len {
-                        return Err(DvmBlockError::Invalid);
-                    }
-                    let source = data_slot(self, slot).ok_or(DvmBlockError::Protocol)?;
-                    // SAFETY: `source` came from data_slot() (bounded inside the aperture), len == request.data_len <= data_slot_bytes and
-                    // out.len() == len was checked. The completion for this ticket was accepted after an Acquire of the producer cursor, so the
-                    // DVM finished writing the slot, and `pending[slot]` keeps it reserved until finish; `out` is a distinct kernel buffer.
-                    unsafe { core::ptr::copy_nonoverlapping(source, out.as_mut_ptr(), len) };
-                    Ok(DvmBlockPoll::Completed(len))
-                } else if out.is_empty() {
-                    Ok(DvmBlockPoll::Completed(0))
-                } else {
-                    Err(DvmBlockError::Invalid)
-                }
-            }
-        }
-    }
-
-    fn finish(&mut self, ticket: DvmBlockTicket) -> Result<(), DvmBlockError> {
-        if ticket.generation != self.geometry.generation
-            || ticket.data_slot >= DVM_BLOCK_QUEUE_DEPTH
-        {
-            return Err(DvmBlockError::Revoked);
-        }
-        let slot = ticket.data_slot as usize;
-        let Some(pending) = self.pending[slot] else {
-            return Err(DvmBlockError::Revoked);
-        };
-        if pending.request.request_id != ticket.request_id || pending.completion.is_none() {
-            return Err(DvmBlockError::Invalid);
-        }
-        self.pending[slot] = None;
-        Ok(())
-    }
-
-    fn cancel(&mut self, ticket: DvmBlockTicket) -> Result<(), DvmBlockError> {
-        if ticket.generation != self.geometry.generation
-            || ticket.data_slot >= DVM_BLOCK_QUEUE_DEPTH
-        {
-            return Err(DvmBlockError::Revoked);
-        }
-        self.drain_completions()?;
-        let slot = ticket.data_slot as usize;
-        let Some(pending) = self.pending[slot].as_mut() else {
-            return Err(DvmBlockError::Revoked);
-        };
-        if pending.request.request_id != ticket.request_id {
-            return Err(DvmBlockError::Revoked);
-        }
-        pending.cancelled = true;
-        if pending.completion.is_some() {
-            self.pending[slot] = None;
-        }
-        Ok(())
-    }
 }
 
 fn fault_point_for_operation(operation: DvmBlockOperation) -> &'static str {
@@ -1371,4 +1228,7 @@ fn store_u64(base: *mut u8, offset: usize, value: u64, ordering: Ordering) {
 #[cfg(test)]
 #[path = "dvm_block/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "dvm_block/ticket_reuse_tests.rs"]
+mod ticket_reuse_tests;
 // RING3-MIGRATION-REFERENCE END: storage-DVM block transport substrate.

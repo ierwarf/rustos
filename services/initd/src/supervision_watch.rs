@@ -1,5 +1,5 @@
 //! Rootd publishes lease/update changes on a private latched endpoint.
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::supervision_watch_state::{receive_action, ReceiveAction, WatchState};
 use std::time::{Duration, Instant};
 use rustos_svc_runtime::{ipc, syscall};
 use rustos_user_abi::syscall::{
@@ -8,13 +8,12 @@ use rustos_user_abi::syscall::{
 };
 
 pub(super) const AUDIT_INTERVAL: Duration = Duration::from_secs(5);
-static CHANGED: AtomicBool = AtomicBool::new(true);
+static CHANGED: WatchState = WatchState::new();
 
-pub(super) fn take_change() -> bool { CHANGED.swap(false, Ordering::AcqRel) }
+pub(super) fn take_change() -> bool { CHANGED.take_change() }
 
 fn changed() {
-    CHANGED.store(true, Ordering::Release);
-    super::CHILD_HUB.note_supervisor_change();
+    CHANGED.changed(|| super::CHILD_HUB.note_supervisor_change());
 }
 
 pub(super) fn start() -> Result<(), i32> {
@@ -62,13 +61,13 @@ fn listen(endpoint: u64) -> ! {
             // private to this thread and remain live for the bounded receive.
             let result = unsafe { syscall::syscall2(SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
                 (&args as *const IpcRecvWithSenderArgs) as u64, AUDIT_INTERVAL.as_millis() as u64) };
-            if result == -i64::from(libc::EAGAIN) && start.elapsed() < AUDIT_INTERVAL {
-                changed();
-                continue;
-            }
-            if result != -i64::from(libc::EAGAIN) {
-                // timing(backoff): failed receive, not ordinary watch expiry.
-                std::thread::sleep(Duration::from_millis(retry.next_delay_ms()));
+            match receive_action(result == -i64::from(libc::EAGAIN), start.elapsed() < AUDIT_INTERVAL) {
+                ReceiveAction::Notify => { changed(); continue; }
+                ReceiveAction::ReRegister { backoff: true } => {
+                    // timing(backoff): failed receive, not ordinary watch expiry.
+                    std::thread::sleep(Duration::from_millis(retry.next_delay_ms()));
+                }
+                ReceiveAction::ReRegister { backoff: false } => {}
             }
             // EAGAIN is both a deadline and a notify in the current IPC ABI.
             // Always reconcile on re-enrollment, including the race where we

@@ -1,0 +1,5 @@
+# Kernel charge/refund is represented by an exact idempotent modeled boundary.
+source	rootd_provider_billing	lane_rootd_billing	3	loom,shuttle	services/rootd/src/provider_billing.rs	production provider billing reconciliation and refund ledger
+rule	rootd_provider_billing	//!	//
+proof	rootd-provider-charge-cancel	loom+shuttle	rootd_provider_billing	provider_billing_charge_cancel_lost_refund	charge/cancel interleaving retains ambiguous debit or refund custody until exact reconciliation
+proof	rootd-provider-exact-epoch	loom+shuttle	rootd_provider_billing	provider_billing_exact_epoch_and_refund_retry	no foreign owner or client settles refund, and lost response retries the exact original debit

@@ -1,0 +1,4 @@
+# Production interval ownership operations with one modeled funding loan.
+source	execution_interval_transfer	lane_execution_interval	0	loom,shuttle	kernel/ps/src/multitask/scheduler/execution_interval/transition.rs	actual funding interval install, forward and consume transitions
+proof	interval-forward-settle	loom+shuttle	execution_interval_transfer	execution_interval_forward_retirement_settlement	forwards original funding charge span and settles it once under a modeled counted loan and reclaimer
+proof	interval-reject-foreign	loom+shuttle	execution_interval_transfer	execution_interval_rejects_foreign_and_borrowed_transitions	foreign epoch or current effects custody cannot consume or forward the original interval

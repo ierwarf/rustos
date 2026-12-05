@@ -965,7 +965,7 @@ pub(super) fn pop_ready_tcp_accept_in_state(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use smoltcp::iface::{Config, Interface};
     use smoltcp::phy::{Loopback, Medium};
@@ -1037,7 +1037,7 @@ mod tests {
         established_with_capacity(4096)
     }
 
-    fn established_with_capacity(capacity: usize) -> (Interface, Loopback, SocketSet<'static>, i64, SocketHandle, SocketHandle) {
+    pub(crate) fn established_with_capacity(capacity: usize) -> (Interface, Loopback, SocketSet<'static>, i64, SocketHandle, SocketHandle) {
         let mut device = Loopback::new(Medium::Ethernet);
         let mut iface = Interface::new(
             Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress([2, 0, 0, 0, 0, 1]))),
@@ -1071,7 +1071,7 @@ mod tests {
         (iface, device, sockets, clock, client, server)
     }
 
-    fn state_with_tcp(iface: Interface, sockets: SocketSet<'static>, handle: SocketHandle) -> NetState {
+    pub(crate) fn state_with_tcp(iface: Interface, sockets: SocketSet<'static>, handle: SocketHandle) -> NetState {
         let mut state = NetState::new();
         state.inet = Some(InetStack {
             iface,

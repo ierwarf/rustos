@@ -11,9 +11,11 @@
 //!   at a time. A frame moves central <-> cache only with both locks held.
 //!   `free = central + sum(slot counts)` is what the watermark and the memory
 //!   pressure reads use.
-//! - **Failure:** Exhaustion is reported only after every cache was drained;
-//!   a duplicate release is `AlreadyFree` whether the frame is cached, free,
-//!   or racing through another CPU's slot.
+//! - **Failure:** Exhaustion is reported only after every cache was drained.
+//!   Duplicate releases are rejected while the same allocation remains free or
+//!   cached, subject to races with reuse. A raw physical address has no
+//!   generation: after reuse, a stale release cannot be distinguished from a
+//!   release by the new owner. Callers must transfer ownership exactly once.
 //! - **Forbidden:** No nested slot locks, no callback or logging beyond the
 //!   fault-injection warning under the locks, no frame outside the bitmaps.
 //! - **Evidence:** `physical-frame-lifecycle`.
@@ -700,6 +702,49 @@ mod tests {
             Err(FreeFrameError::OutsideAllocatorRange)
         );
         assert_fully_free(pool, 128);
+    }
+
+    #[test]
+    fn concurrent_valid_cache_and_bulk_releases_preserve_ownership() {
+        const FRAMES: usize = 64;
+        let pool = test_pool(FRAMES, 4, 8, 0);
+        let mut held = [PhysAddr::new(0); 16];
+        assert_eq!(pool.alloc_frames(0, &mut held, false, || false), held.len());
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for &frame in &held[..8] {
+                    free_one(pool, 1, frame).unwrap();
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 8];
+                assert_eq!(pool.release_frames(2, &held[8..], &mut failures), 0);
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..16 {
+                    pool.drain_all();
+                }
+            });
+        });
+        assert_eq!(pool.free_total(), FRAMES);
+        assert!(pool.stats().refills > 0);
+        assert!(pool.stats().drains > 0);
+        let mut all = alloc::vec::Vec::new();
+        while let Some(frame) = alloc_one(pool, 3, false) {
+            all.push(frame);
+        }
+        assert_eq!(all.len(), FRAMES);
+        let mut unique: alloc::vec::Vec<_> = all.iter().map(|frame| frame.as_u64()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), FRAMES, "frame handed out twice");
+        let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 1];
+        assert_eq!(pool.release_frames(3, &all, &mut failures), 0);
+        assert_fully_free(pool, FRAMES);
     }
 
     #[test]

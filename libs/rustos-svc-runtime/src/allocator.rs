@@ -348,6 +348,15 @@ impl ReclaimingAllocator {
         });
     }
 
+    // Keep the state access scoped to the allocator lock, including all free-list
+    // metadata touched through pointers into the mapped regions.
+    unsafe fn with_locked_state<R>(&self, f: impl FnOnce(&mut AllocatorState) -> R) -> R {
+        let state = self.lock();
+        let result = f(&mut *state);
+        self.unlock();
+        result
+    }
+
     unsafe fn initialize(&self, base: usize, len: usize) -> bool {
         if base == 0
             || len == 0
@@ -362,9 +371,7 @@ impl ReclaimingAllocator {
             return false;
         }
 
-        let state = &mut *self.lock();
-        let installed = state.add_region(base, len);
-        self.unlock();
+        let installed = self.with_locked_state(|state| state.add_region(base, len));
         if !installed {
             // ORDERING: Release rollback of the latch after `add_region` rejected the
             // region, so a later `initialize` that wins the CAS observes the reset; no
@@ -375,10 +382,7 @@ impl ReclaimingAllocator {
     }
 
     unsafe fn try_allocate(&self, layout: Layout) -> *mut u8 {
-        let state = &mut *self.lock();
-        let allocation = state.allocate(layout);
-        self.unlock();
-        allocation
+        self.with_locked_state(|state| state.allocate(layout))
     }
 
     unsafe fn allocate_with_growth<F>(&self, layout: Layout, grow: F) -> *mut u8
@@ -398,14 +402,13 @@ impl ReclaimingAllocator {
             return ptr::null_mut();
         };
 
-        let state = &mut *self.lock();
-        let allocation = if state.add_region(base, chunk) {
-            state.allocate(layout)
-        } else {
-            ptr::null_mut()
-        };
-        self.unlock();
-        allocation
+        self.with_locked_state(|state| {
+            if state.add_region(base, chunk) {
+                state.allocate(layout)
+            } else {
+                ptr::null_mut()
+            }
+        })
     }
 
     // The growth callback has the same ownership contract as allocate_with_growth.
@@ -420,9 +423,7 @@ impl ReclaimingAllocator {
     where
         F: FnOnce(usize) -> Option<usize>,
     {
-        let state = &mut *self.lock();
-        let resized = state.resize_in_place(allocation, new_size);
-        self.unlock();
+        let resized = self.with_locked_state(|state| state.resize_in_place(allocation, new_size));
         if resized {
             return allocation;
         }
@@ -453,9 +454,9 @@ unsafe impl GlobalAlloc for ReclaimingAllocator {
         if allocation.is_null() {
             return;
         }
-        let state = &mut *self.lock();
-        let _ = state.deallocate(allocation);
-        self.unlock();
+        self.with_locked_state(|state| {
+            let _ = state.deallocate(allocation);
+        });
     }
 
     unsafe fn realloc(&self, allocation: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {

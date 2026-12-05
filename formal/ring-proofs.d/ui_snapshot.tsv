@@ -4,8 +4,9 @@ rule	ui_snapshot_queue	pub(super)	pub
 rule	ui_snapshot_queue	use super::snapshot::SNAPSHOT_JOB_BUDGET;	const SNAPSHOT_JOB_BUDGET: Duration = Duration::from_secs(12);
 source	ui_snapshot_releases	lane_ui	3	loom,shuttle	services/uiserver/src/wayland/snapshot_releases.rs	Deferred wl_buffer release after worker return
 rule	ui_snapshot_releases	pub(super)	pub
-mirror	ui_snapshot_queue	services/uiserver/src/wayland/snapshot.rs	let running = state.queue.cancel(id);
-mirror	ui_snapshot_queue	services/uiserver/src/wayland/snapshot.rs	if state.releases.finished(id) {
+mirror	ui_snapshot_queue	services/uiserver/src/wayland/snapshot.rs	super::snapshot_custody::cancel(queue, releases, id, release)
+mirror	ui_snapshot_queue	services/uiserver/src/wayland/snapshot.rs	super::snapshot_custody::finish(queue, releases, id, shared.now())
 mirror	ui_snapshot_queue	services/uiserver/src/wayland/commit.rs	self.snapshots.cancel_with_release(flight.job, flight.release)
-proof	ui-snapshot-cancel	loom+shuttle	ui_snapshot_queue	ui_snapshot_cancel_waits_for_running_read	Actual queue cancellation and finish serialized under service lock; running payload access completes before release in bounded race
+proof	ui-snapshot-cancel	loom+shuttle	ui_snapshot_queue	ui_snapshot_cancel_waits_for_running_read	Production cancellation and worker return serialized under service lock; tracked payload access completes before release
+proof	uiserver-buffer-custody-audit	loom+shuttle	uiserver_buffer_custody_audit	ui_snapshot_cancelled_late_completion_releases_once	Cancelled running read returns late without publishing its result or duplicating release
 proof	ui-snapshot-release-immediate	loom+shuttle	ui_snapshot_releases	ui_snapshot_release_is_returned_once_on_finish_or_cancel	An unrelated finish cannot consume an immediately returned release

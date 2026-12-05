@@ -18,6 +18,8 @@
 // launch-created aperture, arms one MSI-X wake vector, and drains bounded
 // records only for inputd's capability-gated broker. inputd retains all input
 // policy, translation, modifier state, and client-read ownership.
+mod mapping;
+
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
@@ -191,7 +193,7 @@ impl Drop for DrainGuard {
     fn drop(&mut self) {
         // ORDERING: Release publishes every cursor/reset mutation before a
         // later broker caller may become the sole drain owner.
-        DRAIN_IN_PROGRESS.store(false, Ordering::Release);
+        mapping::release_drain(&DRAIN_IN_PROGRESS);
         finish_pending_lifecycle();
     }
 }
@@ -220,13 +222,7 @@ impl Drop for LifecycleFinishGuard {
     }
 }
 
-fn try_claim_drain(owner: &AtomicBool) -> bool {
-    // ORDERING: AcqRel is the single-consumer admission edge; Acquire on
-    // failure observes that another caller retains cursor/reset custody.
-    owner
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-}
+use mapping::try_claim_drain;
 
 struct MappedInputRing {
     device: crate::arch::pci::PciDevice,
@@ -277,25 +273,11 @@ impl Drop for TransportMappingClaim<'_> {
 }
 
 fn claim_installed_mapping() -> Option<TransportMappingClaim<'static>> {
-    // ORDERING: Acquire pairs with the Release store of INSTALLED at the end of try_install_serialized (after
-    // SHARED_ADDR, GENERATION, CONSUMER and the lifecycle commit); GENERATION below pairs with its own Release store.
-    if !INSTALLED.load(Ordering::Acquire) {
-        return None;
-    }
-    // ORDERING: Acquire pairs with the Release store of GENERATION at install; the lifecycle claim is attempted for exactly this generation.
-    let generation = GENERATION.load(Ordering::Acquire);
-    let lifecycle = INPUT_LIFECYCLE.try_claim(generation)?;
-    // ORDERING: Acquire loads of the mapping address and the post-claim recheck of INSTALLED/GENERATION pair with the
-    // install and revoke Release stores; the lifecycle claim then pins the mapping against unmap.
-    let mapped = SHARED_ADDR.load(Ordering::Acquire) as *mut u8;
-    if mapped.is_null()
-        || !INSTALLED.load(Ordering::Acquire)
-        // ORDERING: Acquire recheck: a generation change after the claim means a drain/reinstall raced, so the claim is dropped.
-        || GENERATION.load(Ordering::Acquire) != generation
-        || !lifecycle.validate_current()
-    {
-        return None;
-    }
+    // The claim pins the published mapping until the wrapper's Drop runs.
+    let (lifecycle, generation, mapped) = mapping::claim_mapping(
+        &INSTALLED, &GENERATION, &SHARED_ADDR, &INPUT_LIFECYCLE,
+    )?;
+    let mapped = mapped as *mut u8;
     Some(TransportMappingClaim {
         lifecycle: Some(lifecycle),
         generation,

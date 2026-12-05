@@ -239,7 +239,11 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
 
     let args @ [rdi, rsi, rdx, r10, r8, r9] = int_args::canonical_linux_args(frame);
     let result = match syscall_nr {
-        linux_abi::SYS_READ => syscall_linux_vfs_read(rdi, rsi, rdx),
+        linux_abi::SYS_READ => {
+            let result = syscall_linux_vfs_read(rdi, rsi, rdx);
+            note_short_read_failure(rdi, rdx, result);
+            result
+        }
         linux_abi::SYS_WRITE => syscall_linux_vfs_write(rdi, rsi, rdx),
         linux_abi::SYS_UNLINK => {
             syscall_linux_vfs_unlinkat(linux_abi::AT_FDCWD as u64, rdi, 0)

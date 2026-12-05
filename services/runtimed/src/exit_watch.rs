@@ -32,39 +32,9 @@ use rustos_user_abi::syscall::{
     RustosProcExitWatchArgs, SYS_RUSTOS_PROC_EXIT_WATCH, proc_exit_watch_shape_valid,
 };
 
-/// Pid -> exact process generation of every child with an outstanding watch.
-#[derive(Default)]
-struct Ledger {
-    watched: BTreeMap<i32, u32>,
-}
-
-impl Ledger {
-    fn enroll(&mut self, pid: i32, generation: u32) -> bool {
-        use std::collections::btree_map::Entry;
-        match self.watched.entry(pid) {
-            Entry::Vacant(slot) => { slot.insert(generation); true }
-            Entry::Occupied(_) => false,
-        }
-    }
-
-    fn cancel(&mut self, pid: i32) -> bool {
-        self.watched.remove(&pid).is_some()
-    }
-
-    /// Applies kernel records; returns `(pid, wait status)` for each exact
-    /// match. Anything else is dropped.
-    fn settle(&mut self, records: &[RustosProcExitRecord]) -> Vec<(i32, i32)> {
-        let mut exited = Vec::new();
-        for record in records {
-            let Ok(pid) = i32::try_from(record.pid) else { continue };
-            if self.watched.get(&pid) == Some(&record.generation) {
-                self.watched.remove(&pid);
-                exited.push((pid, record.status));
-            }
-        }
-        exited
-    }
-}
+#[path = "exit_watch_ledger.rs"]
+mod exit_watch_ledger;
+use exit_watch_ledger::Ledger;
 
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { watched: BTreeMap::new() });
 /// Mirrors `LEDGER.watched.len()` so the loop can skip the syscall when no
@@ -117,10 +87,11 @@ pub(crate) fn enroll(pid: i32) -> Result<(), i32> {
         ..RustosProcExitWatchArgs::default()
     };
     let mut ledger = ledger();
-    if ledger.watched.contains_key(&pid) { return Err(libc::EEXIST); }
-    let generation = watch_call(&args)?;
-    let generation = u32::try_from(generation).map_err(|_| libc::EINVAL)?;
-    ledger.enroll(pid, generation);
+    let enrolled = ledger.enroll_with(pid, || {
+        let generation = watch_call(&args)?;
+        u32::try_from(generation).map_err(|_| libc::EINVAL)
+    })?;
+    if !enrolled { return Err(libc::EEXIST); }
     publish_outstanding(&ledger);
     Ok(())
 }
@@ -131,17 +102,16 @@ pub(crate) fn enroll(pid: i32) -> Result<(), i32> {
 pub(crate) fn cancel(pid: i32) {
     let Ok(target_pid) = u64::try_from(pid) else { return };
     let mut ledger = ledger();
-    if !ledger.cancel(pid) {
-        return;
-    }
+    ledger.cancel_with(pid, || {
+        let args = RustosProcExitWatchArgs {
+            abi_version: PROC_EXIT_WATCH_ABI_VERSION,
+            op: PROC_EXIT_WATCH_OP_CANCEL,
+            target_pid,
+            ..RustosProcExitWatchArgs::default()
+        };
+        let _ = watch_call(&args);
+    });
     publish_outstanding(&ledger);
-    let args = RustosProcExitWatchArgs {
-        abi_version: PROC_EXIT_WATCH_ABI_VERSION,
-        op: PROC_EXIT_WATCH_OP_CANCEL,
-        target_pid,
-        ..RustosProcExitWatchArgs::default()
-    };
-    let _ = watch_call(&args);
 }
 
 /// Every terminal record the kernel has published for this broker's children,
@@ -181,8 +151,32 @@ pub(crate) fn take() -> Vec<(i32, i32)> {
 mod tests {
     use super::*;
 
+    trait LedgerTestExt {
+        fn enroll(&mut self, pid: i32, generation: u32) -> bool;
+        fn cancel(&mut self, pid: i32) -> bool;
+    }
+    impl LedgerTestExt for Ledger {
+        fn enroll(&mut self, pid: i32, generation: u32) -> bool {
+            self.enroll_with(pid, || Ok::<_, ()>(generation)).unwrap()
+        }
+        fn cancel(&mut self, pid: i32) -> bool { self.cancel_with(pid, || {}) }
+    }
+
     fn record(pid: u64, generation: u32, status: i32) -> RustosProcExitRecord {
         RustosProcExitRecord { pid, generation, status }
+    }
+
+    #[test]
+    fn enrollment_failure_and_duplicate_do_not_transfer_custody() {
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.enroll_with(41, || Err::<u32, _>(libc::EIO)), Err(libc::EIO));
+        assert!(ledger.watched.is_empty());
+        assert_eq!(ledger.enroll_with(41, || Ok::<_, i32>(7)), Ok(true));
+        assert_eq!(ledger.enroll_with(41, || -> Result<u32, i32> {
+            panic!("duplicate must not reach the kernel boundary")
+        }), Ok(false));
+        assert_eq!(ledger.watched.get(&41), Some(&7));
+        assert!(!ledger.cancel_with(42, || panic!("unknown pid must not be cancelled")));
     }
 
     #[test]

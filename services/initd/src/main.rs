@@ -60,6 +60,7 @@ mod activation;
 mod lease_reconciliation;
 mod update_supervisor;
 mod supervision_watch;
+mod supervision_watch_state;
 mod scheduling_context;
 
 use scheduling_context::request_scheduling_context_authority;

@@ -178,8 +178,8 @@ fn a_late_old_epoch_refusal_cannot_displace_a_new_wake_retry() {
         expires_tick: 4_000,
     };
     let newer = Token { serial: 19, id: TOKEN + 1, expires_tick: 5_000, ..original };
-    assert!(queue.insert(newer));
-    assert!(queue.insert(original), "a stale duplicate is absorbed, not enqueued");
+    assert!(queue.insert(&WAKE_RETRY_POOL, newer));
+    assert!(queue.insert(&WAKE_RETRY_POOL, original), "a stale duplicate is absorbed, not enqueued");
     assert_eq!(queue.tokens.len(), 1);
     assert_eq!(queue.tokens.front(&WAKE_RETRY_POOL), Some(newer), "the later wait keeps its sole wake token");
 }
@@ -195,8 +195,8 @@ fn repeated_same_epoch_refusals_do_not_refresh_the_diagnostic_deadline() {
         id: TOKEN,
         expires_tick: 4_000,
     };
-    assert!(queue.insert(original));
-    assert!(queue.insert(Token { expires_tick: 8_000, ..original }));
+    assert!(queue.insert(&WAKE_RETRY_POOL, original));
+    assert!(queue.insert(&WAKE_RETRY_POOL, Token { expires_tick: 8_000, ..original }));
     assert_eq!(queue.tokens.front(&WAKE_RETRY_POOL), Some(original));
     let (prolonged, once) = retain_prolonged_retry(original, 4_000);
     assert!(once);
@@ -204,12 +204,12 @@ fn repeated_same_epoch_refusals_do_not_refresh_the_diagnostic_deadline() {
     // reinserts a prolonged token into the now-empty queue.
     let drained = queue.take();
     assert_eq!(drained.tokens.front(&WAKE_RETRY_POOL), Some(original));
-    assert!(queue.insert(prolonged));
-    assert!(queue.insert(Token { expires_tick: 12_000, ..original }));
+    assert!(queue.insert(&WAKE_RETRY_POOL, prolonged));
+    assert!(queue.insert(&WAKE_RETRY_POOL, Token { expires_tick: 12_000, ..original }));
     assert_eq!(queue.tokens.front(&WAKE_RETRY_POOL), Some(prolonged));
     assert!(!retain_prolonged_retry(queue.tokens.front(&WAKE_RETRY_POOL).unwrap(), 20_000).1);
     let newer = Token { serial: 18, expires_tick: 22_000, ..original };
-    assert!(queue.insert(newer));
+    assert!(queue.insert(&WAKE_RETRY_POOL, newer));
     assert_eq!(queue.tokens.front(&WAKE_RETRY_POOL), Some(newer), "new waits get their own report window");
 }
 
@@ -224,7 +224,7 @@ fn retry_drops_a_token_whose_slot_names_another_task() {
             panic!("armed wait not observable");
         };
         let stale = Token { task_id: ID + 1, slot, serial, kind, id, expires_tick: u64::MAX };
-        assert!(with_queue(&scope, |queue| queue.insert(stale)));
+        assert!(with_queue(&scope, |queue| queue.insert(&WAKE_RETRY_POOL, stale)));
         assert_eq!(service(&scope), 1);
         // The real task's wait is untouched.
         assert!(runqueue::wait::armed(slot));

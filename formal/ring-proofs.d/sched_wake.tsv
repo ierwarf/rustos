@@ -1,1 +1,2 @@
 proof	sched-wake-slot-payload-reuse	loom+shuttle	lfa_task_slot_protocol	task_slot_reuse_orders_payload_accesses	Two owners reuse one production freelist slot; Loom tracks payload reference lifetimes, Shuttle checks final payload and freelist contents
+proof	sched-wake-task-chunk-ensure	loom+shuttle	lfa_task_slot_protocol	task_chunk_and_slot_ensure_race	Production allocation and publication helper at both directory levels, with tracked Loom payload and losing-candidate destruction

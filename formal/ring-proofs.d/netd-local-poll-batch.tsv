@@ -1,0 +1,6 @@
+# netd local poll detached batch custody
+source	netd_local_poll_batch	lane_p3	3	loom,shuttle	services/netd/src/local_poll_batch.rs	Detached poll batch evaluation and FIFO reattachment
+mirror	netd_local_poll_batch	services/netd/src/local_poll.rs	local_poll_batch::service_batch(&mut pending, |waiter| {
+mirror	netd_local_poll_batch	services/netd/src/local_poll.rs	local_poll_batch::reattach_batch(&mut waiters, pending);
+proof	netd-local-poll-detach-rerun	loom+shuttle	netd_local_poll_batch	local_poll_detach_races_publication_without_losing_reply	A serialized rerun completes a detached waiter after readiness publication exactly once
+proof	netd-local-poll-batch-fifo	loom+shuttle	netd_local_poll_batch	local_poll_batch_keeps_new_arrivals_and_live_waiters	One visit per detached waiter and FIFO reattachment behind new arrivals

@@ -17,6 +17,7 @@ overflow-checks = true
 [dependencies]
 rustos-user-abi = { path = "../../libs/rustos-user-abi" }
 spin = "0.10.0"
+libc = "0.2"
 # `kernel_mm::api::kmem_charge` as endpoint_priority.rs names it.
 kernel_mm = { path = "stubs/kernel_mm", package = "ring-proof-kernel-mm-stub" }
 
@@ -24,8 +25,10 @@ kernel_mm = { path = "stubs/kernel_mm", package = "ring-proof-kernel-mm-stub" }
 rustos-kani-stubs = { path = "../../libs/rustos-kani-stubs" }
 
 [dev-dependencies]
+driver-domain-protocol = { path = "../../libs/driver-domain-protocol" }
 loom = "=0.7.2"
 shuttle = "=0.9.1"
+rustos-component-model = { path = "../../libs/rustos-component-model" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

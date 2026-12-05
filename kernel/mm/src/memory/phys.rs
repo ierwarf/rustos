@@ -18,7 +18,10 @@
 //!   Speculative anonymous folio/huge-page probes never drain caches; they
 //!   bound bitmap work and fall back to the ordinary allocator on failure.
 //! - **Failure:** Exhaustion is explicit; invalid, double, partial, and
-//!   reserved-range frees are rejected before mutation.
+//!   reserved-range frees are rejected before mutation where the current
+//!   allocation state identifies them. Physical addresses carry no generation,
+//!   so callers must not release a stale address after ownership is transferred
+//!   or reused.
 //! - **Forbidden:** No fixed 4 KiB policy outside architecture page size, silent
 //!   wrap, or best-effort double free.
 //! - **Evidence:** `physical-frame-lifecycle`.
@@ -139,6 +142,7 @@ use frame_descriptor_ledger::{CowMappingRecord, FRAME_DESCRIPTORS, FrameDescript
 mod frame_batch_profile;
 mod frame_cache;
 mod free_word_index;
+mod refill_transition;
 use frame_cache::{FRAME_CACHE_SLOTS, PHYS_POOL, frame_cache_params};
 use free_word_index::FreeRunIndex;
 
@@ -1094,13 +1098,8 @@ impl PhysAllocatorState {
             while filled < out.len() && available != 0 {
                 let bit = available.trailing_zeros() as usize;
                 available &= available - 1;
-                let frame = word_index * BITS_PER_WORD + bit;
-                self.geo.cached.test_and_set(frame);
-                let before = used;
-                used |= 1_u64 << bit;
-                self.store_used_word(word_index, before, used);
-                self.free_frames -= 1;
-                self.next_hint = frame + 1;
+                let (frame, after) = refill_transition::refill_frame(self, word_index, used, bit);
+                used = after;
                 out[filled] = frame;
                 filled += 1;
             }
@@ -1128,6 +1127,20 @@ impl PhysAllocatorState {
             }
         }
         failed
+    }
+}
+
+impl refill_transition::RefillBackend for PhysAllocatorState {
+    fn mark_cached(&mut self, frame: usize) {
+        self.geo.cached.test_and_set(frame);
+    }
+
+    fn mark_used(&mut self, word: usize, before: u64, after: u64) {
+        self.store_used_word(word, before, after);
+    }
+
+    fn accounting(&mut self) -> (&mut usize, &mut usize) {
+        (&mut self.free_frames, &mut self.next_hint)
     }
 }
 

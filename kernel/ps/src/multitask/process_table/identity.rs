@@ -282,18 +282,46 @@ pub(in crate::multitask) fn published_process_job(handle: ProcessHandle) -> Opti
 pub(in crate::multitask) fn published_live_process_identity(
     handle: ProcessHandle,
 ) -> Option<ProcessIdentity> {
-    // ORDERING: Acquire observes the committed process/MM incarnation before
-    // reading its PID label; a second identity read rejects replacement.
-    let before = PROCESS_IDENTITY
-        .get(handle.index())?
-        .load(Ordering::Acquire);
-    if before == 0 || before >> 32 != u64::from(handle.generation()) {
-        return None;
+    // A republish between the two identity reads is a seqlock miss, not an
+    // answer: reread so a live process is not reported absent for the length of
+    // one publication. A changed generation or a revoked word still ends the loop.
+    const SEQLOCK_READS: usize = 8;
+    for _ in 0..SEQLOCK_READS {
+        // ORDERING: Acquire observes the committed process/MM incarnation before
+        // reading its PID label; a second identity read rejects replacement.
+        let before = PROCESS_IDENTITY
+            .get(handle.index())?
+            .load(Ordering::Acquire);
+        if before == 0 || before >> 32 != u64::from(handle.generation()) {
+            return None;
+        }
+        let process_id = PROCESS_ID[handle.index()].load(Ordering::Relaxed);
+        // ORDERING: Acquire revalidates the exact identity after the PID read.
+        let after = PROCESS_IDENTITY[handle.index()].load(Ordering::Acquire);
+        if before == after {
+            return Some(decode_identity(before, process_id));
+        }
+        core::hint::spin_loop();
     }
-    let process_id = PROCESS_ID[handle.index()].load(Ordering::Relaxed);
-    // ORDERING: Acquire revalidates the exact identity after the PID read.
-    let after = PROCESS_IDENTITY[handle.index()].load(Ordering::Acquire);
-    (before == after).then(|| decode_identity(before, process_id))
+    None
+}
+
+/// `published_live_process_identity` for a handle the caller already observed
+/// live and keeps pinned (the current task's own process): a revoke window of
+/// a concurrent republish is waited out for a bounded number of reads instead
+/// of being reported as an absent process. Never takes a lock, so it is safe
+/// under the state lock; a process that really is gone still answers `None`.
+pub(in crate::multitask) fn published_pinned_process_identity(
+    handle: ProcessHandle,
+) -> Option<ProcessIdentity> {
+    const REVOKE_WINDOW_READS: usize = 4096;
+    for _ in 0..REVOKE_WINDOW_READS {
+        if let Some(identity) = published_live_process_identity(handle) {
+            return Some(identity);
+        }
+        core::hint::spin_loop();
+    }
+    None
 }
 
 /// Reads a committed MM-owner identity (live or exited while `vfork` borrowers
@@ -753,7 +781,7 @@ pub(in crate::multitask) fn with_own_visible_state<R>(
     f: impl FnOnce(&UserProcessState) -> R,
 ) -> Option<R> {
     let _allocation = super::pin_owner::pin(handle)?;
-    let identity = published_live_process_identity(handle)?;
+    let identity = published_pinned_process_identity(handle)?;
     let state = published_process_state(handle)?;
     // SAFETY: _allocation pins the exact state-lock box until after the guard
     // and callback are dropped; the lock protects the state payload.
@@ -777,7 +805,7 @@ pub(in crate::multitask) fn with_own_exact_visible_state<R>(
     // SAFETY: _allocation retains the state-lock box; the lock guards access
     // and exact publication revalidation gates this callback's MM generation.
     let mut bundle = unsafe { state.as_ref() }.lock();
-    if published_live_process_identity(handle) != Some(expected) {
+    if published_pinned_process_identity(handle) != Some(expected) {
         return None;
     }
     bundle.with_state_for_pid(expected.process_id(), |state| f(state))
@@ -809,6 +837,16 @@ pub(in crate::multitask) fn publication_divergence_count() -> u64 {
             published_live_process_identity(handle) != expected
         })
         .count() as u64
+}
+
+#[cfg(test)]
+pub(super) fn identity_word_for_test(index: usize) -> u64 {
+    PROCESS_IDENTITY[index].load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(super) fn set_identity_word_for_test(index: usize, word: u64) {
+    PROCESS_IDENTITY[index].store(word, Ordering::Release);
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 //! Boundary: no kernel types; the caller supplies each node's link word and the
 //! boxed candidate.
 
+use alloc::boxed::Box;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -82,6 +83,29 @@ impl SlotFreelist {
             {
                 return;
             }
+        }
+    }
+}
+
+/// Ensures an allocation is published, freeing a candidate that loses the race.
+/// The returned pointer remains valid only as long as the caller retains the winner.
+pub(super) fn ensure_published<T>(
+    cell: &AtomicPtr<T>,
+    bound: &AtomicUsize,
+    index: usize,
+    allocate: impl FnOnce() -> Option<Box<T>>,
+) -> Option<(*mut T, bool)> {
+    let existing = cell.load(Ordering::Acquire);
+    if !existing.is_null() {
+        return Some((existing, false));
+    }
+    let candidate = Box::into_raw(allocate()?);
+    match publish_once(cell, bound, index, candidate) {
+        Ok(published) => Some((published, true)),
+        Err(winner) => {
+            // SAFETY: the candidate was never published and has no readers.
+            drop(unsafe { Box::from_raw(candidate) });
+            Some((winner, false))
         }
     }
 }

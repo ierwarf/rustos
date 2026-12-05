@@ -8,6 +8,21 @@ use super::{
 };
 
 #[test]
+fn preinstall_control_drain_preserves_pending_interrupts() {
+    use core::sync::atomic::Ordering;
+
+    let _serial = TRANSPORT_TEST_LOCK.lock().unwrap();
+    assert!(!super::INSTALLED.load(Ordering::Acquire));
+    let old_offline = super::GUI_DVM_OFFLINE_IRQ_PENDING.swap(true, Ordering::AcqRel);
+    let old_control = super::GUI_DVM_CONTROL_IRQ_PENDING.swap(true, Ordering::AcqRel);
+    super::drain_dvm_control();
+    let offline = super::GUI_DVM_OFFLINE_IRQ_PENDING.swap(old_offline, Ordering::AcqRel);
+    let control = super::GUI_DVM_CONTROL_IRQ_PENDING.swap(old_control, Ordering::AcqRel);
+    assert!(offline, "preinstall drain consumed an offline IRQ");
+    assert!(control, "preinstall drain consumed a control IRQ");
+}
+
+#[test]
 fn gpu_redoorbell_uses_elapsed_time_not_query_count() {
     assert!(!gpu_redoorbell_due(109, 100, 10));
     assert!(gpu_redoorbell_due(110, 100, 10));

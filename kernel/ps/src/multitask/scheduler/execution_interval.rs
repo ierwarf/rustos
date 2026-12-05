@@ -15,63 +15,13 @@ use nucleus_core::util::lockdep::LockClass;
 #[cfg(test)]
 use crate::multitask::irq_leaf::IrqLeaf;
 
-pub(super) struct ExecutionInterval {
-    slot: usize,
-    task_id: u64,
-    running_generation: u64,
-    start_ticks: u64,
-    start_local_ns: u64,
-    /// Where the funder's charge span begins. It equals the start above except
-    /// across IPC lane hops, which forward one funding along a donation chain
-    /// and let the whole span be charged once when the chain ends.
-    charge_from_ticks: u64,
-    charge_from_local_ns: u64,
-    funding: Option<FundingPin>,
-}
+mod transition;
+use transition::{ExecutionInterval as GenericInterval, IntervalCell as GenericCell};
+pub(super) type ExecutionInterval = GenericInterval<FundingPin>;
+type IntervalCell = GenericCell<FundingPin>;
+pub(super) type ConsumedInterval = transition::ConsumedInterval<FundingPin>;
 
 impl ExecutionInterval {
-    pub(super) fn elapsed_ns(
-        &self,
-        now_ticks: u64,
-        now_local_ns: Option<u64>,
-        ticks_to_ns: impl FnOnce(u64, u64) -> u64,
-    ) -> u64 {
-        now_local_ns
-            .filter(|now| self.start_local_ns != 0 && *now >= self.start_local_ns)
-            .map(|now| now - self.start_local_ns)
-            .unwrap_or_else(|| {
-                if now_ticks > self.start_ticks {
-                    ticks_to_ns(self.start_ticks, now_ticks)
-                } else {
-                    0
-                }
-            })
-    }
-
-    /// The funding this interval holds, for a lane switch that hands it on.
-    pub(super) fn take_funding(&mut self) -> Option<FundingPin> {
-        self.funding.take()
-    }
-
-    /// Elapsed time of the funder's whole charge span (see `charge_from_*`).
-    pub(super) fn charge_elapsed_ns(
-        &self,
-        now_ticks: u64,
-        now_local_ns: Option<u64>,
-        ticks_to_ns: impl FnOnce(u64, u64) -> u64,
-    ) -> u64 {
-        now_local_ns
-            .filter(|now| self.charge_from_local_ns != 0 && *now >= self.charge_from_local_ns)
-            .map(|now| now - self.charge_from_local_ns)
-            .unwrap_or_else(|| {
-                if now_ticks > self.charge_from_ticks {
-                    ticks_to_ns(self.charge_from_ticks, now_ticks)
-                } else {
-                    0
-                }
-            })
-    }
-
     pub(super) fn charge(
         self,
         now_ns: u64,
@@ -84,18 +34,6 @@ impl ExecutionInterval {
         self.funding
             .map(|funding| funding.charge(now_ns, elapsed_ns))
     }
-}
-
-struct IntervalCell {
-    active: Option<ExecutionInterval>,
-    settled: Option<(usize, u64)>,
-    current_borrowed: bool,
-}
-
-pub(super) enum ConsumedInterval {
-    Active(ExecutionInterval),
-    AlreadySettled,
-    Absent,
 }
 
 #[cfg(test)]
@@ -303,22 +241,10 @@ pub(super) fn forward(
     let now_ticks = clock.ticks;
     let now_local_ns = clock.local_nanos;
     let hop = with_interval(cpu, |cell| {
-        let interval = cell.active.as_mut().expect("forwarded interval vanished");
-        assert_eq!((interval.slot, interval.task_id), from, "lane forwarded a foreign interval");
-        let hop = interval.elapsed_ns(now_ticks, now_local_ns, |start, end| {
+        cell.forward(from, to, now_ticks, now_local_ns, |start, end| {
             end.saturating_sub(start).saturating_mul(1_000_000_000)
                 .saturating_div(crate::arch::rtc::ticks_per_second().max(1))
-        });
-        interval.slot = to.0;
-        interval.task_id = to.1;
-        interval.running_generation = to.2;
-        interval.start_ticks = now_ticks;
-        interval.start_local_ns = now_local_ns.unwrap_or(0);
-        if let Some(pin) = interval.funding.take() {
-            interval.funding = Some(pin.relabeled(reply));
-        }
-        cell.settled = None;
-        hop
+        }, |pin| pin.relabeled(reply))
     });
     // These are diagnostic baselines, never funding or interval authority.
     runqueue::set_exec_start_ticks(from.0, 0);
@@ -459,40 +385,11 @@ pub(super) fn begin_bootstrap(image: &super::bootstrap::InitialCpu<'_>, start_ti
 fn install(cpu: usize, interval: ExecutionInterval) {
     // Keep pin destruction outside the higher-ranked CPU cell even on panic.
     let mut incoming = Some(interval);
-    with_interval(cpu, |cell| {
-        assert!(!cell.current_borrowed, "interval replaced during original Current effects");
-        assert!(
-            cell.active.is_none(),
-            "execution interval overwritten before settlement"
-        );
-        cell.settled = None;
-        cell.active = incoming.take();
-    });
+    with_interval(cpu, |cell| cell.install(&mut incoming));
 }
 
 pub(super) fn consume(cpu: usize, slot: usize, task_id: u64) -> ConsumedInterval {
-    with_interval(cpu, |cell| {
-        assert!(!cell.current_borrowed, "interval settled before last original Current effect");
-        let Some(interval) = cell.active.as_ref() else {
-            return if cell.settled == Some((slot, task_id)) {
-                ConsumedInterval::AlreadySettled
-            } else {
-                ConsumedInterval::Absent
-            };
-        };
-        assert_eq!(interval.slot, slot, "foreign slot consumed a CPU interval");
-        assert_eq!(
-            interval.task_id, task_id,
-            "reused identity consumed a CPU interval"
-        );
-        assert_ne!(
-            interval.running_generation, 0,
-            "execution interval lacked a running generation"
-        );
-        let interval = cell.active.take().expect("checked interval vanished");
-        cell.settled = Some((slot, task_id));
-        ConsumedInterval::Active(interval)
-    })
+    with_interval(cpu, |cell| cell.consume(slot, task_id))
 }
 
 /// Native earlier-selection projection, retaining actual captured FundingPin.

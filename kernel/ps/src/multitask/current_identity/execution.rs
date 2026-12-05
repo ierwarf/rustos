@@ -5,6 +5,7 @@ use super::*;
 use crate::multitask::scheduler;
 use core::sync::atomic::AtomicU32;
 pub(in crate::multitask) mod kernel_executor;
+mod bank_transfer;
 
 #[inline]
 fn try_ref_cell(slot: usize) -> Option<&'static AtomicU32> {
