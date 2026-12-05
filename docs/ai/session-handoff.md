@@ -70,6 +70,22 @@ Historical entries prior to 2026-11-25 live in `git log` (e.g.
   arg1 = ptr; code 9 = OutOfFrames, 6 = NotMapped) plus `-id` (pid<<32|tid). Both
   diagnostics are no-ops under `cfg(test)` (they SIGSEGV host tests otherwise).
 
+- Chrome crashes #3/#4 (2026-12-06, pid 160 and pid 382, both main thread, `!EX:03`,
+  same site `0xc4e9817` = `clock_gettime(CLOCK_MONOTONIC)` != 0). Neither
+  `linux-clock-gettime-failed` nor `linux-read2-nonpositive` fired, so the handler never
+  ran or never failed. Root cause found by reading the dispatcher: a signal taken at
+  syscall *entry* (`deliver_pending_signals_if_needed` in `dispatch_linux_syscall`, the
+  register-IPC fast entry in `linux.rs`) saved `frame.rax` = the syscall *number* as the
+  interrupted call's result and the call never ran, so `sigreturn` resumed after the
+  `syscall` instruction with `rax` = number: `read` -> 0 (EOF), `write` -> 1,
+  `clock_gettime` -> 228. That also explains the first (read-wrapper) crash. Fix:
+  `support.rs::deliver_pending_signals_before_syscall` rewinds `user_rip` by the 2-byte
+  `syscall` instruction (rax stays the number) so the handler returns into the call and it
+  re-executes, as Linux restarts a call interrupted before it started; the parked
+  register-IPC completion (`ipc_ops/registers.rs`) now uses
+  `complete_syscall_with_signals` so its signal frame saves the result. Unverified in KVM:
+  the unit test covers the saved context only, not the helper (it needs a live thread
+  identity). Rerun Chrome; if it holds, remove the two diagnostics above.
 - Static fix for the Chrome main-thread syscall failures (unverified in KVM): (1)
   `usermem::PopulateRetryBackoff` replaces the 256-spin cap in
   `populate_anonymous_ranges` and `mm_query_ops::populate_resident`; `Retry` (VMA writer

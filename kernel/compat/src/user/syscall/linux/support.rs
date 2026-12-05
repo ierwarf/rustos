@@ -96,6 +96,29 @@ pub(super) fn deliver_pending_signals_if_needed(frame: &mut SyscallFrame) -> boo
     deliver_pending_signals_if_needed_with_saved_mask(frame, None)
 }
 
+/// Length of the `syscall` instruction; `user_rip` is the address after it.
+const SYSCALL_INSTRUCTION_LEN: u64 = 2;
+
+/// Delivers a pending signal to a thread that has just entered `syscall` and
+/// has not run it yet.
+///
+/// The frame still holds the syscall number in `rax`, and a signal frame saves
+/// `rax` as the interrupted call's result. Saved as is, `sigreturn` resumes the
+/// thread after the `syscall` instruction as if it had returned its own number
+/// (`read` -> 0 = EOF, `write` -> 1, `clock_gettime` -> 228). Linux restarts an
+/// interrupted-before-start call instead: the saved context points back at the
+/// `syscall` instruction with the number in `rax`, so the handler returns into
+/// the call and it runs with its original arguments.
+pub(super) fn deliver_pending_signals_before_syscall(frame: &mut SyscallFrame) -> bool {
+    let resume_rip = frame.user_rip;
+    frame.user_rip = resume_rip.wrapping_sub(SYSCALL_INSTRUCTION_LEN);
+    if deliver_pending_signals_if_needed(frame) {
+        return true;
+    }
+    frame.user_rip = resume_rip;
+    false
+}
+
 /// Finishes a syscall whose result is `result`: delivers any pending signal
 /// with the result saved in the signal frame, exactly as the dispatcher's tail
 /// does. `saved_mask` is the mask `sigreturn` must restore (a syscall that
@@ -596,6 +619,40 @@ pub(super) fn syscall_check(frame: &SyscallFrame) -> Result<(), u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry_frame(number: u64, user_rip: u64) -> SyscallFrame {
+        SyscallFrame {
+            user_rsp: 0x7fff_0000,
+            rax: number,
+            rbx: 0,
+            user_rip,
+            rdx: 3,
+            rsi: 2,
+            rdi: 1,
+            rbp: 0,
+            r8: 5,
+            r9: 6,
+            r10: 4,
+            user_rflags: 0x202,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+        }
+    }
+
+    #[test]
+    fn a_signal_taken_before_the_syscall_runs_resumes_at_the_syscall_instruction() {
+        // The context a handler returns into must re-execute the call, not
+        // return the syscall number as if it were the call's result.
+        let mut frame = entry_frame(228, 0x40_1002);
+        let resume_rip = frame.user_rip;
+        frame.user_rip = resume_rip.wrapping_sub(SYSCALL_INSTRUCTION_LEN);
+        let saved = frame_to_linux_sigcontext(&frame, 0);
+        assert_eq!(saved.rip, 0x40_1000, "points at the `syscall` instruction");
+        assert_eq!(saved.rax, 228, "the number is in rax for the restart");
+        assert_eq!((saved.rdi, saved.rsi, saved.rdx, saved.r10), (1, 2, 3, 4), "arguments survive");
+    }
 
     #[test]
     fn signal_selection_revalidates_pending_mask_and_uncatchable_policy() {

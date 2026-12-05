@@ -210,7 +210,7 @@ pub(super) fn dispatch_register_ipc_syscall(frame: &mut SyscallFrame) -> u64 {
         Some((task_id, identity, false)) => Some((task_id, identity)),
         _ => {
             retire_if_current_process_exiting();
-            if deliver_pending_signals_if_needed(frame) {
+            if deliver_pending_signals_before_syscall(frame) {
                 return frame.rax;
             }
             None
@@ -233,7 +233,7 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
     if !matches!(syscall_nr, linux_abi::SYS_EXIT | linux_abi::SYS_EXIT_GROUP) {
         retire_if_current_process_exiting();
     }
-    if syscall_nr != linux_abi::SYS_RT_SIGRETURN && deliver_pending_signals_if_needed(frame) {
+    if syscall_nr != linux_abi::SYS_RT_SIGRETURN && deliver_pending_signals_before_syscall(frame) {
         return frame.rax;
     }
 

@@ -255,11 +255,9 @@ pub(in crate::user::syscall) fn complete_parked_register_ipc(
         park_kind::RECV | park_kind::RECV_INITIAL => complete_parked_recv(frame, record),
         other => panic!("parked register IPC resumed with unknown record kind {other}"),
     };
-    // `dispatch_linux_syscall` runs this after every syscall body.
-    if deliver_pending_signals_if_needed(frame) {
-        return frame.rax;
-    }
-    result
+    // `dispatch_linux_syscall` runs this after every syscall body, with the
+    // result (not the syscall number) saved in any signal frame.
+    complete_syscall_with_signals(frame, result, None).0
 }
 
 fn complete_parked_call(frame: &mut SyscallFrame, record: &crate::user::syscall::ParkRecord) -> u64 {
