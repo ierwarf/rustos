@@ -626,6 +626,35 @@ mod tests {
     }
 
     #[test]
+    fn refill_defers_a_central_free_frame_with_an_existing_cache_claim() {
+        let pool = test_pool(64, 4, 16, 0);
+        let geo = pool.geometry().unwrap();
+        // Model a duplicate release paused after claiming a free frame's
+        // cached bit but before clearing it. Refill may take frame 1, but
+        // must not consume frame 2 or publish it into a magazine.
+        assert!(!geo.cached.test_and_set(2));
+        let first = alloc_one(pool, 0, false).unwrap();
+        assert_eq!(first.as_u64(), 0);
+        assert_eq!(pool.cached_total(), 1);
+        assert_eq!(pool.free_total(), 63);
+        assert!(geo.used.get(1) && geo.cached.get(1));
+        assert!(!geo.used.get(2) && geo.cached.get(2));
+        assert_index_matches_bitmap(&pool.state.lock());
+
+        // Only the existing claim owner clears the bit. The deferred frame
+        // remains available to ordinary allocation and the pool conserves it.
+        geo.cached.clear(2);
+        let second = alloc_one(pool, 0, false).unwrap();
+        let third = alloc_one(pool, 0, false).unwrap();
+        assert_eq!(second.as_u64(), PAGE_SIZE);
+        assert_eq!(third.as_u64(), 2 * PAGE_SIZE);
+        for frame in [first, second, third] {
+            free_one(pool, 0, frame).unwrap();
+        }
+        assert_fully_free(pool, 64);
+    }
+
+    #[test]
     fn cache_params_scale_with_memory_and_stay_bounded() {
         assert_eq!(
             frame_cache_params(0),
