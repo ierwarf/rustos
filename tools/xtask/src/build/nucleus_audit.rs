@@ -24,7 +24,8 @@
 //!
 //! Both kernel entry paths save and restore `xmm0`-`xmm15`, and nothing else.
 //! They do **not** save x87, they do **not** save `MXCSR`, and a legacy SSE
-//! `movdqu` restore leaves `ymm` bits 255:128 exactly as the kernel left them.
+//! `movdqu` restore leaves the YMM upper halves and AVX-512 components as the
+//! kernel left them.
 //! So the kernel gets to keep the user's FPU state only while three properties
 //! hold of the linked image:
 //!
@@ -32,7 +33,7 @@
 //! 2. no floating-point *arithmetic* instruction executes in the kernel, since
 //!    those are what write `MXCSR`'s status flags; and
 //! 3. every VEX/EVEX-encoded instruction sits inside a function that runs under
-//!    an explicit `kernel_hal::arch::simd::wide_simd_section()` bracket.
+//!    an explicit `kernel_hal::arch::simd::wide_simd_section` bracket.
 //!
 //! Linux gets the first two from `-msoft-float` on ordinary kernel code, with
 //! hard float confined to `kernel_fpu_begin()` sections. Rust cannot express
@@ -286,7 +287,7 @@ fn audit_disassembly(listing: &str) -> SimdCustodyReport {
         if is_float_arithmetic(mnemonic) {
             report.float_arithmetic.push(Site::new(&symbol, mnemonic));
         }
-        if is_vex_encoded(mnemonic) && !wide_simd_allowed(&symbol) {
+        if is_wide_simd(mnemonic) && !wide_simd_allowed(&symbol) {
             *report
                 .unbracketed_wide_simd
                 .entry(symbol.clone())
@@ -344,8 +345,11 @@ fn is_float_arithmetic(mnemonic: &str) -> bool {
         && !NON_ARITHMETIC_FLOAT_MNEMONICS.contains(&base)
 }
 
-fn is_vex_encoded(mnemonic: &str) -> bool {
-    mnemonic.starts_with('v') && !NON_VEX_V_MNEMONICS.contains(&mnemonic)
+fn is_wide_simd(mnemonic: &str) -> bool {
+    // Opmask operations (e.g. KMOVW and KXORW) are also VEX encoded but
+    // start with 'k'. BMI's integer-only VEX instructions need no custody.
+    mnemonic.starts_with('k')
+        || (mnemonic.starts_with('v') && !NON_VEX_V_MNEMONICS.contains(&mnemonic))
 }
 
 fn wide_simd_allowed(symbol: &str) -> bool {
@@ -408,10 +412,9 @@ impl SimdCustodyReport {
                 .join(", ");
             bail!(
                 "SIMD custody: VEX/EVEX instructions in {} unbracketed symbol(s) of \
-                 the kernel image {}: {}. A VEX instruction rewrites ymm bits \
-                 255:128 -- even a 128-bit one, which zeroes them -- and the entry \
-                 paths restore only the low 128 bits. Wrap the caller in \
-                 `kernel_hal::arch::simd::wide_simd_section()` and add the symbol \
+                 the kernel image {}: {}. Entry paths do not restore the YMM upper \
+                 halves, the ZMM extensions or opmask registers. Wrap the caller \
+                 in `kernel_hal::arch::simd::wide_simd_section` and add the symbol \
                  to WIDE_SIMD_ALLOWLIST with the bracket that covers it.",
                 self.unbracketed_wide_simd.len(),
                 artifact.display(),
@@ -594,6 +597,16 @@ mod tests {
             rejected.unbracketed_wide_simd,
             BTreeMap::from([("_RNvNtCs3_9kernel_ps6hasher".to_string(), 2)]),
         );
+    }
+
+    #[test]
+    fn unbracketed_opmask_instructions_are_rejected() {
+        let report = audit_disassembly(&listing(
+            "ffffffff80100000 <unbracketed>:\n\
+             ffffffff80100000:\tkxorw %k0,%k0,%k0\n\
+             ffffffff80100004:\tkmovw %eax,%k0\n",
+        ));
+        assert_eq!(report.unbracketed_wide_simd.get("unbracketed"), Some(&2));
     }
 
     #[test]

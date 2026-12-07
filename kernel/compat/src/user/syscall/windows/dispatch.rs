@@ -53,6 +53,12 @@ use super::Api;
 use crate::user::sysops::usermem;
 
 pub(crate) fn dispatch_syscall(frame: &mut SyscallFrame) -> u64 {
+    use rustos_user_abi::syscall::{SYS_RUSTOS_DEBUG_PRINT, SYS_RUSTOS_WIN32_UI_TRANSPORT};
+    match frame.rax {
+        SYS_RUSTOS_WIN32_UI_TRANSPORT => return super::super::linux::dispatch_win32_ui(frame),
+        SYS_RUSTOS_DEBUG_PRINT => return super::super::linux::debug_print(frame.rdi, frame.rsi),
+        _ => {}
+    }
     if let Some(nt_api) = WineNtApi::from_syscall_number(frame.rax) {
         if !super::super::syscall_frame_security_check(frame) {
             super::super::validate_syscall_entry_or_terminate(frame);

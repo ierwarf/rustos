@@ -245,7 +245,30 @@
 - inputd must coalesce lossy DVM pointer motion to the latest delta while
   preserving keyboard and pointer-button edges. Linux key translation and
   modifier/text state remain inputd policy; RustOS receives only bounded,
-  authenticated relay records.
+  authenticated relay records. Dedicated evdev `KEY_HANGEUL` (122) and
+  `KEY_HANJA` (123) are real non-printing keys, not Alt/Ctrl aliases in the
+  guest. `inputd` and `uiserver` share the evdev table so both edges survive
+  the DVM-to-Wayland round trip. Existing native key numbers are unchanged.
+- **Text input / input method (uiserver).** uiserver advertises
+  `zwp_text_input_manager_v3` and is itself the input method; composition is
+  an `Engine` (`wayland/text_input.rs`), so protocol routing is language
+  neutral and a language is one engine (`wayland/hangul.rs` is dubeolsik
+  Hangul). The engine names its toggle key (Hangul: evdev 122, consumed only
+  for clients that bound text input, so a self-composing client such as the
+  Win32 backend still receives it). While the engine is active and the focus
+  client has text input enabled, the keys it takes are consumed (press and
+  release) and sent as `preedit_string`/`commit_string`/`done`; any other key
+  first commits the preedit, then reaches `wl_keyboard` unchanged. Focus loss
+  commits before `leave`; `enable`/`disable` drop the engine state because the
+  client already discarded its preedit. A key the engine consumes does not
+  advance the announced modifier state. Because such a key never reaches the
+  client, the compositor repeats it itself (the same 600 ms / 25 Hz as
+  `wl_keyboard.repeat_info`; the newest press owns the repeat, release,
+  focus loss or a disable stops it). Chrome needs `--enable-wayland-ime`
+  (its default is off); `apps/chrome/RUSTOS.package.toml.example` sets it.
+  Not covered: an out-of-process engine (`zwp_input_method_v2`) and non-Hangul
+  engines; layouts without composition need the host XKB keymap forwarded to
+  the guest (the compositor still serves one built-in US keymap).
 - The authenticated DVM `SESSION_START` is a one-shot epoch authority record.
   If netd is not yet published or its bounded grant/revoke call fails, inputd
   retains the already-decoded fixed-size batch, decoder epoch, events, and

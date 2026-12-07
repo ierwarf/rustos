@@ -97,7 +97,7 @@ pub(super) fn translate_linux_input_event(
                 });
             }
 
-            let key_code = linux_key_code_to_rustos(u32::from(raw.code))?;
+            let key_code = input_evdev::linux_key_code_to_rustos(u32::from(raw.code))?;
             state
                 .keyboard
                 .inject_key_transition(key_code, linux_key_value_is_release(raw.value)?);
@@ -219,117 +219,7 @@ pub(super) fn linux_pointer_button_to_rustos(code: u16) -> Option<u32> {
     })
 }
 
-/// Inverse of [`linux_key_code_to_rustos`]: the evdev key code a Wayland client
-/// expects for a RustOS key code. Derived from the forward table so the two can
-/// never disagree.
+/// Use the same evdev table as inputd for events sent back out to Wayland.
 pub(crate) fn rustos_key_code_to_linux(code: u32) -> Option<u32> {
-    (1_u32..=0x1ff).find(|&linux| linux_key_code_to_rustos(linux).is_some_and(|key| key as u32 == code))
-}
-
-pub(super) fn linux_key_code_to_rustos(code: u32) -> Option<KeyCode> {
-    Some(match code {
-        1 => KeyCode::Escape,
-        2 => KeyCode::Digit1,
-        3 => KeyCode::Digit2,
-        4 => KeyCode::Digit3,
-        5 => KeyCode::Digit4,
-        6 => KeyCode::Digit5,
-        7 => KeyCode::Digit6,
-        8 => KeyCode::Digit7,
-        9 => KeyCode::Digit8,
-        10 => KeyCode::Digit9,
-        11 => KeyCode::Digit0,
-        12 => KeyCode::Minus,
-        13 => KeyCode::Equal,
-        14 => KeyCode::Backspace,
-        15 => KeyCode::Tab,
-        16 => KeyCode::Q,
-        17 => KeyCode::W,
-        18 => KeyCode::E,
-        19 => KeyCode::R,
-        20 => KeyCode::T,
-        21 => KeyCode::Y,
-        22 => KeyCode::U,
-        23 => KeyCode::I,
-        24 => KeyCode::O,
-        25 => KeyCode::P,
-        26 => KeyCode::LeftBracket,
-        27 => KeyCode::RightBracket,
-        28 => KeyCode::Enter,
-        29 => KeyCode::LeftCtrl,
-        30 => KeyCode::A,
-        31 => KeyCode::S,
-        32 => KeyCode::D,
-        33 => KeyCode::F,
-        34 => KeyCode::G,
-        35 => KeyCode::H,
-        36 => KeyCode::J,
-        37 => KeyCode::K,
-        38 => KeyCode::L,
-        39 => KeyCode::Semicolon,
-        40 => KeyCode::Apostrophe,
-        41 => KeyCode::Grave,
-        42 => KeyCode::LeftShift,
-        43 => KeyCode::Backslash,
-        44 => KeyCode::Z,
-        45 => KeyCode::X,
-        46 => KeyCode::C,
-        47 => KeyCode::V,
-        48 => KeyCode::B,
-        49 => KeyCode::N,
-        50 => KeyCode::M,
-        51 => KeyCode::Comma,
-        52 => KeyCode::Dot,
-        53 => KeyCode::Slash,
-        54 => KeyCode::RightShift,
-        55 => KeyCode::NumpadStar,
-        56 => KeyCode::LeftAlt,
-        57 => KeyCode::Space,
-        58 => KeyCode::CapsLock,
-        59 => KeyCode::F1,
-        60 => KeyCode::F2,
-        61 => KeyCode::F3,
-        62 => KeyCode::F4,
-        63 => KeyCode::F5,
-        64 => KeyCode::F6,
-        65 => KeyCode::F7,
-        66 => KeyCode::F8,
-        67 => KeyCode::F9,
-        68 => KeyCode::F10,
-        69 => KeyCode::NumLock,
-        70 => KeyCode::ScrollLock,
-        71 => KeyCode::Numpad7,
-        72 => KeyCode::Numpad8,
-        73 => KeyCode::Numpad9,
-        74 => KeyCode::NumpadMinus,
-        75 => KeyCode::Numpad4,
-        76 => KeyCode::Numpad5,
-        77 => KeyCode::Numpad6,
-        78 => KeyCode::NumpadPlus,
-        79 => KeyCode::Numpad1,
-        80 => KeyCode::Numpad2,
-        81 => KeyCode::Numpad3,
-        82 => KeyCode::Numpad0,
-        83 => KeyCode::NumpadDot,
-        87 => KeyCode::F11,
-        88 => KeyCode::F12,
-        96 => KeyCode::NumpadEnter,
-        97 => KeyCode::RightCtrl,
-        98 => KeyCode::NumpadSlash,
-        100 => KeyCode::RightAlt,
-        102 => KeyCode::Home,
-        103 => KeyCode::ArrowUp,
-        104 => KeyCode::PageUp,
-        105 => KeyCode::ArrowLeft,
-        106 => KeyCode::ArrowRight,
-        107 => KeyCode::End,
-        108 => KeyCode::ArrowDown,
-        109 => KeyCode::PageDown,
-        110 => KeyCode::Insert,
-        111 => KeyCode::Delete,
-        125 => KeyCode::LeftMeta,
-        126 => KeyCode::RightMeta,
-        127 => KeyCode::Menu,
-        _ => return None,
-    })
+    input_evdev::rustos_key_code_to_linux(code).map(u32::from)
 }

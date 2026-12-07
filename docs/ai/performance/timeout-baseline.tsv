@@ -89,7 +89,6 @@ services/uiserver/src/runtime_sync.rs	literal	const RUNTIME_SYNC_RETRY_BACKOFF: 
 services/uiserver/src/wayland.rs	const	const SLOW_WAYLAND_TICK_MS: u128 = 16;
 services/uiserver/src/wayland.rs	literal	const WAYLAND_POINTER_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 services/uiserver/src/wayland.rs	literal	const WAYLAND_READINESS_RETRY_DELAY: Duration = Duration::from_millis(1);
-services/uiserver/src/wayland/keyboard.rs	const	const KEY_REPEAT_DELAY_MS: i32 = 600;
 services/uiserver/src/wayland/snapshot.rs	literal	pub(super) const SNAPSHOT_JOB_BUDGET: Duration = Duration::from_secs(12);
 services/uiserver/src/wayland/state.rs	literal	if ui_profile_enabled() && profile_elapsed >= Duration::from_secs(1) {
 services/uiserver/src/wayland_accept.rs	const	const WAYLAND_ACCEPT_WAIT_TIMEOUT_MS: i32 = -1;

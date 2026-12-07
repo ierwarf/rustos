@@ -774,8 +774,8 @@ fn run() -> Result<(), i32> {
         // first-frame evidence must not precede the display it names.
         let display_presented = state.display_has_presented();
         let callback_due = wayland_callbacks.due(now, display_presented, wayland_callback_pending);
-        let pointer_motion_due = wayland
-            .next_pointer_motion_flush()
+        let input_timer_due = wayland
+            .next_input_timer()
             .is_some_and(|deadline| now >= deadline);
         let protocol_input = wayland.has_pending_protocol_input();
         if service_wayland
@@ -783,7 +783,7 @@ fn run() -> Result<(), i32> {
                 protocol_input,
                 input.input_events,
                 callback_due,
-                pointer_motion_due,
+                input_timer_due,
             )
         {
             wayland.set_window_cascade_base(state.console_windows.len());
@@ -1109,8 +1109,8 @@ fn run() -> Result<(), i32> {
             if let Some(expiry) = wayland.next_snapshot_deadline() {
                 sleep_deadline = sleep_deadline.min(expiry);
             }
-            if let Some(pointer_flush) = wayland.next_pointer_motion_flush() {
-                sleep_deadline = sleep_deadline.min(pointer_flush);
+            if let Some(input_timer) = wayland.next_input_timer() {
+                sleep_deadline = sleep_deadline.min(input_timer);
             }
             if state.cursor_motion_active() {
                 sleep_deadline = sleep_deadline.min(next_cursor_motion_settle);
@@ -1221,9 +1221,9 @@ fn wayland_service_required(
     protocol_input: bool,
     input_events: u64,
     callback_due: bool,
-    pointer_motion_due: bool,
+    input_timer_due: bool,
 ) -> bool {
-    protocol_input || input_events != 0 || callback_due || pointer_motion_due
+    protocol_input || input_events != 0 || callback_due || input_timer_due
 }
 
 #[cfg(test)]

@@ -16,6 +16,8 @@ impl WaylandState {
             output_resources: Vec::new(),
             pointer_resources: Vec::new(),
             keyboard_resources: Vec::new(),
+            text_inputs: Vec::new(),
+            ime: text_input::ImeState::default(),
             display_handle: None,
             data_devices: Vec::new(),
             selection: None,
@@ -488,6 +490,7 @@ impl WaylandState {
         self.prune_surfaces();
         self.pointer_resources
             .retain(|pointer| pointer.client_id != *client_id && pointer.resource.is_alive());
+        self.cleanup_text_input_client(client_id);
         self.keyboard_resources
             .retain(|keyboard| keyboard.client_id != *client_id && keyboard.resource.is_alive());
         self.output_resources

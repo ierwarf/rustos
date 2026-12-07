@@ -130,12 +130,18 @@ An AP that reaches Rust without all private state panics before enabling
 interrupts or scheduling a task.
 
 The BSP publishes one immutable task-migration SIMD profile. Its XCR0 mask,
-XSAVE/FXSAVE mode, XSAVEOPT use, AVX/AVX2 admission, enabled-byte count, and
+XSAVE/FXSAVE mode, XSAVEOPT use, AVX/AVX2/AVX-512 admission, enabled-byte count, and
 per-component CPUID.0Dh layout fingerprint are release-published together.
 Every AP configures exactly that profile and panics before Online if any
 required feature, byte count, offset, or format differs. CPUID.0Dh:0.EAX/EDX
 is a component bitmap; only EBX after XCR0 installation is the enabled-state
 byte count. An AP may never downgrade or rewrite the global profile.
+CPUID.AVX512F requires AVX and all three additional XCR0 components (opmask,
+ZMM0–15 bits 511:256, and ZMM16–31); a contradictory CPU model fails boot
+rather than exporting unusable AVX-512. The `simd-profile` milestone reports
+AVX-512 enablement in arg0 bit 3 and raw CPUID.7.0:EBX in arg1. Kernel entry
+still uses legacy XMM saves; on AVX-512 boots the wide-SIMD bracket preserves
+all enabled upper vector/opmask components across kernel SIMD use.
 
 Startup waits are bounded and use a generation-matched acknowledgement. The
 BSP must not hold a raw spin lock while waiting. Timeout leaves the topology

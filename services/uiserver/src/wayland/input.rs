@@ -288,6 +288,7 @@ impl WaylandState {
 
         let leave_serial = self.next_configure_serial();
         if let Some(previous) = self.keyboard_focus.take() {
+            self.text_input_leave(&previous);
             for keyboard in self
                 .keyboard_resources
                 .iter()
@@ -323,6 +324,7 @@ impl WaylandState {
                     .resource
                     .modifiers(enter_serial, depressed, 0, locked, 0);
             }
+            self.text_input_enter(&next);
             self.keyboard_focus = Some(next);
         }
 
@@ -375,6 +377,16 @@ impl WaylandState {
             self.keyboard_mods = masks;
             return true;
         };
+        // A key the input method takes never reaches the client, so it must not
+        // advance `keyboard_mods` either: the next forwarded key still has to
+        // announce any modifier change that came with it.
+        if self.ime_filter_key(
+            code,
+            key_state == wl_keyboard::KeyState::Pressed,
+            keyboard_core::Modifiers::from_bits_truncate(event.modifiers as u8),
+        ) {
+            return true;
+        }
         let serial = self.next_configure_serial();
         let time = self.event_time_ms();
         self.record_input_serial(serial, client_id.clone());

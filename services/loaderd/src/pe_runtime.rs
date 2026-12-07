@@ -676,7 +676,14 @@ fn build_and_map_wine_process_parameters(
     env_w_bytes: &[u8],
 ) -> Result<u64, i32> {
     let cur_dir = "C:\\windows\\system32\\";
-    let dll_path = "C:\\windows\\system32";
+    // Windows searches the application directory before the system directory.
+    // Without it a bundled DLL next to the executable (KakaoTalk's Vox3.dll)
+    // is never found and the process dies with STATUS_DLL_NOT_FOUND.
+    let dll_path = match dos_image_path.rfind('\\') {
+        Some(end) if end > 0 => format!("{};C:\\windows\\system32", &dos_image_path[..end]),
+        _ => "C:\\windows\\system32".to_string(),
+    };
+    let dll_path = dll_path.as_str();
     let needed = 1040
         + (cur_dir.len() + dll_path.len() + dos_image_path.len() + dos_command_line.len() + 8) * 2
         + env_w_bytes.len()
@@ -955,33 +962,77 @@ fn map_data_pages_from_image(
     mem_len: u64,
     flags: u64,
 ) -> Result<(), i32> {
+    // Pages with no initialized byte (bss, a packer's unpack arena, zero
+    // padding) become one zero-fill mapping per contiguous run: a broker
+    // mapping entry is the scarce resource, and an 80 MiB image of which
+    // little is initialized would otherwise need one entry per 4 KiB page.
+    let mut zero_run: Option<(u64, u64)> = None;
     let mut cursor = 0_u64;
     while cursor < mem_len {
         let page_len = (mem_len - cursor).min(PROC_BROKER_DATA_PAYLOAD_CAPACITY as u64);
-        let mut args = RustosProcMapDataBrokerArgs {
-            prepare_handle,
-            target_addr: target_addr.checked_add(cursor).ok_or(EOVERFLOW)?,
-            mem_len: align_up(page_len, 4096)?,
-            flags,
-            data_offset: 0,
-            ..RustosProcMapDataBrokerArgs::default()
-        };
         let source = image_offset.checked_add(cursor).ok_or(EOVERFLOW)?;
-        if source < image.len() as u64 {
+        let initialized = if source < image.len() as u64 {
             let available = (image.len() as u64 - source).min(page_len);
             let start = usize::try_from(source).map_err(|_| EOVERFLOW)?;
             let end = usize::try_from(source + available).map_err(|_| EOVERFLOW)?;
-            args.data[..available as usize].copy_from_slice(&image[start..end]);
-            args.data_len = available as u32;
-        }
-        let status = syscall1(
-            SYS_RUSTOS_PROC_MAP_DATA_BROKER,
-            (&args as *const RustosProcMapDataBrokerArgs) as u64,
-        );
-        if status < 0 {
-            return Err((-status) as i32);
+            Some(&image[start..end]).filter(|bytes| bytes.iter().any(|byte| *byte != 0))
+        } else {
+            None
+        };
+        let page_addr = target_addr.checked_add(cursor).ok_or(EOVERFLOW)?;
+        let page_span = align_up(page_len, 4096)?;
+        match initialized {
+            None => {
+                zero_run = Some(match zero_run {
+                    Some((start, len)) => (start, len.checked_add(page_span).ok_or(EOVERFLOW)?),
+                    None => (page_addr, page_span),
+                });
+            }
+            Some(bytes) => {
+                if let Some((start, len)) = zero_run.take() {
+                    map_zeroed_pages(prepare_handle, start, len, flags)?;
+                }
+                let mut args = RustosProcMapDataBrokerArgs {
+                    prepare_handle,
+                    target_addr: page_addr,
+                    mem_len: page_span,
+                    flags,
+                    data_offset: 0,
+                    ..RustosProcMapDataBrokerArgs::default()
+                };
+                args.data[..bytes.len()].copy_from_slice(bytes);
+                args.data_len = bytes.len() as u32;
+                let status = syscall1(
+                    SYS_RUSTOS_PROC_MAP_DATA_BROKER,
+                    (&args as *const RustosProcMapDataBrokerArgs) as u64,
+                );
+                if status < 0 {
+                    return Err((-status) as i32);
+                }
+            }
         }
         cursor = cursor.checked_add(page_len).ok_or(EOVERFLOW)?;
+    }
+    if let Some((start, len)) = zero_run {
+        map_zeroed_pages(prepare_handle, start, len, flags)?;
+    }
+    Ok(())
+}
+
+fn map_zeroed_pages(prepare_handle: u64, target_addr: u64, mem_len: u64, flags: u64) -> Result<(), i32> {
+    let args = RustosProcMapZeroedBrokerArgs {
+        prepare_handle,
+        target_addr,
+        mem_len,
+        flags,
+        reserved0: 0,
+    };
+    let status = syscall1(
+        SYS_RUSTOS_PROC_MAP_ZEROED_BROKER,
+        (&args as *const RustosProcMapZeroedBrokerArgs) as u64,
+    );
+    if status < 0 {
+        return Err((-status) as i32);
     }
     Ok(())
 }
@@ -990,9 +1041,8 @@ fn pe_map_flags(characteristics: u32) -> Result<u64, i32> {
     let executable = characteristics & PE_SCN_MEM_EXECUTE != 0;
     let writable = characteristics & PE_SCN_MEM_WRITE != 0;
     let readable = characteristics & PE_SCN_MEM_READ != 0;
-    if executable && writable {
-        return Err(ENOEXEC);
-    }
+    // Writable and executable together is a packed image's unpack target. The
+    // kernel maps it only into a Job whose execution-memory class permits it.
     if !executable && !writable && !readable {
         return Err(ENOEXEC);
     }

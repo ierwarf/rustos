@@ -1223,6 +1223,21 @@ mod tests {
     }
 
     #[test]
+    fn dvm_korean_keys_are_not_alt_or_ctrl_and_keep_their_edges() {
+        use input_evdev::{INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED, KeyCode};
+
+        let mut queue = InputQueue::default();
+        for (linux, key) in [(122, KeyCode::Hangul), (123, KeyCode::Hanja)] {
+            for action in [INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED] {
+                queue.push_dvm_linux_key(linux, action);
+                let event = queue.pop_front().unwrap();
+                assert_eq!((event.code, event.action), (key as u32, action));
+                assert_eq!((event.modifiers, event.text), (0, 0));
+            }
+        }
+    }
+
+    #[test]
     fn dvm_pointer_observation_requires_a_real_packet_change() {
         let mut queue = InputQueue::default();
         queue.push_dvm_pointer_packet(pointer_packet(0, 0, 0));

@@ -153,7 +153,9 @@ exists: it proves overlap from page tables and is not a second live allocation
 ledger.
 
 **Application execution memory.** The Job class binds the MM's execution policy
-before the process is published. An unbound MM defaults to strict W^X. Fork
+before the process is published. An unbound MM defaults to strict W^X, so the broker commit binds the Job's class
+to the new MM before mapping the image (a packed PE image's W+X section needs it)
+and publication requires the same class. Fork
 carries the same policy into the child MM. Application-owned pages may be both
 writable and executable; pager VMA admission for W+X additionally requires
 private anonymous backing. Shared/external mappings and service MMs retain W^X. Loaderd places the
@@ -173,6 +175,11 @@ normal invalidation contract, and republishes `Reserved`. Commit republishes
 `Committed` without pre-populating PTEs. This is the shape required by Windows
 `MEM_RESERVE`/`MEM_COMMIT`. Win32 MM must use this authority before it is
 enabled; it must not recreate `windows_allocations` in syscalld or procd.
+The current Win32 VA placement mechanism uses 64-KiB-aligned candidates only
+inside the same admitted RustOS user aperture as PE launch. In both search
+directions it skips conflicting Win32 reservations and page-table leaves
+(including loader-created mappings without a Win32 VMA record). The aperture's
+upper bound is exclusive; a mapping may end there but may not extend past it.
 
 One boot-sized tagged-union `FrameDescriptorRecord` is the reverse physical
 authority for roots, lazy page tables, and exclusive user leaves. It replaces

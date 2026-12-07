@@ -20,9 +20,11 @@ use super::*;
 const KEYMAP_US: &str = include_str!("keymap_us.xkb");
 
 /// Clients repeat held keys themselves: the input source does not synthesize
-/// autorepeat, and `keyboard_input` drops any repeat it does forward.
-const KEY_REPEAT_RATE_PER_SECOND: i32 = 25;
-const KEY_REPEAT_DELAY_MS: i32 = 600;
+/// autorepeat, and `keyboard_input` drops any repeat it does forward. Keys the
+/// input method consumes are repeated by the compositor at the same pace.
+pub(super) const KEY_REPEAT_RATE_PER_SECOND: i32 = 25;
+// timing(pace): user-facing key repeat delay announced in `repeat_info`.
+pub(super) const KEY_REPEAT_DELAY_MS: i32 = 600;
 
 const XKB_SHIFT: u32 = 1 << 0;
 const XKB_LOCK: u32 = 1 << 1;

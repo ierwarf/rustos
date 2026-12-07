@@ -14,11 +14,18 @@ const CR4_OSXSAVE: u64 = 1 << 18;
 const CPUID_FEATURE_XSAVE: u32 = 1 << 26;
 const CPUID_FEATURE_AVX: u32 = 1 << 28;
 const CPUID_EXT_FEATURE_AVX2: u32 = 1 << 5;
+const CPUID_EXT_FEATURE_AVX512F: u32 = 1 << 16;
 const CPUID_XSAVEOPT: u32 = 1 << 0;
 
 const XFEATURE_X87: u64 = 1 << 0;
 const XFEATURE_SSE: u64 = 1 << 1;
 const XFEATURE_YMM: u64 = 1 << 2;
+const XFEATURE_OPMASK: u64 = 1 << 5;
+const XFEATURE_ZMM_HI256: u64 = 1 << 6;
+const XFEATURE_HI16_ZMM: u64 = 1 << 7;
+const XFEATURE_BASE: u64 = XFEATURE_X87 | XFEATURE_SSE;
+const XFEATURE_AVX512: u64 = XFEATURE_OPMASK | XFEATURE_ZMM_HI256 | XFEATURE_HI16_ZMM;
+const XFEATURE_WIDE: u64 = XFEATURE_YMM | XFEATURE_AVX512;
 
 const SIMD_MODE_FXSAVE: u8 = 1;
 const SIMD_MODE_XSAVE: u8 = 2;
@@ -43,7 +50,7 @@ const YMM_UPPER_HALF_BYTES: usize = 16 * 16;
 
 static SIMD_MODE: AtomicU8 = AtomicU8::new(SIMD_MODE_FXSAVE);
 static SIMD_PROFILE_STATE: AtomicU8 = AtomicU8::new(SIMD_PROFILE_UNINITIALIZED);
-static XSTATE_MASK: AtomicU64 = AtomicU64::new(XFEATURE_X87 | XFEATURE_SSE);
+static XSTATE_MASK: AtomicU64 = AtomicU64::new(XFEATURE_BASE);
 static SIMD_STATE_REQUIRED_BYTES: AtomicUsize = AtomicUsize::new(FXSAVE_STATE_BYTES);
 static XSTATE_LAYOUT_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
 static AVX_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -77,6 +84,35 @@ impl Default for SimdState {
     }
 }
 
+fn select_xstate_mask(leaf1_ecx: u32, leaf7_ebx: u32, supported: u64) -> Option<u64> {
+    let has_base = supported & XFEATURE_BASE == XFEATURE_BASE;
+    let has_avx = has_base && leaf1_ecx & CPUID_FEATURE_AVX != 0 && supported & XFEATURE_YMM != 0;
+    // CPUID.7 is readable at CPL3. Don't silently publish an AVX2 profile on
+    // a broken CPU model that advertises AVX512F but can't enable its state.
+    let has_avx512 = leaf7_ebx & CPUID_EXT_FEATURE_AVX512F != 0;
+    assert!(
+        !has_avx512 || (has_avx && supported & XFEATURE_AVX512 == XFEATURE_AVX512),
+        "SIMD invariant: CPUID advertises AVX512F without its required XSTATE components"
+    );
+    let mut mask = XFEATURE_BASE;
+    if has_avx {
+        mask |= XFEATURE_YMM;
+    }
+    if has_avx512 {
+        mask |= XFEATURE_AVX512;
+    }
+    has_base.then_some(mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpuid7_ebx(max_leaf: u32) -> u32 {
+    if max_leaf >= 7 {
+        __cpuid_count(7, 0).ebx
+    } else {
+        0
+    }
+}
+
 pub fn init() {
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -95,29 +131,19 @@ pub fn init() {
 
         let max_leaf = __cpuid(0).eax;
         let leaf1 = __cpuid(1);
-        if (leaf1.ecx & CPUID_FEATURE_XSAVE) == 0 || max_leaf < 0xD {
+        let leaf7_ebx = cpuid7_ebx(max_leaf);
+        let supported_xcr0 = if max_leaf >= 0xD && leaf1.ecx & CPUID_FEATURE_XSAVE != 0 {
+            let xsave_leaf = __cpuid_count(0xD, 0);
+            u64::from(xsave_leaf.eax) | (u64::from(xsave_leaf.edx) << 32)
+        } else {
+            0
+        };
+        let Some(requested_mask) = select_xstate_mask(leaf1.ecx, leaf7_ebx, supported_xcr0) else {
             publish_fxsave_profile();
             return;
-        }
-
-        let xsave_leaf = __cpuid_count(0xD, 0);
-        let supported_xcr0 = u64::from(xsave_leaf.eax) | (u64::from(xsave_leaf.edx) << 32);
-        if (supported_xcr0 & (XFEATURE_X87 | XFEATURE_SSE)) != (XFEATURE_X87 | XFEATURE_SSE) {
-            publish_fxsave_profile();
-            return;
-        }
-
-        let mut requested_mask = XFEATURE_X87 | XFEATURE_SSE;
-        let mut avx_enabled = false;
-        let mut avx2_enabled = false;
-        if (leaf1.ecx & CPUID_FEATURE_AVX) != 0 && (supported_xcr0 & XFEATURE_YMM) != 0 {
-            requested_mask |= XFEATURE_YMM;
-            avx_enabled = true;
-            if max_leaf >= 7 {
-                let leaf7 = __cpuid_count(7, 0);
-                avx2_enabled = (leaf7.ebx & CPUID_EXT_FEATURE_AVX2) != 0;
-            }
-        }
+        };
+        let avx_enabled = requested_mask & XFEATURE_YMM != 0;
+        let avx2_enabled = avx_enabled && leaf7_ebx & CPUID_EXT_FEATURE_AVX2 != 0;
 
         write_cr4(read_cr4() | CR4_OSXSAVE);
         xsetbv0(requested_mask);
@@ -153,7 +179,7 @@ pub fn init() {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn publish_fxsave_profile() {
-    XSTATE_MASK.store(XFEATURE_X87 | XFEATURE_SSE, Ordering::Relaxed);
+    XSTATE_MASK.store(XFEATURE_BASE, Ordering::Relaxed);
     SIMD_STATE_REQUIRED_BYTES.store(FXSAVE_STATE_BYTES, Ordering::Relaxed);
     XSTATE_LAYOUT_FINGERPRINT.store(0, Ordering::Relaxed);
     AVX_ENABLED.store(false, Ordering::Relaxed);
@@ -171,6 +197,16 @@ unsafe fn configure_published_profile() {
         SIMD_PROFILE_READY,
         "SIMD invariant: AP initialized before BSP profile publication"
     );
+    let max_leaf = __cpuid(0).eax;
+    let leaf7_ebx = cpuid7_ebx(max_leaf);
+    let required_mask = XSTATE_MASK.load(Ordering::Acquire);
+    // Reject a CPU that would change the userspace-visible AVX512F contract
+    // in either direction, even when the BSP chose FXSAVE or AVX2.
+    assert_eq!(
+        leaf7_ebx & CPUID_EXT_FEATURE_AVX512F != 0,
+        required_mask & XFEATURE_AVX512 == XFEATURE_AVX512,
+        "SIMD invariant: CPU AVX512F advertisement differs from BSP"
+    );
     let mode = SIMD_MODE.load(Ordering::Acquire);
     if mode == SIMD_MODE_FXSAVE {
         assert_eq!(
@@ -185,7 +221,6 @@ unsafe fn configure_published_profile() {
         "SIMD invariant: unknown published state mode"
     );
 
-    let max_leaf = __cpuid(0).eax;
     let leaf1 = __cpuid(1);
     assert!(
         max_leaf >= 0xD && (leaf1.ecx & CPUID_FEATURE_XSAVE) != 0,
@@ -193,7 +228,6 @@ unsafe fn configure_published_profile() {
     );
     let xsave_leaf = __cpuid_count(0xD, 0);
     let supported_xcr0 = u64::from(xsave_leaf.eax) | (u64::from(xsave_leaf.edx) << 32);
-    let required_mask = XSTATE_MASK.load(Ordering::Acquire);
     assert_eq!(
         supported_xcr0 & required_mask,
         required_mask,
@@ -205,7 +239,7 @@ unsafe fn configure_published_profile() {
     );
     if AVX2_ENABLED.load(Ordering::Acquire) {
         assert!(
-            max_leaf >= 7 && (__cpuid_count(7, 0).ebx & CPUID_EXT_FEATURE_AVX2) != 0,
+            leaf7_ebx & CPUID_EXT_FEATURE_AVX2 != 0,
             "SIMD invariant: CPU lacks BSP-required AVX2"
         );
     }
@@ -268,11 +302,26 @@ unsafe fn xstate_layout_fingerprint(mask: u64) -> u64 {
 
 pub fn mode_name() -> &'static str {
     match SIMD_MODE.load(Ordering::Acquire) {
+        SIMD_MODE_XSAVE if avx512_enabled() => "xsave-avx512",
         SIMD_MODE_XSAVE if avx2_enabled() => "xsave-avx2",
         SIMD_MODE_XSAVE if avx_enabled() => "xsave-avx",
         SIMD_MODE_XSAVE => "xsave-sse",
         _ => "fxsave-sse",
     }
+}
+
+/// Enabled AVX, AVX2, XSAVEOPT and AVX-512 (bits 0..=3), and the raw
+/// `CPUID.7.0:EBX` CPU capability bits, for boot evidence.
+pub fn feature_summary() -> (u64, u64) {
+    let bits = u64::from(avx_enabled())
+        | (u64::from(avx2_enabled()) << 1)
+        | (u64::from(XSAVEOPT_ENABLED.load(Ordering::Acquire)) << 2)
+        | (u64::from(avx512_enabled()) << 3);
+    #[cfg(target_arch = "x86_64")]
+    let leaf7_ebx = u64::from(cpuid7_ebx(__cpuid(0).eax));
+    #[cfg(not(target_arch = "x86_64"))]
+    let leaf7_ebx = 0;
+    (bits, leaf7_ebx)
 }
 
 pub fn avx_enabled() -> bool {
@@ -281,6 +330,10 @@ pub fn avx_enabled() -> bool {
 
 pub fn avx2_enabled() -> bool {
     AVX2_ENABLED.load(Ordering::Acquire)
+}
+
+fn avx512_enabled() -> bool {
+    XSTATE_MASK.load(Ordering::Acquire) & XFEATURE_AVX512 == XFEATURE_AVX512
 }
 
 #[inline]
@@ -309,8 +362,8 @@ pub unsafe fn restore_state(area: &SimdState) {
 }
 
 /// Destroy all user-visible FP/vector data at an opt-in register-IPC return.
-/// XCR0 admits only x87/SSE/YMM. FNINIT alone leaves physical x87/MMX data
-/// untouched: overwrite all eight physical registers before emptying the stack.
+/// FNINIT leaves physical x87/MMX data untouched: overwrite all eight
+/// physical registers before emptying the stack.
 ///
 /// # Safety
 /// IRQs must be masked. The caller restores the entering MXCSR/control word
@@ -367,11 +420,13 @@ pub unsafe extern "C" fn clear_ipc_registers() {
     }
 }
 
-/// Zero every XMM/YMM register.
+/// Zero every enabled vector register, including all AVX-512 state.
 #[inline(always)]
 unsafe fn clear_vector_registers() {
     unsafe {
-        if avx_enabled() {
+        if avx512_enabled() {
+            clear_avx512_vector_registers();
+        } else if avx_enabled() {
             core::arch::asm!("vzeroall", clobber_abi("C"), options(nostack));
         } else {
             core::arch::asm!(
@@ -398,63 +453,66 @@ unsafe fn clear_vector_registers() {
     }
 }
 
+/// A zero XSTATE_BV makes XRSTOR initialize the selected vector components,
+/// including opmask and ZMM16-31 which VZEROALL does not touch. x87 is excluded;
+/// the IPC epilogue restores the caller's MXCSR after sanitizing the data.
+#[inline(always)]
+unsafe fn clear_avx512_vector_registers() {
+    static INIT: SimdState = SimdState::new();
+    unsafe {
+        asm!(
+            "xrstor64 [{ptr}]",
+            ptr = in(reg) &INIT,
+            in("eax") (XFEATURE_SSE | XFEATURE_WIDE) as u32,
+            in("edx") 0u32,
+            clobber_abi("C"),
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+}
+
 /// The sixteen `ymm` upper halves, in register order.
 #[repr(C, align(32))]
 struct YmmUpperHalves([u8; YMM_UPPER_HALF_BYTES]);
 
-/// Custody of the `ymm` upper halves across kernel code that uses wide SIMD.
+/// Runs kernel wide SIMD under custody of the vector state the legacy XMM
+/// entry save omits. A VEX write can zero destination bits above 256 too;
+/// on AVX-512 boots we preserve YMM, both ZMM components and opmask state.
 ///
-/// Neither kernel entry path saves them. The syscall stub and the interrupt
-/// stubs both save `xmm0`-`xmm15` with legacy `movdqu`, which leaves bits
-/// 255:128 exactly as the kernel left them — and *any* VEX-encoded instruction
-/// rewrites those bits, including a 128-bit one, which zeroes them. So a section
-/// of kernel code that executes wide SIMD while a user task's upper halves are
-/// live has to give them back itself.
-///
-/// The section is not a critical section. It needs no interrupt mask and it
-/// survives preemption and migration: the scheduler's per-task `XSAVE`/`XRSTOR`
-/// pair restores the whole register file at resume, and the saved copy rides the
-/// task's own kernel stack. It nests safely for the same reason — an inner
-/// section saves whatever the outer one was mid-way through and puts it back.
-///
-/// `tools/xtask/src/build/nucleus_audit.rs` audits the linked image for VEX
-/// instructions outside the symbols this bracket covers, so a new wide-SIMD
-/// dependency fails the build instead of silently corrupting a caller.
-#[must_use = "the upper halves are restored when the section is dropped"]
-pub struct WideSimdSection {
-    /// `None` when AVX is not enabled for this boot, in which case nothing in
-    /// the kernel can reach a VEX instruction and the section is inert.
-    saved: Option<YmmUpperHalves>,
-}
-
-/// Takes custody of the `ymm` upper halves until the returned value is dropped.
-pub fn wide_simd_section() -> WideSimdSection {
+/// Nesting and ordinary preemption/migration are safe: each snapshot lives on
+/// its own kernel stack and task switching retains the full register file.
+/// An IPC lane switch that elides the task image must not suspend the section.
+/// The linked-image audit rejects VEX/EVEX outside the covered symbols.
+#[inline]
+pub fn wide_simd_section<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "x86_64")]
-    if avx_enabled() {
+    if avx512_enabled() {
+        // SAFETY: this boot installed the full mask and matching layouts on
+        // all CPUs. Only this branch needs the larger scratch image.
+        return unsafe { wide_avx512_section(f) };
+    } else if avx_enabled() {
         let mut saved = YmmUpperHalves([0u8; YMM_UPPER_HALF_BYTES]);
-        // SAFETY: `avx_enabled()` is only published after XCR0 admits the YMM
-        // component on this CPU, and `saved` is 32-byte aligned storage for
-        // exactly the sixteen halves the save writes.
-        unsafe {
-            save_ymm_upper_halves(&mut saved);
-        }
-        return WideSimdSection { saved: Some(saved) };
+        // SAFETY: all CPUs on this boot admit YMM, and `saved` has exactly
+        // the layout required by the save/restore pair.
+        unsafe { save_ymm_upper_halves(&mut saved) };
+        let result = f();
+        unsafe { restore_ymm_upper_halves(&saved) };
+        return result;
     }
-    WideSimdSection { saved: None }
+    f()
 }
 
-impl Drop for WideSimdSection {
-    fn drop(&mut self) {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(saved) = self.saved.as_ref() {
-            // SAFETY: the halves were saved on a CPU whose XCR0 admits YMM, and
-            // AVX enablement is immutable for the boot, so the restore is valid
-            // on whichever CPU the section ends on.
-            unsafe {
-                restore_ymm_upper_halves(saved);
-            }
-        }
-    }
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+unsafe fn wide_avx512_section<R>(f: impl FnOnce() -> R) -> R {
+    let mut saved = SimdState::new();
+    // Use plain XSAVE for a fresh image: XSAVEOPT could skip unmodified
+    // components restored from a different buffer. Exclude XMM/x87, which
+    // are not part of the bracket; YMM in the mask also saves/restores MXCSR.
+    unsafe { xsave(&mut saved, XFEATURE_WIDE) };
+    let result = f();
+    unsafe { xrstor(&saved, XFEATURE_WIDE) };
+    result
 }
 
 #[inline]
@@ -467,10 +525,7 @@ pub unsafe fn copy_fast(src: *const u8, dst: *mut u8, len: usize) {
     }
 
     if avx_enabled() && len >= YMM_COPY_THRESHOLD_BYTES {
-        let _wide_simd = wide_simd_section();
-        unsafe {
-            copy_ymm(src, dst, len);
-        }
+        wide_simd_section(|| unsafe { copy_ymm(src, dst, len) });
         return;
     }
 
@@ -797,7 +852,81 @@ unsafe fn write_cr4(value: u64) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+
+    #[test]
+    fn xstate_selection_keeps_avx512_atomic_and_leaves_unrelated_state_disabled() {
+        assert_eq!(select_xstate_mask(0, 0, 0), None);
+        let avx = CPUID_FEATURE_AVX;
+        let baseline = XFEATURE_BASE | XFEATURE_YMM;
+        let full = baseline | XFEATURE_AVX512;
+        let supported = full | (1 << 9);
+        assert_eq!(select_xstate_mask(0, 0, supported), Some(XFEATURE_BASE));
+        assert_eq!(select_xstate_mask(avx, 0, supported), Some(baseline));
+        assert_eq!(
+            select_xstate_mask(avx, CPUID_EXT_FEATURE_AVX512F, supported),
+            Some(full)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "CPUID advertises AVX512F without its required XSTATE components")]
+    fn an_avx512_advertisement_with_missing_opmask_is_rejected() {
+        select_xstate_mask(
+            CPUID_FEATURE_AVX,
+            CPUID_EXT_FEATURE_AVX512F,
+            (XFEATURE_BASE | XFEATURE_WIDE) & !XFEATURE_OPMASK,
+        );
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx512_hardware_round_trip_and_ipc_reset_cover_zmm_and_opmask() {
+        let leaf1 = __cpuid(1);
+        if cpuid7_ebx(__cpuid(0).eax) & CPUID_EXT_FEATURE_AVX512F == 0
+            || leaf1.ecx & (1 << 27) == 0
+            || unsafe { core::arch::x86_64::_xgetbv(0) } & 0xe7 != 0xe7
+        {
+            std::eprintln!("skipped AVX-512 hardware test: host OS does not enable it");
+            return;
+        }
+
+        unsafe {
+            asm!(
+                "vpternlogd zmm15, zmm15, zmm15, 255",
+                "vpternlogd zmm31, zmm31, zmm31, 255",
+                "kxnorw k7, k7, k7",
+                clobber_abi("C"), options(nostack),
+            );
+            wide_avx512_section(|| {
+                asm!(
+                    "vzeroupper", // Kernel AVX can clobber YMM and ZMM0–15 upper bits.
+                    "vpxord zmm31, zmm31, zmm31",
+                    "kxorw k7, k7, k7",
+                    clobber_abi("C"), options(nostack),
+                );
+            });
+            let mut restored = [0u8; 130];
+            asm!(
+                "vmovdqu64 [{ptr}], zmm15",
+                "vmovdqu64 [{ptr} + 64], zmm31",
+                "kmovw [{ptr} + 128], k7",
+                ptr = in(reg) restored.as_mut_ptr(), options(nostack),
+            );
+            clear_avx512_vector_registers();
+            let mut cleared = [0xffu8; 130];
+            asm!(
+                "vmovdqu64 [{ptr}], zmm15",
+                "vmovdqu64 [{ptr} + 64], zmm31",
+                "kmovw [{ptr} + 128], k7",
+                ptr = in(reg) cleared.as_mut_ptr(), options(nostack),
+            );
+            assert_eq!(restored[16..], [0xff; 114]);
+            assert_eq!(cleared, [0; 130]);
+        }
+    }
 
     #[test]
     fn a_wide_simd_section_covers_every_register_the_entry_stubs_leave_behind() {
@@ -833,9 +962,8 @@ mod tests {
         // XCR0. Executing `vextractf128` before that is #UD, so the guard has
         // to take the inert path rather than trust the caller to check.
         assert!(!avx_enabled());
-        let section = wide_simd_section();
-        assert!(section.saved.is_none());
-        drop(section);
+        assert!(!avx512_enabled());
+        assert_eq!(wide_simd_section(|| 7), 7);
     }
 
     #[test]

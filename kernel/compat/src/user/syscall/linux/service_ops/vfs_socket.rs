@@ -1425,6 +1425,21 @@ pub fn syscall_linux_vfs_write(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
     })())
 }
 
+/// Write a prefix of a window buffer. Resolve and retain one exact Memfd
+/// description: a concurrent close/reuse cannot redirect the write to a file.
+pub(in crate::user::syscall::linux) fn write_win32_ui_memfd(
+    fd: u64, user_ptr: u64, user_len: u64,
+) -> u64 {
+    linux_result((|| {
+        let (handle, rights, _, _pin) = current_handle_and_rights_pinned(fd, false, true)?;
+        validate_handle_entry_for_io(&handle, rights, true, true)?;
+        let multitask::KernelHandle::Memfd(memfd) = handle else {
+            return Err(LINUX_EBADF);
+        };
+        kernel_vfs_result(super::local_memfd_io::write_at(&memfd, user_ptr, user_len, 0))
+    })())
+}
+
 pub fn syscall_linux_vfs_pwrite64(fd: u64, user_ptr: u64, user_len: u64, offset: u64) -> u64 {
     linux_result((|| {
         if offset > i64::MAX as u64 {

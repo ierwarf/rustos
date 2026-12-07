@@ -39,6 +39,12 @@ mod smp_qualification_ops;
 mod proc_exit_watch;
 mod support;
 mod syscalld_ops;
+mod win32_ui_transport;
+pub(super) use win32_ui_transport::dispatch_win32_ui;
+
+pub(super) fn debug_print(ptr: u64, len: u64) -> u64 {
+    debug_ops::syscall_linux_rustos_debug_print(ptr, len)
+}
 
 pub(crate) use broker_ops::{service_retired_task_runtime_cleanup, terminate_process_once_and_finalize, RETIRED_TASK_CLEANUP_BUDGET};
 pub(crate) use runtime_maintenance::{drain_ipc_call_profile, service_deferred_transfer_releases};

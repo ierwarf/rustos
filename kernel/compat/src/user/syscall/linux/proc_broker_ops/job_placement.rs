@@ -86,7 +86,7 @@ mod tests {
         let commit = broker.split_once("pub(super) fn syscall_linux_rustos_proc_commit_broker(").unwrap().1;
         let select = commit.find("job_placement::spawn_job(state.job, args.requester_pid)").unwrap();
         let reserve = commit.find("reserve_process_spawn_transaction_in(Some(job))").unwrap();
-        assert!(select < reserve && reserve < commit.find("address_space_from_mappings(&state.mappings)").unwrap());
+        assert!(select < reserve && reserve < commit.find("address_space_from_mappings(&state.mappings, Some(job))").unwrap());
         let prepare = broker.split_once("pub(super) fn syscall_linux_rustos_proc_prepare_broker(").unwrap().1;
         assert!(prepare.find("job_placement::resolve_prepare_job(loader_pid, &args)").unwrap()
             < prepare.find("let state = ProcPrepareState").unwrap());

@@ -252,6 +252,8 @@ pub fn linux_key_code_to_rustos(code: u32) -> Option<KeyCode> {
         110 => KeyCode::Insert,
         111 => KeyCode::Delete,
         119 => KeyCode::Pause,
+        122 => KeyCode::Hangul,
+        123 => KeyCode::Hanja,
         125 => KeyCode::LeftMeta,
         126 => KeyCode::RightMeta,
         127 => KeyCode::Menu,
@@ -342,8 +344,13 @@ mod tests {
     }
 
     #[test]
-    fn print_screen_and_pause_linux_key_codes_round_trip() {
-        for (linux, key) in [(99, KeyCode::PrintScreen), (119, KeyCode::Pause)] {
+    fn system_and_korean_layout_keys_round_trip() {
+        for (linux, key) in [
+            (99, KeyCode::PrintScreen),
+            (119, KeyCode::Pause),
+            (122, KeyCode::Hangul),
+            (123, KeyCode::Hanja),
+        ] {
             assert_eq!(linux_key_code_to_rustos(linux), Some(key));
             assert_eq!(rustos_key_code_to_linux(key as u32), Some(linux as u16));
         }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 
-use keyboard_core::{KeyAction, KeyCode, KeyboardDriver};
+use keyboard_core::{KeyAction, KeyboardDriver};
 use rustos_user_abi::{console as console_abi, device as device_abi, syscall as syscall_abi};
 
 use console_abi::{

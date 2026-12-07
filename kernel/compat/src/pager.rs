@@ -1001,11 +1001,22 @@ pub fn record_anonymous_fault_census() {
 /// `mem-account-total`: arg0 = used pages, arg1 = `private << 32 | shared`
 /// summed over every live process leaf ledger. `mem-account-kernel`: arg0 =
 /// page-table pages charged to jobs, arg1 = pages of the largest private
-/// holder. `mem-account-top-N`: arg0 = pid, arg1 = `private << 32 | shared`.
-/// Emitted only while free memory is under a quarter of usable, so a healthy
-/// boot is not charged for it.
+/// holder. `mem-account-heap`: arg0/arg1 = heap pages total/used.
+/// `mem-account-heap-spans`: arg0 = live heap allocations, arg1 = provenance
+/// table slots. `mem-account-top-N`: arg0 = pid, arg1 = `private << 32 | shared`.
+/// All but `mem-account-heap-spans` are emitted only while free memory is
+/// under a quarter of usable, so a healthy boot is not charged for them.
 fn record_memory_account() {
     use rustos_user_abi::pager::PAGER_PAGE_BYTES;
+    // The live-span count is the only heap signal that predicts the provenance
+    // table's growth, so it is reported on every census, not only under pressure.
+    let (live_spans, tracker_slots) = mm_api::heap::tracked_allocations();
+    nucleus_core::debug::record_milestone(
+        nucleus_core::debug::LogCategory::Compat,
+        "mem-account-heap-spans",
+        live_spans as u64,
+        tracker_slots as u64,
+    );
     let usable = mm_api::phys::usable_bytes() / PAGER_PAGE_BYTES;
     let free = mm_api::phys::free_bytes() / PAGER_PAGE_BYTES;
     if free.saturating_mul(4) > usable {
@@ -1034,6 +1045,7 @@ fn record_memory_account() {
             heap_used as u64 / PAGER_PAGE_BYTES,
         );
     }
+
     for (index, entry) in top[..count].iter().enumerate() {
         let name = [
             "mem-account-top-0",

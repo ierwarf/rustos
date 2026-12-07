@@ -327,6 +327,23 @@ pub const SYS_RUSTOS_INPUT_READ_CHECK_BROKER: u64 = 0x5255_0068;
 /// writes, and invalidation policy. Ring 0 stores only clean DVM-proof-bound
 /// 4 KiB frames and copies exact hits to callers without a `vfsd` IPC hop.
 pub const SYS_RUSTOS_VFS_CLEAN_CACHE_BROKER: u64 = 0x5255_0070;
+
+/// Windows-personality access to ordinary Unix stream sockets and memfd I/O.
+/// RDI selects a WIN32_UI_* operation; RSI, RDX, R10 are its arguments.
+/// Returns a descriptor, byte count, zero, or a negative errno. Wayland itself
+/// is entirely userspace and this call grants no compositor/device authority.
+pub const SYS_RUSTOS_WIN32_UI_TRANSPORT: u64 = 0x5255_0071;
+pub const WIN32_UI_SOCKET: u64 = 0;
+pub const WIN32_UI_CONNECT: u64 = 1;
+pub const WIN32_UI_SENDMSG: u64 = 2;
+pub const WIN32_UI_RECVMSG: u64 = 3;
+pub const WIN32_UI_MEMFD_CREATE: u64 = 4;
+pub const WIN32_UI_MEMFD_WRITE: u64 = 5;
+pub const WIN32_UI_CLOSE: u64 = 6;
+/// Receive `(fd, msghdr, absolute monotonic deadline in ns)`. Pending input
+/// wins over expiry; a receive that would still block at expiry returns EAGAIN.
+/// RUSTOS PE QueryPerformanceCounter uses the same monotonic time base.
+pub const WIN32_UI_RECVMSG_UNTIL: u64 = 7;
 pub const VFS_CLEAN_CACHE_ABI_VERSION: u32 = 1;
 pub const VFS_CLEAN_CACHE_OP_SUPPLY: u32 = 1;
 pub const VFS_CLEAN_CACHE_OP_BIND: u32 = 2;

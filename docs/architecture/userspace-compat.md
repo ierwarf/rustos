@@ -47,8 +47,10 @@ Notes:
 
 ### Windows PE
 
-The PE path supports console-class PE32+ amd64 executables. Native Win32
-GUI apps are limited until the compositor adds the Win32 GDI bridge.
+The PE path supports PE32+ amd64 consoles and an initial userspace Win32 GUI
+bridge. The desktop shortcut **win ui test** runs an ordinary Unicode Win32 PE
+against the staged `user32.dll`, `gdi32.dll`, and `imm32.dll`. This is not yet
+general Win32 GUI or WoW64 support; see [the ABI and probe](../ai/abi/winui.md).
 
 ```text
 runtimed
@@ -57,7 +59,10 @@ runtimed
        read the bounded section table with positioned I/O and enforce the same image gate
        map PE main image at an admitted randomized base
        load_system_dll_registry (system/registry/compat/windows-system-dlls.txt)
-       preload system DLLs (ntdll, kernel32, kernelbase, msvcrt, ucrtbase, ...)
+       preload startup system DLLs only (alias targets + apisetschema); the other
+       registry DLLs (Wine advapi32/ole32/shell32/... application-compat set) are
+       mapped by ntdll from disk on demand, so a process pays only for imports.
+       ProcessParameters.DllPath = <exe dir>;C:\windows\system32 (app dir first)
        resolve_import_closure (imports + forwarders)
        build_windows_runtime_blob (argv/env, locale, heap, IO)
        SYS_RUSTOS_PROC_SET_WINDOWS_RUNTIME_BROKER
@@ -94,8 +99,8 @@ Native Wayland clients in the tree:
 
 - `apps/wayclick`: pointer click smoke test.
 - `apps/shell`: console-hosted shell launching surface.
-- `apps/windows/*`: PE demos that render through the runtime's console
-  service.
+- `apps/windows/win-ui-test`: PE window and GDI/IMM probe over Wayland SHM;
+  the other PE samples use the console service.
 
 ### Compatibility Direction
 
@@ -152,8 +157,10 @@ runtimed (또는 initd autostart)
 
 ### Windows PE
 
-PE 경로는 console-class PE32+ amd64 실행 파일을 지원합니다. native Win32
-GUI app은 compositor에 Win32 GDI bridge가 들어오기 전까지 제한적입니다.
+PE 경로는 amd64 PE32+ 콘솔과 초기 Win32 GUI 브리지를 지원합니다. 바탕화면의
+**win ui test**는 `user32.dll`·`gdi32.dll`·`imm32.dll`을 호출하는 Unicode PE
+프로그램입니다. 일반 Win32 GUI나 WoW64 호환을 의미하지는 않습니다.
+[ABI와 검증 방법](../ai/abi/winui.md)을 참고하세요.
 
 ```text
 runtimed

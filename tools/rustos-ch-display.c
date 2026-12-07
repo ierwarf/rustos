@@ -15,6 +15,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "rustos-ch-keymap.h"
 
 #define DISPLAY_MSG_MAGIC 0x52534450u /* "RSDP" */
 #define DISPLAY_MSG_NEW_BUFFER 1u
@@ -98,6 +99,7 @@ struct AppState {
     int pending_fd;
 
     int kbd_fd;
+    struct ChKeyboard keyboard;
     int tablet_fd;
     guint input_timer_id;
 
@@ -854,22 +856,50 @@ static gboolean on_scroll_event(GtkWidget *widget, GdkEventScroll *ev, gpointer 
     return TRUE;
 }
 
+static void send_keyboard_events(struct AppState *app, const struct VirtioInputEventWire *events, size_t count) {
+    if (write_all_nonblock(&app->kbd_fd, events, count * sizeof(*events))) {
+        return;
+    }
+    /* A partial packet cannot share the stream with the next key event. */
+    if (app->kbd_fd >= 0) close(app->kbd_fd);
+    app->kbd_fd = -1;
+    app->keyboard = (struct ChKeyboard){0};
+}
+
+static void release_keyboard(struct AppState *app) {
+    struct VirtioInputEventWire pkts[CH_KEY_MAX + 1];
+    size_t count = 0;
+    for (uint16_t code = 1; code <= CH_KEY_MAX; ++code) {
+        if (app->keyboard.guest_owners[code])
+            pkts[count++] = (struct VirtioInputEventWire){VIRTIO_INPUT_EV_KEY, code, 0};
+    }
+    app->keyboard = (struct ChKeyboard){0};
+    if (count && app->kbd_fd >= 0) {
+        pkts[count++] = (struct VirtioInputEventWire){VIRTIO_INPUT_EV_SYN, 0, 0};
+        send_keyboard_events(app, pkts, count);
+    }
+}
+
+static gboolean on_keyboard_focus_out(GtkWidget *widget, GdkEventFocus *ev, gpointer user_data) {
+    (void)widget;
+    (void)ev;
+    release_keyboard((struct AppState *)user_data);
+    return FALSE;
+}
+
 static gboolean on_key_event(GtkWidget *widget, GdkEventKey *ev, gpointer user_data) {
     (void)widget;
     struct AppState *app = (struct AppState *)user_data;
-    if (ev->hardware_keycode < 9) {
-        return FALSE;
+    if (app->kbd_fd < 0) return FALSE;
+    bool pressed = ev->type == GDK_KEY_PRESS;
+    uint16_t evdev_code = ch_keyboard_event(&app->keyboard, ev->hardware_keycode, ev->keyval, pressed);
+    if (evdev_code) {
+        struct VirtioInputEventWire pkts[2] = {
+            {VIRTIO_INPUT_EV_KEY, evdev_code, pressed ? 1 : 0},
+            {VIRTIO_INPUT_EV_SYN, 0, 0},
+        };
+        send_keyboard_events(app, pkts, 2);
     }
-    uint16_t evdev_code = (uint16_t)(ev->hardware_keycode - 8);
-    if (evdev_code == 0 || evdev_code > 248) {
-        return FALSE;
-    }
-    int32_t value = (ev->type == GDK_KEY_PRESS) ? 1 : 0;
-    struct VirtioInputEventWire pkts[2] = {
-        {VIRTIO_INPUT_EV_KEY, evdev_code, value},
-        {VIRTIO_INPUT_EV_SYN, 0, 0},
-    };
-    send_input_events(&app->kbd_fd, pkts, 2);
     return TRUE;
 }
 
@@ -939,7 +969,8 @@ int main(int argc, char **argv) {
         GDK_SCROLL_MASK |
         GDK_SMOOTH_SCROLL_MASK |
         GDK_KEY_PRESS_MASK |
-        GDK_KEY_RELEASE_MASK
+        GDK_KEY_RELEASE_MASK |
+        GDK_FOCUS_CHANGE_MASK
     );
 
     g_signal_connect(app.gl_area, "realize", G_CALLBACK(on_gl_realize), &app);
@@ -951,6 +982,7 @@ int main(int argc, char **argv) {
     g_signal_connect(app.gl_area, "scroll-event", G_CALLBACK(on_scroll_event), &app);
     g_signal_connect(app.gl_area, "key-press-event", G_CALLBACK(on_key_event), &app);
     g_signal_connect(app.gl_area, "key-release-event", G_CALLBACK(on_key_event), &app);
+    g_signal_connect(app.gl_area, "focus-out-event", G_CALLBACK(on_keyboard_focus_out), &app);
 
     gtk_container_add(GTK_CONTAINER(app.window), app.gl_area);
     if (app.maximize) {
@@ -966,6 +998,7 @@ int main(int argc, char **argv) {
 
     if (app.reconnect_timer_id) g_source_remove(app.reconnect_timer_id);
     close_scanout_channel(&app);
+    release_keyboard(&app);
     if (app.kbd_fd >= 0) close(app.kbd_fd);
     if (app.tablet_fd >= 0) close(app.tablet_fd);
     g_ptr_array_free(app.resources, TRUE);

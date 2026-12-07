@@ -73,9 +73,7 @@ use crate::user::sysops::usermem;
 const STATUS_NOT_MAPPED_VIEW: u64 = 0xc000_0019;
 const STATUS_FREE_VM_NOT_AT_BASE: u64 = 0xc000_009f;
 const STATUS_MEMORY_NOT_ALLOCATED: u64 = 0xc000_00a0;
-const WIN32_VA_FLOOR: u64 = 0x0000_0000_0010_0000;
-const WIN32_DYNAMIC_VA_START: u64 = 0x0000_0001_0000_0000;
-const WIN32_DYNAMIC_VA_END: u64 = 0x0000_7fff_0000_0000;
+const WIN32_ALLOCATION_GRANULARITY: u64 = 64 * 1024;
 const SEC_IMAGE: u64 = 0x0100_0000;
 const MAX_PE_SECTION_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WIN32_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -1156,58 +1154,55 @@ fn vmas_overlap(vmas: &[Win32MappedView], start: u64, end: u64) -> bool {
     })
 }
 
+/// Search only the admitted user aperture shared by PE startup and Win32 VM.
+/// A conflict names an occupied range intersecting the candidate. Skipping
+/// past it preserves first-fit in either direction without probing unmappable
+/// or already reserved space one allocation granule at a time.
+fn search_win32_va(
+    len: u64,
+    top_down: bool,
+    mut conflict: impl FnMut(u64, u64) -> Result<Option<core::ops::Range<u64>>, paging::AddressSpaceError>,
+) -> Option<u64> {
+    if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
+        return None;
+    }
+    let mask = WIN32_ALLOCATION_GRANULARITY - 1;
+    let lowest = (paging::USER_SPACE_BASE + mask) & !mask;
+    let highest = paging::USER_SPACE_END_EXCLUSIVE.checked_sub(len)? & !mask;
+    let mut start = if top_down { highest } else { lowest };
+    while (lowest..=highest).contains(&start) {
+        let Some(occupied) = conflict(start, start + len).ok()? else {
+            return Some(start);
+        };
+        start = if top_down {
+            occupied.start.checked_sub(len)? & !mask
+        } else {
+            occupied.end.checked_add(mask)? & !mask
+        };
+    }
+    None
+}
+
 fn find_free_win32_va(
     address_space: &paging::ProcessAddressSpace,
     vmas: &[Win32MappedView],
-    min_addr: u64,
-    max_addr: u64,
     len: u64,
     top_down: bool,
 ) -> Option<u64> {
-    let step = 0x1_0000_u64; // 64 KiB Windows allocation granularity.
     let pages = usize::try_from(len / PAGE_SIZE).ok()?;
-    if pages == 0 {
-        return None;
-    }
-    if !top_down {
-        let mut cursor = (min_addr.max(WIN32_VA_FLOOR) + (step - 1)) & !(step - 1);
-        while let Some(end) = cursor.checked_add(len) {
-            if end > max_addr {
-                return None;
-            }
-            if !vmas_overlap(vmas, cursor, end)
-                && address_space
-                    .user_range_is_unmapped(VirtAddr::new(cursor), pages)
-                    .unwrap_or(false)
-            {
-                return Some(cursor);
-            }
-            if let Some(conflicting) = vmas.iter().find(|v| cursor < v.base + v.size && end > v.base)
-            {
-                cursor = ((conflicting.base + conflicting.size) + (step - 1)) & !(step - 1);
-            } else {
-                cursor = cursor.checked_add(step)?;
+    search_win32_va(len, top_down, |start, end| {
+        for vma in vmas {
+            let limit = vma.base.saturating_add(vma.size);
+            if start < limit && end > vma.base {
+                return Ok(Some(vma.base..limit));
             }
         }
-        None
-    } else {
-        let mut cursor = (max_addr.checked_sub(len)?) & !(step - 1);
-        while cursor >= min_addr.max(WIN32_VA_FLOOR) {
-            let end = cursor + len;
-            if !vmas_overlap(vmas, cursor, end)
-                && address_space
-                    .user_range_is_unmapped(VirtAddr::new(cursor), pages)
-                    .unwrap_or(false)
-            {
-                return Some(cursor);
-            }
-            if cursor < step {
-                break;
-            }
-            cursor -= step;
-        }
-        None
-    }
+        // Image/stack/runtime pages installed by loaderd need not have a
+        // Win32 VMA record. Ask the page tables for the exact conflict.
+        address_space
+            .first_mapped_user_page(VirtAddr::new(start), pages)
+            .map(|page| page.map(|va| va.as_u64()..va.as_u64() + PAGE_SIZE))
+    })
 }
 
 pub(super) fn alloc_win32_zeroed_pages(
@@ -1222,8 +1217,6 @@ pub(super) fn alloc_win32_zeroed_pages(
         let base = find_free_win32_va(
             st.address_space(),
             &st.win32_objects().vmas,
-            WIN32_DYNAMIC_VA_START,
-            WIN32_DYNAMIC_VA_END,
             map_len,
             false,
         )?;
@@ -1495,7 +1488,7 @@ fn nt_allocate_virtual_memory(
 
         let target_base = if aligned_base != 0 {
             let end = aligned_base.checked_add(len).ok_or(STATUS_INVALID_PARAMETER)?;
-            if end >= paging::USER_SPACE_END_EXCLUSIVE || aligned_base < paging::USER_SPACE_BASE {
+            if end > paging::USER_SPACE_END_EXCLUSIVE || aligned_base < paging::USER_SPACE_BASE {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             if vmas_overlap(&process_state.win32_objects().vmas, aligned_base, end)
@@ -1511,8 +1504,6 @@ fn nt_allocate_virtual_memory(
             find_free_win32_va(
                 process_state.address_space(),
                 &process_state.win32_objects().vmas,
-                WIN32_DYNAMIC_VA_START,
-                WIN32_DYNAMIC_VA_END,
                 len,
                 top_down,
             )
@@ -3352,7 +3343,7 @@ fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
             let Some(b_end) = b.checked_add(mapped_len) else {
                 return Err(STATUS_INVALID_PARAMETER);
             };
-            if b < paging::USER_SPACE_BASE || b_end >= paging::USER_SPACE_END_EXCLUSIVE {
+            if b < paging::USER_SPACE_BASE || b_end > paging::USER_SPACE_END_EXCLUSIVE {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             if vmas_overlap(&st.win32_objects().vmas, b, b_end)
@@ -3368,8 +3359,6 @@ fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
             find_free_win32_va(
                 st.address_space(),
                 &st.win32_objects().vmas,
-                WIN32_DYNAMIC_VA_START,
-                WIN32_DYNAMIC_VA_END,
                 mapped_len,
                 false,
             )
@@ -3431,10 +3420,14 @@ fn map_pe_image_section(
     if file_len == 0 || file_len > MAX_PE_SECTION_FILE_BYTES {
         return STATUS_NO_MEMORY;
     }
+    let profiling = option_env!("RUSTOS_PE_STARTUP_PROFILE").is_some();
+    let start = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
     let mut image_bytes = vec![0_u8; file_len];
+    let allocated = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
     let Ok(read) = vfs_socket::kernel_vfs_pread_bytes(fd, 0, &mut image_bytes) else {
         return STATUS_INVALID_PARAMETER;
     };
+    let loaded = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
     let data = &image_bytes[..read];
     let Some(pe) = parse_pe64_headers(data) else {
         return STATUS_INVALID_PARAMETER;
@@ -3449,37 +3442,29 @@ fn map_pe_image_section(
         return STATUS_NO_MEMORY;
     };
 
-    let preferred = if requested_base != 0 {
-        align_down_page(requested_base)
-    } else if pe.image_base >= WIN32_VA_FLOOR && pe.image_base < WIN32_DYNAMIC_VA_END {
-        align_down_page(pe.image_base)
+    let preferred = align_down_page(if requested_base != 0 {
+        requested_base
     } else {
-        0
-    };
+        pe.image_base
+    });
 
     let result = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let can_use_preferred = preferred != 0
-            && preferred
-                .checked_add(map_size)
-                .map_or(false, |end| end < paging::USER_SPACE_END_EXCLUSIVE)
-            && !vmas_overlap(&st.win32_objects().vmas, preferred, preferred + map_size)
-            && st
-                .address_space()
-                .user_range_is_unmapped(VirtAddr::new(preferred), pages)
-                .unwrap_or(false);
+        let preferred_end = preferred.checked_add(map_size).filter(|end| {
+            preferred >= paging::USER_SPACE_BASE && *end <= paging::USER_SPACE_END_EXCLUSIVE
+        });
+        let can_use_preferred = preferred_end.is_some_and(|end| {
+            !vmas_overlap(&st.win32_objects().vmas, preferred, end)
+                && st
+                    .address_space()
+                    .user_range_is_unmapped(VirtAddr::new(preferred), pages)
+                    .unwrap_or(false)
+        });
 
         let target_base = if can_use_preferred {
             preferred
         } else {
-            find_free_win32_va(
-                st.address_space(),
-                &st.win32_objects().vmas,
-                WIN32_DYNAMIC_VA_START,
-                WIN32_DYNAMIC_VA_END,
-                map_size,
-                false,
-            )
-            .ok_or(STATUS_NO_MEMORY)?
+            find_free_win32_va(st.address_space(), &st.win32_objects().vmas, map_size, false)
+                .ok_or(STATUS_NO_MEMORY)?
         };
 
         st.address_space_mut()
@@ -3553,6 +3538,15 @@ fn map_pe_image_section(
 
     match result {
         Some(Ok(base)) => {
+            if profiling {
+                let mapped = crate::arch::rtc::monotonic_nanos();
+                crate::debug::write_debugcon_only_line(alloc::format!(
+                    "pe-startup: image bytes={file_len} alloc_us={} read_us={} map_us={}",
+                    allocated.saturating_sub(start) / 1000,
+                    loaded.saturating_sub(allocated) / 1000,
+                    mapped.saturating_sub(loaded) / 1000,
+                ).as_bytes());
+            }
             let _ = write_user_u64(base_ptr, base);
             let _ = write_user_u64(view_size_ptr, map_size);
             if base != pe.image_base {
@@ -3625,8 +3619,12 @@ fn map_nls_file_readonly(path: &str) -> Result<(u64, usize), u64> {
         let _ = vfs_socket::syscall_linux_vfs_close(fd);
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     }
+    let profiling = option_env!("RUSTOS_PE_STARTUP_PROFILE").is_some();
+    let start = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
     let mut data = vec![0_u8; len];
+    let allocated = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
     let read_res = vfs_socket::kernel_vfs_pread_bytes(fd, 0, &mut data);
+    let loaded = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
     let _ = vfs_socket::syscall_linux_vfs_close(fd);
     let n = read_res.map_err(linux_errno_to_ntstatus)?;
     data.truncate(n);
@@ -3637,8 +3635,6 @@ fn map_nls_file_readonly(path: &str) -> Result<(u64, usize), u64> {
         let base = find_free_win32_va(
             st.address_space(),
             &st.win32_objects().vmas,
-            WIN32_DYNAMIC_VA_START,
-            WIN32_DYNAMIC_VA_END,
             map_len,
             false,
         )
@@ -3666,6 +3662,15 @@ fn map_nls_file_readonly(path: &str) -> Result<(u64, usize), u64> {
         });
         Ok((base, data.len()))
     });
+    if profiling {
+        let finished = crate::arch::rtc::monotonic_nanos();
+        crate::debug::write_debugcon_only_line(alloc::format!(
+            "pe-startup: nls bytes={len} alloc_us={} read_us={} map_us={}",
+            allocated.saturating_sub(start) / 1000,
+            loaded.saturating_sub(allocated) / 1000,
+            finished.saturating_sub(loaded) / 1000,
+        ).as_bytes());
+    }
     mapped.unwrap_or(Err(STATUS_NO_MEMORY))
 }
 
@@ -4216,6 +4221,77 @@ fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
 mod tests {
     use super::*;
     use rustos_user_abi::syscall::{encode_two_path_payload, decode_two_path_payload, VfsStatFsWire};
+
+    #[test]
+    fn win32_va_search_starts_at_the_admitted_edge_in_both_directions() {
+        for (top_down, expected) in [
+            (false, paging::USER_SPACE_BASE),
+            (true, paging::USER_SPACE_END_EXCLUSIVE - WIN32_ALLOCATION_GRANULARITY),
+        ] {
+            let mut probes = 0;
+            let selected = search_win32_va(PAGE_SIZE, top_down, |start, end| {
+                probes += 1;
+                assert_eq!(start, expected);
+                assert_eq!(end, expected + PAGE_SIZE);
+                Ok(None)
+            });
+            assert_eq!(selected, Some(expected));
+            assert_eq!(probes, 1);
+        }
+        let aperture = paging::USER_SPACE_END_EXCLUSIVE - paging::USER_SPACE_BASE;
+        assert_eq!(
+            search_win32_va(aperture, true, |_, end| {
+                assert_eq!(end, paging::USER_SPACE_END_EXCLUSIVE);
+                Ok(None)
+            }),
+            Some(paging::USER_SPACE_BASE)
+        );
+        for len in [0, PAGE_SIZE - 1, aperture + PAGE_SIZE] {
+            assert_eq!(
+                search_win32_va(len, false, |_, _| panic!("invalid span must not probe")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn win32_va_search_skips_reserved_spans_and_independent_mapped_leaves() {
+        let granule = WIN32_ALLOCATION_GRANULARITY;
+        let offset = 8192 * granule;
+        let low = paging::USER_SPACE_BASE;
+        let high = paging::USER_SPACE_END_EXCLUSIVE;
+        let lower_leaf = low + offset + PAGE_SIZE;
+        let upper_leaf = high - offset - 2 * PAGE_SIZE;
+        for (top_down, reservation, leaf, expected) in [
+            (false, low..low + offset, lower_leaf, low + offset + granule),
+            (true, high - offset..high, upper_leaf, high - offset - 2 * granule),
+        ] {
+            let mut probes = 0;
+            let selected = search_win32_va(granule, top_down, |start, end| {
+                probes += 1;
+                if start < reservation.end && end > reservation.start {
+                    Ok(Some(reservation.clone()))
+                } else if (start..end).contains(&leaf) {
+                    Ok(Some(leaf..leaf + PAGE_SIZE))
+                } else {
+                    Ok(None)
+                }
+            });
+            assert_eq!(selected, Some(expected));
+            assert_eq!(probes, 3);
+        }
+    }
+
+    #[test]
+    fn win32_va_search_stops_on_a_page_table_error() {
+        let mut probes = 0;
+        let selected = search_win32_va(PAGE_SIZE, false, |_, _| {
+            probes += 1;
+            Err(paging::AddressSpaceError::NotMapped)
+        });
+        assert_eq!(selected, None);
+        assert_eq!(probes, 1);
+    }
 
     #[test]
     fn exiting_process_drops_only_its_own_delete_on_close_marks() {

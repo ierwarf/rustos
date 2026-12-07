@@ -720,11 +720,30 @@ mod tests {
     }
 
     #[test]
-    fn page_table_budget_follows_resident_pages_and_never_a_fixed_table() {
-        let default_frames = 4 * GIB_PAGES / PAGES_PER_TABLE_FRAME;
+    fn page_table_budget_follows_resident_pages_per_process_and_never_a_fixed_table() {
+        let per_process_frames = 2 * GIB_PAGES / PAGES_PER_TABLE_FRAME;
         let plan = budget_plan(12, 48, 12 * 2 * GIB_PAGES, &machine(256, 0));
         let (_, bytes) = plan.classes.iter().copied().find(|(c, _)| *c == JOB_KMEM_CLASS_PAGE_TABLE).unwrap();
-        assert_eq!(bytes, default_frames * 4096 * crate::application_grant::PAGE_TABLE_SPARSITY_FACTOR);
+        assert_eq!(
+            bytes,
+            12 * per_process_frames * 4096 * crate::application_grant::PAGE_TABLE_SPARSITY_FACTOR
+        );
+    }
+
+    /// A browser's renderers each map the same binary and libraries, so their
+    /// tables add up past what one copy of RAM would need. The old per-Job
+    /// bound (64 MiB at 4 GiB) refused the 61st-process fork of a live Chrome
+    /// session with ENOMEM at 17309 table pages.
+    #[test]
+    fn page_table_budget_admits_a_browser_process_tree_that_shares_its_mappings() {
+        let m = machine(16384, 0);
+        let granted = crate::application_grant::grant(&m, &crate::application_grant::Committed::default(), &rustos_user_abi::application_request::ApplicationRequest { processes: 0, threads: 0, memory_pages_per_process: 0 }).unwrap();
+        let plan = budget_plan(granted.processes, granted.threads, granted.job_memory_pages(), &m);
+        let (_, bytes) = plan.classes.iter().copied().find(|(c, _)| *c == JOB_KMEM_CLASS_PAGE_TABLE).unwrap();
+        let observed_table_pages = 17_309;
+        assert!(granted.processes >= 61);
+        assert!(bytes / 4096 > observed_table_pages, "budget {} pages", bytes / 4096);
+        assert!(bytes <= 4 * GIB_PAGES * 4096 / crate::application_grant::PAGE_TABLE_RAM_DIVISOR);
     }
 
     #[test]

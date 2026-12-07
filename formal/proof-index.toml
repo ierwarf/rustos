@@ -38,7 +38,7 @@ harnesses = [
   "accepted_pe_import_thunk_has_valid_identity_and_bound",
   "little_endian_byte_fields_are_decoded_exactly",
   "pe_section_u32_fields_are_decoded_exactly",
-  "accepted_pe_section_is_bounded_and_wx_exclusive",
+  "accepted_pe_section_is_bounded",
 ]
 depends_on = []
 

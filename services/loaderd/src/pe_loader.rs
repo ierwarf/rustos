@@ -351,9 +351,7 @@ fn materialize_pe_section(
     }
     if virtual_address < minimum_section_rva
         || !virtual_address.is_multiple_of(section_alignment)
-        || (raw_size != 0
-            && (!raw_offset.is_multiple_of(file_alignment)
-                || !raw_size.is_multiple_of(file_alignment)))
+        || (raw_size != 0 && !raw_offset.is_multiple_of(file_alignment))
     {
         return Err(ENOEXEC);
     }
@@ -606,13 +604,29 @@ fn ensure_system_dll_loaded(
     Ok(modules.len() - 1)
 }
 
+fn is_startup_system_dll(entry: &SystemDllEntry) -> bool {
+    dll_name_eq(entry.base_name.as_bytes(), b"apisetschema")
+        || BUILTIN_SYSTEM_DLL_ALIASES
+            .iter()
+            .any(|(_, target)| dll_name_eq(entry.base_name.as_bytes(), target.as_bytes()))
+}
+
 fn preload_system_dlls(
     registry: &[SystemDllEntry],
     modules: &mut Vec<LoadedPeModule>,
     next_base: &mut u64,
     deadline: AbsoluteDeadline,
 ) -> Result<(), i32> {
-    for entry in registry.iter().take(PE_MAX_IMPORT_MODULES) {
+    // Only the modules every Windows process needs before ntdll can start are
+    // mapped here (the alias targets plus the API-set schema). The registry
+    // also lists the application-compat DLLs; ntdll maps those from disk on
+    // demand, so a process pays only for what it imports. Mapping all of them
+    // would cost every PE process their whole footprint and silently drop the
+    // entries past the module cap.
+    for entry in registry.iter().filter(|entry| is_startup_system_dll(entry)) {
+        if modules.len() >= PE_MAX_IMPORT_MODULES {
+            return Err(ENOEXEC);
+        }
         if modules
             .iter()
             .any(|module| dll_name_eq(module.base_name.as_bytes(), entry.base_name.as_bytes()))

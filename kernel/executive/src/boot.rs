@@ -238,6 +238,10 @@ pub(crate) unsafe fn initialize_kernel(boot_info_ptr: *const BootInfo) {
         "simd initialized mode={}",
         hal_api::simd_mode_name(),
     );
+    let (simd_bits, cpuid7_ebx) = hal_api::simd_feature_summary();
+    // arg0: enabled AVX, AVX2, XSAVEOPT, AVX-512 (bits 0..=3);
+    // arg1: the CPU's raw CPUID.7.0:EBX capabilities.
+    debug::record_milestone(debug::LogCategory::Boot, "simd-profile", simd_bits, cpuid7_ebx);
     io_services::init_boot_info(boot_info_ptr);
     let transport_hint =
         io_services::boot_volume_transport_hint().unwrap_or(BootVolumeTransport::Unknown);

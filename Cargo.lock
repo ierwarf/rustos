@@ -1543,6 +1543,7 @@ dependencies = [
  "driver-domain-protocol",
  "embedded-graphics",
  "fontdue",
+ "input-evdev",
  "keyboard-core",
  "libc",
  "observability-client",

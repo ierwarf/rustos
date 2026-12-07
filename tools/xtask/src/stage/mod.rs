@@ -1959,7 +1959,10 @@ fn write_windows_dll_registry(config: &Config, manifests: &[PackageManifest]) ->
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow!("non-utf8 DLL name in {}", artifact_dir.display()))?;
-            if !name.to_ascii_lowercase().ends_with(".dll") {
+            // `.drv`/`.cpl` modules (winspool.drv, bthprops.cpl) are ordinary
+            // PE imports by name.
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".dll") && !lower.ends_with(".drv") && !lower.ends_with(".cpl") {
                 continue;
             }
             lines.push(path_join_unix(&manifest.install.path, Path::new(&name))?);

@@ -1234,9 +1234,17 @@ fn recv_core(
     max_len: usize,
     flags: u64,
 ) -> Result<kernel_ps::api::UnixReceivedMessage, i64> {
+    recv_core_until(sock, max_len, flags, deadline_from_us(sock.rcvtimeo_us()))
+}
+
+fn recv_core_until(
+    sock: &UnixSocketHandle,
+    max_len: usize,
+    flags: u64,
+    deadline: Option<Deadline>,
+) -> Result<kernel_ps::api::UnixReceivedMessage, i64> {
     let nonblocking = sock.nonblocking() || flags & linux_abi::MSG_DONTWAIT != 0;
     let peek = flags & linux_abi::MSG_PEEK != 0;
-    let deadline = deadline_from_us(sock.rcvtimeo_us());
     loop {
         match sock.try_recv(max_len, peek) {
             Ok(msg) => {
@@ -1496,6 +1504,15 @@ pub(in crate::user::syscall::linux) fn try_recvmsg(
     msg_ptr: u64,
     flags: u64,
 ) -> Option<u64> {
+    try_recvmsg_until(fd, msg_ptr, flags, None)
+}
+
+pub(in crate::user::syscall::linux) fn try_recvmsg_until(
+    fd: u64,
+    msg_ptr: u64,
+    flags: u64,
+    deadline: Option<Deadline>,
+) -> Option<u64> {
     let sock = pin_unix_socket(fd)?;
     Some(linux_result((|| {
         let mut hdr: linux_abi::LinuxMsghdr = read_user_struct(msg_ptr)?;
@@ -1505,7 +1522,16 @@ pub(in crate::user::syscall::linux) fn try_recvmsg(
         let total_cap = iovec_payload_total_len(&iovs)?.min(MAX_UNIX_IO_BYTES);
         let control_cap = usize::try_from(hdr.msg_controllen).map_err(|_| LINUX_EINVAL)?;
 
-        let msg = recv_core(&sock.0, total_cap, flags & !MSG_WAITALL)?;
+        let recv_flags = flags & !MSG_WAITALL;
+        let effective_deadline = deadline.or_else(|| deadline_from_us(sock.0.rcvtimeo_us()));
+        let msg = match recv_core_until(&sock.0, total_cap, recv_flags, effective_deadline) {
+            // An input wake can coincide with expiry. Honor any now-readable
+            // bytes before reporting expiry to an explicit deadline caller.
+            Err(LINUX_EAGAIN) if deadline.is_some() => {
+                recv_core_until(&sock.0, total_cap, recv_flags | linux_abi::MSG_DONTWAIT, None)?
+            }
+            result => result?,
+        };
         let mut rights = PassedHandlesGuard(msg.rights);
 
         let copied = write_iovec_payload_with_mode(&iovs, &msg.data, UserCopyMode::Pointer)?;

@@ -1297,12 +1297,10 @@ names = [
 ]
 capacity = "MAX_TRACKED_CPUS"
 
-# Wide-SIMD custody. Neither kernel entry path saves the `ymm` upper halves --
-# the syscall stub and the interrupt stubs both use legacy `movdqu`, which
-# preserves bits 255:128 rather than restoring them -- and every VEX-encoded
-# instruction rewrites those bits, a 128-bit one by zeroing them. So kernel code
-# that executes wide SIMD while a user task's registers are live owns the
-# custody, through `wide_simd_section`.
+# Wide-SIMD custody. Kernel entry uses legacy `movdqu` and preserves but
+# does not save the YMM upper halves or AVX-512 components. Kernel code that
+# executes wide SIMD while user registers are live owns custody through
+# `wide_simd_section`.
 #
 # `tools/xtask/src/build/nucleus_audit.rs` audits the linked image for VEX
 # instructions in symbols outside the covered set, which catches a *new*
@@ -1314,7 +1312,8 @@ capacity = "MAX_TRACKED_CPUS"
 path = "kernel/io-manager/src/io/dvm_block.rs"
 tokens = [
     "fn verify_epoch_signature_with_key(",
-    "let _wide_simd = crate::arch::simd::wide_simd_section();",
+    "crate::arch::simd::wide_simd_section(|| {",
+    "VerifyingKey::from_bytes(",
     "key.verify_strict(",
 ]
 

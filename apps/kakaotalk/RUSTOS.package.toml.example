@@ -1,0 +1,24 @@
+id = "kakaotalk"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "prebuilt-app"
+source = "bundle"
+
+[install]
+path = "apps/kakaotalk"
+layout = "directory"
+
+# Local import of the pinned official x64 installer (tools/agent/import-kakaotalk.py).
+# The desktop entry launches the extracted PE64 directly: RustOS cannot run the
+# installer itself (an i386 NSIS stub). This is installation/discovery only; the
+# Win32 surface KakaoTalk needs is not implemented (docs/ai/abi/winui.md).
+[[desktop.entries]]
+display_name = "KakaoTalk"
+image = "apps/kakaotalk/KakaoTalk.exe"
+exec = "/apps/kakaotalk/KakaoTalk.exe"
+weight_micros = 1000
+console_hosted = false
+launch = "new-session"

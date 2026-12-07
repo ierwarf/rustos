@@ -1135,8 +1135,14 @@ slots actually free.
 **Byte budgets** (`budget_plan`) are documented unit costs times the granted
 counts, so a budget cannot disagree with its grant: `Thread` = threads x the
 observed `kernel_stack_bytes`; `HandleTable` 256 KiB, `IpcEndpoint` 128 KiB,
-`Vma` 128 KiB, `IpcMessage` 512 KiB per granted process; `PageTable` = dense
-table frames (`min(job pages, M) / 512` x 4 KiB) times a sparsity factor of 8;
+`Vma` 128 KiB, `IpcMessage` 512 KiB per granted process; `PageTable` = the
+larger of the dense table frames for the Job's resident pages
+(`min(job pages, M) / 512` x 4 KiB) and the per-process dense frames
+(`min(pages per process, M) / 512`) summed over the granted processes, times a
+sparsity factor of 8, the sum capped at `M / 8` frames (every process owns its
+own tables and a page shared by many processes needs an entry in each, so one
+copy of RAM under-counts a process tree; the old bound refused a live Chrome
+`fork` with `ENOMEM` at 17309 table pages against 16384);
 `DeviceBuffer` = two `APP_BUFFER_CLIENT_QUOTA_BYTES`, a device aperture that is
 not per process; sessions = 4 per process; `memory.high` = 4/5 of the Job page
 limit. These unit costs are Ring3 policy (kernel accounting semantics are the

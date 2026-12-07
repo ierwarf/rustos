@@ -57,7 +57,10 @@ use rustos_user_abi::syscall::{ServiceCapability,
 const PAGE_SIZE: u64 = 4096;
 const SPAWN_FLAG_LOGICAL_ADMIN: u64 = 1;
 const MAX_PROC_PREPARES: usize = 128;
-const MAX_MAPPINGS_PER_PREPARE: usize = 4096;
+/// One entry per initialized 4 KiB page of a PE image (the loader coalesces
+/// zero-fill runs), so this bounds the copied payload at 64 MiB per prepare;
+/// a 31 MiB packed executable needs about 7,700 entries.
+const MAX_MAPPINGS_PER_PREPARE: usize = 16384;
 const MAX_EXEC_TICKETS: usize = 128;
 const MAX_EXEC_TRANSITIONS: usize = MAX_EXEC_TICKETS;
 const MAX_DEFERRED_ACTIVATIONS: usize = 128;
@@ -732,7 +735,7 @@ pub(super) fn syscall_linux_rustos_proc_commit_broker(args_ptr: u64) -> u64 {
             args.prepare_handle,
             state.mappings.len() as u64,
         );
-        let address_space = address_space_from_mappings(&state.mappings)?;
+        let address_space = address_space_from_mappings(&state.mappings, Some(job))?;
         nucleus_core::debug::record_milestone(
             nucleus_core::debug::LogCategory::Compat,
             "proc-commit-address-space-done",
@@ -1202,7 +1205,10 @@ pub(super) fn syscall_linux_rustos_proc_exec_target_broker(args_ptr: u64) -> u64
         };
         #[cfg(rustos_lifecycle_trace)]
         let exec_started = crate::arch::clock::monotonic_nanos();
-        let address_space = address_space_from_mappings(&state.mappings)?;
+        let address_space = address_space_from_mappings(
+            &state.mappings,
+            multitask::process_job(args.target_pid),
+        )?;
         #[cfg(rustos_lifecycle_trace)]
         let mapped_at = crate::arch::clock::monotonic_nanos();
         let session = if args.console_session == 0 {
@@ -1709,11 +1715,22 @@ fn exec_image_private_ranges(mappings: &[Box<MappingEntry>]) -> Vec<(u64, u64, u
     ranges
 }
 
+/// Builds the image's address space. It is bound to `job`'s execution-memory
+/// class before any page is mapped, so a writable, executable section (a
+/// packed PE) maps only into a Job that permits it and fails closed (EFAULT
+/// from the protection check) in a strict one. The same class is re-bound at
+/// publication, which requires it to be unchanged.
 fn address_space_from_mappings(
     mappings: &[Box<MappingEntry>],
+    job: Option<multitask::JobId>,
 ) -> Result<crate::memory::paging::ProcessAddressSpace, i64> {
     let mut address_space = crate::memory::paging::ProcessAddressSpace::new()
         .map_err(address_space_error_to_linux_errno)?;
+    if let Some(policy) = job.and_then(multitask::job_exec_memory_policy) {
+        if !address_space.bind_exec_memory_policy(policy) {
+            return Err(LINUX_EINVAL);
+        }
+    }
     let mut shared_bytes = 0u64;
     let mut copied_bytes = 0u64;
     for (index, mapping) in mappings.iter().enumerate() {
@@ -2079,7 +2096,6 @@ fn validate_mapping_region(target_addr: u64, mem_len: u64, flags: u64) -> Result
         | PROC_BROKER_MAP_PRIVATE;
     if flags & !supported != 0
         || flags & PROC_BROKER_MAP_PRIVATE == 0
-        || flags & PROC_BROKER_MAP_WRITE != 0 && flags & PROC_BROKER_MAP_EXEC != 0
     {
         return Err(LINUX_EINVAL);
     }
@@ -2257,7 +2273,7 @@ mod refactor_tests {
     }
 
     #[test]
-    fn validate_mapping_region_enforces_window_alignment_and_wx_exclusion() {
+    fn validate_mapping_region_enforces_window_and_alignment() {
         let base = PROC_BROKER_USER_SPACE_BASE;
         assert_eq!(
             validate_mapping_region(base, PAGE_SIZE, PROC_BROKER_MAP_READ | PROC_BROKER_MAP_PRIVATE),
@@ -2267,13 +2283,15 @@ mod refactor_tests {
             validate_mapping_region(base, PAGE_SIZE, PROC_BROKER_MAP_READ),
             Err(LINUX_EINVAL)
         );
+        // Writable plus executable is the address space's per-Job decision,
+        // not this syntactic filter's.
         assert_eq!(
             validate_mapping_region(
                 base,
                 PAGE_SIZE,
                 PROC_BROKER_MAP_PRIVATE | PROC_BROKER_MAP_WRITE | PROC_BROKER_MAP_EXEC
             ),
-            Err(LINUX_EINVAL)
+            Ok(())
         );
         assert_eq!(
             validate_mapping_region(base + 1, PAGE_SIZE, PROC_BROKER_MAP_PRIVATE),

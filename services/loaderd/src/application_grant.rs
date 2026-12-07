@@ -64,6 +64,10 @@ pub const PAGE_TABLE_FRAME_BYTES: u64 = PAGE_BYTES;
 /// Sparse mappings need more table frames than dense ones. The budget allows
 /// this multiple of the dense minimum (`pages / PAGES_PER_TABLE_FRAME` frames).
 pub const PAGE_TABLE_SPARSITY_FACTOR: u64 = 8;
+/// Table frames never exceed this fraction of physical memory, however many
+/// processes a Job holds: page tables are frames, so one Job may not turn
+/// more than `1 / PAGE_TABLE_RAM_DIVISOR` of RAM into mapping metadata.
+pub const PAGE_TABLE_RAM_DIVISOR: u64 = 8;
 /// Descriptor-table slot bytes (`Class::HandleTable`) one process may pin.
 pub const HANDLE_TABLE_BYTES_PER_PROCESS: u64 = 256 * 1024;
 /// Reserved endpoint queue bytes (`Class::IpcEndpoint`) one process may pin.
@@ -355,16 +359,29 @@ pub struct BudgetPlan {
 /// - `HandleTable` / `IpcEndpoint` / `Vma` / `IpcMessage` = processes x the
 ///   per-process unit cost.
 /// - `PageTable` = the dense table frames for the pages that can really be
-///   resident (`min(job pages, physical pages)`), times the sparsity factor.
+///   resident, times the sparsity factor. Every process owns its own tables, and
+///   a page shared by several processes (a binary, a library, a shared memory
+///   file) is billed once as a frame but needs a table entry in each, so the
+///   bound is the per-process resident pages summed over the processes, not
+///   `min(job pages, physical pages)` once. The sum is capped at
+///   `ram_pages / PAGE_TABLE_RAM_DIVISOR` frames.
 /// - `DeviceBuffer` = a fixed number of client quotas for the whole Job.
 pub fn budget_plan(
     processes: u64, threads: u64, job_memory_pages: u64, machine: &Machine,
 ) -> BudgetPlan {
     let resident_pages = job_memory_pages.min(machine.ram_pages);
     let dense_frames = resident_pages.div_ceil(PAGES_PER_TABLE_FRAME).max(1);
-    let page_table_bytes = dense_frames
-        .saturating_mul(PAGE_TABLE_FRAME_BYTES)
-        .saturating_mul(PAGE_TABLE_SPARSITY_FACTOR);
+    let per_process_pages = (job_memory_pages / processes.max(1)).min(machine.ram_pages);
+    let per_process_frames = per_process_pages.div_ceil(PAGES_PER_TABLE_FRAME).max(1);
+    let table_frames = dense_frames
+        .saturating_mul(PAGE_TABLE_SPARSITY_FACTOR)
+        .max(
+            per_process_frames
+                .saturating_mul(processes.max(1))
+                .saturating_mul(PAGE_TABLE_SPARSITY_FACTOR)
+                .min(machine.ram_pages / PAGE_TABLE_RAM_DIVISOR),
+        );
+    let page_table_bytes = table_frames.saturating_mul(PAGE_TABLE_FRAME_BYTES);
     BudgetPlan {
         processes,
         sessions: processes.saturating_mul(SESSIONS_PER_PROCESS).max(1),
@@ -626,7 +643,9 @@ mod tests {
         assert_eq!(class(JOB_KMEM_CLASS_DEVICE_BUFFER), 2 * APP_BUFFER_CLIENT_QUOTA_BYTES);
         assert_eq!(
             class(JOB_KMEM_CLASS_PAGE_TABLE),
-            (4 * GIB_PAGES / PAGES_PER_TABLE_FRAME) * PAGE_TABLE_FRAME_BYTES * PAGE_TABLE_SPARSITY_FACTOR
+            (16 * (2 * GIB_PAGES / PAGES_PER_TABLE_FRAME) * PAGE_TABLE_SPARSITY_FACTOR)
+                .min(m.ram_pages / PAGE_TABLE_RAM_DIVISOR)
+                * PAGE_TABLE_FRAME_BYTES
         );
         assert_eq!(plan.sessions, 16 * SESSIONS_PER_PROCESS);
         assert_eq!(plan.memory_high_pages, granted.job_memory_pages() * 4 / 5);

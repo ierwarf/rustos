@@ -180,18 +180,21 @@ pub enum KeyCode {
     ArrowRight,
     PrintScreen,
     Pause,
+    // Append new keys to preserve the native input wire discriminants.
+    Hangul,
+    Hanja,
 }
 
-const KEY_CODE_COUNT: usize = KeyCode::Pause as usize + 1;
+const KEY_CODE_COUNT: usize = KeyCode::Hanja as usize + 1;
 
 impl KeyCode {
     pub fn from_u32(value: u32) -> Option<Self> {
-        if value > KeyCode::Pause as u32 {
+        if value >= KEY_CODE_COUNT as u32 {
             return None;
         }
 
-        // `KeyCode` is a contiguous repr(u8) enum through `Pause`, checked
-        // immediately above.
+        // `KeyCode` is a contiguous repr(u8) enum; the range check above
+        // admits only defined discriminants.
         Some(unsafe { core::mem::transmute::<u8, KeyCode>(value as u8) })
     }
 }

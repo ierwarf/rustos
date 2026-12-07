@@ -2199,6 +2199,294 @@ fn keyboard_is_advertised_gets_a_keymap_and_receives_evdev_keys_with_modifiers()
         .find(|(o, op, _)| *o == 6 && *op == 4)
         .expect("wl_keyboard.modifiers on release");
     assert_eq!(u32::from_ne_bytes(modifiers.2[4..8].try_into().unwrap()), 0);
+
+    for (code, linux) in [(KeyCode::Hangul, 122), (KeyCode::Hanja, 123)] {
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_PRESSED, Modifiers::empty())));
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_RELEASED, Modifiers::empty())));
+        pump(&mut display, &mut state);
+        let edges: Vec<_> = wire::events(&mut sock)
+            .into_iter()
+            .filter(|(object, opcode, _)| *object == 6 && *opcode == 3)
+            .map(|(_, _, data)| {
+                (u32::from_ne_bytes(data[8..12].try_into().unwrap()),
+                 u32::from_ne_bytes(data[12..16].try_into().unwrap()))
+            })
+            .collect();
+        assert_eq!(edges, [(linux, 1), (linux, 0)]);
+    }
+}
+
+/// Registry global name for `interface`, via a fresh `wl_registry` (id `registry`).
+fn global_name(
+    display: &mut wayland_server::Display<super::WaylandState>,
+    state: &mut super::WaylandState,
+    sock: &mut std::os::unix::net::UnixStream,
+    registry: u32,
+    interface: &str,
+) -> u32 {
+    wire::send(sock, &wire::message(1, 1, &wire::u32s(&[registry])));
+    pump(display, state);
+    for (_, op, p) in wire::events(sock) {
+        if op == 0 {
+            let len = u32::from_ne_bytes(p[4..8].try_into().unwrap()) as usize;
+            if &p[8..8 + len - 1] == interface.as_bytes() {
+                return u32::from_ne_bytes(p[..4].try_into().unwrap());
+            }
+        }
+    }
+    panic!("{interface} is not advertised");
+}
+
+/// A client with a keyboard, an enabled `zwp_text_input_v3` (object 9) and the
+/// keyboard focus. Returns the events seen during setup.
+fn text_input_client() -> (
+    wayland_server::Display<super::WaylandState>,
+    super::WaylandState,
+    std::os::unix::net::UnixStream,
+    Vec<(u32, u16, Vec<u8>)>,
+) {
+    let (mut display, mut state, mut sock, client_id, surface) = seat_client();
+    let name = global_name(&mut display, &mut state, &mut sock, 7, "zwp_text_input_manager_v3");
+    let mut args = wire::u32s(&[name]);
+    args.extend(wire::string("zwp_text_input_manager_v3"));
+    args.extend(wire::u32s(&[1, 8]));
+    wire::send(&mut sock, &wire::message(7, 0, &args));
+    // get_text_input(id 9, seat 3); enable; commit. `seat_client` made keyboard 6.
+    wire::send(&mut sock, &wire::message(8, 1, &wire::u32s(&[9, 3])));
+    state.set_keyboard_focus(Some(super::KeyboardFocus { surface, client_id }));
+    wire::send(&mut sock, &wire::message(9, 1, &[]));
+    wire::send(&mut sock, &wire::message(9, 7, &[]));
+    pump(&mut display, &mut state);
+    let setup = wire::events(&mut sock);
+    (display, state, sock, setup)
+}
+
+#[test]
+fn a_held_hangul_key_is_repeated_by_the_input_method_until_released() {
+    use crate::sys::{InputEvent, INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED, INPUT_KIND_KEYBOARD};
+    use keyboard_core::{KeyCode, Modifiers};
+    use std::time::{Duration, Instant};
+
+    let (mut display, mut state, mut sock, _) = text_input_client();
+    let key = |code: KeyCode, action: u16| InputEvent {
+        kind: INPUT_KIND_KEYBOARD,
+        action,
+        code: code as u32,
+        value0: 0,
+        value1: 0,
+        modifiers: u32::from(Modifiers::empty().bits()),
+        text: 0,
+    };
+    let commits = |sock: &mut std::os::unix::net::UnixStream| -> Vec<String> {
+        wire::events(sock)
+            .into_iter()
+            .filter(|(o, op, _)| *o == 9 && *op == 3)
+            .filter_map(|(_, _, p)| {
+                let len = u32::from_ne_bytes(p[..4].try_into().unwrap()) as usize;
+                (len > 0).then(|| String::from_utf8(p[4..4 + len - 1].to_vec()).unwrap())
+            })
+            .collect()
+    };
+    assert!(state.keyboard_input(key(KeyCode::Hangul, INPUT_ACTION_PRESSED)));
+    assert!(state.keyboard_input(key(KeyCode::Hangul, INPUT_ACTION_RELEASED)));
+    for code in [KeyCode::G, KeyCode::K] {
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_PRESSED)));
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_RELEASED)));
+    }
+    pump(&mut display, &mut state);
+    wire::events(&mut sock);
+
+    // Hold ㅏ: nothing repeats before the delay, then 하 is committed and
+    // another ㅏ starts, once per interval.
+    assert!(state.keyboard_input(key(KeyCode::K, INPUT_ACTION_PRESSED)));
+    let held = Instant::now();
+    state.ime_repeat_tick(held);
+    pump(&mut display, &mut state);
+    assert_eq!(commits(&mut sock), ["하"]);
+    assert!(state.next_ime_repeat().unwrap() > held + Duration::from_millis(500));
+    state.ime_repeat_tick(held + Duration::from_millis(700));
+    pump(&mut display, &mut state);
+    assert_eq!(commits(&mut sock), ["ㅏ"], "one repeat per due tick");
+    assert!(state.next_ime_repeat().is_some());
+
+    assert!(state.keyboard_input(key(KeyCode::K, INPUT_ACTION_RELEASED)));
+    assert!(state.next_ime_repeat().is_none(), "release stops the repeat");
+    state.ime_repeat_tick(held + Duration::from_secs(5));
+    pump(&mut display, &mut state);
+    assert!(commits(&mut sock).is_empty());
+}
+
+#[test]
+fn text_input_receives_hangul_preedit_and_commits_before_the_key_that_ends_it() {
+    use crate::sys::{InputEvent, INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED, INPUT_KIND_KEYBOARD};
+    use keyboard_core::{KeyCode, Modifiers};
+
+    let (mut display, mut state, mut sock, setup) = text_input_client();
+    assert!(setup.iter().any(|e| e.0 == 9 && e.1 == 0), "text_input.enter: {setup:?}");
+
+    let key = |code: KeyCode, action: u16, modifiers: Modifiers| InputEvent {
+        kind: INPUT_KIND_KEYBOARD,
+        action,
+        code: code as u32,
+        value0: 0,
+        value1: 0,
+        modifiers: u32::from(modifiers.bits()),
+        text: 0,
+    };
+    let none = Modifiers::empty();
+    let tap = |state: &mut super::WaylandState, code: KeyCode| {
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_PRESSED, none)));
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_RELEASED, none)));
+    };
+    // The text-input events of one `done`: (preedit, commit).
+    let updates = |sock: &mut std::os::unix::net::UnixStream| {
+        let mut out = Vec::new();
+        let (mut preedit, mut commit) = (None, None);
+        for (object, op, p) in wire::events(sock) {
+            let text = |p: &[u8]| {
+                let len = u32::from_ne_bytes(p[..4].try_into().unwrap()) as usize;
+                (len > 0).then(|| String::from_utf8(p[4..4 + len - 1].to_vec()).unwrap())
+            };
+            match (object, op) {
+                (9, 2) => preedit = text(&p),
+                (9, 3) => commit = text(&p),
+                (9, 5) => out.push((preedit.take(), commit.take())),
+                (6, 3) => out.push((Some(format!("key {}", u32::from_ne_bytes(p[8..12].try_into().unwrap()))), None)),
+                _ => {}
+            }
+        }
+        out
+    };
+
+    // Latin mode: letters are ordinary wl_keyboard keys.
+    tap(&mut state, KeyCode::G);
+    pump(&mut display, &mut state);
+    assert_eq!(updates(&mut sock), [(Some("key 34".into()), None), (Some("key 34".into()), None)]);
+
+    // The Hangul key is consumed for a text-input client, then ㅎ ㅏ ㄴ.
+    tap(&mut state, KeyCode::Hangul);
+    for code in [KeyCode::G, KeyCode::K, KeyCode::S] {
+        tap(&mut state, code);
+    }
+    pump(&mut display, &mut state);
+    let seen = updates(&mut sock);
+    assert_eq!(
+        seen,
+        [
+            (Some("ㅎ".into()), None),
+            (Some("하".into()), None),
+            (Some("한".into()), None)
+        ],
+        "no raw wl_keyboard key may leak while composing"
+    );
+
+    // ㄴ+ㄱ is not a compound final, so 한 is committed and ㄱ starts the next syllable.
+    tap(&mut state, KeyCode::R);
+    pump(&mut display, &mut state);
+    assert_eq!(updates(&mut sock), [(Some("ㄱ".into()), Some("한".into()))]);
+
+    // Space ends the composition: the commit precedes the forwarded key.
+    tap(&mut state, KeyCode::Space);
+    pump(&mut display, &mut state);
+    assert_eq!(
+        updates(&mut sock),
+        [(None, Some("ㄱ".into())), (Some("key 57".into()), None), (Some("key 57".into()), None)]
+    );
+
+    // Ctrl+letter is a shortcut, never Hangul.
+    assert!(state.keyboard_input(key(KeyCode::C, INPUT_ACTION_PRESSED, Modifiers::CTRL)));
+    pump(&mut display, &mut state);
+    assert_eq!(updates(&mut sock), [(Some("key 46".into()), None)]);
+}
+
+#[test]
+fn text_input_commits_that_only_publish_state_keep_the_composition() {
+    use crate::sys::{InputEvent, INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED, INPUT_KIND_KEYBOARD};
+    use keyboard_core::{KeyCode, Modifiers};
+
+    let (mut display, mut state, mut sock, _) = text_input_client();
+    let key = |code: KeyCode, action: u16| InputEvent {
+        kind: INPUT_KIND_KEYBOARD,
+        action,
+        code: code as u32,
+        value0: 0,
+        value1: 0,
+        modifiers: u32::from(Modifiers::empty().bits()),
+        text: 0,
+    };
+    let tap = |state: &mut super::WaylandState, code: KeyCode| {
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_PRESSED)));
+        assert!(state.keyboard_input(key(code, INPUT_ACTION_RELEASED)));
+    };
+    let preedit_and_commit = |sock: &mut std::os::unix::net::UnixStream| {
+        let mut last = (None, None);
+        for (object, op, p) in wire::events(sock) {
+            let text = |p: &[u8]| {
+                let len = u32::from_ne_bytes(p[..4].try_into().unwrap()) as usize;
+                (len > 0).then(|| String::from_utf8(p[4..4 + len - 1].to_vec()).unwrap())
+            };
+            match (object, op) {
+                (9, 2) => last.0 = text(&p),
+                (9, 3) => last.1 = text(&p),
+                _ => {}
+            }
+        }
+        last
+    };
+
+    tap(&mut state, KeyCode::Hangul);
+    // A client publishes state with a bare `commit` after each edit
+    // (set_cursor_rectangle, commit): that must not restart the syllable.
+    for code in [KeyCode::G, KeyCode::K] {
+        tap(&mut state, code);
+        wire::send(&mut sock, &wire::message(9, 6, &wire::u32s(&[0, 0, 1, 1])));
+        wire::send(&mut sock, &wire::message(9, 7, &[]));
+        pump(&mut display, &mut state);
+    }
+    assert_eq!(preedit_and_commit(&mut sock).0, Some("하".into()));
+    tap(&mut state, KeyCode::S);
+    pump(&mut display, &mut state);
+    assert_eq!(preedit_and_commit(&mut sock), (Some("한".into()), None));
+
+    // Disabling (e.g. the user moved to another field) drops the composition.
+    wire::send(&mut sock, &wire::message(9, 2, &[]));
+    wire::send(&mut sock, &wire::message(9, 7, &[]));
+    wire::send(&mut sock, &wire::message(9, 1, &[]));
+    wire::send(&mut sock, &wire::message(9, 7, &[]));
+    pump(&mut display, &mut state);
+    wire::events(&mut sock);
+    tap(&mut state, KeyCode::R);
+    pump(&mut display, &mut state);
+    assert_eq!(preedit_and_commit(&mut sock), (Some("ㄱ".into()), None), "no stale 한 committed");
+}
+
+#[test]
+fn hangul_key_reaches_a_client_without_text_input() {
+    use crate::sys::{InputEvent, INPUT_ACTION_PRESSED, INPUT_KIND_KEYBOARD};
+    use keyboard_core::{KeyCode, Modifiers};
+
+    let (mut display, mut state, mut sock, client_id, surface) = seat_client();
+    state.set_keyboard_focus(Some(super::KeyboardFocus { surface, client_id }));
+    pump(&mut display, &mut state);
+    wire::events(&mut sock);
+    let event = |code: KeyCode| InputEvent {
+        kind: INPUT_KIND_KEYBOARD,
+        action: INPUT_ACTION_PRESSED,
+        code: code as u32,
+        value0: 0,
+        value1: 0,
+        modifiers: u32::from(Modifiers::empty().bits()),
+        text: 0,
+    };
+    assert!(state.keyboard_input(event(KeyCode::Hangul)));
+    assert!(state.keyboard_input(event(KeyCode::G)));
+    pump(&mut display, &mut state);
+    let keys: Vec<u32> = wire::events(&mut sock)
+        .into_iter()
+        .filter(|(o, op, _)| *o == 6 && *op == 3)
+        .map(|(_, _, p)| u32::from_ne_bytes(p[8..12].try_into().unwrap()))
+        .collect();
+    assert_eq!(keys, [122, 34], "a client that composes itself still gets both keys");
 }
 
 mod arbitration;

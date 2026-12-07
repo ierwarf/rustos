@@ -34,6 +34,7 @@ read the sections you need, rather than paging from line 1 by habit.
 | Paging/page fault/pagerd/VMA | search the owning heading in `pager-protocol-contract.md` | exact pager/MM/compat/service symbol |
 | Logging/fault injection | search the owning heading in `contracts-infra.md` | exact config/source owner; `commands.md` only if invocation detail matters |
 | Runtime launch/session | search the owning heading in `contracts-infra.md` | runtime protocol/service symbol; search `contracts-abi.md` only for crossed IPC boundaries |
+| Windows window/message server (`winsrvd`, `wine_server_call`, Wine session shm) | `abi/winsrvd.md` (design only) | `abi/winui.md`, `vendor/wine/include/wine/server_protocol.h`, `kernel/compat/src/user/syscall/windows/sync/objects.rs` |
 | UI/rendering | scoped search in `services/uiserver/src` | `repo-map.md` only if ownership is unclear |
 | Performance optimization/profiling | `.agents/skills/rustos-performance-optimization/SKILL.md` | search `performance-hardening.md`, then measured owner and exact hot symbol |
 | Service waits on another service / overload / timeout-retry / mutation outcome after a lost reply | `service-concurrency-contract.md` | owning per-service doc named in its work-class table; `timeout-recovery.md` for recovery ownership |

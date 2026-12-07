@@ -31,6 +31,7 @@ use std::{
 };
 
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1;
+use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3;
 use wayland_protocols::wp::viewporter::server::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::server::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
@@ -69,6 +70,7 @@ mod data_device;
 mod dispatch_budget;
 mod dmabuf;
 mod extensions;
+mod hangul;
 mod input;
 mod keyboard;
 mod output;
@@ -82,6 +84,7 @@ mod snapshot_releases;
 mod state;
 mod subsurface;
 mod surface;
+mod text_input;
 #[cfg(test)]
 mod tests;
 mod viewport;
@@ -219,6 +222,7 @@ fn create_wayland_globals(handle: &DisplayHandle) {
         wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1::ExtIdleNotifierV1,
         _,
     >(2, ());
+    handle.create_global::<WaylandState, zwp_text_input_manager_v3::ZwpTextInputManagerV3, _>(1, ());
 }
 
 fn post_protocol_error<I: Resource>(resource: &I, message: String) {
@@ -646,6 +650,7 @@ impl WaylandCompositor {
         }
         crate::note_wayland_step(crate::WAYLAND_STEP_POINTER_FLUSH);
         self.state.flush_pointer_motion(false);
+        self.state.ime_repeat_tick(Instant::now());
         self.state.update_idle_notifications(Instant::now());
         crate::note_wayland_step(crate::WAYLAND_STEP_NONE);
         let tick_elapsed = tick_started.elapsed();
@@ -687,10 +692,17 @@ impl WaylandCompositor {
         self.state.pending_frame_callback_rect()
     }
 
-    pub(crate) fn next_pointer_motion_flush(&self) -> Option<Instant> {
-        self.state
+    /// Earliest compositor-side input timer: the batched pointer motion flush
+    /// or the held-key repeat of the input method.
+    pub(crate) fn next_input_timer(&self) -> Option<Instant> {
+        let pointer = self
+            .state
             .pointer_motion_pending
-            .then_some(self.state.next_pointer_motion_flush)
+            .then_some(self.state.next_pointer_motion_flush);
+        [pointer, self.state.next_ime_repeat()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub(crate) fn window_snapshots(&self) -> Vec<WaylandWindowSnapshot> {
@@ -1379,6 +1391,9 @@ struct WaylandState {
     output_resources: Vec<OutputResource>,
     pointer_resources: Vec<PointerResource>,
     keyboard_resources: Vec<KeyboardResource>,
+    /// `zwp_text_input_v3` objects and the compositor's built-in input method.
+    text_inputs: Vec<text_input::TextInputEntry>,
+    ime: text_input::ImeState,
     /// Handle used to create server-initiated objects (clipboard offers).
     display_handle: Option<DisplayHandle>,
     data_devices: Vec<DataDeviceResource>,

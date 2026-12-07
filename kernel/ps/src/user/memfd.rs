@@ -1024,7 +1024,7 @@ enum SpanDirection {
 /// Copies `len` bytes between the contiguous buffer `buf` and the page-backed
 /// byte range starting at `offset`, one page-bounded piece at a time. A span of
 /// at least one page takes ONE wide-SIMD section for all its pieces
-/// (`copy_fast` would save and restore the YMM upper halves for every 4 KiB
+/// (`copy_fast` would save and restore wide state for every 4 KiB
 /// piece); shorter spans use `copy_fast`'s own small-copy paths.
 ///
 /// # Safety
@@ -1039,27 +1039,33 @@ unsafe fn copy_frame_span(
     direction: SpanDirection,
 ) {
     let wide = len >= PAGE_SIZE && crate::arch::simd::avx_enabled();
-    let _section = wide.then(crate::arch::simd::wide_simd_section);
-    let mut copied = 0usize;
-    while copied < len {
-        let absolute = offset + copied;
-        let page_offset = absolute % PAGE_SIZE;
-        let piece = (len - copied).min(PAGE_SIZE - page_offset);
-        // SAFETY: bounds above keep the piece inside one retained page.
-        let frame = unsafe { frame_ptr(frames[absolute / PAGE_SIZE]).add(page_offset) };
-        let (src, dst) = match direction {
-            SpanDirection::ToFrames => (unsafe { buf.add(copied) } as *const u8, frame),
-            SpanDirection::FromFrames => (frame as *const u8, unsafe { buf.add(copied) }),
-        };
-        // SAFETY: both ranges are valid for `piece` bytes and disjoint.
-        unsafe {
-            if wide {
-                crate::arch::simd::copy_ymm(src, dst, piece);
-            } else {
-                crate::arch::simd::copy_fast(src, dst, piece);
+    let copy = || {
+        let mut copied = 0usize;
+        while copied < len {
+            let absolute = offset + copied;
+            let page_offset = absolute % PAGE_SIZE;
+            let piece = (len - copied).min(PAGE_SIZE - page_offset);
+            // SAFETY: bounds above keep the piece inside one retained page.
+            let frame = unsafe { frame_ptr(frames[absolute / PAGE_SIZE]).add(page_offset) };
+            let (src, dst) = match direction {
+                SpanDirection::ToFrames => (unsafe { buf.add(copied) } as *const u8, frame),
+                SpanDirection::FromFrames => (frame as *const u8, unsafe { buf.add(copied) }),
+            };
+            // SAFETY: both ranges are valid for `piece` bytes and disjoint.
+            unsafe {
+                if wide {
+                    crate::arch::simd::copy_ymm(src, dst, piece);
+                } else {
+                    crate::arch::simd::copy_fast(src, dst, piece);
+                }
             }
+            copied += piece;
         }
-        copied += piece;
+    };
+    if wide {
+        crate::arch::simd::wide_simd_section(copy);
+    } else {
+        copy();
     }
 }
 

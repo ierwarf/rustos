@@ -1,8 +1,10 @@
 //! Untimed ring-3 witnesses for the opt-in FP/vector clobber contract.
 use rustos_user_abi::syscall::IpcRegisterResult;
 
+const IMAGE_BYTES: usize = 642; // FXSAVE, ZMM15, ZMM31, K7 (low 16 bits).
+
 #[repr(C, align(64))]
-struct Image([u8; 576]);
+struct Image([u8; IMAGE_BYTES]);
 
 /// Capture immediately after SYSCALL, before Rust may reuse caller-saved XMM.
 /// This deliberately seeds physical x87/MMX and both ends of the vector bank.
@@ -45,20 +47,21 @@ unsafe fn checked_syscall_mode(
     register: bool,
     mode: u64,
 ) -> (IpcRegisterResult, bool) {
-    let mut before = Image([0; 576]);
-    let mut after = Image([0; 576]);
+    let mut before = Image([0; IMAGE_BYTES]);
+    let mut after = Image([0; IMAGE_BYTES]);
     let controls = [
         0x1f80u32 | ((operation as u32 & 3) << 13),
         0x037f | ((operation as u32 & 3) << 10),
     ];
-    let avx = unsafe {
-        let cpuid = core::arch::x86_64::__cpuid(1);
-        if cpuid.ecx & (1 << 27) != 0 {
-            core::arch::x86_64::_xgetbv(0) & 6 == 6
-        } else {
-            false
-        }
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    let avx512 = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 16) != 0;
+    let xcr0 = if __cpuid(1).ecx & (1 << 27) != 0 {
+        unsafe { _xgetbv(0) }
+    } else {
+        0
     };
+    assert!(!avx512 || xcr0 & 0xe7 == 0xe7, "AVX512F with XCR0={xcr0:#x}");
+    let avx = xcr0 & 6 == 6;
     let mut status = operation;
     let mut word0 = words[0];
     let mut word1 = words[1];
@@ -72,15 +75,26 @@ unsafe fn checked_syscall_mode(
             "fld1", "fld1", "fld1", "fld1",
             "ldmxcsr [r15]", "fldcw [r15 + 4]",
             "pcmpeqd xmm0, xmm0", "pcmpeqd xmm15, xmm15",
-            "test r14, r14", "jz 2f",
+            "test r14d, 2", "jz 2f",
+            "vpternlogd zmm15, zmm15, zmm15, 255",
+            "vpternlogd zmm31, zmm31, zmm31, 255",
+            "kxnorw k7, k7, k7", "jmp 3f",
+            "2:", "test r14d, 1", "jz 3f",
             "vpcmpeqd ymm15, ymm15, ymm15",
-            "2:", "syscall",
+            "3:", "syscall",
             "fxsave64 [r12]",
-            "test r14, r14", "jz 3f",
+            "test r14d, 2", "jz 4f",
+            "vmovdqu64 [r12 + 512], zmm15",
+            "vmovdqu64 [r12 + 576], zmm31",
+            "kmovw [r12 + 640], k7",
+            "vpxord zmm15, zmm15, zmm15",
+            "vpxord zmm31, zmm31, zmm31",
+            "kxorw k7, k7, k7", "jmp 5f",
+            "4:", "test r14d, 1", "jz 5f",
             "vmovdqu [r12 + 512], ymm15",
-            "3:", "fxrstor64 [r13]",
+            "5:", "fxrstor64 [r13]",
             in("r12") after.0.as_mut_ptr(), in("r13") before.0.as_mut_ptr(),
-            in("r14") avx as u64, in("r15") controls.as_ptr(),
+            in("r14") (avx as u64) | ((avx512 as u64) << 1), in("r15") controls.as_ptr(),
             inlateout("rax") status, in("rdi") endpoint,
             inlateout("rsi") sender_tid, inlateout("rdx") word0,
             inlateout("r10") word1, inlateout("r8") cap, inlateout("r9") sender_pid,
@@ -100,9 +114,11 @@ unsafe fn checked_syscall_mode(
             && after.0[400..416].iter().all(|&b| b == 0xff)
             && (!avx || after.0[512..544].iter().all(|&b| b == 0xff))
     };
-    if !controls_ok || !data_ok {
+    let expected = if register { 0 } else { 0xff };
+    let avx512_ok = !avx512 || after.0[544..].iter().all(|&b| b == expected);
+    if !controls_ok || !data_ok || !avx512_ok {
         eprintln!(
-            "ipc SIMD witness op={operation:#x} register={register} controls_ok={controls_ok} data_ok={data_ok} cw={:#x} mxcsr={:#x} tag={:#x} x87_nonzero={} xmm_nonzero={} ymm_nonzero={}",
+            "ipc SIMD witness op={operation:#x} register={register} controls_ok={controls_ok} data_ok={data_ok} avx512_ok={avx512_ok} cw={:#x} mxcsr={:#x} tag={:#x} x87_nonzero={} xmm_nonzero={} ymm_nonzero={}",
             u16::from_le_bytes(after.0[0..2].try_into().unwrap()),
             u32::from_le_bytes(after.0[24..28].try_into().unwrap()),
             after.0[4],
@@ -121,6 +137,6 @@ unsafe fn checked_syscall_mode(
             sender_pid,
             sender_tid,
         },
-        controls_ok && data_ok,
+        controls_ok && data_ok && avx512_ok,
     )
 }

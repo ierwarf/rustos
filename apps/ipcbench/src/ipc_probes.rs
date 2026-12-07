@@ -455,8 +455,27 @@ fn register_transport_preflight() -> bool {
         assert!(valid, "register IPC leaked FP data or changed controls");
         result
     }
-    // Ordinary Linux syscalls still preserve data, unlike this opt-in ABI.
-    assert!(unsafe { crate::ipc_simd::checked_syscall(39, 0, 0, [0; 2], 0, false) }.1);
+    // Check ordinary return, an ordinary scheduler suspension, and a full
+    // page copy (the in-kernel wide SIMD path), not only register-IPC return.
+    use crate::ipc_simd::checked_syscall;
+    assert!(unsafe { checked_syscall(libc::SYS_getpid as u64, 0, 0, [0; 2], 0, false) }.1);
+    let delay = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+    let (slept, fp_ok) = unsafe {
+        checked_syscall(libc::SYS_nanosleep as u64, (&delay as *const libc::timespec) as u64,
+            0, [0; 2], 0, false)
+    };
+    assert!(slept.status == 0 && fp_ok, "nanosleep SIMD witness");
+    let data = [0x5a_u8; 4096];
+    let mut copied = [0_u8; 4096];
+    let fd = unsafe { libc::memfd_create(c"ipcbench-simd".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    assert_eq!(unsafe { libc::pwrite(fd, data.as_ptr().cast(), data.len(), 0) }, data.len() as isize);
+    let (read, fp_ok) = unsafe {
+        checked_syscall(libc::SYS_pread64 as u64, fd as u64, copied.as_mut_ptr() as u64,
+            [copied.len() as u64, 0], 0, false)
+    };
+    unsafe { libc::close(fd) };
+    assert!(read.status == copied.len() as i64 && copied == data && fp_ok, "memfd SIMD witness");
     for (operation, len) in [(SYS_RUSTOS_IPC_REGISTER_CALL, 17),
         (SYS_RUSTOS_IPC_REGISTER_CALL, 0), (SYS_RUSTOS_IPC_REGISTER_RECV, 1)] {
         let result = unsafe { ipc_register_syscall(operation, 0, len, [u64::MAX; 2], 0) };

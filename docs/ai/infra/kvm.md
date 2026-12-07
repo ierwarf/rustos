@@ -11,6 +11,16 @@ tools/build-cloud-hypervisor.sh
 ```
 
 That script applies [v55.0-rustos.patch](../../../tools/cloud-hypervisor/v55.0-rustos.patch) (inter-VM `ivshmem-doorbell`, `fw_cfg`, `virtio-gpu` + `libvirglrenderer` with `virgl_renderer_get_fd_for_texture2` DMA-BUF export + screendump, `virtio-input`, and GPU/input thread seccomp rules) to pinned v55.0 sources and compiles [rustos-ch-display.c](../../../tools/rustos-ch-display.c) (`GTK3` `GtkGLArea` Desktop GL / GLES2 DMA-BUF viewer + keyboard/tablet input forwarding). Use `CLOUDHV.fd` from that directory rather than QEMU `OVMF.fd`.
+`tools/build-cloud-hypervisor.sh --display-only` refreshes just the host viewer
+without rebuilding the VMM or the Linux DVM.
+
+The viewer automatically uses the host's active GDK keymap for Korean
+input-method commands. A host `Hangul`/`Hangul_Hanja` symbol (including the
+`kr104` Right Alt/Right Ctrl layout) goes over virtio-input as evdev 122/123;
+all other keys retain their physical codes. The viewer latches each mapping
+through release and flushes held keys on focus loss. There is no USB-model
+guess or automatic rebinding of a plain Right Alt on a non-Korean host
+layout. Direct physical evdev devices can send 122/123 without the viewer.
 
 Key runtime mechanics:
 - **SMP clocksource**: Cloud Hypervisor exposes no HPET; RustOS uses per-vCPU KVM pvclock (`MSR_KVM_SYSTEM_TIME_NEW` when `KVM_FEATURE_CLOCKSOURCE2` and `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT` are advertised) for `--rustos-vcpus 1..=16`.

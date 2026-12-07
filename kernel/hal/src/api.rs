@@ -192,6 +192,10 @@ pub mod cpu {
         crate::arch::simd::mode_name()
     }
 
+    pub fn simd_feature_summary() -> (u64, u64) {
+        crate::arch::simd::feature_summary()
+    }
+
     pub fn current_rip() -> u64 {
         crate::arch::asmtools::current_rip()
     }
@@ -315,7 +319,7 @@ pub use crate::hooks::{
 pub use boot::{
     call_with_stack, enter_higher_half, init_acpi, init_clocksource, init_gdt, init_idt,
 };
-pub use cpu::{current_rip, init_simd, simd_mode_name};
+pub use cpu::{current_rip, init_simd, simd_feature_summary, simd_mode_name};
 pub use interrupts::{
     SAVED_CONTEXT_BYTES, SAVED_CONTEXT_XMM_OFFSET, disable_interrupts,
     dispatch_saved_syscall_user_context, init_pic, register_heartbeat_hooks,

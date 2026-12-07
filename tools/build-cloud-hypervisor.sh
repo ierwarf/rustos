@@ -3,6 +3,11 @@
 # patches and host GTK3/EGL display viewer (`rustos-ch-display`).
 set -euo pipefail
 
+if [[ $# -gt 1 || ($# -eq 1 && $1 != --display-only) ]]; then
+    printf 'Usage: %s [--display-only]\n' "$0" >&2
+    exit 2
+fi
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 version=55.0
 firmware_release=ch-97eeb7b09
@@ -38,6 +43,25 @@ fetch_verified() {
     mv -f -- "$tmp" "$target"
 }
 
+build_display() {
+    local output=$1 flags
+    local display_cflags_libs=()
+    flags=$(pkg-config --cflags --libs gtk+-3.0 epoxy egl glesv2)
+    read -r -a display_cflags_libs <<< "$flags"
+    "${CC:-gcc}" -O2 -Wall -Wextra -Werror -o "$output" "$display_src" \
+        "${display_cflags_libs[@]}" -lm
+    chmod 0755 "$output"
+}
+
+if [[ ${1:-} == --display-only ]]; then
+    staging=$(mktemp -d "$out/.display.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    build_display "$staging/rustos-ch-display"
+    mv -f -- "$staging/rustos-ch-display" "$out/rustos-ch-display"
+    printf 'Display viewer: %s\n' "$out/rustos-ch-display"
+    exit 0
+fi
+
 fetch_verified "$source_tar" "$source_sha" \
     "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v$version/cloud-hypervisor-v$version.tar.xz"
 fetch_verified "$firmware" "$firmware_sha" \
@@ -57,13 +81,7 @@ patch -d "$staging/src" -p1 --batch --forward < "$patch_file"
 )
 install -m 0755 "$target/release/cloud-hypervisor" "$staging/cloud-hypervisor"
 
-display_cflags_libs=()
-while IFS= read -r tok; do
-    [[ -n "$tok" ]] && display_cflags_libs+=("$tok")
-done < <(pkg-config --cflags --libs gtk+-3.0 epoxy egl glesv2 | tr ' ' '\n')
-"${CC:-gcc}" -O2 -Wall -Wextra -Werror -o "$staging/rustos-ch-display" "$display_src" \
-    "${display_cflags_libs[@]}" -lm
-chmod 0755 "$staging/rustos-ch-display"
+build_display "$staging/rustos-ch-display"
 
 mv -f -- "$staging/cloud-hypervisor" "$out/cloud-hypervisor"
 mv -f -- "$staging/rustos-ch-display" "$out/rustos-ch-display"

@@ -486,7 +486,6 @@ fn pe_layout_is_valid(
         if va < minimum_rva
             || va % alignment != 0
             || known == 0
-            || chars & (PE64_SCN_WRITE | PE64_SCN_EXECUTE) == (PE64_SCN_WRITE | PE64_SCN_EXECUTE)
             || va + size > image
         {
             return false;

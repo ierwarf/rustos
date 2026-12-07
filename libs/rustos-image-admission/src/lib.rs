@@ -159,10 +159,8 @@ fn admit_pe64_section(
     let raw_offset = u64::from(section.raw_offset);
     if virtual_address < minimum_section_rva
         || virtual_address % section_alignment != 0
-        || (raw_size != 0 && (raw_offset % file_alignment != 0 || raw_size % file_alignment != 0))
+        || (raw_size != 0 && raw_offset % file_alignment != 0)
         || section.characteristics & PE64_KNOWN_MEMORY_FLAGS == 0
-        || section.characteristics & (PE64_SCN_WRITE | PE64_SCN_EXECUTE)
-            == (PE64_SCN_WRITE | PE64_SCN_EXECUTE)
     {
         return Err(ByteAdmissionError::InvalidValue);
     }
@@ -349,12 +347,18 @@ pub fn admit_pe64_image_headers(
             .checked_add(u64::from(entry_rva))
             .ok_or(ByteAdmissionError::AddressOverflow)?
     };
-    admit_image(
+    // A PE section may be writable and executable (packers and self-modifying
+    // protectors unpack into one). Whether the process may hold such a page is
+    // the Job's execution-memory class, which the kernel enforces when the
+    // image is mapped; a strict Job refuses the mapping rather than the loader
+    // guessing its class here.
+    admit_image_with_policy(
         entry_point,
         &regions[..region_count],
         address_start,
         address_end_exclusive,
         require_dll,
+        WritableExecutable::Allow,
     )
     .map_err(byte_error_from_image_error)?;
     Ok(Pe64ImageSummary {
@@ -982,7 +986,16 @@ fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, ByteAdmissionError> {
     Ok(u64::from_le_bytes(raw))
 }
 
-/// Admit one already-parsed executable image plan.
+/// Whether an image plan may contain a region that is writable and executable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritableExecutable {
+    Reject,
+    /// Only for formats whose files legitimately declare such sections (PE).
+    /// The kernel's per-Job execution-memory class still decides at map time.
+    Allow,
+}
+
+/// Admit one already-parsed executable image plan with W^X enforced.
 ///
 /// `allow_zero_entry` is reserved for PE DLLs whose optional entry point may
 /// be absent. Main ELF and PE images must always provide an executable entry.
@@ -992,6 +1005,25 @@ pub fn admit_image(
     address_start: u64,
     address_end_exclusive: u64,
     allow_zero_entry: bool,
+) -> Result<(), ImageAdmissionError> {
+    admit_image_with_policy(
+        entry_point,
+        regions,
+        address_start,
+        address_end_exclusive,
+        allow_zero_entry,
+        WritableExecutable::Reject,
+    )
+}
+
+/// [`admit_image`] with an explicit writable-executable policy.
+pub fn admit_image_with_policy(
+    entry_point: u64,
+    regions: &[ImageRegion],
+    address_start: u64,
+    address_end_exclusive: u64,
+    allow_zero_entry: bool,
+    writable_executable: WritableExecutable,
 ) -> Result<(), ImageAdmissionError> {
     if address_start >= address_end_exclusive {
         return Err(ImageAdmissionError::EmptyAddressWindow);
@@ -1008,8 +1040,9 @@ pub fn admit_image(
         if region.flags & !IMAGE_REGION_KNOWN_FLAGS != 0 {
             return Err(ImageAdmissionError::UnknownRegionFlags);
         }
-        if region.flags & (IMAGE_REGION_WRITE | IMAGE_REGION_EXECUTE)
-            == (IMAGE_REGION_WRITE | IMAGE_REGION_EXECUTE)
+        if writable_executable == WritableExecutable::Reject
+            && region.flags & (IMAGE_REGION_WRITE | IMAGE_REGION_EXECUTE)
+                == (IMAGE_REGION_WRITE | IMAGE_REGION_EXECUTE)
         {
             return Err(ImageAdmissionError::WritableExecutableRegion);
         }
@@ -1198,19 +1231,12 @@ mod verification {
     }
 
     #[kani::proof]
-    fn accepted_pe_section_is_bounded_and_wx_exclusive() {
+    fn accepted_pe_section_is_bounded() {
         let section: [u8; PE64_SECTION_HEADER_SIZE] = kani::any();
         let result = admit_pe64_section(&section, 0x400000, 0x1000, 0x1000, 0x200, 0x20_000);
         kani::cover!(matches!(&result, Ok((_, Some(_)))));
         if let Ok((summary, Some(region))) = result {
-            assert_ne!(
-                summary.characteristics & (PE64_SCN_WRITE | PE64_SCN_EXECUTE),
-                PE64_SCN_WRITE | PE64_SCN_EXECUTE
-            );
-            assert_ne!(
-                region.flags & (IMAGE_REGION_WRITE | IMAGE_REGION_EXECUTE),
-                IMAGE_REGION_WRITE | IMAGE_REGION_EXECUTE
-            );
+            assert!(summary.characteristics & PE64_KNOWN_MEMORY_FLAGS != 0);
             assert!(region.start >= 0x401000);
             assert!(region.start.checked_add(region.len).unwrap() <= 0x420000);
         }
@@ -1524,20 +1550,46 @@ mod tests {
             Err(ByteAdmissionError::InvalidValue)
         );
 
+        // Packed images unpack into a writable, executable section; the plan
+        // keeps both rights so the kernel's per-Job class can judge the map.
         let mut writable_executable = section;
         writable_executable[36..40]
             .copy_from_slice(&(PE64_SCN_READ | PE64_SCN_WRITE | PE64_SCN_EXECUTE).to_le_bytes());
+        let packed = admit_pe64_image_headers(
+            &dos,
+            &file,
+            &optional,
+            &writable_executable,
+            0x400000,
+            0x1000,
+            0x800000,
+            128 * 1024 * 1024,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            packed.sections[0].characteristics & (PE64_SCN_WRITE | PE64_SCN_EXECUTE),
+            PE64_SCN_WRITE | PE64_SCN_EXECUTE
+        );
+
+        // Windows rounds a short raw size up to the file alignment, so only the
+        // raw offset has to be aligned; a misaligned offset is still refused.
+        let mut short_raw = section;
+        short_raw[16..20].copy_from_slice(&0x10_u32.to_le_bytes());
+        short_raw[20..24].copy_from_slice(&0x400_u32.to_le_bytes());
+        assert!(
+            admit_pe64_image_headers(
+                &dos, &file, &optional, &short_raw, 0x400000, 0x1000, 0x800000,
+                128 * 1024 * 1024, false,
+            )
+            .is_ok()
+        );
+        let mut misaligned_offset = short_raw;
+        misaligned_offset[20..24].copy_from_slice(&0x410_u32.to_le_bytes());
         assert_eq!(
             admit_pe64_image_headers(
-                &dos,
-                &file,
-                &optional,
-                &writable_executable,
-                0x400000,
-                0x1000,
-                0x800000,
-                128 * 1024 * 1024,
-                false,
+                &dos, &file, &optional, &misaligned_offset, 0x400000, 0x1000, 0x800000,
+                128 * 1024 * 1024, false,
             ),
             Err(ByteAdmissionError::InvalidValue)
         );

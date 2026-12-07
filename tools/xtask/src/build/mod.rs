@@ -816,6 +816,74 @@ const WINE_CORE_DLL_TARGETS: &[(&str, &str)] = &[
     ("vcruntime140_1.dll", "dlls/vcruntime140_1/x86_64-windows/vcruntime140_1.dll"),
     ("nsi.dll", "dlls/nsi/x86_64-windows/nsi.dll"),
     ("ws2_32.dll", "dlls/ws2_32/x86_64-windows/ws2_32.dll"),
+    // Application-compat layer, batch 1: libraries that load without
+    // wineserver. advapi32 and sechost load, but their registry and service
+    // entry points need the NT registry/service backends, which RustOS lacks.
+    ("version.dll", "dlls/version/x86_64-windows/version.dll"),
+    ("dbghelp.dll", "dlls/dbghelp/x86_64-windows/dbghelp.dll"),
+    ("msimg32.dll", "dlls/msimg32/x86_64-windows/msimg32.dll"),
+    ("dwmapi.dll", "dlls/dwmapi/x86_64-windows/dwmapi.dll"),
+    ("sechost.dll", "dlls/sechost/x86_64-windows/sechost.dll"),
+    ("advapi32.dll", "dlls/advapi32/x86_64-windows/advapi32.dll"),
+    ("bcrypt.dll", "dlls/bcrypt/x86_64-windows/bcrypt.dll"),
+    ("powrprof.dll", "dlls/powrprof/x86_64-windows/powrprof.dll"),
+    ("wtsapi32.dll", "dlls/wtsapi32/x86_64-windows/wtsapi32.dll"),
+    ("shcore.dll", "dlls/shcore/x86_64-windows/shcore.dll"),
+    ("shlwapi.dll", "dlls/shlwapi/x86_64-windows/shlwapi.dll"),
+    ("uxtheme.dll", "dlls/uxtheme/x86_64-windows/uxtheme.dll"),
+    // Batch 2: COM/RPC, shell, common controls, networking and imaging. Several
+    // need wineserver-backed services at run time (registry, RPC endpoints).
+    ("rpcrt4.dll", "dlls/rpcrt4/x86_64-windows/rpcrt4.dll"),
+    ("coml2.dll", "dlls/coml2/x86_64-windows/coml2.dll"),
+    ("combase.dll", "dlls/combase/x86_64-windows/combase.dll"),
+    ("ole32.dll", "dlls/ole32/x86_64-windows/ole32.dll"),
+    ("oleaut32.dll", "dlls/oleaut32/x86_64-windows/oleaut32.dll"),
+    ("crypt32.dll", "dlls/crypt32/x86_64-windows/crypt32.dll"),
+    ("ncrypt.dll", "dlls/ncrypt/x86_64-windows/ncrypt.dll"),
+    ("msacm32.dll", "dlls/msacm32/x86_64-windows/msacm32.dll"),
+    ("winmm.dll", "dlls/winmm/x86_64-windows/winmm.dll"),
+    ("comctl32.dll", "dlls/comctl32/x86_64-windows/comctl32.dll"),
+    ("comdlg32.dll", "dlls/comdlg32/x86_64-windows/comdlg32.dll"),
+    ("shell32.dll", "dlls/shell32/x86_64-windows/shell32.dll"),
+    ("oledlg.dll", "dlls/oledlg/x86_64-windows/oledlg.dll"),
+    ("wintrust.dll", "dlls/wintrust/x86_64-windows/wintrust.dll"),
+    ("oleacc.dll", "dlls/oleacc/x86_64-windows/oleacc.dll"),
+    ("propsys.dll", "dlls/propsys/x86_64-windows/propsys.dll"),
+    ("winhttp.dll", "dlls/winhttp/x86_64-windows/winhttp.dll"),
+    ("jsproxy.dll", "dlls/jsproxy/x86_64-windows/jsproxy.dll"),
+    ("gdiplus.dll", "dlls/gdiplus/x86_64-windows/gdiplus.dll"),
+    ("winspool.drv", "dlls/winspool.drv/x86_64-windows/winspool.drv"),
+    // Batch 3: Direct3D/DXGI over wined3d. There is no GPU backend:
+    // loadability only.
+    ("opengl32.dll", "dlls/opengl32/x86_64-windows/opengl32.dll"),
+    ("wined3d.dll", "dlls/wined3d/x86_64-windows/wined3d.dll"),
+    ("dxgi.dll", "dlls/dxgi/x86_64-windows/dxgi.dll"),
+    ("d3d11.dll", "dlls/d3d11/x86_64-windows/d3d11.dll"),
+    // Found missing by logging failed NT opens of a KakaoTalk launch.
+    ("cryptbase.dll", "dlls/cryptbase/x86_64-windows/cryptbase.dll"),
+    ("compstui.dll", "dlls/compstui/x86_64-windows/compstui.dll"),
+    ("cryptsp.dll", "dlls/cryptsp/x86_64-windows/cryptsp.dll"),
+    ("userenv.dll", "dlls/userenv/x86_64-windows/userenv.dll"),
+    // Vox3.dll (KakaoTalk voice library) hard imports and their closure.
+    ("secur32.dll", "dlls/secur32/x86_64-windows/secur32.dll"),
+    ("msdmo.dll", "dlls/msdmo/x86_64-windows/msdmo.dll"),
+    ("mmdevapi.dll", "dlls/mmdevapi/x86_64-windows/mmdevapi.dll"),
+    ("iphlpapi.dll", "dlls/iphlpapi/x86_64-windows/iphlpapi.dll"),
+    ("dnsapi.dll", "dlls/dnsapi/x86_64-windows/dnsapi.dll"),
+    ("bthprops.cpl", "dlls/bthprops.cpl/x86_64-windows/bthprops.cpl"),
+    ("bluetoothapis.dll", "dlls/bluetoothapis/x86_64-windows/bluetoothapis.dll"),
+    ("d3dcompiler_47.dll", "dlls/d3dcompiler_47/x86_64-windows/d3dcompiler_47.dll"),
+    ("d3d9.dll", "dlls/d3d9/x86_64-windows/d3d9.dll"),
+    ("dsound.dll", "dlls/dsound/x86_64-windows/dsound.dll"),
+    ("cfgmgr32.dll", "dlls/cfgmgr32/x86_64-windows/cfgmgr32.dll"),
+    ("setupapi.dll", "dlls/setupapi/x86_64-windows/setupapi.dll"),
+    // Wine's own USER/GDI stack. It needs a window/message server and a display
+    // driver that RustOS does not have yet: these DLLs load, but window and
+    // message calls fail until that server exists (docs/ai/abi/winui.md).
+    ("win32u.dll", "dlls/win32u/x86_64-windows/win32u.dll"),
+    ("gdi32.dll", "dlls/gdi32/x86_64-windows/gdi32.dll"),
+    ("user32.dll", "dlls/user32/x86_64-windows/user32.dll"),
+    ("imm32.dll", "dlls/imm32/x86_64-windows/imm32.dll"),
 ];
 
 const WINE_NLS_FILES: &[&str] = &[
@@ -999,7 +1067,6 @@ fn build_windows_system_dlls(config: &Config, manifest: &PackageManifest) -> Res
         let dst = artifact_dir.join(nls);
         fs::copy(&src, &dst)?;
     }
-
     Ok(())
 }
 
@@ -1200,10 +1267,10 @@ fn build_mingw_c_exe(config: &Config, manifest: &PackageManifest) -> Result<()> 
             .arg("-Os")
             .arg("-s")
             .arg("-Wl,--image-base,0x400000")
-            .args(&manifest.build.extra_args)
             .arg("-o")
             .arg(&output)
-            .arg(&source),
+            .arg(&source)
+            .args(&manifest.build.extra_args),
     )?;
     if manifest.id == "userdemo2" {
         let winsys_root = required_manifest(&load_manifests(&config.root_dir)?, "winsys")?

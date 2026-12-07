@@ -1,0 +1,17 @@
+id = "win-ui-test"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "mingw-c-exe"
+source = "main.c"
+extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows", "-luser32", "-lgdi32", "-limm32"]
+
+[install]
+path = "apps/windows/win-ui-test/win-ui-test.exe"
+
+[[desktop.entries]]
+display_name = "win ui test"
+console_hosted = false
+weight_micros = 100

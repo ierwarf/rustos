@@ -6,6 +6,18 @@
 //!   checked before tracker or allocator mutation.
 //! - **Lifecycle:** Allocate backing, publish one tracked live span, validate
 //!   exact layout on free, quarantine its address, then return it to the buddy.
+//! - **Zero invariant:** Every free class block (at most [`MAX_CLASS_BYTES`]) is
+//!   all zero: blocks are zeroed when they leave the buddy and when they are
+//!   freed. A cached block that is not zero was written after free; a nonzero
+//!   byte between the requested size and the class size at free was written past
+//!   the allocation. Both stop the kernel (`heap_corruption`). Allocations are
+//!   born zeroed, so `alloc_zeroed` skips its memset for class blocks. Spans
+//!   served straight from the buddy are neither zeroed nor checked.
+//! - **Reuse order:** A cache pops one of its newest [`REUSE_WINDOW`] blocks
+//!   chosen by a per-CPU, boot-seeded stream, not strict LIFO.
+//! - **Violations:** A free the provenance table rejects (double, invalid or
+//!   mismatched layout) panics in `GlobalAlloc::dealloc`; the span is never
+//!   recycled.
 //! - **Concurrency:** Allocation runs with interrupts disabled. Small blocks
 //!   (at most [`MAX_CLASS_BYTES`]) are served from per-CPU size-class
 //!   magazines; the buddy lock is taken once per refill or drain *batch*, never
@@ -14,8 +26,11 @@
 //!   in [`TRACKER_SHARDS`] independent tracker shards chosen by pointer hash;
 //!   a tracker shard is a leaf: it is never held across the buddy, a cache
 //!   slot, or another shard, and the normal path performs no quarantine scan.
-//! - **Failure:** Exhaustion, tracker saturation, invalid free, double free, and
-//!   layout mismatch fail without freeing an unowned span.
+//! - **Failure:** Exhaustion, invalid free, double free, and layout mismatch
+//!   fail without freeing an unowned span. A tracker shard that passes half
+//!   load swaps to a table twice the size, taken from the backend outside the
+//!   shard lock (`grow_tracker`); the allocation fails for tracking only when
+//!   the backend has no block for that table and the shard is completely full.
 //! - **Forbidden:** No unbounded scan on successful allocation, allocator
 //!   recursion, free-before-validation, fabricated span, or policy work. A
 //!   cached block is never tracked live and never handed out twice. Before
@@ -105,6 +120,11 @@ trait BlockBackend {
     /// Up to `out.len()` blocks under one backend critical section; returns
     /// the number written.
     fn alloc_batch(&self, layout: Layout, out: &mut [usize]) -> usize;
+    /// Bytes the backend really reserves for a span of `layout` (at least
+    /// `layout.size()`); the difference is slack the tail canary lives in.
+    fn usable_size(&self, layout: Layout) -> usize {
+        layout.size()
+    }
     /// Expands backing memory for at least `min_bytes` when current storage is
     /// exhausted.
     fn grow(&self, _min_bytes: usize) -> bool {
@@ -152,6 +172,15 @@ impl BlockBackend for BuddyBackend {
         // SAFETY: `LockedHeap::alloc` takes the buddy lock itself and accepts
         // any non-zero-size layout; callers never pass a zero-size layout.
         unsafe { HEAP.alloc(layout) }
+    }
+
+    fn usable_size(&self, layout: Layout) -> usize {
+        // The buddy's own rounding (`buddy_system_allocator::Heap::alloc`).
+        layout
+            .size()
+            .next_power_of_two()
+            .max(layout.align())
+            .max(size_of::<usize>())
     }
 
     fn alloc_batch(&self, layout: Layout, out: &mut [usize]) -> usize {
@@ -234,22 +263,116 @@ impl Magazine {
         self.len += 1;
     }
 
-    fn pop(&mut self) -> Option<usize> {
-        self.len = self.len.checked_sub(1)?;
-        Some(self.blocks[self.len])
+    /// Pops one of the newest [`REUSE_WINDOW`] blocks, chosen by `rng`, so a
+    /// freed block is not handed back to the very next allocation of its class
+    /// in a predictable order. LIFO locality is kept: the window is small.
+    fn pop_randomized(&mut self, rng: &mut XorShift) -> Option<usize> {
+        let top = self.len.checked_sub(1)?;
+        let pick = top - (rng.next() as usize) % self.len.min(REUSE_WINDOW);
+        self.blocks.swap(pick, top);
+        self.len = top;
+        Some(self.blocks[top])
+    }
+}
+
+/// Slack bytes a buddy-served span gives up to its overflow canary.
+const TAIL_CANARY_BYTES: usize = 8;
+
+/// How many of the newest cached blocks a pop may choose among.
+const REUSE_WINDOW: usize = 8;
+
+/// Per-CPU xorshift64* state for allocation-order randomisation. Not a
+/// security-grade generator: it only has to be unpredictable to an attacker
+/// who cannot read kernel memory, and it is reseeded per boot from the
+/// KASLR entropy in `init_heap`.
+struct XorShift(u64);
+
+impl XorShift {
+    const fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+
+    #[inline]
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32
     }
 }
 
 struct CpuCache {
     magazines: [Magazine; SIZE_CLASSES],
+    rng: XorShift,
 }
 
 impl CpuCache {
     const fn new() -> Self {
         Self {
             magazines: [const { Magazine::new() }; SIZE_CLASSES],
+            rng: XorShift::new(0),
         }
     }
+}
+
+/// How a class block was found damaged. Every kind is fatal: the corruption
+/// already happened, and continuing would hand the damaged block out again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Corruption {
+    /// A byte of a free block changed while it sat in a cache (write after
+    /// free, or a stale pointer scribbling on a recycled block).
+    WriteAfterFree,
+    /// The bytes between the requested size and the class size changed while
+    /// the block was live (linear heap overflow into the class slack).
+    SlackOverwritten,
+    /// The canary behind a buddy-served span changed (linear overflow of a
+    /// large allocation).
+    TailCanaryOverwritten,
+}
+
+impl Corruption {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::WriteAfterFree => "write-after-free",
+            Self::SlackOverwritten => "slack-overwritten",
+            Self::TailCanaryOverwritten => "tail-canary-overwritten",
+        }
+    }
+}
+
+/// Offset of the first non-zero byte in `len` bytes at `ptr`, if any.
+///
+/// # Safety
+/// `ptr..ptr + len` is readable memory this allocator owns.
+unsafe fn first_nonzero(ptr: *const u8, len: usize) -> Option<usize> {
+    // SAFETY: the caller's contract.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    // SAFETY: reinterpreting initialised bytes as `u64` words is always valid.
+    let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
+    if head.iter().all(|&b| b == 0)
+        && words.iter().all(|&w| w == 0)
+        && tail.iter().all(|&b| b == 0)
+    {
+        return None;
+    }
+    bytes.iter().position(|&b| b != 0)
+}
+
+/// Stops the kernel on a damaged heap block. The panic path is allocation-free
+/// and takes no heap lock, so it is safe to reach with the cache lock held.
+#[cold]
+#[inline(never)]
+fn heap_corruption(kind: Corruption, ptr: usize, size: usize, class_bytes: usize, offset: usize) -> ! {
+    panic!(
+        "heap corruption: {} block={:#x} size={} class={} offset={}",
+        kind.name(),
+        ptr,
+        size,
+        class_bytes,
+        offset
+    );
 }
 
 /// Size class (index and block size) a layout is served from, or `None` for
@@ -284,6 +407,8 @@ struct HeapCore<B: BlockBackend> {
     backend: B,
     shards: [Mutex<AllocationTracker>; TRACKER_SHARDS],
     caches: [Mutex<CpuCache>; HEAP_CACHE_SLOTS],
+    /// Per-boot secret mixed with a span's address into its tail canary.
+    canary_secret: core::sync::atomic::AtomicU64,
 }
 
 impl<B: BlockBackend> HeapCore<B> {
@@ -292,6 +417,43 @@ impl<B: BlockBackend> HeapCore<B> {
             backend,
             shards: [const { Mutex::new(AllocationTracker::new()) }; TRACKER_SHARDS],
             caches: [const { Mutex::new(CpuCache::new()) }; HEAP_CACHE_SLOTS],
+            canary_secret: core::sync::atomic::AtomicU64::new(0x5EC0_DE5E_C0DE_5EC0),
+        }
+    }
+
+    /// Where a buddy-served span's canary sits, if its slack has room: the
+    /// first `TAIL_CANARY_BYTES` past the requested size.
+    fn tail_canary_slot(&self, ptr: *mut u8, layout: Layout) -> Option<*mut u64> {
+        let room = self.backend.usable_size(layout).saturating_sub(layout.size());
+        (room >= TAIL_CANARY_BYTES).then(|| ptr.wrapping_add(layout.size()).cast::<u64>())
+    }
+
+    fn tail_canary(&self, ptr: *mut u8) -> u64 {
+        // ORDERING: the secret is written once at init, before any CPU relies on it.
+        (self.canary_secret.load(core::sync::atomic::Ordering::Relaxed) ^ ptr as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn plant_tail_canary(&self, ptr: *mut u8, layout: Layout) {
+        if let Some(slot) = self.tail_canary_slot(ptr, layout) {
+            // SAFETY: the slot lies inside the span's slack, which this span owns.
+            unsafe { slot.write_unaligned(self.tail_canary(ptr)) };
+        }
+    }
+
+    fn check_tail_canary(&self, ptr: *mut u8, layout: Layout) {
+        let Some(slot) = self.tail_canary_slot(ptr, layout) else {
+            return;
+        };
+        // SAFETY: as in `plant_tail_canary`.
+        if unsafe { slot.read_unaligned() } != self.tail_canary(ptr) {
+            heap_corruption(
+                Corruption::TailCanaryOverwritten,
+                ptr as usize,
+                layout.size(),
+                self.backend.usable_size(layout),
+                layout.size(),
+            );
         }
     }
 
@@ -309,17 +471,75 @@ impl<B: BlockBackend> HeapCore<B> {
         if ptr.is_null() {
             return ptr;
         }
+        if size_class(layout).is_none() {
+            self.plant_tail_canary(ptr, layout);
+        }
         // The block is unreachable by any other CPU until it is returned, so
         // it can be recorded after every allocator lock is gone.
-        let mut tracker = self.shards[tracker_shard(ptr as usize)].lock();
+        let shard = tracker_shard(ptr as usize);
+        let mut tracker = self.shards[shard].lock();
         if tracker.record_alloc(ptr as usize, layout) {
+            let crowded = tracker.wants_growth();
+            drop(tracker);
+            if crowded {
+                self.grow_tracker(shard);
+            }
             return ptr;
         }
-        let occupancy = tracker.occupancy();
         drop(tracker);
+        // A full table is a capacity problem, not a reason to fail the caller:
+        // grow it once and retry before refusing.
+        if self.grow_tracker(shard) && self.shards[shard].lock().record_alloc(ptr as usize, layout) {
+            return ptr;
+        }
+        let occupancy = self.shards[shard].lock().occupancy();
         heap_tracker_overflow_log(ptr as usize, layout, occupancy);
         self.release_block(cpu, ptr, layout);
         ptr::null_mut()
+    }
+
+    /// Replaces one shard's table with one twice the size, taking the block
+    /// straight from the backend (the table is not a tracked span). Runs
+    /// outside the shard lock except for the swap itself. `false` when no
+    /// larger table exists or the backend has no block for it.
+    fn grow_tracker(&self, shard: usize) -> bool {
+        let Some(layout) = self.shards[shard].lock().next_table_layout() else {
+            return false;
+        };
+        let block = self.alloc_large(layout);
+        if block.is_null() {
+            return false;
+        }
+        let mut tracker = self.shards[shard].lock();
+        if tracker.next_table_layout() != Some(layout) {
+            // Another CPU grew this shard first; its table is at least as big.
+            drop(tracker);
+            // SAFETY: `block` came from `alloc_large(layout)` and was never
+            // published.
+            unsafe { self.backend.dealloc(block, layout) };
+            return true;
+        }
+        // SAFETY: `block` is a fresh exclusive allocation of exactly the
+        // layout `next_table_layout` just reported under this lock.
+        let retired = unsafe { tracker.install_grown(block) };
+        drop(tracker);
+        if let Some((old, old_layout)) = retired {
+            // SAFETY: the retired table came from this path and the swap above
+            // removed the tracker's only reference to it.
+            unsafe { self.backend.dealloc(old, old_layout) };
+        }
+        true
+    }
+
+    /// Live tracked spans and the slots that hold them, summed over shards
+    /// that are not locked at the moment (telemetry only; never waits).
+    fn tracker_census(&self) -> (usize, usize) {
+        self.shards
+            .iter()
+            .filter_map(|shard| shard.try_lock())
+            .fold((0, 0), |(live, slots), tracker| {
+                (live + tracker.active_count, slots + tracker.capacity())
+            })
     }
 
     fn alloc_large(&self, layout: Layout) -> *mut u8 {
@@ -340,13 +560,17 @@ impl<B: BlockBackend> HeapCore<B> {
         ptr::null_mut()
     }
 
+    /// A class block: always zero-filled and verified untouched since it was
+    /// scrubbed (see [`Self::scrub`]).
     fn alloc_small(&self, cpu: usize, class: usize, bytes: usize) -> *mut u8 {
         let Some(block_layout) = Self::block_layout(bytes) else {
             return ptr::null_mut();
         };
         if let Some(mut cache) = self.caches[cpu % HEAP_CACHE_SLOTS].try_lock() {
-            let magazine = &mut cache.magazines[class];
-            if let Some(block) = magazine.pop() {
+            let CpuCache { magazines, rng } = &mut *cache;
+            let magazine = &mut magazines[class];
+            if let Some(block) = magazine.pop_randomized(rng) {
+                Self::verify_untouched(block, bytes);
                 return block as *mut u8;
             }
             // Refill: one buddy hold for a half magazine.
@@ -354,6 +578,9 @@ impl<B: BlockBackend> HeapCore<B> {
             let mut fresh = [0usize; MAGAZINE_CAPACITY];
             let got = self.backend.alloc_batch(block_layout, &mut fresh[..batch]);
             if got != 0 {
+                for &block in &fresh[..got] {
+                    Self::zero_fresh(block, bytes);
+                }
                 for &block in &fresh[1..got] {
                     magazine.push(block);
                 }
@@ -364,18 +591,57 @@ impl<B: BlockBackend> HeapCore<B> {
             // bypass it instead of waiting.
             let ptr = self.backend.alloc(block_layout);
             if !ptr.is_null() {
+                Self::zero_fresh(ptr as usize, bytes);
                 return ptr;
             }
         }
         self.drain_all();
         let ptr = self.backend.alloc(block_layout);
         if !ptr.is_null() {
+            Self::zero_fresh(ptr as usize, bytes);
             return ptr;
         }
         if self.backend.grow(bytes) {
-            return self.backend.alloc(block_layout);
+            let ptr = self.backend.alloc(block_layout);
+            if !ptr.is_null() {
+                Self::zero_fresh(ptr as usize, bytes);
+            }
+            return ptr;
         }
         ptr::null_mut()
+    }
+
+    /// Zeroes a block that just left the backend, whose bytes are whatever the
+    /// buddy left there (free-list links, a previous owner's data).
+    fn zero_fresh(block: usize, bytes: usize) {
+        // SAFETY: `block` is a whole `bytes`-byte block this heap just took
+        // from the backend and nothing else references.
+        unsafe { ptr::write_bytes(block as *mut u8, 0, bytes) };
+    }
+
+    /// A cached block must still be all zero: anything else was written after
+    /// its free.
+    fn verify_untouched(block: usize, bytes: usize) {
+        // SAFETY: a cached block is a whole `bytes`-byte block owned by the cache.
+        if let Some(offset) = unsafe { first_nonzero(block as *const u8, bytes) } {
+            heap_corruption(Corruption::WriteAfterFree, block, 0, bytes, offset);
+        }
+    }
+
+    /// Checks the class slack of a returned span and clears the bytes the
+    /// owner may have written. Together with [`Self::verify_untouched`] this
+    /// keeps the invariant that every free class block is zero, so the slack
+    /// past the requested size doubles as an overflow canary and every
+    /// allocation is born zeroed.
+    fn scrub(ptr: *mut u8, size: usize, bytes: usize) {
+        // SAFETY: the span is a validated live (or never-published) block of
+        // `bytes` bytes; its owner has returned it.
+        unsafe {
+            if let Some(offset) = first_nonzero(ptr.add(size), bytes - size) {
+                heap_corruption(Corruption::SlackOverwritten, ptr as usize, size, bytes, size + offset);
+            }
+            ptr::write_bytes(ptr, 0, size);
+        }
     }
 
     /// Validates `layout` against provenance, then returns the span.
@@ -409,6 +675,7 @@ impl<B: BlockBackend> HeapCore<B> {
     /// backend.
     fn release_block(&self, cpu: usize, ptr: *mut u8, layout: Layout) {
         let Some((class, bytes)) = size_class(layout) else {
+            self.check_tail_canary(ptr, layout);
             // SAFETY: the span was validated (or never recorded) and is no
             // longer reachable; `layout` is the one it was allocated with.
             unsafe { self.backend.dealloc(ptr, layout) };
@@ -417,6 +684,7 @@ impl<B: BlockBackend> HeapCore<B> {
         let Some(block_layout) = Self::block_layout(bytes) else {
             return;
         };
+        Self::scrub(ptr, layout.size(), bytes);
         let Some(mut cache) = self.caches[cpu % HEAP_CACHE_SLOTS].try_lock() else {
             // SAFETY: as above; the block was allocated with `block_layout`.
             unsafe { self.backend.dealloc(ptr, block_layout) };
@@ -472,10 +740,44 @@ unsafe impl GlobalAlloc for KernelAllocator {
         })
     }
 
+    /// Class blocks are zero by construction (see `HeapCore::scrub`), so only
+    /// spans served straight from the buddy need clearing.
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded under `GlobalAlloc::alloc_zeroed`'s contract.
+        let ptr = unsafe { self.alloc(layout) };
+        if !ptr.is_null() && size_class(layout).is_none() {
+            // SAFETY: `ptr` is a fresh, exclusively owned span of `layout.size()` bytes.
+            unsafe { ptr::write_bytes(ptr, 0, layout.size()) };
+        }
+        ptr
+    }
+
+    /// A free the provenance table rejects is a kernel lifetime bug that has
+    /// already happened; the span is never returned to a cache (it could be
+    /// handed out twice), and the kernel stops rather than run on with a
+    /// confused owner.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: forwarded unchanged under `GlobalAlloc::dealloc`'s contract.
-        let _ = unsafe { try_dealloc(ptr, layout) };
+        if let Err(kind) = unsafe { try_dealloc(ptr, layout) } {
+            heap_violation_panic(kind, ptr as usize, layout);
+        }
     }
+}
+
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn heap_violation_panic(kind: HeapViolationKind, ptr: usize, layout: Layout) -> ! {
+    let name = match kind {
+        HeapViolationKind::DoubleFree => "double-free",
+        HeapViolationKind::InvalidFree => "invalid-free",
+        HeapViolationKind::LayoutMismatch => "layout-mismatch",
+    };
+    panic!(
+        "heap violation: {name} block={ptr:#x} size={} align={}",
+        layout.size(),
+        layout.align()
+    );
 }
 
 #[cfg(not(test))]
@@ -632,6 +934,20 @@ pub fn init_heap() {
         }
         // ORDERING: Release publishes the final size with the completed heap.
         HEAP_PROVISIONED.store(added_bytes, core::sync::atomic::Ordering::Release);
+        // Every CPU cache picks its reuse order from its own boot-seeded stream.
+        let mut random = nucleus_core::util::random::Random::new();
+        let mut secret = [0u8; 8];
+        random.fill_bytes(&mut secret);
+        // ORDERING: Relaxed. Nothing can allocate before `init_heap` returns,
+        // so no span exists whose canary used the build-time default.
+        HEAP_CORE
+            .canary_secret
+            .store(u64::from_le_bytes(secret), core::sync::atomic::Ordering::Relaxed);
+        for slot in &HEAP_CORE.caches {
+            let mut seed = [0u8; 8];
+            random.fill_bytes(&mut seed);
+            slot.lock().rng = XorShift::new(u64::from_le_bytes(seed));
+        }
     });
 }
 
@@ -659,6 +975,18 @@ pub fn usage_bytes() -> Option<(usize, usize)> {
     None
 }
 
+/// Live heap spans and the provenance-table slots that hold them
+/// `(live, slots)`. Telemetry only; shards locked at the moment are skipped.
+#[cfg(not(test))]
+pub fn tracked_allocations() -> (usize, usize) {
+    HEAP_CORE.tracker_census()
+}
+
+#[cfg(test)]
+pub fn tracked_allocations() -> (usize, usize) {
+    (0, 0)
+}
+
 #[cfg(not(test))]
 pub fn is_initialized() -> bool {
     HEAP_INIT.is_completed()
@@ -678,8 +1006,14 @@ pub fn handle_alloc_error(layout: Layout) -> ! {
         );
     }
 
+    // Allocation-free: the usage probes never wait and never allocate.
+    let (heap_pages, used_pages) = usage_bytes()
+        .map(|(total, used)| (total / PAGE_SIZE, used / PAGE_SIZE))
+        .unwrap_or((0, 0));
+    let (live_spans, tracker_slots) = tracked_allocations();
     panic!(
-        "kernel heap allocation failed: size={}, align={}",
+        "kernel heap allocation failed: size={}, align={} heap_pages={heap_pages} \
+         used_pages={used_pages} live_spans={live_spans} tracker_slots={tracker_slots}",
         layout.size(),
         layout.align()
     );
@@ -836,7 +1170,18 @@ mod tests {
             }
         }
 
+        /// The buddy's rounding: spans past the size classes get a power of
+        /// two, so they have slack for the tail canary.
+        fn reserved(layout: Layout) -> Layout {
+            Layout::from_size_align(
+                layout.size().next_power_of_two().max(layout.align()),
+                layout.align(),
+            )
+            .unwrap()
+        }
+
         fn take(&self, layout: Layout) -> *mut u8 {
+            let layout = Self::reserved(layout);
             let mut current = self.outstanding.load(Ordering::Relaxed);
             loop {
                 if current + layout.size() > self.limit {
@@ -858,6 +1203,10 @@ mod tests {
     }
 
     impl BlockBackend for TestBackend {
+        fn usable_size(&self, layout: Layout) -> usize {
+            Self::reserved(layout).size()
+        }
+
         fn alloc(&self, layout: Layout) -> *mut u8 {
             self.sections.fetch_add(1, Ordering::Relaxed);
             self.take(layout)
@@ -878,6 +1227,7 @@ mod tests {
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let layout = Self::reserved(layout);
             self.sections.fetch_add(1, Ordering::Relaxed);
             self.outstanding.fetch_sub(layout.size(), Ordering::Relaxed);
             // SAFETY: trait contract.
@@ -885,6 +1235,7 @@ mod tests {
         }
 
         unsafe fn dealloc_batch(&self, layout: Layout, ptrs: &[usize]) {
+            let layout = Self::reserved(layout);
             self.sections.fetch_add(1, Ordering::Relaxed);
             for &block in ptrs {
                 self.outstanding.fetch_sub(layout.size(), Ordering::Relaxed);
@@ -1026,34 +1377,232 @@ mod tests {
         assert!(core.alloc(1, huge).is_null());
     }
 
+    /// `count` distinct fake span addresses that all hash to `shard`.
+    fn pointers_in_shard(shard: usize, count: usize) -> std::vec::Vec<usize> {
+        (0x1000_0000usize..)
+            .step_by(16)
+            .filter(|&ptr| tracker_shard(ptr) == shard)
+            .take(count)
+            .collect()
+    }
+
+    /// Backend bytes currently outstanding, tracker tables included.
+    fn table_bytes(core: &HeapCore<TestBackend>) -> usize {
+        core.backend.outstanding.load(Ordering::Relaxed)
+    }
+
+    /// Bytes held by the grown tracker tables (the inline table costs none).
+    fn grown_table_bytes(core: &HeapCore<TestBackend>) -> usize {
+        core.shards
+            .iter()
+            .map(|shard| {
+                let tracker = shard.lock();
+                if tracker.capacity() == ACTIVE_ALLOCATION_SLOTS {
+                    0
+                } else {
+                    tracker.capacity() * size_of::<tracker::ActiveAllocEntry>()
+                }
+            })
+            .sum()
+    }
+
     #[test]
-    fn tracker_saturation_fails_the_allocation_without_leaking_the_block() {
+    fn a_crowded_tracker_grows_instead_of_failing_the_allocation() {
         let core = core_with_limit(usize::MAX);
         let layout = Layout::from_size_align(16, 16).unwrap();
         let mut held = std::vec::Vec::new();
-        let mut failed = 0;
-        // 16 shards x 128 slots: far more than 2048 live spans must overflow
-        // some shard.
+        // 16 shards x 128 inline slots hold 2048 spans; the old fixed table
+        // refused the allocation (a kernel panic in production) past that.
         for _ in 0..6000 {
             let ptr = core.alloc(0, layout);
-            if ptr.is_null() {
-                failed += 1;
-            } else {
-                held.push(ptr);
-            }
+            assert!(!ptr.is_null(), "growth must absorb {} live spans", held.len());
+            held.push(ptr);
         }
-        assert!(failed > 0);
-        assert!(held.len() <= TRACKER_SHARDS * ACTIVE_ALLOCATION_SLOTS);
+        assert_eq!(live_total(core), 6000);
+        let capacity: usize = core.shards.iter().map(|shard| shard.lock().capacity()).sum();
+        assert!(capacity > TRACKER_SHARDS * ACTIVE_ALLOCATION_SLOTS, "capacity {capacity}");
         for ptr in held.drain(..) {
             free(core, 0, ptr, layout);
         }
         core.drain_all();
         assert_eq!(live_total(core), 0);
-        assert_eq!(
-            core.backend.outstanding.load(Ordering::Relaxed),
-            0,
-            "an allocation refused by the tracker must return its block"
-        );
+        // Only the live tables remain outstanding: one block per grown shard.
+        let tables = grown_table_bytes(core);
+        assert_eq!(table_bytes(core), tables, "retired tables must return to the backend");
+    }
+
+    #[test]
+    fn growing_a_shard_keeps_every_span_findable_and_retires_the_old_table() {
+        let core = core_with_limit(usize::MAX);
+        let layout = Layout::from_size_align(32, 16).unwrap();
+        let spans = pointers_in_shard(0, ACTIVE_ALLOCATION_SLOTS * 3);
+        let mut recorded = 0;
+        for &ptr in &spans[..ACTIVE_ALLOCATION_SLOTS / 2] {
+            assert!(core.shards[0].lock().record_alloc(ptr, layout));
+            recorded += 1;
+        }
+        assert!(core.shards[0].lock().wants_growth());
+        assert!(core.grow_tracker(0));
+        assert_eq!(core.shards[0].lock().capacity(), 2 * ACTIVE_ALLOCATION_SLOTS);
+        let first = table_bytes(core);
+        for &ptr in &spans[recorded..ACTIVE_ALLOCATION_SLOTS * 3 / 2] {
+            assert!(core.shards[0].lock().record_alloc(ptr, layout));
+            recorded += 1;
+        }
+        assert!(core.grow_tracker(0));
+        assert_eq!(core.shards[0].lock().capacity(), 4 * ACTIVE_ALLOCATION_SLOTS);
+        assert_eq!(table_bytes(core), 2 * first, "the 2x table was returned, the 4x one kept");
+        for &ptr in &spans[..recorded] {
+            assert!(core.shards[0].lock().find_active_slot(ptr).is_some());
+            assert_eq!(core.shards[0].lock().begin_dealloc(ptr, layout), Ok(()));
+        }
+        assert_eq!(core.shards[0].lock().active_count, 0);
+        assert_eq!(core.shards[0].lock().occupancy().empty_slots, 4 * ACTIVE_ALLOCATION_SLOTS);
+    }
+
+    #[test]
+    fn a_refused_table_block_leaves_the_tracker_intact_and_the_allocation_failing() {
+        let core = core_with_limit(100);
+        let layout = Layout::from_size_align(32, 16).unwrap();
+        let spans = pointers_in_shard(0, ACTIVE_ALLOCATION_SLOTS + 1);
+        for &ptr in &spans[..ACTIVE_ALLOCATION_SLOTS] {
+            assert!(core.shards[0].lock().record_alloc(ptr, layout));
+        }
+        assert!(!core.grow_tracker(0), "the backend has no block for a larger table");
+        let mut tracker = core.shards[0].lock();
+        assert_eq!(tracker.capacity(), ACTIVE_ALLOCATION_SLOTS);
+        assert!(!tracker.record_alloc(spans[ACTIVE_ALLOCATION_SLOTS], layout));
+        for &ptr in &spans[..ACTIVE_ALLOCATION_SLOTS] {
+            assert_eq!(tracker.begin_dealloc(ptr, layout), Ok(()));
+        }
+    }
+
+    /// Every class block is born zero, whatever its previous owner wrote and
+    /// whatever the backend handed over.
+    #[test]
+    fn class_blocks_are_zero_on_every_allocation_path() {
+        let core = core_with_limit(usize::MAX);
+        let layout = Layout::from_size_align(100, 8).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut reused = false;
+        for round in 0..400 {
+            let ptr = core.alloc(round % 3, layout);
+            assert!(!ptr.is_null());
+            // SAFETY: a live class block of at least 128 bytes.
+            let block = unsafe { core::slice::from_raw_parts_mut(ptr, 100) };
+            assert!(block.iter().all(|&b| b == 0), "round {round} reused dirty memory");
+            block.fill(0xA5);
+            reused |= !seen.insert(ptr as usize);
+            free(core, round % 3, ptr, layout);
+        }
+        assert!(reused, "the test must exercise block reuse");
+        let (live, slots) = core.tracker_census();
+        assert_eq!(live, 0);
+        assert!(slots >= TRACKER_SHARDS * ACTIVE_ALLOCATION_SLOTS);
+    }
+
+    #[test]
+    #[should_panic(expected = "slack-overwritten")]
+    fn an_overflow_into_the_class_slack_stops_the_kernel_at_free() {
+        let core = core_with_limit(usize::MAX);
+        let layout = Layout::from_size_align(17, 1).unwrap();
+        let ptr = core.alloc(0, layout);
+        // SAFETY: 17 requested bytes in a 32-byte block; byte 17 is class slack
+        // and the write stands in for a one-byte heap overflow.
+        unsafe { ptr.add(17).write(1) };
+        free(core, 0, ptr, layout);
+    }
+
+    #[test]
+    fn a_block_filled_to_its_class_size_has_no_slack_to_check() {
+        let core = core_with_limit(usize::MAX);
+        let layout = Layout::from_size_align(32, 1).unwrap();
+        let ptr = core.alloc(0, layout);
+        // SAFETY: the whole 32-byte block belongs to this allocation.
+        unsafe { ptr::write_bytes(ptr, 0xFF, 32) };
+        free(core, 0, ptr, layout);
+    }
+
+    #[test]
+    #[should_panic(expected = "write-after-free")]
+    fn a_write_to_a_cached_block_is_caught_when_it_is_next_allocated() {
+        let core = core_with_limit(usize::MAX);
+        let layout = Layout::from_size_align(24, 8).unwrap();
+        let ptr = core.alloc(0, layout);
+        free(core, 0, ptr, layout);
+        // SAFETY: deliberately stale: the block sits in this CPU's magazine.
+        unsafe { ptr.add(8).write(0x41) };
+        for _ in 0..4 * MAGAZINE_CAPACITY {
+            core.alloc(0, layout);
+        }
+    }
+
+    #[test]
+    fn cached_blocks_are_reused_in_a_shuffled_order_within_a_small_window() {
+        let core = core_with_limit(usize::MAX);
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let mut non_lifo = 0;
+        for _ in 0..16 {
+            let blocks: std::vec::Vec<_> = (0..REUSE_WINDOW).map(|_| core.alloc(0, layout)).collect();
+            for &ptr in &blocks {
+                free(core, 0, ptr, layout);
+            }
+            // LIFO would hand them back in exactly reverse free order.
+            let again: std::vec::Vec<_> = (0..REUSE_WINDOW).map(|_| core.alloc(0, layout)).collect();
+            if again.iter().rev().ne(blocks.iter()) {
+                non_lifo += 1;
+            }
+            // The window slides as blocks leave it, so older cached blocks may
+            // be drawn too; none may be handed out twice.
+            let distinct: std::collections::HashSet<_> = again.iter().copied().collect();
+            assert_eq!(distinct.len(), again.len(), "a block was handed out twice");
+            assert!(again.iter().all(|ptr| !ptr.is_null()));
+            for ptr in again {
+                free(core, 0, ptr, layout);
+            }
+        }
+        assert!(non_lifo > 0, "reuse order never left strict LIFO");
+    }
+
+    #[test]
+    fn first_nonzero_finds_a_byte_in_the_head_the_words_and_the_tail() {
+        let mut buffer = [0u64; 8];
+        // SAFETY: viewing the aligned buffer as bytes.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut u8, 64) };
+        assert_eq!(unsafe { first_nonzero(bytes.as_ptr().add(3), 40) }, None);
+        for offset in [3usize, 9, 20, 41] {
+            bytes[offset] = 7;
+            assert_eq!(unsafe { first_nonzero(bytes.as_ptr().add(3), 41) }.map(|o| o + 3), Some(offset.max(3)));
+            bytes[offset] = 0;
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "tail-canary-overwritten")]
+    fn an_overflow_past_a_large_span_stops_the_kernel_at_free() {
+        let core = core_with_limit(usize::MAX);
+        let layout = Layout::from_size_align(5000, 8).unwrap();
+        let ptr = core.alloc(0, layout);
+        assert!(!ptr.is_null());
+        // SAFETY: 5000 requested bytes in an 8192-byte buddy block; the write
+        // stands in for a one-byte overflow into the slack.
+        unsafe { ptr.add(5000).write(0x41) };
+        free(core, 0, ptr, layout);
+    }
+
+    #[test]
+    fn large_spans_keep_working_with_and_without_slack() {
+        let core = core_with_limit(usize::MAX);
+        for size in [2049usize, 4096, 5000, 8192, 70_000, 1 << 17] {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let ptr = core.alloc(0, layout);
+            assert!(!ptr.is_null());
+            // SAFETY: the span owns `size` bytes; a full-size write never
+            // touches the canary behind it.
+            unsafe { ptr::write_bytes(ptr, 0xEE, size) };
+            free(core, 0, ptr, layout);
+        }
+        assert_eq!(live_total(core), 0);
     }
 
     /// Threads allocate mixed sizes and alignments, stamp each span with a
@@ -1129,7 +1678,7 @@ mod tests {
         }
         assert_eq!(live_total(core), 0);
         core.drain_all();
-        assert_eq!(core.backend.outstanding.load(Ordering::Relaxed), 0);
+        assert_eq!(table_bytes(core), grown_table_bytes(core), "only tracker tables stay outstanding");
 
         fn check_and_free(core: &HeapCore<TestBackend>, cpu: usize, ptr: usize, layout: Layout) {
             let stamp = (ptr >> 4) as u8;

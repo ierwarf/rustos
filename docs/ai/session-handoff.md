@@ -6,6 +6,259 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Chrome link click did nothing (Job page-table budget)
+
+- Symptom: clicking a Google result link in Chrome did nothing. The debugcon
+  log shows `linux-fork-procd-refused errno=12` for the Chrome browser process
+  (the renderer for the new site is forked from it) with 1.4-2.2 GiB frames
+  still free, and `mem-account-kernel` = 0x439d..0x442c (17309..17452) table
+  pages for 61 processes, above the Job `PageTable` budget of 16384 pages
+  (`min(job pages, RAM)/512 x 8` at 4 GiB). `claim_table` refuses with
+  `TableClaim::Quota`, which `clone_user_space_cow` reports as `OutOfFrames`.
+- Fix: `loaderd::application_grant::budget_plan` now bills per-process dense
+  table frames summed over processes (cap RAM/8). Tests:
+  `page_table_budget_*` in `application_jobs.rs`, `budgets_are_unit_costs_*`.
+- Not verified: a real Chrome link click after rebuilding the image
+  (`cargo xtask build`; the user verifies Chrome). The `OutOfFrames` mapping of
+  quota refusals is still ambiguous in logs (quota vs real exhaustion); a
+  distinct error variant would touch ~54 sites and was not done. The Chrome
+  `/tmp` (TmpFs) ENOSPC lines seen earlier were not reproduced in the current
+  log and are untouched.
+
+## KakaoTalk desktop entry (2026-12-06)
+
+- `tools/agent/import-kakaotalk.py` reads the pinned official x64 NSIS installer
+  (SHA-256 matches winget `Kakao.KakaoTalk` 26.10.0.5364) as data, writes the
+  9,235 installed files into the ignored `apps/kakaotalk/bundle/` and publishes
+  the ignored manifest from `RUSTOS.package.toml.example`. A `KakaoTalk` entry
+  launches `/apps/kakaotalk/KakaoTalk.exe` (PE32+ x86-64, Themida-protected).
+- The installer is an i386 stub, so it cannot be the desktop entry. The loader
+  rejects non-AMD64 PE.
+- Admission changes made for this (user approved): PE sections may be W|X
+  (`admit_image_with_policy(.., WritableExecutable::Allow)`; ELF stays strict),
+  PE raw size need not be file-aligned (offset still must), the broker's
+  syntactic W|X filter is gone because the Job's execution-memory class now
+  decides: `address_space_from_mappings` binds it before mapping (strict Job ->
+  EFAULT). Loader maps zero-page runs as one zero-fill entry; the per-prepare
+  entry cap rose 4096 -> 16384 (31.5 MB of packed raw data is ~7,700 pages).
+- Wine DLL set (user approved "first batch"): `WINE_CORE_DLL_TARGETS` in
+  `tools/xtask/src/build/mod.rs` now builds ~60 Wine 11.22 PE DLLs (advapi32,
+  sechost, rpcrt4, combase, ole32, oleaut32, shell32, shlwapi, comctl32,
+  comdlg32, winmm, bcrypt, crypt32, winhttp, gdiplus, d3d11/dxgi/wined3d/
+  opengl32/win32u, secur32, iphlpapi, dnsapi, dsound, mmdevapi, d3d9,
+  d3dcompiler_47, setupapi, ... see the list) and staging also registers `.drv`
+  and `.cpl`. All build and link; most are loadable only, not functional.
+- loaderd fixes found on the way: `DllPath` now starts with the executable's
+  directory (Vox3.dll next to KakaoTalk.exe was never found); preload maps only
+  startup DLLs (`is_startup_system_dll`) instead of every registry entry, which
+  hit `PE_MAX_IMPORT_MODULES = 64` and would have silently dropped DLLs.
+- Result (4 vCPU KVM): KakaoTalk.exe loads, resolves its import closure
+  (secur32/msdmo/mmdevapi/iphlpapi/bthprops/d3dcompiler_47/d3d9/setupapi... for
+  Vox3.dll too) and runs real code for ~0.5 s, then Wine's stub aborts:
+  `wine: Call from ... to unimplemented function user32.dll.CharLowerW`
+  (NTSTATUS 0x80000100 -> exit(0), the exit code keeps one byte).
+- Frontier (user decision 2026-12-07: "delete the simplified one, compatibility
+  does not matter now"): the hand-written `winui` user32/gdi32/imm32
+  (`user.c`, `gdi.c`, `imm.c`, `.def` files, `WINUI_DLLS`, `build_winui_dlls`)
+  is deleted; those files were untracked, so there is no git copy. Wine's own
+  user32/gdi32/imm32/win32u are built instead and load, but cannot create a
+  window without a window/message server. KakaoTalk.exe stopped at
+  `user32.CharLowerW` only because the hand-written user32 was tiny; with Wine's
+  user32 that call exists. 4 vCPU KVM with Wine's user32: boot smoke passes and
+  KakaoTalk.exe (pid 145) is still alive after the 20 s hold (no exit line),
+  i.e. it neither died nor was observed doing anything; whether it is spinning,
+  blocked in a stubbed server call or running is not determined.
+  Remaining plan: Ring3 `winsrvd` for the ~113 `win32u` server requests, route
+  `wine_server_call` to it, then a Wayland user driver reusing `winui/wl.c`
+  (see `docs/ai/abi/winui.md`). `apps/windows/win-ui-test` does not run until then.
+- `winsrvd` design decision (user, 2026-12-07; NO implementation started):
+  queue wake-up uses option A, a kernel NT event. Code facts (read, not run):
+  events are `Arc<Win32SyncObject>` in per-process handle tables
+  (`win32_objects().sync`), `nt_modify_event`/`current_object` resolve handles in
+  the *current* process only, waiters are keyed by object id in
+  `WIN32_SYNC_WAITERS`, and a global `WIN32_NAMED_SYNC` registry holds `Weak`
+  refs. So a wake from another process or a Ring3 service needs one new kernel
+  mechanism: the client publishes its queue event (unnamed) and gets a token;
+  a service authorised by owning the winsrvd endpoint (pattern:
+  `process_owns_live_service_endpoint`, new `IPC_SERVICE_*` id) signals the
+  token through the same signalling code as `nt_modify_event` (refactor it to take
+  the object). Dead process = `Weak` upgrade fails = no-op, prune on publish.
+  `MsgWaitForMultipleObjects` stays an ordinary NT wait. The open questions listed here (handle model, per-thread
+  queue, exit notification) were resolved in `abi/winsrvd.md` section 14.
+- Design written 2026-12-07: `docs/ai/abi/winsrvd.md` (nothing built). New finding
+  there: Wine 11.22 `win32u` also reads window/queue/desktop state from the
+  read-only NT section `\KernelObjects\__wine_session` (seqlock objects), so
+  `winsrvd` must publish that section; `nt_open_section` currently ignores
+  requested access and returns read-write, which must be fixed for it.
+- Windows app candidates (2026-12-07; web evidence is community/bug-tracker level,
+  nothing here was run on RustOS). Order is by prerequisites, not popularity:
+  - Test apps: KakaoTalk (in progress; its video playback path is unknown, the
+    build has `--without-gstreamer` and no `mfplat`/`quartz`/`winegstreamer`),
+    small Win32 apps (7-Zip, Notepad++).
+  - Middle, all after `winsrvd`: Photoshop (Wine-Staging 11.1+ patches fix the
+    installer's JS/XML handling), Microsoft Office (2016-class first; needs
+    COM/RPC service substitutes, `msi`, `dwrite`/`d2d1`, WebView2 for 365),
+    PotPlayer (needs audio + video stack, codec supply undecided), Visual Studio
+    (needs a .NET runtime; Wine reports show installer and WPF failures).
+    Shared prerequisite to design first: Ring3 substitutes for the helper
+    processes Wine uses for COM/RPC (`services.exe`, `rpcss`).
+  - Later: FL Studio (needs an audio stack; low latency is only a hypothesis).
+  - Excluded: Roblox (Hyperion blocks Wine on purpose), kernel anti-cheat
+    games, bank security modules. Do not spoof or hide the environment.
+  - Not checked: Hancom Hangul, Netmarble Yut Nori service form, desktop
+    usage ranking (no public PC-app statistics were found).
+- Method that found each blocker: temporary kernel logging of failed
+  `NtOpenFile`/`NtCreateFile` paths, `NtTerminateProcess` status, the last 48
+  NT syscalls, and the text of small `NtWriteFile` calls (Wine stderr went to
+  handle 0x10000003). All removed; re-add when the next Windows app fails.
+- Wine `ERR` text is not visible in debugcon without that mirror.
+- Not verified: that the app starts. Desktop discovery only.
+
+## Kernel heap hardening (2026-12-06, see `docs/ai/kernel-heap-hardening.md`)
+
+- Done: zero-invariant class blocks (zero at free and on leaving the buddy),
+  write-after-free check on reuse, slack-overflow check at free, buddy-span tail
+  canary, randomized reuse window (per-CPU boot-seeded), rejected frees and
+  corruption panic, OOM panic prints heap/span/tracker census.
+- Verified: `kernel-mm` tests (231), `cargo xtask check`, 1-vCPU `kvm-smoke`,
+  4-vCPU Chrome launch hold 120 s: no `heap corruption`/`heap violation`/panic
+  in the debugcon log. Idle Chrome boot: `mem-account-heap-spans` = 5575 live
+  spans at 35 s, 5585 at 86 s (stable, tracker 65,536 slots).
+- Not verified: IPC/perf cost of scrub + verify per alloc/free; a heavy Chrome
+  session (the crash had >65k live spans under Discord) - read
+  `mem-account-heap-spans` there to separate load from leak.
+- Not done: KFENCE-style sampled guard-page pool, typed caches, buddy
+  out-of-line metadata, per-Job heap charge / allocation-failure policy.
+
+## Kernel panic: heap tracker overflow (live Chrome/Discord session)
+
+- Symptom: `heap violation: tracker-overflow ... occupied=1000 empty=0` then
+  `[PANIC] kernel heap allocation failed: size=4096, align=1` and a nested
+  panic (hex: one provenance shard holding all 4096 slots; the table capped the
+  kernel at 65,536 live heap allocations total).
+- Fix: `kernel/mm/src/memory/heap/tracker.rs` shards now grow (double at half
+  load, rehash into a block from `HeapCore::grow_tracker`, retired block freed
+  to the backend). The proven fixed-size core is unchanged for the inline table
+  (`lane_mm2` exhaustive tracker proof re-run: ok). New telemetry milestone
+  `mem-account-heap-spans` (live heap spans, table slots) next to
+  `mem-account-heap`.
+- Tests: `a_crowded_tracker_grows_*`, `growing_a_shard_*`,
+  `a_refused_table_block_*` in `heap.rs`.
+- Unverified: real Chrome rerun (needs `cargo xtask build`); Kani harness
+  `mm2-heap-hash` not re-run (hash const fn untouched); whether 65k live spans
+  is a leak or legitimate load is unknown - read `mem-account-heap-spans` on
+  the next low-memory run (growth would otherwise just move the ceiling).
+
+## Chrome Hangul input (text-input-v3 input method)
+
+- Chrome has no way to compose Hangul from raw keys; it needs an input method.
+  uiserver now advertises `zwp_text_input_manager_v3` and is the input method:
+  `wayland/text_input.rs` is language-neutral protocol/routing behind an
+  `Engine` trait, `wayland/hangul.rs` is the dubeolsik engine (Hangul key,
+  evdev 122, toggles it). Contract: `docs/ai/abi/input-console-device.md`.
+  Chrome needs `--enable-wayland-ime` (added to the `.example` and the local
+  private manifest).
+- Bug fixed after the first version: every `commit` request reset the
+  composition, but clients send a bare `commit` after each edit, so each key
+  restarted the syllable and overwrote the previous one. It now resets only
+  when text input is enabled/disabled (regression test
+  `text_input_commits_that_only_publish_state_keep_the_composition`).
+- Held jamo keys never reached the client, so nothing repeated; the
+  compositor now repeats a consumed key itself (`ime_repeat_tick`, input timer
+  in `next_input_timer`).
+- The Win32 backend no longer has its own composer: `winui/hangul.{c,h}`,
+  `hangul_test.c`, the F2 fallback and the per-window mode are deleted; `wl.c`
+  binds text-input and `user.c` turns `done` into `WM_CHAR`/`WM_IME_*`.
+  Known edge: a commit's `WM_CHAR` is queued when the event arrives while a
+  key's `WM_CHAR` is produced later by `TranslateMessage`, so very fast typing
+  could reorder a commit against a following key's character.
+- Verified: composer + wire-level uiserver tests (407 pass), `cargo xtask
+  check`, `cargo xtask build`, and a 1-vCPU KVM run with virtual HID where the
+  real PE client received 한 and 글 through text-input (evdev 122 toggle, back
+  to Latin, close). NOT verified: real Chrome (the user runs it). After
+  editing an app manifest run `cargo xtask build`; `kvm-run` does not rebuild.
+- Not done, deliberately: `zwp_input_method_v2` (no external engine exists to
+  plug in, so it would be untestable scaffolding); non-Hangul engines;
+  selectable/host-forwarded XKB layouts (the compositor serves one built-in US
+  keymap; `ui.conf` is loaded late, so the layout needs its own design for
+  where the keymap is chosen and how the host layout reaches the guest).
+
+## Korean keyboard command routing
+
+- The installed host GTK viewer now uses the active host GDK keymap for
+  Hangul/Hanja symbols, preserving physical codes for ordinary keys and the
+  original mapping through release. The development host uses KDE `kr104`.
+  Viewer rebuilt with `tools/build-cloud-hypervisor.sh --display-only`; VMM
+  and Linux DVM artifacts were reused.
+- Native evdev 122/123 round-trip through inputd and uiserver without Alt/Ctrl
+  modifiers. Host XKB `us`/`kr104` checks, keyboard/inputd/Wayland tests and
+  1-vCPU KVM smoke passed. Virtual HID 122 (not F2) switched WinUI to Korean,
+  committed `한글`, and switched it back to Latin. The exact physical key
+  press was not witnessed; this is not a system-wide Korean IME.
+
+## Win32 held-key repeat
+
+- Win32 GUI consumes `wl_keyboard.repeat_info` and uses a monotonic receive
+  deadline on the existing Unix socket transport. The focused GUI thread
+  synthesizes repeated `WM_KEYDOWN`/`WM_CHAR` without replaying key-up or
+  toggle messages. Release, focus loss and window/device teardown cancel it.
+- Host repeat-state regression and 1-vCPU boot passed. The interactive
+  virtual-HID probe sent a short `a` tap, one held `a` down/up pair, and a
+  held F2 before `한글`: tap did not repeat, hold produced repeats after
+  the initial delay, release stopped them, Hangul and close still worked.
+  This is not physical keyboard evidence.
+
+## Win32 VA placement and startup latency
+
+- The Win32 gap finder had scanned from 4 GiB up to RustOS's 512-GiB user
+  base for every image, NLS or heap mapping. It now searches only the admitted
+  aperture, preserving 64-KiB alignment and first fit while skipping exact
+  reservation and mapped-leaf conflicts. The same bound applies top-down.
+- Matched 1-vCPU `win-ui-test.desktop` KVM smoke with PE startup profiling:
+  process-launched to Wayland connection 1,314 ms → 30 ms; 13 PE/NLS mapping
+  calls 962 ms → 5 ms total. Both reached the first buffer release. Focused
+  VA search tests passed. Raw diagnostics are under `build/winui-launch-profile/`.
+  This is not a KakaoTalk startup measurement and does not change key repeat.
+
+## Win32 software UI / KakaoTalk prerequisite
+
+- `compat/windows/services/winsys/winui/` stages real PE64 USER32/GDI32/IMM32
+  subsets. They use Wayland SHM via the ordinary Windows-personality Unix-fd
+  transport, not the private display hardware interface. The signed image
+  has a non-console, non-autostart **win ui test** shortcut. Owner contract:
+  `docs/ai/abi/winui.md`.
+- The 1-vCPU KVM smoke reached the catalog launch and compositor `wl_buffer`
+  release. A separate virtual-HID run clicked the actual shortcut, observed
+  blue-to-green GDI output in DVM screendumps, composed `한글`, and closed with
+  Escape. `build/winui-evidence/` holds screenshots. Do not treat injected HID
+  as physical-device validation. Native Hangul regression and workspace check
+  passed; no formal PR seal or KakaoTalk execution.
+- The Wayland title renderer currently rasterizes ASCII only
+  (`services/uiserver/src/glyph_atlas.rs`, `font.rs`); the test prints exact
+  UTF-16 code units instead of indistinguishable `?` glyphs. Rendering Korean
+  text inside apps still needs a real GDI font path. Fix compositor Unicode
+  fallback separately with a bounded non-ASCII cache, not unbounded glyph
+  rasterization on the display loop. Actual KakaoTalk PE bitness and imports
+  have not yet been inspected.
+
+## AVX-512 / XCR0 correction
+
+- The BSP now installs XCR0 bits 5–7 together when CPUID advertises AVX512F;
+  APs enforce the same advertisement, mask and XSAVE layout. Wide kernel SIMD
+  preserves YMM/ZMM/opmask, and opt-in register IPC clears them before returning.
+  The host hardware test and two-vCPU KVM smoke passed (`simd-profile`
+  arg0 `0xf`, register IPC `ipcbench` result and end). The guest preflight
+  exercised ordinary syscall/sleep/full-page memfd copy preservation and IPC
+  sanitization. The PR formal seal was not run. This is not evidence that
+  AVX-512 caused the unidentified tetr.io WebGL #UD.
+- Separate, pre-existing Linux ABI gap: `kernel/compat/src/user/syscall/linux/support.rs`
+  writes `fpstate: 0` in `frame_to_linux_sigcontext`, and `syscall_linux_rt_sigreturn`
+  restores only GPRs, flags and signal metadata. A signal handler can therefore
+  clobber live FP/vector state under every SIMD profile, not just AVX-512. The fix
+  needs a Linux-compatible, bounded signal-frame XSAVE extension, alt-stack
+  sizing and validated restore of untrusted userspace state; it is not part of
+  the instruction-enablement change.
+
 ## Wave-3 integration close-out (2026-12-05, baseline `4dbf4f6b`, uncommitted)
 
 - Wave-3 lanes (resident custody audit, phys refill transfer, DVM block

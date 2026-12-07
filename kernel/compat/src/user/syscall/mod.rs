@@ -233,9 +233,9 @@ global_asm!(
         # or MXCSR -- verified on the linked image by
         # `tools/xtask/src/build/nucleus_audit.rs`. General x87/FP arithmetic
         # remains forbidden; register IPC saves and restores its own controls.
-        # The ymm upper halves are not saved because the only kernel code that
-        # touches them brackets itself with `kernel_hal::arch::simd`'s
-        # `wide_simd_section`, which the same audit enforces.
+        # YMM upper halves and the AVX-512 components are not saved here.
+        # Kernel wide SIMD takes custody through `wide_simd_section`,
+        # which the same linked-image audit enforces.
         #
         # The complete frame plus 16-byte boundary contains either the ordinary
         # SYSRET image or one normalized SavedContext, while preserving

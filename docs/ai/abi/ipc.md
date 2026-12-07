@@ -156,7 +156,8 @@ token-disjointness invariants are registered in `ipc-register-rendezvous/IpcRegi
 and `scheduler-owner-word/SchedulerOwnerWord`.
 
 Only these four opt-in syscalls declare all enabled FP/vector **data**
-(x87/MMX/XMM/YMM) caller-clobbered; x87 status/stack state is reset. The entering
+(x87/MMX/XMM/YMM and, when enabled, ZMM/opmask) caller-clobbered; x87
+status/stack state is reset. The entering
 x87 control word and MXCSR remain preserved. Entry retains those controls and
 an immutable mode marker beyond the normalized scheduler frame, omitting the
 ordinary XMM stack image only for these four Linux operations. A GS-private ABI

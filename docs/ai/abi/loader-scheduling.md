@@ -211,7 +211,16 @@ Mapping ops use `PROC_BROKER_MAP_{READ,WRITE,EXEC,PRIVATE}` flags and record non
 Before any mapping broker call, parsed ELF64 and PE64 regions cross the shared
 `rustos-image-admission` gate. Every region must remain inside the single
 process window, have a non-overflowing nonzero extent, not overlap another
-region, and satisfy W^X. A main-image entry must fall inside an executable
+region, and satisfy W^X. A PE section may be writable and executable (a
+packer's unpack target): the plan then carries both rights and the Job's
+execution-memory class decides when the broker commit maps it. The commit binds
+that class to the address space before the first image page is mapped, so a
+strict Job refuses the image (`EFAULT`) instead of the loader guessing its
+class; ELF segments stay strictly W^X. A PE section's raw size need not be a
+multiple of FileAlignment (Windows rounds it up); only the raw offset must be
+aligned. The loader maps all-zero page runs with one zero-fill entry and copies
+only initialized pages, so a prepare holds at most `MAX_MAPPINGS_PER_PREPARE`
+(16384, i.e. 64 MiB of copied PE pages) entries. A main-image entry must fall inside an executable
 region; only a PE DLL may explicitly use entry zero. The same crate parses the
 bounded ELF64/PE64 layout bytes and validates PE64 base relocation and import
 tables against an isolated image snapshot. Loaderd retains format policy and
@@ -495,13 +504,14 @@ boundary planning and pin-delayed backing destruction. This closes the
 validation/commit content race, removes redundant storage reads, and keeps
 service-owned storage policy out of ring0.
 
-Every syscall captures the entering user's complete SIMD/FPU image in a
-syscall-scoped snapshot distinct from the scheduler's per-task SIMD slot. If a
-blocking syscall yields, the task slot is allowed to hold the suspended kernel
-continuation's SIMD scratch state; syscall return must restore only the
-entering-user snapshot. Reusing the scheduler slot for both lifetimes violates
-the syscall register-preservation ABI and can corrupt userspace request
-structures assembled with XMM/YMM registers after the wait.
+Ordinary syscall entry captures the user's XMM registers before Rust runs.
+The linked-image audit prohibits unbracketed wider SIMD and kernel FP
+arithmetic. A wide section preserves YMM upper halves and, when enabled, the
+additional ZMM/opmask components on the kernel stack. If a blocking syscall
+yields, the scheduler's separate per-task SIMD slot saves the live kernel
+continuation; it does not replace the syscall entry frame or the wide-section
+snapshot. The [opt-in register IPC ABI](ipc.md) is the explicit exception to
+preserving entering FP/vector data.
 
 The separate local-socket completion path accepts a netd latency flag only
 from the currently registered netd endpoint, only for the exact versioned
