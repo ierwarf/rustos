@@ -28896,6 +28896,11 @@ struct gl_debug_message_callback_params
     char message[1];
 };
 
+#if defined(__RUSTOS__) && !defined(WINE_UNIX_LIB)
+#define UNIX_CALL( func, params ) \
+    (__wine_unixlib_handle ? WINE_UNIX_CALL( unix_ ## func, params ) : (NTSTATUS)0xC0000002)
+#else
 #define UNIX_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
+#endif
 
 #endif /* __WINE_OPENGL32_UNIXLIB_H */

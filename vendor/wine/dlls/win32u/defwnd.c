@@ -20,9 +20,6 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include "ntgdi_private.h"
 #include "ntuser_private.h"
@@ -2668,7 +2665,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
                     dest[result] = 0;
                 }
             }
-            __EXCEPT
+            __EXCEPT_PAGE_FAULT
             {
             }
             __ENDTRY

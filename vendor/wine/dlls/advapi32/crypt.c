@@ -528,7 +528,9 @@ BOOL WINAPI CryptAcquireContextW (HCRYPTPROV *phProv, LPCWSTR pszContainer,
 		return TRUE;
 	}
 	/* FALLTHROUGH TO ERROR IF FALSE - CSP internal error! */
+	ERR("WINDBG_RNG CryptAcquireContextW internal fail type=%ld flags=%#lx err=%#lx\n", dwProvType, dwFlags, GetLastError());
 error:
+	ERR("WINDBG_RNG CryptAcquireContextW error type=%ld flags=%#lx err=%#lx\n", dwProvType, dwFlags, GetLastError());
 	if (pProv)
 	{
 		pProv->dwMagic = 0;

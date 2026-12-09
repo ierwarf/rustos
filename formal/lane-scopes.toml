@@ -9,7 +9,21 @@
 # `artifacts` are the lane's outputs, recorded by digest and re-verified on a hit.
 
 [lane.concurrency-triangle]
-paths = ["formal", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo"]
+paths = [
+  "formal/run-concurrency-triangle.sh",
+  "formal/check-concurrency-triangle.py",
+  "formal/concurrency-triangle.toml",
+  "formal/concurrency-witnesses.tsv",
+  "formal/run-loom.sh",
+  "formal/run-shuttle.sh",
+  "formal/run-herd.sh",
+  "formal/herdtools.lock",
+  "formal/litmus",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo",
+]
 # Registries whose path-like tokens name more inputs (production sources the
 # lane anchors on); tokens that are not tracked files are ignored.
 path_refs = ["formal/concurrency-triangle.toml", "formal/concurrency-witnesses.tsv"]
@@ -22,3 +36,27 @@ artifacts = [
   "build/formal/shuttle",
   "build/formal/herd",
 ]
+
+# Kani, loom and shuttle over the registered Ring 3 / Ring 0 sources. The
+# registries name the production files the proof crate compiles, so their
+# path-like tokens are inputs; the crate and its local dependency closure come
+# from the manifest.
+[lane.ring-proofs]
+paths = [
+  "formal/run-ring-proofs.sh",
+  "formal/check-ring-proofs.py",
+  "formal/check-kani-output.py",
+  "formal/kani.lock",
+  "formal/ring-proofs.tsv",
+  "formal/ring-proofs.d",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo",
+]
+path_refs = ["formal/ring-proofs.tsv", "formal/ring-proofs.d/*.tsv"]
+manifests = ["formal/ring-proof-kernel/Cargo.toml"]
+writable = ["formal/ring-proof-kernel/target"]
+artifacts = ["build/formal/ring-proofs"]
+tools = ["cargo-kani"]
+herd = false

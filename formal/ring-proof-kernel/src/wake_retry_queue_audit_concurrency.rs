@@ -47,6 +47,95 @@ macro_rules! witness {
                     assert!(queue.tokens.is_empty());
                 });
             }
+            struct PairedWait {
+                owner: RunOwnerWord,
+                epoch: wait::WaitEpochLeaf,
+                reason: AtomicU64,
+            }
+
+            impl PairedWait {
+                fn new() -> Self {
+                    let task = Self { owner: RunOwnerWord::new(), epoch: wait::new_wait_epoch_leaf(), reason: AtomicU64::new(0) };
+                    task.transition(OwnerEvent::AdmitRunning, Some(0));
+                    assert!(wait::try_publish_arm(&task.owner, &task.epoch, &task.reason, 3, 77));
+                    let _ = task.owner.commit_wait();
+                    task.transition(OwnerEvent::PairPark, Some(0));
+                    task
+                }
+
+                fn transition(&self, event: OwnerEvent, cpu: Option<usize>) {
+                    let _ = self.owner.transition(0, self.owner.load(), event, cpu, |_, _| {}).ok().unwrap().settled();
+                }
+
+                fn observe(&self) -> (u64, u8, u64) {
+                    wait::with_epoch(&self.epoch, |state| {
+                        // ORDERING: exact identity observation holds the same model leaf.
+                        (state.serial, self.owner.load().wait_reason_kind, self.reason.load(Ordering::Acquire))
+                    })
+                }
+
+                fn restore(&self, id: u64) {
+                    wait::restore_paired_wait(&self.owner, &self.epoch, &self.reason, 3, id, || {
+                        self.transition(OwnerEvent::PairBreakBlocked, None);
+                    });
+                }
+            }
+
+            #[test]
+            fn paired_wait_survives_dissolution_without_changing_retry_identity() {
+                ($run)(|| {
+                    let task = Arc::new(PairedWait::new());
+                    let before = task.observe();
+                    let remote = task.clone();
+                    let token = thread::spawn(move || remote.observe());
+                    task.restore(77);
+                    assert_eq!(token.join().unwrap(), before);
+                    assert_eq!(task.observe(), before);
+                    let mut queue = Queue::new();
+                    let pool = SlabPool::new();
+                    pool.preallocate_reserve(1);
+                    let (serial, kind, id) = before;
+                    assert!(queue.insert(&pool, Token { task_id: 1, slot: 0, serial, kind, id, expires_tick: 10 }));
+                    let retry = queue.pop_front(&pool).unwrap();
+                    assert_eq!(task.observe(), (retry.serial, retry.kind, retry.id));
+                    wait::wake(&task.owner, &task.epoch);
+                    assert_ne!(task.observe().0, serial);
+
+                    let replacement = PairedWait::new();
+                    let old = replacement.observe();
+                    replacement.restore(78);
+                    assert_eq!(replacement.observe(), (old.0 + 1, 3, 78));
+                });
+            }
+
+            #[test]
+            fn refused_arm_preserves_existing_paired_wait() {
+                ($run)(|| {
+                    let task = Arc::new(PairedWait::new());
+                    let before = task.observe();
+                    let remote = task.clone();
+                    let attempt = thread::spawn(move || {
+                        assert!(!wait::try_publish_arm(&remote.owner, &remote.epoch, &remote.reason, 3, 78));
+                    });
+                    task.restore(77);
+                    attempt.join().unwrap();
+                    assert_eq!(task.observe(), before, "refused arm invalidated the existing wait");
+                });
+            }
+
+            #[test]
+            fn refused_wake_preserves_existing_paired_wait() {
+                ($run)(|| {
+                    let task = Arc::new(PairedWait::new());
+                    let before = task.observe();
+                    let remote = task.clone();
+                    thread::spawn(move || wait::wake(&remote.owner, &remote.epoch)).join().unwrap();
+                    assert_eq!(task.observe(), before, "refused wake invalidated the existing wait");
+                    task.restore(77);
+                    assert_eq!(task.observe(), before);
+                });
+            }
+
             #[test]
             fn retry_queue_retirement_races_remote_wake_epoch() { run_witness(); }
             #[test]

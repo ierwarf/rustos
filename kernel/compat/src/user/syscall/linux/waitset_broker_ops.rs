@@ -395,6 +395,9 @@ pub(super) fn syscall_linux_rustos_waitset_signal_broker(args_ptr: u64) -> u64 {
         };
         bump_signal_epoch();
         wake_matching(args.provider, Some(args.object_id), Some(generation));
+        if args.provider == WAITSET_PROVIDER_VFSD {
+            crate::user::syscall::windows::notify_vfs_dir_change(args.object_id);
+        }
         Ok(())
     })())
 }

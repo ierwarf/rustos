@@ -412,7 +412,10 @@ so a fabricated zero mask cannot shadow the mask that the kernel preserved.
 - Static-PIE policy services receive one kernel-mapped bootstrap heap, but its
   runtime allocator is reclaiming rather than bump-only. Every allocation owns
   an exact header-described span; `dealloc` returns that span to an
-  address-ordered free list and adjacent spans coalesce. Additional anonymous
+  address-ordered intrusive AVL index and adjacent spans coalesce. The index
+  keeps the maximum free span per subtree, so ordinary aligned first-fit
+  allocation skips fragmented runs that cannot satisfy the requested size.
+  Neighbour lookup and coalescing do not rescan the heap. Additional anonymous
   regions remain mapped for the service generation to avoid pager re-entry,
   but are requested only after no reusable span fits. The bootstrap region is
   admitted once, a consumed allocation cookie cannot be released twice, and

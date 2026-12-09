@@ -20,9 +20,6 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <limits.h>
 #include <stdarg.h>
@@ -475,6 +472,11 @@ static void get_fonts_data_dir_path( const WCHAR *file, WCHAR *path )
     const WCHAR *dir = ntdll_get_build_dir();
 
     if (!dir) dir = ntdll_get_data_dir();
+    if (!dir)
+    {
+        path[0] = 0;
+        return;
+    }
     wcscpy( path, dir );
     asciiz_to_unicode( path + wcslen(path), "\\fonts\\" );
     if (file) lstrcatW( path, file );
@@ -6405,9 +6407,12 @@ static int add_system_font_resource( const WCHAR *file, DWORD flags )
     if (!ret)
     {
         get_fonts_data_dir_path( file, path );
-        pthread_mutex_lock( &font_lock );
-        ret = font_funcs->add_font( path, flags );
-        pthread_mutex_unlock( &font_lock );
+        if (path[0])
+        {
+            pthread_mutex_lock( &font_lock );
+            ret = font_funcs->add_font( path, flags );
+            pthread_mutex_unlock( &font_lock );
+        }
     }
     return ret;
 }
@@ -6479,19 +6484,24 @@ static void load_system_bitmap_fonts(void)
     NtClose( hkey );
 }
 
-static void load_directory_fonts( WCHAR *path, UINT flags )
+static void load_directory_fonts( const WCHAR *path, UINT flags )
 {
     IO_STATUS_BLOCK io = {{0}};
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING nt_name;
     HANDLE handle;
     char buf[8192];
+    WCHAR full_path[MAX_PATH * 2];
     size_t len;
 
+    if (!path || !path[0]) return;
     len = lstrlenW( path );
     while (len && path[len - 1] == '\\') len--;
+    if (!len || len + 2 >= ARRAY_SIZE(full_path)) return;
+    memcpy( full_path, path, len * sizeof(WCHAR) );
+    full_path[len] = 0;
 
-    nt_name.Buffer = path;
+    nt_name.Buffer = full_path;
     nt_name.MaximumLength = nt_name.Length = len * sizeof(WCHAR);
 
     attr.Length = sizeof(attr);
@@ -6506,7 +6516,7 @@ static void load_directory_fonts( WCHAR *path, UINT flags )
                     FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT ))
         return;
 
-    path[len++] = '\\';
+    full_path[len++] = '\\';
 
     while (!NtQueryDirectoryFile( handle, 0, NULL, NULL, &io, buf, sizeof(buf),
                                   FileBothDirectoryInformation, FALSE, NULL, FALSE ) &&
@@ -6517,9 +6527,13 @@ static void load_directory_fonts( WCHAR *path, UINT flags )
         {
             if (!(info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
             {
-                memcpy( path + len, info->FileName, info->FileNameLength );
-                path[len + info->FileNameLength / sizeof(WCHAR)] = 0;
-                font_funcs->add_font( path, flags );
+                size_t name_chars = info->FileNameLength / sizeof(WCHAR);
+                if (len + name_chars < ARRAY_SIZE(full_path))
+                {
+                    memcpy( full_path + len, info->FileName, name_chars * sizeof(WCHAR) );
+                    full_path[len + name_chars] = 0;
+                    font_funcs->add_font( full_path, flags );
+                }
             }
             if (!info->NextEntryOffset) break;
             info = (FILE_BOTH_DIR_INFORMATION *)((char *)info + info->NextEntryOffset);
@@ -6836,7 +6850,7 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG 
     {
         *count = num_fonts;
     }
-    __EXCEPT
+    __EXCEPT_PAGE_FAULT
     {
         WARN( "page fault while writing to *count (%p)\n", count );
         NtGdiRemoveFontMemResourceEx( ret );

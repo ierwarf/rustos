@@ -76,6 +76,60 @@ impl SimdState {
         bytes[25] = 0x1f;
         Self { bytes }
     }
+
+    pub fn raw_bytes_mut(&mut self) -> &mut [u8; 512] {
+        // SAFETY: `SIMD_STATE_BYTES` (4096) >= 512, so prefix `[0..512]` is exact FXSAVE layout.
+        (&mut self.bytes[..512])
+            .try_into()
+            .expect("SIMD FXSAVE prefix")
+    }
+}
+
+const DEFAULT_DR6: u64 = 0xffff_0ff0;
+const DEFAULT_DR7: u64 = 0x0400;
+static LAST_ACTIVE_DR7: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Synchronizes hardware debug registers `DR0..DR3, DR6, DR7` on switch-in only
+/// when the incoming task or the CPU's previous task armed breakpoints (`DR7 & 0xFF != 0`),
+/// avoiding any cost on ordinary task switches.
+pub fn sync_debug_registers_for_cpu(cpu: usize, regs: &[u64; 6]) {
+    let slot = cpu.min(LAST_ACTIVE_DR7.len() - 1);
+    let active = (regs[5] & 0x00ff) != 0;
+    let prev_active = LAST_ACTIVE_DR7[slot].load(Ordering::Relaxed) != 0;
+    if !active && !prev_active {
+        return;
+    }
+    LAST_ACTIVE_DR7[slot].store(if active { regs[5] } else { 0 }, Ordering::Relaxed);
+    #[cfg(all(target_arch = "x86_64", rustos_boot_image))]
+    unsafe {
+        if active {
+            asm!(
+                "mov dr0, {d0}",
+                "mov dr1, {d1}",
+                "mov dr2, {d2}",
+                "mov dr3, {d3}",
+                "mov dr6, {d6}",
+                "mov dr7, {d7}",
+                d0 = in(reg) regs[0],
+                d1 = in(reg) regs[1],
+                d2 = in(reg) regs[2],
+                d3 = in(reg) regs[3],
+                d6 = in(reg) regs[4],
+                d7 = in(reg) regs[5],
+                options(nostack),
+            );
+        } else {
+            asm!(
+                "mov dr7, {d7}",
+                "mov dr6, {d6}",
+                d6 = in(reg) DEFAULT_DR6,
+                d7 = in(reg) DEFAULT_DR7,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", rustos_boot_image)))]
+    let _ = regs;
 }
 
 impl Default for SimdState {

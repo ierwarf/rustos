@@ -52,14 +52,7 @@ impl UiScale {
     /// Integer scale advertised via `wl_output.scale` (Wayland core protocol
     /// uses positive integer output scales: 100% -> 1, 200% -> 2, etc.).
     pub(crate) const fn wayland_output_scale(self) -> i32 {
-        let rounded = (self.percent + 50) / 100;
-        if rounded < 1 {
-            1
-        } else if rounded > 4 {
-            4
-        } else {
-            rounded as i32
-        }
+        platform_profile::output_scale(self.percent) as i32
     }
 }
 

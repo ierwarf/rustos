@@ -42,7 +42,15 @@
    signed DVM generation (`verify_live_clean_cache`), avoiding the `vfsd` IPC
    hop when `inotify` has no active watches; cold sequential misses of
    pages for `>= 32 KiB` page-aligned mapped reads in `vfsd` read ahead up to `512 KiB`
-   into the Ring 0 clean pool (`OP_SUPPLY`) and intra-syscall read chunks recheck
+   into the Ring 0 clean pool (`OP_SUPPLY`). The same proof admits clean pages
+   on read-only FAT. `PREAD64` with `arg2=VFS_PREAD_HINT_SEQUENTIAL` marks a read
+   from the kernel's live cursor without changing positioned wire semantics.
+   For an immutable FAT file, a nonzero-offset hinted read of at most 4 KiB
+   may fill a 32 KiB, page-aligned window clamped to the open file length. The
+   new policy skips offset-zero reads, explicit small `pread`s, mutable and
+   non-FAT files, and active inotify watches. A failed, short or unproved fill
+   falls back to the exact demand; only the requested bytes are returned and
+   the existing copyout path advances the cursor. Intra-syscall read chunks recheck
    `try_read_range` before issuing additional `PREAD64` IPCs, while writable bindings
    also buffer mapped in-place overwrites in Ring 0 (`SlotState::Dirty`, up to 8 MiB /
    2,048 4 KiB pages, validated against `dvm_generation`) and drain dirty batches back
@@ -99,6 +107,70 @@ separately; the debug log itself affects timing. Diagnostic builds can set
 no file pages). The untimed suite checks MAP_PRIVATE COW, MAP_SHARED writes
 in both directions, `msync`, and truncate. Native tests cover same-generation
 reproof, overlap and slot reuse, and losing the proof during a staged copy.
+
+### KakaoTalk startup: small reads on read-only FAT
+
+An earlier sample trace attributes roughly 36,900 four-byte cursor reads to
+`/apps/kakaotalk/full_version.info`, not to skin images or CJK fonts. Two
+uninstrumented KVM boots per build used the same 4-vCPU read-only DVM-shmem
+setup and `--launch-desktop kakaotalk.desktop --hold-seconds 50 --timeout 60`.
+Before the compositor first logged two mapped Wayland windows (desktop plus
+KakaoTalk updater), storaged's last periodic cumulative read count went from
+151,552 in both controls to 94,208 in both candidates (about 38% fewer, including
+system I/O; the counter is logged in 1,024-read increments). Time from the
+launch marker to that compositor log was 32.132/29.105 s before and
+30.046/30.073 s after read-ahead alone. A follow-up removed the per-open
+`FSTAT` round trip in `NtCreateFile`/`NtOpenFile` by using the type already
+returned by `OPENAT`. With both changes, two more boots logged 94,208 reads
+and reached the same compositor marker at 28.881/28.889 s.
+
+The next batch added a bounded read-only physical block cache, proof-checked
+FAT directory slots, local NT disk-type queries and bulk reads for PE sections.
+A diagnostic run reached the compositor marker at 22.933 s, with the last
+storaged sample at 19,456 reads. Open profiling then localized the growing
+cost to a vfsd metadata turn: the shared service allocator linearly scanned
+fragmented spans while holding its heap lock. The allocator now uses an
+intrusive address-ordered AVL index over free spans with subtree maximum sizes,
+exact neighbor coalescing and no new allocation under the lock. Fit search can
+still inspect multiple candidates for over-aligned requests. Futex contention
+and the unlocked `mmap` growth boundary are unchanged.
+
+On the signed, uninstrumented AVL image, `avl-1` reached the slow-present
+marker at 10.341 s. `avl-2` passed smoke but created updater children at
++20.236 s and did not emit that marker. It logged two five-second bulk IPC
+calls; their replies were present while the callers were still blocked, so
+neither disk work nor an invisible window can be inferred from that log.
+
+Live DVM scanout sampled about once a second independently brackets when the
+updater became visible. Bounds conservatively include capture request/response
+time (the updaters were absent in the preceding captures):
+
+| Run (`logs/kakao-read/`) | vCPUs | Time to first visible updater |
+| --- | ---: | ---: |
+| `avl-pixels-4` | 4 | ~9.9–11.0 s after automatic launch |
+| `avl-confirm-4` | 4 | 10.1–11.2 s after automatic launch |
+| `avl-pixels-16` | 16 | ~10.1–11.2 s after automatic launch |
+| `avl-click-gtk-16b` | 16 | 11.2–12.4 s after tablet click (10.5–11.7 s after runtime launch) |
+
+All four guests passed the 50 s hold. `logs/kakao-read/scanout-verdict.out`
+records the last absent and first matching capture against a visually checked
+updater title crop. The title was also present at the last capture in each run.
+The click run forced the GTK display
+backend in the host harness to expose its tablet socket; unlike interactive
+`kvm-run`, it still used the offline smoke topology. None reproduced the
+previous 16-vCPU reply timeout. These bounds are for the **updater**, not the
+main/login window. The offline runs had no DVM network transport. The IPC tail
+stall was not ruled out by this small cohort.
+
+A subsequent static optimization pass removed the redundant user-argument
+reads on NT read/write and the extra name decode on NT open, made vfsd stat
+borrow the resolved volume and relative path, and removed the bulk memfd
+bounce copy for kernel section reads. It also corrected exact-wait retry
+custody across paired dissolution, routed queued handoff completion through
+bounded reply consumption, and tightened FAT proof and alias checks. The
+static findings do **not** establish which interleaving affected `avl-2`, or
+identify the cause of the separate ~2 s `NtWaitForMultipleObjects` interval.
+The timings above predate this pass; it was not built or benchmarked.
 
 ### `wb11` to `wb16` follow-up
 

@@ -523,6 +523,20 @@ fn set_vfs_times(
     call_vfs_status(&request)
 }
 
+/// Sets the access and modification times of an open descriptor (`futimens`
+/// with explicit values). `None` leaves that timestamp unchanged.
+pub fn vfs_set_fd_times(
+    fd: u64,
+    atime: Option<(i64, u32)>,
+    mtime: Option<(i64, u32)>,
+) -> LinuxResult<()> {
+    let spec = |value| match value {
+        Some((sec, nsec)) => TimeSpec::Set(sec, nsec),
+        None => TimeSpec::Omit,
+    };
+    set_vfs_times(fd, None, 0, spec(atime), spec(mtime))
+}
+
 pub fn syscall_linux_vfs_utimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) -> u64 {
     linux_unit_result((|| {
         let known = linux_abi::AT_SYMLINK_NOFOLLOW | linux_abi::AT_EMPTY_PATH;

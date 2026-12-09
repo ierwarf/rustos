@@ -22,4 +22,5 @@ x86_64 = { version = "0.15.4", default-features = false, features = ["instructio
 xmas-elf = { version = "0.9", default-features = false }
 
 [dev-dependencies]
+platform-profile = { path = "../../libs/platform-profile" }
 boot-random = { path = "../../libs/boot-random", features = ["deterministic-test-seed"] }

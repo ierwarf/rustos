@@ -32,6 +32,7 @@ pub mod snapshot_protocol;
 pub mod launch_leases;
 pub mod begin_queue;
 pub mod staging;
+pub mod windows_platform;
 pub mod windows_strings;
 pub use request_strings::RequestStrings;
 

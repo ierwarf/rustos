@@ -54,6 +54,36 @@ macro_rules! variant {
                     freed.join().unwrap();
                 });
             }
+
+            #[test]
+            fn allocator_upper_avl_reclaims_concurrent_fragments() {
+                $run(|| {
+                    let a = Arc::new(Shared(allocator_upper::ReclaimingAllocator::new()));
+                    unsafe { assert!(a.0.initialize(a.0.backing.base(), 1024)); }
+                    let layout = Layout::from_size_align(40, 8).unwrap();
+                    let mut addresses = [0_usize; 6];
+                    for addr in &mut addresses {
+                        *addr = unsafe { a.0.allocate_with_growth(layout, |_| None) } as usize;
+                        assert_ne!(*addr, 0);
+                    }
+                    let other = a.clone();
+                    let free_even = thread::spawn(move || {
+                        for slot in [0, 2, 4] {
+                            unsafe { other.0.dealloc(addresses[slot] as *mut u8, layout) };
+                        }
+                    });
+                    for slot in [3, 1, 5] {
+                        unsafe { a.0.dealloc(addresses[slot] as *mut u8, layout) };
+                    }
+                    free_even.join().unwrap();
+                    // Bigger than the original tail or any individual span:
+                    // it cannot fit without coalescing, and no growth is allowed.
+                    let large = Layout::from_size_align(960, 8).unwrap();
+                    let ptr = unsafe { a.0.allocate_with_growth(large, |_| None) };
+                    assert_eq!(ptr as usize, addresses[0]);
+                    unsafe { a.0.dealloc(ptr, large) };
+                });
+            }
         }
     };
 }

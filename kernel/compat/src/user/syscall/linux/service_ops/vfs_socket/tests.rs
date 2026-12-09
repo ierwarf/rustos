@@ -247,7 +247,7 @@ impl RegularFileReadTransport for MockRegularFileReadTransport {
         &mut self,
         offset: u64,
         want: usize,
-        deliver: &mut dyn FnMut(&[u8]) -> Result<(), i64>,
+        deliver: &mut dyn FnMut(RegularReadChunk<'_>) -> Result<(), i64>,
     ) -> Result<usize, i64> {
         self.ops.push((VFS_IPC_OP_BULK_READ, offset, want));
         if let Some(errno) = self.bulk_error {
@@ -259,7 +259,7 @@ impl RegularFileReadTransport for MockRegularFileReadTransport {
         while sent < available {
             let step = (available - sent).min(self.bulk_subchunk);
             let chunk = alloc::vec![0x5a_u8; step];
-            deliver(&chunk)?;
+            deliver(RegularReadChunk::Bytes(&chunk))?;
             sent += step;
         }
         Ok(available)
@@ -282,6 +282,19 @@ impl RegularFileReadTransport for MockRegularFileReadTransport {
     }
 
     fn yield_between_chunks(&mut self) {}
+}
+
+#[test]
+fn kernel_bulk_destination_does_not_copy_or_credit_a_short_memfd_chunk() {
+    let memfd = multitask::MemfdHandle::new(alloc::string::String::from("short bulk reply"), true, None);
+    let mut dest = [0x7e; 8];
+    let mut output = RegularReadOutput::Kernel(&mut dest);
+    output.copy(0, RegularReadChunk::Bytes(b"first")).unwrap();
+    assert_eq!(
+        output.copy(5, RegularReadChunk::Memfd { file: &memfd, offset: 0, len: 3 }),
+        Err(LINUX_EIO),
+    );
+    assert_eq!(&dest, b"first~~~");
 }
 
 #[test]

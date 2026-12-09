@@ -12,8 +12,9 @@ use core::mem::size_of;
 use core::slice;
 
 use rustos_user_abi::linux as linux_abi;
+use rustos_user_abi::platform::layout::{self, SYSTEM_IMAGE_ROOT};
 use rustos_user_abi::syscall::{
-    LinuxTimespecWire, SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY,
+    LinuxTimespecWire, Win32OffloadPolicy, win32_offload_policy, SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY,
     SYSCALL_OFFLOAD_OP_WIN32_CLOSE, SYSCALL_OFFLOAD_OP_WIN32_CONTINUE,
     SYSCALL_OFFLOAD_OP_WIN32_CREATE_EVENT, SYSCALL_OFFLOAD_OP_WIN32_CREATE_SECTION,
     SYSCALL_OFFLOAD_OP_WIN32_DELAY_EXECUTION, SYSCALL_OFFLOAD_OP_WIN32_DEVICE_IOCTL,
@@ -34,20 +35,27 @@ use rustos_user_abi::syscall::{
     WIN32_SYSCALL_OFFLOAD_ABI_VERSION, Win32SyscallOffloadRequest,
     Win32SyscallOffloadResponse,
 };
+use rustos_user_abi::pager::{
+    VM_COMMIT_COMMITTED, VM_COMMIT_RESERVED, VM_OBJECT_FILE_PRIVATE, VM_PROT_EXECUTE,
+    VM_PROT_READ, VM_PROT_WRITE,
+};
 use rustos_user_abi::windows::{
     HANDLE_CURRENT_PROCESS, HANDLE_CURRENT_THREAD, HANDLE_STDERR, HANDLE_STDIN, HANDLE_STDOUT,
     MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE,
-    MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_SIZE, PAGE_WRITECOPY, STATUS_ACCESS_DENIED,
-    STATUS_END_OF_FILE, STATUS_IMAGE_NOT_AT_BASE,
+    MEM_RESERVE, MEM_RESET, MEM_TOP_DOWN, MEM_WRITE_WATCH, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_SIZE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
+    STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE, STATUS_IMAGE_NOT_AT_BASE,
     STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
-    STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE, STATUS_NOT_IMPLEMENTED,
-    STATUS_NO_MEMORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_SUCCESS, WIN32_AFD_HANDLE_BASE, WIN32_EVENT_HANDLE_BASE,
-    WIN32_FD_HANDLE_BASE, WIN32_HANDLE_ALLOCATED_END, WIN32_KEY_HANDLE_BASE,
-    WIN32_MUTANT_HANDLE_BASE, WIN32_NSI_HANDLE_BASE, WIN32_OBJ_DIR_HANDLE_BASE,
-    WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
-    WIN32_SYMLINK_HANDLE_BASE, WIN32_THREAD_HANDLE_BASE, WindowsSystemBasicInformation,
+    STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE, STATUS_MAPPED_ALIGNMENT,
+    STATUS_NO_MEMORY, STATUS_NOT_COMMITTED, STATUS_NOT_FOUND, STATUS_NOT_IMPLEMENTED,
+    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_SECTION_PROTECTION, STATUS_SUCCESS, STATUS_USER_APC, WIN32_AFD_HANDLE_BASE,
+    WIN32_EVENT_HANDLE_BASE, WIN32_FD_HANDLE_BASE, WIN32_HANDLE_ALLOCATED_END,
+    WIN32_JOB_HANDLE_BASE, WIN32_KEY_HANDLE_BASE, WIN32_MUTANT_HANDLE_BASE, WIN32_NSI_HANDLE_BASE,
+    WIN32_OBJ_DIR_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
+    WIN32_SYMLINK_HANDLE_BASE, WIN32_THREAD_HANDLE_BASE, WRITE_WATCH_FLAG_RESET,
+    WindowsSystemBasicInformation,
 };
 use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
@@ -55,19 +63,25 @@ use x86_64::structures::paging::PageTableFlags;
 use super::super::linux::error_ops::{
     LINUX_EACCES, LINUX_EBADF, LINUX_ENOENT, LINUX_ENOMEM, LINUX_ENOTDIR, LINUX_EPERM,
 };
+use super::super::linux::mm_broker_ops::{
+    LibraryAdmission, admit_library_region_vma_prot, admit_private_anonymous_vma,
+    admit_private_anonymous_vma_with_residency,
+    prepare_shared_file_mapping,
+};
 use super::super::linux::service_ops::{process_time, vfs_meta, vfs_socket};
 use super::super::{
     SyscallFrame, USER_RFLAGS_FORBIDDEN_MASK, USER_RFLAGS_RESERVED_BIT_1, syscall_return_contract,
 };
 use super::api::WineNtApi;
+use super::token;
 use super::dispatch::{
     affinity_error_to_ntstatus, current_processor_number, policy_status_to_ntstatus,
     stamp_windows_topology,
 };
-use super::{fs_object, net_socket, process_thread, registry, sync};
+use super::{dir_notify, fs_object, job, net_socket, platform, process_thread, registry, sync};
 use crate::memory::paging;
 use crate::multitask;
-use crate::user::process_state::{Win32MappedView, Win32SectionObject};
+use crate::user::process_state::{Win32MappedView, Win32SectionObject, Win32VmaMap};
 use crate::user::sysops::usermem;
 
 const STATUS_NOT_MAPPED_VIEW: u64 = 0xc000_0019;
@@ -75,9 +89,8 @@ const STATUS_FREE_VM_NOT_AT_BASE: u64 = 0xc000_009f;
 const STATUS_MEMORY_NOT_ALLOCATED: u64 = 0xc000_00a0;
 const WIN32_ALLOCATION_GRANULARITY: u64 = 64 * 1024;
 const SEC_IMAGE: u64 = 0x0100_0000;
-const MAX_PE_SECTION_FILE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_WIN32_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_NLS_FILE_BYTES: usize = 8 * 1024 * 1024;
+const LIBRARY_MAP_CHUNK_PAGES: u64 = 16_384;
+const STREAM_COPY_CHUNK_BYTES: usize = 64 * 1024;
 const FILE_EPOCH_BIAS_100NS: i64 = 116_444_736_000_000_000;
 const STDIN_RAW_PSEUDO: u64 = 0xffff_ffff_ffff_fff6;
 const STDOUT_RAW_PSEUDO: u64 = 0xffff_ffff_ffff_fff5;
@@ -324,6 +337,64 @@ rustos_user_abi::user_wire!(SystemTimeOfDayInformation64 {
 });
 
 pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi) -> u64 {
+    let status = dispatch_wine_nt_syscall_inner(frame, api);
+    if status == STATUS_USER_APC {
+        // An alertable wait ended because an APC is queued: run it before the
+        // wait returns, with `STATUS_USER_APC` as the wait's result.
+        process_thread::deliver_pending_user_apc(frame, status);
+        return status;
+    }
+    if status >= 0x8000_0000
+        && !matches!(
+            status,
+            STATUS_OBJECT_NAME_NOT_FOUND
+                | STATUS_OBJECT_PATH_NOT_FOUND
+                | 0xC000_0035 /* STATUS_OBJECT_NAME_COLLISION */
+                | 0x8000_0005 /* STATUS_BUFFER_OVERFLOW */
+                | 0x8000_001A /* STATUS_NO_MORE_ENTRIES */
+                | 0xC000_0023 /* STATUS_BUFFER_TOO_SMALL: size probe */
+                | 0xC000_007C /* STATUS_NO_TOKEN: thread does not impersonate */
+                | STATUS_END_OF_FILE
+        )
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static FAIL_OTHER_LOG: AtomicU32 = AtomicU32::new(0);
+        static FAIL_PV_LOG: AtomicU32 = AtomicU32::new(0);
+        static FAIL_FSC_LOG: AtomicU32 = AtomicU32::new(0);
+        let pid = multitask::current_user_process_id().unwrap_or(0);
+        if pid >= 120 {
+            let count = match api {
+                WineNtApi::NtProtectVirtualMemory => FAIL_PV_LOG.fetch_add(1, Ordering::Relaxed),
+                WineNtApi::NtFsControlFile => FAIL_FSC_LOG.fetch_add(1, Ordering::Relaxed),
+                _ => FAIL_OTHER_LOG.fetch_add(1, Ordering::Relaxed),
+            };
+            let cap = if matches!(api, WineNtApi::NtProtectVirtualMemory | WineNtApi::NtFsControlFile) {
+                4
+            } else if matches!(
+                api,
+                WineNtApi::NtQueryVirtualMemory | WineNtApi::NtQuerySystemInformation
+            ) {
+                12
+            } else {
+                64
+            };
+            if count < cap {
+                nucleus_core::debug::println_serialized(format_args!(
+                    "WIN_NT_FAIL pid={pid} api={api:?} status={status:#x} arg0={:#x} arg1={:#x} arg2={:#x} arg4={:#x} arg5={:#x} rip={:#x}",
+                    frame.r10,
+                    frame.rdx,
+                    frame.r8,
+                    read_stack_arg(frame, 4).unwrap_or(0),
+                    read_stack_arg(frame, 5).unwrap_or(0),
+                    frame.user_rip
+                ));
+            }
+        }
+    }
+    status
+}
+
+fn dispatch_wine_nt_syscall_inner(frame: &mut SyscallFrame, api: WineNtApi) -> u64 {
     let Some(current) = multitask::current_user_snapshot() else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -360,6 +431,15 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             }
             nt_query_system_information(arg0, arg1, arg2, arg3, online_mask)
         }
+        WineNtApi::NtQuerySystemInformationEx => {
+            let online_mask = kernel_hal::api::cpu::admitted_online_mask();
+            stamp_windows_topology(&mut request, online_mask);
+            request.op = SYSCALL_OFFLOAD_OP_WIN32_QUERY_LOCALE;
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_query_system_information_ex(frame, online_mask)
+        }
         WineNtApi::NtGetCurrentProcessorNumber => {
             let online_mask = kernel_hal::api::cpu::admitted_online_mask();
             request.arg0 = 0;
@@ -390,6 +470,12 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             }
             nt_query_virtual_memory(frame)
         }
+        WineNtApi::NtLockVirtualMemory | WineNtApi::NtUnlockVirtualMemory => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_lock_or_unlock_virtual_memory(arg0, arg1, arg2)
+        }
         WineNtApi::NtFlushVirtualMemory | WineNtApi::NtFlushInstructionCache => {
             let _ = admit_syscalld(&request);
             STATUS_SUCCESS
@@ -402,14 +488,28 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
         }
         WineNtApi::NtReadFile | WineNtApi::NtWriteFile => {
             let is_write = api == WineNtApi::NtWriteFile;
-            let len = (read_stack_arg(frame, 6).unwrap_or(0) as u32) as u64;
-            request.arg1 = read_stack_arg(frame, 5).unwrap_or(0);
-            request.arg2 = len;
+            let buffer = read_stack_arg(frame, 5).unwrap_or(0);
+            let length = (read_stack_arg(frame, 6).unwrap_or(0) as u32) as u64;
+            request.arg1 = buffer;
+            request.arg2 = length;
             request.arg4 = 0;
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            nt_read_or_write_file(frame, is_write)
+            // Execute with the exact buffer and length admitted above.
+            nt_read_or_write_file(frame, is_write, buffer, length)
+        }
+        WineNtApi::NtLockFile => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_lock_file(frame)
+        }
+        WineNtApi::NtUnlockFile => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_unlock_file(frame)
         }
         WineNtApi::NtClose => {
             if let Err(err) = admit_syscalld(&request) {
@@ -561,6 +661,12 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             }
             nt_delay_execution(arg0, arg1)
         }
+        WineNtApi::NtQueryTimerResolution | WineNtApi::NtSetTimerResolution => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_timer_resolution(frame, api == WineNtApi::NtSetTimerResolution)
+        }
         WineNtApi::NtYieldExecution => {
             let _ = admit_syscalld(&request);
             multitask::request_yield_reschedule();
@@ -582,14 +688,22 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            write_user_u32_checked(arg1, 0x0409)
+            match super::platform::lcid() {
+                Ok(lcid) => write_user_u32_checked(arg1, u32::from(lcid)),
+                Err(status) => status,
+            }
         }
         WineNtApi::NtQueryDefaultUILanguage | WineNtApi::NtQueryInstallUILanguage => {
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            let _ = usermem::write_current_user_bytes(arg0, &0x0409_u16.to_le_bytes());
-            STATUS_SUCCESS
+            match super::platform::lcid() {
+                Ok(lcid) => {
+                    let _ = usermem::write_current_user_bytes(arg0, &lcid.to_le_bytes());
+                    STATUS_SUCCESS
+                }
+                Err(status) => status,
+            }
         }
         WineNtApi::NtSetDefaultLocale | WineNtApi::NtSetDefaultUILanguage => {
             let _ = admit_syscalld(&request);
@@ -667,11 +781,41 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             }
             sync::nt_query_semaphore(frame)
         }
+        WineNtApi::NtCreateIoCompletion | WineNtApi::NtOpenIoCompletion => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_create_io_completion(frame, api == WineNtApi::NtCreateIoCompletion)
+        }
+        WineNtApi::NtQueryIoCompletion => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_query_io_completion(frame)
+        }
+        WineNtApi::NtSetIoCompletion | WineNtApi::NtSetIoCompletionEx => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_set_io_completion(frame, api == WineNtApi::NtSetIoCompletionEx)
+        }
+        WineNtApi::NtRemoveIoCompletion => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_remove_io_completion(frame)
+        }
+        WineNtApi::NtRemoveIoCompletionEx => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_remove_io_completion_ex(frame)
+        }
         WineNtApi::NtWaitForSingleObject => {
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            sync::nt_wait_for_single_object(arg0, arg2)
+            sync::nt_wait_for_single_object(arg0, (arg1 as u8) != 0, arg2)
         }
         WineNtApi::NtWaitForMultipleObjects => {
             if let Err(err) = admit_syscalld(&request) {
@@ -682,6 +826,7 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
                 (arg0 as u32) as u64,
                 arg1,
                 (arg2 as u32) as u64,
+                (arg3 as u8) != 0,
                 timeout_ptr,
             )
         }
@@ -697,17 +842,69 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             }
             sync::nt_alert_thread_by_thread_id(arg0)
         }
+        WineNtApi::NtAlertMultipleThreadByThreadId => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_alert_multiple_thread_by_thread_id(arg0, arg1 as u32)
+        }
         WineNtApi::NtTestAlert => {
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            sync::nt_test_alert()
+            let status = sync::nt_test_alert();
+            process_thread::deliver_pending_user_apc(frame, status);
+            status
         }
-        WineNtApi::NtOpenKeyedEvent => {
+        WineNtApi::NtQueueApcThread
+        | WineNtApi::NtQueueApcThreadEx
+        | WineNtApi::NtQueueApcThreadEx2 => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            process_thread::nt_queue_apc_thread(frame, api)
+        }
+        WineNtApi::NtCancelIoFile | WineNtApi::NtCancelIoFileEx => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_cancel_io_file(frame, api == WineNtApi::NtCancelIoFileEx)
+        }
+        WineNtApi::NtCreateTimer | WineNtApi::NtOpenTimer => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_create_timer(frame, api == WineNtApi::NtCreateTimer)
+        }
+        WineNtApi::NtSetTimer => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_set_timer(frame)
+        }
+        WineNtApi::NtCancelTimer => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_cancel_timer(arg0, arg1)
+        }
+        WineNtApi::NtQueryTimer => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_query_timer(frame)
+        }
+        WineNtApi::NtOpenKeyedEvent | WineNtApi::NtCreateKeyedEvent => {
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
             sync::nt_open_keyed_event(arg0)
+        }
+        WineNtApi::NtSignalAndWaitForSingleObject => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            sync::nt_signal_and_wait(arg0, arg1, (arg2 as u8) != 0, arg3)
         }
         WineNtApi::NtWaitForKeyedEvent => {
             if let Err(err) = admit_syscalld(&request) {
@@ -788,7 +985,11 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            registry::nt_open_or_create_key(frame, api == WineNtApi::NtCreateKey)
+            registry::nt_open_or_create_key(
+                frame,
+                api == WineNtApi::NtCreateKey,
+                api == WineNtApi::NtOpenKeyEx,
+            )
         }
         WineNtApi::NtSetValueKey => {
             if let Err(err) = admit_syscalld(&request) {
@@ -886,19 +1087,127 @@ pub(super) fn dispatch_wine_nt_syscall(frame: &mut SyscallFrame, api: WineNtApi)
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            process_thread::nt_open_token(frame)
+            token::nt_open_token(frame, api)
         }
         WineNtApi::NtQueryInformationToken => {
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
-            process_thread::nt_query_information_token(frame)
+            token::nt_query_information_token(frame)
+        }
+        WineNtApi::NtAdjustPrivilegesToken => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            token::nt_adjust_privileges_token(frame)
+        }
+        WineNtApi::NtDuplicateToken => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            token::nt_duplicate_token(frame)
         }
         WineNtApi::NtQuerySecurityObject => {
             if let Err(err) = admit_syscalld(&request) {
                 return err;
             }
             process_thread::nt_query_security_object(frame)
+        }
+        WineNtApi::NtGetNextThread => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            process_thread::nt_get_next_thread(frame)
+        }
+        WineNtApi::NtAddAtom => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            process_thread::nt_add_atom(arg0, arg1, arg2)
+        }
+        WineNtApi::NtFindAtom => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            process_thread::nt_find_atom(arg0, arg1, arg2)
+        }
+        WineNtApi::NtDeleteAtom => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            process_thread::nt_delete_atom(arg0)
+        }
+        WineNtApi::NtQueryInformationAtom => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            process_thread::nt_query_information_atom(frame)
+        }
+        WineNtApi::NtGetWriteWatch => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_get_write_watch(frame)
+        }
+        WineNtApi::NtResetWriteWatch => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            nt_reset_write_watch(frame)
+        }
+        WineNtApi::NtCreateJobObject => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            job::nt_create_job_object(frame)
+        }
+        WineNtApi::NtOpenJobObject => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            job::nt_open_job_object(frame)
+        }
+        WineNtApi::NtAssignProcessToJobObject => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            job::nt_assign_process_to_job_object(frame)
+        }
+        WineNtApi::NtIsProcessInJob => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            job::nt_is_process_in_job(frame)
+        }
+        WineNtApi::NtQueryInformationJobObject => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            job::nt_query_information_job_object(frame)
+        }
+        WineNtApi::NtSetInformationJobObject => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            job::nt_set_information_job_object(frame)
+        }
+        WineNtApi::NtTerminateJobObject => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            job::nt_terminate_job_object(frame)
+        }
+        WineNtApi::NtNotifyChangeDirectoryFile => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            dir_notify::nt_notify_change_directory_file(frame)
+        }
+        WineNtApi::NtCreateUserProcess => {
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
+            process_thread::nt_create_user_process(frame)
         }
     }
 }
@@ -908,11 +1217,16 @@ fn offload_op_for(api: WineNtApi) -> u16 {
         WineNtApi::NtAllocateVirtualMemory | WineNtApi::NtAllocateVirtualMemoryEx => {
             SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY
         }
+        WineNtApi::NtGetWriteWatch | WineNtApi::NtResetWriteWatch => {
+            SYSCALL_OFFLOAD_OP_WIN32_QUERY_INFO_PROCESS
+        }
         WineNtApi::NtFreeVirtualMemory => SYSCALL_OFFLOAD_OP_WIN32_FREE_VIRTUAL_MEMORY,
         WineNtApi::NtProtectVirtualMemory => SYSCALL_OFFLOAD_OP_WIN32_PROTECT_VIRTUAL_MEMORY,
         WineNtApi::NtQueryVirtualMemory
         | WineNtApi::NtReadVirtualMemory
         | WineNtApi::NtWriteVirtualMemory
+        | WineNtApi::NtLockVirtualMemory
+        | WineNtApi::NtUnlockVirtualMemory
         | WineNtApi::NtFlushVirtualMemory
         | WineNtApi::NtFlushInstructionCache => SYSCALL_OFFLOAD_OP_WIN32_QUERY_VIRTUAL_MEMORY,
         WineNtApi::NtOpenFile
@@ -926,10 +1240,12 @@ fn offload_op_for(api: WineNtApi) -> u16 {
         WineNtApi::NtDuplicateObject => SYSCALL_OFFLOAD_OP_WIN32_DUPLICATE_OBJECT,
         WineNtApi::NtQueryInformationFile
         | WineNtApi::NtQueryVolumeInformationFile
-        | WineNtApi::NtQueryDirectoryFile => SYSCALL_OFFLOAD_OP_WIN32_QUERY_FILE,
-        WineNtApi::NtSetInformationFile | WineNtApi::NtFlushBuffersFile => {
-            SYSCALL_OFFLOAD_OP_WIN32_SET_FILE
-        }
+        | WineNtApi::NtQueryDirectoryFile
+        | WineNtApi::NtNotifyChangeDirectoryFile => SYSCALL_OFFLOAD_OP_WIN32_QUERY_FILE,
+        WineNtApi::NtSetInformationFile
+        | WineNtApi::NtFlushBuffersFile
+        | WineNtApi::NtLockFile
+        | WineNtApi::NtUnlockFile => SYSCALL_OFFLOAD_OP_WIN32_SET_FILE,
         WineNtApi::NtDeviceIoControlFile | WineNtApi::NtFsControlFile => {
             SYSCALL_OFFLOAD_OP_WIN32_DEVICE_IOCTL
         }
@@ -945,14 +1261,25 @@ fn offload_op_for(api: WineNtApi) -> u16 {
         | WineNtApi::NtAreMappedFilesTheSame => SYSCALL_OFFLOAD_OP_WIN32_UNMAP_VIEW,
         WineNtApi::NtInitializeNlsFiles => SYSCALL_OFFLOAD_OP_WIN32_INIT_NLS,
         WineNtApi::NtGetNlsSectionPtr => SYSCALL_OFFLOAD_OP_WIN32_GET_NLS_SECTION,
-        WineNtApi::NtQuerySystemInformation => SYSCALL_OFFLOAD_OP_WIN32_QUERY_SYSTEM_INFORMATION,
+        WineNtApi::NtQuerySystemInformation | WineNtApi::NtQuerySystemInformationEx => {
+            SYSCALL_OFFLOAD_OP_WIN32_QUERY_SYSTEM_INFORMATION
+        }
         WineNtApi::NtGetCurrentProcessorNumber => {
             SYSCALL_OFFLOAD_OP_WIN32_GET_CURRENT_PROCESSOR_NUMBER
         }
-        WineNtApi::NtQueryInformationProcess | WineNtApi::NtOpenProcess => {
+        WineNtApi::NtQueryInformationProcess
+        | WineNtApi::NtOpenProcess
+        | WineNtApi::NtIsProcessInJob
+        | WineNtApi::NtQueryInformationJobObject => {
             SYSCALL_OFFLOAD_OP_WIN32_QUERY_INFO_PROCESS
         }
-        WineNtApi::NtSetInformationProcess => SYSCALL_OFFLOAD_OP_WIN32_SET_INFO_PROCESS,
+        WineNtApi::NtSetInformationProcess
+        | WineNtApi::NtCreateJobObject
+        | WineNtApi::NtOpenJobObject
+        | WineNtApi::NtAssignProcessToJobObject
+        | WineNtApi::NtSetInformationJobObject
+        | WineNtApi::NtTerminateJobObject
+        | WineNtApi::NtCreateUserProcess => SYSCALL_OFFLOAD_OP_WIN32_SET_INFO_PROCESS,
         WineNtApi::NtQueryInformationThread
         | WineNtApi::NtOpenThread
         | WineNtApi::NtGetContextThread => SYSCALL_OFFLOAD_OP_WIN32_QUERY_INFO_THREAD,
@@ -961,10 +1288,19 @@ fn offload_op_for(api: WineNtApi) -> u16 {
         | WineNtApi::NtCreateThreadEx
         | WineNtApi::NtResumeThread
         | WineNtApi::NtSuspendThread
-        | WineNtApi::NtSetContextThread => SYSCALL_OFFLOAD_OP_WIN32_SET_INFO_THREAD,
+        | WineNtApi::NtSetContextThread
+        | WineNtApi::NtGetNextThread
+        | WineNtApi::NtQueueApcThread
+        | WineNtApi::NtQueueApcThreadEx
+        | WineNtApi::NtQueueApcThreadEx2 => SYSCALL_OFFLOAD_OP_WIN32_SET_INFO_THREAD,
+        WineNtApi::NtCancelIoFile | WineNtApi::NtCancelIoFileEx => {
+            SYSCALL_OFFLOAD_OP_WIN32_SET_FILE
+        }
         WineNtApi::NtTerminateProcess => SYSCALL_OFFLOAD_OP_WIN32_EXIT_PROCESS,
         WineNtApi::NtTerminateThread => SYSCALL_OFFLOAD_OP_WIN32_TERMINATE_THREAD,
-        WineNtApi::NtDelayExecution => SYSCALL_OFFLOAD_OP_WIN32_DELAY_EXECUTION,
+        WineNtApi::NtDelayExecution
+        | WineNtApi::NtQueryTimerResolution
+        | WineNtApi::NtSetTimerResolution => SYSCALL_OFFLOAD_OP_WIN32_DELAY_EXECUTION,
         WineNtApi::NtYieldExecution => SYSCALL_OFFLOAD_OP_WIN32_YIELD,
         WineNtApi::NtQuerySystemTime | WineNtApi::NtQueryPerformanceCounter => {
             SYSCALL_OFFLOAD_OP_WIN32_QUERY_TIME
@@ -973,7 +1309,11 @@ fn offload_op_for(api: WineNtApi) -> u16 {
         | WineNtApi::NtQueryDefaultUILanguage
         | WineNtApi::NtQueryInstallUILanguage
         | WineNtApi::NtSetDefaultLocale
-        | WineNtApi::NtSetDefaultUILanguage => SYSCALL_OFFLOAD_OP_WIN32_QUERY_LOCALE,
+        | WineNtApi::NtSetDefaultUILanguage
+        | WineNtApi::NtAddAtom
+        | WineNtApi::NtFindAtom
+        | WineNtApi::NtDeleteAtom
+        | WineNtApi::NtQueryInformationAtom => SYSCALL_OFFLOAD_OP_WIN32_QUERY_LOCALE,
         WineNtApi::NtContinue | WineNtApi::NtContinueEx | WineNtApi::NtRaiseException => {
             SYSCALL_OFFLOAD_OP_WIN32_CONTINUE
         }
@@ -991,15 +1331,30 @@ fn offload_op_for(api: WineNtApi) -> u16 {
         | WineNtApi::NtCreateSemaphore
         | WineNtApi::NtOpenSemaphore
         | WineNtApi::NtReleaseSemaphore
-        | WineNtApi::NtQuerySemaphore => SYSCALL_OFFLOAD_OP_WIN32_CREATE_EVENT,
+        | WineNtApi::NtQuerySemaphore
+        | WineNtApi::NtCreateIoCompletion
+        | WineNtApi::NtCreateTimer
+        | WineNtApi::NtOpenTimer
+        | WineNtApi::NtSetTimer
+        | WineNtApi::NtCancelTimer
+        | WineNtApi::NtQueryTimer
+        | WineNtApi::NtOpenIoCompletion
+        | WineNtApi::NtQueryIoCompletion
+        | WineNtApi::NtSetIoCompletion
+        | WineNtApi::NtSetIoCompletionEx => SYSCALL_OFFLOAD_OP_WIN32_CREATE_EVENT,
         WineNtApi::NtWaitForSingleObject
         | WineNtApi::NtWaitForMultipleObjects
         | WineNtApi::NtWaitForAlertByThreadId
         | WineNtApi::NtAlertThreadByThreadId
+        | WineNtApi::NtAlertMultipleThreadByThreadId
         | WineNtApi::NtWaitForKeyedEvent
         | WineNtApi::NtReleaseKeyedEvent
         | WineNtApi::NtTestAlert
-        | WineNtApi::NtOpenKeyedEvent => SYSCALL_OFFLOAD_OP_WIN32_WAIT_OBJECT,
+        | WineNtApi::NtOpenKeyedEvent
+        | WineNtApi::NtCreateKeyedEvent
+        | WineNtApi::NtSignalAndWaitForSingleObject
+        | WineNtApi::NtRemoveIoCompletion
+        | WineNtApi::NtRemoveIoCompletionEx => SYSCALL_OFFLOAD_OP_WIN32_WAIT_OBJECT,
         WineNtApi::NtOpenKey
         | WineNtApi::NtOpenKeyEx
         | WineNtApi::NtCreateKey
@@ -1024,11 +1379,28 @@ fn offload_op_for(api: WineNtApi) -> u16 {
         | WineNtApi::NtOpenThreadToken
         | WineNtApi::NtOpenThreadTokenEx
         | WineNtApi::NtQueryInformationToken
+        | WineNtApi::NtAdjustPrivilegesToken
+        | WineNtApi::NtDuplicateToken
         | WineNtApi::NtQuerySecurityObject => SYSCALL_OFFLOAD_OP_WIN32_OPEN_KEY,
     }
 }
 
+/// Asks `syscalld` to admit `request`. Ops that `syscalld` admits without
+/// looking at the request ([`Win32OffloadPolicy::Unconditional`]) skip the
+/// Ring0 -> Ring3 -> Ring0 round trip: the identity fields come from the
+/// kernel's own snapshot, so there is nothing for the service to decide.
 fn admit_syscalld(request: &Win32SyscallOffloadRequest) -> Result<u64, u64> {
+    match win32_offload_policy(request.op) {
+        Win32OffloadPolicy::Unconditional => return Ok(0),
+        // A pure function of the request, shared with `syscalld`: evaluate it
+        // here rather than paying a Ring0 -> Ring3 -> Ring0 round trip per call.
+        Win32OffloadPolicy::Static => {
+            return rustos_user_abi::win32_admission::win32_static_admission(request)
+                .map(|()| 0)
+                .map_err(policy_status_to_ntstatus);
+        }
+        Win32OffloadPolicy::Validated | Win32OffloadPolicy::Unknown => {}
+    }
     match super::super::linux::call_syscalld_raw(as_bytes(request)) {
         Ok(bytes) if bytes.len() == size_of::<Win32SyscallOffloadResponse>() => {
             let response = read_unaligned::<Win32SyscallOffloadResponse>(bytes.as_slice());
@@ -1117,9 +1489,19 @@ fn align_up_page(size: u64) -> Option<u64> {
 }
 
 fn protect_to_page_flags(protect: u64) -> Option<PageTableFlags> {
+    let modifiers = protect & !0xff;
+    if modifiers & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE) != 0 {
+        return None;
+    }
+    if modifiers & PAGE_NOCACHE != 0 && modifiers & PAGE_WRITECOMBINE != 0 {
+        return None;
+    }
     let base = protect & 0xff;
+    if base == PAGE_NOACCESS && modifiers != 0 {
+        return None;
+    }
     match base {
-        PAGE_NOACCESS => Some(PageTableFlags::NO_EXECUTE),
+        PAGE_NOACCESS => Some(paging::USER_INACCESSIBLE_LEAF | PageTableFlags::NO_EXECUTE),
         PAGE_READONLY => Some(PageTableFlags::NO_EXECUTE),
         PAGE_READWRITE | PAGE_WRITECOPY => {
             Some(PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
@@ -1130,7 +1512,34 @@ fn protect_to_page_flags(protect: u64) -> Option<PageTableFlags> {
     }
 }
 
+fn protect_to_effective_pte_flags(protect: u64) -> Option<PageTableFlags> {
+    let base = protect_to_page_flags(protect)?;
+    if protect & PAGE_GUARD != 0 {
+        Some(paging::USER_INACCESSIBLE_LEAF | paging::GUARD_USER_LEAF | PageTableFlags::NO_EXECUTE)
+    } else {
+        Some(base)
+    }
+}
+
+fn protect_to_pager_rights(protect: u64) -> Option<u32> {
+    let _ = protect_to_page_flags(protect)?;
+    let base = protect & 0xff;
+    match base {
+        PAGE_NOACCESS => Some(0),
+        PAGE_READONLY => Some(VM_PROT_READ),
+        PAGE_READWRITE | PAGE_WRITECOPY => Some(VM_PROT_READ | VM_PROT_WRITE),
+        PAGE_EXECUTE | PAGE_EXECUTE_READ => Some(VM_PROT_READ | VM_PROT_EXECUTE),
+        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => {
+            Some(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)
+        }
+        _ => None,
+    }
+}
+
 fn page_flags_to_protect(flags: PageTableFlags) -> u32 {
+    if flags.contains(paging::USER_INACCESSIBLE_LEAF) {
+        return PAGE_NOACCESS as u32;
+    }
     let writable = flags.contains(PageTableFlags::WRITABLE);
     let no_exec = flags.contains(PageTableFlags::NO_EXECUTE);
     match (writable, no_exec) {
@@ -1141,17 +1550,14 @@ fn page_flags_to_protect(flags: PageTableFlags) -> u32 {
     }
 }
 
+fn win32_vma_ceiling() -> usize {
+    crate::pager_policy::anonymous_policy().process_vma_ceiling as usize
+}
+
 /// End of a user-supplied decommit range, or `None` if it wraps or leaves user space.
 fn decommit_range_end(base: u64, size: u64) -> Option<u64> {
     base.checked_add(size)
         .filter(|end| *end <= paging::USER_SPACE_END_EXCLUSIVE)
-}
-
-fn vmas_overlap(vmas: &[Win32MappedView], start: u64, end: u64) -> bool {
-    vmas.iter().any(|v| {
-        let v_end = v.base.saturating_add(v.size);
-        start < v_end && end > v.base
-    })
 }
 
 /// Search only the admitted user aperture shared by PE startup and Win32 VM.
@@ -1185,17 +1591,14 @@ fn search_win32_va(
 
 fn find_free_win32_va(
     address_space: &paging::ProcessAddressSpace,
-    vmas: &[Win32MappedView],
+    vmas: &Win32VmaMap,
     len: u64,
     top_down: bool,
 ) -> Option<u64> {
     let pages = usize::try_from(len / PAGE_SIZE).ok()?;
     search_win32_va(len, top_down, |start, end| {
-        for vma in vmas {
-            let limit = vma.base.saturating_add(vma.size);
-            if start < limit && end > vma.base {
-                return Ok(Some(vma.base..limit));
-            }
+        if let Some(occupied) = vmas.first_overlap(start, end) {
+            return Ok(Some(occupied));
         }
         // Image/stack/runtime pages installed by loaderd need not have a
         // Win32 VMA record. Ask the page tables for the exact conflict.
@@ -1208,44 +1611,116 @@ fn find_free_win32_va(
 pub(super) fn alloc_win32_zeroed_pages(
     size: u64,
     protect: u32,
-    page_flags: PageTableFlags,
+    _page_flags: PageTableFlags,
 ) -> Option<u64> {
     let map_len = align_up_page(size.max(PAGE_SIZE))?;
-    let pages = usize::try_from(map_len / PAGE_SIZE).ok()?;
-    let flags = page_flags & (PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE);
-    multitask::with_current_user_process_state_mut(|_, _, st| {
-        let base = find_free_win32_va(
-            st.address_space(),
-            &st.win32_objects().vmas,
-            map_len,
-            false,
-        )?;
-        st.address_space_mut()
-            .map_zeroed_user_pages_at(VirtAddr::new(base), pages, flags)
-            .ok()?;
-        st.win32_objects_mut().vmas.push(Win32MappedView {
-            base,
-            size: map_len,
-            allocation_base: base,
-            state: MEM_COMMIT as u32,
-            protect,
-            mem_type: MEM_PRIVATE as u32,
-        });
-        Some(base)
-    })
-    .flatten()
+    alloc_win32_private_range(map_len, u64::from(protect), true, false).ok()
 }
 
-pub(super) fn find_ntdll_export_address(
-    st: &crate::user::process_state::UserProcessState,
+pub(super) fn alloc_win32_private_range(
+    len: u64,
+    protect: u64,
+    commit: bool,
+    top_down: bool,
+) -> Result<u64, u64> {
+    let identity = multitask::current_user_process_identity().ok_or(STATUS_INVALID_HANDLE)?;
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
+    let pager_prot = protect_to_pager_rights(protect).ok_or(STATUS_INVALID_PARAMETER)?;
+    let pte_flags = protect_to_effective_pte_flags(protect).ok_or(STATUS_INVALID_PARAMETER)?;
+    let pages = usize::try_from(len / PAGE_SIZE).map_err(|_| STATUS_NO_MEMORY)?;
+    let is_guard = (protect & PAGE_GUARD) != 0;
+    let commit_state = if commit {
+        VM_COMMIT_COMMITTED
+    } else {
+        VM_COMMIT_RESERVED
+    };
+    let max_rights = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+
+    for _ in 0..8 {
+        let candidate = multitask::with_current_user_process_state_mut(|_, _, st| {
+            find_free_win32_va(st.address_space(), &st.win32_objects().vmas, len, top_down)
+        })
+        .flatten()
+        .ok_or(STATUS_NO_MEMORY)?;
+
+        let demand_published = match admit_private_anonymous_vma(
+            pid,
+            expected,
+            candidate,
+            candidate + len,
+            pager_prot,
+            max_rights,
+            commit_state,
+        ) {
+            Ok(published) => published,
+            Err(multitask::PagerVmaError::Overlap) => continue,
+            Err(_) => return Err(STATUS_NO_MEMORY),
+        };
+
+        let committed = multitask::with_current_user_process_state_mut(|_, _, st| {
+            let end = candidate + len;
+            if st.win32_objects().vmas.overlaps(candidate, end)
+                || !st
+                    .address_space()
+                    .user_range_is_unmapped(VirtAddr::new(candidate), pages)
+                    .unwrap_or(false)
+            {
+                return Err(STATUS_NO_MEMORY);
+            }
+            if !demand_published && commit {
+                st.address_space_mut()
+                    .map_zeroed_user_pages_at(VirtAddr::new(candidate), pages, pte_flags)
+                    .map_err(|_| STATUS_NO_MEMORY)?;
+            }
+            if commit && is_guard {
+                let _ = multitask::update_guard_pages_for_process(pid, candidate, end, true);
+            }
+            st.win32_objects_mut().vmas.insert(Win32MappedView {
+                base: candidate,
+                size: len,
+                allocation_base: candidate,
+                allocation_protect: protect as u32,
+                state: if commit {
+                    MEM_COMMIT as u32
+                } else {
+                    MEM_RESERVE as u32
+                },
+                protect: if commit { protect as u32 } else { 0 },
+                mem_type: MEM_PRIVATE as u32,
+            });
+            Ok(candidate)
+        });
+        match committed {
+            Some(Ok(base)) => return Ok(base),
+            Some(Err(_)) => {
+                if demand_published {
+                    let _ = multitask::unmap_pager_vma_for_process(
+                        pid,
+                        Some(expected),
+                        candidate,
+                        candidate + len,
+                    );
+                }
+            }
+            None => return Err(STATUS_NO_MEMORY),
+        }
+    }
+    Err(STATUS_NO_MEMORY)
+}
+
+pub(in crate::user::syscall) fn find_ntdll_export_in_address_space(
+    rt: &crate::user::process_state::WindowsProcessRuntimeState,
+    aspace: &crate::memory::paging::ProcessAddressSpace,
     export_name: &str,
 ) -> Option<u64> {
-    let rt = st.windows_runtime()?;
     if rt.loader_module_array_address == 0 || rt.loader_module_count == 0 {
         return None;
     }
     let count = rt.loader_module_count.min(32) as usize;
-    let aspace = st.address_space();
     for idx in 0..count {
         let entry_va =
             rt.loader_module_array_address + (idx * size_of::<LdrDataTableEntryLite64>()) as u64;
@@ -1268,7 +1743,9 @@ pub(super) fn find_ntdll_export_address(
             continue;
         }
         let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
-        let mod_name = core::str::from_utf8(&name_buf[..name_len]).ok()?;
+        let Ok(mod_name) = core::str::from_utf8(&name_buf[..name_len]) else {
+            continue;
+        };
         if !mod_name.eq_ignore_ascii_case("ntdll.dll") && !mod_name.eq_ignore_ascii_case("ntdll") {
             continue;
         }
@@ -1339,6 +1816,14 @@ pub(super) fn find_ntdll_export_address(
     None
 }
 
+pub(super) fn find_ntdll_export_address(
+    st: &crate::user::process_state::UserProcessState,
+    export_name: &str,
+) -> Option<u64> {
+    let rt = st.windows_runtime()?;
+    find_ntdll_export_in_address_space(&rt, st.address_space(), export_name)
+}
+
 fn nt_allocate_virtual_memory(
     frame: &SyscallFrame,
     api: WineNtApi,
@@ -1388,15 +1873,16 @@ fn nt_allocate_virtual_memory(
     if requested_size == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let top_down = (alloc_type & 0x10_0000) != 0;
-    let clean_type = alloc_type & !(0x10_0000_u64 | 0x20_0000_u64);
+    let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
+    let write_watch = (alloc_type & MEM_WRITE_WATCH) != 0;
+    let clean_type = alloc_type & !(MEM_TOP_DOWN | MEM_WRITE_WATCH);
     let request = Win32SyscallOffloadRequest {
         version: WIN32_SYSCALL_OFFLOAD_ABI_VERSION,
         op: SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY,
         arg0: align_down_page(requested_base),
         arg1: requested_size,
-        arg2: clean_type,
-        arg3: protect & 0xff,
+        arg2: alloc_type & !MEM_TOP_DOWN,
+        arg3: protect,
         pid: current.process_id(),
         tid: current.thread_id(),
         session_handle: current.console_session().raw(),
@@ -1405,12 +1891,20 @@ fn nt_allocate_virtual_memory(
     if let Err(err) = admit_syscalld(&request) {
         return err;
     }
-    let Some(page_flags) = protect_to_page_flags(protect) else {
+    let Some(page_flags) = protect_to_effective_pte_flags(protect) else {
         return STATUS_INVALID_PARAMETER;
     };
+    let Some(pager_prot) = protect_to_pager_rights(protect) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let is_guard = (protect & PAGE_GUARD) != 0;
     let commit = (clean_type & MEM_COMMIT) != 0;
     let reserve = (clean_type & MEM_RESERVE) != 0;
-    if !commit && !reserve {
+    let reset = (clean_type & MEM_RESET) != 0;
+    if !commit && !reserve && !reset {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if write_watch && (!reserve || reset) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1438,60 +1932,154 @@ fn nt_allocate_virtual_memory(
         return STATUS_NO_MEMORY;
     };
 
-    let outcome = multitask::with_current_user_process_state_mut(|_, _, process_state| {
-        if aligned_base != 0 && !reserve && commit {
-            // Committing inside an existing reserved/committed VMA or unmapped range.
-            let target_end = aligned_base + len;
-            let in_reserved = process_state.win32_objects().vmas.iter().find(|v| {
-                aligned_base >= v.base && target_end <= v.base.saturating_add(v.size)
-            }).cloned();
-            if let Some(region_vma) = in_reserved {
-                for page_idx in 0..page_count {
-                    let page_va = VirtAddr::new(aligned_base + (page_idx as u64) * PAGE_SIZE);
-                    if process_state.address_space().translate_user(page_va).is_none() {
-                        process_state
-                            .address_space_mut()
-                            .map_zeroed_user_pages_at(page_va, 1, page_flags)
-                            .map_err(|_| STATUS_NO_MEMORY)?;
-                    } else {
-                        process_state
-                            .address_space_mut()
-                            .protect_user_pages_at(page_va, 1, page_flags)
-                            .map_err(|_| STATUS_NO_MEMORY)?;
-                    }
-                }
-                let alloc_base = region_vma.allocation_base;
-                if aligned_base == region_vma.base && target_end == region_vma.base + region_vma.size
-                {
-                    if let Some(slot) = process_state
-                        .win32_objects_mut()
-                        .vmas
-                        .iter_mut()
-                        .find(|v| v.base == aligned_base && v.size == len)
-                    {
-                        slot.state = MEM_COMMIT as u32;
-                        slot.protect = (protect & 0xff) as u32;
-                    }
-                } else {
-                    process_state.win32_objects_mut().vmas.push(Win32MappedView {
-                        base: aligned_base,
-                        size: len,
-                        allocation_base: alloc_base,
-                        state: MEM_COMMIT as u32,
-                        protect: (protect & 0xff) as u32,
-                        mem_type: MEM_PRIVATE as u32,
-                    });
-                }
-                return Ok((aligned_base, len));
-            }
+    if reset && !commit && !reserve {
+        if aligned_base == 0 {
+            return STATUS_INVALID_PARAMETER;
         }
+        let target_end = aligned_base.saturating_add(len);
+        let covered = multitask::with_current_user_process_state_mut(|_, _, st| {
+            st.win32_objects().vmas.allocation_covering(aligned_base, target_end).is_some()
+        })
+        .unwrap_or(false);
+        if !covered {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let _ = write_user_u64(base_ptr, aligned_base);
+        let _ = write_user_u64(region_size_ptr, len);
+        return STATUS_SUCCESS;
+    }
 
-        let target_base = if aligned_base != 0 {
-            let end = aligned_base.checked_add(len).ok_or(STATUS_INVALID_PARAMETER)?;
-            if end > paging::USER_SPACE_END_EXCLUSIVE || aligned_base < paging::USER_SPACE_BASE {
-                return Err(STATUS_INVALID_PARAMETER);
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
+
+    if aligned_base != 0 && !reserve && commit {
+        let target_end = aligned_base + len;
+        let in_reserved = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            process_state
+                .win32_objects()
+                .vmas
+                .allocation_covering(aligned_base, target_end)
+                .filter(|_| {
+                    process_state
+                        .win32_objects()
+                        .vmas
+                        .containing(aligned_base)
+                        .is_some_and(|v| v.mem_type == MEM_PRIVATE as u32)
+                })
+                .is_some()
+        })
+        .unwrap_or(false);
+        if in_reserved {
+            let pager_updated = match multitask::commit_and_protect_pager_vma_for_process_with_ceiling(
+                pid,
+                Some(expected),
+                aligned_base,
+                target_end,
+                Some(pager_prot),
+                Some(page_flags),
+                VM_COMMIT_COMMITTED,
+                win32_vma_ceiling(),
+            ) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) => return STATUS_NO_MEMORY,
+            };
+            let outcome = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+                if !pager_updated {
+                    for page_idx in 0..page_count {
+                        let page_va = VirtAddr::new(aligned_base + (page_idx as u64) * PAGE_SIZE);
+                        if process_state.address_space().translate_user(page_va).is_none() {
+                            process_state
+                                .address_space_mut()
+                                .map_zeroed_user_pages_at(page_va, 1, page_flags)
+                                .map_err(|_| STATUS_NO_MEMORY)?;
+                        } else {
+                            process_state
+                                .address_space_mut()
+                                .protect_user_pages_at(page_va, 1, page_flags)
+                                .map_err(|_| STATUS_NO_MEMORY)?;
+                        }
+                    }
+                }
+                let _ = multitask::update_guard_pages_for_process(
+                    pid,
+                    aligned_base,
+                    target_end,
+                    is_guard,
+                );
+                process_state
+                    .win32_objects_mut()
+                    .vmas
+                    .update_range(aligned_base, target_end, |v| {
+                        v.state = MEM_COMMIT as u32;
+                        v.protect = protect as u32;
+                    });
+                Ok((aligned_base, len))
+            });
+            return match outcome {
+                Some(Ok((out_base, out_size))) => {
+                    if write_user_u64(base_ptr, out_base) != STATUS_SUCCESS
+                        || write_user_u64(region_size_ptr, out_size) != STATUS_SUCCESS
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    STATUS_SUCCESS
+                }
+                Some(Err(e)) => e,
+                None => STATUS_NO_MEMORY,
+            };
+        }
+    }
+
+    if aligned_base != 0 {
+        let end = match aligned_base.checked_add(len) {
+            Some(end)
+                if end <= paging::USER_SPACE_END_EXCLUSIVE
+                    && aligned_base >= paging::USER_SPACE_BASE =>
+            {
+                end
             }
-            if vmas_overlap(&process_state.win32_objects().vmas, aligned_base, end)
+            _ => return STATUS_INVALID_PARAMETER,
+        };
+        let free = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            !process_state.win32_objects().vmas.overlaps(aligned_base, end)
+                && process_state
+                    .address_space()
+                    .user_range_is_unmapped(VirtAddr::new(aligned_base), page_count)
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+        if !free {
+            return STATUS_NO_MEMORY;
+        }
+        if write_watch {
+            let _ = multitask::mark_current_process_write_watch();
+        }
+        let commit_state = if commit {
+            VM_COMMIT_COMMITTED
+        } else {
+            VM_COMMIT_RESERVED
+        };
+        let demand_published = match admit_private_anonymous_vma(
+            pid,
+            expected,
+            aligned_base,
+            end,
+            pager_prot,
+            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+            commit_state,
+        ) {
+            Ok(published) => published,
+            Err(_) => return STATUS_NO_MEMORY,
+        };
+        let outcome = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            if process_state.win32_objects().vmas.overlaps(aligned_base, end)
                 || !process_state
                     .address_space()
                     .user_range_is_unmapped(VirtAddr::new(aligned_base), page_count)
@@ -1499,51 +2087,215 @@ fn nt_allocate_virtual_memory(
             {
                 return Err(STATUS_NO_MEMORY);
             }
-            aligned_base
-        } else {
-            find_free_win32_va(
-                process_state.address_space(),
-                &process_state.win32_objects().vmas,
-                len,
-                top_down,
-            )
-            .ok_or(STATUS_NO_MEMORY)?
-        };
-
-        if commit {
-            process_state
-                .address_space_mut()
-                .map_zeroed_user_pages_at(VirtAddr::new(target_base), page_count, page_flags)
-                .map_err(|_| STATUS_NO_MEMORY)?;
-        }
-        process_state.win32_objects_mut().vmas.push(Win32MappedView {
-            base: target_base,
-            size: len,
-            allocation_base: target_base,
-            state: if commit {
-                MEM_COMMIT as u32
-            } else {
-                MEM_RESERVE as u32
-            },
-            protect: (protect & 0xff) as u32,
-            mem_type: MEM_PRIVATE as u32,
+            if !demand_published && commit {
+                process_state
+                    .address_space_mut()
+                    .map_zeroed_user_pages_at(VirtAddr::new(aligned_base), page_count, page_flags)
+                    .map_err(|_| STATUS_NO_MEMORY)?;
+            }
+            if commit && is_guard {
+                let _ = multitask::update_guard_pages_for_process(pid, aligned_base, end, true);
+            }
+            process_state.win32_objects_mut().vmas.insert(Win32MappedView {
+                base: aligned_base,
+                size: len,
+                allocation_base: aligned_base,
+                allocation_protect: protect as u32,
+                state: if commit {
+                    MEM_COMMIT as u32
+                } else {
+                    MEM_RESERVE as u32
+                },
+                protect: if commit { protect as u32 } else { 0 },
+                mem_type: MEM_PRIVATE as u32,
+            });
+            if write_watch {
+                process_state
+                    .win32_objects_mut()
+                    .write_watch_regions
+                    .push((aligned_base, end));
+            }
+            Ok((aligned_base, len))
         });
-        Ok((target_base, len))
-    });
+        return match outcome {
+            Some(Ok((out_base, out_size))) => {
+                if write_user_u64(base_ptr, out_base) != STATUS_SUCCESS
+                    || write_user_u64(region_size_ptr, out_size) != STATUS_SUCCESS
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                STATUS_SUCCESS
+            }
+            Some(Err(e)) => {
+                if demand_published {
+                    let _ = multitask::unmap_pager_vma_for_process(
+                        pid,
+                        Some(expected),
+                        aligned_base,
+                        end,
+                    );
+                }
+                e
+            }
+            None => STATUS_NO_MEMORY,
+        };
+    }
 
-    let Some(inner) = outcome else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    match inner {
-        Ok((out_base, out_size)) => {
+    if write_watch {
+        let _ = multitask::mark_current_process_write_watch();
+    }
+    match alloc_win32_private_range(len, protect, commit, top_down) {
+        Ok(out_base) => {
+            if write_watch {
+                let _ = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+                    process_state
+                        .win32_objects_mut()
+                        .write_watch_regions
+                        .push((out_base, out_base + len));
+                });
+            }
             if write_user_u64(base_ptr, out_base) != STATUS_SUCCESS
-                || write_user_u64(region_size_ptr, out_size) != STATUS_SUCCESS
+                || write_user_u64(region_size_ptr, len) != STATUS_SUCCESS
             {
                 return STATUS_INVALID_PARAMETER;
             }
             STATUS_SUCCESS
         }
         Err(status) => status,
+    }
+}
+
+fn nt_get_write_watch(frame: &SyscallFrame) -> u64 {
+    let (proc_handle, flags, base_addr, region_size) =
+        (frame.r10, (frame.rdx as u32) as u64, frame.r8, frame.r9);
+    let Ok(out_array_ptr) = read_stack_arg(frame, 4) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(entries_ptr) = read_stack_arg(frame, 5) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(granularity_ptr) = read_stack_arg(frame, 6) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let cur_pid = multitask::current_user_process_id().unwrap_or(0);
+    if proc_handle != HANDLE_CURRENT_PROCESS
+        && process_thread::resolve_process_id(proc_handle) != Some(cur_pid)
+    {
+        return STATUS_INVALID_HANDLE;
+    }
+    if (flags & !WRITE_WATCH_FLAG_RESET) != 0
+        || region_size == 0
+        || out_array_ptr == 0
+        || entries_ptr == 0
+        || granularity_ptr == 0
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let aligned_base = align_down_page(base_addr);
+    let Some(end) = base_addr.checked_add(region_size).and_then(align_up_page) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if aligned_base < paging::USER_SPACE_BASE
+        || end > paging::USER_SPACE_END_EXCLUSIVE
+        || end <= aligned_base
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Ok(page_count) = usize::try_from((end - aligned_base) / PAGE_SIZE) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(max_entries_u64) = read_user_u64(entries_ptr) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(max_entries) = usize::try_from(max_entries_u64) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let reset = (flags & WRITE_WATCH_FLAG_RESET) != 0;
+    let mut collected = Vec::new();
+    let res = multitask::with_current_user_process_state_mut(|_, _, st| {
+        let covered = st
+            .win32_objects()
+            .write_watch_regions
+            .iter()
+            .any(|&(rb, re)| aligned_base >= rb && end <= re);
+        if !covered {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        st.address_space_mut()
+            .collect_and_maybe_reset_dirty_user_pages_at(
+                VirtAddr::new(aligned_base),
+                page_count,
+                reset,
+                Some(&mut collected),
+                max_entries,
+            )
+            .map_err(|_| STATUS_INVALID_PARAMETER)
+    });
+    match res {
+        Some(Ok(())) => {}
+        Some(Err(status)) => return status,
+        None => return STATUS_INVALID_HANDLE,
+    }
+    for (idx, addr) in collected.iter().enumerate() {
+        let Some(dst) = out_array_ptr.checked_add((idx as u64) * 8) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if write_user_u64(dst, *addr) != STATUS_SUCCESS {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+    if write_user_u64(entries_ptr, collected.len() as u64) != STATUS_SUCCESS {
+        return STATUS_INVALID_PARAMETER;
+    }
+    write_user_u32_checked(granularity_ptr, PAGE_SIZE as u32)
+}
+
+fn nt_reset_write_watch(frame: &SyscallFrame) -> u64 {
+    let (proc_handle, base_addr, region_size) = (frame.r10, frame.rdx, frame.r8);
+    let cur_pid = multitask::current_user_process_id().unwrap_or(0);
+    if proc_handle != HANDLE_CURRENT_PROCESS
+        && process_thread::resolve_process_id(proc_handle) != Some(cur_pid)
+    {
+        return STATUS_INVALID_HANDLE;
+    }
+    if region_size == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let aligned_base = align_down_page(base_addr);
+    let Some(end) = base_addr.checked_add(region_size).and_then(align_up_page) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if aligned_base < paging::USER_SPACE_BASE
+        || end > paging::USER_SPACE_END_EXCLUSIVE
+        || end <= aligned_base
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Ok(page_count) = usize::try_from((end - aligned_base) / PAGE_SIZE) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    match multitask::with_current_user_process_state_mut(|_, _, st| {
+        let covered = st
+            .win32_objects()
+            .write_watch_regions
+            .iter()
+            .any(|&(rb, re)| aligned_base >= rb && end <= re);
+        if !covered {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        st.address_space_mut()
+            .collect_and_maybe_reset_dirty_user_pages_at(
+                VirtAddr::new(aligned_base),
+                page_count,
+                true,
+                None,
+                usize::MAX,
+            )
+            .map_err(|_| STATUS_INVALID_PARAMETER)
+    }) {
+        Some(Ok(())) => STATUS_SUCCESS,
+        Some(Err(status)) => status,
+        None => STATUS_INVALID_HANDLE,
     }
 }
 
@@ -1582,104 +2334,161 @@ fn nt_free_virtual_memory(
     }
 
     let aligned_base = align_down_page(base);
-    let outcome = multitask::with_current_user_process_state_mut(|_, _, process_state| {
-        if free_type == MEM_RELEASE {
-            if size != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+    if aligned_base < paging::USER_SPACE_BASE || aligned_base >= paging::USER_SPACE_END_EXCLUSIVE {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
+
+    if free_type == MEM_RELEASE {
+        if size != 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let preflight = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            let alloc_end = process_state
+                .win32_objects()
+                .vmas
+                .allocation_end(aligned_base);
+            if let Some(end) = alloc_end {
+                return Ok((end, true));
             }
-            // Windows releases a whole allocation and only by its exact
-            // allocation base; a base inside an allocation is rejected rather
-            // than releasing a sub-view.
-            let matching: Vec<Win32MappedView> = process_state
-                .win32_objects()
-                .vmas
-                .iter()
-                .filter(|v| v.allocation_base == aligned_base)
-                .cloned()
-                .collect();
-            let release_size = if let Some(first) = matching.first() {
-                let mut total = first.size;
-                for m in &matching {
-                    let pages = usize::try_from(m.size / PAGE_SIZE).unwrap_or(0);
-                    if pages > 0 {
-                        let _ = process_state
-                            .address_space_mut()
-                            .unmap_present_user_pages_at(VirtAddr::new(m.base), pages);
-                    }
-                    total = total.max((m.base + m.size).saturating_sub(aligned_base));
-                }
-                process_state
-                    .win32_objects_mut()
-                    .vmas
-                    .retain(|v| v.allocation_base != aligned_base);
-                total
-            } else if process_state
-                .win32_objects()
-                .vmas
-                .iter()
-                .any(|v| aligned_base >= v.base && aligned_base < v.base.saturating_add(v.size))
-            {
+            if process_state.win32_objects().vmas.containing(aligned_base).is_some() {
                 return Err(STATUS_FREE_VM_NOT_AT_BASE);
-            } else if process_state
+            }
+            if process_state
                 .windows_runtime()
                 .is_none_or(|rt| rt.process_parameters_address != aligned_base)
             {
-                // Pages outside every Win32 VMA belong to the loader (image,
-                // PEB/TEB, stacks); only the loader-mapped ProcessParameters
-                // block may be released without a VMA record.
                 return Err(STATUS_MEMORY_NOT_ALLOCATED);
-            } else {
-                let mut pages = 0usize;
-                while process_state
-                    .address_space()
-                    .translate_user(VirtAddr::new(aligned_base + (pages as u64) * PAGE_SIZE))
-                    .is_some()
-                {
-                    pages += 1;
-                    if pages >= 1024 {
-                        break;
+            }
+            let mut pages = 0usize;
+            while process_state
+                .address_space()
+                .translate_user(VirtAddr::new(aligned_base + (pages as u64) * PAGE_SIZE))
+                .is_some()
+            {
+                pages += 1;
+                if pages >= 1024 {
+                    break;
+                }
+            }
+            if pages == 0 {
+                return Err(STATUS_MEMORY_NOT_ALLOCATED);
+            }
+            Ok((aligned_base + (pages as u64) * PAGE_SIZE, false))
+        });
+        let (alloc_end, from_vmas) = match preflight {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return e,
+            None => return STATUS_INVALID_PARAMETER,
+        };
+        let release_size = alloc_end.saturating_sub(aligned_base);
+        let unmap_res = multitask::unmap_pager_vma_for_process_with_ceiling(
+            pid,
+            Some(expected),
+            aligned_base,
+            alloc_end,
+            win32_vma_ceiling(),
+            |state| {
+                if from_vmas {
+                    for m in state
+                        .win32_objects()
+                        .vmas
+                        .iter()
+                        .filter(|r| r.allocation_base == aligned_base)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    {
+                        let pages = usize::try_from(m.size / PAGE_SIZE).unwrap_or(0);
+                        if pages > 0 {
+                            let _ = state
+                                .address_space_mut()
+                                .unmap_present_user_pages_at(VirtAddr::new(m.base), pages);
+                        }
+                    }
+                } else {
+                    let pages = usize::try_from(release_size / PAGE_SIZE).unwrap_or(0);
+                    if pages > 0 {
+                        let _ = state
+                            .address_space_mut()
+                            .unmap_present_user_pages_at(VirtAddr::new(aligned_base), pages);
                     }
                 }
-                if pages == 0 {
-                    return Err(STATUS_MEMORY_NOT_ALLOCATED);
+                Ok(())
+            },
+            |state| {
+                if from_vmas {
+                    let _ = state.win32_objects_mut().vmas.remove_allocation(aligned_base);
+                    state
+                        .win32_objects_mut()
+                        .write_watch_regions
+                        .retain(|&(b, _)| b != aligned_base);
                 }
+                let _ = multitask::update_guard_pages_for_process(pid, aligned_base, alloc_end, false);
+            },
+        );
+        if unmap_res.is_err() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let _ = write_user_u64(base_ptr, aligned_base);
+        let _ = write_user_u64(region_size_ptr, release_size);
+        return STATUS_SUCCESS;
+    }
+
+    if free_type == MEM_DECOMMIT {
+        let Some(aligned_size) = align_up_page(size.max(PAGE_SIZE)) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let Ok(pages) = usize::try_from(aligned_size / PAGE_SIZE) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let Some(decommit_end) = decommit_range_end(aligned_base, aligned_size) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if decommit_end > paging::USER_SPACE_END_EXCLUSIVE {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let pager_decommit = multitask::set_pager_vma_commit_state_for_process(
+            pid,
+            aligned_base,
+            decommit_end,
+            VM_COMMIT_RESERVED,
+        );
+        let pager_had_region = match pager_decommit {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => return STATUS_INVALID_PARAMETER,
+        };
+        let ok = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            if !pager_had_region {
                 let _ = process_state
                     .address_space_mut()
                     .unmap_present_user_pages_at(VirtAddr::new(aligned_base), pages);
-                (pages as u64) * PAGE_SIZE
-            };
-            Ok((aligned_base, release_size))
-        } else if free_type == MEM_DECOMMIT {
-            let aligned_size = align_up_page(size.max(PAGE_SIZE)).ok_or(STATUS_INVALID_PARAMETER)?;
-            let pages = usize::try_from(aligned_size / PAGE_SIZE).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            // `base`/`size` are user supplied: an unchecked sum would wrap (or
-            // panic in debug builds) and decommit/relabel the wrong range.
-            let decommit_end =
-                decommit_range_end(aligned_base, aligned_size).ok_or(STATUS_INVALID_PARAMETER)?;
-            let _ = process_state
-                .address_space_mut()
-                .unmap_present_user_pages_at(VirtAddr::new(aligned_base), pages);
-            for v in &mut process_state.win32_objects_mut().vmas {
-                if v.base >= aligned_base && v.base.saturating_add(v.size) <= decommit_end {
-                    v.state = MEM_RESERVE as u32;
-                }
             }
-            Ok((aligned_base, aligned_size))
-        } else {
-            Err(STATUS_INVALID_PARAMETER)
+            let _ = multitask::update_guard_pages_for_process(pid, aligned_base, decommit_end, false);
+            process_state
+                .win32_objects_mut()
+                .vmas
+                .update_range(aligned_base, decommit_end, |v| {
+                    v.state = MEM_RESERVE as u32;
+                    v.protect = 0;
+                });
+        })
+        .is_some();
+        if !ok {
+            return STATUS_INVALID_PARAMETER;
         }
-    });
-    let Some(inner) = outcome else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    match inner {
-        Ok((out_base, out_size)) => {
-            let _ = write_user_u64(base_ptr, out_base);
-            let _ = write_user_u64(region_size_ptr, out_size);
-            STATUS_SUCCESS
-        }
-        Err(status) => status,
+        let _ = write_user_u64(base_ptr, aligned_base);
+        let _ = write_user_u64(region_size_ptr, aligned_size);
+        return STATUS_SUCCESS;
     }
+    STATUS_INVALID_PARAMETER
 }
 
 fn nt_protect_virtual_memory(
@@ -1709,7 +2518,7 @@ fn nt_protect_virtual_memory(
         op: SYSCALL_OFFLOAD_OP_WIN32_PROTECT_VIRTUAL_MEMORY,
         arg0: base,
         arg1: size,
-        arg2: new_protect & 0xff,
+        arg2: new_protect,
         arg3: old_protect_ptr,
         pid: current.process_id(),
         tid: current.thread_id(),
@@ -1719,36 +2528,168 @@ fn nt_protect_virtual_memory(
     if let Err(err) = admit_syscalld(&request) {
         return err;
     }
-    let Some(flags) = protect_to_page_flags(new_protect) else {
+    let Some(flags) = protect_to_effective_pte_flags(new_protect) else {
         return STATUS_INVALID_PARAMETER;
     };
+    let Some(pager_prot) = protect_to_pager_rights(new_protect) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let is_guard = (new_protect & PAGE_GUARD) != 0;
     let aligned_base = align_down_page(base);
     let Some(end_aligned) = base.checked_add(size).and_then(align_up_page) else {
         return STATUS_INVALID_PARAMETER;
     };
     let aligned_size = end_aligned.saturating_sub(aligned_base);
-    if aligned_size == 0 {
+    if aligned_size == 0
+        || aligned_base < paging::USER_SPACE_BASE
+        || end_aligned > paging::USER_SPACE_END_EXCLUSIVE
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let Ok(pages) = usize::try_from(aligned_size / PAGE_SIZE) else {
         return STATUS_INVALID_PARAMETER;
     };
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
 
-    let outcome = multitask::with_current_user_process_state_mut(|_, _, process_state| {
-        let prev_protect = process_state
+    let precheck = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+        if let Some(vma) = process_state.win32_objects().vmas.containing(aligned_base) {
+            if vma.state == MEM_RESERVE as u32 {
+                return Err(STATUS_NOT_COMMITTED);
+            }
+            let mut prev = vma.protect;
+            if prev & (PAGE_GUARD as u32) != 0 {
+                let pte_guard = process_state
+                    .address_space()
+                    .translate_user_with_flags(VirtAddr::new(aligned_base))
+                    .is_some_and(|(_, f)| f.contains(paging::GUARD_USER_LEAF));
+                let armed =
+                    pte_guard || multitask::is_guard_page_armed_for_process(pid, aligned_base);
+                if !armed {
+                    prev &= !(PAGE_GUARD as u32);
+                }
+            }
+            return Ok(prev);
+        }
+        let prev = process_state
             .address_space()
             .translate_user_with_flags(VirtAddr::new(aligned_base))
             .map(|(_, f)| page_flags_to_protect(f))
             .unwrap_or(PAGE_READWRITE as u32);
-        process_state
-            .address_space_mut()
-            .protect_user_pages_at(VirtAddr::new(aligned_base), pages, flags)
-            .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        for v in &mut process_state.win32_objects_mut().vmas {
-            if aligned_base >= v.base && aligned_base < v.base.saturating_add(v.size) {
-                v.protect = (new_protect & 0xff) as u32;
+        Ok(prev)
+    });
+    let prev_protect = match precheck {
+        Some(Ok(p)) => p,
+        Some(Err(e)) => return e,
+        None => return STATUS_INVALID_PARAMETER,
+    };
+
+    let pager_applied = match multitask::protect_pager_vma_for_process_with_ceiling(
+        pid,
+        Some(expected),
+        aligned_base,
+        end_aligned,
+        pager_prot,
+        flags,
+        win32_vma_ceiling(),
+    ) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(multitask::PagerVmaError::Denied) => {
+            // Shared `library_cache` (`VM_OBJECT_FILE_PRIVATE`) aliases admit either
+            // `R|X` or `R|W`. When a Win32 `MEM_IMAGE` or `MEM_MAPPED` view upgrades
+            // beyond its backing object's rights (e.g. `.text` -> `RW` or `RWX`),
+            // privatize those frames and convert the subrange to anonymous storage.
+            let can_privatize = multitask::with_current_user_process_state_mut(|_, _, st| {
+                let is_file_view = st
+                    .win32_objects()
+                    .vmas
+                    .containing(aligned_base)
+                    .is_some_and(|v| {
+                        v.mem_type == MEM_IMAGE as u32 || v.mem_type == MEM_MAPPED as u32
+                    });
+                if !is_file_view {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+                st.address_space_mut()
+                    .privatize_cow_range_at(VirtAddr::new(aligned_base), pages)
+                    .map_err(|_| STATUS_NO_MEMORY)
+            })
+            .unwrap_or(Err(STATUS_ACCESS_DENIED));
+            if let Err(status) = can_privatize {
+                return status;
+            }
+            if let Err(err) = multitask::unmap_pager_vma_for_process_with_ceiling(
+                pid,
+                Some(expected),
+                aligned_base,
+                end_aligned,
+                win32_vma_ceiling(),
+                |_| Ok(()),
+                |_| {},
+            ) {
+                return match err {
+                    multitask::PagerVmaError::Denied => STATUS_ACCESS_DENIED,
+                    _ => STATUS_INVALID_PARAMETER,
+                };
+            }
+            let readmitted = match admit_private_anonymous_vma_with_residency(
+                pid,
+                expected,
+                aligned_base,
+                end_aligned,
+                pager_prot,
+                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+                VM_COMMIT_COMMITTED,
+                true,
+            ) {
+                Ok(v) => v,
+                Err(_) => return STATUS_NO_MEMORY,
+            };
+            if readmitted {
+                match multitask::protect_pager_vma_for_process_with_ceiling(
+                    pid,
+                    Some(expected),
+                    aligned_base,
+                    end_aligned,
+                    pager_prot,
+                    flags,
+                    win32_vma_ceiling(),
+                ) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(multitask::PagerVmaError::Denied) => return STATUS_ACCESS_DENIED,
+                    Err(_) => return STATUS_INVALID_PARAMETER,
+                }
+            } else {
+                false
             }
         }
+        Err(_) => return STATUS_INVALID_PARAMETER,
+    };
+
+    let outcome = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+        if !pager_applied {
+            process_state
+                .address_space_mut()
+                .protect_user_pages_at(VirtAddr::new(aligned_base), pages, flags)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        }
+        let _ = multitask::update_guard_pages_for_process(pid, aligned_base, end_aligned, is_guard);
+        process_state
+            .win32_objects_mut()
+            .vmas
+            .update_range(aligned_base, end_aligned, |v| {
+                if v.state == MEM_COMMIT as u32 {
+                    v.protect = new_protect as u32;
+                }
+            });
         Ok(prev_protect)
     });
     let Some(inner) = outcome else {
@@ -1774,10 +2715,72 @@ fn nt_query_virtual_memory(frame: &SyscallFrame) -> u64 {
         (frame.r8 as u32) as u64,
         frame.r9,
     );
-    let buf_len = read_stack_arg(frame, 4).unwrap_or(0);
+    let buf_len = (read_stack_arg(frame, 4).unwrap_or(0) as u32) as u64;
     let ret_len_ptr = read_stack_arg(frame, 5).unwrap_or(0);
     if process_handle != HANDLE_CURRENT_PROCESS {
         return STATUS_INVALID_HANDLE;
+    }
+    if info_class == 6 /* MemoryImageInformation */ {
+        if ret_len_ptr != 0 {
+            let _ = write_user_u64(ret_len_ptr, 24);
+        }
+        if buf_len < 24 || buf_ptr == 0 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        let page_addr = align_down_page(query_addr);
+        if page_addr >= paging::USER_SPACE_END_EXCLUSIVE || VirtAddr::try_new(page_addr).is_err() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let found = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            if let Some(vma) = process_state
+                .win32_objects()
+                .vmas
+                .containing(query_addr)
+                .filter(|v| v.mem_type == MEM_IMAGE as u32)
+                .cloned()
+            {
+                let alloc_base = vma.allocation_base;
+                let max_end = process_state
+                    .win32_objects()
+                    .vmas
+                    .allocation_end(alloc_base)
+                    .unwrap_or(alloc_base + vma.size);
+                return Some((alloc_base, max_end.saturating_sub(alloc_base)));
+            }
+            if let Some(rt) = process_state.windows_runtime() {
+                if rt.loader_module_array_address != 0 && rt.loader_module_count > 0 {
+                    let count = rt.loader_module_count.min(32) as usize;
+                    for idx in 0..count {
+                        let entry_va = rt.loader_module_array_address
+                            + (idx * size_of::<LdrDataTableEntryLite64>()) as u64;
+                        let mut entry_bytes = [0_u8; size_of::<LdrDataTableEntryLite64>()];
+                        if process_state
+                            .address_space()
+                            .copy_from_user(VirtAddr::new(entry_va), &mut entry_bytes)
+                            .is_ok()
+                        {
+                            let entry = read_unaligned::<LdrDataTableEntryLite64>(&entry_bytes);
+                            let img_end = entry.dll_base.saturating_add(entry.size_of_image as u64);
+                            if page_addr >= entry.dll_base && page_addr < img_end {
+                                return Some((entry.dll_base, entry.size_of_image as u64));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .flatten();
+        let Some((img_base, img_size)) = found else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let mut out = [0_u8; 24];
+        out[0..8].copy_from_slice(&img_base.to_le_bytes());
+        out[8..16].copy_from_slice(&img_size.to_le_bytes());
+        if usermem::write_current_user_bytes(buf_ptr, &out).is_err() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        return STATUS_SUCCESS;
     }
     if info_class != 0 {
         return STATUS_INVALID_INFO_CLASS;
@@ -1791,24 +2794,54 @@ fn nt_query_virtual_memory(frame: &SyscallFrame) -> u64 {
     }
 
     let page_addr = align_down_page(query_addr);
+    let Some(page_va) = VirtAddr::try_new(page_addr)
+        .ok()
+        .filter(|v| v.as_u64() < paging::USER_SPACE_END_EXCLUSIVE)
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let pid = multitask::current_user_process_id().unwrap_or(0);
     let mbi = multitask::with_current_user_process_state_mut(|_, _, process_state| {
-        if let Some(vma) = process_state
-            .win32_objects()
-            .vmas
-            .iter()
-            .find(|v| page_addr >= v.base && page_addr < v.base.saturating_add(v.size))
-            .cloned()
-        {
-            let offset = page_addr - vma.base;
+        if let Some(vma) = process_state.win32_objects().vmas.containing(page_addr).cloned() {
+            let region_end = vma.base.saturating_add(vma.size);
+            let effective_protect = |addr: u64| -> u32 {
+                if vma.state != MEM_COMMIT as u32 {
+                    return 0;
+                }
+                if vma.protect & (PAGE_GUARD as u32) == 0 {
+                    return vma.protect;
+                }
+                let pte_guard = process_state
+                    .address_space()
+                    .translate_user_with_flags(VirtAddr::new(addr))
+                    .is_some_and(|(_, f)| f.contains(paging::GUARD_USER_LEAF));
+                if pte_guard || multitask::is_guard_page_armed_for_process(pid, addr) {
+                    vma.protect
+                } else {
+                    vma.protect & !(PAGE_GUARD as u32)
+                }
+            };
+            let protect = effective_protect(page_addr);
+            let mut end = region_end;
+            if vma.state == MEM_COMMIT as u32 && (vma.protect & (PAGE_GUARD as u32)) != 0 {
+                let mut cursor = page_addr + PAGE_SIZE;
+                while cursor < region_end && cursor - page_addr < 64 * 1024 * 1024 {
+                    if effective_protect(cursor) != protect {
+                        break;
+                    }
+                    cursor += PAGE_SIZE;
+                }
+                end = cursor;
+            }
             return MemoryBasicInformation64 {
                 base_address: page_addr,
                 allocation_base: vma.allocation_base,
-                allocation_protect: vma.protect,
+                allocation_protect: vma.allocation_protect,
                 partition_id: 0,
                 _pad0: 0,
-                region_size: vma.size - offset,
+                region_size: end.saturating_sub(page_addr),
                 state: vma.state,
-                protect: vma.protect,
+                protect,
                 mem_type: vma.mem_type,
                 _pad1: 0,
             };
@@ -1889,14 +2922,20 @@ fn nt_query_virtual_memory(frame: &SyscallFrame) -> u64 {
         }
         if let Some((_, flags)) = process_state
             .address_space()
-            .translate_user_with_flags(VirtAddr::new(page_addr))
+            .translate_user_with_flags(page_va)
         {
             let prot = page_flags_to_protect(flags);
             let mut end = page_addr + PAGE_SIZE;
             for _ in 0..256 {
+                let Some(end_va) = VirtAddr::try_new(end)
+                    .ok()
+                    .filter(|v| v.as_u64() < paging::USER_SPACE_END_EXCLUSIVE)
+                else {
+                    break;
+                };
                 if let Some((_, f2)) = process_state
                     .address_space()
-                    .translate_user_with_flags(VirtAddr::new(end))
+                    .translate_user_with_flags(end_va)
                     && f2 == flags
                 {
                     end += PAGE_SIZE;
@@ -1917,13 +2956,20 @@ fn nt_query_virtual_memory(frame: &SyscallFrame) -> u64 {
                 _pad1: 0,
             };
         }
+        let next_vma = process_state
+            .win32_objects()
+            .vmas
+            .next_run_after(page_addr)
+            .map(|r| r.base)
+            .unwrap_or(paging::USER_SPACE_END_EXCLUSIVE);
+        let free_end = next_vma.min(paging::USER_SPACE_END_EXCLUSIVE);
         MemoryBasicInformation64 {
             base_address: page_addr,
             allocation_base: 0,
             allocation_protect: 0,
             partition_id: 0,
             _pad0: 0,
-            region_size: PAGE_SIZE,
+            region_size: free_end.saturating_sub(page_addr).max(PAGE_SIZE),
             state: MEM_FREE as u32,
             protect: PAGE_NOACCESS as u32,
             mem_type: 0,
@@ -1954,51 +3000,106 @@ fn nt_open_or_create_file(frame: &SyscallFrame, is_create: bool) -> u64 {
     if file_handle_ptr == 0 || oa_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    if let Ok((_, raw_name)) = read_object_attributes_unicode(oa_ptr) {
-        let lower_raw = raw_name.to_ascii_lowercase();
-        if lower_raw.starts_with("\\device\\afd") {
-            return net_socket::open_afd_device(file_handle_ptr, io_status_ptr);
-        }
-        if lower_raw == "\\??\\nsi" || lower_raw == "\\device\\nsi" {
-            return net_socket::open_nsi_device(file_handle_ptr, io_status_ptr);
-        }
-    }
-    let create_disposition = if is_create {
-        (read_stack_arg(frame, 7).unwrap_or(1) as u32) as u64
-    } else {
-        1 // FILE_OPEN
-    };
-    let (primary, fallback) = match resolve_object_attributes_posix_path(oa_ptr) {
-        Ok(paths) => paths,
+    let (root_dir, raw_name) = match read_object_attributes_unicode(oa_ptr) {
+        Ok(name) => name,
         Err(status) => return status,
     };
+    const AFD_PREFIX: &str = "\\device\\afd";
+    if raw_name.as_bytes().get(..AFD_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(AFD_PREFIX.as_bytes()))
+    {
+        return net_socket::open_afd_device(file_handle_ptr, io_status_ptr);
+    }
+    if raw_name.eq_ignore_ascii_case("\\??\\nsi") || raw_name.eq_ignore_ascii_case("\\device\\nsi") {
+        return net_socket::open_nsi_device(file_handle_ptr, io_status_ptr);
+    }
+    const FILE_DIRECTORY_FILE: u64 = 0x0000_0001;
+    const FILE_NON_DIRECTORY_FILE: u64 = 0x0000_0040;
+    let (create_disposition, create_options) = if is_create {
+        (
+            (read_stack_arg(frame, 7).unwrap_or(1) as u32) as u64,
+            (read_stack_arg(frame, 8).unwrap_or(0) as u32) as u64,
+        )
+    } else {
+        (
+            1, // FILE_OPEN
+            (read_stack_arg(frame, 5).unwrap_or(0) as u32) as u64,
+        )
+    };
+    let (primary, fallback) = resolve_nt_path_to_posix(root_dir, &raw_name);
+    if platform::is_drive_c_path(&primary) {
+        ensure_win_c_tree();
+    }
 
-    let wants_write = nt_desired_access_wants_write(desired_access as u32);
+    let is_dir_request = (create_options & FILE_DIRECTORY_FILE) != 0;
+    let is_non_dir_request = (create_options & FILE_NON_DIRECTORY_FILE) != 0;
+    let mut created_entry = false;
+    if is_dir_request && is_create && matches!(create_disposition, 0 | 2 | 3 | 5) {
+        const LINUX_EEXIST: i64 = 17;
+        match vfs_meta::kernel_vfs_mkdir_path(&primary, 0o755) {
+            Ok(()) => created_entry = true,
+            Err(LINUX_EEXIST) if create_disposition != 2 => {}
+            Err(errno) => {
+                let status = linux_errno_to_ntstatus(errno);
+                if errno != LINUX_EEXIST && multitask::current_user_process_id().unwrap_or(0) >= 120 {
+                    nucleus_core::debug::println_serialized(format_args!(
+                        "WIN_MKDIR_FAIL errno={errno} status={status:#x} path={primary}"
+                    ));
+                }
+                write_io_status(io_status_ptr, status, 0);
+                return status;
+            }
+        }
+    }
+
+    let wants_write = !is_dir_request && nt_desired_access_wants_write(desired_access as u32);
     let mut open_flags = if wants_write {
         linux_abi::O_RDWR
     } else {
         linux_abi::O_RDONLY
     };
     const LINUX_O_EXCL: u64 = 0o200;
-    match create_disposition {
-        0 => open_flags |= linux_abi::O_CREAT | linux_abi::O_TRUNC, // FILE_SUPERSEDE
-        2 => open_flags |= linux_abi::O_CREAT | LINUX_O_EXCL,       // FILE_CREATE
-        3 => open_flags |= linux_abi::O_CREAT,                      // FILE_OPEN_IF
-        4 => open_flags |= linux_abi::O_TRUNC,                      // FILE_OVERWRITE
-        5 => open_flags |= linux_abi::O_CREAT | linux_abi::O_TRUNC, // FILE_OVERWRITE_IF
-        _ => {}
+    if !is_dir_request {
+        match create_disposition {
+            0 => open_flags |= linux_abi::O_CREAT | linux_abi::O_TRUNC, // FILE_SUPERSEDE
+            2 => open_flags |= linux_abi::O_CREAT | LINUX_O_EXCL,       // FILE_CREATE
+            3 => open_flags |= linux_abi::O_CREAT,                      // FILE_OPEN_IF
+            4 => open_flags |= linux_abi::O_TRUNC,                      // FILE_OVERWRITE
+            5 => open_flags |= linux_abi::O_CREAT | linux_abi::O_TRUNC, // FILE_OVERWRITE_IF
+            _ => {}
+        }
     }
+
+    let existed_before = if !is_dir_request && create_disposition == 3 {
+        vfs_meta::kernel_vfs_statx_path(&primary).is_ok()
+            || fallback
+                .as_deref()
+                .is_some_and(|alt| vfs_meta::kernel_vfs_statx_path(alt).is_ok())
+    } else {
+        true
+    };
 
     let opened = open_vfs_with_fallback(&primary, fallback.as_deref(), open_flags);
     match opened {
         Ok((fd, used_path)) => {
-            if let Ok(stat) = vfs_meta::kernel_vfs_fstat(fd)
-                && (stat.st_mode & 0o170_000) == 0o040_000
-            {
+            let is_dir = vfs_meta::kernel_vfs_is_directory(fd);
+            if is_dir_request && !is_dir {
+                let _ = vfs_socket::syscall_linux_vfs_close(fd);
+                let status = 0xc000_0103; // STATUS_NOT_A_DIRECTORY
+                write_io_status(io_status_ptr, status, 0);
+                return status;
+            }
+            if is_non_dir_request && is_dir {
+                let _ = vfs_socket::syscall_linux_vfs_close(fd);
+                let status = 0xc000_00ba; // STATUS_FILE_IS_A_DIRECTORY
+                write_io_status(io_status_ptr, status, 0);
+                return status;
+            }
+            if is_dir {
                 let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
                     let paths = &mut st.win32_objects_mut().dir_paths;
                     paths.retain(|(f, _)| *f != fd);
-                    paths.push((fd, used_path));
+                    paths.push((fd, String::from(used_path)));
                 });
             }
             let win_handle = WIN32_FD_HANDLE_BASE + fd;
@@ -2009,24 +3110,61 @@ fn nt_open_or_create_file(frame: &SyscallFrame, is_create: bool) -> u64 {
                 let _ = vfs_socket::syscall_linux_vfs_close(fd);
                 return STATUS_INVALID_PARAMETER;
             }
-            write_io_status(io_status_ptr, STATUS_SUCCESS, 1 /* FILE_OPENED */);
+            let io_info = if created_entry
+                || create_disposition == 2
+                || (create_disposition == 3 && !existed_before)
+            {
+                2 // FILE_CREATED
+            } else if matches!(create_disposition, 4 | 5) && !is_dir_request {
+                3 // FILE_OVERWRITTEN
+            } else if create_disposition == 0 && !is_dir_request {
+                4 // FILE_SUPERSEDED
+            } else {
+                1 // FILE_OPENED
+            };
+            write_io_status(io_status_ptr, STATUS_SUCCESS, io_info);
             STATUS_SUCCESS
         }
         Err(status) => {
+            if (primary.ends_with(".dll") || primary.ends_with(".DLL") || primary.ends_with(".drv"))
+                && !primary.starts_with("/apps/")
+            {
+                use core::sync::atomic::{AtomicU32, Ordering};
+                static MISSING_DLL_LOG: AtomicU32 = AtomicU32::new(0);
+                if MISSING_DLL_LOG.fetch_add(1, Ordering::Relaxed) < 48 {
+                    nucleus_core::debug::println_serialized(format_args!(
+                        "WIN_MISSING_DLL status={status:#x} path={primary}"
+                    ));
+                }
+            } else if multitask::current_user_process_id().unwrap_or(0) >= 120
+                && !primary.starts_with("/apps/")
+                && !primary.ends_with(".manifest")
+                && !primary.starts_with("/unix/bin")
+                && !primary.ends_with(".cpl")
+                && !primary.ends_with(".DRV")
+            {
+                use core::sync::atomic::{AtomicU32, Ordering};
+                static FAIL_OPEN_LOG: AtomicU32 = AtomicU32::new(0);
+                if FAIL_OPEN_LOG.fetch_add(1, Ordering::Relaxed) < 64 {
+                    nucleus_core::debug::println_serialized(format_args!(
+                        "WIN_FILE_FAIL status={status:#x} disp={create_disposition} opt={create_options:#x} path={primary}"
+                    ));
+                }
+            }
             write_io_status(io_status_ptr, status, 0);
             status
         }
     }
 }
 
-fn open_vfs_with_fallback(
-    primary: &str,
-    fallback: Option<&str>,
+fn open_vfs_with_fallback<'a>(
+    primary: &'a str,
+    fallback: Option<&'a str>,
     flags: u64,
-) -> Result<(u64, String), u64> {
+) -> Result<(u64, &'a str), u64> {
     match vfs_socket::syscall_linux_vfs_openat_str(linux_abi::AT_FDCWD as u64, primary, flags, 0o644)
     {
-        Ok(fd) => Ok((fd, String::from(primary))),
+        Ok(fd) => Ok((fd, primary)),
         Err(errno) => {
             if let Some(alt) = fallback
                 && let Ok(fd) = vfs_socket::syscall_linux_vfs_openat_str(
@@ -2036,7 +3174,7 @@ fn open_vfs_with_fallback(
                     0o644,
                 )
             {
-                return Ok((fd, String::from(alt)));
+                return Ok((fd, alt));
             }
             Err(linux_errno_to_ntstatus(errno))
         }
@@ -2099,12 +3237,15 @@ fn resolve_nt_path_to_posix(root_dir: u64, raw_name: &str) -> (String, Option<St
         .flatten()
         {
             let trimmed = normalized.trim_start_matches('/');
-            let combined = format!("{}/{}", base_dir.trim_end_matches('/'), trimmed);
-            let combined_lower = format!(
-                "{}/{}",
-                base_dir.trim_end_matches('/'),
-                trimmed.to_ascii_lowercase()
-            );
+            let base = base_dir.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return (String::from(base), None);
+            }
+            if platform::is_drive_c_path(base) {
+                return (format!("{base}/{}", trimmed.to_ascii_lowercase()), None);
+            }
+            let combined = format!("{base}/{trimmed}");
+            let combined_lower = format!("{base}/{}", trimmed.to_ascii_lowercase());
             return (
                 combined.clone(),
                 (combined_lower != combined).then_some(combined_lower),
@@ -2115,25 +3256,61 @@ fn resolve_nt_path_to_posix(root_dir: u64, raw_name: &str) -> (String, Option<St
         normalized.insert(0, '/');
     }
     let alt = format!(
-        "/compat/windows/System32/{}",
+        "{SYSTEM_IMAGE_ROOT}/System32/{}",
         normalized.trim_start_matches('/').to_ascii_lowercase()
     );
     (normalized, Some(alt))
 }
 
-fn translate_dos_path(dos_path: &str) -> (String, Option<String>) {
+/// Creates the directories of the published layout under the host root of
+/// `C:` once (`layout::DRIVE_C_DIRS`, parents first).
+fn ensure_win_c_tree() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static INITIALIZED: AtomicBool = AtomicBool::new(false);
+    if INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(published) = platform::get() else {
+        return;
+    };
+    const LINUX_EEXIST: i64 = 17;
+    let root = String::from(published.drive_c());
+    let mut ready = true;
+    let mut dirs = vec![root.clone()];
+    for template in layout::DRIVE_C_DIRS {
+        let mut rel = String::new();
+        // Writing into a `String` cannot fail.
+        let _ = published.expand(template, &mut rel);
+        dirs.push(format!("{root}/{rel}"));
+    }
+    for dir in &dirs {
+        match vfs_meta::kernel_vfs_mkdir_path(dir, 0o755) {
+            Ok(()) | Err(LINUX_EEXIST) => {}
+            Err(_) => {
+                ready = false;
+                break;
+            }
+        }
+    }
+    if ready {
+        INITIALIZED.store(true, Ordering::Release);
+    }
+}
+
+pub(super) fn translate_dos_path(dos_path: &str) -> (String, Option<String>) {
+    let drive_c = platform::drive_c();
     let lower = dos_path.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("c:/") {
         let orig_rest = &dos_path[3..];
         let trimmed = orig_rest.trim_start_matches('/');
         if trimmed.eq_ignore_ascii_case("windows/system32") {
-            return (String::from("/compat/windows/System32"), None);
+            return (format!("{SYSTEM_IMAGE_ROOT}/System32"), None);
         }
         if rest.starts_with("windows/system32/") {
             let file_tail = &orig_rest["windows/system32/".len()..];
-            let primary = format!("/compat/windows/System32/{file_tail}");
+            let primary = format!("{SYSTEM_IMAGE_ROOT}/System32/{file_tail}");
             let lower_path = format!(
-                "/compat/windows/System32/{}",
+                "{SYSTEM_IMAGE_ROOT}/System32/{}",
                 file_tail.to_ascii_lowercase()
             );
             return (
@@ -2141,21 +3318,22 @@ fn translate_dos_path(dos_path: &str) -> (String, Option<String>) {
                 (lower_path != primary).then_some(lower_path),
             );
         }
-        if rest.starts_with("windows/") {
-            let tail = &orig_rest["windows/".len()..];
-            let primary = format!("/compat/windows/{tail}");
-            let lower_path = format!("/compat/windows/{}", tail.to_ascii_lowercase());
-            return (
-                primary.clone(),
-                (lower_path != primary).then_some(lower_path),
-            );
+        if trimmed.is_empty() {
+            return (drive_c, None);
         }
-        let primary = format!("/compat/windows/{trimmed}");
-        let lower_path = format!("/compat/windows/{}", trimmed.to_ascii_lowercase());
-        return (
-            primary.clone(),
-            (lower_path != primary).then_some(lower_path),
-        );
+        let writable = format!("{drive_c}/{}", trimmed.to_ascii_lowercase());
+        if rest.starts_with("windows/")
+            && !rest.starts_with("windows/temp")
+            && !trimmed.eq_ignore_ascii_case("windows")
+        {
+            let tail = &orig_rest["windows/".len()..];
+            let ro_alt = format!("{SYSTEM_IMAGE_ROOT}/{}", tail.to_ascii_lowercase());
+            return (writable, Some(ro_alt));
+        }
+        return (writable, None);
+    }
+    if lower == "c:" {
+        return (drive_c, None);
     }
     if lower.starts_with("z:/") {
         let orig_rest = &dos_path[2..];
@@ -2166,26 +3344,32 @@ fn translate_dos_path(dos_path: &str) -> (String, Option<String>) {
 }
 
 fn translate_systemroot_subpath(tail: &str) -> (String, Option<String>) {
+    let drive_c = platform::drive_c();
     let clean = tail.trim_start_matches('/');
     let lower = clean.to_ascii_lowercase();
     if lower == "system32" {
-        return (String::from("/compat/windows/System32"), None);
+        return (format!("{SYSTEM_IMAGE_ROOT}/System32"), None);
     }
     if lower.starts_with("system32/") {
         let rest = &clean["system32/".len()..];
-        let primary = format!("/compat/windows/System32/{rest}");
-        let lower_path = format!("/compat/windows/System32/{}", rest.to_ascii_lowercase());
+        let primary = format!("{SYSTEM_IMAGE_ROOT}/System32/{rest}");
+        let lower_path = format!("{SYSTEM_IMAGE_ROOT}/System32/{}", rest.to_ascii_lowercase());
         return (
             primary.clone(),
             (lower_path != primary).then_some(lower_path),
         );
     }
-    let primary = format!("/compat/windows/{clean}");
-    let lower_path = format!("/compat/windows/{}", clean.to_ascii_lowercase());
-    (
-        primary.clone(),
-        (lower_path != primary).then_some(lower_path),
-    )
+    if clean.is_empty() {
+        return (
+            format!("{drive_c}/windows"),
+            Some(String::from(SYSTEM_IMAGE_ROOT)),
+        );
+    }
+    let writable = format!("{drive_c}/windows/{lower}");
+    if lower == "temp" || lower.starts_with("temp/") {
+        return (writable, None);
+    }
+    (writable, Some(format!("{SYSTEM_IMAGE_ROOT}/{lower}")))
 }
 
 pub(super) fn map_win32_file_handle(handle: u64) -> Option<u64> {
@@ -2200,12 +3384,14 @@ pub(super) fn map_win32_file_handle(handle: u64) -> Option<u64> {
     }
 }
 
-fn nt_read_or_write_file(frame: &SyscallFrame, is_write: bool) -> u64 {
-    let (file_handle, event_handle, _apc, _apc_ctx) =
-        (frame.r10, frame.rdx, frame.r8, frame.r9);
+fn nt_read_or_write_file(
+    frame: &SyscallFrame,
+    is_write: bool,
+    buffer_ptr: u64,
+    length: u64,
+) -> u64 {
+    let (file_handle, event_handle) = (frame.r10, frame.rdx);
     let io_status_ptr = read_stack_arg(frame, 4).unwrap_or(0);
-    let buffer_ptr = read_stack_arg(frame, 5).unwrap_or(0);
-    let length = (read_stack_arg(frame, 6).unwrap_or(0) as u32) as u64;
     let byte_offset_ptr = read_stack_arg(frame, 7).unwrap_or(0);
 
     let Some(fd) = map_win32_file_handle(file_handle) else {
@@ -2263,6 +3449,9 @@ fn nt_close(handle: u64) -> u64 {
     ) {
         return STATUS_SUCCESS;
     }
+    if token::is_token_handle(handle) {
+        return token::close_token(handle);
+    }
     if net_socket::is_afd_handle(handle) || net_socket::is_nsi_handle(handle) {
         return net_socket::close_afd_or_nsi_handle(handle);
     }
@@ -2282,6 +3471,21 @@ fn nt_close(handle: u64) -> u64 {
             None => STATUS_INVALID_HANDLE,
         };
     }
+    if handle >= WIN32_JOB_HANDLE_BASE && handle < WIN32_KEY_HANDLE_BASE {
+        let closed_job_id = multitask::with_current_user_process_state_mut(|_, _, st| {
+            let objs = st.win32_objects_mut();
+            let idx = objs.jobs.iter().position(|j| j.handle == handle)?;
+            Some(objs.jobs.remove(idx).job_id)
+        })
+        .flatten();
+        return match closed_job_id {
+            Some(job_id) => {
+                job::release_job_handle_ref(job_id);
+                STATUS_SUCCESS
+            }
+            None => STATUS_INVALID_HANDLE,
+        };
+    }
     if handle >= WIN32_EVENT_HANDLE_BASE && handle < WIN32_HANDLE_ALLOCATED_END {
         let removed = multitask::with_current_user_process_state_mut(|_, _, st| {
             let objs = st.win32_objects_mut();
@@ -2289,10 +3493,15 @@ fn nt_close(handle: u64) -> u64 {
                 sync::close_sync_handle(objs, handle)?;
             } else if handle < WIN32_PROCESS_HANDLE_BASE {
                 let idx = objs.threads.iter().position(|t| t.handle == handle)?;
-                objs.threads.remove(idx);
-            } else if handle < WIN32_KEY_HANDLE_BASE {
+                let closed = objs.threads.remove(idx);
+                if !objs.threads.iter().any(|t| t.tid == closed.tid) {
+                    objs.thread_exit_codes.remove(&closed.tid);
+                }
+            } else if handle < WIN32_JOB_HANDLE_BASE {
                 let idx = objs.processes.iter().position(|p| p.handle == handle)?;
                 objs.processes.remove(idx);
+            } else if handle < WIN32_KEY_HANDLE_BASE {
+                return None;
             } else if handle < WIN32_OBJ_DIR_HANDLE_BASE {
                 let idx = objs.keys.iter().position(|k| k.handle == handle)?;
                 objs.keys.remove(idx);
@@ -2316,6 +3525,7 @@ fn nt_close(handle: u64) -> u64 {
     }
     if let Some(fd) = map_win32_file_handle(handle) {
         let delete_target = take_delete_on_close_target(fd);
+        release_all_file_range_locks_for_fd(current_win32_pid(), fd);
         let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
             let objs = st.win32_objects_mut();
             objs.dir_cursors.retain(|c| c.fd != fd);
@@ -2396,6 +3606,36 @@ fn nt_duplicate_object(frame: &SyscallFrame) -> u64 {
             None => STATUS_NO_MEMORY,
         };
     }
+    if src_handle >= WIN32_JOB_HANDLE_BASE && src_handle < WIN32_KEY_HANDLE_BASE {
+        let Some(job_id) = job::resolve_job_id(src_handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if !job::retain_job_handle_ref(job_id) {
+            return STATUS_INVALID_HANDLE;
+        }
+        let new_h = multitask::with_current_user_process_state_mut(|_, _, st| {
+            let objs = st.win32_objects_mut();
+            objs.next_job_seq = objs.next_job_seq.saturating_add(1);
+            let h = WIN32_JOB_HANDLE_BASE + objs.next_job_seq;
+            objs.jobs.push(crate::user::process_state::Win32JobHandleObject { handle: h, job_id });
+            h
+        });
+        let Some(h) = new_h else {
+            job::release_job_handle_ref(job_id);
+            return STATUS_NO_MEMORY;
+        };
+        if write_user_u64(dst_handle_ptr, h) != STATUS_SUCCESS {
+            let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+                let objs = st.win32_objects_mut();
+                if let Some(pos) = objs.jobs.iter().position(|j| j.handle == h) {
+                    objs.jobs.remove(pos);
+                }
+            });
+            job::release_job_handle_ref(job_id);
+            return STATUS_INVALID_PARAMETER;
+        }
+        return STATUS_SUCCESS;
+    }
     if src_handle >= WIN32_EVENT_HANDLE_BASE && src_handle < WIN32_AFD_HANDLE_BASE {
         let new_h = multitask::with_current_user_process_state_mut(|_, _, st| {
             let objs = st.win32_objects_mut();
@@ -2408,13 +3648,15 @@ fn nt_duplicate_object(frame: &SyscallFrame) -> u64 {
                 obj.handle = h;
                 objs.threads.push(obj);
                 Some(h)
-            } else if src_handle < WIN32_KEY_HANDLE_BASE {
+            } else if src_handle < WIN32_JOB_HANDLE_BASE {
                 let mut obj = objs.processes.iter().find(|p| p.handle == src_handle)?.clone();
                 let h = WIN32_PROCESS_HANDLE_BASE + objs.next_process_seq + 1;
                 objs.next_process_seq += 1;
                 obj.handle = h;
                 objs.processes.push(obj);
                 Some(h)
+            } else if src_handle < WIN32_KEY_HANDLE_BASE {
+                None
             } else if src_handle < WIN32_OBJ_DIR_HANDLE_BASE {
                 let mut obj = objs.keys.iter().find(|k| k.handle == src_handle)?.clone();
                 let h = WIN32_KEY_HANDLE_BASE + objs.next_key_seq + 1;
@@ -2448,6 +3690,49 @@ fn nt_duplicate_object(frame: &SyscallFrame) -> u64 {
     STATUS_INVALID_HANDLE
 }
 
+/// 100 ns ticks since 1601 for a Linux timestamp.
+fn timespec_to_filetime(ts: &linux_abi::LinuxTimespec) -> i64 {
+    ts.tv_sec
+        .saturating_mul(10_000_000)
+        .saturating_add(ts.tv_nsec / 100)
+        .saturating_add(FILE_EPOCH_BIAS_100NS)
+}
+
+/// What `FileAllInformation` reports about an open file.
+struct FileAllInfo {
+    times: [i64; 4], // creation, last access, last write, change
+    attributes: u32,
+    allocation_size: i64,
+    end_of_file: i64,
+    links: u32,
+    directory: bool,
+    index_number: i64,
+    position: i64,
+}
+
+/// `FILE_ALL_INFORMATION` without a name: Basic (0), Standard (40), Internal
+/// (64), Ea (72), Access (76), Position (80), Mode (88), Alignment (92), then a
+/// `FILE_NAME_INFORMATION` (96) whose length is zero. The executive keeps no
+/// path per open file, so the name part stays empty.
+fn encode_file_all_information(info: &FileAllInfo) -> [u8; 104] {
+    let mut out = [0_u8; 104];
+    for (index, time) in info.times.iter().enumerate() {
+        out[index * 8..index * 8 + 8].copy_from_slice(&time.to_le_bytes());
+    }
+    out[32..36].copy_from_slice(&info.attributes.to_le_bytes());
+    out[40..48].copy_from_slice(&info.allocation_size.to_le_bytes());
+    out[48..56].copy_from_slice(&info.end_of_file.to_le_bytes());
+    out[56..60].copy_from_slice(&info.links.to_le_bytes());
+    out[61] = u8::from(info.directory);
+    out[64..72].copy_from_slice(&info.index_number.to_le_bytes());
+    // EaInformation (72) stays zero.
+    out[76..80].copy_from_slice(&0x001f_01ff_u32.to_le_bytes()); // FILE_ALL_ACCESS
+    out[80..88].copy_from_slice(&info.position.to_le_bytes());
+    out[88..92].copy_from_slice(&0x20_u32.to_le_bytes()); // FILE_SYNCHRONOUS_IO_NONALERT
+    // AlignmentInformation (92) is FILE_BYTE_ALIGNMENT, zero.
+    out
+}
+
 fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
     let (file_handle, io_status_ptr, info_ptr, length) = (
         frame.r10,
@@ -2456,6 +3741,13 @@ fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
         (frame.r9 as u32) as u64,
     );
     let info_class = (read_stack_arg(frame, 4).unwrap_or(0) as u32) as u64;
+    if info_class == 30 /* FileCompletionInformation */ && net_socket::is_afd_handle(file_handle) {
+        if length < 16 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
+    }
     let Some(fd) = map_win32_file_handle(file_handle) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -2472,11 +3764,10 @@ fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
     let is_dir = ((stat.st_mode & 0o170_000) == 0o040_000) as u8;
     let file_size = stat.st_size.max(0);
     let alloc_size = file_size.min(i64::MAX - 4095).saturating_add(4095) & !4095;
-    let mtime = stat
-        .st_mtim
-        .tv_sec
-        .saturating_mul(10_000_000)
-        .saturating_add(FILE_EPOCH_BIAS_100NS);
+    let mtime = timespec_to_filetime(&stat.st_mtim);
+    let atime = timespec_to_filetime(&stat.st_atim);
+    let ctime = timespec_to_filetime(&stat.st_ctim);
+    let file_attributes: u32 = if is_dir != 0 { 0x10 } else { 0x80 };
 
     match info_class {
         4 /* FileBasicInformation */ => {
@@ -2485,9 +3776,9 @@ fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
             }
             let info = FileBasicInformation64 {
                 creation_time: mtime,
-                last_access_time: mtime,
+                last_access_time: atime,
                 last_write_time: mtime,
-                change_time: mtime,
+                change_time: ctime,
                 file_attributes: if is_dir != 0 { 0x10 } else { 0x80 },
                 _pad: 0,
             };
@@ -2537,12 +3828,12 @@ fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
             }
             let info = FileNetworkOpenInformation64 {
                 creation_time: mtime,
-                last_access_time: mtime,
+                last_access_time: atime,
                 last_write_time: mtime,
-                change_time: mtime,
+                change_time: ctime,
                 allocation_size: alloc_size,
                 end_of_file: file_size,
-                file_attributes: if is_dir != 0 { 0x10 } else { 0x80 },
+                file_attributes,
                 _pad: 0,
             };
             if usermem::write_current_user_struct(info_ptr, &info).is_err() {
@@ -2551,13 +3842,91 @@ fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
             write_io_status(io_status_ptr, STATUS_SUCCESS, size_of::<FileNetworkOpenInformation64>() as u64);
             STATUS_SUCCESS
         }
+        18 /* FileAllInformation */ => {
+            if length < 96 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let position = vfs_socket::kernel_vfs_result(vfs_meta::syscall_linux_vfs_lseek(
+                fd,
+                0,
+                linux_abi::SEEK_CUR,
+            ))
+            .unwrap_or(0) as i64;
+            let bytes = encode_file_all_information(&FileAllInfo {
+                times: [mtime, atime, mtime, ctime],
+                attributes: file_attributes,
+                allocation_size: alloc_size,
+                end_of_file: file_size,
+                links: stat.st_nlink.clamp(1, u64::from(u32::MAX)) as u32,
+                directory: is_dir != 0,
+                index_number: stat.st_ino as i64,
+                position,
+            });
+            let written = (length as usize).min(bytes.len());
+            if usermem::write_current_user_bytes(info_ptr, &bytes[..written]).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            write_io_status(io_status_ptr, STATUS_SUCCESS, written as u64);
+            STATUS_SUCCESS
+        }
+        7 /* FileEaInformation */ | 8 /* FileAccessInformation */ | 16 /* FileModeInformation */
+        | 17 /* FileAlignmentInformation */ => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let value: u32 = match info_class {
+                8 => 0x001f_01ff, // FILE_ALL_ACCESS
+                16 => 0x20,       // FILE_SYNCHRONOUS_IO_NONALERT
+                _ => 0,           // no EAs; byte alignment
+            };
+            if usermem::write_current_user_bytes(info_ptr, &value.to_le_bytes()).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            write_io_status(io_status_ptr, STATUS_SUCCESS, 4);
+            STATUS_SUCCESS
+        }
+        6 /* FileInternalInformation: LARGE_INTEGER IndexNumber */ => {
+            if length < 8 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let status = write_user_i64(info_ptr, stat.st_ino as i64);
+            if status == STATUS_SUCCESS {
+                write_io_status(io_status_ptr, STATUS_SUCCESS, 8);
+            }
+            status
+        }
+        35 /* FileAttributeTagInformation: FileAttributes, ReparseTag */ => {
+            if length < 8 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut info = [0_u8; 8];
+            info[0..4].copy_from_slice(&file_attributes.to_le_bytes());
+            if usermem::write_current_user_bytes(info_ptr, &info).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            write_io_status(io_status_ptr, STATUS_SUCCESS, 8);
+            STATUS_SUCCESS
+        }
+        59 /* FileIdInformation: VolumeSerialNumber, 128-bit FileId */ => {
+            if length < 24 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut info = [0_u8; 24];
+            info[0..8].copy_from_slice(&(stat.st_dev as u64).to_le_bytes());
+            info[8..16].copy_from_slice(&(stat.st_ino as u64).to_le_bytes());
+            if usermem::write_current_user_bytes(info_ptr, &info).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            write_io_status(io_status_ptr, STATUS_SUCCESS, 24);
+            STATUS_SUCCESS
+        }
         _ => STATUS_INVALID_INFO_CLASS,
     }
 }
 
 static DELETE_ON_CLOSE_FDS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
 
-fn current_win32_pid() -> u64 {
+pub(super) fn current_win32_pid() -> u64 {
     multitask::current_user_snapshot()
         .map(|s| s.process_id())
         .unwrap_or(0)
@@ -2572,11 +3941,198 @@ fn set_delete_on_close_fd(fd: u64, delete: bool) {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Win32FileRangeLock {
+    path: String,
+    pid: u64,
+    fd: u64,
+    start: u64,
+    end: u64,
+    exclusive: bool,
+}
+
+static FILE_RANGE_LOCKS: spin::Mutex<Vec<Win32FileRangeLock>> = spin::Mutex::new(Vec::new());
+
+fn acquire_file_range_lock(
+    path: &str,
+    pid: u64,
+    fd: u64,
+    start: u64,
+    length: u64,
+    exclusive: bool,
+) -> Result<(), u64> {
+    if length == 0 {
+        return Ok(());
+    }
+    let end = start.saturating_add(length);
+    let mut guard = FILE_RANGE_LOCKS.lock();
+    let conflict = guard.iter().any(|lock| {
+        lock.path == path
+            && (lock.pid != pid || lock.fd != fd)
+            && (exclusive || lock.exclusive)
+            && lock.start < end
+            && start < lock.end
+    });
+    if conflict {
+        return Err(0xC000_0055); // STATUS_LOCK_NOT_GRANTED
+    }
+    guard.retain(|lock| !(lock.pid == pid && lock.fd == fd && lock.start == start && lock.end == end));
+    guard.push(Win32FileRangeLock {
+        path: String::from(path),
+        pid,
+        fd,
+        start,
+        end,
+        exclusive,
+    });
+    Ok(())
+}
+
+fn release_file_range_lock(pid: u64, fd: u64, start: u64, length: u64) -> Result<(), u64> {
+    if length == 0 {
+        return Ok(());
+    }
+    let end = start.saturating_add(length);
+    let mut guard = FILE_RANGE_LOCKS.lock();
+    let Some(idx) = guard
+        .iter()
+        .position(|lock| lock.pid == pid && lock.fd == fd && lock.start == start && lock.end == end)
+    else {
+        return Err(0xC000_007E); // STATUS_RANGE_NOT_LOCKED
+    };
+    guard.remove(idx);
+    Ok(())
+}
+
+fn release_all_file_range_locks_for_fd(pid: u64, fd: u64) {
+    FILE_RANGE_LOCKS
+        .lock()
+        .retain(|lock| !(lock.pid == pid && lock.fd == fd));
+}
+
+fn nt_lock_file(frame: &SyscallFrame) -> u64 {
+    let (file_handle, event_handle) = (frame.r10, frame.rdx);
+    let io_status_ptr = read_stack_arg(frame, 4).unwrap_or(0);
+    let byte_offset_ptr = read_stack_arg(frame, 5).unwrap_or(0);
+    let length_ptr = read_stack_arg(frame, 6).unwrap_or(0);
+    let exclusive = read_stack_arg(frame, 9).unwrap_or(0) != 0;
+    let Some(fd) = map_win32_file_handle(file_handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let Some((path, _)) = current_vfs_path_and_is_dir(fd) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if byte_offset_ptr == 0 || length_ptr == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Ok(offset) = usermem::read_current_user_struct::<i64>(byte_offset_ptr) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(length) = usermem::read_current_user_struct::<i64>(length_ptr) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if offset < 0 || length < 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let status = match acquire_file_range_lock(
+        &path,
+        current_win32_pid(),
+        fd,
+        offset as u64,
+        length as u64,
+        exclusive,
+    ) {
+        Ok(()) => {
+            if event_handle >= WIN32_EVENT_HANDLE_BASE && event_handle < WIN32_MUTANT_HANDLE_BASE {
+                let _ = sync::nt_modify_event(event_handle, 0, true, false);
+            }
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    };
+    write_io_status(io_status_ptr, status, 0);
+    status
+}
+
+fn nt_unlock_file(frame: &SyscallFrame) -> u64 {
+    let (file_handle, io_status_ptr, byte_offset_ptr, length_ptr) =
+        (frame.r10, frame.rdx, frame.r8, frame.r9);
+    let Some(fd) = map_win32_file_handle(file_handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if byte_offset_ptr == 0 || length_ptr == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Ok(offset) = usermem::read_current_user_struct::<i64>(byte_offset_ptr) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(length) = usermem::read_current_user_struct::<i64>(length_ptr) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if offset < 0 || length < 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let status = match release_file_range_lock(current_win32_pid(), fd, offset as u64, length as u64) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(status) => status,
+    };
+    write_io_status(io_status_ptr, status, 0);
+    status
+}
+
+fn nt_lock_or_unlock_virtual_memory(
+    proc_handle: u64,
+    base_addr_ptr: u64,
+    region_size_ptr: u64,
+) -> u64 {
+    if process_thread::resolve_process_id(proc_handle).is_none() {
+        return STATUS_INVALID_HANDLE;
+    }
+    if base_addr_ptr == 0 || region_size_ptr == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Ok(base) = read_user_u64(base_addr_ptr) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(size) = read_user_u64(region_size_ptr) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if base == 0 || size == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let aligned_base = align_down_page(base);
+    let Some(end) = base.checked_add(size).and_then(align_up_page) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let aligned_size = end.saturating_sub(aligned_base);
+    if write_user_u64(base_addr_ptr, aligned_base) != STATUS_SUCCESS
+        || write_user_u64(region_size_ptr, aligned_size) != STATUS_SUCCESS
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
 /// Drops every delete-on-close mark of an exiting process. A process that
 /// exits without closing the marked descriptor (or is killed) never reaches
 /// `take_delete_on_close_target`, so its entries would otherwise accumulate.
 pub(super) fn forget_delete_on_close_process(pid: u64) {
     DELETE_ON_CLOSE_FDS.lock().retain(|&(p, _)| p != pid);
+    FILE_RANGE_LOCKS.lock().retain(|lock| lock.pid != pid);
+}
+
+fn current_vfs_path_and_is_dir(fd: u64) -> Option<(String, bool)> {
+    let path = multitask::with_current_user_process_state_mut(|_, _, st| {
+        st.handles().get(fd).and_then(|h| match h {
+            multitask::KernelHandle::RemoteVfs(r) => Some(String::from(r.path())),
+            multitask::KernelHandle::KernelVfs(k) => Some(String::from(k.path())),
+            _ => None,
+        })
+    })
+    .flatten()?;
+    let is_dir = vfs_meta::kernel_vfs_fstat(fd)
+        .is_ok_and(|stat| (stat.st_mode & 0o170_000) == 0o040_000);
+    Some((path, is_dir))
 }
 
 fn take_delete_on_close_target(fd: u64) -> Option<(String, bool)> {
@@ -2594,9 +4150,7 @@ fn take_delete_on_close_target(fd: u64) -> Option<(String, bool)> {
     if !marked {
         return None;
     }
-    let remote = crate::user::syscall::linux::service_ops::current_remote_vfs_handle(fd)?;
-    let is_dir = remote.kind() == multitask::RemoteVfsHandleKind::Directory;
-    Some((String::from(remote.path()), is_dir))
+    current_vfs_path_and_is_dir(fd)
 }
 
 fn nt_flush_buffers_file(frame: &SyscallFrame) -> u64 {
@@ -2657,11 +4211,16 @@ fn resolve_rename_target_posix(old_path: &str, root_dir: u64, raw_name: &str) ->
         && !normalized.starts_with('/')
         && !(normalized.len() >= 2 && normalized.as_bytes()[1] == b':')
     {
+        let rel = if platform::is_drive_c_path(old_path) {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized
+        };
         let parent = old_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if parent.is_empty() {
-            format!("/{normalized}")
+            format!("/{rel}")
         } else {
-            format!("{parent}/{normalized}")
+            format!("{parent}/{rel}")
         }
     } else {
         resolve_nt_path_to_posix(root_dir, trimmed).0
@@ -2676,6 +4235,13 @@ fn nt_set_information_file(frame: &SyscallFrame) -> u64 {
         (frame.r9 as u32) as u64,
     );
     let info_class = (read_stack_arg(frame, 4).unwrap_or(0) as u32) as u64;
+    if info_class == 30 /* FileCompletionInformation */ && net_socket::is_afd_handle(file_handle) {
+        if length < 16 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
+    }
     let Some(fd) = map_win32_file_handle(file_handle) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -2691,10 +4257,9 @@ fn nt_set_information_file(frame: &SyscallFrame) -> u64 {
             let Some((replace_if_exists, root_dir, raw_name)) = parse_file_rename_info(&buf) else {
                 return STATUS_INVALID_PARAMETER;
             };
-            let Some(remote) = crate::user::syscall::linux::service_ops::current_remote_vfs_handle(fd) else {
+            let Some((old_path, _)) = current_vfs_path_and_is_dir(fd) else {
                 return STATUS_INVALID_HANDLE;
             };
-            let old_path = remote.path();
             let new_path = resolve_rename_target_posix(&old_path, root_dir, &raw_name);
             let flags = if replace_if_exists {
                 0
@@ -2716,7 +4281,7 @@ fn nt_set_information_file(frame: &SyscallFrame) -> u64 {
             let Ok(delete_file) = usermem::read_current_user_struct::<u8>(info_ptr) else {
                 return STATUS_INVALID_PARAMETER;
             };
-            if crate::user::syscall::linux::service_ops::current_remote_vfs_handle(fd).is_none() {
+            if current_vfs_path_and_is_dir(fd).is_none() {
                 return STATUS_INVALID_HANDLE;
             }
             set_delete_on_close_fd(fd, delete_file != 0);
@@ -2779,11 +4344,89 @@ fn nt_set_information_file(frame: &SyscallFrame) -> u64 {
             write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
-        _ => {
+        4 /* FileBasicInformation */ => {
+            if (length as usize) < size_of::<FileBasicInformation64>() {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let Ok(info) = usermem::read_current_user_struct::<FileBasicInformation64>(info_ptr)
+            else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            // Zero and -1 mean "leave unchanged". The VFS stores no creation time
+            // or DOS attribute bits, so those fields are accepted but not kept.
+            let to_unix = |ft: i64| -> Option<(i64, u32)> {
+                if ft == 0 || ft == -1 {
+                    return None;
+                }
+                let since_unix = ft.saturating_sub(FILE_EPOCH_BIAS_100NS);
+                Some((
+                    since_unix.div_euclid(10_000_000),
+                    (since_unix.rem_euclid(10_000_000) as u32) * 100,
+                ))
+            };
+            let atime = to_unix(info.last_access_time);
+            let mtime = to_unix(info.last_write_time);
+            if atime.is_none() && mtime.is_none() {
+                write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
+                return STATUS_SUCCESS;
+            }
+            match super::super::linux::service_ops::file_ops::vfs_set_fd_times(fd, atime, mtime) {
+                Ok(()) => {
+                    write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
+                    STATUS_SUCCESS
+                }
+                Err(e) => linux_errno_to_ntstatus(e),
+            }
+        }
+        16 /* FileModeInformation */ | 41 /* FileIoCompletionNotificationInformation */ => {
+            // Both only tune completion behaviour; every operation here completes
+            // synchronously, so there is no per-handle state to update.
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
+        64 /* FileDispositionInformationEx */ => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let Ok(flags) = usermem::read_current_user_struct::<u32>(info_ptr) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if current_vfs_path_and_is_dir(fd).is_none() {
+                return STATUS_INVALID_HANDLE;
+            }
+            set_delete_on_close_fd(fd, flags & 1 != 0);
+            write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS,
     }
+}
+
+/// `FILE_FS_VOLUME_INFORMATION` with an empty label: creation time, serial,
+/// label length, `SupportsObjects`.
+fn encode_file_fs_volume_info(statfs: &rustos_user_abi::syscall::VfsStatFsWire) -> [u8; 24] {
+    let mut out = [0_u8; 24];
+    let serial = (statfs.f_fsid[0] as u32) ^ (statfs.f_fsid[1] as u32);
+    out[8..12].copy_from_slice(&serial.to_le_bytes());
+    out
+}
+
+/// `FILE_FS_FULL_SIZE_INFORMATION`: total, caller-available and actually
+/// available allocation units, then sectors per unit and bytes per sector.
+fn encode_file_fs_full_size_info(statfs: &rustos_user_abi::syscall::VfsStatFsWire) -> [u8; 32] {
+    let bsize = statfs.f_bsize.max(512) as u64;
+    let bytes_per_sector = 512_u32;
+    let sectors_per_unit = (bsize / u64::from(bytes_per_sector)).max(1) as u32;
+    let mut out = [0_u8; 32];
+    out[0..8].copy_from_slice(&statfs.f_blocks.to_le_bytes());
+    out[8..16].copy_from_slice(&statfs.f_bavail.to_le_bytes());
+    out[16..24].copy_from_slice(&statfs.f_bfree.to_le_bytes());
+    out[24..28].copy_from_slice(&sectors_per_unit.to_le_bytes());
+    out[28..32].copy_from_slice(&bytes_per_sector.to_le_bytes());
+    out
 }
 
 fn encode_file_fs_size_info(statfs: &rustos_user_abi::syscall::VfsStatFsWire) -> [u8; 24] {
@@ -2846,6 +4489,14 @@ fn nt_query_volume_information_file(frame: &SyscallFrame) -> u64 {
     let info_class = (read_stack_arg(frame, 4).unwrap_or(0) as u32) as u64;
     if info_class == 4 /* FileFsDeviceInformation */ && length >= 8 {
         let is_console_or_char = map_win32_file_handle(file_handle).is_some_and(|fd| {
+            // A regular file or directory cannot be a character device.
+            // This common GetFileType query does not need fresh VFS metadata.
+            if matches!(
+                vfs_meta::kernel_vfs_remote_kind(fd),
+                Some(multitask::RemoteVfsHandleKind::File | multitask::RemoteVfsHandleKind::Directory)
+            ) {
+                return false;
+            }
             match vfs_meta::kernel_vfs_fstat(fd) {
                 Ok(stat) => (stat.st_mode & 0o170_000) == 0o020_000,
                 Err(_) => {
@@ -2858,7 +4509,7 @@ fn nt_query_volume_information_file(frame: &SyscallFrame) -> u64 {
         let (device_type, characteristics) = if is_console_or_char {
             (0x0000_0050_u32 /* FILE_DEVICE_CONSOLE */, 0_u32)
         } else {
-            (0x0000_0001_u32 /* FILE_DEVICE_DISK */, 0x20_u32)
+            (0x0000_0007_u32 /* FILE_DEVICE_DISK */, 0x20_u32)
         };
         let dev_info = [device_type, characteristics];
         let bytes: [u8; 8] = unsafe { core::mem::transmute(dev_info) };
@@ -2867,6 +4518,33 @@ fn nt_query_volume_information_file(frame: &SyscallFrame) -> u64 {
             return STATUS_SUCCESS;
         }
         return STATUS_INVALID_PARAMETER;
+    }
+    if matches!(info_class, 1 /* FileFsVolumeInformation */ | 7 /* FileFsFullSizeInformation */) {
+        let statfs = match map_win32_file_handle(file_handle) {
+            Some(fd) => vfs_meta::kernel_vfs_fstatfs(fd),
+            None => return STATUS_INVALID_HANDLE,
+        };
+        let statfs = match statfs {
+            Ok(s) => s,
+            Err(e) => return linux_errno_to_ntstatus(e),
+        };
+        let bytes = if info_class == 1 {
+            encode_file_fs_volume_info(&statfs).to_vec()
+        } else {
+            encode_file_fs_full_size_info(&statfs).to_vec()
+        };
+        // Volume information has a variable-length label tail; the fixed part
+        // alone is the minimum a caller must offer.
+        let minimum = if info_class == 1 { 18 } else { bytes.len() };
+        if (length as usize) < minimum {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        let written = (length as usize).min(bytes.len());
+        if usermem::write_current_user_bytes(info_ptr, &bytes[..written]).is_err() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        write_io_status(io_status_ptr, STATUS_SUCCESS, written as u64);
+        return STATUS_SUCCESS;
     }
     if matches!(info_class, 3 /* FileFsSizeInformation */ | 5 /* FileFsAttributeInformation */) {
         let statfs = match map_win32_file_handle(file_handle) {
@@ -2914,6 +4592,9 @@ fn nt_query_attributes_file(oa_ptr: u64, info_ptr: u64, full: bool) -> u64 {
     let Ok((primary, fallback)) = resolve_object_attributes_posix_path(oa_ptr) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
+    if platform::is_drive_c_path(&primary) {
+        ensure_win_c_tree();
+    }
     let statx = vfs_meta::kernel_vfs_statx_path(&primary).or_else(|_| {
         if let Some(alt) = fallback.as_deref() {
             vfs_meta::kernel_vfs_statx_path(alt)
@@ -3253,6 +4934,344 @@ fn nt_query_section(frame: &SyscallFrame) -> u64 {
     }
 }
 
+fn win32_prot_is_rwx(protect: u64) -> bool {
+    matches!(
+        protect & 0xff,
+        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+/// Atomically claims `[base, base + mapped_len)` in `win32_objects().vmas` before
+/// performing VFS/library-cache I/O outside `ProcessStateLock`.
+fn reserve_win32_view_range(
+    preferred_base: u64,
+    fallback_any_va: bool,
+    mapped_len: u64,
+    alloc_protect: u32,
+    protect: u32,
+    mem_type: u32,
+) -> Result<u64, u64> {
+    let Ok(pages) = usize::try_from(mapped_len / PAGE_SIZE) else {
+        return Err(STATUS_NO_MEMORY);
+    };
+    multitask::with_current_user_process_state_mut(|_, _, st| {
+        let base = if preferred_base != 0 {
+            let b = align_down_page(preferred_base);
+            let Some(b_end) = b.checked_add(mapped_len) else {
+                return Err(if fallback_any_va {
+                    STATUS_NO_MEMORY
+                } else {
+                    STATUS_INVALID_PARAMETER
+                });
+            };
+            if b < paging::USER_SPACE_BASE || b_end > paging::USER_SPACE_END_EXCLUSIVE {
+                if !fallback_any_va {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                find_free_win32_va(
+                    st.address_space(),
+                    &st.win32_objects().vmas,
+                    mapped_len,
+                    false,
+                )
+                .ok_or(STATUS_NO_MEMORY)?
+            } else if st.win32_objects().vmas.overlaps(b, b_end)
+                || !st
+                    .address_space()
+                    .user_range_is_unmapped(VirtAddr::new(b), pages)
+                    .unwrap_or(false)
+            {
+                if !fallback_any_va {
+                    return Err(STATUS_NO_MEMORY);
+                }
+                find_free_win32_va(
+                    st.address_space(),
+                    &st.win32_objects().vmas,
+                    mapped_len,
+                    false,
+                )
+                .ok_or(STATUS_NO_MEMORY)?
+            } else {
+                b
+            }
+        } else {
+            find_free_win32_va(
+                st.address_space(),
+                &st.win32_objects().vmas,
+                mapped_len,
+                false,
+            )
+            .ok_or(STATUS_NO_MEMORY)?
+        };
+        st.win32_objects_mut().vmas.insert(Win32MappedView {
+            base,
+            size: mapped_len,
+            allocation_base: base,
+            allocation_protect: alloc_protect,
+            state: MEM_COMMIT as u32,
+            protect,
+            mem_type,
+        });
+        Ok(base)
+    })
+    .unwrap_or(Err(STATUS_NO_MEMORY))
+}
+
+fn rollback_win32_view_range(
+    pid: u64,
+    expected: multitask::ExpectedMm,
+    base: u64,
+    mapped_len: u64,
+) {
+    let end = base.saturating_add(mapped_len);
+    let _ = multitask::unmap_pager_vma_for_process(pid, Some(expected), base, end);
+    let pages = usize::try_from(mapped_len / PAGE_SIZE).unwrap_or(0);
+    let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+        if pages > 0 {
+            let _ = st
+                .address_space_mut()
+                .unmap_present_user_pages_at(VirtAddr::new(base), pages);
+        }
+        let _ = st.win32_objects_mut().vmas.remove_allocation(base);
+    });
+    let _ = multitask::update_guard_pages_for_process(pid, base, end, false);
+}
+
+fn ensure_win32_committed_anonymous_vma_or_eager(
+    pid: u64,
+    expected: multitask::ExpectedMm,
+    start: u64,
+    end: u64,
+    vma_prot: u32,
+    page_flags: PageTableFlags,
+    pages_already_mapped: bool,
+) -> Result<(), u64> {
+    if start >= end {
+        return Ok(());
+    }
+    let published = match admit_private_anonymous_vma_with_residency(
+        pid,
+        expected,
+        start,
+        end,
+        vma_prot,
+        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+        VM_COMMIT_COMMITTED,
+        pages_already_mapped,
+    ) {
+        Ok(v) => v,
+        Err(_) => return Err(STATUS_NO_MEMORY),
+    };
+    if !published && !pages_already_mapped {
+        let pages = usize::try_from((end - start) / PAGE_SIZE).map_err(|_| STATUS_NO_MEMORY)?;
+        multitask::with_current_user_process_state_mut(|_, _, st| {
+            st.address_space_mut()
+                .map_zeroed_user_pages_at(VirtAddr::new(start), pages, page_flags)
+                .map_err(|_| STATUS_NO_MEMORY)
+        })
+        .unwrap_or(Err(STATUS_NO_MEMORY))?;
+    }
+    Ok(())
+}
+
+fn stream_fd_into_user_range(
+    fd: u64,
+    target_va: u64,
+    file_offset: u64,
+    copy_bytes: u64,
+    map_bytes: u64,
+    final_flags: PageTableFlags,
+) -> Result<(), u64> {
+    if map_bytes == 0 {
+        return Ok(());
+    }
+    let mut chunk_buf = vec![0_u8; STREAM_COPY_CHUNK_BYTES.min(copy_bytes.max(1) as usize)];
+    let mut offset_in_span = 0_u64;
+    while offset_in_span < map_bytes {
+        let step_bytes = (map_bytes - offset_in_span).min(STREAM_COPY_CHUNK_BYTES as u64);
+        let step_pages =
+            usize::try_from(step_bytes / PAGE_SIZE).map_err(|_| STATUS_NO_MEMORY)?;
+        let chunk_va = target_va + offset_in_span;
+        let copy_here = copy_bytes
+            .saturating_sub(offset_in_span)
+            .min(step_bytes) as usize;
+
+        if copy_here > 0 {
+            let read_len = vfs_socket::kernel_vfs_pread_bytes(
+                fd,
+                file_offset + offset_in_span,
+                &mut chunk_buf[..copy_here],
+            )
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            multitask::with_current_user_process_state_mut(|_, _, st| {
+                let temp_flags = PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+                st.address_space_mut()
+                    .map_zeroed_user_pages_at(VirtAddr::new(chunk_va), step_pages, temp_flags)
+                    .map_err(|_| STATUS_NO_MEMORY)?;
+                if read_len > 0 {
+                    st.address_space()
+                        .copy_into_user(VirtAddr::new(chunk_va), &chunk_buf[..read_len])
+                        .map_err(|_| STATUS_NO_MEMORY)?;
+                }
+                if temp_flags != final_flags {
+                    st.address_space_mut()
+                        .protect_user_pages_at(VirtAddr::new(chunk_va), step_pages, final_flags)
+                        .map_err(|_| STATUS_NO_MEMORY)?;
+                }
+                Ok(())
+            })
+            .unwrap_or(Err(STATUS_NO_MEMORY))?;
+        } else {
+            multitask::with_current_user_process_state_mut(|_, _, st| {
+                st.address_space_mut()
+                    .map_zeroed_user_pages_at(VirtAddr::new(chunk_va), step_pages, final_flags)
+                    .map_err(|_| STATUS_NO_MEMORY)
+            })
+            .unwrap_or(Err(STATUS_NO_MEMORY))?;
+        }
+        offset_in_span += step_bytes;
+    }
+    Ok(())
+}
+
+/// Maps `[target_va, target_va + total_mapped_bytes)` from `fd` using the shared
+/// `library_cache` + `PagerVma` path when possible, bounded streaming for
+/// unaligned/RWX/partial-tail pages, and lazy `PagerVma` zero-fill for trailing
+/// `.bss`/EOF pages. Keeps `PagerVma` coverage contiguous across the span.
+fn map_win32_file_slice_shared_or_stream(
+    pid: u64,
+    expected: multitask::ExpectedMm,
+    fd: u64,
+    target_va: u64,
+    file_offset: u64,
+    copy_bytes: u64,
+    total_mapped_bytes: u64,
+    win32_protect: u64,
+    page_flags: PageTableFlags,
+    vma_prot: u32,
+    alias_partial_eof_page: bool,
+) -> Result<(), u64> {
+    if total_mapped_bytes == 0 {
+        return Ok(());
+    }
+    let copy_clamped = copy_bytes.min(total_mapped_bytes);
+    let mut cursor_va = target_va;
+    let mut cursor_file = file_offset;
+
+    let candidate_alias_pages = if copy_clamped > 0
+        && file_offset % PAGE_SIZE == 0
+        && !win32_prot_is_rwx(win32_protect)
+        && (win32_protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+    {
+        if alias_partial_eof_page {
+            align_up_page(copy_clamped).unwrap_or(total_mapped_bytes) / PAGE_SIZE
+        } else {
+            copy_clamped / PAGE_SIZE
+        }
+    } else {
+        0
+    };
+
+    if candidate_alias_pages > 0 {
+        let mut remaining_pages = candidate_alias_pages;
+        while remaining_pages > 0 {
+            let chunk_pages = remaining_pages.min(LIBRARY_MAP_CHUNK_PAGES);
+            let file_page = cursor_file / PAGE_SIZE;
+            let Ok(Some(prepared)) =
+                prepare_shared_file_mapping(pid, expected, fd, file_page, chunk_pages)
+            else {
+                break;
+            };
+            let aliased_here = (prepared.pins.len() as u64).min(chunk_pages);
+            if aliased_here == 0 {
+                break;
+            }
+            let chunk_bytes = aliased_here * PAGE_SIZE;
+            let chunk_end = cursor_va + chunk_bytes;
+            let admitted = admit_library_region_vma_prot(
+                pid,
+                expected,
+                cursor_va,
+                chunk_end,
+                vma_prot,
+                &prepared.view,
+                cursor_file,
+                win32_vma_ceiling(),
+            );
+            match admitted {
+                Ok(()) => {
+                    let cow_res =
+                        multitask::with_current_user_process_state_mut(|_, _, st| {
+                            st.address_space_mut()
+                                .map_cached_private_file_cow_batch_at(
+                                    VirtAddr::new(cursor_va),
+                                    page_flags,
+                                    &prepared.pins,
+                                )
+                                .map_err(|_| STATUS_NO_MEMORY)
+                        })
+                        .unwrap_or(Err(STATUS_NO_MEMORY));
+                    if let Err(err) = cow_res {
+                        let _ = multitask::unmap_pager_vma_for_process(
+                            pid,
+                            Some(expected),
+                            cursor_va,
+                            chunk_end,
+                        );
+                        return Err(err);
+                    }
+                    cursor_va = chunk_end;
+                    cursor_file += chunk_bytes;
+                    remaining_pages -= aliased_here;
+                }
+                Err(LibraryAdmission::Unavailable) => break,
+                Err(LibraryAdmission::Refused(_)) => return Err(STATUS_NO_MEMORY),
+            }
+        }
+    }
+
+    let copied_so_far = cursor_va - target_va;
+    let remaining_copy = copy_clamped.saturating_sub(copied_so_far);
+    let copy_end_aligned = if remaining_copy > 0 {
+        let step_map = align_up_page(remaining_copy).ok_or(STATUS_NO_MEMORY)?;
+        let span_end = cursor_va + step_map;
+        stream_fd_into_user_range(
+            fd,
+            cursor_va,
+            cursor_file,
+            remaining_copy,
+            step_map,
+            page_flags,
+        )?;
+        ensure_win32_committed_anonymous_vma_or_eager(
+            pid,
+            expected,
+            cursor_va,
+            span_end,
+            vma_prot,
+            page_flags,
+            true,
+        )?;
+        span_end
+    } else {
+        cursor_va
+    };
+
+    let end_va = target_va + total_mapped_bytes;
+    if copy_end_aligned < end_va {
+        ensure_win32_committed_anonymous_vma_or_eager(
+            pid,
+            expected,
+            copy_end_aligned,
+            end_va,
+            vma_prot,
+            page_flags,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
     let (sec_handle, proc_handle, base_ptr) = (frame.r10, frame.rdx, frame.r8);
     if proc_handle != HANDLE_CURRENT_PROCESS {
@@ -3305,6 +5324,28 @@ fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
         );
     }
 
+    // A section backed by a memfd (every named, non-file section) is shared
+    // memory: the view aliases the memfd's frames, so a write by one mapper is
+    // visible to every other. Copy-on-write views stay private copies below.
+    let base_protect = win32_protect & 0xff;
+    if base_protect != PAGE_WRITECOPY
+        && base_protect != PAGE_EXECUTE_WRITECOPY
+        && let Some(memfd) = section.fd.and_then(current_process_memfd)
+    {
+        return map_shared_memfd_view(
+            &section,
+            memfd,
+            SharedViewRequest {
+                offset,
+                requested_base,
+                requested_view_size,
+                win32_protect,
+                base_ptr,
+                view_size_ptr,
+            },
+        );
+    }
+
     let avail = section.size.saturating_sub(offset);
     let view_bytes = if requested_view_size == 0 {
         avail
@@ -3315,95 +5356,209 @@ fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
     let Some(mapped_len) = align_up_page(view_bytes) else {
         return STATUS_NO_MEMORY;
     };
-    if mapped_len > MAX_WIN32_IMAGE_BYTES {
-        return STATUS_NO_MEMORY;
-    }
-    let Ok(pages) = usize::try_from(mapped_len / PAGE_SIZE) else {
-        return STATUS_NO_MEMORY;
+    let Some(final_flags) = protect_to_effective_pte_flags(win32_protect) else {
+        return STATUS_INVALID_PARAMETER;
     };
-    let final_flags = protect_to_page_flags(win32_protect).unwrap_or(PageTableFlags::NO_EXECUTE);
+    let Some(vma_prot) = protect_to_pager_rights(win32_protect) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
 
-    let file_data = if let Some(fd) = section.fd {
-        let to_read = (view_bytes as usize).min(MAX_PE_SECTION_FILE_BYTES);
-        let mut buf = vec![0_u8; to_read];
-        match vfs_socket::kernel_vfs_pread_bytes(fd, offset, &mut buf) {
-            Ok(n) => {
-                buf.truncate(n);
-                Some(buf)
-            }
-            Err(_) => return STATUS_INVALID_PARAMETER,
-        }
+    let base = match reserve_win32_view_range(
+        requested_base,
+        false,
+        mapped_len,
+        win32_protect as u32,
+        win32_protect as u32,
+        MEM_MAPPED as u32,
+    ) {
+        Ok(b) => b,
+        Err(status) => return status,
+    };
+
+    let map_res = if let Some(fd) = section.fd {
+        map_win32_file_slice_shared_or_stream(
+            pid,
+            expected,
+            fd,
+            base,
+            offset,
+            view_bytes,
+            mapped_len,
+            win32_protect,
+            final_flags,
+            vma_prot,
+            true,
+        )
     } else {
-        None
+        ensure_win32_committed_anonymous_vma_or_eager(
+            pid,
+            expected,
+            base,
+            base + mapped_len,
+            vma_prot,
+            final_flags,
+            false,
+        )
+    };
+    if let Err(status) = map_res {
+        rollback_win32_view_range(pid, expected, base, mapped_len);
+        return status;
+    }
+    if win32_protect & PAGE_GUARD != 0 {
+        let _ = multitask::update_guard_pages_for_process(pid, base, base + mapped_len, true);
+    }
+
+    let _ = write_user_u64(base_ptr, base);
+    let _ = write_user_u64(view_size_ptr, mapped_len);
+    STATUS_SUCCESS
+}
+
+/// Returns a shared memfd backing descriptor `fd` when present (`Memfd` or a
+/// writable `KernelVfs` `TmpFs` file promoted in-place via `ensure_shared_memfd`).
+fn current_process_memfd(fd: u64) -> Option<multitask::MemfdHandle> {
+    let kvfs = multitask::with_current_user_process_state_mut(|_, _, st| {
+        match st.handles().get_entry(fd)?.handle() {
+            multitask::KernelHandle::Memfd(memfd) => Some(Ok(memfd.clone())),
+            multitask::KernelHandle::KernelVfs(kv)
+                if kv.kind() == multitask::RemoteVfsHandleKind::File =>
+            {
+                Some(Err(kv.clone()))
+            }
+            _ => None,
+        }
+    })
+    .flatten()?;
+    match kvfs {
+        Ok(memfd) => Some(memfd),
+        Err(kv) => vfs_meta::kernel_vfs_ensure_shared_memfd(&kv),
+    }
+}
+
+struct SharedViewRequest {
+    offset: u64,
+    requested_base: u64,
+    requested_view_size: u64,
+    win32_protect: u64,
+    base_ptr: u64,
+    view_size_ptr: u64,
+}
+
+/// Maps `memfd`'s own frames into the caller. The view is writable only when
+/// both the requested protection and the section's protection allow it, so a
+/// section the server published `PAGE_READONLY` can never be mapped writable.
+fn map_shared_memfd_view(
+    section: &Win32SectionObject,
+    memfd: multitask::MemfdHandle,
+    request: SharedViewRequest,
+) -> u64 {
+    let Some(page_flags) = protect_to_page_flags(request.win32_protect) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let writable = page_flags.contains(PageTableFlags::WRITABLE);
+    let section_writable = matches!(
+        section.protect & 0xff,
+        PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY
+    );
+    if writable && !section_writable {
+        return STATUS_SECTION_PROTECTION;
+    }
+    if request.offset % PAGE_SIZE != 0 {
+        return STATUS_MAPPED_ALIGNMENT;
+    }
+    let avail = section.size.saturating_sub(request.offset);
+    if avail == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let view_bytes = if request.requested_view_size == 0 {
+        avail
+    } else {
+        request.requested_view_size.min(avail)
+    };
+    let Some(mapped_len) = align_up_page(view_bytes) else {
+        return STATUS_NO_MEMORY;
+    };
+    let (Ok(pages), Ok(len), Ok(file_offset)) = (
+        usize::try_from(mapped_len / PAGE_SIZE),
+        usize::try_from(mapped_len),
+        usize::try_from(request.offset),
+    ) else {
+        return STATUS_NO_MEMORY;
     };
 
-    let mapped = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let base = if requested_base != 0 {
-            let b = align_down_page(requested_base);
-            let Some(b_end) = b.checked_add(mapped_len) else {
-                return Err(STATUS_INVALID_PARAMETER);
+    if section_writable
+        && let Ok(sec_len) = usize::try_from(section.size)
+        && memfd.len() < sec_len
+    {
+        let _ = memfd.truncate(sec_len);
+    }
+
+    let mapped = memfd.with_reconcile_lock(|| {
+        let (frames, page_count, hold) = memfd
+            .acquire_mapping_with_eof_guard(file_offset, len, writable)
+            .map_err(|_| STATUS_NO_MEMORY)?;
+        multitask::with_current_user_process_state_mut(|_, _, st| {
+            let base = if request.requested_base != 0 {
+                let b = align_down_page(request.requested_base);
+                let Some(b_end) = b.checked_add(mapped_len) else {
+                    return Err(STATUS_INVALID_PARAMETER);
+                };
+                if b < paging::USER_SPACE_BASE || b_end > paging::USER_SPACE_END_EXCLUSIVE {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                if st.win32_objects().vmas.overlaps(b, b_end)
+                    || !st
+                        .address_space()
+                        .user_range_is_unmapped(VirtAddr::new(b), pages)
+                        .unwrap_or(false)
+                {
+                    return Err(STATUS_NO_MEMORY);
+                }
+                b
+            } else {
+                find_free_win32_va(st.address_space(), &st.win32_objects().vmas, mapped_len, false)
+                    .ok_or(STATUS_NO_MEMORY)?
             };
-            if b < paging::USER_SPACE_BASE || b_end > paging::USER_SPACE_END_EXCLUSIVE {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            if vmas_overlap(&st.win32_objects().vmas, b, b_end)
-                || !st
-                    .address_space()
-                    .user_range_is_unmapped(VirtAddr::new(b), pages)
-                    .unwrap_or(false)
-            {
+            if !st.admit_mapping_records(1) {
                 return Err(STATUS_NO_MEMORY);
             }
-            b
-        } else {
-            find_free_win32_va(
-                st.address_space(),
-                &st.win32_objects().vmas,
-                mapped_len,
-                false,
-            )
-            .ok_or(STATUS_NO_MEMORY)?
-        };
-
-        let temp_flags = if file_data.is_some() {
-            PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE
-        } else {
-            final_flags
-        };
-        st.address_space_mut()
-            .map_zeroed_user_pages_at(VirtAddr::new(base), pages, temp_flags)
-            .map_err(|_| STATUS_NO_MEMORY)?;
-        if let Some(ref data) = file_data
-            && !data.is_empty()
-        {
-            st.address_space()
-                .copy_into_user(VirtAddr::new(base), data)
+            st.address_space_mut()
+                .map_external_user_pages_with_eof_guard(
+                    VirtAddr::new(base),
+                    &frames,
+                    page_count,
+                    page_flags,
+                )
                 .map_err(|_| STATUS_NO_MEMORY)?;
-            if temp_flags != final_flags {
-                st.address_space_mut()
-                    .protect_user_pages_at(VirtAddr::new(base), pages, final_flags)
-                    .map_err(|_| STATUS_NO_MEMORY)?;
-            }
-        }
-        st.win32_objects_mut().vmas.push(Win32MappedView {
-            base,
-            size: mapped_len,
-            allocation_base: base,
-            state: MEM_COMMIT as u32,
-            protect: (win32_protect & 0xff) as u32,
-            mem_type: MEM_MAPPED as u32,
-        });
-        Ok(base)
+            st.record_shared_memfd_mapping(base, mapped_len, request.offset, page_flags, hold);
+            st.win32_objects_mut().vmas.insert(Win32MappedView {
+                base,
+                size: mapped_len,
+                allocation_base: base,
+                allocation_protect: request.win32_protect as u32,
+                state: MEM_COMMIT as u32,
+                protect: request.win32_protect as u32,
+                mem_type: MEM_MAPPED as u32,
+            });
+            Ok(base)
+        })
+        .unwrap_or(Err(STATUS_NO_MEMORY))
     });
 
     match mapped {
-        Some(Ok(base)) => {
-            let _ = write_user_u64(base_ptr, base);
-            let _ = write_user_u64(view_size_ptr, mapped_len);
+        Ok(base) => {
+            let _ = write_user_u64(request.base_ptr, base);
+            let _ = write_user_u64(request.view_size_ptr, mapped_len);
             STATUS_SUCCESS
         }
-        Some(Err(e)) => e,
-        None => STATUS_NO_MEMORY,
+        Err(status) => status,
     }
 }
 
@@ -3416,30 +5571,50 @@ fn map_pe_image_section(
     let Some(fd) = section.fd else {
         return STATUS_INVALID_PARAMETER;
     };
-    let file_len = usize::try_from(section.size).unwrap_or(0);
-    if file_len == 0 || file_len > MAX_PE_SECTION_FILE_BYTES {
+    let file_len_u64 = vfs_meta::kernel_vfs_fstat(fd)
+        .ok()
+        .and_then(|s| u64::try_from(s.st_size).ok())
+        .filter(|&len| len > 0)
+        .unwrap_or(section.size);
+    if file_len_u64 == 0 {
         return STATUS_NO_MEMORY;
     }
     let profiling = option_env!("RUSTOS_PE_STARTUP_PROFILE").is_some();
     let start = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
-    let mut image_bytes = vec![0_u8; file_len];
+    let initial_hdr_len = (file_len_u64.min(64 * 1024)) as usize;
+    let mut hdr_buf = vec![0_u8; initial_hdr_len];
     let allocated = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
-    let Ok(read) = vfs_socket::kernel_vfs_pread_bytes(fd, 0, &mut image_bytes) else {
+    let Ok(hdr_read) = vfs_socket::kernel_vfs_pread_bytes(fd, 0, &mut hdr_buf) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let loaded = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
-    let data = &image_bytes[..read];
-    let Some(pe) = parse_pe64_headers(data) else {
+    let mut loaded = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
+    let Some(mut pe) = parse_pe64_headers(&hdr_buf[..hdr_read]) else {
         return STATUS_INVALID_PARAMETER;
     };
+    let hdr_bytes_needed = (pe.size_of_headers as usize).min(file_len_u64 as usize).min(1024 * 1024);
+    if hdr_bytes_needed > hdr_read {
+        hdr_buf.resize(hdr_bytes_needed, 0);
+        let Ok(extra_read) = vfs_socket::kernel_vfs_pread_bytes(fd, 0, &mut hdr_buf) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        loaded = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
+        if let Some(reparsed) = parse_pe64_headers(&hdr_buf[..extra_read]) {
+            pe = reparsed;
+        }
+    }
     let Some(map_size) = align_up_page(pe.size_of_image as u64) else {
         return STATUS_NO_MEMORY;
     };
-    if map_size == 0 || map_size > MAX_WIN32_IMAGE_BYTES {
+    if map_size == 0 || usize::try_from(map_size / PAGE_SIZE).is_err() {
         return STATUS_NO_MEMORY;
     }
-    let Ok(pages) = usize::try_from(map_size / PAGE_SIZE) else {
-        return STATUS_NO_MEMORY;
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
     };
 
     let preferred = align_down_page(if requested_base != 0 {
@@ -3447,116 +5622,298 @@ fn map_pe_image_section(
     } else {
         pe.image_base
     });
+    let target_base = match reserve_win32_view_range(
+        preferred,
+        true,
+        map_size,
+        PAGE_EXECUTE_WRITECOPY as u32,
+        PAGE_EXECUTE_READ as u32,
+        MEM_IMAGE as u32,
+    ) {
+        Ok(base) => base,
+        Err(status) => return status,
+    };
 
-    let result = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let preferred_end = preferred.checked_add(map_size).filter(|end| {
-            preferred >= paging::USER_SPACE_BASE && *end <= paging::USER_SPACE_END_EXCLUSIVE
-        });
-        let can_use_preferred = preferred_end.is_some_and(|end| {
-            !vmas_overlap(&st.win32_objects().vmas, preferred, end)
-                && st
-                    .address_space()
-                    .user_range_is_unmapped(VirtAddr::new(preferred), pages)
-                    .unwrap_or(false)
-        });
-
-        let target_base = if can_use_preferred {
-            preferred
-        } else {
-            find_free_win32_va(st.address_space(), &st.win32_objects().vmas, map_size, false)
-                .ok_or(STATUS_NO_MEMORY)?
-        };
-
-        st.address_space_mut()
-            .map_zeroed_user_pages_at(
-                VirtAddr::new(target_base),
-                pages,
-                PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
-            )
-            .map_err(|_| STATUS_NO_MEMORY)?;
-
-        let hdr_len = (pe.size_of_headers as usize).min(data.len()).min(map_size as usize);
-        if hdr_len > 0 {
-            st.address_space()
-                .copy_into_user(VirtAddr::new(target_base), &data[..hdr_len])
-                .map_err(|_| STATUS_NO_MEMORY)?;
-        }
-        let _ = st.address_space_mut().protect_user_pages_at(
-            VirtAddr::new(target_base),
-            align_up_page(hdr_len.max(1) as u64).unwrap_or(PAGE_SIZE) as usize / PAGE_SIZE as usize,
-            PageTableFlags::NO_EXECUTE,
-        );
-
+    let hdr_len = (pe.size_of_headers as u64)
+        .min(file_len_u64)
+        .min(map_size);
+    let hdr_end = align_up_page(hdr_len.max(1)).unwrap_or(PAGE_SIZE).min(map_size);
+    let first_section_raw = pe
+        .sections
+        .iter()
+        .filter(|s| s.virtual_address != 0 && s.size_of_raw_data != 0)
+        .map(|s| s.pointer_to_raw_data as u64)
+        .min()
+        .unwrap_or(u64::MAX);
+    let sections_page_aligned = {
+        let mut prev_end = hdr_end;
+        let mut ok = true;
         for sec in &pe.sections {
             let va = sec.virtual_address as u64;
             let span = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
             if va == 0 || span == 0 || va >= map_size {
                 continue;
             }
-            let copy_len = (sec.size_of_raw_data as usize)
-                .min(data.len().saturating_sub(sec.pointer_to_raw_data as usize))
-                .min((map_size - va) as usize);
-            if copy_len > 0 {
-                let raw_start = sec.pointer_to_raw_data as usize;
-                st.address_space()
-                    .copy_into_user(
-                        VirtAddr::new(target_base + va),
-                        &data[raw_start..raw_start + copy_len],
-                    )
-                    .map_err(|_| STATUS_NO_MEMORY)?;
+            if va % PAGE_SIZE != 0 || va < prev_end {
+                ok = false;
+                break;
             }
-            let aligned_span = align_up_page(span.min(map_size - va)).unwrap_or(PAGE_SIZE);
-            let sec_pages = usize::try_from(aligned_span / PAGE_SIZE).unwrap_or(0);
-            if sec_pages > 0 {
+            prev_end = align_up_page(va + span.min(map_size - va)).unwrap_or(map_size);
+        }
+        ok
+    };
+
+    let map_res: Result<(), u64> = (|| {
+        if sections_page_aligned {
+            if hdr_end > 0 {
+                let alias_headers = first_section_raw >= hdr_end && hdr_len > 0;
+                if alias_headers {
+                    map_win32_file_slice_shared_or_stream(
+                        pid,
+                        expected,
+                        fd,
+                        target_base,
+                        0,
+                        hdr_len,
+                        hdr_end,
+                        PAGE_READONLY,
+                        PageTableFlags::NO_EXECUTE,
+                        VM_PROT_READ,
+                        false,
+                    )?;
+                } else {
+                    stream_fd_into_user_range(
+                        fd,
+                        target_base,
+                        0,
+                        hdr_len,
+                        hdr_end,
+                        PageTableFlags::NO_EXECUTE,
+                    )?;
+                    ensure_win32_committed_anonymous_vma_or_eager(
+                        pid,
+                        expected,
+                        target_base,
+                        target_base + hdr_end,
+                        VM_PROT_READ,
+                        PageTableFlags::NO_EXECUTE,
+                        true,
+                    )?;
+                }
+            }
+
+            let mut cursor_rva = hdr_end;
+            for sec in &pe.sections {
+                let va = sec.virtual_address as u64;
+                let span = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
+                if va == 0 || span == 0 || va >= map_size {
+                    continue;
+                }
+                if va > cursor_rva {
+                    ensure_win32_committed_anonymous_vma_or_eager(
+                        pid,
+                        expected,
+                        target_base + cursor_rva,
+                        target_base + va,
+                        VM_PROT_READ,
+                        PageTableFlags::NO_EXECUTE,
+                        false,
+                    )?;
+                }
+                let sec_mapped = align_up_page(span.min(map_size - va)).unwrap_or(PAGE_SIZE);
+                let raw_start = sec.pointer_to_raw_data as u64;
+                let copy_len = (sec.size_of_raw_data as u64)
+                    .min(file_len_u64.saturating_sub(raw_start))
+                    .min(map_size - va);
                 let is_exec = (sec.characteristics & 0x2000_0000) != 0;
                 let is_write = (sec.characteristics & 0x8000_0000) != 0;
+                let sec_win32_prot = match (is_write, is_exec) {
+                    (true, true) => PAGE_EXECUTE_READWRITE,
+                    (true, false) => PAGE_READWRITE,
+                    (false, true) => PAGE_EXECUTE_READ,
+                    (false, false) => PAGE_READONLY,
+                };
                 let mut sec_flags = PageTableFlags::empty();
+                let mut sec_vma_prot = VM_PROT_READ;
                 if is_write {
                     sec_flags |= PageTableFlags::WRITABLE;
+                    sec_vma_prot |= VM_PROT_WRITE;
                 }
-                if !is_exec {
+                if is_exec {
+                    sec_vma_prot |= VM_PROT_EXECUTE;
+                } else {
                     sec_flags |= PageTableFlags::NO_EXECUTE;
                 }
-                let _ = st.address_space_mut().protect_user_pages_at(
-                    VirtAddr::new(target_base + align_down_page(va)),
-                    sec_pages,
+                map_win32_file_slice_shared_or_stream(
+                    pid,
+                    expected,
+                    fd,
+                    target_base + va,
+                    raw_start,
+                    copy_len,
+                    sec_mapped,
+                    sec_win32_prot,
                     sec_flags,
-                );
+                    sec_vma_prot,
+                    false,
+                )?;
+                cursor_rva = va + sec_mapped;
             }
+            if cursor_rva < map_size {
+                ensure_win32_committed_anonymous_vma_or_eager(
+                    pid,
+                    expected,
+                    target_base + cursor_rva,
+                    target_base + map_size,
+                    VM_PROT_READ,
+                    PageTableFlags::NO_EXECUTE,
+                    false,
+                )?;
+            }
+            Ok(())
+        } else {
+            let pages = usize::try_from(map_size / PAGE_SIZE).map_err(|_| STATUS_NO_MEMORY)?;
+            multitask::with_current_user_process_state_mut(|_, _, st| {
+                st.address_space_mut()
+                    .map_zeroed_user_pages_at(
+                        VirtAddr::new(target_base),
+                        pages,
+                        PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+                    )
+                    .map_err(|_| STATUS_NO_MEMORY)
+            })
+            .unwrap_or(Err(STATUS_NO_MEMORY))?;
+            if hdr_len > 0 {
+                let copy_hdr = &hdr_buf[..(hdr_len as usize).min(hdr_buf.len())];
+                multitask::with_current_user_process_state_mut(|_, _, st| {
+                    st.address_space()
+                        .copy_into_user(VirtAddr::new(target_base), copy_hdr)
+                        .map_err(|_| STATUS_NO_MEMORY)?;
+                    let hdr_pages = usize::try_from(hdr_end / PAGE_SIZE).unwrap_or(1);
+                    let _ = st.address_space_mut().protect_user_pages_at(
+                        VirtAddr::new(target_base),
+                        hdr_pages,
+                        PageTableFlags::NO_EXECUTE,
+                    );
+                    Ok(())
+                })
+                .unwrap_or(Err(STATUS_NO_MEMORY))?;
+            }
+            let mut chunk_buf = vec![0_u8; STREAM_COPY_CHUNK_BYTES];
+            for sec in &pe.sections {
+                let va = sec.virtual_address as u64;
+                let span = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
+                if va == 0 || span == 0 || va >= map_size {
+                    continue;
+                }
+                let raw_start = sec.pointer_to_raw_data as u64;
+                let copy_len = (sec.size_of_raw_data as u64)
+                    .min(file_len_u64.saturating_sub(raw_start))
+                    .min(map_size - va);
+                let mut done = 0_u64;
+                while done < copy_len {
+                    let want = (copy_len - done).min(STREAM_COPY_CHUNK_BYTES as u64) as usize;
+                    let n = vfs_socket::kernel_vfs_pread_bytes(
+                        fd,
+                        raw_start + done,
+                        &mut chunk_buf[..want],
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    if n > 0 {
+                        multitask::with_current_user_process_state_mut(|_, _, st| {
+                            st.address_space()
+                                .copy_into_user(VirtAddr::new(target_base + va + done), &chunk_buf[..n])
+                                .map_err(|_| STATUS_NO_MEMORY)
+                        })
+                        .unwrap_or(Err(STATUS_NO_MEMORY))?;
+                    }
+                    done += want as u64;
+                }
+                let aligned_span = align_up_page(span.min(map_size - va)).unwrap_or(PAGE_SIZE);
+                let sec_pages = usize::try_from(aligned_span / PAGE_SIZE).unwrap_or(0);
+                if sec_pages > 0 {
+                    let is_exec = (sec.characteristics & 0x2000_0000) != 0;
+                    let is_write = (sec.characteristics & 0x8000_0000) != 0;
+                    let mut sec_flags = PageTableFlags::empty();
+                    if is_write {
+                        sec_flags |= PageTableFlags::WRITABLE;
+                    }
+                    if !is_exec {
+                        sec_flags |= PageTableFlags::NO_EXECUTE;
+                    }
+                    multitask::with_current_user_process_state_mut(|_, _, st| {
+                        let _ = st.address_space_mut().protect_user_pages_at(
+                            VirtAddr::new(target_base + align_down_page(va)),
+                            sec_pages,
+                            sec_flags,
+                        );
+                    });
+                }
+            }
+            ensure_win32_committed_anonymous_vma_or_eager(
+                pid,
+                expected,
+                target_base,
+                target_base + map_size,
+                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+                PageTableFlags::WRITABLE,
+                true,
+            )
         }
+    })();
 
-        st.win32_objects_mut().vmas.push(Win32MappedView {
-            base: target_base,
-            size: map_size,
-            allocation_base: target_base,
-            state: MEM_COMMIT as u32,
-            protect: PAGE_EXECUTE_READ as u32,
-            mem_type: MEM_IMAGE as u32,
+    if let Err(status) = map_res {
+        rollback_win32_view_range(pid, expected, target_base, map_size);
+        return status;
+    }
+
+    multitask::with_current_user_process_state_mut(|_, _, st| {
+        let vmas = &mut st.win32_objects_mut().vmas;
+        vmas.update_range(target_base, target_base + map_size, |v| {
+            v.protect = PAGE_READONLY as u32;
         });
-        Ok(target_base)
+        for sec in &pe.sections {
+            let va = sec.virtual_address as u64;
+            let span = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
+            if va == 0 || span == 0 || va >= map_size {
+                continue;
+            }
+            let aligned_va = align_down_page(va);
+            let sec_end = align_up_page(va.saturating_add(span.min(map_size - va)))
+                .unwrap_or(map_size)
+                .min(map_size);
+            if sec_end <= aligned_va {
+                continue;
+            }
+            let is_exec = (sec.characteristics & 0x2000_0000) != 0;
+            let is_write = (sec.characteristics & 0x8000_0000) != 0;
+            let sec_win32_prot = match (is_write, is_exec) {
+                (true, true) => PAGE_EXECUTE_READWRITE,
+                (true, false) => PAGE_READWRITE,
+                (false, true) => PAGE_EXECUTE_READ,
+                (false, false) => PAGE_READONLY,
+            };
+            vmas.update_range(target_base + aligned_va, target_base + sec_end, |v| {
+                v.protect = sec_win32_prot as u32;
+            });
+        }
     });
 
-    match result {
-        Some(Ok(base)) => {
-            if profiling {
-                let mapped = crate::arch::rtc::monotonic_nanos();
-                crate::debug::write_debugcon_only_line(alloc::format!(
-                    "pe-startup: image bytes={file_len} alloc_us={} read_us={} map_us={}",
-                    allocated.saturating_sub(start) / 1000,
-                    loaded.saturating_sub(allocated) / 1000,
-                    mapped.saturating_sub(loaded) / 1000,
-                ).as_bytes());
-            }
-            let _ = write_user_u64(base_ptr, base);
-            let _ = write_user_u64(view_size_ptr, map_size);
-            if base != pe.image_base {
-                STATUS_IMAGE_NOT_AT_BASE
-            } else {
-                STATUS_SUCCESS
-            }
-        }
-        Some(Err(e)) => e,
-        None => STATUS_NO_MEMORY,
+    if profiling {
+        let mapped = crate::arch::rtc::monotonic_nanos();
+        crate::debug::write_debugcon_only_line(alloc::format!(
+            "pe-startup: image bytes={file_len_u64} alloc_us={} read_us={} map_us={}",
+            allocated.saturating_sub(start) / 1000,
+            loaded.saturating_sub(allocated) / 1000,
+            mapped.saturating_sub(loaded) / 1000,
+        ).as_bytes());
+    }
+    let _ = write_user_u64(base_ptr, target_base);
+    let _ = write_user_u64(view_size_ptr, map_size);
+    if target_base != pe.image_base {
+        STATUS_IMAGE_NOT_AT_BASE
+    } else {
+        STATUS_SUCCESS
     }
 }
 
@@ -3565,26 +5922,66 @@ fn nt_unmap_view_of_section(proc_handle: u64, base_addr: u64) -> u64 {
         return STATUS_INVALID_HANDLE;
     }
     let aligned = align_down_page(base_addr);
-    let removed = multitask::with_current_user_process_state_mut(|_, _, st| {
-        // Only a mapped/image view may be unmapped here; private VirtualAlloc
-        // regions are released through NtFreeVirtualMemory.
-        let idx = st.win32_objects().vmas.iter().position(|v| {
-            v.base == aligned
-                && v.allocation_base == aligned
-                && v.mem_type != MEM_PRIVATE as u32
-        })?;
-        let view = st.win32_objects_mut().vmas.remove(idx);
-        let pages = usize::try_from(view.size / PAGE_SIZE).unwrap_or(0);
-        if pages > 0 {
-            let _ = st
-                .address_space_mut()
-                .unmap_present_user_pages_at(VirtAddr::new(aligned), pages);
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
+    let preflight = multitask::with_current_user_process_state_mut(|_, _, st| {
+        let is_view = st.win32_objects().vmas.containing(aligned).is_some_and(|v| {
+            v.base == aligned && v.allocation_base == aligned && v.mem_type != MEM_PRIVATE as u32
+        });
+        if !is_view {
+            return None;
         }
-        Some(())
+        let size: u64 = st
+            .win32_objects()
+            .vmas
+            .iter()
+            .filter(|r| r.allocation_base == aligned)
+            .map(|r| r.size)
+            .sum();
+        Some(size)
     })
-    .flatten()
-    .is_some();
-    if removed {
+    .flatten();
+    let Some(size) = preflight else {
+        return STATUS_NOT_MAPPED_VIEW;
+    };
+    let end = aligned.saturating_add(size);
+    let pages = usize::try_from(size / PAGE_SIZE).unwrap_or(0);
+    let unmap_res = multitask::unmap_pager_vma_for_process_with_ceiling(
+        pid,
+        Some(expected),
+        aligned,
+        end,
+        win32_vma_ceiling(),
+        |state| {
+            if pages > 0 {
+                let shared = !state.shared_memfd_object_ids_in_range(aligned, end).is_empty();
+                if shared {
+                    let _ = state.address_space_mut().unmap_present_user_pages_with_external_at(
+                        VirtAddr::new(aligned),
+                        pages,
+                        &[(aligned, end)],
+                    );
+                    state.release_shared_memfd_mappings_in_range(aligned, end);
+                } else {
+                    let _ = state
+                        .address_space_mut()
+                        .unmap_present_user_pages_at(VirtAddr::new(aligned), pages);
+                }
+            }
+            Ok(())
+        },
+        |state| {
+            let _ = state.win32_objects_mut().vmas.remove_allocation(aligned);
+            let _ = multitask::update_guard_pages_for_process(pid, aligned, end, false);
+        },
+    );
+    if unmap_res.is_ok() {
         STATUS_SUCCESS
     } else {
         STATUS_NOT_MAPPED_VIEW
@@ -3592,11 +5989,49 @@ fn nt_unmap_view_of_section(proc_handle: u64, base_addr: u64) -> u64 {
 }
 
 fn nt_are_mapped_files_the_same(addr1: u64, addr2: u64) -> u64 {
-    if align_down_page(addr1) == align_down_page(addr2) {
-        STATUS_SUCCESS
-    } else {
-        0xC000_00D4 // STATUS_NOT_SAME_DEVICE
+    let a1 = align_down_page(addr1);
+    let a2 = align_down_page(addr2);
+    if a1 == a2 {
+        return STATUS_SUCCESS;
     }
+    let Some(pid) = multitask::current_user_process_id() else {
+        return 0xC000_00D4;
+    };
+    let same_vma_or_memfd = multitask::with_current_user_process_state_mut(|_, _, st| {
+        if let (Some(v1), Some(v2)) = (
+            st.win32_objects().vmas.containing(a1),
+            st.win32_objects().vmas.containing(a2),
+        ) && v1.allocation_base == v2.allocation_base
+            && v1.mem_type != MEM_PRIVATE as u32
+        {
+            return true;
+        }
+        let m1 = st.shared_memfd_object_ids_in_range(a1, a1.saturating_add(PAGE_SIZE));
+        let m2 = st.shared_memfd_object_ids_in_range(a2, a2.saturating_add(PAGE_SIZE));
+        m1.iter().any(|id| m2.contains(id))
+    })
+    .unwrap_or(false);
+    if same_vma_or_memfd {
+        return STATUS_SUCCESS;
+    }
+    if let Ok(regions) = multitask::pager_vma_regions_for_process(pid) {
+        let f1 = regions
+            .iter()
+            .find(|r| r.start <= a1 && a1 < r.end && r.object.object_type == VM_OBJECT_FILE_PRIVATE);
+        let f2 = regions
+            .iter()
+            .find(|r| r.start <= a2 && a2 < r.end && r.object.object_type == VM_OBJECT_FILE_PRIVATE);
+        if let (Some(r1), Some(r2)) = (f1, f2)
+            && r1.object.backing_service == r2.object.backing_service
+            && r1.object.slot == r2.object.slot
+            && r1.object.generation == r2.object.generation
+            && r1.object.pager_epoch == r2.object.pager_epoch
+            && r1.object.backing_generation == r2.object.backing_generation
+        {
+            return STATUS_SUCCESS;
+        }
+    }
+    0xC000_00D4 // STATUS_NOT_SAME_DEVICE
 }
 
 fn map_nls_file_readonly(path: &str) -> Result<(u64, usize), u64> {
@@ -3615,75 +6050,79 @@ fn map_nls_file_readonly(path: &str) -> Result<(u64, usize), u64> {
         }
     };
     let len = usize::try_from(stat.st_size.max(0)).unwrap_or(0);
-    if len == 0 || len > MAX_NLS_FILE_BYTES {
+    if len == 0 {
         let _ = vfs_socket::syscall_linux_vfs_close(fd);
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     }
+    let Some(identity) = multitask::current_user_process_identity() else {
+        let _ = vfs_socket::syscall_linux_vfs_close(fd);
+        return Err(STATUS_INVALID_HANDLE);
+    };
+    let pid = identity.process_id();
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
     let profiling = option_env!("RUSTOS_PE_STARTUP_PROFILE").is_some();
     let start = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
-    let mut data = vec![0_u8; len];
-    let allocated = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
-    let read_res = vfs_socket::kernel_vfs_pread_bytes(fd, 0, &mut data);
-    let loaded = if profiling { crate::arch::rtc::monotonic_nanos() } else { 0 };
+    let map_len = align_up_page(len as u64).ok_or(STATUS_NO_MEMORY)?;
+    let base = match reserve_win32_view_range(
+        0,
+        false,
+        map_len,
+        PAGE_READONLY as u32,
+        PAGE_READONLY as u32,
+        MEM_MAPPED as u32,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = vfs_socket::syscall_linux_vfs_close(fd);
+            return Err(e);
+        }
+    };
+    let res = map_win32_file_slice_shared_or_stream(
+        pid,
+        expected,
+        fd,
+        base,
+        0,
+        len as u64,
+        map_len,
+        PAGE_READONLY,
+        PageTableFlags::NO_EXECUTE,
+        VM_PROT_READ,
+        true,
+    );
     let _ = vfs_socket::syscall_linux_vfs_close(fd);
-    let n = read_res.map_err(linux_errno_to_ntstatus)?;
-    data.truncate(n);
-
-    let map_len = align_up_page(data.len() as u64).ok_or(STATUS_NO_MEMORY)?;
-    let pages = usize::try_from(map_len / PAGE_SIZE).map_err(|_| STATUS_NO_MEMORY)?;
-    let mapped = multitask::with_current_user_process_state_mut(|_, _, st| {
-        let base = find_free_win32_va(
-            st.address_space(),
-            &st.win32_objects().vmas,
-            map_len,
-            false,
-        )
-        .ok_or(STATUS_NO_MEMORY)?;
-        st.address_space_mut()
-            .map_zeroed_user_pages_at(
-                VirtAddr::new(base),
-                pages,
-                PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
-            )
-            .map_err(|_| STATUS_NO_MEMORY)?;
-        st.address_space()
-            .copy_into_user(VirtAddr::new(base), &data)
-            .map_err(|_| STATUS_NO_MEMORY)?;
-        st.address_space_mut()
-            .protect_user_pages_at(VirtAddr::new(base), pages, PageTableFlags::NO_EXECUTE)
-            .map_err(|_| STATUS_NO_MEMORY)?;
-        st.win32_objects_mut().vmas.push(Win32MappedView {
-            base,
-            size: map_len,
-            allocation_base: base,
-            state: MEM_COMMIT as u32,
-            protect: PAGE_READONLY as u32,
-            mem_type: MEM_MAPPED as u32,
-        });
-        Ok((base, data.len()))
-    });
+    if let Err(status) = res {
+        rollback_win32_view_range(pid, expected, base, map_len);
+        return Err(status);
+    }
     if profiling {
         let finished = crate::arch::rtc::monotonic_nanos();
         crate::debug::write_debugcon_only_line(alloc::format!(
-            "pe-startup: nls bytes={len} alloc_us={} read_us={} map_us={}",
-            allocated.saturating_sub(start) / 1000,
-            loaded.saturating_sub(allocated) / 1000,
-            finished.saturating_sub(loaded) / 1000,
+            "pe-startup: nls bytes={len} map_us={}",
+            finished.saturating_sub(start) / 1000,
         ).as_bytes());
     }
-    mapped.unwrap_or(Err(STATUS_NO_MEMORY))
+    Ok((base, len))
 }
 
 fn nt_initialize_nls_files(addr_ptr: u64, lcid_ptr: u64, size_ptr: u64) -> u64 {
     if addr_ptr == 0 || lcid_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let (base, len) = match map_nls_file_readonly("/compat/windows/System32/locale.nls") {
+    // No published platform profile means no locale: refuse before mapping.
+    let lcid = match super::platform::lcid() {
+        Ok(lcid) => lcid,
+        Err(status) => return status,
+    };
+    let (base, len) = match map_nls_file_readonly(&format!("{SYSTEM_IMAGE_ROOT}/System32/locale.nls")) {
         Ok(v) => v,
         Err(status) => return status,
     };
     if write_user_u64(addr_ptr, base) != STATUS_SUCCESS
-        || write_user_u32_checked(lcid_ptr, 0x0409) != STATUS_SUCCESS
+        || write_user_u32_checked(lcid_ptr, u32::from(lcid)) != STATUS_SUCCESS
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -3705,9 +6144,9 @@ fn nt_get_nls_section_ptr(frame: &SyscallFrame) -> u64 {
         return STATUS_INVALID_PARAMETER;
     }
     let path = match sec_type {
-        9 => String::from("/compat/windows/System32/sortdefault.nls"),
-        10 => String::from("/compat/windows/System32/l_intl.nls"),
-        11 => format!("/compat/windows/System32/c_{:03}.nls", sec_id as u32),
+        9 => format!("{SYSTEM_IMAGE_ROOT}/System32/sortdefault.nls"),
+        10 => format!("{SYSTEM_IMAGE_ROOT}/System32/l_intl.nls"),
+        11 => format!("{SYSTEM_IMAGE_ROOT}/System32/c_{:03}.nls", sec_id as u32),
         12 => {
             let name = match sec_id {
                 1 => "normnfc.nls",
@@ -3717,7 +6156,7 @@ fn nt_get_nls_section_ptr(frame: &SyscallFrame) -> u64 {
                 13 => "normidna.nls",
                 _ => return STATUS_INVALID_PARAMETER,
             };
-            format!("/compat/windows/System32/{name}")
+            format!("{SYSTEM_IMAGE_ROOT}/System32/{name}")
         }
         _ => return STATUS_INVALID_PARAMETER,
     };
@@ -3758,6 +6197,24 @@ fn nt_query_system_information(
             }
             STATUS_SUCCESS
         }
+        1 /* SystemProcessorInformation */ => {
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, 12);
+            }
+            if buf_len < 12 || buf_ptr == 0 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut rec = [0_u8; 12];
+            rec[0..2].copy_from_slice(&9_u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+            rec[2..4].copy_from_slice(&6_u16.to_le_bytes()); // ProcessorLevel
+            rec[4..6].copy_from_slice(&0x0f01_u16.to_le_bytes()); // ProcessorRevision
+            rec[6..8].copy_from_slice(&(online_count.max(1) as u16).to_le_bytes());
+            rec[8..12].copy_from_slice(&0x2ffc_u32.to_le_bytes()); // ProcessorFeatureBits
+            if usermem::write_current_user_bytes(buf_ptr, &rec).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
         3 /* SystemTimeOfDayInformation */ => {
             let need = size_of::<SystemTimeOfDayInformation64>() as u64;
             if ret_len_ptr != 0 {
@@ -3766,12 +6223,123 @@ fn nt_query_system_information(
             if buf_len < need {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
+            // Local time is UTC minus this bias (Windows sign); the zone is the
+            // published platform profile, so the shell clock and Windows
+            // applications cannot disagree.
+            let Some(platform) = super::platform::get() else {
+                return STATUS_NOT_FOUND;
+            };
             let info = SystemTimeOfDayInformation64 {
                 boot_time: FILE_EPOCH_BIAS_100NS,
                 current_time: current_filetime_100ns(),
+                time_zone_bias: -i64::from(platform.utc_offset_minutes) * 60 * 10_000_000,
+                time_zone_id: 1, // TIME_ZONE_ID_STANDARD
                 ..SystemTimeOfDayInformation64::default()
             };
             if usermem::write_current_user_struct(buf_ptr, &info).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        11 /* SystemModuleInformation */ => {
+            // RTL_PROCESS_MODULES header (16 bytes on x64) + entries (296 bytes each).
+            let mut mods: Vec<(u64, u32, String)> = Vec::new();
+            let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+                if let Some(rt) = st.windows_runtime() {
+                    let count = rt.loader_module_count.min(32) as usize;
+                    for idx in 0..count {
+                        let entry_va = rt.loader_module_array_address
+                            + (idx * size_of::<LdrDataTableEntryLite64>()) as u64;
+                        let mut entry_bytes = [0_u8; size_of::<LdrDataTableEntryLite64>()];
+                        if st
+                            .address_space()
+                            .copy_from_user(VirtAddr::new(entry_va), &mut entry_bytes)
+                            .is_ok()
+                        {
+                            let entry = read_unaligned::<LdrDataTableEntryLite64>(&entry_bytes);
+                            if entry.dll_base == 0 {
+                                continue;
+                            }
+                            let mut nbuf = [0_u8; 64];
+                            let name = if entry.base_dll_name_a != 0
+                                && st
+                                    .address_space()
+                                    .copy_from_user(VirtAddr::new(entry.base_dll_name_a), &mut nbuf)
+                                    .is_ok()
+                            {
+                                let l = nbuf.iter().position(|&b| b == 0).unwrap_or(nbuf.len());
+                                String::from(core::str::from_utf8(&nbuf[..l]).unwrap_or("module"))
+                            } else {
+                                String::from("module")
+                            };
+                            mods.push((entry.dll_base, entry.size_of_image, name));
+                        }
+                    }
+                }
+                for v in st.win32_objects().vmas.iter() {
+                    if v.mem_type == MEM_IMAGE as u32
+                        && v.allocation_base != 0
+                        && !mods.iter().any(|(b, _, _)| *b == v.allocation_base)
+                    {
+                        let end = st
+                            .win32_objects()
+                            .vmas
+                            .allocation_end(v.allocation_base)
+                            .unwrap_or(v.base + v.size);
+                        let sz = end.saturating_sub(v.allocation_base).min(u32::MAX as u64) as u32;
+                        mods.push((v.allocation_base, sz, alloc::format!("img_{:x}.dll", v.allocation_base)));
+                    }
+                }
+            });
+            let need = 16_u64 + (mods.len() as u64) * 296;
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, need as u32);
+            }
+            if buf_len < need || buf_ptr == 0 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut out = vec![0_u8; need as usize];
+            out[0..4].copy_from_slice(&(mods.len() as u32).to_le_bytes());
+            for (idx, (base, size, name)) in mods.iter().enumerate() {
+                let off = 16 + idx * 296;
+                out[off + 16..off + 24].copy_from_slice(&base.to_le_bytes()); // ImageBase
+                out[off + 24..off + 28].copy_from_slice(&size.to_le_bytes()); // ImageSize
+                out[off + 28..off + 32].copy_from_slice(&0x0800_4000_u32.to_le_bytes()); // Flags
+                out[off + 32..off + 34].copy_from_slice(&(idx as u16).to_le_bytes()); // LoadOrderIndex
+                out[off + 34..off + 36].copy_from_slice(&(idx as u16).to_le_bytes()); // InitOrderIndex
+                out[off + 36..off + 38].copy_from_slice(&1_u16.to_le_bytes()); // LoadCount
+                let full = alloc::format!("C:\\windows\\system32\\{name}");
+                let bytes = full.as_bytes();
+                let copy_len = bytes.len().min(255);
+                let base_off = full.rfind('\\').map(|p| (p + 1) as u16).unwrap_or(0);
+                out[off + 38..off + 40].copy_from_slice(&base_off.to_le_bytes());
+                out[off + 40..off + 40 + copy_len].copy_from_slice(&bytes[..copy_len]);
+            }
+            if usermem::write_current_user_bytes(buf_ptr, &out).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        23 /* SystemInterruptInformation */ => {
+            const RECORD_BYTES: u64 = 24;
+            let cpu_cap = u64::from(online_count.max(1));
+            if buf_len < RECORD_BYTES {
+                if ret_len_ptr != 0 {
+                    let _ = write_user_u32_checked(ret_len_ptr, RECORD_BYTES as u32);
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if buf_ptr == 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let fill = (buf_len as usize).min((RECORD_BYTES * cpu_cap) as usize);
+            let mut out = vec![0_u8; fill];
+            let mut rng = nucleus_core::util::random::Random::new();
+            rng.fill_bytes(&mut out);
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, fill as u32);
+            }
+            if usermem::write_current_user_bytes(buf_ptr, &out).is_err() {
                 return STATUS_INVALID_PARAMETER;
             }
             STATUS_SUCCESS
@@ -3793,6 +6361,43 @@ fn nt_query_system_information(
             }
             STATUS_SUCCESS
         }
+        76 /* SystemFirmwareTableInformation */ => {
+            nt_query_firmware_table_information(buf_ptr, buf_len, ret_len_ptr)
+        }
+        44 /* SystemCurrentTimeZoneInformation */
+        | 102 /* SystemDynamicTimeZoneInformation */ => {
+            let need = if info_class == 44 { 172_u64 } else { 432_u64 };
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, need as u32);
+            }
+            if buf_len < need || buf_ptr == 0 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // The zone is published policy (platform profile); Ring0 only lays
+            // out RTL_(DYNAMIC_)TIME_ZONE_INFORMATION. No daylight rules.
+            let Some(platform) = super::platform::get() else {
+                return STATUS_NOT_FOUND;
+            };
+            let zone = platform.zone();
+            let mut out = vec![0_u8; need as usize];
+            let write_wstr = |dst: &mut [u8], s: &str| {
+                for (idx, unit) in s.encode_utf16().take(dst.len() / 2).enumerate() {
+                    dst[idx * 2..idx * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+                }
+            };
+            let bias = -i32::from(platform.utc_offset_minutes);
+            out[0..4].copy_from_slice(&bias.to_le_bytes());
+            write_wstr(&mut out[4..68], zone);
+            write_wstr(&mut out[88..152], zone);
+            if info_class == 102 {
+                write_wstr(&mut out[172..428], zone);
+                out[428] = 1; // DynamicDaylightTimeDisabled = TRUE
+            }
+            if usermem::write_current_user_bytes(buf_ptr, &out).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
         107 /* SystemLogicalProcessorInformationEx */ => {
             if ret_len_ptr != 0 {
                 let _ = write_user_u32_checked(ret_len_ptr, 0);
@@ -3802,6 +6407,261 @@ fn nt_query_system_information(
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }
+}
+
+fn push_smbios_struct(out: &mut Vec<u8>, body: &[u8], strings: &[&str]) {
+    out.extend_from_slice(body);
+    if strings.is_empty() {
+        out.push(0);
+    } else {
+        for s in strings {
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+    }
+    out.push(0);
+}
+
+fn build_rsmb_firmware_table() -> Vec<u8> {
+    let mut table = Vec::with_capacity(256);
+    // Type 0: BIOS Information (length 0x18)
+    let mut bios = [0_u8; 0x18];
+    bios[0] = 0; // Type 0
+    bios[1] = 0x18;
+    bios[2..4].copy_from_slice(&0x0000_u16.to_le_bytes());
+    bios[4] = 1; // vendor string 1
+    bios[5] = 2; // version string 2
+    bios[6..8].copy_from_slice(&0xE800_u16.to_le_bytes());
+    bios[8] = 3; // release date string 3
+    bios[0x14] = 1; // system_bios_major_release
+    bios[0x15] = 0; // system_bios_minor_release
+    bios[0x16] = 1; // ec_firmware_major_release
+    bios[0x17] = 0; // ec_firmware_minor_release
+    push_smbios_struct(&mut table, &bios, &["RustOS", "1.0", "01/01/2026"]);
+
+    // Type 1: System Information (length 0x1b, with non-0xff UUID)
+    let mut sys = [0_u8; 0x1b];
+    sys[0] = 1; // Type 1
+    sys[1] = 0x1b;
+    sys[2..4].copy_from_slice(&0x0001_u16.to_le_bytes());
+    sys[4] = 1; // manufacturer
+    sys[5] = 2; // product
+    sys[6] = 3; // version
+    sys[7] = 4; // serial
+    sys[8..24].copy_from_slice(&[
+        0x52, 0x55, 0x53, 0x54, 0x4f, 0x53, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01,
+    ]);
+    push_smbios_struct(
+        &mut table,
+        &sys,
+        &["RustOS", "RustOS PC", "1.0", "RUSTOS-SYS-0001"],
+    );
+
+    // Type 2: Baseboard Information (length 0x08)
+    let mut board = [0_u8; 8];
+    board[0] = 2; // Type 2
+    board[1] = 8;
+    board[2..4].copy_from_slice(&0x0002_u16.to_le_bytes());
+    board[4] = 1; // vendor
+    board[5] = 2; // product
+    board[6] = 3; // version
+    board[7] = 4; // serial
+    push_smbios_struct(
+        &mut table,
+        &board,
+        &["RustOS", "VirtualBoard", "1.0", "RUSTOS-MB-0001"],
+    );
+
+    // Type 127: End of Table
+    push_smbios_struct(&mut table, &[127, 4, 0x7f, 0x00], &[]);
+
+    let table_len = table.len() as u32;
+    let mut out = Vec::with_capacity(8 + table.len());
+    out.push(0); // Used20CallingMethod
+    out.push(2); // SMBIOSMajorVersion
+    out.push(7); // SMBIOSMinorVersion
+    out.push(0); // DmiRevision
+    out.extend_from_slice(&table_len.to_le_bytes());
+    out.extend_from_slice(&table);
+    out
+}
+
+fn nt_query_firmware_table_information(buf_ptr: u64, buf_len: u64, ret_len_ptr: u64) -> u64 {
+    const HEADER_SIZE: u64 = 16;
+    const RSMB_SIGNATURE: u32 = 0x5253_4d42; // 'RSMB'
+    if buf_len < HEADER_SIZE || buf_ptr == 0 {
+        if ret_len_ptr != 0 {
+            let _ = write_user_u32_checked(ret_len_ptr, HEADER_SIZE as u32);
+        }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    let mut hdr = [0_u8; 16];
+    if usermem::copy_from_current_user_exact(buf_ptr, &mut hdr).is_err() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let provider = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let action = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    if provider != RSMB_SIGNATURE {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    let payload = if action == 0 {
+        vec![0_u8; 4]
+    } else if action == 1 {
+        build_rsmb_firmware_table()
+    } else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let needed = HEADER_SIZE + payload.len() as u64;
+    hdr[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    if usermem::write_current_user_bytes(buf_ptr, &hdr).is_err() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ret_len_ptr != 0 {
+        let _ = write_user_u32_checked(ret_len_ptr, needed as u32);
+    }
+    if buf_len < needed {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if usermem::write_current_user_bytes(buf_ptr + HEADER_SIZE, &payload).is_err() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
+fn nt_query_system_information_ex(frame: &SyscallFrame, online_mask: u64) -> u64 {
+    let info_class = (frame.r10 as u32) as u64;
+    let query_ptr = frame.rdx;
+    let query_len = (frame.r8 as u32) as u64;
+    let buf_ptr = frame.r9;
+    let buf_len = (read_stack_arg(frame, 4).unwrap_or(0) as u32) as u64;
+    let ret_len_ptr = read_stack_arg(frame, 5).unwrap_or(0);
+
+    match info_class {
+        181 /* SystemSupportedProcessorArchitectures */
+        | 230 /* SystemSupportedProcessorArchitectures2 */ => {
+            if query_ptr == 0 || query_len < 8 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let Ok(proc_handle) = read_user_u64(query_ptr) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if process_thread::resolve_process_id(proc_handle).is_none() {
+                return STATUS_INVALID_HANDLE;
+            }
+            const IMAGE_FILE_MACHINE_AMD64: u32 = 0x8664;
+            let entry = IMAGE_FILE_MACHINE_AMD64
+                | (1 << 16) // KernelMode
+                | (1 << 17) // UserMode
+                | (1 << 18) // Native
+                | (1 << 19); // Process
+            let mut out = [0_u8; 8];
+            out[0..4].copy_from_slice(&entry.to_le_bytes());
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, 8);
+            }
+            if buf_len < 8 || buf_ptr == 0 {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            if usermem::write_current_user_bytes(buf_ptr, &out).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        _ => nt_query_system_information(info_class, buf_ptr, buf_len, ret_len_ptr, online_mask),
+    }
+}
+
+/// Writes a fixed-size information-class result: the required length goes to
+/// `ret_len_ptr`, and a buffer that is too small is `STATUS_INFO_LENGTH_MISMATCH`.
+fn write_info_class_result(info_ptr: u64, length: u64, ret_len_ptr: u64, bytes: &[u8]) -> u64 {
+    if ret_len_ptr != 0 {
+        let _ = write_user_u32_checked(ret_len_ptr, bytes.len() as u32);
+    }
+    if length < bytes.len() as u64 {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if usermem::write_current_user_bytes(info_ptr, bytes).is_err() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
+/// Reads the NUL-terminated UTF-16 string at `ptr` (at most `max_units` units),
+/// never touching the page after the one holding the terminator.
+fn read_user_wide_cstr(ptr: u64, max_units: usize) -> Option<Vec<u16>> {
+    let mut units = Vec::new();
+    let mut cursor = ptr;
+    while units.len() < max_units {
+        let to_page_end = (PAGE_SIZE - (cursor & (PAGE_SIZE - 1))) as usize;
+        let chunk = to_page_end.min((max_units - units.len()) * 2) & !1;
+        if chunk == 0 {
+            return None; // a unit straddles a page boundary; no path starts at an odd edge
+        }
+        let mut raw = alloc::vec![0_u8; chunk];
+        usermem::copy_from_current_user_exact(cursor, &mut raw).ok()?;
+        for pair in raw.chunks_exact(2) {
+            let unit = u16::from_le_bytes([pair[0], pair[1]]);
+            if unit == 0 {
+                return Some(units);
+            }
+            units.push(unit);
+        }
+        cursor += chunk as u64;
+    }
+    None
+}
+
+/// `UNICODE_STRING` followed by its characters, laid out for `base` in the
+/// caller's buffer: the answer of `ProcessImageFileName[Win32]`.
+fn unicode_string_result(base: u64, text: &[u16]) -> Vec<u8> {
+    let bytes = text.len() * 2;
+    let mut out = Vec::with_capacity(16 + bytes + 2);
+    out.extend_from_slice(&(bytes as u16).to_le_bytes());
+    out.extend_from_slice(&((bytes + 2) as u16).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(base + 16).to_le_bytes());
+    text.iter().for_each(|unit| out.extend_from_slice(&unit.to_le_bytes()));
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// `VM_COUNTERS` / `VM_COUNTERS_EX` of the calling process. Virtual size is the
+/// sum of its tracked views; the working set and pagefile usage are the committed
+/// part. Peaks are not tracked, so they equal the current values.
+fn process_vm_counters(length: u64) -> Option<Vec<u8>> {
+    let (virtual_size, committed) = multitask::with_current_user_process_state_mut(|_, _, st| {
+        st.win32_objects().vmas.iter().fold((0_u64, 0_u64), |(total, committed), view| {
+            (
+                total + view.size,
+                committed + if view.state == MEM_COMMIT as u32 { view.size } else { 0 },
+            )
+        })
+    })?;
+    let size = match length {
+        0x58 => 0x58,
+        _ if length >= 0x60 => 0x60,
+        _ => return None,
+    };
+    let mut out = alloc::vec![0_u8; size];
+    let fields = [
+        virtual_size, // PeakVirtualSize
+        virtual_size, // VirtualSize
+        0,            // PageFaultCount
+        committed,    // PeakWorkingSetSize
+        committed,    // WorkingSetSize
+        0,            // QuotaPeakPagedPoolUsage
+        0,            // QuotaPagedPoolUsage
+        0,            // QuotaPeakNonPagedPoolUsage
+        0,            // QuotaNonPagedPoolUsage
+        committed,    // PagefileUsage
+        committed,    // PeakPagefileUsage
+        committed,    // PrivateUsage (EX only)
+    ];
+    for (index, field) in fields.iter().enumerate().take(size / 8) {
+        out[index * 8..index * 8 + 8].copy_from_slice(&field.to_le_bytes());
+    }
+    Some(out)
 }
 
 fn nt_query_information_process(frame: &SyscallFrame) -> u64 {
@@ -3828,10 +6688,10 @@ fn nt_query_information_process(frame: &SyscallFrame) -> u64 {
             let exit_status = if multitask::user_target_abi_if_alive(target_pid, 0).is_some() {
                 259
             } else {
-                0
+                job::lookup_process_exit_status(target_pid).unwrap_or(0)
             };
             let pbi = ProcessBasicInformation64 {
-                exit_status,
+                exit_status: u64::from(exit_status),
                 affinity_mask: kernel_hal::api::cpu::admitted_online_mask(),
                 base_priority: 8,
                 unique_process_id: target_pid,
@@ -3883,7 +6743,7 @@ fn nt_query_information_process(frame: &SyscallFrame) -> u64 {
             }
             write_user_u64(info_ptr, 0)
         }
-        30 /* ProcessDebugObjectHandle */ => STATUS_OBJECT_NAME_NOT_FOUND,
+        30 /* ProcessDebugObjectHandle */ => 0xC000_0353, // STATUS_PORT_NOT_SET
         31 /* ProcessDebugFlags */ => {
             if ret_len_ptr != 0 {
                 let _ = write_user_u32_checked(ret_len_ptr, 4);
@@ -3928,6 +6788,93 @@ fn nt_query_information_process(frame: &SyscallFrame) -> u64 {
             }
             STATUS_SUCCESS
         }
+        18 /* ProcessPriorityClass: PROCESS_PRIORITY_CLASS { BOOLEAN Foreground; UCHAR PriorityClass } */ => {
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, 2);
+            }
+            if length < 2 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // PROCESS_PRIORITY_CLASS_NORMAL; the scheduler has no per-process class to report.
+            if usermem::write_current_user_bytes(info_ptr, &[0, 2]).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        20 /* ProcessHandleCount */ => {
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, 4);
+            }
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let handles = multitask::with_current_user_process_state_mut(|_, _, st| {
+                let objs = st.win32_objects();
+                objs.sync.len() + objs.threads.len() + objs.processes.len() + objs.jobs.len()
+            })
+            .unwrap_or(0);
+            write_user_u32_checked(info_ptr, handles.min(u32::MAX as usize) as u32)
+        }
+        24 /* ProcessSessionInformation: ULONG SessionId */ => {
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, 4);
+            }
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // The interactive session, as `KUSER_SHARED_DATA.ActiveConsoleId`.
+            write_user_u32_checked(info_ptr, 1)
+        }
+        3 /* ProcessVmCounters */ => match process_vm_counters(length) {
+            Some(bytes) => write_info_class_result(info_ptr, length, ret_len_ptr, &bytes),
+            None => {
+                if ret_len_ptr != 0 {
+                    let _ = write_user_u32_checked(ret_len_ptr, 0x60);
+                }
+                STATUS_INFO_LENGTH_MISMATCH
+            }
+        },
+        12 /* ProcessDefaultHardErrorMode */ => {
+            let mode = multitask::with_current_user_process_state_mut(|_, _, st| {
+                st.win32_objects().default_hard_error_mode
+            })
+            .unwrap_or(0);
+            write_info_class_result(info_ptr, length, ret_len_ptr, &mode.to_le_bytes())
+        }
+        21 /* ProcessAffinityMask */ => {
+            let online = kernel_hal::api::cpu::admitted_online_mask();
+            let mask = multitask::windows_process_affinity(online)
+                .map_or(online, |snapshot| snapshot.process_mask);
+            write_info_class_result(info_ptr, length, ret_len_ptr, &mask.to_le_bytes())
+        }
+        22 /* ProcessPriorityBoost: boosting is disabled */
+        | 29 /* ProcessBreakOnTermination */ => {
+            write_info_class_result(info_ptr, length, ret_len_ptr, &0_u32.to_le_bytes())
+        }
+        33 /* ProcessIoPriority: IoPriorityNormal */ => {
+            write_info_class_result(info_ptr, length, ret_len_ptr, &2_u32.to_le_bytes())
+        }
+        27 /* ProcessImageFileName */ | 43 /* ProcessImageFileNameWin32 */ => {
+            let path = read_user_wide_cstr(rt.module_path_w_ptr, 520);
+            let Some(mut text) = path.filter(|text| !text.is_empty()) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            if text.first().copied() == Some(b'/' as u16) {
+                let mut win_z: Vec<u16> = "Z:".encode_utf16().collect();
+                for ch in text {
+                    win_z.push(if ch == b'/' as u16 { b'\\' as u16 } else { ch });
+                }
+                text = win_z;
+            }
+            if info_class == 27 {
+                // The NT object path of the Win32 path, as `\??\C:\...`.
+                let mut nt: Vec<u16> = "\\??\\".encode_utf16().collect();
+                nt.append(&mut text);
+                text = nt;
+            }
+            let bytes = unicode_string_result(info_ptr, &text);
+            write_info_class_result(info_ptr, length, ret_len_ptr, &bytes)
+        }
         _ => STATUS_INVALID_INFO_CLASS,
     }
 }
@@ -3955,6 +6902,60 @@ fn nt_set_information_process(
             Ok(_) => STATUS_SUCCESS,
             Err(e) => affinity_error_to_ntstatus(e),
         };
+    }
+    if info_class == 41 /* ProcessThreadStackAllocation */ {
+        let info_off = if length == 24 {
+            0_u64
+        } else if length == 40 {
+            16_u64
+        } else {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        };
+        let Ok(reserve_size) = read_user_u64(info_ptr + info_off) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if reserve_size == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let Some(aligned) = align_up_page(reserve_size) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let Ok(stack_base) = alloc_win32_private_range(aligned, PAGE_READWRITE, false, false) else {
+            return STATUS_NO_MEMORY;
+        };
+        if write_user_u64(info_ptr + info_off + 16, stack_base) != STATUS_SUCCESS {
+            return STATUS_INVALID_PARAMETER;
+        }
+        return STATUS_SUCCESS;
+    }
+    if info_class == 12 /* ProcessDefaultHardErrorMode */ {
+        if length < 4 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        let Ok(mode) = usermem::read_current_user_struct::<u32>(info_ptr) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        multitask::with_current_user_process_state_mut(|_, _, st| {
+            st.win32_objects_mut().default_hard_error_mode = mode;
+        });
+        return STATUS_SUCCESS;
+    }
+    // Scheduling classes are advisory: the scheduler has no
+    // Windows priority classes to map them to, so they are validated and
+    // accepted without changing state.  Everything else is refused rather
+    // than reported as applied.
+    let min_len = match info_class {
+        5 /* ProcessBasePriority */ | 22 /* PriorityBoost */
+        | 29 /* BreakOnTermination */ | 33 /* IoPriority */ | 34 /* ExecuteFlags */ => 4,
+        18 /* PriorityClass */ => 2,
+        77 /* PowerThrottlingState */ => 12,
+        _ => return STATUS_INVALID_INFO_CLASS,
+    };
+    if length < min_len {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if info_ptr == 0 || usermem::read_current_user_struct::<u8>(info_ptr).is_err() {
+        return STATUS_INVALID_PARAMETER;
     }
     STATUS_SUCCESS
 }
@@ -3999,7 +7000,15 @@ fn nt_query_information_thread(frame: &SyscallFrame) -> u64 {
                 .unwrap_or(0)
             });
             let alive = tid == cur_tid || multitask::is_user_task_alive(tid);
-            let exit_status: u32 = if alive { 259 } else { 0 };
+            let exit_status: u32 = if alive {
+                259
+            } else {
+                multitask::with_current_user_process_state_mut(|_, _, st| {
+                    st.win32_objects().thread_exit_codes.get(&tid).copied()
+                })
+                .flatten()
+                .unwrap_or(0)
+            };
             let mut buf = [0_u8; 48];
             buf[0..4].copy_from_slice(&exit_status.to_le_bytes()); // STILL_ACTIVE if alive
             buf[8..16].copy_from_slice(&teb.to_le_bytes());
@@ -4033,6 +7042,23 @@ fn nt_query_information_thread(frame: &SyscallFrame) -> u64 {
             let last = (multitask::current_user_process_thread_count().unwrap_or(1) <= 1) as u32;
             write_user_u32_checked(info_ptr, last)
         }
+        // The scheduler has no Windows priority levels: every thread reports
+        // the normal level, no pending I/O and no priority boost.
+        2 /* Priority */ | 3 /* BasePriority */ | 13 /* IdealProcessor */ | 14 /* PriorityBoost */
+        | 16 /* IsIoPending */ => {
+            write_info_class_result(info_ptr, length, ret_len_ptr, &0_u32.to_le_bytes())
+        }
+        17 /* HideFromDebugger */ => write_info_class_result(info_ptr, length, ret_len_ptr, &[0]),
+        20 /* IsTerminated */ => {
+            let terminated = !(tid == cur_tid || multitask::is_user_task_alive(tid));
+            write_info_class_result(info_ptr, length, ret_len_ptr, &u32::from(terminated).to_le_bytes())
+        }
+        22 /* IoPriority: IoPriorityNormal */ => {
+            write_info_class_result(info_ptr, length, ret_len_ptr, &2_u32.to_le_bytes())
+        }
+        24 /* PagePriority: MEMORY_PRIORITY_NORMAL */ => {
+            write_info_class_result(info_ptr, length, ret_len_ptr, &5_u32.to_le_bytes())
+        }
         _ => STATUS_INVALID_INFO_CLASS,
     }
 }
@@ -4057,6 +7083,69 @@ fn nt_set_information_thread(
             Err(e) => affinity_error_to_ntstatus(e),
         };
     }
+    match info_class {
+        4 /* ThreadAffinityMask of another thread */ => STATUS_NOT_SUPPORTED,
+        10 /* ThreadZeroTlsCell */ => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let Ok(index) = usermem::read_current_user_struct::<u32>(info_ptr) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            zero_tls_cell(index)
+        }
+        // Advisory classes (priority, ideal processor, debugger hiding, name):
+        // validated and accepted without scheduler state to update.
+        2 /* Priority */ | 3 /* BasePriority */ | 13 /* IdealProcessor */ | 14 /* PriorityBoost */
+        | 22 /* IoPriority */ | 24 /* PagePriority */ | 38 /* NameInformation */ => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if info_ptr == 0 || usermem::read_current_user_struct::<u8>(info_ptr).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        17 /* HideFromDebugger */ => STATUS_SUCCESS,
+        _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+/// `ThreadZeroTlsCell`: clears TLS slot `index` in every thread of the process,
+/// so a later `TlsAlloc` that reuses the index never observes a stale value.
+fn zero_tls_cell(index: u32) -> u64 {
+    // TEB.TlsSlots[64] and TEB.TlsExpansionSlots (x64).
+    const TEB_TLS_SLOTS: u64 = 0x1480;
+    const TEB_TLS_EXPANSION_SLOTS: u64 = 0x1780;
+    let mut tebs: Vec<u64> = multitask::with_current_user_process_state_mut(|_, _, st| {
+        st.win32_objects().threads.iter().map(|t| t.teb_address).collect()
+    })
+    .unwrap_or_default();
+    if let Some(own) = multitask::with_current_user_process_state_mut(|_, _, st| {
+        st.windows_runtime().map(|r| r.teb_address)
+    })
+    .flatten()
+    {
+        if !tebs.contains(&own) {
+            tebs.push(own);
+        }
+    }
+    for teb in tebs.into_iter().filter(|teb| *teb != 0) {
+        let slot = if index < 64 {
+            teb + TEB_TLS_SLOTS + u64::from(index) * 8
+        } else {
+            let Ok(expansion) = read_user_u64(teb + TEB_TLS_EXPANSION_SLOTS) else {
+                continue;
+            };
+            if expansion == 0 {
+                continue;
+            }
+            expansion + u64::from(index - 64) * 8
+        };
+        if usermem::write_current_user_bytes(slot, &0_u64.to_le_bytes()).is_err() {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
     STATUS_SUCCESS
 }
 
@@ -4070,21 +7159,30 @@ fn nt_terminate_process(proc_handle: u64, exit_status: u64) -> u64 {
         let cur_pid = multitask::current_user_process_id().unwrap_or(0);
         if pid == cur_pid {
             let tid = multitask::current_user_thread_id().unwrap_or(0);
+            job::record_process_exit_status(pid, exit_status as u32);
             sync::notify_task_exited(pid, tid, true);
             let code = ((exit_status as u32) & 0xff) << 8;
             super::super::linux::record_linux_process_termination(pid, code as i32);
             multitask::exit_current_user_process()
         }
+        job::terminate_foreign_process(pid, exit_status);
+        return STATUS_SUCCESS;
     }
     STATUS_INVALID_HANDLE
 }
 
-fn nt_terminate_thread(thread_handle: u64, _exit_status: u64) -> u64 {
+fn nt_terminate_thread(thread_handle: u64, exit_status: u64) -> u64 {
+    let record_exit_code = |tid: u64| {
+        let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+            st.win32_objects_mut().thread_exit_codes.insert(tid, exit_status as u32);
+        });
+    };
     if thread_handle == 0 {
         if let (Some(pid), Some(tid)) = (
             multitask::current_user_process_id(),
             multitask::current_user_thread_id(),
         ) {
+            record_exit_code(tid);
             sync::notify_task_exited(pid, tid, false);
         }
         multitask::exit_current_user_task();
@@ -4092,6 +7190,7 @@ fn nt_terminate_thread(thread_handle: u64, _exit_status: u64) -> u64 {
     if let Some(tid) = process_thread::resolve_thread_id(thread_handle) {
         let cur_tid = multitask::current_user_thread_id().unwrap_or(0);
         if tid == cur_tid {
+            record_exit_code(tid);
             if let Some(pid) = multitask::current_user_process_id() {
                 sync::notify_task_exited(pid, tid, false);
             }
@@ -4101,7 +7200,83 @@ fn nt_terminate_thread(thread_handle: u64, _exit_status: u64) -> u64 {
     STATUS_INVALID_HANDLE
 }
 
-fn nt_delay_execution(_alertable: u64, interval_ptr: u64) -> u64 {
+/// The coarsest and finest timer resolution (100 ns units) a process can ask
+/// for, and the default: Windows' 15.625 ms tick down to 0.5 ms.
+const TIMER_RESOLUTION_COARSEST: u32 = 156_250;
+const TIMER_RESOLUTION_FINEST: u32 = 5_000;
+
+/// `NtQueryTimerResolution(Min, Max, Current)` and
+/// `NtSetTimerResolution(Desired, Set, Actual)`. Sleeps and timers here are
+/// armed against the monotonic clock rather than a periodic tick, so a request
+/// only needs to be remembered and reported back.
+fn nt_timer_resolution(frame: &SyscallFrame, set: bool) -> u64 {
+    let current = multitask::with_current_user_process_state_mut(|_, _, st| {
+        st.win32_objects().timer_resolution_request
+    })
+    .unwrap_or(0);
+    if set {
+        let (desired, set_request, actual_ptr) = (frame.r10 as u32, (frame.rdx as u8) != 0, frame.r8);
+        if actual_ptr == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let request = if set_request {
+            desired.clamp(TIMER_RESOLUTION_FINEST, TIMER_RESOLUTION_COARSEST)
+        } else {
+            0
+        };
+        multitask::with_current_user_process_state_mut(|_, _, st| {
+            st.win32_objects_mut().timer_resolution_request = request;
+        });
+        let actual = if request == 0 { TIMER_RESOLUTION_COARSEST } else { request };
+        return write_user_u32_checked(actual_ptr, actual);
+    }
+    let (min_ptr, max_ptr, current_ptr) = (frame.r10, frame.rdx, frame.r8);
+    if min_ptr == 0 || max_ptr == 0 || current_ptr == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let actual = if current == 0 { TIMER_RESOLUTION_COARSEST } else { current };
+    for (ptr, value) in [
+        (min_ptr, TIMER_RESOLUTION_COARSEST),
+        (max_ptr, TIMER_RESOLUTION_FINEST),
+        (current_ptr, actual),
+    ] {
+        let status = write_user_u32_checked(ptr, value);
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtCancelIoFile` / `NtCancelIoFileEx`. Every I/O the executive runs completes
+/// before its syscall returns or blocks the calling thread, so there is never a
+/// pending request to cancel: the classic form succeeds (Windows reports success
+/// when nothing was pending) and the `Ex` form reports `STATUS_NOT_FOUND`.
+/// A blocking read or recv of another thread is not interrupted.
+fn nt_cancel_io_file(frame: &SyscallFrame, ex: bool) -> u64 {
+    let handle = frame.r10;
+    let io_status_ptr = if ex { frame.r8 } else { frame.rdx };
+    let valid = map_win32_file_handle(handle).is_some()
+        || net_socket::is_afd_handle(handle)
+        || net_socket::is_nsi_handle(handle);
+    if !valid {
+        return STATUS_INVALID_HANDLE;
+    }
+    let io_filter = if ex { frame.rdx } else { 0 };
+    let cancelled = dir_notify::cancel_for_handle(current_win32_pid(), handle, io_filter);
+    let status = if cancelled > 0 || !ex {
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_FOUND
+    };
+    write_io_status(io_status_ptr, status, 0);
+    status
+}
+
+fn nt_delay_execution(alertable: u64, interval_ptr: u64) -> u64 {
+    if (alertable as u8) != 0 {
+        return sync::nt_delay_alertable(interval_ptr);
+    }
     let Ok(interval) = usermem::read_current_user_struct::<i64>(interval_ptr) else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -4135,12 +7310,15 @@ fn nt_query_performance_counter(counter_ptr: u64, freq_ptr: u64) -> u64 {
     if counter_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let ts = process_time::monotonic_timespec();
-    let ticks_10mhz = ts
-        .tv_sec
-        .saturating_mul(10_000_000)
-        .saturating_add(ts.tv_nsec / 100);
-    if write_user_i64(counter_ptr, ticks_10mhz) != STATUS_SUCCESS {
+    // The TSC clocksource computes the counter exactly as the user-mode
+    // shared-data fast path does, so mixing both never steps backwards.
+    let ticks_10mhz = kernel_hal::api::arch::clock::qpc_ticks().unwrap_or_else(|| {
+        let ts = process_time::monotonic_timespec();
+        ts.tv_sec
+            .saturating_mul(10_000_000)
+            .saturating_add(ts.tv_nsec / 100) as u64
+    });
+    if write_user_i64(counter_ptr, ticks_10mhz as i64) != STATUS_SUCCESS {
         return STATUS_INVALID_PARAMETER;
     }
     if freq_ptr != 0 && write_user_i64(freq_ptr, 10_000_000) != STATUS_SUCCESS {
@@ -4380,5 +7558,139 @@ mod tests {
         assert!(nt_desired_access_wants_write(0x0001_0000)); // DELETE
         assert!(!nt_desired_access_wants_write(0x8000_0000)); // GENERIC_READ
         assert!(!nt_desired_access_wants_write(0x0000_0001)); // FILE_READ_DATA
+    }
+
+    #[test]
+    fn translate_dos_path_routes_writable_c_paths_to_the_published_root_and_keeps_system32_ro() {
+        let shipped = platform_profile::parse_text(include_str!(
+            "../../../../../../assets/ui/bundle/ui.conf"
+        ))
+        .expect("shipped ui.conf parses")
+        .to_windows()
+        .expect("shipped platform is representable");
+        // Identical republication is accepted, so tests may share the slot.
+        platform::publish(shipped).expect("shipped platform publishes");
+        let root = shipped.drive_c();
+        let user = shipped.user().to_ascii_lowercase();
+        assert_eq!(
+            translate_dos_path("c:/windows/system32/kernel32.dll"),
+            (format!("{SYSTEM_IMAGE_ROOT}/System32/kernel32.dll"), None)
+        );
+        assert_eq!(
+            translate_dos_path(&format!("c:/users/{user}/AppData/Local/Kakao/KakaoTalk/pref.ini")),
+            (format!("{root}/users/{user}/appdata/local/kakao/kakaotalk/pref.ini"), None)
+        );
+        assert_eq!(
+            translate_dos_path("C:/ProgramData/Kakao"),
+            (format!("{root}/programdata/kakao"), None)
+        );
+        assert_eq!(
+            translate_dos_path("C:/windows/temp/test.tmp"),
+            (format!("{root}/windows/temp/test.tmp"), None)
+        );
+        assert_eq!(
+            translate_dos_path("C:/windows/win.ini"),
+            (format!("{root}/windows/win.ini"), Some(format!("{SYSTEM_IMAGE_ROOT}/win.ini")))
+        );
+        assert_eq!(translate_dos_path("C:"), (String::from(root), None));
+        assert_eq!(
+            resolve_rename_target_posix(
+                &format!("{root}/users/{user}/appdata/local/pref.tmp"),
+                0,
+                "Pref.ini"
+            ),
+            format!("{root}/users/{user}/appdata/local/pref.ini")
+        );
+        assert!(platform::is_drive_c_path(root));
+        assert!(platform::is_drive_c_path(&format!("{root}/x")));
+        assert!(!platform::is_drive_c_path(&format!("{root}x")));
+    }
+
+    #[test]
+    fn build_rsmb_firmware_table_is_well_formed() {
+        let rsmb = build_rsmb_firmware_table();
+        assert!(rsmb.len() > 8);
+        let declared_len = u32::from_le_bytes(rsmb[4..8].try_into().unwrap()) as usize;
+        assert_eq!(declared_len + 8, rsmb.len());
+        assert_eq!(rsmb[8], 0); // Type 0 BIOS
+        assert_eq!(rsmb[9], 0x18);
+        assert_eq!(&rsmb[rsmb.len() - 6..], &[127, 4, 0x7f, 0x00, 0, 0]);
+    }
+
+    #[test]
+    fn file_range_locks_track_shared_exclusive_and_cleanup() {
+        const PID1: u64 = 900_001;
+        const PID2: u64 = 900_002;
+        assert_eq!(acquire_file_range_lock("/tmp/lock.db", PID1, 3, 0, 10, false), Ok(()));
+        assert_eq!(acquire_file_range_lock("/tmp/lock.db", PID2, 4, 0, 10, false), Ok(()));
+        assert_eq!(
+            acquire_file_range_lock("/tmp/lock.db", PID2, 5, 5, 4, true),
+            Err(0xC000_0055)
+        );
+        assert_eq!(release_file_range_lock(PID2, 4, 0, 10), Ok(()));
+        assert_eq!(
+            acquire_file_range_lock("/tmp/lock.db", PID1, 3, 0, 10, true),
+            Ok(())
+        );
+        assert_eq!(
+            acquire_file_range_lock("/tmp/lock.db", PID2, 5, 0, 10, false),
+            Err(0xC000_0055)
+        );
+        forget_delete_on_close_process(PID1);
+        assert_eq!(acquire_file_range_lock("/tmp/lock.db", PID2, 5, 0, 10, true), Ok(()));
+        forget_delete_on_close_process(PID2);
+    }
+
+    #[test]
+    fn file_all_information_places_each_part_at_its_offset() {
+        let bytes = encode_file_all_information(&FileAllInfo {
+            times: [1, 2, 3, 4],
+            attributes: 0x10,
+            allocation_size: 8192,
+            end_of_file: 5000,
+            links: 3,
+            directory: true,
+            index_number: 77,
+            position: 9,
+        });
+        let at = |offset: usize| i64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        assert_eq!((at(0), at(8), at(16), at(24)), (1, 2, 3, 4));
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0x10);
+        assert_eq!((at(40), at(48)), (8192, 5000));
+        assert_eq!(u32::from_le_bytes(bytes[56..60].try_into().unwrap()), 3);
+        assert_eq!(bytes[61], 1, "Directory");
+        assert_eq!((at(64), at(80)), (77, 9));
+        assert_eq!(u32::from_le_bytes(bytes[96..100].try_into().unwrap()), 0, "empty name");
+    }
+
+    #[test]
+    fn volume_information_encoders_follow_the_windows_layouts() {
+        let statfs = rustos_user_abi::syscall::VfsStatFsWire {
+            f_bsize: 4096,
+            f_blocks: 1000,
+            f_bfree: 400,
+            f_bavail: 300,
+            f_fsid: [0x1234, 0x10000],
+            ..Default::default()
+        };
+        let full = encode_file_fs_full_size_info(&statfs);
+        assert_eq!(u64::from_le_bytes(full[0..8].try_into().unwrap()), 1000);
+        assert_eq!(u64::from_le_bytes(full[8..16].try_into().unwrap()), 300, "caller-available");
+        assert_eq!(u64::from_le_bytes(full[16..24].try_into().unwrap()), 400, "actually available");
+        assert_eq!(u32::from_le_bytes(full[24..28].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(full[28..32].try_into().unwrap()), 512);
+        let volume = encode_file_fs_volume_info(&statfs);
+        assert_eq!(u32::from_le_bytes(volume[8..12].try_into().unwrap()), 0x11234);
+        assert_eq!(u32::from_le_bytes(volume[12..16].try_into().unwrap()), 0, "no label");
+    }
+
+    #[test]
+    fn image_name_results_point_into_their_own_buffer() {
+        let text: Vec<u16> = "C:\\a.exe".encode_utf16().collect();
+        let bytes = unicode_string_result(0x5000, &text);
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]) as usize, text.len() * 2);
+        assert_eq!(u16::from_le_bytes([bytes[2], bytes[3]]) as usize, text.len() * 2 + 2);
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0x5010);
+        assert_eq!(bytes.len(), 16 + text.len() * 2 + 2);
     }
 }

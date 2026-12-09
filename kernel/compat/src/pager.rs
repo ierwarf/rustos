@@ -217,6 +217,99 @@ fn page_flags(rights: u32) -> PageTableFlags {
 /// publication permit below prevents an unmap/protect writer from changing the
 /// prepared leaf until its one atomic install has completed, so a stale `prot`
 /// can never reach a PTE.
+/// Outcome of resolving a `PAGE_GUARD` page fault.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardFaultOutcome {
+    /// The one-shot guard was triggered and cleared; caller should deliver `STATUS_GUARD_PAGE_VIOLATION`.
+    GuardTriggered,
+    /// Contended with a writer or concurrent installer; restart the instruction.
+    Retry,
+    /// The page is not a valid guarded page.
+    NotGuard,
+}
+
+/// Resolves a `PRESENT` `GUARD_USER_LEAF` fault under `IF=0`.
+pub fn serve_present_guard_page_fault(
+    request: PagerFaultRequestWire,
+    _region: PagerVmRegionWire,
+) -> GuardFaultOutcome {
+    let (permit, region) = match ps_api::current_pager_fault_install_permit(request) {
+        Ok(held) => held,
+        Err(ps_api::PagerVmaError::Unstable) => return GuardFaultOutcome::Retry,
+        Err(_) => return GuardFaultOutcome::NotGuard,
+    };
+    let res = mm_api::paging::try_clear_current_guard_leaf_at(
+        VirtAddr::new(request.virtual_address),
+        page_flags(region.prot),
+        anonymous_fault_exec_policy(region),
+    );
+    drop(permit);
+    match res {
+        Ok(Some(true)) => {
+            let _ = ps_api::consume_current_guard_page(request.virtual_address);
+            GuardFaultOutcome::GuardTriggered
+        }
+        Ok(None) => GuardFaultOutcome::Retry,
+        Ok(Some(false)) | Err(_) => GuardFaultOutcome::NotGuard,
+    }
+}
+
+/// Resolves a `!PRESENT` lazy `PAGE_GUARD` fault under `IF=0`, mapping only the
+/// single 4 KiB page (without huge pages or fault-around) and consuming its guard bit.
+pub fn serve_lazy_guard_page_fault(
+    request: PagerFaultRequestWire,
+    _region: PagerVmRegionWire,
+) -> GuardFaultOutcome {
+    let (permit, region) = match ps_api::current_pager_fault_install_permit(request) {
+        Ok(held) => held,
+        Err(ps_api::PagerVmaError::Unstable) => return GuardFaultOutcome::Retry,
+        Err(_) => return GuardFaultOutcome::NotGuard,
+    };
+    match ps_api::current_has_guard_page(request.virtual_address) {
+        None => return GuardFaultOutcome::Retry,
+        Some(false) => return GuardFaultOutcome::NotGuard,
+        Some(true) => {}
+    }
+    if ensure_fault_tables(request, false).is_err() {
+        return GuardFaultOutcome::Retry;
+    }
+    let Some(frame) = mm_api::frame_capability::take_pager_fault_frame()
+        .or_else(mm_api::frame_capability::allocate_zeroed_frame)
+    else {
+        drop(permit);
+        return match frame_shortage_outcome() {
+            AnonymousFaultOutcome::Retry => GuardFaultOutcome::Retry,
+            _ => GuardFaultOutcome::NotGuard,
+        };
+    };
+    frame_supply_recovered();
+    let installed = mm_api::paging::map_current_prepared_pager_fault_frame_at(
+        VirtAddr::new(request.virtual_address),
+        frame.as_u64(),
+        page_flags(region.prot),
+        anonymous_fault_exec_policy(region),
+    );
+    drop(permit);
+    match installed {
+        Ok(true) => {
+            let _ = ps_api::consume_current_guard_page(request.virtual_address);
+            GuardFaultOutcome::GuardTriggered
+        }
+        Ok(false) => {
+            if !mm_api::frame_capability::return_pager_fault_frame(frame) {
+                mm_api::phys::free_frame(frame);
+            }
+            GuardFaultOutcome::Retry
+        }
+        Err(_) => {
+            if !mm_api::frame_capability::return_pager_fault_frame(frame) {
+                mm_api::phys::free_frame(frame);
+            }
+            GuardFaultOutcome::NotGuard
+        }
+    }
+}
+
 pub fn serve_anonymous_first_touch(
     request: PagerFaultRequestWire,
     prot: u32,
@@ -261,6 +354,11 @@ pub fn populate_current_anonymous_page(page: u64, write: bool) -> PopulateOutcom
     let page = page & !(PAGER_PAGE_BYTES - 1);
     let access = if write { VM_ACCESS_WRITE } else { VM_ACCESS_READ };
     x86_64::instructions::interrupts::without_interrupts(|| {
+        match ps_api::current_has_guard_page(page) {
+            Some(true) => return PopulateOutcome::NotPopulatable,
+            None => return PopulateOutcome::Retry,
+            Some(false) => {}
+        }
         let vma = match ps_api::current_pager_vma_snapshot(page, access) {
             Ok(vma) => vma,
             Err(ps_api::PagerVmaError::Unstable) => return PopulateOutcome::Retry,
@@ -457,7 +555,11 @@ fn serve_anonymous_first_touch_enabled(
         request.access,
         request.fault_flags,
         policy.huge_page_enabled,
-    ) {
+    )
+    .filter(|&start| {
+        !ps_api::current_process_has_write_watch()
+            && ps_api::current_range_has_guard_page(start, start + 2 * 1024 * 1024) == Some(false)
+    }) {
         // Only prepare the PD: installing a PT here would consume the empty
         // directory entry that the huge leaf must claim. The mapper reserves
         // an unpublished PT for future split before exposing any huge leaf.
@@ -502,6 +604,12 @@ fn serve_anonymous_first_touch_enabled(
 
     let run_pages = policy.fault_run_pages;
     let folio = anon_folio_start(region, request.virtual_address, request.access, run_pages)
+    .filter(|&start| {
+        ps_api::current_range_has_guard_page(
+            start,
+            start + mm_api::paging::ANON_FOLIO_BYTES as u64,
+        ) == Some(false)
+    })
     .and_then(|start| {
         mm_api::paging::try_map_current_prepared_anon_folio(
             VirtAddr::new(start),
@@ -858,6 +966,9 @@ fn populate_run_under_permit(
         request.virtual_address,
         &frames[..supplied],
         |address, frame| {
+            if ps_api::current_has_guard_page(address) != Some(false) {
+                return Err(());
+            }
             mm_api::paging::map_current_prepared_pager_fault_frame_at(
                 VirtAddr::new(address), frame.as_u64(), flags, exec_policy,
             ).map_err(|_| ())

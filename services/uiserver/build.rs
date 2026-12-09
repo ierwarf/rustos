@@ -66,7 +66,7 @@ fn build_bundled_atlases(bundle: &Path) -> Result<(), Box<dyn Error>> {
         for glyph in atlas.glyphs.iter() {
             writeln!(generated, "crate::glyph_atlas::GlyphMetrics {{ width: {}, height: {}, advance: {}, atlas_offset: {} }},", glyph.width, glyph.height, glyph.advance, glyph.atlas_offset)?;
         }
-        writeln!(generated, "] ), alpha: std::borrow::Cow::Borrowed(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{alpha_name}\"))), line_height: {}, cell_width: {}, monospace: {} }});", atlas.line_height, atlas.cell_width, atlas.monospace)?;
+        writeln!(generated, "] ), alpha: std::borrow::Cow::Borrowed(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{alpha_name}\"))), line_height: {}, cell_width: {}, monospace: {}, fallback: None }});", atlas.line_height, atlas.cell_width, atlas.monospace)?;
     }
     writeln!(
         generated,

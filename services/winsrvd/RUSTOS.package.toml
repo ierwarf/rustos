@@ -1,0 +1,19 @@
+id = "winsrvd"
+kind = "service"
+execution_domain = "user"
+startup = "desktop"
+
+[build]
+builder = "cargo-kernel-binary"
+package = "winsrvd"
+
+[install]
+path = "services/winsrvd/winsrvd.elf"
+
+[[desktop.entries]]
+display_name = "Window Server"
+weight_micros = 500
+logical_admin = false
+console_hosted = false
+request_processes = 1
+request_threads = 2

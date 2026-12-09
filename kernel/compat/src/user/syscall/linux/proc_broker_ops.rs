@@ -604,6 +604,7 @@ pub(super) fn syscall_linux_rustos_proc_set_windows_runtime_broker(args_ptr: u64
                     strerror_eio_ptr: args.strerror_eio_ptr,
                     strerror_erange_ptr: args.strerror_erange_ptr,
                     strerror_unknown_ptr: args.strerror_unknown_ptr,
+                    ki_user_exception_dispatcher: 0,
                 },
             });
             Ok(())
@@ -735,7 +736,15 @@ pub(super) fn syscall_linux_rustos_proc_commit_broker(args_ptr: u64) -> u64 {
             args.prepare_handle,
             state.mappings.len() as u64,
         );
-        let address_space = address_space_from_mappings(&state.mappings, Some(job))?;
+        let mut address_space = address_space_from_mappings(&state.mappings, Some(job))?;
+        if let Some(kuser) = state
+            .windows_runtime
+            .as_ref()
+            .map(|loader| loader.runtime.kuser_shared_data_address)
+            .filter(|address| *address != 0)
+        {
+            map_windows_kuser(&mut address_space, kuser)?;
+        }
         nucleus_core::debug::record_milestone(
             nucleus_core::debug::LogCategory::Compat,
             "proc-commit-address-space-done",
@@ -766,7 +775,14 @@ pub(super) fn syscall_linux_rustos_proc_commit_broker(args_ptr: u64) -> u64 {
                 launch,
             )?,
             PROC_BROKER_FORMAT_PE64 => {
-                let metadata = state.windows_runtime.ok_or(LINUX_EINVAL)?;
+                let mut metadata = state.windows_runtime.ok_or(LINUX_EINVAL)?;
+                metadata.runtime.ki_user_exception_dispatcher =
+                    crate::user::syscall::windows::find_ntdll_export_in_address_space(
+                        &metadata.runtime,
+                        &address_space,
+                        "KiUserExceptionDispatcher",
+                    )
+                    .unwrap_or(0);
                 crate::user::process::prepare_windows_process_with_address_space(
                     metadata,
                     address_space,
@@ -1406,6 +1422,7 @@ pub(super) fn syscall_linux_rustos_proc_signal_queue_broker(args_ptr: u64) -> u6
                     if args.signal == 0 {
                         return Ok(());
                     }
+                    // abi(policy): a Windows process has no signal delivery; SIGKILL from another process terminates it
                     if target_abi == multitask::UserAbi::Windows
                         && args.sender_pid != args.target_pid
                         && args.signal == linux_abi::SIGKILL as u32
@@ -1852,6 +1869,35 @@ fn address_space_from_mappings(
         "proc-image-bytes", shared_bytes, copied_bytes,
     );
     Ok(address_space)
+}
+
+/// Maps the kernel's live `KUSER_SHARED_DATA` page read-only at `address`,
+/// which the loader published in `PEB.SharedData`. The frame is kernel-owned and
+/// outlives every mapping, so the backing hold carries no resource.
+fn map_windows_kuser(
+    address_space: &mut crate::memory::paging::ProcessAddressSpace,
+    address: u64,
+) -> Result<(), i64> {
+    const FILE_EPOCH_BIAS_100NS: u64 = 116_444_736_000_000_000;
+    let wall = super::service_ops::process_time::realtime_timespec();
+    let wall_100ns = FILE_EPOCH_BIAS_100NS
+        .saturating_add((wall.tv_sec.max(0) as u64).saturating_mul(10_000_000))
+        .saturating_add((wall.tv_nsec.max(0) as u64) / 100);
+    let frame = kernel_ps::user::windows_kuser::ensure(wall_100ns).ok_or(LINUX_ENOMEM)?;
+    let backing = crate::memory::paging::ImmutableBacking::new(
+        1,
+        1,
+        alloc::sync::Arc::new(kernel_ps::user::windows_kuser::PageHold),
+    );
+    address_space
+        .map_immutable_user_pages_at(
+            VirtAddr::new(address),
+            &[frame],
+            PageTableFlags::NO_EXECUTE,
+            backing,
+        )
+        .map(|_| ())
+        .map_err(address_space_error_to_linux_errno)
 }
 
 fn immutable_file_prefix(file_offset: u64, file_len: u64, flags: u64, backing_len: u64) -> Result<u64, i64> {

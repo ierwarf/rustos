@@ -232,6 +232,34 @@ impl Clone for HandleTable {
 }
 
 impl HandleTable {
+    /// Clones a Ring0-backed `Pipe` or `Console` descriptor for child stdio inheritance
+    /// during `NtCreateUserProcess`, acquiring its descriptor reference cleanly.
+    pub fn clone_transferable_stdio_entry(&self, fd: u64) -> Option<HandleEntry> {
+        let entry = self.get_entry(fd)?;
+        if !matches!(
+            entry.handle(),
+            KernelHandle::Pipe(_) | KernelHandle::Console(_)
+        ) {
+            return None;
+        }
+        acquire_entry_descriptor_reference(entry).then(|| entry.clone())
+    }
+
+    /// Replaces standard descriptor `slot` (`0..3`) with `entry`, returning any
+    /// previously installed entry for external reference drop.
+    pub fn replace_standard_entry(&mut self, slot: usize, entry: HandleEntry) -> Option<HandleEntry> {
+        if slot >= FIRST_DYNAMIC_FD as usize {
+            return None;
+        }
+        let prev = self.standard[slot].replace(entry);
+        if prev.is_none() {
+            self.occupied_count += 1;
+        }
+        prev
+    }
+}
+
+impl HandleTable {
     pub fn new() -> Self {
         Self {
             standard: [

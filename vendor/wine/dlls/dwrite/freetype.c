@@ -18,23 +18,24 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
+#define HAVE_FT2BUILD_H 1
+#define SONAME_LIBFREETYPE "static"
+#ifndef FT_CONFIG_MODULES_H
+#define FT_CONFIG_MODULES_H <ftmodule.h>
 #endif
+#ifndef FT_CONFIG_STANDARD_LIBRARY_H
+#define FT_CONFIG_STANDARD_LIBRARY_H <ftstdlib.h>
+#endif
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
 
-#include "config.h"
-
-#include <sys/types.h>
-#include <dlfcn.h>
-
-#ifdef HAVE_FT2BUILD_H
 #include <ft2build.h>
 #include FT_GLYPH_H
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SIZES_H
-#endif /* HAVE_FT2BUILD_H */
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -56,7 +57,11 @@ typedef struct
     FT_Int patch;
 } FT_Version_t;
 
+#ifdef __RUSTOS__
+#define MAKE_FUNCPTR(f) static typeof(f) * const p##f = f
+#else
 #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
+#endif
 MAKE_FUNCPTR(FT_Activate_Size);
 MAKE_FUNCPTR(FT_Done_Face);
 MAKE_FUNCPTR(FT_Done_FreeType);
@@ -115,6 +120,16 @@ static NTSTATUS process_attach(void *args)
 {
     FT_Version_t FT_Version;
 
+#ifdef __RUSTOS__
+    if (FT_Init_FreeType(&library) != 0)
+    {
+        ERR("Can't init FreeType library\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+    FT_Library_Version(library, &FT_Version.major, &FT_Version.minor, &FT_Version.patch);
+    TRACE("FreeType version is %d.%d.%d\n", FT_Version.major, FT_Version.minor, FT_Version.patch);
+    return STATUS_SUCCESS;
+#else
     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if (!ft_handle)
     {
@@ -170,6 +185,7 @@ sym_not_found:
     dlclose(ft_handle);
     ft_handle = NULL;
     return STATUS_UNSUCCESSFUL;
+#endif
 }
 
 static NTSTATUS process_detach(void *args)
@@ -795,7 +811,11 @@ static NTSTATUS get_design_glyph_metrics(void *args)
 
 #endif /* SONAME_LIBFREETYPE */
 
+#ifdef __RUSTOS__
+const rustos_unixlib_entry_t __wine_unix_call_funcs[] =
+#else
 const unixlib_entry_t __wine_unix_call_funcs[] =
+#endif
 {
     process_attach,
     process_detach,
@@ -811,7 +831,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
 
-#ifdef _WIN64
+#if defined(_WIN64) && !defined(__RUSTOS__)
 
 typedef ULONG PTR32;
 

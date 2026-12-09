@@ -851,6 +851,11 @@ impl RunOwnerWord {
         matches!(outcome, InPlace::Applied | InPlace::Unchanged)
     }
 
+    pub(super) fn set_wait_reason(&self, reason_kind: u8) {
+        assert!(reason_kind < (1 << OWNER_WAIT_REASON_BITS) as u8);
+        self.edit_in_place(|observed| Some(observed.with_wait(observed.wait_armed, reason_kind)));
+    }
+
     /// Withdraws an arm and its reason kind in one CAS.
     pub(in crate::multitask::scheduler) fn clear_wait_arm(&self) {
         self.edit_in_place(|observed| {
@@ -1114,8 +1119,7 @@ pub(super) fn set_wait_armed(slot: usize, armed: bool) {
 }
 
 pub(super) fn set_wait_reason(slot: usize, reason_kind: u8) {
-    assert!(reason_kind < (1 << OWNER_WAIT_REASON_BITS) as u8);
-    word(slot).edit_in_place(|observed| Some(observed.with_wait(observed.wait_armed, reason_kind)));
+    word(slot).set_wait_reason(reason_kind);
 }
 
 pub(in crate::multitask::scheduler) fn commit_wait(slot: usize) -> WaitCommitOutcome {

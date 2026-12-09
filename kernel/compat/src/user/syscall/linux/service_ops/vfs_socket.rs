@@ -26,6 +26,7 @@ use rustos_user_abi::syscall::{
     VFS_IPC_OP_CHOWN, VFS_IPC_OP_FSYNC, VFS_IPC_OP_INOTIFY_ADD_WATCH, VFS_IPC_OP_INOTIFY_INIT,
     VFS_IPC_OP_INOTIFY_RM_WATCH, VFS_IPC_OP_LINKAT, VFS_IPC_OP_MKNOD, VFS_IPC_OP_PWRITE64,
     VFS_IPC_OP_RENAMEAT2, VFS_IPC_OP_SET_ATTRS, VFS_IPC_OP_SYMLINKAT,
+    VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL,
     VFS_LARGE_WRITE_GRANULE_BYTES, VFS_LARGE_WRITE_MAX_BYTES, VFS_LARGE_WRITE_MIN_BYTES,
     VFS_LINKAT_FLAG_SOURCE_DESCRIPTION,
 };
@@ -641,13 +642,6 @@ impl RemoteVfsRefGuard {
     pub(super) fn acquire(fd: u64, remote_id: u64) -> LinuxResult<Self> {
         let slot = pin_current_remote_vfs_ref(fd, remote_id)?;
         Ok(Self { remote_id, slot: Some(slot) })
-    }
-
-    /// Resolves `fd` to a `RemoteVfsHandle` and pins its open description.
-    pub(super) fn acquire_fd(fd: u64) -> LinuxResult<(multitask::RemoteVfsHandle, Self)> {
-        let remote = current_remote_vfs_handle(fd).ok_or(LINUX_EBADF)?;
-        let guard = Self::acquire(fd, remote.remote_id())?;
-        Ok((remote, guard))
     }
 
     /// Adopts a freshly registered open-description reference; drops it unless
@@ -1294,8 +1288,66 @@ pub fn kernel_vfs_pread_bytes(fd: u64, offset: u64, dest: &mut [u8]) -> Result<u
         let pos = usize::try_from(offset).map_err(|_| LINUX_EINVAL)?;
         return Ok(memfd.read_at(pos, dest));
     }
-    let (remote, _pin) = RemoteVfsRefGuard::acquire_fd(fd)?;
-    kernel_vfs_pread_bytes_pinned(fd, remote.remote_id(), offset, dest)
+    if let Some((kv, rights)) = multitask::with_current_user_process_state(|_, _, ps| {
+        let entry = ps.handles().get_entry(fd)?;
+        match entry.handle() {
+            multitask::KernelHandle::KernelVfs(kv) => Some((kv.clone(), entry.rights())),
+            _ => None,
+        }
+    })
+    .flatten()
+    {
+        if !rights.allows_read() {
+            return Err(LINUX_EBADF);
+        }
+        let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+            .ok_or(LINUX_EBADF)?;
+        return desc.pread(offset, dest);
+    }
+    let (remote, rights) = current_remote_vfs_handle_with_rights(fd).ok_or(LINUX_EBADF)?;
+    if !rights.allows_read() {
+        return Err(LINUX_EBADF);
+    }
+    let remote_id = remote.remote_id();
+    let _pin = RemoteVfsRefGuard::acquire(fd, remote_id)?;
+    if remote.kind() != multitask::RemoteVfsHandleKind::File {
+        return kernel_vfs_pread_bytes_pinned(fd, remote_id, offset, dest);
+    }
+
+    // A PE image/section read is positioned and does not move the file's
+    // cursor. Use the same checked bulk/inline transport as regular reads,
+    // copying into kernel staging instead of a user pointer.
+    let cached = crate::vfs_clean_cache::try_read_range(
+        remote_id,
+        offset,
+        dest.len(),
+        block_broker_ops::read_proof::verify_live_clean_cache,
+        |at, bytes| {
+            dest[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        },
+    )?;
+    let copied = match cached {
+        crate::vfs_clean_cache::CacheReadOutcome::Miss => 0,
+        crate::vfs_clean_cache::CacheReadOutcome::Hit { copied, eof } => {
+            if eof || copied == dest.len() {
+                return Ok(copied);
+            }
+            copied
+        }
+    };
+    let Some(tail_offset) = offset.checked_add(copied as u64) else {
+        return Ok(copied);
+    };
+    let tail = &mut dest[copied..];
+    let mut transport = VfsRemoteFileReadTransport { fd, remote_id, sequential: false };
+    match read_remote_vfs_file_loop_inner(
+        None, tail_offset, 0, tail.len(), &mut transport, RegularReadOutput::Kernel(tail),
+    ) {
+        Ok(bytes) => Ok(copied + bytes as usize),
+        Err(_) if copied != 0 => Ok(copied),
+        Err(errno) => Err(errno),
+    }
 }
 
 fn read_vfs_inline_chunks(
@@ -2129,12 +2181,72 @@ fn read_remote_vfs_with_pin(
 
 const VFS_BULK_READ_COPY_CHUNK: usize = 64 * 1024;
 
+enum RegularReadChunk<'a> {
+    Bytes(&'a [u8]),
+    Memfd { file: &'a multitask::MemfdHandle, offset: usize, len: usize },
+}
+
+impl RegularReadChunk<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Memfd { len, .. } => *len,
+        }
+    }
+}
+
+enum RegularReadOutput<'a> {
+    User {
+        copy: &'a mut dyn FnMut(u64, &[u8]) -> LinuxResult<()>,
+        bounce: Vec<u8>,
+    },
+    Kernel(&'a mut [u8]),
+}
+
+impl<'a> RegularReadOutput<'a> {
+    fn user(copy: &'a mut dyn FnMut(u64, &[u8]) -> LinuxResult<()>) -> Self {
+        Self::User { copy, bounce: Vec::new() }
+    }
+
+    fn copy(&mut self, dest: u64, chunk: RegularReadChunk<'_>) -> LinuxResult<()> {
+        match self {
+            Self::User { copy, bounce } => match chunk {
+                RegularReadChunk::Bytes(bytes) => copy(dest, bytes),
+                RegularReadChunk::Memfd { file, offset, len } => {
+                    if bounce.len() < len {
+                        bounce.resize(len, 0);
+                    }
+                    let bytes = &mut bounce[..len];
+                    if !file.read_exact_at(offset, bytes) {
+                        return Err(LINUX_EIO);
+                    }
+                    copy(dest, bytes)
+                }
+            },
+            Self::Kernel(buf) => {
+                let start = usize::try_from(dest).map_err(|_| LINUX_EIO)?;
+                let end = start.checked_add(chunk.len()).ok_or(LINUX_EIO)?;
+                let dest = buf.get_mut(start..end).ok_or(LINUX_EIO)?;
+                match chunk {
+                    RegularReadChunk::Bytes(bytes) => dest.copy_from_slice(bytes),
+                    RegularReadChunk::Memfd { file, offset, .. } => {
+                        if !file.read_exact_at(offset, dest) {
+                            return Err(LINUX_EIO);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 trait RegularFileReadTransport {
     fn bulk_read(
         &mut self,
         offset: u64,
         want: usize,
-        deliver: &mut dyn FnMut(&[u8]) -> Result<(), i64>,
+        deliver: &mut dyn FnMut(RegularReadChunk<'_>) -> Result<(), i64>,
     ) -> Result<usize, i64>;
 
     fn pread64(
@@ -2154,6 +2266,7 @@ trait RegularFileReadTransport {
 struct VfsRemoteFileReadTransport {
     fd: u64,
     remote_id: u64,
+    sequential: bool,
 }
 
 impl RegularFileReadTransport for VfsRemoteFileReadTransport {
@@ -2164,7 +2277,7 @@ impl RegularFileReadTransport for VfsRemoteFileReadTransport {
         &mut self,
         offset: u64,
         want: usize,
-        deliver: &mut dyn FnMut(&[u8]) -> Result<(), i64>,
+        deliver: &mut dyn FnMut(RegularReadChunk<'_>) -> Result<(), i64>,
     ) -> Result<usize, i64> {
         let mut request = new_vfs_request(VFS_IPC_OP_BULK_READ);
         request.fd = self.fd;
@@ -2213,16 +2326,11 @@ impl RegularFileReadTransport for VfsRemoteFileReadTransport {
         };
         ipc_ops::drop_transfer_entries(entries);
 
-        let mut bounce = alloc::vec![0_u8; bytes_read.min(VFS_BULK_READ_COPY_CHUNK)];
         let mut pos = 0usize;
         while pos < bytes_read {
-            let step = (bytes_read - pos).min(bounce.len());
-            let read = memfd.read_at(pos, &mut bounce[..step]);
-            if read != step {
-                return Err(LINUX_EIO);
-            }
-            deliver(&bounce[..read])?;
-            pos += read;
+            let step = (bytes_read - pos).min(VFS_BULK_READ_COPY_CHUNK);
+            deliver(RegularReadChunk::Memfd { file: &memfd, offset: pos, len: step })?;
+            pos += step;
         }
         Ok(bytes_read)
     }
@@ -2238,7 +2346,13 @@ impl RegularFileReadTransport for VfsRemoteFileReadTransport {
         request.remote_id = self.remote_id;
         request.arg0 = offset;
         request.arg1 = want as u64;
-        use rustos_user_abi::syscall::{VFS_PREAD_FLAG_SMALL_REPLY, VFS_SMALL_READ_MAX_BYTES, decode_vfs_small_read};
+        use rustos_user_abi::syscall::{
+            VFS_PREAD_FLAG_SMALL_REPLY, VFS_PREAD_HINT_SEQUENTIAL, VFS_SMALL_READ_MAX_BYTES,
+            decode_vfs_small_read,
+        };
+        if self.sequential {
+            request.arg2 = VFS_PREAD_HINT_SEQUENTIAL;
+        }
         let profiled = profile_small_read(want);
         let start = if profiled { crate::arch::rtc::monotonic_nanos() } else { 0 };
         if want <= VFS_SMALL_READ_MAX_BYTES && option_env!("RUSTOS_VFS_FIXED_READ_REPLY").is_none() {
@@ -2296,7 +2410,7 @@ fn read_remote_vfs_file_loop_inner(
     user_ptr: u64,
     user_len: usize,
     transport: &mut impl RegularFileReadTransport,
-    mut copy_to_user: impl FnMut(u64, &[u8]) -> Result<(), i64>,
+    mut output: RegularReadOutput<'_>,
 ) -> LinuxResult<u64> {
     let mut copied = 0usize;
     let mut bulk_eligible = true;
@@ -2321,7 +2435,7 @@ fn read_remote_vfs_file_loop_inner(
                 block_broker_ops::read_proof::verify_live_clean_cache,
                 |hit_off, bytes| {
                     let dest = chunk_ptr.checked_add(hit_off as u64).ok_or(LINUX_EINVAL)?;
-                    copy_to_user(dest, bytes)?;
+                    output.copy(dest, RegularReadChunk::Bytes(bytes))?;
                     copied += bytes.len();
                     if let Some(desc) = cursor_desc {
                         desc.advance_cursor(bytes.len());
@@ -2348,33 +2462,29 @@ fn read_remote_vfs_file_loop_inner(
             remaining
         };
         let outcome = {
-            let mut deliver = |bytes: &[u8]| -> Result<(), i64> {
+            let mut deliver = |chunk: RegularReadChunk<'_>| -> Result<(), i64> {
                 let dest = user_ptr.checked_add(copied as u64).ok_or(LINUX_EINVAL)?;
-                copy_to_user(dest, bytes)?;
-                copied += bytes.len();
+                let len = chunk.len();
+                output.copy(dest, chunk)?;
+                copied += len;
                 if let Some(desc) = cursor_desc {
-                    desc.advance_cursor(bytes.len());
+                    desc.advance_cursor(len);
                 }
                 Ok(())
             };
-            if bulk_eligible && remaining >= MAPPED_FILE_BULK_READ_MIN_BYTES {
-                match transport.bulk_read(chunk_offset, bulk_want, &mut deliver) {
-                    Ok(read) => Ok((read, bulk_want)),
-                    Err(LINUX_EOPNOTSUPP) => {
+            let bulk = (bulk_eligible && remaining >= MAPPED_FILE_BULK_READ_MIN_BYTES)
+                .then(|| transport.bulk_read(chunk_offset, bulk_want, &mut deliver));
+            match bulk {
+                Some(Ok(read)) => Ok((read, bulk_want)),
+                Some(Err(errno)) if !matches!(errno, LINUX_EOPNOTSUPP | LINUX_EAGAIN) => Err(errno),
+                fallback => {
+                    if fallback == Some(Err(LINUX_EOPNOTSUPP)) {
                         bulk_eligible = false;
-                        transport
-                            .pread64(chunk_offset, inline_want, &mut deliver)
-                            .map(|read| (read, inline_want))
                     }
-                    Err(LINUX_EAGAIN) => transport
-                        .pread64(chunk_offset, inline_want, &mut deliver)
-                        .map(|read| (read, inline_want)),
-                    Err(errno) => Err(errno),
+                    transport.pread64(chunk_offset, inline_want,
+                        &mut |bytes| deliver(RegularReadChunk::Bytes(bytes)))
+                        .map(|read| (read, inline_want))
                 }
-            } else {
-                transport
-                    .pread64(chunk_offset, inline_want, &mut deliver)
-                    .map(|read| (read, inline_want))
             }
         };
         match outcome {
@@ -2397,7 +2507,7 @@ fn read_remote_vfs_file_loop(
     user_ptr: u64,
     user_len: usize,
     transport: &mut impl RegularFileReadTransport,
-    copy_to_user: impl FnMut(u64, &[u8]) -> Result<(), i64>,
+    mut copy_to_user: impl FnMut(u64, &[u8]) -> Result<(), i64>,
 ) -> u64 {
     linux_result(read_remote_vfs_file_loop_inner(
         cursor_desc,
@@ -2405,7 +2515,7 @@ fn read_remote_vfs_file_loop(
         user_ptr,
         user_len,
         transport,
-        copy_to_user,
+        RegularReadOutput::user(&mut copy_to_user),
     ))
 }
 
@@ -2467,14 +2577,18 @@ fn read_remote_vfs_pinned(
         if direct_copy {
             validate_user_write_as(tail_ptr, tail_len)?;
         }
-        let mut transport = VfsRemoteFileReadTransport { fd, remote_id };
+        let mut transport = VfsRemoteFileReadTransport {
+            fd,
+            remote_id,
+            sequential: cursor_desc.is_some(),
+        };
         return match read_remote_vfs_file_loop_inner(
             cursor_desc,
             tail_start,
             tail_ptr,
             tail_len,
             &mut transport,
-            write_user_bytes_as,
+            RegularReadOutput::user(&mut write_user_bytes_as),
         ) {
             Ok(tail) => Ok((cache_copied as u64).saturating_add(tail)),
             Err(errno) => partial_or_err(cache_copied, errno),
@@ -3186,6 +3300,173 @@ fn read_inotify_vfs_pinned(
         if current_wait_interrupted() {
             return Err(LINUX_EINTR);
         }
+    }
+}
+
+pub(crate) struct Win32DirNotifyPollResult {
+    pub remote_id: u64,
+    pub ready: bool,
+    pub overflowed: bool,
+    pub payload: Vec<u8>,
+}
+
+fn issue_win32_dir_notify_poll(
+    fd: u64,
+    remote_id: u64,
+    filter: u32,
+    watch_tree: bool,
+    drain: bool,
+    max_payload: usize,
+) -> Result<VfsServiceResponse, i64> {
+    let mut request = new_vfs_request(VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL);
+    request.fd = fd;
+    request.remote_id = remote_id;
+    request.arg0 = u64::from(filter);
+    request.arg1 = u64::from(watch_tree);
+    request.arg2 = u64::from(drain);
+    request.arg3 = max_payload.min(VFS_IPC_PAYLOAD_CAPACITY) as u64;
+    call_vfs_ipc_request(&request)
+}
+
+pub(crate) fn kernel_vfs_local_dir_path(fd: u64) -> Result<Option<String>, i64> {
+    let kv = multitask::with_current_user_process_state(|_, _, st| {
+        let entry = st.handles().get_entry(fd)?;
+        match entry.handle() {
+            multitask::KernelHandle::KernelVfs(kv) => Some(kv.clone()),
+            _ => None,
+        }
+    })
+    .flatten();
+    let Some(kv) = kv else {
+        return Ok(None);
+    };
+    let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
+        .ok_or(LINUX_EBADF)?;
+    if desc.kind() != multitask::RemoteVfsHandleKind::Directory {
+        return Err(LINUX_ENOTDIR);
+    }
+    Ok(Some(String::from(desc.path())))
+}
+
+pub(crate) fn kernel_vfs_win32_dir_notify_poll(
+    fd: u64,
+    filter: u32,
+    watch_tree: bool,
+    drain: bool,
+    max_payload: usize,
+) -> Result<Win32DirNotifyPollResult, i64> {
+    let Some(remote) = current_remote_vfs_handle(fd) else {
+        return Err(if current_fd_exists(fd) { LINUX_ENOTDIR } else { LINUX_EBADF });
+    };
+    if remote.kind() != multitask::RemoteVfsHandleKind::Directory {
+        return Err(LINUX_ENOTDIR);
+    }
+    let remote_id = remote.remote_id();
+    let _pin = RemoteVfsRefGuard::acquire(fd, remote_id)?;
+    let response = issue_win32_dir_notify_poll(fd, remote_id, filter, watch_tree, drain, max_payload)?;
+    match check_ipc_status(response.status) {
+        Ok(()) => {
+            let count = (response.payload_len as usize).min(response.payload.len());
+            Ok(Win32DirNotifyPollResult {
+                remote_id,
+                ready: true,
+                overflowed: response.value != 0,
+                payload: response.payload[..count].to_vec(),
+            })
+        }
+        Err(LINUX_EAGAIN) => Ok(Win32DirNotifyPollResult {
+            remote_id,
+            ready: false,
+            overflowed: false,
+            payload: Vec::new(),
+        }),
+        Err(errno) => Err(errno),
+    }
+}
+
+pub(crate) fn kernel_vfs_win32_dir_notify_wait(
+    fd: u64,
+    filter: u32,
+    watch_tree: bool,
+    max_payload: usize,
+) -> Result<Win32DirNotifyPollResult, i64> {
+    let Some(remote) = current_remote_vfs_handle(fd) else {
+        return Err(if current_fd_exists(fd) { LINUX_ENOTDIR } else { LINUX_EBADF });
+    };
+    if remote.kind() != multitask::RemoteVfsHandleKind::Directory {
+        return Err(LINUX_ENOTDIR);
+    }
+    let remote_id = remote.remote_id();
+    let _pin = RemoteVfsRefGuard::acquire(fd, remote_id)?;
+    loop {
+        let response =
+            issue_win32_dir_notify_poll(fd, remote_id, filter, watch_tree, true, max_payload)?;
+        match check_ipc_status(response.status) {
+            Ok(()) => {
+                let count = (response.payload_len as usize).min(response.payload.len());
+                return Ok(Win32DirNotifyPollResult {
+                    remote_id,
+                    ready: true,
+                    overflowed: response.value != 0,
+                    payload: response.payload[..count].to_vec(),
+                });
+            }
+            Err(LINUX_EAGAIN) => {}
+            Err(errno) => return Err(errno),
+        }
+        let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
+        let process_id = multitask::current_user_process_id().ok_or(LINUX_EINVAL)?;
+        let observation = [super::super::broker_ops::waitset_broker_ops::ProviderObservation {
+            provider: rustos_user_abi::syscall::WAITSET_PROVIDER_VFSD,
+            object_id: remote_id,
+            generation: response.aux.max(1),
+        }];
+        super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
+            task_id,
+            process_id,
+            &observation,
+        )?;
+        let waiters = WaitsetWaitersGuard(task_id);
+        let second =
+            issue_win32_dir_notify_poll(fd, remote_id, filter, watch_tree, true, max_payload)?;
+        match check_ipc_status(second.status) {
+            Ok(()) => {
+                let count = (second.payload_len as usize).min(second.payload.len());
+                return Ok(Win32DirNotifyPollResult {
+                    remote_id,
+                    ready: true,
+                    overflowed: second.value != 0,
+                    payload: second.payload[..count].to_vec(),
+                });
+            }
+            Err(LINUX_EAGAIN) => {}
+            Err(errno) => return Err(errno),
+        }
+        if second.aux.max(1) != observation[0].generation {
+            continue;
+        }
+        if !multitask::arm_block_current_task() {
+            drop(waiters);
+            if multitask::current_task_id() != Some(task_id) {
+                return Err(LINUX_EINVAL);
+            }
+            multitask::cond_resched();
+            continue;
+        }
+        if !super::super::broker_ops::waitset_broker_ops::waitset_waiters_match(
+            task_id,
+            process_id,
+            &observation,
+        ) {
+            drop(waiters);
+            let _ = multitask::cancel_block_current_task();
+            continue;
+        }
+        match multitask::commit_block_current_task_and_yield() {
+            Some(true) | Some(false) => {}
+            None => return Err(LINUX_EINVAL),
+        }
+        drop(waiters);
     }
 }
 

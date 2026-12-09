@@ -13,10 +13,19 @@ is defined in `tools/xtask/src/cli.rs`.
 | --- | --- |
 | `cargo xtask check` | Validate layering, manifests, targets, and workspace contracts. |
 | `cargo xtask timeouts` | Inventory timeouts and polling in Ring 3 services; fail on an untagged site missing from `docs/ai/performance/timeout-baseline.tsv`. `--write` regenerates the baseline and inventory. |
+| `cargo xtask abi-branches` | Check the ratchet on `UserAbi::Linux`/`UserAbi::Windows` branches in kernel and Ring 3 code; fail on a site that neither carries `// abi(<dispatch|identity|guard|policy>): <reason>` nor appears in `docs/ai/abi-branch-baseline.tsv`. `--write` regenerates the baseline. Part of `cargo xtask check`. |
 | `cargo xtask build` | Build and stage the signed RustOS boot disk. |
 | `cargo xtask build-kernel` | Build the nucleus only. |
 | `cargo xtask build-user` | Build every current Rust ELF, C ABI app, Windows PE, and Windows DLL userspace artifact. |
 | `cargo xtask stage` | Stage already-built artifacts into the boot image. |
+
+When no staged input changed, `stage` returns on a metadata fingerprint (~0.2 s). Otherwise it restages the
+image tree and rewrites `build/rustos-boot.img` in one pass: `fatfs` only formats the volume, and
+`stage/fat_image.rs` lays out directories, both FATs and `FSInfo` from memory and copies each file's bytes
+straight into its contiguous clusters (`copy_file_range`). The result is then mounted with `fatfs` and every
+file's extents are compared with its source. A restage prints per-phase `stage: timing ...` lines; the boot
+disk step is about 2 s for a 1 GiB image.
+
 | `cargo xtask build-dvm` | Build and hash-verify the pinned Buildroot Linux DVM. |
 | `cargo xtask verify-dvm` | Verify the pinned DVM artifact bundle and host-control contract hashes. |
 | `cargo xtask kvm-smoke` | Concurrently boot the Linux DVM and RustOS through QEMU/KVM. |
@@ -139,10 +148,18 @@ surface는 `tools/xtask/src/cli.rs`에 있습니다.
 | --- | --- |
 | `cargo xtask check` | layering, manifest, target, workspace contract를 검증합니다. |
 | `cargo xtask timeouts` | Ring 3 서비스의 timeout과 polling을 집계하고, `docs/ai/performance/timeout-baseline.tsv`에 없는 태그 없는 지점이 있으면 실패합니다. `--write`는 baseline과 inventory를 다시 생성합니다. |
+| `cargo xtask abi-branches` | 커널과 Ring 3 코드에서 `UserAbi::Linux`/`UserAbi::Windows`로 분기하는 지점을 점검합니다. `// abi(<dispatch|identity|guard|policy>): <이유>` 태그가 없고 `docs/ai/abi-branch-baseline.tsv`에도 없으면 실패하며, `--write`는 baseline을 다시 생성합니다. `cargo xtask check`에 포함됩니다. |
 | `cargo xtask build` | 서명된 RustOS boot disk를 빌드·stage합니다. |
 | `cargo xtask build-kernel` | nucleus만 빌드합니다. |
 | `cargo xtask build-user` | 현재 Rust ELF, C ABI app, Windows PE/DLL userspace artifact를 모두 빌드합니다. |
 | `cargo xtask stage` | 기존 artifact를 boot image에 stage합니다. |
+
+입력이 바뀌지 않았으면 `stage`는 메타데이터 fingerprint만 확인하고 끝납니다(~0.2초). 바뀌었으면 image tree를
+다시 만들고 `build/rustos-boot.img`를 한 번에 씁니다. `fatfs`는 볼륨 포맷만 하고, `stage/fat_image.rs`가
+디렉터리·두 FAT·`FSInfo`를 메모리에서 배치한 뒤 각 파일 바이트를 연속 클러스터에 `copy_file_range`로 직접
+복사합니다. 결과는 `fatfs`로 다시 마운트해 모든 파일의 extent를 원본과 비교합니다. 재stage는 phase별
+`stage: timing ...`을 출력하며, 1 GiB image의 boot disk 단계는 약 2초입니다.
+
 | `cargo xtask build-dvm` | 고정된 Buildroot Linux DVM을 빌드하고 hash를 검증합니다. |
 | `cargo xtask verify-dvm` | DVM artifact와 host-control contract hash를 검증합니다. |
 | `cargo xtask kvm-smoke` | QEMU/KVM에서 Linux DVM과 RustOS를 병렬 부팅합니다. |

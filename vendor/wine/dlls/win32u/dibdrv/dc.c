@@ -18,9 +18,6 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <assert.h>
 
@@ -229,7 +226,7 @@ DWORD convert_bitmapinfo( const BITMAPINFO *src_info, void *src_bits, struct bit
         dst_dib.funcs->convert_to( &dst_dib, &src_dib, &src->visrect, FALSE );
         ret = TRUE;
     }
-    __EXCEPT
+    __EXCEPT_PAGE_FAULT
     {
         WARN( "invalid bits pointer %p\n", src_bits );
         ret = FALSE;

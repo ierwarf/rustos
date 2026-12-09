@@ -1,9 +1,12 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::arch::idt::UserExceptionFrame;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserFaultDisposition {
     Resumed,
+    GuardPage,
     Retired,
     Unhandled,
 }
@@ -52,9 +55,19 @@ pub type PopulateCurrentAnonymousPageHook = fn(u64, bool) -> AnonymousPopulateSt
 /// can be established.
 pub type TryHandleCurrentUserPageFaultHook = fn(Option<u64>, u64, u64, u64) -> UserFaultDisposition;
 
+/// Pre-dispatch hook invoked for captured user-mode hardware exceptions before
+/// falling back to `default_handler`. Returning `true` indicates the hook
+/// handled the exception (and optionally updated `frame` for `iretq`).
+///
+/// The last argument is the interrupted context's `xmm0..xmm15` image (16 bytes
+/// each, in register order), captured by the entry stub.
+pub type TryDispatchUserExceptionHook =
+    fn(u8, Option<u64>, u64, bool, &mut UserExceptionFrame, &[u8; 256]) -> bool;
+
 #[derive(Clone, Copy, Default)]
 pub struct TaskHooks {
     pub try_handle_current_user_page_fault: Option<TryHandleCurrentUserPageFaultHook>,
+    pub try_dispatch_user_exception: Option<TryDispatchUserExceptionHook>,
     pub retire_current_user_task_due_to_fault: Option<RetireCurrentUserTaskDueToFaultHook>,
     pub halt_current_retired_task: Option<fn() -> !>,
     /// Accepted for registration compatibility; no HAL path consumes it (the
@@ -120,6 +133,7 @@ impl<F: Copy> HookSlot<F> {
 
 struct TaskHookSlots {
     try_handle_current_user_page_fault: HookSlot<Option<TryHandleCurrentUserPageFaultHook>>,
+    try_dispatch_user_exception: HookSlot<Option<TryDispatchUserExceptionHook>>,
     retire_current_user_task_due_to_fault: HookSlot<Option<RetireCurrentUserTaskDueToFaultHook>>,
     halt_current_retired_task: HookSlot<Option<fn() -> !>>,
     is_scheduler_initialized: HookSlot<Option<fn() -> bool>>,
@@ -133,6 +147,7 @@ struct TaskHookSlots {
 
 static TASK_HOOKS: TaskHookSlots = TaskHookSlots {
     try_handle_current_user_page_fault: HookSlot::new(),
+    try_dispatch_user_exception: HookSlot::new(),
     retire_current_user_task_due_to_fault: HookSlot::new(),
     halt_current_retired_task: HookSlot::new(),
     is_scheduler_initialized: HookSlot::new(),
@@ -157,6 +172,9 @@ pub fn register_task_hooks(hooks: TaskHooks) {
     slots
         .try_handle_current_user_page_fault
         .store(hooks.try_handle_current_user_page_fault);
+    slots
+        .try_dispatch_user_exception
+        .store(hooks.try_dispatch_user_exception);
     slots
         .retire_current_user_task_due_to_fault
         .store(hooks.retire_current_user_task_due_to_fault);
@@ -231,6 +249,21 @@ pub fn try_handle_current_user_page_fault(
         .load()
         .map(|hook| hook(error_code, cr2, rip, rsp))
         .unwrap_or(UserFaultDisposition::Unhandled)
+}
+
+/// Invokes the pre-dispatch user-mode hardware exception hook.
+pub fn try_dispatch_user_exception(
+    vector: u8,
+    error_code: Option<u64>,
+    cr2: u64,
+    guard_page: bool,
+    frame: &mut UserExceptionFrame,
+    xmm: &[u8; 256],
+) -> bool {
+    TASK_HOOKS
+        .try_dispatch_user_exception
+        .load()
+        .is_some_and(|hook| hook(vector, error_code, cr2, guard_page, frame, xmm))
 }
 
 pub fn retire_current_user_task_due_to_fault(
@@ -319,22 +352,23 @@ pub fn heartbeat_snapshot() -> HeartbeatSnapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     // These tests temporarily replace the same live registry; save/restore
     // alone does not exclude another native test's callback installation.
-    static REGISTRY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static REGISTRY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static CALLBACK_OBSERVED_UNLOCKED_REGISTRY: AtomicBool = AtomicBool::new(false);
     static LAST_WAKE_TASK: AtomicU64 = AtomicU64::new(0);
 
-    fn task_hooks_snapshot() -> TaskHooks {
+    pub(crate) fn task_hooks_snapshot() -> TaskHooks {
         TaskHooks {
             try_handle_current_user_page_fault: TASK_HOOKS
                 .try_handle_current_user_page_fault
                 .load(),
+            try_dispatch_user_exception: TASK_HOOKS.try_dispatch_user_exception.load(),
             retire_current_user_task_due_to_fault: TASK_HOOKS
                 .retire_current_user_task_due_to_fault
                 .load(),
@@ -391,6 +425,53 @@ mod tests {
             try_handle_current_user_page_fault(Some(2), 0x7000, 0x8000, 0x9000),
             UserFaultDisposition::Resumed
         );
+
+        register_task_hooks(saved);
+    }
+
+    fn dispatch_user_exception_callback(
+        vector: u8,
+        error_code: Option<u64>,
+        cr2: u64,
+        _guard_page: bool,
+        frame: &mut UserExceptionFrame,
+        _xmm: &[u8; 256],
+    ) -> bool {
+        if vector == 6 && error_code.is_none() && cr2 == 0 {
+            frame.rip = frame.rip.wrapping_add(2);
+            frame.rax = 0x1234;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[test]
+    fn user_exception_hook_is_optional_and_can_update_frame() {
+        let _serial = REGISTRY_TEST.lock().unwrap();
+        let saved = task_hooks_snapshot();
+        register_task_hooks(TaskHooks {
+            try_dispatch_user_exception: None,
+            ..saved
+        });
+
+        let mut frame = UserExceptionFrame {
+            rip: 0x4000,
+            rax: 0x10,
+            ..UserExceptionFrame::default()
+        };
+        assert!(!try_dispatch_user_exception(6, None, 0, false, &mut frame, &[0; 256]));
+        assert_eq!(frame.rip, 0x4000);
+        assert_eq!(frame.rax, 0x10);
+
+        register_task_hooks(TaskHooks {
+            try_dispatch_user_exception: Some(dispatch_user_exception_callback),
+            ..saved
+        });
+        assert!(try_dispatch_user_exception(6, None, 0, false, &mut frame, &[0; 256]));
+        assert_eq!(frame.rip, 0x4002);
+        assert_eq!(frame.rax, 0x1234);
+        assert!(!try_dispatch_user_exception(13, Some(0), 0, false, &mut frame, &[0; 256]));
 
         register_task_hooks(saved);
     }

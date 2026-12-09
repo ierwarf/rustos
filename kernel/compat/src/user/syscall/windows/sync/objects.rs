@@ -26,9 +26,10 @@ use core::sync::atomic::Ordering;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::windows::{
     STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_MUTANT_NOT_OWNED, STATUS_NO_MEMORY, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_MUTANT_NOT_OWNED, STATUS_NO_MEMORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH,
     STATUS_SEMAPHORE_LIMIT_EXCEEDED, STATUS_SUCCESS, WIN32_EVENT_HANDLE_BASE,
-    WIN32_MUTANT_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE,
+    WIN32_IOCP_HANDLE_BASE, WIN32_MUTANT_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE,
+    WIN32_TIMER_HANDLE_BASE,
 };
 
 use super::super::super::SyscallFrame;
@@ -46,10 +47,12 @@ use crate::user::process_state::{
 use crate::user::sysops::usermem;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SyncKind {
+pub(super) enum SyncKind {
     Event,
     Mutant,
     Semaphore,
+    IoCompletion,
+    Timer,
 }
 
 fn kind_of(object: &Win32SyncObject) -> SyncKind {
@@ -57,6 +60,8 @@ fn kind_of(object: &Win32SyncObject) -> SyncKind {
         Win32SyncBody::Event { .. } => SyncKind::Event,
         Win32SyncBody::Mutant { .. } => SyncKind::Mutant,
         Win32SyncBody::Semaphore { .. } => SyncKind::Semaphore,
+        Win32SyncBody::IoCompletion { .. } => SyncKind::IoCompletion,
+        Win32SyncBody::Timer { .. } => SyncKind::Timer,
     }
 }
 
@@ -65,7 +70,7 @@ static WIN32_NAMED_SYNC: TrackedSpinLock<
     { LockClass::CompatWaitset as u8 },
 > = TrackedSpinLock::new(BTreeMap::new());
 
-fn object_name(oa_ptr: u64) -> Option<String> {
+pub(super) fn object_name(oa_ptr: u64) -> Option<String> {
     if oa_ptr == 0 {
         return None;
     }
@@ -77,7 +82,7 @@ fn object_name(oa_ptr: u64) -> Option<String> {
 
 /// Creates an object, or joins the live object of that name. A name that
 /// belongs to another kind is refused.
-fn create_object(
+pub(super) fn create_object(
     name: Option<String>,
     kind: SyncKind,
     make: impl FnOnce(Option<String>) -> Arc<Win32SyncObject>,
@@ -103,7 +108,7 @@ fn create_object(
     Ok(fresh)
 }
 
-fn open_object(name: Option<String>, kind: SyncKind) -> Result<Arc<Win32SyncObject>, u64> {
+pub(super) fn open_object(name: Option<String>, kind: SyncKind) -> Result<Arc<Win32SyncObject>, u64> {
     let Some(key) = name else {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     };
@@ -129,12 +134,14 @@ fn next_handle(objs: &mut Win32ProcessObjects, kind: SyncKind) -> u64 {
         SyncKind::Event => (WIN32_EVENT_HANDLE_BASE, &mut objs.next_event_seq),
         SyncKind::Mutant => (WIN32_MUTANT_HANDLE_BASE, &mut objs.next_mutant_seq),
         SyncKind::Semaphore => (WIN32_SEMAPHORE_HANDLE_BASE, &mut objs.next_semaphore_seq),
+        SyncKind::IoCompletion => (WIN32_IOCP_HANDLE_BASE, &mut objs.next_iocp_seq),
+        SyncKind::Timer => (WIN32_TIMER_HANDLE_BASE, &mut objs.next_timer_seq),
     };
     *seq += 1;
     base + *seq
 }
 
-fn install_handle(handle_ptr: u64, object: Arc<Win32SyncObject>) -> u64 {
+pub(super) fn install_handle(handle_ptr: u64, object: Arc<Win32SyncObject>) -> u64 {
     let kind = kind_of(&object);
     let handle = multitask::with_current_user_process_state_mut(|_, _, st| {
         let objs = st.win32_objects_mut();
@@ -169,7 +176,7 @@ pub(in crate::user::syscall::windows) fn close_handle(
     Some(())
 }
 
-fn current_object(handle: u64) -> Option<Arc<Win32SyncObject>> {
+pub(super) fn current_object(handle: u64) -> Option<Arc<Win32SyncObject>> {
     multitask::with_current_user_process_state_mut(|_, _, st| {
         st.win32_objects()
             .sync
@@ -180,7 +187,14 @@ fn current_object(handle: u64) -> Option<Arc<Win32SyncObject>> {
     .flatten()
 }
 
-fn waits_on(waiter: &super::SyncWaiter, id: u64) -> bool {
+pub(in crate::user::syscall::windows) fn resolve_event_object(
+    handle: u64,
+) -> Option<Arc<Win32SyncObject>> {
+    let obj = current_object(handle)?;
+    matches!(obj.body(), Win32SyncBody::Event { .. }).then_some(obj)
+}
+
+pub(super) fn waits_on(waiter: &super::SyncWaiter, id: u64) -> bool {
     waiter.targets[..waiter.count]
         .iter()
         .any(|target| matches!(*target, WaitTarget::Object { id: wait } if wait == id))
@@ -199,7 +213,41 @@ pub(super) fn signaled(object: &Win32SyncObject, tid: u64) -> bool {
             owner == 0 || owner == tid
         }
         Win32SyncBody::Semaphore { count, .. } => count.load(Ordering::Relaxed) > 0,
+        Win32SyncBody::IoCompletion { .. } => false,
+        Win32SyncBody::Timer { .. } => timer_poll(object.body()),
     }
+}
+
+/// Current monotonic time on the clock timer deadlines are expressed in.
+pub(super) fn timer_now_ns() -> u64 {
+    crate::arch::rtc::Deadline::now().as_nanos()
+}
+
+/// Latches an expiry that has passed and reports whether the timer is signaled.
+/// The caller holds `WIN32_SYNC_WAITERS`, which serialises every timer update.
+pub(super) fn timer_poll(body: &Win32SyncBody) -> bool {
+    let Win32SyncBody::Timer { fired, due_ns, period_ns, .. } = body else {
+        return false;
+    };
+    let due = due_ns.load(Ordering::Relaxed);
+    if due != 0 {
+        let now = timer_now_ns();
+        if now >= due {
+            fired.store(true, Ordering::Relaxed);
+            let period = period_ns.load(Ordering::Relaxed);
+            let next = if period == 0 { 0 } else { due + ((now - due) / period + 1) * period };
+            due_ns.store(next, Ordering::Relaxed);
+        }
+    }
+    fired.load(Ordering::Relaxed)
+}
+
+/// The next armed expiry of `object` in monotonic nanoseconds, if it is a timer.
+pub(super) fn timer_due_ns(object: &Win32SyncObject) -> Option<u64> {
+    let Win32SyncBody::Timer { due_ns, .. } = object.body() else {
+        return None;
+    };
+    Some(due_ns.load(Ordering::Relaxed)).filter(|&due| due != 0)
 }
 
 /// Consumes a signaled object. Returns `true` for an abandoned mutant.
@@ -225,6 +273,13 @@ pub(super) fn acquire(object: &Win32SyncObject, tid: u64) -> bool {
             }
             false
         }
+        Win32SyncBody::IoCompletion { .. } => false,
+        Win32SyncBody::Timer { manual_reset, fired, .. } => {
+            if !*manual_reset {
+                fired.store(false, Ordering::Relaxed);
+            }
+            false
+        }
     }
 }
 
@@ -247,7 +302,7 @@ pub(in crate::user::syscall::windows) fn nt_create_event(
     let name = object_name(oa_ptr);
     let object = if is_create {
         let manual_reset = event_type == 0;
-        let initial_state = read_stack_arg(frame, 4).unwrap_or(0) != 0;
+        let initial_state = (read_stack_arg(frame, 4).unwrap_or(0) as u8) != 0;
         create_object(name, SyncKind::Event, |name| {
             Win32SyncObject::event(name, manual_reset, initial_state)
         })
@@ -260,17 +315,15 @@ pub(in crate::user::syscall::windows) fn nt_create_event(
     }
 }
 
-pub(in crate::user::syscall::windows) fn nt_modify_event(
-    handle: u64,
-    prev_ptr: u64,
+/// Sets, resets or pulses an event object and wakes the waiters it releases.
+/// Returns the previous state, or `None` when `object` is not an event.
+pub(in crate::user::syscall::windows) fn modify_event_object(
+    object: &Win32SyncObject,
     signaled: bool,
     pulse: bool,
-) -> u64 {
-    let Some(object) = current_object(handle) else {
-        return STATUS_INVALID_HANDLE;
-    };
+) -> Option<bool> {
     let Win32SyncBody::Event { manual_reset, signaled: flag } = object.body() else {
-        return STATUS_INVALID_HANDLE;
+        return None;
     };
     let (was, wakes) = {
         let mut table = WIN32_SYNC_WAITERS.lock();
@@ -285,6 +338,21 @@ pub(in crate::user::syscall::windows) fn nt_modify_event(
         (was, wakes)
     };
     wake_tasks(&wakes);
+    Some(was)
+}
+
+pub(in crate::user::syscall::windows) fn nt_modify_event(
+    handle: u64,
+    prev_ptr: u64,
+    signaled: bool,
+    pulse: bool,
+) -> u64 {
+    let Some(object) = current_object(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let Some(was) = modify_event_object(&object, signaled, pulse) else {
+        return STATUS_INVALID_HANDLE;
+    };
     if prev_ptr != 0 {
         return write_user_u32_checked(prev_ptr, was as u32);
     }
@@ -379,6 +447,29 @@ pub(in crate::user::syscall::windows) fn nt_release_mutant(
         return write_user_u32_checked(prev_count_ptr, prev);
     }
     STATUS_SUCCESS
+}
+
+/// `NtSignalAndWaitForSingleObject`: signals an event, mutant or semaphore
+/// (count 1), then waits on the second object. Other kinds cannot be signaled.
+pub(in crate::user::syscall::windows) fn nt_signal_and_wait(
+    signal: u64,
+    wait: u64,
+    alertable: bool,
+    timeout_ptr: u64,
+) -> u64 {
+    let Some(object) = current_object(signal) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let status = match kind_of(&object) {
+        SyncKind::Event => nt_modify_event(signal, 0, true, false),
+        SyncKind::Mutant => nt_release_mutant(signal, 0),
+        SyncKind::Semaphore => nt_release_semaphore(signal, 1, 0),
+        SyncKind::IoCompletion | SyncKind::Timer => STATUS_OBJECT_TYPE_MISMATCH,
+    };
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    super::nt_wait_for_single_object(wait, alertable, timeout_ptr)
 }
 
 pub(in crate::user::syscall::windows) fn nt_query_mutant(frame: &SyscallFrame) -> u64 {

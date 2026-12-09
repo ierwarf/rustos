@@ -1,0 +1,3 @@
+source	process_identity_word	process_identity_word	0	loom,shuttle	kernel/ps/src/multitask/process_table/identity_word.rs	production revoke/payload/commit and exact generation reader for job and exception dispatcher scalar fields
+rule	process_identity_word	pub(super)	pub(crate)
+proof	process-identity-checked-payload	loom+shuttle	process_identity_word	process_payload_never_crosses_slot_incarnation	A replacement slot cannot disclose job or exception-dispatcher payload to an old generation while republishing

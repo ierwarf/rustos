@@ -10,9 +10,9 @@ use alloc::vec::Vec;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::windows::{
     STATUS_ABANDONED_WAIT_0, STATUS_ALERTED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
-    STATUS_NO_MEMORY, STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_WAIT_0, WIN32_EVENT_HANDLE_BASE,
-    WIN32_FD_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
-    WIN32_THREAD_HANDLE_BASE, WIN32_TIMER_HANDLE_BASE,
+    STATUS_NO_MEMORY, STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_USER_APC, STATUS_WAIT_0, WIN32_EVENT_HANDLE_BASE,
+    WIN32_FD_HANDLE_BASE, WIN32_JOB_HANDLE_BASE, WIN32_KEY_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE,
+    WIN32_SECTION_HANDLE_BASE, WIN32_THREAD_HANDLE_BASE, WIN32_IOCP_HANDLE_BASE,
 };
 
 use super::nt_dispatch::{current_filetime_100ns, write_user_u64};
@@ -26,15 +26,31 @@ use alloc::sync::Arc;
 use rustos_user_abi::windows::{WIN32_MUTANT_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE};
 use crate::user::sysops::usermem;
 
+pub(super) mod apc;
+mod iocp;
 mod objects;
+mod timers;
+mod winsrv_wake;
 
+pub(in crate::user::syscall) use winsrv_wake::{
+    WakeError as WinsrvWakeError, publish as winsrv_publish_event, signal as winsrv_signal_event,
+};
+pub(super) use iocp::{
+    current_iocp_object as resolve_iocp_object, nt_create_io_completion, nt_query_io_completion,
+    nt_remove_io_completion, nt_remove_io_completion_ex, nt_set_io_completion,
+    post_completion as post_iocp_completion,
+};
+pub(super) use timers::{nt_cancel_timer, nt_create_timer, nt_query_timer, nt_set_timer};
 pub(super) use objects::{
     close_handle as close_sync_handle, duplicate_handle as duplicate_sync_handle,
-    nt_create_event, nt_create_or_open_mutant, nt_create_or_open_semaphore, nt_modify_event,
-    nt_query_event, nt_query_mutant, nt_query_semaphore, nt_release_mutant, nt_release_semaphore,
+    modify_event_object, nt_create_event, nt_create_or_open_mutant, nt_create_or_open_semaphore,
+    nt_modify_event, nt_query_event, nt_query_mutant, nt_query_semaphore, nt_release_mutant,
+    nt_release_semaphore, nt_signal_and_wait, resolve_event_object,
 };
 
 const MAX_WAIT_OBJECTS: usize = 64;
+/// One more than the handle limit: an alertable wait also waits on the APC queue.
+const WAIT_TARGET_SLOTS: usize = MAX_WAIT_OBJECTS + 1;
 const SYNC_WAITERS_CAPACITY: usize = 256;
 const ALERT_SLOTS_CAPACITY: usize = 256;
 
@@ -49,20 +65,21 @@ enum WaitTarget {
     Keyed { pid: u64, key: u64, release: bool },
     ThreadExit { tid: u64 },
     ProcessExit { pid: u64 },
+    Job { job_id: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
 struct SyncWaiter {
     task_id: u64,
     count: usize,
-    targets: [WaitTarget; MAX_WAIT_OBJECTS],
+    targets: [WaitTarget; WAIT_TARGET_SLOTS],
     completed: bool,
 }
 
 static WIN32_SYNC_WAITERS: TrackedSpinLock<
-    [Option<SyncWaiter>; SYNC_WAITERS_CAPACITY],
+    WaiterTable,
     { LockClass::FutexWaiter as u8 },
-> = TrackedSpinLock::new([None; SYNC_WAITERS_CAPACITY]);
+> = TrackedSpinLock::new(WaiterTable::new());
 
 #[derive(Clone, Copy, Debug)]
 struct ThreadAlertFlag {
@@ -109,7 +126,75 @@ fn wake_tasks(tids: &[u64]) {
     }
 }
 
-type WaiterTable = [Option<SyncWaiter>; SYNC_WAITERS_CAPACITY];
+/// Parked waiters, one per blocked task. `occupied` is a bitmap of the slots in
+/// use, so a wake, a registration or a removal visits only live waiters instead
+/// of probing (and, for `Option<SyncWaiter>`, copying) all 256 large slots.
+struct WaiterTable {
+    slots: [Option<SyncWaiter>; SYNC_WAITERS_CAPACITY],
+    occupied: [u64; SYNC_WAITERS_CAPACITY / 64],
+}
+
+impl WaiterTable {
+    const fn new() -> Self {
+        Self { slots: [None; SYNC_WAITERS_CAPACITY], occupied: [0; SYNC_WAITERS_CAPACITY / 64] }
+    }
+
+    /// Indices of the live slots, in ascending order.
+    fn live(&self) -> impl Iterator<Item = usize> + use<> {
+        // A copy of the 32-byte bitmap, so callers may mutate the slots while
+        // walking it; a slot cleared meanwhile reads back as `None`.
+        let occupied = self.occupied;
+        (0..occupied.len()).flat_map(move |word_index| {
+            let mut bits = occupied[word_index];
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(word_index * 64 + bit)
+            })
+        })
+    }
+
+    fn slot_of(&self, task_id: u64) -> Option<usize> {
+        self.live().find(|&index| self.slots[index].as_ref().is_some_and(|w| w.task_id == task_id))
+    }
+
+    fn first_free(&self) -> Option<usize> {
+        self.occupied.iter().enumerate().find_map(|(word_index, word)| {
+            (*word != u64::MAX).then(|| word_index * 64 + (!*word).trailing_zeros() as usize)
+        })
+    }
+
+    fn set_occupied(&mut self, index: usize, live: bool) {
+        let (word, bit) = (index / 64, 1_u64 << (index % 64));
+        if live {
+            self.occupied[word] |= bit;
+        } else {
+            self.occupied[word] &= !bit;
+        }
+    }
+
+    /// Registers `waiter`, replacing the task's previous entry. `false` when
+    /// the table is full.
+    fn insert(&mut self, waiter: SyncWaiter) -> bool {
+        let Some(index) = self.slot_of(waiter.task_id).or_else(|| self.first_free()) else {
+            return false;
+        };
+        self.slots[index] = Some(waiter);
+        self.set_occupied(index, true);
+        true
+    }
+
+    /// Removes the task's entry and reports whether it was still incomplete.
+    fn remove_task(&mut self, task_id: u64) -> Option<bool> {
+        let index = self.slot_of(task_id)?;
+        let completed = self.slots[index].take().is_some_and(|w| w.completed);
+        self.set_occupied(index, false);
+        Some(!completed)
+    }
+}
 
 /// Elects up to `max_wake` waiters matching `pred`. The caller holds the sync
 /// lock, so an object state change and the election are one step.
@@ -118,8 +203,8 @@ where
     F: FnMut(&SyncWaiter) -> bool,
 {
     let mut wakes = Vec::new();
-    for slot in table.iter_mut() {
-        let Some(waiter) = slot.as_mut() else {
+    for index in table.live() {
+        let Some(waiter) = table.slots[index].as_mut() else {
             continue;
         };
         if !waiter.completed && pred(waiter) {
@@ -141,28 +226,11 @@ where
 }
 
 fn clear_sync_waiter(task_id: u64) {
-    let mut table = WIN32_SYNC_WAITERS.lock();
-    for slot in table.iter_mut() {
-        if slot.is_some_and(|w| w.task_id == task_id) {
-            *slot = None;
-        }
-    }
+    let _ = WIN32_SYNC_WAITERS.lock().remove_task(task_id);
 }
 
 fn register_locked(table: &mut WaiterTable, waiter: SyncWaiter) -> bool {
-    for slot in table.iter_mut() {
-        if slot.is_some_and(|w| w.task_id == waiter.task_id) {
-            *slot = Some(waiter);
-            return true;
-        }
-    }
-    for slot in table.iter_mut() {
-        if slot.is_none() {
-            *slot = Some(waiter);
-            return true;
-        }
-    }
-    false
+    table.insert(waiter)
 }
 
 fn register_sync_waiter(waiter: SyncWaiter) -> bool {
@@ -172,6 +240,7 @@ fn register_sync_waiter(waiter: SyncWaiter) -> bool {
 /// Wakes any thread waiting in `NtWaitForSingleObject`/`NtWaitForMultipleObjects`
 /// on the given exiting `tid` or `pid`.
 pub(super) fn notify_task_exited(pid: u64, tid: u64, process_exiting: bool) {
+    apc::discard_thread(tid);
     let wakes = collect_waiters_matching(
         |w| {
             w.targets[..w.count].iter().any(|t| match *t {
@@ -187,8 +256,44 @@ pub(super) fn notify_task_exited(pid: u64, tid: u64, process_exiting: bool) {
     wake_tasks(&wakes);
 }
 
+pub(super) fn wake_job_waiters(job_id: u64) {
+    let wakes = collect_waiters_matching(
+        |w| {
+            w.targets[..w.count]
+                .iter()
+                .any(|t| matches!(*t, WaitTarget::Job { job_id: id } if id == job_id))
+        },
+        SYNC_WAITERS_CAPACITY,
+    );
+    wake_tasks(&wakes);
+}
+
+pub(super) fn wake_handle_waiters(pid: u64, handle: u64) {
+    let wakes = collect_waiters_matching(
+        |w| {
+            w.targets[..w.count]
+                .iter()
+                .any(|t| matches!(*t, WaitTarget::Handle { pid: wp, handle: wh } if wp == pid && wh == handle))
+        },
+        SYNC_WAITERS_CAPACITY,
+    );
+    wake_tasks(&wakes);
+}
+
+pub(super) fn wake_alert_waiter(tid: u64) {
+    let wakes = collect_waiters_matching(
+        |w| {
+            w.targets[..w.count]
+                .iter()
+                .any(|t| matches!(*t, WaitTarget::AlertTid { tid: wt } if wt == tid))
+        },
+        1,
+    );
+    wake_tasks(&wakes);
+}
+
 fn is_sync_handle(h: u64) -> bool {
-    (WIN32_EVENT_HANDLE_BASE..WIN32_TIMER_HANDLE_BASE).contains(&h)
+    (WIN32_EVENT_HANDLE_BASE..WIN32_IOCP_HANDLE_BASE).contains(&h)
 }
 
 fn is_thread_handle(h: u64) -> bool {
@@ -196,7 +301,11 @@ fn is_thread_handle(h: u64) -> bool {
 }
 
 fn is_process_handle(h: u64) -> bool {
-    (WIN32_PROCESS_HANDLE_BASE..0x5000_0000).contains(&h)
+    (WIN32_PROCESS_HANDLE_BASE..WIN32_JOB_HANDLE_BASE).contains(&h)
+}
+
+fn is_job_handle(h: u64) -> bool {
+    (WIN32_JOB_HANDLE_BASE..WIN32_KEY_HANDLE_BASE).contains(&h)
 }
 
 /// What a wait needs to know about one handle. Sync objects are read later,
@@ -245,7 +354,17 @@ fn probe<'a>(objs: &'a Win32ProcessObjects, handle: u64) -> Result<Probe<'a>, u6
         };
         return Ok(Probe::Ready(multitask::user_target_abi_if_alive(pr.pid, 0).is_none()));
     }
+    if is_job_handle(handle) {
+        let Some(job) = objs.jobs.iter().find(|j| j.handle == handle) else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        return Ok(Probe::Ready(super::job::is_job_signaled(job.job_id)));
+    }
     if (WIN32_FD_HANDLE_BASE..WIN32_SECTION_HANDLE_BASE).contains(&handle) {
+        let cur_pid = multitask::current_user_process_id().unwrap_or(0);
+        if super::dir_notify::has_pending_for_handle(cur_pid, handle) {
+            return Ok(Probe::Ready(super::dir_notify::is_ready_for_handle(cur_pid, handle)));
+        }
         return Ok(Probe::Ready(true));
     }
     Err(STATUS_INVALID_HANDLE)
@@ -273,6 +392,13 @@ fn target_for_handle(objs: &Win32ProcessObjects, pid: u64, handle: u64) -> Resul
             .find(|p| p.handle == handle)
             .ok_or(STATUS_INVALID_HANDLE)?;
         Ok(WaitTarget::ProcessExit { pid: pr.pid })
+    } else if is_job_handle(handle) {
+        let job = objs
+            .jobs
+            .iter()
+            .find(|j| j.handle == handle)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        Ok(WaitTarget::Job { job_id: job.job_id })
     } else if (WIN32_FD_HANDLE_BASE..WIN32_SECTION_HANDLE_BASE).contains(&handle) {
         Ok(WaitTarget::Handle { pid, handle })
     } else {
@@ -280,14 +406,15 @@ fn target_for_handle(objs: &Win32ProcessObjects, pid: u64, handle: u64) -> Resul
     }
 }
 
-pub(super) fn nt_wait_for_single_object(handle: u64, timeout_ptr: u64) -> u64 {
-    wait_handles_blocking(&[handle], false, timeout_ptr)
+pub(super) fn nt_wait_for_single_object(handle: u64, alertable: bool, timeout_ptr: u64) -> u64 {
+    wait_handles_blocking(&[handle], false, alertable, timeout_ptr)
 }
 
 pub(super) fn nt_wait_for_multiple_objects(
     count: u64,
     handles_ptr: u64,
     wait_type: u64,
+    alertable: bool,
     timeout_ptr: u64,
 ) -> u64 {
     let count = count as usize;
@@ -304,7 +431,7 @@ pub(super) fn nt_wait_for_multiple_objects(
     for (idx, chunk) in raw[..byte_len].chunks_exact(8).enumerate() {
         handles[idx] = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
     }
-    wait_handles_blocking(&handles[..count], wait_all, timeout_ptr)
+    wait_handles_blocking(&handles[..count], wait_all, alertable, timeout_ptr)
 }
 
 /// Completes the wait if it can, consuming every acquired object. All sync
@@ -349,6 +476,8 @@ fn wait_attempt(
     handles: &[u64],
     wait_all: bool,
     mode: WaitMode,
+    alertable: bool,
+    timer_due_ns: &mut Option<u64>,
 ) -> Result<Option<u64>, u64> {
     let mut probes: [Option<Probe<'_>>; MAX_WAIT_OBJECTS] = [const { None }; MAX_WAIT_OBJECTS];
     for (slot, &handle) in probes.iter_mut().zip(handles) {
@@ -357,25 +486,46 @@ fn wait_attempt(
     let mut waiter = SyncWaiter {
         task_id: cur_tid,
         count: handles.len(),
-        targets: [WaitTarget::None; MAX_WAIT_OBJECTS],
+        targets: [WaitTarget::None; WAIT_TARGET_SLOTS],
         completed: false,
     };
     if mode == WaitMode::Block {
         for (target, &handle) in waiter.targets.iter_mut().zip(handles) {
             *target = target_for_handle(objs, pid, handle)?;
         }
+        if alertable {
+            // An alertable wait also ends when an APC is queued for this thread.
+            waiter.targets[handles.len()] = WaitTarget::AlertTid { tid: cur_tid };
+            waiter.count += 1;
+        }
     }
     let mut table = WIN32_SYNC_WAITERS.lock();
     if let Some(status) = satisfy_locked(&probes[..handles.len()], cur_tid, wait_all) {
         return Ok(Some(status));
     }
+    // The APC test shares this critical section with the registration below, and
+    // a producer queues before it takes the table lock to wake, so an APC is
+    // either seen here or finds the registered waiter.
+    if alertable && apc::has_pending(cur_tid) {
+        return Ok(Some(STATUS_USER_APC));
+    }
+    // A timer signals by the clock, not by an event another thread raises, so
+    // the sleep has to end at its next expiry.
+    *timer_due_ns = probes[..handles.len()]
+        .iter()
+        .flatten()
+        .filter_map(|probe| match probe {
+            Probe::Sync(object) => objects::timer_due_ns(object),
+            Probe::Ready(_) => None,
+        })
+        .min();
     if mode == WaitMode::Block && !register_locked(&mut table, waiter) {
         return Err(STATUS_NO_MEMORY);
     }
     Ok(None)
 }
 
-fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u64 {
+fn wait_handles_blocking(handles: &[u64], wait_all: bool, alertable: bool, timeout_ptr: u64) -> u64 {
     let deadline = match deadline_from_nt_timeout(timeout_ptr) {
         Ok(d) => d,
         Err(status) => return status,
@@ -387,6 +537,8 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
     }
 
     loop {
+        super::dir_notify::flush_ready_for_current_process();
+        let mut timer_due_ns = None;
         while !multitask::arm_block_current_task() {
             if multitask::current_task_id() != Some(cur_tid) {
                 return STATUS_INVALID_PARAMETER;
@@ -402,8 +554,16 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
         let zero_timeout = matches!(deadline, Some((_, true)));
         let mode = if zero_timeout { WaitMode::Poll } else { WaitMode::Block };
         let reg_outcome: Result<Option<u64>, u64> = multitask::with_current_user_process_state_mut(
-            |_, _, st| match wait_attempt(st.win32_objects(), pid, cur_tid, handles, wait_all, mode)
-            {
+            |_, _, st| match wait_attempt(
+                st.win32_objects(),
+                pid,
+                cur_tid,
+                handles,
+                wait_all,
+                mode,
+                alertable,
+                &mut timer_due_ns,
+            ) {
                 Ok(None) if zero_timeout => Err(STATUS_TIMEOUT),
                 other => other,
             },
@@ -423,22 +583,31 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
             Ok(None) => {}
         }
 
-        if let Some((tick, _)) = deadline {
-            if tick.reached() {
-                clear_sync_waiter(cur_tid);
-                let _ = multitask::cancel_block_current_task();
-                return STATUS_TIMEOUT;
-            }
-            if !crate::arch::rtc::arm_sleep_waiter_until(cur_tid, tick) {
-                clear_sync_waiter(cur_tid);
-                let _ = multitask::cancel_block_current_task();
-                return STATUS_NO_MEMORY;
-            }
+        if let Some((tick, _)) = deadline
+            && tick.reached()
+        {
+            clear_sync_waiter(cur_tid);
+            let _ = multitask::cancel_block_current_task();
+            return STATUS_TIMEOUT;
+        }
+        // Sleep to the earlier of the caller's deadline and the next timer expiry.
+        let wake_at = match (deadline, timer_due_ns) {
+            (Some((tick, _)), Some(due)) => Some(Deadline::at_monotonic_nanos(due.min(tick.as_nanos()))),
+            (Some((tick, _)), None) => Some(tick),
+            (None, Some(due)) => Some(Deadline::at_monotonic_nanos(due)),
+            (None, None) => None,
+        };
+        if let Some(wake_at) = wake_at
+            && !crate::arch::rtc::arm_sleep_waiter_until(cur_tid, wake_at)
+        {
+            clear_sync_waiter(cur_tid);
+            let _ = multitask::cancel_block_current_task();
+            return STATUS_NO_MEMORY;
         }
 
         let committed = multitask::commit_block_current_task_and_yield();
         clear_sync_waiter(cur_tid);
-        if deadline.is_some() {
+        if wake_at.is_some() {
             crate::arch::rtc::disarm_sleep_waiter(cur_tid);
         }
         if committed.is_none() {
@@ -449,7 +618,16 @@ fn wait_handles_blocking(handles: &[u64], wait_all: bool, timeout_ptr: u64) -> u
         {
             // One final check in case the object became signaled just as the deadline fired.
             let final_check = multitask::with_current_user_process_state_mut(|_, _, st| {
-                wait_attempt(st.win32_objects(), pid, cur_tid, handles, wait_all, WaitMode::Poll)
+                wait_attempt(
+                    st.win32_objects(),
+                    pid,
+                    cur_tid,
+                    handles,
+                    wait_all,
+                    WaitMode::Poll,
+                    alertable,
+                    &mut None,
+                )
             })
             .unwrap_or(Ok(None));
             if let Ok(Some(status)) = final_check {
@@ -536,12 +714,79 @@ pub(super) fn nt_alert_thread_by_thread_id(tid: u64) -> u64 {
     STATUS_SUCCESS
 }
 
+pub(super) fn nt_alert_multiple_thread_by_thread_id(tids_ptr: u64, count: u32) -> u64 {
+    if count == 0 {
+        return STATUS_SUCCESS;
+    }
+    if tids_ptr == 0 {
+        return 0xC000_0005; // STATUS_ACCESS_VIOLATION
+    }
+    if count > 256 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut raw = alloc::vec![0_u8; (count as usize) * 8];
+    if usermem::copy_from_current_user_exact(tids_ptr, &mut raw).is_err() {
+        return 0xC000_0005; // STATUS_ACCESS_VIOLATION
+    }
+    let mut tids = Vec::with_capacity(count as usize);
+    for chunk in raw.chunks_exact(8) {
+        let tid = u64::from_le_bytes(chunk.try_into().unwrap());
+        if tid == 0 || !multitask::is_user_task_alive(tid) {
+            return 0xC000_000B; // STATUS_INVALID_CID
+        }
+        tids.push(tid);
+    }
+    for tid in tids {
+        set_thread_alert(tid);
+        let wakes = collect_waiters_matching(
+            |w| {
+                w.targets[..w.count]
+                    .iter()
+                    .any(|t| matches!(*t, WaitTarget::AlertTid { tid: wt } if wt == tid))
+            },
+            1,
+        );
+        wake_tasks(&wakes);
+    }
+    STATUS_SUCCESS
+}
+
 pub(super) fn nt_test_alert() -> u64 {
     let tid = multitask::current_user_thread_id().unwrap_or(0);
     if tid != 0 && take_thread_alert(tid) {
         STATUS_ALERTED
     } else {
         STATUS_SUCCESS
+    }
+}
+
+/// Queues a user APC for `tid` and wakes the thread if it sits in an alertable
+/// wait. The queue entry is published before the waiter table is consulted, and
+/// an alertable wait checks the queue under that table's lock before it
+/// registers, so the APC is either seen by the wait or finds its registration.
+pub(super) fn queue_user_apc(tid: u64, func: u64, args: [u64; 3]) -> u64 {
+    apc::queue_then_notify(tid, apc::Apc { func, args }, multitask::is_user_task_alive, || {
+        let wakes = collect_waiters_matching(
+            |w| {
+                w.targets[..w.count]
+                    .iter()
+                    .any(|t| matches!(*t, WaitTarget::AlertTid { tid: wt } if wt == tid))
+            },
+            1,
+        );
+        wake_tasks(&wakes);
+    }).map_or_else(|status| status, |()| STATUS_SUCCESS)
+}
+
+/// `NtDelayExecution` with `Alertable`: sleeps for the interval, or until a user
+/// APC is queued for the thread (`STATUS_USER_APC`).
+pub(super) fn nt_delay_alertable(interval_ptr: u64) -> u64 {
+    if interval_ptr == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    match wait_handles_blocking(&[], false, true, interval_ptr) {
+        STATUS_TIMEOUT => STATUS_SUCCESS,
+        status => status,
     }
 }
 
@@ -574,7 +819,7 @@ pub(super) fn nt_wait_for_alert_by_thread_id(_addr: u64, timeout_ptr: u64) -> u6
             let _ = multitask::cancel_block_current_task();
             return STATUS_ALERTED;
         }
-        let mut targets = [WaitTarget::None; MAX_WAIT_OBJECTS];
+        let mut targets = [WaitTarget::None; WAIT_TARGET_SLOTS];
         targets[0] = WaitTarget::AlertTid { tid: cur_tid };
         if !register_sync_waiter(SyncWaiter {
             task_id: cur_tid,
@@ -584,6 +829,13 @@ pub(super) fn nt_wait_for_alert_by_thread_id(_addr: u64, timeout_ptr: u64) -> u6
         }) {
             let _ = multitask::cancel_block_current_task();
             return STATUS_NO_MEMORY;
+        }
+        // An alert raised after the check above but before the registration
+        // found no waiter to wake; the flag is the only trace of it.
+        if take_thread_alert(cur_tid) {
+            clear_sync_waiter(cur_tid);
+            let _ = multitask::cancel_block_current_task();
+            return STATUS_ALERTED;
         }
         if let Some((tick, _)) = deadline {
             if tick.reached() {
@@ -675,7 +927,7 @@ pub(super) fn nt_keyed_event_op(key: u64, timeout_ptr: u64, is_release: bool) ->
         wake_tasks(&partner_wakes);
         return STATUS_SUCCESS;
     }
-    let mut targets = [WaitTarget::None; MAX_WAIT_OBJECTS];
+    let mut targets = [WaitTarget::None; WAIT_TARGET_SLOTS];
     targets[0] = WaitTarget::Keyed {
         pid,
         key,
@@ -700,15 +952,7 @@ pub(super) fn nt_keyed_event_op(key: u64, timeout_ptr: u64, is_release: bool) ->
     let _ = multitask::commit_block_current_task_and_yield();
     let still_waiting = {
         let mut table = WIN32_SYNC_WAITERS.lock();
-        let mut found_incomplete = false;
-        for slot in table.iter_mut() {
-            if let Some(w) = slot.as_ref()
-                && w.task_id == cur_tid
-            {
-                found_incomplete = !w.completed;
-                *slot = None;
-            }
-        }
+        let found_incomplete = table.remove_task(cur_tid).unwrap_or(false);
         found_incomplete
     };
     if deadline.is_some() {
@@ -747,7 +991,7 @@ mod tests {
     }
 
     fn attempt(objs: &Win32ProcessObjects, tid: u64, handles: &[u64], all: bool) -> Result<Option<u64>, u64> {
-        wait_attempt(objs, 1, tid, handles, all, WaitMode::Poll)
+        wait_attempt(objs, 1, tid, handles, all, WaitMode::Poll, false, &mut None)
     }
 
     #[test]
@@ -778,6 +1022,33 @@ mod tests {
     }
 
     #[test]
+    fn an_alertable_wait_ends_on_a_queued_apc_and_a_plain_wait_does_not() {
+        let _pool = apc::PoolTestGuard::acquire();
+        let mut objs = Win32ProcessObjects::default();
+        let event = WIN32_EVENT_HANDLE_BASE + 1;
+        sync_handle(&mut objs, event, Win32SyncObject::event(None, true, false));
+        let tid = 7_000_001;
+        let alertable = |objs: &Win32ProcessObjects| {
+            wait_attempt(objs, 1, tid, &[event], false, WaitMode::Poll, true, &mut None)
+        };
+
+        assert_eq!(alertable(&objs), Ok(None));
+        apc::queue(tid, apc::Apc { func: 0x1000, args: [1, 2, 3] }, |_| true).unwrap();
+        assert_eq!(alertable(&objs), Ok(Some(STATUS_USER_APC)));
+        assert_eq!(attempt(&objs, tid, &[event], false), Ok(None), "a plain wait ignores APCs");
+        // The wait reports the APC but does not consume it; delivery does.
+        assert_eq!(alertable(&objs), Ok(Some(STATUS_USER_APC)));
+
+        // A signaled object still wins: the wait is satisfied, the APC stays queued.
+        let Win32SyncBody::Event { signaled, .. } = objs.sync[0].object.body() else { panic!() };
+        signaled.store(true, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(alertable(&objs), Ok(Some(STATUS_WAIT_0)));
+        assert_eq!(apc::take(tid), Some(apc::Apc { func: 0x1000, args: [1, 2, 3] }));
+        signaled.store(false, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(alertable(&objs), Ok(None));
+    }
+
+    #[test]
     fn a_duplicate_handle_waits_on_the_state_of_the_original() {
         let mut objs = Win32ProcessObjects::default();
         let first = WIN32_EVENT_HANDLE_BASE + 1;
@@ -792,5 +1063,53 @@ mod tests {
             target_for_handle(&objs, 1, second),
             "both handles name one wait target, so one signal wakes either"
         );
+    }
+
+    fn waiter(task_id: u64, object: u64) -> SyncWaiter {
+        let mut targets = [WaitTarget::None; WAIT_TARGET_SLOTS];
+        targets[0] = WaitTarget::Object { id: object };
+        SyncWaiter { task_id, count: 1, targets, completed: false }
+    }
+
+    #[test]
+    fn waiter_table_replaces_per_task_and_reuses_freed_slots() {
+        let mut table = WaiterTable::new();
+        assert!(table.insert(waiter(1, 10)));
+        assert!(table.insert(waiter(2, 10)));
+        assert!(table.insert(waiter(1, 20)), "a task has one entry");
+        assert_eq!(table.live().count(), 2);
+        assert_eq!(table.remove_task(1), Some(true));
+        assert_eq!(table.remove_task(1), None);
+        assert!(table.insert(waiter(3, 10)));
+        assert_eq!(table.live().collect::<alloc::vec::Vec<_>>(), [0, 1], "slot 0 is reused first");
+    }
+
+    #[test]
+    fn waiter_table_fills_to_capacity_and_refuses_the_next_task() {
+        let mut table = WaiterTable::new();
+        for task in 0..SYNC_WAITERS_CAPACITY as u64 {
+            assert!(table.insert(waiter(task + 1, 7)));
+        }
+        assert!(!table.insert(waiter(9999, 7)));
+        assert_eq!(table.live().count(), SYNC_WAITERS_CAPACITY);
+        assert_eq!(table.remove_task(130), Some(true));
+        assert!(table.insert(waiter(9999, 7)));
+    }
+
+    #[test]
+    fn collect_locked_elects_in_slot_order_and_marks_completion() {
+        let mut table = WaiterTable::new();
+        for (task, object) in [(1, 5), (2, 6), (3, 5), (4, 5)] {
+            assert!(table.insert(waiter(task, object)));
+        }
+        let woken = collect_locked(&mut table, |w| waits_on_object(w, 5), 2);
+        assert_eq!(woken, [1, 3]);
+        // Completed waiters are not elected twice; the remaining one is.
+        assert_eq!(collect_locked(&mut table, |w| waits_on_object(w, 5), 8), [4]);
+        assert_eq!(table.remove_task(1), Some(false), "completed before removal");
+    }
+
+    fn waits_on_object(waiter: &SyncWaiter, id: u64) -> bool {
+        waiter.targets[..waiter.count].iter().any(|t| *t == WaitTarget::Object { id })
     }
 }

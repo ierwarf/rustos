@@ -148,7 +148,13 @@ impl BootBlockDevice {
             bulk_bytes_since_yield: 0,
             bulk_response,
             bulk_write_request,
-            pages: if read_only { None } else { vfsd::block_page_cache::BlockPageCache::new(block_size) },
+            // Read-only media can use the same generation proof. The legacy
+            // INFO path below only admits writable geometry.
+            pages: if !read_only || uses_local_cache_proof() {
+                vfsd::block_page_cache::BlockPageCache::new(block_size)
+            } else {
+                None
+            },
             page_endpoint: 0,
             page_proof: 0,
             mount_cache_proof: None,
@@ -167,7 +173,8 @@ impl BootBlockDevice {
         // Executable snapshots and other very large transfers already have
         // their own pipeline; don't sweep the small hot working set for them.
         if self.pages.is_none() || out.len() > 512 * 1024 {
-            if !self.read_only && self.mount_cache_proof.is_some() {
+            // Bypassing the page cache does not bypass the mount's proof.
+            if self.mount_cache_proof.is_some() {
                 let proof = self.local_read_proof()?;
                 self.read_transfer(lba, out)?;
                 if self.local_read_proof() != Ok(proof) { return Err(StorageError::WouldBlock); }
@@ -444,7 +451,9 @@ impl BlockDevice for BootBlockDevice {
     }
 
     fn read_cache_proof(&mut self) -> IoResult<Option<u64>> {
-        if self.read_only || !uses_file_pages() {
+        // Storaged publishes the same generation-bound proof for a read-only
+        // device. Clean file pages can use it without granting write custody.
+        if !uses_file_pages() {
             return Ok(None);
         }
         self.local_read_proof().map(Some)

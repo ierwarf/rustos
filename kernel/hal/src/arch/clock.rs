@@ -560,6 +560,51 @@ pub fn monotonic_nanos_coarse() -> u64 {
     monotonic_nanos()
 }
 
+/// Origin and scale of the invariant-TSC clocksource in 10 MHz QPC ticks.
+///
+/// A user process reproduces the counter with `rdtsc` as
+/// `((tsc - tsc_base) * mult) >> 64`, so reading it costs no system call. The
+/// pair is write-once: it exists only while the invariant TSC is the active
+/// clocksource, and promotion to it happens once per boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QpcParams {
+    pub tsc_base: u64,
+    pub mult: u64,
+}
+
+/// QPC frequency every Windows process observes.
+pub const QPC_FREQUENCY_HZ: u64 = 10_000_000;
+
+/// Fixed-point multiplier turning TSC ticks into 10 MHz ticks (`>> 64`).
+pub const fn qpc_mult_from_hz(tsc_hz: u64) -> u64 {
+    (((QPC_FREQUENCY_HZ as u128) << 64) / tsc_hz as u128) as u64
+}
+
+/// QPC ticks for a TSC delta under `mult`.
+pub const fn qpc_ticks_from_delta(delta: u64, mult: u64) -> u64 {
+    ((delta as u128 * mult as u128) >> 64) as u64
+}
+
+pub fn qpc_params() -> Option<QpcParams> {
+    // ORDERING: Acquire pairs with the clocksource promotion; the base and rate
+    // were stored before the source was published.
+    if SOURCE.load(Ordering::Acquire) != SOURCE_INVARIANT_TSC {
+        return None;
+    }
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        return None;
+    }
+    Some(QpcParams { tsc_base: TSC_BASE.load(Ordering::Relaxed), mult: qpc_mult_from_hz(hz) })
+}
+
+/// The QPC counter as the shared-data fast path computes it, so the system
+/// call and the user-mode read never disagree.
+pub fn qpc_ticks() -> Option<u64> {
+    let params = qpc_params()?;
+    Some(qpc_ticks_from_delta(read_tsc_ordered().saturating_sub(params.tsc_base), params.mult))
+}
+
 pub fn monotonic_nanos() -> u64 {
     // ORDERING: Acquire pairs with the Release publication of SOURCE; the
     // payload loads below are Relaxed because they are ordered after it.
@@ -1183,5 +1228,17 @@ mod tests {
         assert_eq!(pvclock_freq_from_raw(1 << 31, 0), Some(2_000_000_000));
         assert_eq!(pvclock_freq_from_raw(1 << 31, -1), Some(4_000_000_000));
         assert_eq!(pvclock_freq_from_raw(1 << 30, 1), Some(2_000_000_000));
+    }
+
+    #[test]
+    fn qpc_fixed_point_matches_exact_division_within_one_tick() {
+        for hz in [1_000_000_000_u64, 2_419_200_000, 3_000_000_000, 4_700_000_000] {
+            let mult = qpc_mult_from_hz(hz);
+            for delta in [0_u64, 1, hz / 10_000_000, hz, 7 * hz + 12_345, 86_400 * hz] {
+                let exact = (delta as u128 * QPC_FREQUENCY_HZ as u128 / hz as u128) as u64;
+                let fast = qpc_ticks_from_delta(delta, mult);
+                assert!(fast <= exact && exact - fast <= 1, "hz={hz} delta={delta}");
+            }
+        }
     }
 }

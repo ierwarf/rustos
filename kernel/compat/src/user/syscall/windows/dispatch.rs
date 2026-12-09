@@ -67,7 +67,17 @@ pub(crate) fn dispatch_syscall(frame: &mut SyscallFrame) -> u64 {
     }
     let api = match syscall_check(frame) {
         Ok(api) => api,
-        Err(error) => return error,
+        Err(error) => {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static UNKNOWN_LOG: AtomicU32 = AtomicU32::new(0);
+            if UNKNOWN_LOG.fetch_add(1, Ordering::Relaxed) < 32 {
+                nucleus_core::debug::println_serialized(format_args!(
+                    "WIN_UNKNOWN_SYS rax={:#x} err={:#x} arg0={:#x} arg1={:#x} rip={:#x}",
+                    frame.rax, error, frame.r10, frame.rdx, frame.user_rip
+                ));
+            }
+            return error;
+        }
     };
     let Some(current) = crate::multitask::current_user_snapshot() else {
         // A Win32 syscall is never valid without its owning user task.  Do

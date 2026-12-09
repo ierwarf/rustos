@@ -1,0 +1,17 @@
+id = "win-input-probe"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "mingw-c-exe"
+source = "main.c"
+extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows", "-luser32", "-lgdi32"]
+
+[install]
+path = "apps/windows/win-input-probe/win-input-probe.exe"
+
+[[desktop.entries]]
+display_name = "win input probe"
+console_hosted = false
+weight_micros = 100

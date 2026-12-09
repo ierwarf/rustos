@@ -2582,6 +2582,26 @@ HRESULT CreateComponentEnumerator(DWORD componentTypes, DWORD options, IEnumUnkn
     if (res != ERROR_SUCCESS)
         return HRESULT_FROM_WIN32(res);
 
+#ifdef __RUSTOS__
+    {
+        static LONG wic_registered = 0;
+        if (!wic_registered && !InterlockedExchange(&wic_registered, 1))
+        {
+            HKEY probe_key;
+            if (RegOpenKeyExW(clsidkey, L"{7ED96837-96F0-4812-B211-F13C24117ED3}", 0, KEY_READ, &probe_key) == ERROR_SUCCESS)
+            {
+                RegCloseKey(probe_key);
+            }
+            else
+            {
+                extern HRESULT WINAPI DllRegisterServer(void);
+                HRESULT reg_hr = DllRegisterServer();
+                ERR("WINDBG_WIC_REG hr=%#lx\n", reg_hr);
+            }
+        }
+    }
+#endif
+
     This = malloc(sizeof(ComponentEnum));
     if (!This)
     {

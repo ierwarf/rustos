@@ -8,6 +8,7 @@ publish = false
 fontdue = "0.9.3"
 driver-domain-protocol = { path = "../../libs/driver-domain-protocol" }
 observability-client = { path = "../../libs/observability-client" }
+platform-profile = { path = "../../libs/platform-profile" }
 rustos-svc-runtime = { path = "../../libs/rustos-svc-runtime" }
 rustos-user-abi = { path = "../../libs/rustos-user-abi" }
 embedded-graphics = "0.8"
@@ -21,3 +22,4 @@ wayland-server = "0.31.13"
 
 [build-dependencies]
 fontdue = "0.9.3"
+platform-profile = { path = "../../libs/platform-profile" }

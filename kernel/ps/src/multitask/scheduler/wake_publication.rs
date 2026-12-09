@@ -719,7 +719,17 @@ unsafe fn retained_wake_admitted(
         record_blocked_wait(slot, id, binding.context.process_id, blocked_since, now);
     }
     let lifecycle = identity::lifecycle(slot);
-    let runnable = !lifecycle.retired && !lifecycle.job_stopped && !lifecycle.exec_quiesced;
+    let stop_wake_decision = crate::multitask::task_table::get(slot)
+        .win32_stop
+        .defer_wake_if_suspended();
+    let runnable = !lifecycle.retired
+        && !lifecycle.suspended
+        && !lifecycle.job_stopped
+        && !lifecycle.exec_quiesced
+        && matches!(
+            stop_wake_decision,
+            super::thread_stop_protocol::WakeSuspensionDecision::EnqueueNow
+        );
     if runnable {
         let target = if sync_wake {
             runqueue_policy::sync_wake_target_cpu(slot, eligible_cpus(slot))

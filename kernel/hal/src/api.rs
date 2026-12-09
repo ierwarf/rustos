@@ -310,10 +310,11 @@ pub mod time {
     }
 }
 
+pub use crate::arch::idt::UserExceptionFrame;
 pub use crate::hooks::{
     AnonymousPopulateStatus, HeartbeatHooks, HeartbeatSnapshot, InputEventQueueDebugSnapshot,
-    InterruptHooks, PopulateCurrentAnonymousPageHook, TaskHooks, UserFaultDisposition,
-    populate_current_anonymous_page, register_kernel_stack_fault_hooks,
+    InterruptHooks, PopulateCurrentAnonymousPageHook, TaskHooks, TryDispatchUserExceptionHook,
+    UserFaultDisposition, populate_current_anonymous_page, register_kernel_stack_fault_hooks,
     register_populate_anonymous_page_hook,
 };
 pub use boot::{

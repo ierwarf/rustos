@@ -3006,8 +3006,10 @@ GpStatus WINGDIPAPI GdipLoadImageFromFile(GDIPCONST WCHAR* filename,
 
     stat = GdipCreateStreamOnFile(filename, GENERIC_READ, &stream);
 
-    if (stat != Ok)
+    if (stat != Ok) {
+        ERR("WINDBG_GDIP_STREAM file=%s stat=%d\n", debugstr_w(filename), stat);
         return OutOfMemory;
+    }
 
     stat = GdipLoadImageFromStream(stream, image);
 
@@ -3807,14 +3809,23 @@ static GpStatus initialize_decoder_wic(IStream *stream, REFGUID container, IWICB
     TRACE("%p,%s\n", stream, wine_dbgstr_guid(container));
 
     hr = WICCreateImagingFactory_Proxy(WINCODEC_SDK_VERSION, &factory);
-    if (FAILED(hr)) return hresult_to_status(hr);
+    if (FAILED(hr))
+    {
+        ERR("WINDBG_GDIP_WIC factory hr=%#lx\n", hr);
+        return hresult_to_status(hr);
+    }
     hr = IWICImagingFactory_CreateDecoder(factory, container, NULL, decoder);
     IWICImagingFactory_Release(factory);
-    if (FAILED(hr)) return hresult_to_status(hr);
+    if (FAILED(hr))
+    {
+        ERR("WINDBG_GDIP_WIC create_decoder hr=%#lx\n", hr);
+        return hresult_to_status(hr);
+    }
 
     hr = IWICBitmapDecoder_Initialize(*decoder, stream, WICDecodeMetadataCacheOnLoad);
     if (FAILED(hr))
     {
+        ERR("WINDBG_GDIP_WIC init hr=%#lx\n", hr);
         IWICBitmapDecoder_Release(*decoder);
         return hresult_to_status(hr);
     }

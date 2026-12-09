@@ -649,6 +649,7 @@ dependencies = [
  "lazy_static",
  "nucleus-core",
  "object",
+ "platform-profile",
  "rustos-user-abi",
  "spin 0.10.0",
  "trace-loc-macro",
@@ -804,6 +805,7 @@ name = "loaderd"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "platform-profile",
  "rustos-component-model",
  "rustos-image-admission",
  "rustos-release-verifier",
@@ -960,6 +962,13 @@ name = "pkg-config"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
+
+[[package]]
+name = "platform-profile"
+version = "0.1.0"
+dependencies = [
+ "rustos-user-abi",
+]
 
 [[package]]
 name = "ppv-lite86"
@@ -1547,6 +1556,7 @@ dependencies = [
  "keyboard-core",
  "libc",
  "observability-client",
+ "platform-profile",
  "runtime-control",
  "rustos-svc-runtime",
  "rustos-user-abi",
@@ -1791,6 +1801,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "winsrvd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustos-svc-runtime",
+ "rustos-user-abi",
+]
+
+[[package]]
 name = "wit-bindgen"
 version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1918,6 +1937,7 @@ dependencies = [
  "fatfs",
  "fs-err",
  "libc",
+ "platform-profile",
  "runtime-control",
  "rustos-driver-domain-host",
  "rustos-fault-injection",

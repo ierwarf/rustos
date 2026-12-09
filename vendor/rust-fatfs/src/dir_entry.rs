@@ -543,7 +543,31 @@ pub struct DirEntry<'a, IO: ReadWriteSeek, TP, OCC> {
     pub(crate) fs: &'a FileSystem<IO, TP, OCC>,
 }
 
+/// Owned, decoded directory slots. It contains no filesystem reference and
+/// may only be rebound to the same directory on unchanged media.
+#[derive(Clone)]
+pub struct DirEntrySnapshot {
+    pub(crate) data: DirFileEntryData,
+    pub(crate) short_name: ShortName,
+    #[cfg(feature = "lfn")]
+    pub(crate) lfn_utf16: LfnBuffer,
+    pub(crate) entry_pos: u64,
+    pub(crate) offset_range: (u64, u64),
+}
+
 impl<IO: ReadWriteSeek, TP, OCC> DirEntry<'_, IO, TP, OCC> {
+    #[must_use]
+    pub fn snapshot(&self) -> DirEntrySnapshot {
+        DirEntrySnapshot {
+            data: self.data.clone(),
+            short_name: self.short_name.clone(),
+            #[cfg(feature = "lfn")]
+            lfn_utf16: self.lfn_utf16.clone(),
+            entry_pos: self.entry_pos,
+            offset_range: self.offset_range,
+        }
+    }
+
     /// Byte position of the first slot (LFN or SFN) of this entry in its parent directory stream.
     pub fn dir_stream_start(&self) -> u64 {
         self.offset_range.0

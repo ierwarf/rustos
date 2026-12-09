@@ -27,11 +27,6 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MIN_FONT_SIZE_PX: u16 = 4;
 const MAX_FONT_SIZE_PX: u16 = 512;
 const MAX_LINE_HEIGHT_PX: u16 = 1024;
-const MIN_UTC_OFFSET_MINUTES: i32 = -12 * 60;
-const MAX_UTC_OFFSET_MINUTES: i32 = 14 * 60;
-pub(crate) const DEFAULT_DISPLAY_SCALE_PERCENT: u32 = 200;
-const MIN_DISPLAY_SCALE_PERCENT: u32 = 50;
-const MAX_DISPLAY_SCALE_PERCENT: u32 = 400;
 const MAX_LAYOUT_PX: usize = 4096;
 
 /// Major UI lengths in logical 100%-DPI pixels. All values are scaled dynamically
@@ -191,6 +186,9 @@ pub(crate) struct FontSpec {
     pub(crate) line_height_px: Option<u16>,
     pub(crate) monospace: bool,
     pub(crate) charset: Charset,
+    /// A second face for the characters `file` lacks (Hangul captions), drawn
+    /// on `file`'s line. Relative to the configuration file's directory.
+    pub(crate) fallback: Option<PathBuf>,
 }
 
 impl FontSpec {
@@ -209,6 +207,7 @@ impl FontSpec {
                 .map(|lh| scale_u16(lh, 1, MAX_LINE_HEIGHT_PX)),
             monospace: self.monospace,
             charset: self.charset,
+            fallback: self.fallback.clone(),
         }
     }
 }
@@ -249,9 +248,9 @@ fn error(line: usize, message: impl Into<String>) -> ConfigError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Section {
-    Display,
+    /// `[display]`, `[clock]` and `[locale]`: owned by `platform-profile`.
+    Platform(platform_profile::Section),
     Layout,
-    Clock,
     Font(FontRole),
 }
 
@@ -262,16 +261,14 @@ struct PartialFont {
     line_height_px: Option<u16>,
     monospace: Option<bool>,
     charset: Option<Charset>,
+    fallback: Option<PathBuf>,
 }
 
 pub(crate) fn parse(text: &str) -> Result<UiConfig, ConfigError> {
-    let mut display_scale_percent = None;
-    let mut seen_display = false;
+    let mut platform = platform_profile::PlatformParser::new();
     let mut layout = UiLayoutConfig::default();
     let mut seen_layout = false;
     let mut seen_layout_keys = std::collections::BTreeSet::new();
-    let mut clock_offset = None;
-    let mut seen_clock = false;
     let mut partial: BTreeMap<FontRole, PartialFont> = BTreeMap::new();
     let mut section = None;
 
@@ -286,24 +283,15 @@ pub(crate) fn parse(text: &str) -> Result<UiConfig, ConfigError> {
                 .strip_suffix(']')
                 .ok_or_else(|| error(line_no, "section header is missing its closing ]"))?
                 .trim();
-            section = Some(if name == "display" {
-                if seen_display {
-                    return Err(error(line_no, "duplicate [display] section"));
-                }
-                seen_display = true;
-                Section::Display
+            section = Some(if let Some(owned) = platform_profile::Section::from_name(name) {
+                platform.open(owned).map_err(|message| error(line_no, message))?;
+                Section::Platform(owned)
             } else if name == "layout" {
                 if seen_layout {
                     return Err(error(line_no, "duplicate [layout] section"));
                 }
                 seen_layout = true;
                 Section::Layout
-            } else if name == "clock" {
-                if seen_clock {
-                    return Err(error(line_no, "duplicate [clock] section"));
-                }
-                seen_clock = true;
-                Section::Clock
             } else if let Some(role_name) = name.strip_prefix("font.") {
                 let role = FontRole::from_section_name(role_name.trim())
                     .ok_or_else(|| error(line_no, format!("unknown font role `{role_name}`")))?;
@@ -325,54 +313,15 @@ pub(crate) fn parse(text: &str) -> Result<UiConfig, ConfigError> {
         }
         match section {
             None => return Err(error(line_no, "key outside any section")),
-            Some(Section::Display) => match key {
-                "scale_percent" => {
-                    if display_scale_percent.is_some() {
-                        return Err(error(line_no, "duplicate `scale_percent`"));
-                    }
-                    let percent = value
-                        .parse::<u32>()
-                        .map_err(|_| error(line_no, "`scale_percent` must be a whole number"))?;
-                    if !(MIN_DISPLAY_SCALE_PERCENT..=MAX_DISPLAY_SCALE_PERCENT).contains(&percent) {
-                        return Err(error(
-                            line_no,
-                            format!(
-                                "`scale_percent` must be within \
-                                 {MIN_DISPLAY_SCALE_PERCENT}..={MAX_DISPLAY_SCALE_PERCENT}"
-                            ),
-                        ));
-                    }
-                    display_scale_percent = Some(percent);
-                }
-                _ => return Err(error(line_no, format!("unknown display key `{key}`"))),
-            },
+            Some(Section::Platform(owned)) => platform
+                .accept(owned, key, value)
+                .map_err(|message| error(line_no, message))?,
             Some(Section::Layout) => {
                 if !seen_layout_keys.insert(key.to_string()) {
                     return Err(error(line_no, format!("duplicate `{key}`")));
                 }
                 parse_layout_key(&mut layout, key, value, line_no)?;
             }
-            Some(Section::Clock) => match key {
-                "utc_offset_minutes" => {
-                    if clock_offset.is_some() {
-                        return Err(error(line_no, "duplicate `utc_offset_minutes`"));
-                    }
-                    let minutes = value
-                        .parse::<i32>()
-                        .map_err(|_| error(line_no, "`utc_offset_minutes` must be an integer"))?;
-                    if !(MIN_UTC_OFFSET_MINUTES..=MAX_UTC_OFFSET_MINUTES).contains(&minutes) {
-                        return Err(error(
-                            line_no,
-                            format!(
-                                "`utc_offset_minutes` must be within \
-                                 {MIN_UTC_OFFSET_MINUTES}..={MAX_UTC_OFFSET_MINUTES}"
-                            ),
-                        ));
-                    }
-                    clock_offset = Some(minutes);
-                }
-                _ => return Err(error(line_no, format!("unknown clock key `{key}`"))),
-            },
             Some(Section::Font(role)) => {
                 let font = partial.get_mut(&role).expect("section inserted its font");
                 parse_font_key(font, key, value, line_no)?;
@@ -395,13 +344,15 @@ pub(crate) fn parse(text: &str) -> Result<UiConfig, ConfigError> {
                 line_height_px: font.line_height_px,
                 monospace: font.monospace.unwrap_or(false),
                 charset: font.charset.unwrap_or(Charset::Ascii),
+                fallback: font.fallback,
             },
         );
     }
+    let platform = platform.finish().map_err(|message| error(0, message))?;
     Ok(UiConfig {
-        display_scale_percent: display_scale_percent.unwrap_or(DEFAULT_DISPLAY_SCALE_PERCENT),
+        display_scale_percent: platform.scale_percent,
         layout,
-        clock_utc_offset_minutes: clock_offset.unwrap_or(0),
+        clock_utc_offset_minutes: platform.utc_offset_minutes,
         fonts,
     })
 }
@@ -496,7 +447,7 @@ fn parse_font_key(
         Ok(parsed)
     };
     match key {
-        "file" => {
+        "file" | "fallback" => {
             let path = PathBuf::from(value);
             let confined = path
                 .components()
@@ -504,10 +455,15 @@ fn parse_font_key(
             if !confined {
                 return Err(error(
                     line_no,
-                    "`file` must be a relative path without `..` or a leading `/`",
+                    format!("`{key}` must be a relative path without `..` or a leading `/`"),
                 ));
             }
-            set(&mut font.file, path, key, line_no)
+            let slot = if key == "file" {
+                &mut font.file
+            } else {
+                &mut font.fallback
+            };
+            set(slot, path, key, line_no)
         }
         "size" => set(
             &mut font.size_px,

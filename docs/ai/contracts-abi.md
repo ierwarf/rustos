@@ -66,6 +66,22 @@ See [Loader and scheduling-context contracts](abi/loader-scheduling.md#process-l
 
 See [Loader and scheduling-context contracts](abi/loader-scheduling.md#process-broker-session).
 
+## One process model for both personalities
+
+A Linux ELF and a Windows PE are the same kind of process; they differ only in
+the syscall ABI (`UserAbi`) and the personality's own platform. Process
+credentials (`uid`, `gid`, `euid`, `egid`, saved ids, `logical_admin`) live in
+one owner, `ProcessSecurityContext`; Linux `setuid`/`setres*id` write it
+through `UserProcessState::set_ids`, and `LinuxPosixPolicy` holds only
+rlimits, umask, nice and process-group/session ids. Before 2026-12-09 `setuid`
+updated a second copy, so peer credentials, `/proc`, IPC stamps and the
+`logical_admin` checks kept the pre-drop identity.
+
+Every branch on `UserAbi::Linux`/`UserAbi::Windows` in production code is
+tagged `// abi(<dispatch|identity|guard|policy>): <reason>` or listed in
+`docs/ai/abi-branch-baseline.tsv`; `cargo xtask check` (`abi-branches`) fails on
+a new untagged site. Prefer sharing the code to adding a branch.
+
 ## Scheduling-context accounting snapshot
 
 See [Loader and scheduling-context contracts](abi/loader-scheduling.md#scheduling-context-accounting-snapshot).

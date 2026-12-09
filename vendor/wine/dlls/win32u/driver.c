@@ -19,9 +19,6 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <assert.h>
 #include <pthread.h>
@@ -1037,6 +1034,23 @@ static void load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
     HWINSTA winstation;
+
+#ifdef RUSTOS_WIN32U_PE
+    extern const struct user_driver_funcs *rustos_wayland_init_driver(void);
+    const struct user_driver_funcs *rustos_driver = rustos_wayland_init_driver();
+
+    /* No explorer and no registry driver handshake on RustOS: the user driver is
+     * built into win32u. Fall back to the null driver if the compositor is unreachable. */
+    if (rustos_driver)
+    {
+        if (user_driver == &lazy_load_driver)
+            __wine_set_user_driver( rustos_driver, WINE_GDI_DRIVER_VERSION );
+        return;
+    }
+    ERR( "Failed to initialize RustOS Wayland user driver, falling back to null driver.\n" );
+    __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
+    return;
+#endif
 
     if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
     {

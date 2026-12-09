@@ -10,7 +10,7 @@ impl VfsState {
         cookie: u32,
         new_path_on_move_self: Option<&str>,
     ) {
-        if self.inotify.total_watch_count() == 0 {
+        if self.inotify.total_watch_count() == 0 && !self.win32_dir_watches.has_any() {
             return;
         }
         let (mount_id, mount_generation, node, parent_node, _) = ctx;
@@ -23,7 +23,7 @@ impl VfsState {
         } else {
             (None, None)
         };
-        let woken = self.inotify.emit_path_event(
+        let mut woken = self.inotify.emit_path_event(
             mount_id,
             mount_generation,
             node,
@@ -36,17 +36,73 @@ impl VfsState {
             cookie,
             new_path_on_move_self,
         );
+        let win32_woken = self
+            .win32_dir_watches
+            .emit_path_event(path, event_mask, is_dir);
+        for id in win32_woken {
+            if !woken.contains(&id) {
+                woken.push(id);
+            }
+        }
         if !woken.is_empty() {
             self.advance_readiness_generation(&woken);
         }
     }
 
     fn emit_inotify(&mut self, path: &str, event_mask: u32, is_dir: bool) {
-        if self.inotify.total_watch_count() == 0 {
+        if self.inotify.total_watch_count() == 0 && !self.win32_dir_watches.has_any() {
             return;
         }
         let ctx = lock_vfs_storage().inotify_path_context_locked(path);
         self.emit_inotify_with_ctx(path, ctx, event_mask, is_dir, 0, None);
+    }
+
+    fn vfs_win32_dir_notify_poll(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
+            response.status = EBADF;
+            return;
+        };
+        if handle.kind != RemoteKind::Directory {
+            response.status = ENOTDIR;
+            return;
+        }
+        let filter = request.arg0 as u32;
+        if filter == 0 {
+            response.status = EINVAL;
+            return;
+        }
+        if let Err(errno) = clean_cache::sync_inotify(true) {
+            response.status = errno;
+            return;
+        }
+        let watch_tree = request.arg1 != 0;
+        let drain = request.arg2 != 0;
+        let max_bytes = (request.arg3 as usize).min(VFS_IPC_PAYLOAD_CAPACITY);
+        if let Err(errno) =
+            self.win32_dir_watches
+                .arm_or_update(request.remote_id, &handle.path, filter, watch_tree)
+        {
+            if self.inotify.total_watch_count() == 0 && !self.win32_dir_watches.has_any() {
+                let _ = clean_cache::sync_inotify(false);
+            }
+            response.status = errno;
+            return;
+        }
+        response.aux = self.readiness_generation;
+        if drain {
+            if let Some((bytes, overflowed)) =
+                self.win32_dir_watches.drain_serialized(request.remote_id, max_bytes)
+            {
+                response.value = u64::from(overflowed);
+                if !bytes.is_empty() {
+                    write_vfs_payload_bytes(response, &bytes);
+                }
+                response.status = 0;
+                return;
+            }
+        }
+        response.value = 0;
+        response.status = -EAGAIN;
     }
 
     fn vfs_inotify_init(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
@@ -152,7 +208,7 @@ impl VfsState {
         match self.inotify.add_watch(request.remote_id, target, mask) {
             Ok(wd) => response.value = wd as u64,
             Err(errno) => {
-                if self.inotify.total_watch_count() == 0 {
+                if self.inotify.total_watch_count() == 0 && !self.win32_dir_watches.has_any() {
                     let _ = clean_cache::sync_inotify(false);
                 }
                 response.status = errno;
@@ -173,7 +229,9 @@ impl VfsState {
         match self.inotify.rm_watch(request.remote_id, wd) {
             Ok(changed) => {
                 // A failed deactivation leaves cache bypass disabled.
-                let _ = clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
+                let _ = clean_cache::sync_inotify(
+                    self.inotify.total_watch_count() != 0 || self.win32_dir_watches.has_any(),
+                );
                 if changed {
                     self.advance_readiness_generation(&[request.remote_id]);
                 }
@@ -389,19 +447,26 @@ impl VfsState {
             self.locks.release_description(remote_id);
             if closed.kind == RemoteKind::Inotify {
                 self.inotify.remove_instance(remote_id);
-                // A failed deactivation leaves cache bypass disabled.
-                let _ = clean_cache::sync_inotify(self.inotify.total_watch_count() != 0);
-            } else if matches!(closed.kind, RemoteKind::File | RemoteKind::Directory)
-                && !had_proc_snap
-                && self.inotify.total_watch_count() > 0
-            {
-                let is_dir = closed.kind == RemoteKind::Directory;
-                let mask = if !is_dir && closed.writable {
-                    linux_abi::IN_CLOSE_WRITE
-                } else {
-                    linux_abi::IN_CLOSE_NOWRITE
-                };
-                self.emit_inotify(closed.path.as_str(), mask, is_dir);
+                let _ = clean_cache::sync_inotify(
+                    self.inotify.total_watch_count() != 0 || self.win32_dir_watches.has_any(),
+                );
+            } else {
+                self.win32_dir_watches.remove_handle(remote_id);
+                if self.inotify.total_watch_count() == 0 && !self.win32_dir_watches.has_any() {
+                    let _ = clean_cache::sync_inotify(false);
+                }
+                if matches!(closed.kind, RemoteKind::File | RemoteKind::Directory)
+                    && !had_proc_snap
+                    && (self.inotify.total_watch_count() > 0 || self.win32_dir_watches.has_any())
+                {
+                    let is_dir = closed.kind == RemoteKind::Directory;
+                    let mask = if !is_dir && closed.writable {
+                        linux_abi::IN_CLOSE_WRITE
+                    } else {
+                        linux_abi::IN_CLOSE_NOWRITE
+                    };
+                    self.emit_inotify(closed.path.as_str(), mask, is_dir);
+                }
             }
             if closed.node != 0 {
                 lock_vfs_storage().unpin_node(closed.mount_id, closed.node);

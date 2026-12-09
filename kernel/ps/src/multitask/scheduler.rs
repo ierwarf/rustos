@@ -66,9 +66,16 @@ pub(in crate::multitask) mod retirement_cleanup;
 pub(in crate::multitask) mod runqueue;
 pub(in crate::multitask) mod resident;
 pub(in crate::multitask) mod pair;
-mod terminal_quarantine;
+pub(in crate::multitask) mod terminal_quarantine;
+pub(in crate::multitask) mod thread_stop_protocol;
 pub(super) mod wake_publication;
 pub(super) mod wake_retry;
+pub(in crate::multitask) mod win32_stop;
+pub use win32_stop::{
+    StoppedUserContext, Win32SuspendError, current_debug_regs, set_current_debug_regs,
+    take_current_user_rax_override, win32_park_if_self_suspended, win32_resume_thread,
+    win32_suspend_count, win32_suspend_thread, win32_with_stopped_context,
+};
 mod terminal_publication;
 pub(super) mod current_terminal;
 pub(super) mod current_observation;

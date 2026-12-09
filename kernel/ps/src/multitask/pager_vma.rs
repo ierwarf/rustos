@@ -1754,6 +1754,41 @@ pub(super) fn lookup(
     lookup_slot(handle, identity, address, access).map(|(_, region)| region)
 }
 
+/// Finds the committed publication covering `address`, regardless of which
+/// access bit (`read`/`write`/`execute`) faulted. Used by `PAGE_GUARD`
+/// handling so even a write to `PAGE_READONLY | PAGE_GUARD` triggers and
+/// clears the guard before restoring the underlying protection.
+pub(super) fn lookup_committed(
+    handle: ProcessHandle,
+    identity: ProcessIdentity,
+    address: u64,
+) -> Result<PagerVmRegionWire, PagerVmaError> {
+    let process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
+    let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
+    read_rewrite_epoch(handle, || {
+        let Some(index_tree) = slots.index() else {
+            return Err(PagerVmaError::Stale);
+        };
+        let Some(index) = index_tree.find_containing(address)? else {
+            return Err(PagerVmaError::Stale);
+        };
+        let slot = slots.get(index).ok_or(PagerVmaError::Unstable)?;
+        if !slot.may_cover(address) {
+            return Err(PagerVmaError::Stale);
+        }
+        let Some(region) = slot.snapshot()? else {
+            return Err(PagerVmaError::Stale);
+        };
+        if !region_matches_identity(region, process.slot(), identity) {
+            return Err(PagerVmaError::Stale);
+        }
+        if region.contains(address) && region.is_committed() {
+            return Ok(region);
+        }
+        Err(PagerVmaError::Stale)
+    })
+}
+
 /// Finds the publication covering `address`, and reports *which slot* holds it.
 ///
 /// Uses the per-process lock-free-readable B-tree inside `read_rewrite_epoch`
@@ -2503,9 +2538,34 @@ pub fn set_commit_state_for_process(
     end: u64,
     commit_state: u16,
 ) -> Result<Option<(u64, u64)>, PagerVmaError> {
+    commit_and_protect_for_process_with_ceiling(
+        process_id,
+        None,
+        start,
+        end,
+        None,
+        None,
+        commit_state,
+        MAX_PAGER_VMAS_PER_PROCESS,
+    )
+}
+
+/// Atomically updates `commit_state` (and optionally `prot` + present PTE flags)
+/// over `[start, end)` while honoring the target process's `ExecMemoryPolicy`.
+pub fn commit_and_protect_for_process_with_ceiling(
+    process_id: u64,
+    expected: Option<ExpectedMm>,
+    start: u64,
+    end: u64,
+    prot: Option<u32>,
+    page_flags: Option<x86_64::structures::paging::PageTableFlags>,
+    commit_state: u16,
+    ceiling: usize,
+) -> Result<Option<(u64, u64)>, PagerVmaError> {
     let retained =
         super::process_table::retain_process_by_pid(process_id).ok_or(PagerVmaError::Stale)?;
-    let _identity = retained.live_identity().ok_or(PagerVmaError::Stale)?;
+    let identity = retained.live_identity().ok_or(PagerVmaError::Stale)?;
+    ExpectedMm::check(expected, identity)?;
     let (vma_handle, vma_identity) = retained.vma_owner().ok_or(PagerVmaError::Stale)?;
     let page_count = end
         .checked_sub(start)
@@ -2514,28 +2574,52 @@ pub fn set_commit_state_for_process(
     let process = vma_handle
         .object_identity()
         .ok_or(PagerVmaError::Stale)?;
+    let ceiling = ceiling.min(MAX_PAGER_VMAS_PER_PROCESS);
     let rewritten = retained.with_state_mut(|_, state| {
-        rewrite_range(
+        if super::process_table::published_live_process_identity(retained.handle()) != Some(identity)
+            || super::process_table::published_mm_owner_identity(vma_handle) != Some(vma_identity)
+        {
+            return Err(PagerVmaError::Unstable);
+        }
+        let policy = state.address_space().exec_memory_policy();
+        if let Some(p) = prot
+            && !policy.permits(p & VM_PROT_WRITE != 0, p & VM_PROT_EXECUTE != 0)
+        {
+            return Err(PagerVmaError::Denied);
+        }
+        rewrite_range_for_policy(
             vma_handle,
             vma_identity,
             start,
             end,
-            None,
+            prot,
             Some(commit_state),
-            MAX_PAGER_VMAS_PER_PROCESS,
+            ceiling,
             build_default_vma_chunk,
+            policy,
             || {
-                if commit_state != VM_COMMIT_RESERVED {
-                    return Ok(());
+                if commit_state == VM_COMMIT_RESERVED {
+                    return state
+                        .address_space_mut()
+                        .unmap_present_prepared_pager_fault_pages_at(
+                            x86_64::VirtAddr::new(start),
+                            page_count,
+                        )
+                        .map(|_| ())
+                        .map_err(|_| PagerVmaError::Stale);
                 }
-                state
-                    .address_space_mut()
-                    .unmap_present_prepared_pager_fault_pages_at(
-                        x86_64::VirtAddr::new(start),
-                        page_count,
-                    )
-                    .map(|_| ())
-                    .map_err(|_| PagerVmaError::Stale)
+                if let Some(flags) = page_flags {
+                    return state
+                        .address_space_mut()
+                        .protect_present_prepared_pager_fault_pages_at(
+                            x86_64::VirtAddr::new(start),
+                            page_count,
+                            flags,
+                        )
+                        .map(|_| ())
+                        .map_err(|_| PagerVmaError::Stale);
+                }
+                Ok(())
             },
         )
     })?;

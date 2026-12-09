@@ -333,6 +333,7 @@ pub fn prepare_windows_process_with_address_space(
         metadata.entry_point
     };
     let loaded = LoadedProcessImage {
+        // abi(identity): the image format decides the ABI of the process it creates
         abi: UserAbi::Windows,
         address_space,
         entry: VirtAddr::new(entry),
@@ -351,6 +352,7 @@ pub fn prepare_linux_process_with_metadata(
     stack_top: u64,
 ) -> Result<PreparedProcessImage, ProcessLoadError> {
     let loaded = LoadedProcessImage {
+        // abi(identity): the image format decides the ABI of the process it creates
         abi: UserAbi::Linux,
         address_space,
         entry: VirtAddr::new(actual_entry),
@@ -510,6 +512,7 @@ fn build_process_bootstrap(
         linux_thread_state,
         windows_runtime,
     ) = match (abi, runtime) {
+        // abi(dispatch): the runtime that starts the process follows its ABI
         (UserAbi::Linux, LoadedProcessRuntime::Linux(image)) => {
             linux::initialize_linux_initial_tls(address_space, &image)?;
             let security = ProcessSecurityContext::new(launch.logical_admin);
@@ -540,8 +543,24 @@ fn build_process_bootstrap(
                 None,
             )
         }
+        // abi(dispatch): the runtime that starts the process follows its ABI
         (UserAbi::Windows, LoadedProcessRuntime::Windows(image)) => {
             let stack_pointer = initial_user_stack_top(stack_end)?;
+            if image.runtime.teb_address != 0
+                && let Some(stack) = user_stack
+            {
+                let mut bounds = [0_u8; 16];
+                bounds[0..8].copy_from_slice(&stack.reserve_end.to_le_bytes());
+                bounds[8..16].copy_from_slice(&stack.committed_start.to_le_bytes());
+                let _ = address_space.copy_into_user(
+                    VirtAddr::new(image.runtime.teb_address + 0x08),
+                    &bounds,
+                );
+                let _ = address_space.copy_into_user(
+                    VirtAddr::new(image.runtime.teb_address + 0x1478),
+                    &stack.reserve_start.to_le_bytes(),
+                );
+            }
             (stack_pointer, None, None, None, None, Some(image.runtime))
         }
         _ => {

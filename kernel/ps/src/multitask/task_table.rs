@@ -106,6 +106,10 @@ pub(in crate::multitask) struct Task {
     pub(super) context_budget: scheduler::scheduling_runtime::ContextBudgetLock,
     pub(super) creation_work: scheduler::thread_creation::work::CreationRowLeaf,
     pub(super) simd: scheduler::runqueue::simd_tls::SlotSimdState,
+    pub(super) win32_stop: scheduler::thread_stop_protocol::ThreadStopWord,
+    pub(super) win32_override_rax_valid: AtomicBool,
+    pub(super) win32_override_rax: AtomicU64,
+    pub(super) debug_regs: [AtomicU64; 6],
 }
 
 // SAFETY: Every field in `Task` is atomic, lock-protected, or (`rq_prev/next/cpu`)
@@ -197,6 +201,18 @@ impl Task {
             addr_of_mut!((*raw).creation_work)
                 .write(scheduler::thread_creation::work::new_creation_row_leaf());
             scheduler::runqueue::simd_tls::SlotSimdState::init_in_place(addr_of_mut!((*raw).simd));
+            addr_of_mut!((*raw).win32_stop)
+                .write(scheduler::thread_stop_protocol::ThreadStopWord::new_running());
+            addr_of_mut!((*raw).win32_override_rax_valid).write(AtomicBool::new(false));
+            addr_of_mut!((*raw).win32_override_rax).write(AtomicU64::new(0));
+            addr_of_mut!((*raw).debug_regs).write([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0xffff_0ff0),
+                AtomicU64::new(0x0400),
+            ]);
             Some(Box::from_raw(raw))
         }
     }

@@ -133,7 +133,7 @@ flow = "job-policy-control"
 model = "job-policy-publication/JobPolicyPublication"
 source = "kernel/ps/src/multitask/process_table/identity.rs"
 source_symbol = "published_process_job"
-source_anchors = ["PROCESS_JOB[index].store(job, Ordering::Release);", "let job = PROCESS_JOB.get(handle.index())?.load(Ordering::Acquire);", "(before == after && job != 0)"]
+source_anchors = ["identity_word::publish(&PROCESS_IDENTITY[index], committed, || {", "identity_word::store_payload(&PROCESS_JOB[index], job);", "PROCESS_JOB.get(handle.index())?,"]
 invariant = "a replacement membership cannot be resolved under the preceding process generation; bounded atomic protocol projection, not Current/MM/object retirement proof"
 loom_test = "job_policy_membership_generation_and_payload_have_one_publication"
 shuttle_test = "job_policy_membership_generation_and_payload_have_one_publication_pct"

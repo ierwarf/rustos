@@ -12,7 +12,7 @@ pub const SYS_RUSTOS_LIBRARY_OBJECT: u64 = 0x5255_0064;
 pub const LIBRARY_OBJECT_ABI_VERSION: u16 = 1;
 /// Mechanical registry envelope; which libraries are worth caching is pagerd
 /// policy (`rustos-library-cache-policy`), not a ring0 decision.
-pub const LIBRARY_OBJECT_MAX_OBJECTS: usize = 128;
+pub const LIBRARY_OBJECT_MAX_OBJECTS: usize = 512;
 /// 4 MiB, the policy's per-file ceiling. Larger files stay on the lazy path.
 pub const LIBRARY_OBJECT_MAX_PAGES: u64 = 1024;
 /// Backing namespace stamped into every VMA that maps a library object.
@@ -35,7 +35,7 @@ pub const LIBRARY_DEMAND_MAX_OBJECT_PAGES: u64 = 131_072;
 /// own frame references.
 pub const LIBRARY_DEMAND_MAX_RESIDENT_PAGES: u64 = 65_536;
 /// Demand objects that may exist at once.
-pub const LIBRARY_DEMAND_MAX_OBJECTS: usize = 32;
+pub const LIBRARY_DEMAND_MAX_OBJECTS: usize = 384;
 
 /// CREATE registers an identity and reserves `identity.len` bytes of pages.
 /// Returns the object handle (`generation << 16 | slot`).

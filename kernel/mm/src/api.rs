@@ -73,7 +73,10 @@ pub mod boot {
 }
 
 pub mod paging {
-    pub use crate::memory::address_space::USER_INACCESSIBLE_LEAF;
+    pub use crate::memory::address_space::{
+        GUARD_USER_LEAF, USER_INACCESSIBLE_LEAF, current_user_leaf_flags_at,
+        try_clear_current_guard_leaf_at,
+    };
     pub use crate::memory::paging::*;
 }
 

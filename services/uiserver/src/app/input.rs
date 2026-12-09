@@ -280,7 +280,7 @@ impl AppState {
 
         self.wayland_windows
             .iter()
-            .filter(|window| !window.drag_icon && !window.popup)
+            .filter(|window| window.has_taskbar_slot())
             .enumerate()
             .find(|(index, _)| {
                 taskbar_slot_rect(

@@ -969,10 +969,12 @@ ordered(body(placement, 'publish_metadata'), ['state.phase == 1', 'if let Some(m
     'cohort.owns_affinity(', 'state.mask = mask', 'cohort.owns_job_control(',
     'cohort.publish_admission()', 'state.phase = 2'], 'sole transaction engine keeps job and affinity rights distinct')
 cohort_source = (base.parent / 'current_identity/cohort.rs').read_text()
-ordered(body(cohort_source, 'set_job_stopped'), ['self.owns_job_control(slot, id)',
+ordered(body(cohort_source, 'set_gate'), ['self.owns_job_control(slot, id)',
     'writer.bound_task_id != Some(id)', 'writer.lifecycle.retired',
-    'writer.lifecycle.job_stopped = stopped', 'commit_writer(slot, writer)'],
+    'gate(&mut writer.lifecycle)', '*flag = want', 'commit_writer(slot, writer)'],
     'exact original job cohort never resurrects closed bindings')
+ordered(body(cohort_source, 'set_job_stopped'), ['self.set_gate(',
+    'lifecycle.job_stopped'], 'job stop uses the one exact-cohort gate writer')
 compat_signal = Path('kernel/compat/src/user/syscall/linux/support.rs').read_text()
 stop_case = compat_signal[compat_signal.index('        LocalSignalDisposition::Stop {'):compat_signal.index('        LocalSignalDisposition::Handler {')]
 ordered(stop_case, ['let Some(changed) = multitask::stop_current_linux_process(signal)',

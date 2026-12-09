@@ -894,6 +894,7 @@ mod tests {
         struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for StopOnDrop<'_> {
             fn drop(&mut self) {
+                // ORDERING: the mover's Acquire load of the flag sees the stop.
                 self.0.store(true, Ordering::Release);
             }
         }
@@ -902,18 +903,23 @@ mod tests {
             // A failing scan must still release the mover or the scope hangs.
             let _stop_guard = StopOnDrop(&stop);
             scope.spawn(|| {
+                // ORDERING: the stores below model dispatch publication, so each
+                // is Release, as the production slot and transition words are.
                 while !stop.load(Ordering::Acquire) {
                     // A real migration costs a context switch, orders of
                     // magnitude longer than one scan pass.
                     for _ in 0..200 {
                         core::hint::spin_loop();
                     }
+                    // ORDERING: clear CPU 0's transition, then publish on CPU 1.
                     transition_active[0].store(false, Ordering::Release);
                     slots[1].store(SLOT, Ordering::Release);
                     // Back to CPU 0 through CPU 1's transition.
+                    // ORDERING: CPU 1's transition is published before its slot clears.
                     transition_slots[1].store(SLOT, Ordering::Release);
                     transition_active[1].store(true, Ordering::Release);
                     slots[1].store(OTHER, Ordering::Release);
+                    // ORDERING: the transition clears before CPU 0 republishes it.
                     transition_active[1].store(false, Ordering::Release);
                     transition_slots[0].store(SLOT, Ordering::Release);
                     transition_active[0].store(true, Ordering::Release);

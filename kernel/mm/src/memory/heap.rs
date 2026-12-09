@@ -1569,9 +1569,11 @@ mod tests {
         let mut buffer = [0u64; 8];
         // SAFETY: viewing the aligned buffer as bytes.
         let bytes = unsafe { core::slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut u8, 64) };
+        // SAFETY: offset 3 plus 40 bytes stays inside the 64-byte buffer.
         assert_eq!(unsafe { first_nonzero(bytes.as_ptr().add(3), 40) }, None);
         for offset in [3usize, 9, 20, 41] {
             bytes[offset] = 7;
+            // SAFETY: offset 3 plus 41 bytes stays inside the 64-byte buffer.
             assert_eq!(unsafe { first_nonzero(bytes.as_ptr().add(3), 41) }.map(|o| o + 3), Some(offset.max(3)));
             bytes[offset] = 0;
         }

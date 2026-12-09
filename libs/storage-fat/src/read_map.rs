@@ -108,6 +108,9 @@ fn read_mapped_tracked<D: BlockDevice>(
         let res = read_via_overlay(dev, out);
         dev.scratch = scratch;
         let (bytes, _) = res?;
+        if bytes != 0 && dev.device.read_cache_proof() != Ok(Some(proof)) {
+            return Err(RangeError::Stale);
+        }
         return Ok(MappedReadOutcome { bytes, proof_serial: None, from_local_cache: false });
     }
     let out = &mut out[..want];
@@ -537,6 +540,9 @@ mod tests {
         assert_eq!(volume.device.lock().device.disk.reads, before);
         volume.device.lock().device.change_on_check = true;
         assert_eq!(detached.read_at(0, &mut out), Err(RangeError::Stale));
+        // An unaligned read bypasses the file-page cache, but not the proof.
+        assert_eq!(detached.read_at(1, &mut out[..7]), Err(RangeError::Stale));
+        assert_eq!(detached.read_at(map.len(), &mut out), Ok(0));
         {
             let mut file = volume.open_file("same.bin").unwrap();
             file.write(b"changed").unwrap();

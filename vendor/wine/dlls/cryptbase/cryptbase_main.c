@@ -47,6 +47,8 @@ static BOOL fill_random_buffer(void)
 
     if ((status = NtQuerySystemInformation( SystemInterruptInformation, random_buf, len, NULL )))
     {
+        ERR("WINDBG_RNG fill_random_buffer FAILED status=%#lx len=%lu nprocs=%lu\n",
+            status, len, NtCurrentTeb()->Peb->NumberOfProcessors);
         WARN( "failed to get random bytes, status %#lx\n", status );
         return FALSE;
     }

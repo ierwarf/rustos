@@ -36,7 +36,7 @@ use owner_bindings::{
 };
 
 mod ipc;
-mod pager;
+pub(in crate::multitask) mod pager;
 mod proc_view;
 pub use proc_view::live_user_thread_ids;
 
@@ -59,10 +59,10 @@ pub use ipc::{
 };
 pub(in crate::multitask) use ipc::settle_deferred_fast_ipc_reply_in;
 pub use pager::{
-    PagerChargeSnapshot, current_pager_charge_snapshot, current_pager_fault_install_permit,
-    current_pager_vma_snapshot, pager_vma_regions_for_process,
+    PagerChargeSnapshot, current_pager_charge_snapshot, current_pager_committed_vma_snapshot,
+    current_pager_fault_install_permit, current_pager_vma_snapshot, pager_vma_regions_for_process,
     publish_inherited_pager_vma_for_process, publish_pager_vma_for_process,
-    revoke_pager_vma_for_process,
+    publish_resident_pager_vma_for_process, revoke_pager_vma_for_process,
 };
 
 // Native witnesses model the earlier masked IRQ entry, not privileged CLI/STI.
@@ -282,6 +282,7 @@ pub fn set_linux_task_affinity(
             target_task_id,
             requested_mask,
             online_mask,
+            // abi(identity): task creation states its ABI
             crate::user::abi::UserAbi::Linux,
         )
     })?;
@@ -302,6 +303,7 @@ pub fn windows_process_affinity(
         let (_, abi, handle, _) =
             super::scheduler::stack_resources::context::current_user_binding()
                 .ok_or(AffinityError::MissingTask)?;
+        // abi(guard): the operation exists for one personality only
         if abi != crate::user::abi::UserAbi::Windows {
             return Err(AffinityError::MissingTask);
         }
@@ -348,6 +350,7 @@ pub fn set_windows_current_thread_affinity(
             0,
             requested_mask,
             online_mask,
+            // abi(identity): task creation states its ABI
             crate::user::abi::UserAbi::Windows,
         )
     })?;
@@ -504,6 +507,21 @@ pub fn current_user_abi() -> Option<UserAbi> {
             return abi;
         }
         super::scheduler::stack_resources::context::current_user_abi()
+    })
+}
+
+/// Returns the lock-free published `KiUserExceptionDispatcher` user address
+/// for the current Windows user thread, or `None` when not a live Windows
+/// process or when no dispatcher is registered. Zero locks, zero allocations,
+/// safe inside `IF=0` IDT gates.
+pub fn current_windows_exception_dispatcher() -> Option<u64> {
+    interrupts::without_interrupts(|| {
+        let (_, abi, process_handle, _) = published_current_identity()?.user_binding()?;
+        // abi(guard): the operation exists for one personality only
+        if abi != UserAbi::Windows {
+            return None;
+        }
+        process_table::published_windows_exception_dispatcher(process_handle)
     })
 }
 

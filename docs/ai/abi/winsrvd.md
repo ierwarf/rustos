@@ -11,6 +11,18 @@ Numbers that do not exist yet are written as "assigned at implementation"; ABI
 docs may quote only registered numbers (`docs/architecture/evolution-rules.md`
 section 3, `tools/xtask/src/abi_drift.rs`).
 
+> **Correction (2026-12-07, found by a KVM boot): section 2's premise is wrong.**
+> The PE `win32u.dll` Wine builds contains only `syscall` stubs
+> (`NtUserGetMessage` = `mov $0x141b,%eax; syscall`); the window/message code
+> (`SOURCES` in `dlls/win32u/Makefile.in`, the code that issues the 113 server
+> requests) is compiled only into the Unix library `win32u.so`, which RustOS does
+> not build and cannot load. So `ntdll`'s `wine_server_call` is never reached by
+> `user32`/`win32u`, and `win-ui-test` fails in its message loop because Ring0
+> rejects the `NtUser*` syscall. `winsrvd` and the `wine_server_call` client stay
+> necessary, but they only become reachable once that code runs in-process
+> (compile the `win32u` sources into the PE DLL, replacing the stubs). That port
+> is a separate, large step; see `session-handoff.md`.
+
 ## 1. Scope
 
 `winsrvd` is the replacement for the **window-system half** of `wineserver`:
@@ -56,10 +68,19 @@ channel), plus the wake-up (section 8).
 
 ## 3. Process model
 
-- `services/winsrvd`: a supervised Ring3 service with a new `IPC_SERVICE_*` id
-  (number assigned at implementation; 16 is the next unused value, 5 and 13 are
-  permanently unassigned, 15 is `INITD`). Manifest and startup follow
-  `docs/guides/add-service.md`, started like `uiserver`.
+- `services/winsrvd`: an ordinary `startup = "desktop"` std service started
+  like `uiserver`. It has **no `IPC_SERVICE_*` id and no rootd policy row**
+  (decided 2026-12-07): the kernel service registry is
+  `MAX_SERVICE_ENDPOINTS = 16` with ids 1..=15 all assigned or retired, so a
+  new id would mean raising the registry, bumping the service-policy ABI and
+  adding rootd manifest rows and a capability bit for a service that needs no
+  endpoint authority. Every authority `winsrvd` needs is derived from its
+  client connections instead (sections 5 and 8). The service binds
+  `$XDG_RUNTIME_DIR/winsrvd-0` (default `/run/user/<uid>/winsrvd-0`, node mode
+  0666 inside the 0700 session directory, like the Wayland socket).
+  Known limitation: another process of the same uid could bind that path
+  first; clients then talk to it, but it can signal only tokens published by
+  processes that connected to it, and a client's own authority never widens.
 - One service instance per Windows session; the session id is its identity for
   sections 7 and 11. A prefix/desktop boundary is a winstation, not a process.
 - Single-threaded event loop over the listening socket and client sockets. It
@@ -97,18 +118,17 @@ channel), plus the wake-up (section 8).
   socket's peer credentials, never a request field. Requests that name a pid,
   tid or handle are validated against that process.
 - Threads inside one process are mutually trusted (as on Windows), so a thread
-  claiming a sibling's tid harms only its own process. What must be prevented
-  is claiming a tid of **another** process. `SocketCredentials` has no tid and
-  is not extended (it mirrors `SO_PEERCRED`). Instead the hello on each
-  per-thread connection is checked once with the kernel operation
-  `THREAD_LIVE(pid, tid)` (section 8), which answers whether `tid` is a live
-  Windows thread of `pid`. Precedent: `thread_runnable(pid, id)` in
-  `kernel/ps/src/multitask/scheduler/current_observation.rs` does the same
-  lookup for Linux threads (`Target::capture(id)`, `process_id == pid`, ABI
-  check); the new function is the Windows-ABI counterpart.
-- A hello whose tid is not live in the peer's process closes the connection.
-  A later request that names another tid (`get_thread_desktop`, ...) is
-  checked the same way and fails with `STATUS_INVALID_CID` otherwise.
+  claiming a sibling's tid harms only its own process. The hello's tid is the
+  client's claim; the server keys all thread state by `(peer pid, tid)`, so a
+  process can never address another process's thread state. No kernel tid
+  check exists or is needed for that guarantee. `SocketCredentials` carries no
+  tid and is not extended (it mirrors `SO_PEERCRED`).
+- A request that names a tid (`get_thread_desktop`, ...) is resolved inside
+  the caller's own process; a tid that has no connection fails with
+  `STATUS_INVALID_CID`.
+- Wire hello (16 bytes, little endian): `{magic 'WSRV' = 0x56525357,
+  SERVER_PROTOCOL_VERSION, tid, 0}`; reply `{status, protocol version}`. Any
+  mismatch closes the connection.
 
 ## 6. Request catalogue and phases
 
@@ -135,6 +155,10 @@ reply path, never a fake success.
   `get_window_layered_info`, `set_window_layered_info`, `get_visible_region`,
   `get_update_region`, `redraw_window`, `is_window_hung`, `add_user_atom`,
   `get_user_atom_name`, `get_cursor_history`.
+  `get_window_children_from_point` returns every visible, hit-testable window on the point in z order
+  (descendants before their window, the queried parent last, `WS_EX_LAYERED|TRANSPARENT` and disabled children
+  skipped, `paint.shape` honoured) through `geometry::windows_from_point`; win32u's `window_from_point` relies on
+  the parent being in the list, or `process_mouse_message` drops the message.
 - **P2 message queue and input state:** `get_msg_queue`,
   `get_msg_queue_handle`, `get_process_idle_event`, `set_queue_mask`,
   `get_queue_status`, `send_message`, `get_message`, `reply_message`,
@@ -193,49 +217,49 @@ table covers exactly that set, with the refused ones answering
 message arrives. The client's wait stays an ordinary NT wait, so
 `MsgWaitForMultipleObjects` needs no special case.
 
-The kernel mechanism is **two syscalls, split by who may call**:
+The kernel mechanism is one Windows-side op and one native syscall, with the
+authority derived from the connection rather than from a service id:
 
-- A Windows-side operation `WIN32_UI_PUBLISH_EVENT`, added as a new op of the
-  existing Windows-only `SYS_RUSTOS_WIN32_UI_TRANSPORT` (it already multiplexes
-  `WIN32_UI_*` ops in `kernel/compat/src/user/syscall/linux/win32_ui_transport.rs`;
-  no new syscall number for this side).
-- A native service syscall `SYS_RUSTOS_WINSRV` (number assigned at
-  implementation), callable only by the owner of the winsrvd endpoint, with
-  ops `SIGNAL_EVENT`, `REGISTER_SECTION`, `THREAD_LIVE`. Windows and Linux
-  personalities dispatch separately, which is why the publish side cannot
-  share the service-only syscall.
-
-The operations are:
-
-1. **PUBLISH** (`WIN32_UI_PUBLISH_EVENT`): a Windows process passes its own unnamed queue event handle
-   and receives a non-reusable token. The kernel resolves the handle in the
-   caller's table and stores a `Weak<Win32SyncObject>`.
-2. **SIGNAL** (`SIGNAL_EVENT`): only a process for which
-   `process_owns_live_service_endpoint(pid, IPC_SERVICE_WINSRVD)` is true may
-   pass a token. The kernel upgrades the `Weak`; success runs the same
-   signalling body as `nt_modify_event`, refactored to take the object instead
-   of a handle in the current process. A dead process makes the upgrade fail
-   and SIGNAL is a no-op reporting that fact; PUBLISH prunes dead entries.
+- `WIN32_UI_PUBLISH_EVENT` (op 8 of `SYS_RUSTOS_WIN32_UI_TRANSPORT`): a Windows
+  thread passes its own unnamed event handle and receives a non-reusable
+  token (`1..=u32::MAX`). The kernel resolves the handle in the caller's table
+  and stores a `Weak<Win32SyncObject>` with the caller's pid
+  (`kernel/compat/src/user/syscall/windows/sync/winsrv_wake.rs`).
+- `SYS_RUSTOS_WINSRV_SIGNAL (0x5255_0076)`: `(fd, token)`. `fd` is the
+  caller's accepted stream socket. The kernel takes the socket's peer pid
+  (the connect-time credentials) and requires it to equal the token's
+  publisher; then it runs the same body as `NtSetEvent`
+  (`modify_event_object`, shared with `nt_modify_event`). Errors: `EBADF` fd is
+  not a connected socket, `EINVAL` unknown token, `EPERM` peer is not the
+  publisher, `ESRCH` the event or its process is gone.
 
 Properties:
 
-- The service can signal only objects their owner explicitly published; it can
-  never touch an arbitrary event, and a token does not reveal a handle value.
-- The token table is a kernel allocation a process can cause. Each entry is
-  charged to the publishing process's Job under `JOB_KMEM_CLASS_HANDLE_TABLE`
-  (an entry is a handle-table-like reference; a new class is added only if
-  measurement shows it distorts that class), the per-process cap is 16 tokens
-  (one queue event per thread is the real need; a process with more than 16
-  GUI threads gets `STATUS_QUOTA_EXCEEDED`), and entries are released on
-  process teardown. Caps are constants in one module.
-- The same mechanism also covers the `idle_event` and any other event
-  `winsrvd` must set on a client's behalf.
-- `THREAD_LIVE(pid, tid)` answers whether `tid` is a live Windows thread of
-  `pid` (section 5) and also takes a bounded batch for the liveness sweep
-  (section 10); it is O(batch) with the batch capped.
-- New or changed lock-free state here gets a Loom/Shuttle proof
-  (`docs/ai/ring-proofs.md`); lock order against `WIN32_SYNC_WAITERS` is
-  recorded in the SMP contract when implemented.
+- A caller can signal only an event whose owner process is connected to it
+  through a socket it holds. No process can signal an arbitrary event, and a
+  token does not reveal a handle value.
+- The table is bounded by construction: 256 live tokens per process and 2048
+  in total (`WINSRV_WAKE_*`), checked before insertion after pruning dead
+  entries; a full table is `ENOSPC`. Entries hold a `Weak` reference and cost
+  no kernel object lifetime; a dead event or process makes the token `ESRCH`.
+- The table lock (`CompatWaitset` class) is never held together with
+  `WIN32_SYNC_WAITERS`: signal upgrades the `Weak`, drops the table lock, then
+  sets the event. The last strong reference is never released under the lock.
+- Because `get_msg_queue_handle` must return a handle in the client, the
+  client `ntdll` shim creates the event, publishes it and tells the server
+  the token on the same connection (private request id `0xFFFF_0001`,
+  token at offset 12) before returning the handle to `win32u`.
+- The same mechanism covers `get_process_idle_event` and any other event the
+  server sets on a client's behalf.
+  Status: `get_process_idle_event` still replies `STATUS_NOT_IMPLEMENTED`
+  (the event-token mechanism is not wired for it), so `WaitForInputIdle`
+  fails instead of reporting an idle process.
+- `get_window_list` follows the Wine server contract: with `children == 0` the
+  request `handle` names the first window of a sibling run; with
+  `children != 0` it is the parent (the desktop top window when zero) and the
+  list recurses. `get_window_info` with size 0 returns only `last_active`.
+- `update_rawinput_devices` stores the registrations per process;
+  `get_rawinput_buffer` always reports an empty queue (no raw input source).
 
 ## 9. Session shared memory
 
@@ -244,10 +268,10 @@ Properties:
   existing named-section registry is populated only by NT create and hands out
   read-write protection, so two kernel changes are required:
   (a) a way for the service to register a memfd under that name (authorised
-  like SIGNAL, by owning the winsrvd endpoint), and (b) `nt_open_section` must
+  by connection, like SIGNAL: not yet designed in detail, see the handoff), and (b) `nt_open_section` must
   honour read-only: a client must not be able to map the section writable,
   because it holds the user-handle table and seqlock words every process
-  trusts. (a) is `REGISTER_SECTION` of section 8; (b) is a change to
+  trusts. (b) is a change to
   `nt_open_section`/`NtMapViewOfSection` so that a section registered
   read-only maps only `PAGE_READONLY`, independent of the requested access.
 - Layout is `session_shm_t` and `shared_object_t` from `server_protocol.h`.
@@ -270,19 +294,16 @@ Properties:
   then destroys that process's windows, queues, hooks, timers, clipboard
   ownership and winstation references, frees the user handles (bumping
   generations), and wakes affected waiters.
-- **Thread exit inside a live process** has two paths. Normal exit: the
-  patched `RtlExitUserThread` sends a thread-exit request and closes the
-  thread's connection (the fd table is process-wide, so closing is explicit).
-  Abnormal exit (`NtTerminateThread` from another thread, a fault that kills
-  one thread): no EOF occurs, so the service runs a **liveness sweep** with
-  `THREAD_LIVE` over the threads it tracks, at most once per second while it
-  tracks any thread that owns a window or queue, and also before it acts on a
-  window whose owner thread's liveness is unknown. A thread found dead gets the
-  same teardown as a normal exit. The sweep is the one polling element in this
-  design; its owner is the service, its period is a named constant, and it is
-  a backstop (the kernel gives no thread-exit notification and none is added,
-  because a competing service-side implementation is possible, see
-  `evolution-rules.md` section 1).
+- **Thread exit inside a live process.** Normal exit: the patched
+  `RtlExitUserThread` closes the thread's connection (the fd table is
+  process-wide, so closing is explicit) and the server tears the thread's state
+  down on EOF. Abnormal exit (`NtTerminateThread` from another thread, a fault
+  that kills one thread): no EOF occurs because the descriptor stays in the
+  process fd table, so the thread's windows, queue and timers persist until the
+  process ends. This differs from Windows/Wine and is a **known limitation**,
+  chosen over adding a kernel thread-exit notification or a polling liveness
+  sweep (2026-12-07 revision; the earlier `THREAD_LIVE` sweep was dropped with
+  the service-id design). Revisit if a real program terminates GUI threads.
 - The service never waits on a client. Cross-thread `send_message` records a
   pending message in the receiver's queue and signals the receiver's queue
   event; the sender's own `get_message_reply` wait is a client-side NT wait
@@ -354,15 +375,15 @@ driver is designed; the driver's own contract will be a separate file.
 
 Resolved here (2026-12-07, with the evidence cited above):
 
-1. Thread identity: per-thread connection plus one `THREAD_LIVE(pid, tid)`
-   check at hello (section 5); the process is the security boundary.
+1. Thread identity: per-thread connection keyed by `(peer pid, claimed tid)`
+   (section 5); the process is the security boundary; no kernel tid check.
 2. Handle range: service-owned numbers from `0x7001_0000`; `NtClose` and
    `NtDuplicateObject` on it fail (section 7).
-3. Connection granularity: per thread; thread exit by explicit request, with a
-   liveness-sweep backstop (sections 4, 10).
-4. Kernel mechanism shape: a Windows-side op on the existing transport syscall
-   plus one native service syscall with three ops (section 8); token cap and
-   kmem class stated there.
+3. Connection granularity: per thread; thread exit by closing the connection;
+   abnormal thread death is a known limitation (sections 4, 10).
+4. Kernel mechanism shape: a Windows-side publish op on the existing transport
+   syscall plus one native signal syscall whose authority is the caller's own
+   connected socket (section 8); caps stated there. No service id.
 5. Section sizing: 32,744 table entries x 32 bytes plus a 16 MiB sparse pool
    (section 9).
 6. Wine drift: `vendor/wine/server/` is not vendored, so

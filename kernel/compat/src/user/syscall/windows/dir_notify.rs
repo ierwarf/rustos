@@ -1,0 +1,679 @@
+//! Windows NT `NtNotifyChangeDirectoryFile` (`ReadDirectoryChangesW`).
+//!
+//! Arms per-directory watches in `vfsd` over `VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL`
+//! and formats `FILE_NOTIFY_INFORMATION` records inside the owning Win32
+//! process's own address-space context. Asynchronous requests arm wait/event/APC
+//! completion and wake through `WAITSET_PROVIDER_VFSD` notifications.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
+use rustos_user_abi::windows::{
+    STATUS_CANCELLED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOTIFY_ENUM_DIR,
+    STATUS_PENDING, STATUS_SUCCESS,
+};
+
+use super::super::SyscallFrame;
+use super::super::linux::service_ops::vfs_socket::{
+    self, Win32DirNotifyPollResult,
+};
+use super::nt_dispatch::{
+    current_win32_pid, linux_errno_to_ntstatus, map_win32_file_handle, read_stack_arg,
+    write_io_status,
+};
+use super::sync;
+use crate::multitask;
+use crate::user::process_state::Win32SyncObject;
+use crate::user::sysops::usermem;
+
+const FILE_NOTIFY_VALID_MASK: u32 = 0x0000_01ff;
+
+struct PendingDirNotify {
+    pid: u64,
+    tid: u64,
+    fd: u64,
+    remote_id: u64,
+    local_dir_path: Option<String>,
+    file_handle: u64,
+    filter: u32,
+    watch_tree: bool,
+    buffer: u64,
+    buffer_size: usize,
+    io_status_ptr: u64,
+    event_obj: Option<Arc<Win32SyncObject>>,
+    apc_routine: u64,
+    apc_ctx: u64,
+    ready: bool,
+}
+
+struct LocalDirWatch {
+    pid: u64,
+    fd: u64,
+    dir_path: String,
+    filter: u32,
+    watch_tree: bool,
+    events: VecDeque<(u32, String)>,
+    overflowed: bool,
+}
+
+struct DirNotifyState {
+    pending: Vec<PendingDirNotify>,
+    local_watches: Vec<LocalDirWatch>,
+}
+
+static WIN32_PENDING_DIR_NOTIFIES: TrackedSpinLock<
+    DirNotifyState,
+    { LockClass::CompatWaitset as u8 },
+> = TrackedSpinLock::new(DirNotifyState {
+    pending: Vec::new(),
+    local_watches: Vec::new(),
+});
+
+fn local_rel_path(dir_path: &str, changed_path: &str, watch_tree: bool) -> Option<String> {
+    let dir = dir_path.trim_end_matches('/');
+    let rest = if dir.is_empty() {
+        changed_path.strip_prefix('/')?
+    } else {
+        changed_path.strip_prefix(dir)?.strip_prefix('/')?
+    };
+    if rest.is_empty() || (!watch_tree && rest.contains('/')) {
+        return None;
+    }
+    Some(rest.replace('/', "\\"))
+}
+
+fn serialize_local_events(watch: &mut LocalDirWatch, max_payload: usize) -> Win32DirNotifyPollResult {
+    let mut payload = Vec::new();
+    let mut overflowed = watch.overflowed;
+    while let Some((action, rel)) = watch.events.front() {
+        let name_bytes = rel.as_bytes();
+        let rec_len = 6usize.saturating_add(name_bytes.len());
+        if payload.len().saturating_add(rec_len) > max_payload {
+            if payload.is_empty() {
+                overflowed = true;
+                watch.events.pop_front();
+            }
+            break;
+        }
+        payload.extend_from_slice(&action.to_le_bytes());
+        payload.extend_from_slice(&(name_bytes.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        payload.extend_from_slice(name_bytes);
+        watch.events.pop_front();
+    }
+    watch.overflowed = false;
+    Win32DirNotifyPollResult {
+        remote_id: 0,
+        ready: true,
+        overflowed,
+        payload,
+    }
+}
+
+fn encode_file_notify_records(payload: &[u8], buffer_size: usize) -> Result<Vec<u8>, ()> {
+    if buffer_size < 16 {
+        return Err(());
+    }
+    let mut records: Vec<(u32, Vec<u16>)> = Vec::new();
+    let mut off = 0usize;
+    while off + 6 <= payload.len() {
+        let action = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap_or([0; 4]));
+        let name_len = u16::from_le_bytes(payload[off + 4..off + 6].try_into().unwrap_or([0; 2]))
+            as usize;
+        off += 6;
+        if off + name_len > payload.len() {
+            break;
+        }
+        if let Ok(rel) = core::str::from_utf8(&payload[off..off + name_len]) {
+            let utf16: Vec<u16> = rel.encode_utf16().collect();
+            records.push((action, utf16));
+        }
+        off += name_len;
+    }
+    if records.is_empty() {
+        return Err(());
+    }
+
+    let mut out = Vec::new();
+    let mut last_entry_start = None;
+    for (action, utf16) in records {
+        let name_byte_len = utf16.len() * 2;
+        let raw_len = 12 + name_byte_len;
+        let aligned_len = raw_len.next_multiple_of(4);
+        if out.len() + aligned_len > buffer_size {
+            if last_entry_start.is_none() {
+                return Err(());
+            }
+            break;
+        }
+        if let Some(prev_start) = last_entry_start {
+            let delta = (out.len() - prev_start) as u32;
+            out[prev_start..prev_start + 4].copy_from_slice(&delta.to_le_bytes());
+        }
+        let start = out.len();
+        out.extend_from_slice(&0_u32.to_le_bytes()); // NextEntryOffset (patched if another follows)
+        out.extend_from_slice(&action.to_le_bytes());
+        out.extend_from_slice(&(name_byte_len as u32).to_le_bytes());
+        for ch in utf16 {
+            out.extend_from_slice(&ch.to_le_bytes());
+        }
+        out.resize(start + aligned_len, 0);
+        last_entry_start = Some(start);
+    }
+    Ok(out)
+}
+
+fn deliver_poll_result_to_current_user(
+    result: &Win32DirNotifyPollResult,
+    buffer: u64,
+    buffer_size: usize,
+    io_status_ptr: u64,
+    event_obj: Option<&Arc<Win32SyncObject>>,
+    apc_routine: u64,
+    apc_ctx: u64,
+    tid: u64,
+) -> (u64, u64) {
+    let (iosb_status, iosb_info) = if buffer == 0 || result.overflowed || result.payload.is_empty() {
+        (STATUS_NOTIFY_ENUM_DIR, 0)
+    } else if let Ok(bytes) = encode_file_notify_records(&result.payload, buffer_size) {
+        if usermem::write_current_user_bytes(buffer, &bytes).is_err() {
+            (STATUS_INVALID_PARAMETER, 0)
+        } else {
+            (STATUS_SUCCESS, bytes.len() as u64)
+        }
+    } else {
+        (STATUS_NOTIFY_ENUM_DIR, 0)
+    };
+    write_io_status(io_status_ptr, iosb_status, iosb_info);
+    if let Some(ev) = event_obj {
+        let _ = sync::modify_event_object(ev, true, false);
+    }
+    if apc_routine != 0 && tid != 0 {
+        let _ = sync::queue_user_apc(tid, apc_routine, [apc_ctx, io_status_ptr, 0]);
+    }
+    (iosb_status, iosb_info)
+}
+
+pub(super) fn notify_vfs_dir_change(remote_id: u64) {
+    let mut handle_wakes: Vec<(u64, u64)> = Vec::new();
+    let mut alert_tids: Vec<u64> = Vec::new();
+    let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::new();
+    {
+        let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+        for entry in state.pending.iter_mut() {
+            if entry.local_dir_path.is_none() && entry.remote_id == remote_id && !entry.ready {
+                entry.ready = true;
+                handle_wakes.push((entry.pid, entry.file_handle));
+                if let Some(ev) = entry.event_obj.clone() {
+                    events_to_signal.push(ev);
+                }
+                if entry.apc_routine != 0 && entry.tid != 0 {
+                    alert_tids.push(entry.tid);
+                }
+            }
+        }
+    }
+    for ev in events_to_signal {
+        let _ = sync::modify_event_object(&ev, true, false);
+    }
+    for (pid, handle) in handle_wakes {
+        sync::wake_handle_waiters(pid, handle);
+    }
+    for tid in alert_tids {
+        sync::wake_alert_waiter(tid);
+    }
+}
+
+pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
+    let mut handle_wakes: Vec<(u64, u64)> = Vec::new();
+    let mut alert_tids: Vec<u64> = Vec::new();
+    let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::new();
+    {
+        let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+        let mut matched: Vec<(u64, u64)> = Vec::new();
+        for watch in state.local_watches.iter_mut() {
+            if (watch.filter & filter) == 0 {
+                continue;
+            }
+            if let Some(rel) = local_rel_path(&watch.dir_path, path, watch.watch_tree) {
+                if watch.events.len() < 256 {
+                    watch.events.push_back((action, rel));
+                } else {
+                    watch.overflowed = true;
+                }
+                matched.push((watch.pid, watch.fd));
+            }
+        }
+        for entry in state.pending.iter_mut() {
+            if entry.local_dir_path.is_some()
+                && !entry.ready
+                && matched.iter().any(|&(p, f)| p == entry.pid && f == entry.fd)
+            {
+                entry.ready = true;
+                handle_wakes.push((entry.pid, entry.file_handle));
+                if let Some(ev) = entry.event_obj.clone() {
+                    events_to_signal.push(ev);
+                }
+                if entry.apc_routine != 0 && entry.tid != 0 {
+                    alert_tids.push(entry.tid);
+                }
+            }
+        }
+    }
+    for ev in events_to_signal {
+        let _ = sync::modify_event_object(&ev, true, false);
+    }
+    for (pid, handle) in handle_wakes {
+        sync::wake_handle_waiters(pid, handle);
+    }
+    for tid in alert_tids {
+        sync::wake_alert_waiter(tid);
+    }
+}
+
+pub(super) fn has_pending_for_handle(pid: u64, handle: u64) -> bool {
+    WIN32_PENDING_DIR_NOTIFIES
+        .lock()
+        .pending
+        .iter()
+        .any(|p| p.pid == pid && p.file_handle == handle)
+}
+
+pub(super) fn is_ready_for_handle(pid: u64, handle: u64) -> bool {
+    let state = WIN32_PENDING_DIR_NOTIFIES.lock();
+    let mut found = false;
+    for p in state
+        .pending
+        .iter()
+        .filter(|p| p.pid == pid && p.file_handle == handle)
+    {
+        found = true;
+        if p.ready {
+            return true;
+        }
+    }
+    !found
+}
+
+pub(super) fn flush_ready_for_current_process() {
+    let cur_pid = current_win32_pid();
+    let ready_entries: Vec<PendingDirNotify> = {
+        let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+        let mut drained = Vec::new();
+        let mut i = 0;
+        while i < state.pending.len() {
+            if state.pending[i].pid == cur_pid && state.pending[i].ready {
+                drained.push(state.pending.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        drained
+    };
+    for entry in ready_entries {
+        let max_payload = if entry.buffer == 0 {
+            0
+        } else {
+            entry.buffer_size.min(4096)
+        };
+        if entry.local_dir_path.is_some() {
+            let local_res = {
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                if let Some(watch) = state
+                    .local_watches
+                    .iter_mut()
+                    .find(|w| w.pid == entry.pid && w.fd == entry.fd)
+                    && (!watch.events.is_empty() || watch.overflowed)
+                {
+                    Some(serialize_local_events(watch, max_payload))
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = local_res {
+                deliver_poll_result_to_current_user(
+                    &res,
+                    entry.buffer,
+                    entry.buffer_size,
+                    entry.io_status_ptr,
+                    entry.event_obj.as_ref(),
+                    entry.apc_routine,
+                    entry.apc_ctx,
+                    entry.tid,
+                );
+                sync::wake_handle_waiters(entry.pid, entry.file_handle);
+            } else {
+                WIN32_PENDING_DIR_NOTIFIES
+                    .lock()
+                    .pending
+                    .push(PendingDirNotify {
+                        ready: false,
+                        ..entry
+                    });
+            }
+            continue;
+        }
+        match vfs_socket::kernel_vfs_win32_dir_notify_poll(
+            entry.fd,
+            entry.filter,
+            entry.watch_tree,
+            true,
+            max_payload,
+        ) {
+            Ok(res) if res.ready => {
+                deliver_poll_result_to_current_user(
+                    &res,
+                    entry.buffer,
+                    entry.buffer_size,
+                    entry.io_status_ptr,
+                    entry.event_obj.as_ref(),
+                    entry.apc_routine,
+                    entry.apc_ctx,
+                    entry.tid,
+                );
+                sync::wake_handle_waiters(entry.pid, entry.file_handle);
+            }
+            Ok(_) => {
+                // Coalesced or consumed by another waiter; re-arm silently.
+                WIN32_PENDING_DIR_NOTIFIES
+                    .lock()
+                    .pending
+                    .push(PendingDirNotify {
+                        ready: false,
+                        ..entry
+                    });
+            }
+            Err(_) => {
+                write_io_status(entry.io_status_ptr, STATUS_CANCELLED, 0);
+                if let Some(ev) = entry.event_obj.as_ref() {
+                    let _ = sync::modify_event_object(ev, true, false);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn cancel_for_handle(pid: u64, file_handle: u64, io_status_filter: u64) -> usize {
+    let cancelled: Vec<PendingDirNotify> = {
+        let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < state.pending.len() {
+            let matches = state.pending[i].pid == pid
+                && state.pending[i].file_handle == file_handle
+                && (io_status_filter == 0 || state.pending[i].io_status_ptr == io_status_filter);
+            if matches {
+                out.push(state.pending.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    };
+    let count = cancelled.len();
+    for entry in cancelled {
+        write_io_status(entry.io_status_ptr, STATUS_CANCELLED, 0);
+        if let Some(ev) = entry.event_obj.as_ref() {
+            let _ = sync::modify_event_object(ev, true, false);
+        }
+        if entry.apc_routine != 0 && entry.tid != 0 {
+            let _ = sync::queue_user_apc(entry.tid, entry.apc_routine, [entry.apc_ctx, entry.io_status_ptr, 0]);
+        }
+    }
+    if count > 0 {
+        sync::wake_handle_waiters(pid, file_handle);
+    }
+    count
+}
+
+pub(super) fn forget_process(pid: u64) {
+    let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+    state.pending.retain(|entry| entry.pid != pid);
+    state.local_watches.retain(|watch| watch.pid != pid);
+}
+
+pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
+    let (file_handle, event_handle, apc_routine, apc_ctx) =
+        (frame.r10, frame.rdx, frame.r8, frame.r9);
+    let io_status_ptr = read_stack_arg(frame, 4).unwrap_or(0);
+    let buffer = read_stack_arg(frame, 5).unwrap_or(0);
+    let buffer_size = read_stack_arg(frame, 6).unwrap_or(0) as u32 as usize;
+    let filter = read_stack_arg(frame, 7).unwrap_or(0) as u32;
+    let watch_tree = (read_stack_arg(frame, 8).unwrap_or(0) as u8) != 0;
+
+    let Some(fd) = map_win32_file_handle(file_handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if io_status_ptr == 0 || filter == 0 || (filter & !FILE_NOTIFY_VALID_MASK) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if buffer != 0 && buffer_size < 16 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let event_obj = if event_handle != 0 {
+        let Some(obj) = sync::resolve_event_object(event_handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let _ = sync::modify_event_object(&obj, false, false);
+        Some(obj)
+    } else {
+        None
+    };
+
+    let cur_pid = current_win32_pid();
+    let cur_tid = multitask::current_user_thread_id().unwrap_or(0);
+    let max_payload = if buffer == 0 {
+        0
+    } else {
+        buffer_size.min(4096)
+    };
+
+    match vfs_socket::kernel_vfs_local_dir_path(fd) {
+        Ok(Some(local_path)) => {
+            let immediate = {
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                if let Some(watch) = state
+                    .local_watches
+                    .iter_mut()
+                    .find(|w| w.pid == cur_pid && w.fd == fd)
+                {
+                    watch.dir_path = local_path.clone();
+                    watch.filter = filter;
+                    watch.watch_tree = watch_tree;
+                    if !watch.events.is_empty() || watch.overflowed {
+                        Some(serialize_local_events(watch, max_payload))
+                    } else {
+                        None
+                    }
+                } else {
+                    state.local_watches.push(LocalDirWatch {
+                        pid: cur_pid,
+                        fd,
+                        dir_path: local_path.clone(),
+                        filter,
+                        watch_tree,
+                        events: VecDeque::new(),
+                        overflowed: false,
+                    });
+                    None
+                }
+            };
+            if let Some(res) = immediate {
+                let (iosb_status, _) = deliver_poll_result_to_current_user(
+                    &res,
+                    buffer,
+                    buffer_size,
+                    io_status_ptr,
+                    event_obj.as_ref(),
+                    apc_routine,
+                    apc_ctx,
+                    cur_tid,
+                );
+                return iosb_status;
+            }
+            if event_obj.is_some() || apc_routine != 0 {
+                WIN32_PENDING_DIR_NOTIFIES
+                    .lock()
+                    .pending
+                    .push(PendingDirNotify {
+                        pid: cur_pid,
+                        tid: cur_tid,
+                        fd,
+                        remote_id: 0,
+                        local_dir_path: Some(local_path),
+                        file_handle,
+                        filter,
+                        watch_tree,
+                        buffer,
+                        buffer_size,
+                        io_status_ptr,
+                        event_obj,
+                        apc_routine,
+                        apc_ctx,
+                        ready: false,
+                    });
+                return STATUS_PENDING;
+            }
+            loop {
+                if !multitask::is_user_task_alive(cur_pid) {
+                    return STATUS_CANCELLED;
+                }
+                let ready = {
+                    let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                    if let Some(watch) = state
+                        .local_watches
+                        .iter_mut()
+                        .find(|w| w.pid == cur_pid && w.fd == fd)
+                        && (!watch.events.is_empty() || watch.overflowed)
+                    {
+                        Some(serialize_local_events(watch, max_payload))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(res) = ready {
+                    let (iosb_status, _) = deliver_poll_result_to_current_user(
+                        &res,
+                        buffer,
+                        buffer_size,
+                        io_status_ptr,
+                        None,
+                        0,
+                        0,
+                        cur_tid,
+                    );
+                    return iosb_status;
+                }
+                crate::arch::rtc::sleep(10);
+            }
+        }
+        Ok(None) => {}
+        Err(errno) => return linux_errno_to_ntstatus(errno),
+    }
+
+    let initial = match vfs_socket::kernel_vfs_win32_dir_notify_poll(
+        fd,
+        filter,
+        watch_tree,
+        true,
+        max_payload,
+    ) {
+        Ok(res) => res,
+        Err(errno) => return linux_errno_to_ntstatus(errno),
+    };
+
+    if initial.ready {
+        let (iosb_status, _) = deliver_poll_result_to_current_user(
+            &initial,
+            buffer,
+            buffer_size,
+            io_status_ptr,
+            event_obj.as_ref(),
+            apc_routine,
+            apc_ctx,
+            cur_tid,
+        );
+        return iosb_status;
+    }
+
+    if event_obj.is_some() || apc_routine != 0 {
+        WIN32_PENDING_DIR_NOTIFIES
+            .lock()
+            .pending
+            .push(PendingDirNotify {
+                pid: cur_pid,
+                tid: cur_tid,
+                fd,
+                remote_id: initial.remote_id,
+                local_dir_path: None,
+                file_handle,
+                filter,
+                watch_tree,
+                buffer,
+                buffer_size,
+                io_status_ptr,
+                event_obj: event_obj.clone(),
+                apc_routine,
+                apc_ctx,
+                ready: false,
+            });
+        // Re-poll after registration so events arriving concurrently are never missed.
+        match vfs_socket::kernel_vfs_win32_dir_notify_poll(
+            fd,
+            filter,
+            watch_tree,
+            true,
+            max_payload,
+        ) {
+            Ok(recheck) if recheck.ready => {
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                if let Some(pos) = state.pending.iter().position(|e| {
+                    e.pid == cur_pid && e.fd == fd && e.io_status_ptr == io_status_ptr
+                }) {
+                    let removed = state.pending.remove(pos);
+                    drop(state);
+                    let (iosb_status, _) = deliver_poll_result_to_current_user(
+                        &recheck,
+                        removed.buffer,
+                        removed.buffer_size,
+                        removed.io_status_ptr,
+                        removed.event_obj.as_ref(),
+                        removed.apc_routine,
+                        removed.apc_ctx,
+                        removed.tid,
+                    );
+                    return iosb_status;
+                }
+                STATUS_PENDING
+            }
+            Ok(_) => STATUS_PENDING,
+            Err(errno) => {
+                WIN32_PENDING_DIR_NOTIFIES.lock().pending.retain(|e| {
+                    !(e.pid == cur_pid && e.fd == fd && e.io_status_ptr == io_status_ptr)
+                });
+                linux_errno_to_ntstatus(errno)
+            }
+        }
+    } else {
+        // Synchronous call with neither Event nor ApcRoutine: wait for the next directory change.
+        let _unused = String::new();
+        match vfs_socket::kernel_vfs_win32_dir_notify_wait(fd, filter, watch_tree, max_payload) {
+            Ok(res) => {
+                let (iosb_status, _) = deliver_poll_result_to_current_user(
+                    &res,
+                    buffer,
+                    buffer_size,
+                    io_status_ptr,
+                    None,
+                    0,
+                    0,
+                    cur_tid,
+                );
+                iosb_status
+            }
+            Err(errno) => linux_errno_to_ntstatus(errno),
+        }
+    }
+}

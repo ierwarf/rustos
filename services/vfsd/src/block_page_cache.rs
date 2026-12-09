@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 const PAGE_BYTES: usize = 64 * 1024;
-const PAGE_SLOTS: usize = 512; // 32 MiB per cached (writable) device.
+const PAGE_SLOTS: usize = 512; // 32 MiB per cached device.
 
 struct Page {
     index: u64,
@@ -26,7 +26,7 @@ impl BlockPageCache {
         let mut pages = Vec::new();
         pages.try_reserve_exact(PAGE_SLOTS).ok()?;
         pages.resize_with(PAGE_SLOTS, || Page { index: 0, valid: 0 });
-        // Fault in the bounded pool once at writable mount admission rather
+        // Fault in the bounded pool once at mount admission rather
         // than charging thousands of first touches to foreground cold reads.
         let mut data = Vec::new();
         data.try_reserve_exact(PAGE_SLOTS * PAGE_BYTES).ok()?;

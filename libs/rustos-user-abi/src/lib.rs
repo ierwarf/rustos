@@ -18,10 +18,13 @@ pub mod retired;
 pub mod ioctl;
 pub mod pager;
 pub mod performance;
+pub mod platform;
+pub mod registry_seed;
 pub mod procfs;
 pub mod syscall;
 pub mod timeouts;
 pub mod ui;
+pub mod win32_admission;
 pub mod windows;
 pub mod wire;
 
@@ -47,12 +50,18 @@ mod tests {
     }
 
     #[test]
-    fn windows_topology_observation_keeps_reserved_fields_zero() {
+    fn windows_basic_information_reports_standard_windows_values() {
         let basic = windows::WindowsSystemBasicInformation::from_online_count(8);
-        assert_eq!(basic.reserved1, [0; 24]);
-        assert_eq!(basic.reserved2, [0; 4]);
+        assert_eq!(basic.reserved, 0);
+        assert_eq!(basic.page_size, 0x1000);
+        assert_eq!(basic.allocation_granularity, 0x1_0000);
+        assert_eq!(basic.lowest_user_address, 0x1_0000);
+        assert_eq!(basic.highest_user_address, 0x7FFF_FFFE_FFFF);
+        assert_eq!(basic.active_processors_affinity_mask, 0xff);
         assert_eq!(basic.number_of_processors, 8);
         assert_eq!(basic.reserved3, [0; 7]);
+        let wide = windows::WindowsSystemBasicInformation::from_online_count(64);
+        assert_eq!(wide.active_processors_affinity_mask, u64::MAX);
     }
 
     #[test]

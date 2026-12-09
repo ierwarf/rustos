@@ -19,6 +19,7 @@ pub(in crate::multitask) fn peer_exec_candidate(
         .find_map(|slot| {
         let context = stack_resources::context::read(slot)?;
         if !context.user_mode
+            // abi(guard): the operation exists for one personality only
             || context.user_abi != Some(UserAbi::Linux)
             || context.process_id != Some(pid)
             || stack_resources::task_start::read(slot)?.id != tid
@@ -55,6 +56,7 @@ pub(in crate::multitask) fn claim_exec_candidate(
         || context.process_id != Some(pid)
         || start.id != tid
         || pid != tid
+        // abi(guard): the operation exists for one personality only
         || (linux && context.user_abi != Some(UserAbi::Linux))
     {
         return None;

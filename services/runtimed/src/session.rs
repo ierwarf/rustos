@@ -20,6 +20,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_READ, COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_READINESS,
     COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_WRITE, COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE,
     COMMERCIAL_MAX_SESSIOND_OP_FOREGROUND_FOCUS, COMMERCIAL_MAX_SESSIOND_OP_SESSION_GRAPH,
+    COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD, COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD,
     COMMERCIAL_MAX_SESSIOND_OP_TTY_LINE_DISCIPLINE, COMMERCIAL_MAX_SESSIOND_OP_UI_BOOTSTRAP,
     IPC_SERVICE_DEVMGRD, IPC_SERVICE_SESSIOND, SESSIOND_CONSOLE_GRAPH_WAIT_MAX_MS,
     SESSIOND_CONSOLE_READINESS_LIVE, SESSIOND_CONSOLE_READINESS_READY,
@@ -881,6 +882,112 @@ pub(super) fn service_session_endpoint(
         delegated_by_devmgrd,
     ) {
         libc::EACCES
+    } else if matches!(
+        request.header.op,
+        COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD | COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD
+    ) {
+        if !request.has_valid_envelope()
+            || request.header.protocol != COMMERCIAL_MAX_PROTOCOL_SESSIOND
+        {
+            libc::EINVAL
+        } else {
+            let spawned = std::thread::Builder::new()
+                .name(String::from("win32-proc-rpc"))
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let mut worker_resp = CommercialMaxProtocolResponse {
+                        header: request.header,
+                        ..CommercialMaxProtocolResponse::default()
+                    };
+                    worker_resp.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
+                    worker_resp.descriptor_count = 1;
+                    worker_resp.descriptors[0] =
+                        session_descriptor("win32-proc", request.header.op, request.arg0, 0);
+                    worker_resp.capability = session_capability("win32-proc", request.header.op);
+                    worker_resp.status = match request.header.op {
+                        COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD => {
+                            let path_len = (request.path_len as usize).min(request.path.len());
+                            let payload_len =
+                                (request.payload_len as usize).min(request.payload.len());
+                            let Ok(exec_path) = std::str::from_utf8(&request.path[..path_len])
+                            else {
+                                worker_resp.status = libc::EINVAL;
+                                let _ = unsafe {
+                                    rustos_svc_runtime::syscall::syscall3(
+                                        SYS_RUSTOS_IPC_REPLY,
+                                        reply_cap,
+                                        (&worker_resp as *const CommercialMaxProtocolResponse)
+                                            as u64,
+                                        size_of::<CommercialMaxProtocolResponse>() as u64,
+                                    )
+                                };
+                                return;
+                            };
+                            let mut argv: Vec<String> = request.payload[..payload_len]
+                                .split(|&b| b == 0)
+                                .filter(|part| !part.is_empty())
+                                .filter_map(|part| {
+                                    std::str::from_utf8(part).ok().map(String::from)
+                                })
+                                .collect();
+                            if argv.is_empty() {
+                                argv.push(String::from(exec_path));
+                            }
+                            match super::spawn::spawn_exec_with_deadline(
+                                exec_path,
+                                &argv,
+                                &[],
+                                false,
+                                super::DEFAULT_USER_TASK_WEIGHT_MICROS,
+                                request.arg0,
+                                request.arg1 != 0,
+                                None,
+                                runtime_control::ApplicationRequest::NONE,
+                            ) {
+                                Ok(child_pid) => {
+                                    worker_resp.value0 = child_pid as u64;
+                                    0
+                                }
+                                Err(errno) => errno,
+                            }
+                        }
+                        COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD => {
+                            let Ok(child_pid) = i32::try_from(request.arg0) else {
+                                worker_resp.status = libc::EINVAL;
+                                let _ = unsafe {
+                                    rustos_svc_runtime::syscall::syscall3(
+                                        SYS_RUSTOS_IPC_REPLY,
+                                        reply_cap,
+                                        (&worker_resp as *const CommercialMaxProtocolResponse)
+                                            as u64,
+                                        size_of::<CommercialMaxProtocolResponse>() as u64,
+                                    )
+                                };
+                                return;
+                            };
+                            match super::spawn::activate_spawned_process_with_deadline(
+                                child_pid, None,
+                            ) {
+                                Ok(()) => 0,
+                                Err(errno) => errno,
+                            }
+                        }
+                        _ => libc::EINVAL,
+                    };
+                    let _ = unsafe {
+                        rustos_svc_runtime::syscall::syscall3(
+                            SYS_RUSTOS_IPC_REPLY,
+                            reply_cap,
+                            (&worker_resp as *const CommercialMaxProtocolResponse) as u64,
+                            size_of::<CommercialMaxProtocolResponse>() as u64,
+                        )
+                    };
+                });
+            if spawned.is_ok() {
+                return true;
+            }
+            libc::EAGAIN
+        }
     } else {
         handle_session_request(&request, state, &mut response)
     };
@@ -1368,7 +1475,9 @@ fn session_op_accepts_ioctl(op: u16, request_number: u64) -> bool {
             request_number,
             LINUX_TCGETS | LINUX_TCSETS | LINUX_TCSETSW | LINUX_TCSETSF | LINUX_FIONREAD
         ),
-        COMMERCIAL_MAX_SESSIOND_OP_UI_BOOTSTRAP => false,
+        COMMERCIAL_MAX_SESSIOND_OP_UI_BOOTSTRAP
+        | COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD
+        | COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD => false,
         _ => false,
     }
 }

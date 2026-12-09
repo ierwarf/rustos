@@ -492,6 +492,214 @@ impl InotifyRegistry {
     }
 }
 
+pub const FILE_ACTION_ADDED: u32 = 1;
+pub const FILE_ACTION_REMOVED: u32 = 2;
+pub const FILE_ACTION_MODIFIED: u32 = 3;
+pub const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
+pub const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
+
+const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001;
+const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0002;
+const FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x0004;
+const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0008;
+const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0010;
+const FILE_NOTIFY_CHANGE_LAST_ACCESS: u32 = 0x0020;
+const FILE_NOTIFY_CHANGE_CREATION: u32 = 0x0040;
+const FILE_NOTIFY_CHANGE_SECURITY: u32 = 0x0100;
+
+const MAX_WIN32_DIR_WATCHES: usize = 512;
+const MAX_WIN32_DIR_EVENTS: usize = 512;
+
+#[derive(Clone, Debug)]
+struct Win32DirWatch {
+    dir_path: String,
+    filter: u32,
+    watch_tree: bool,
+    events: VecDeque<(u32, String)>,
+    overflowed: bool,
+}
+
+/// Per-directory Win32 `NtNotifyChangeDirectoryFile` watch and event queue table.
+pub struct Win32DirWatchRegistry {
+    watches: BTreeMap<u64, Win32DirWatch>,
+}
+
+impl Default for Win32DirWatchRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win32DirWatchRegistry {
+    pub const fn new() -> Self {
+        Self {
+            watches: BTreeMap::new(),
+        }
+    }
+
+    pub fn has_any(&self) -> bool {
+        !self.watches.is_empty()
+    }
+
+    pub fn remove_handle(&mut self, remote_id: u64) {
+        self.watches.remove(&remote_id);
+    }
+
+    pub fn arm_or_update(
+        &mut self,
+        remote_id: u64,
+        dir_path: &str,
+        filter: u32,
+        watch_tree: bool,
+    ) -> Result<(), i32> {
+        if let Some(existing) = self.watches.get_mut(&remote_id) {
+            existing.dir_path.clear();
+            existing.dir_path.push_str(dir_path);
+            existing.filter = filter;
+            existing.watch_tree = watch_tree;
+            return Ok(());
+        }
+        if self.watches.len() >= MAX_WIN32_DIR_WATCHES {
+            return Err(ENOSPC);
+        }
+        self.watches.insert(
+            remote_id,
+            Win32DirWatch {
+                dir_path: String::from(dir_path),
+                filter,
+                watch_tree,
+                events: VecDeque::new(),
+                overflowed: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn emit_path_event(&mut self, path: &str, linux_mask: u32, is_dir: bool) -> Vec<u64> {
+        let mut action_and_filter = Vec::new();
+        if (linux_mask & linux_abi::IN_CREATE) != 0 {
+            let f = if is_dir {
+                FILE_NOTIFY_CHANGE_DIR_NAME
+            } else {
+                FILE_NOTIFY_CHANGE_FILE_NAME
+            };
+            action_and_filter.push((FILE_ACTION_ADDED, f));
+        }
+        if (linux_mask & linux_abi::IN_DELETE) != 0 {
+            let f = if is_dir {
+                FILE_NOTIFY_CHANGE_DIR_NAME
+            } else {
+                FILE_NOTIFY_CHANGE_FILE_NAME
+            };
+            action_and_filter.push((FILE_ACTION_REMOVED, f));
+        }
+        if (linux_mask & linux_abi::IN_MOVED_FROM) != 0 {
+            let f = if is_dir {
+                FILE_NOTIFY_CHANGE_DIR_NAME
+            } else {
+                FILE_NOTIFY_CHANGE_FILE_NAME
+            };
+            action_and_filter.push((FILE_ACTION_RENAMED_OLD_NAME, f));
+        }
+        if (linux_mask & linux_abi::IN_MOVED_TO) != 0 {
+            let f = if is_dir {
+                FILE_NOTIFY_CHANGE_DIR_NAME
+            } else {
+                FILE_NOTIFY_CHANGE_FILE_NAME
+            };
+            action_and_filter.push((FILE_ACTION_RENAMED_NEW_NAME, f));
+        }
+        if (linux_mask & linux_abi::IN_MODIFY) != 0 {
+            action_and_filter.push((
+                FILE_ACTION_MODIFIED,
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+            ));
+        }
+        if (linux_mask & linux_abi::IN_ATTRIB) != 0 {
+            action_and_filter.push((
+                FILE_ACTION_MODIFIED,
+                FILE_NOTIFY_CHANGE_ATTRIBUTES
+                    | FILE_NOTIFY_CHANGE_CREATION
+                    | FILE_NOTIFY_CHANGE_LAST_ACCESS
+                    | FILE_NOTIFY_CHANGE_SECURITY,
+            ));
+        }
+        if action_and_filter.is_empty() {
+            return Vec::new();
+        }
+
+        let mut woken = Vec::new();
+        for (&remote_id, watch) in self.watches.iter_mut() {
+            let Some(rel) = relative_subpath(&watch.dir_path, path) else {
+                continue;
+            };
+            if !watch.watch_tree && rel.contains('/') {
+                continue;
+            }
+            let win_rel = rel.replace('/', "\\");
+            let mut matched = false;
+            for &(action, needed_filter) in &action_and_filter {
+                if (watch.filter & needed_filter) == 0 {
+                    continue;
+                }
+                if watch.events.len() >= MAX_WIN32_DIR_EVENTS {
+                    watch.overflowed = true;
+                } else {
+                    watch.events.push_back((action, win_rel.clone()));
+                }
+                matched = true;
+            }
+            if matched {
+                woken.push(remote_id);
+            }
+        }
+        woken
+    }
+
+    pub fn drain_serialized(&mut self, remote_id: u64, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
+        let watch = self.watches.get_mut(&remote_id)?;
+        if watch.events.is_empty() && !watch.overflowed {
+            return None;
+        }
+        if max_bytes == 0 || watch.overflowed {
+            watch.events.clear();
+            watch.overflowed = false;
+            return Some((Vec::new(), true));
+        }
+        let mut out = Vec::new();
+        while let Some((_action, rel)) = watch.events.front() {
+            let bytes = rel.as_bytes();
+            let rec_len = 6 + bytes.len();
+            if out.len() + rec_len > max_bytes {
+                if out.is_empty() {
+                    watch.events.pop_front();
+                    watch.events.clear();
+                    watch.overflowed = false;
+                    return Some((Vec::new(), true));
+                }
+                break;
+            }
+            let (action, rel) = watch.events.pop_front().unwrap();
+            let name_bytes = rel.as_bytes();
+            out.extend_from_slice(&action.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(name_bytes);
+        }
+        Some((out, false))
+    }
+}
+
+fn relative_subpath<'a>(dir: &str, target: &'a str) -> Option<&'a str> {
+    if dir == "/" {
+        let trimmed = target.strip_prefix('/')?;
+        (!trimmed.is_empty()).then_some(trimmed)
+    } else {
+        let rest = target.strip_prefix(dir)?;
+        let rel = rest.strip_prefix('/')?;
+        (!rel.is_empty()).then_some(rel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

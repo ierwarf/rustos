@@ -51,8 +51,10 @@ use pager_fault_mapping::{
     read_user_table_entry, without_root_owned_user_leaf_tag,
 };
 pub use pager_fault_mapping::{
-    ANON_FOLIO_BYTES, CowWriteResult, ensure_current_fault_directory_at, ensure_current_fault_tables_at, map_current_prepared_pager_fault_frame_at,
-    resolve_current_cow_write_at, try_map_current_prepared_anon_folio,
+    ANON_FOLIO_BYTES, CowWriteResult, current_user_leaf_flags_at, ensure_current_fault_directory_at,
+    ensure_current_fault_tables_at, map_current_prepared_pager_fault_frame_at,
+    resolve_current_cow_write_at, try_clear_current_guard_leaf_at,
+    try_map_current_prepared_anon_folio,
 };
 use rollback::{rollback_external_user_pages, rollback_user_pages};
 pub use user_copy::{UserTranslationMemo, ValidatedUserRead, ValidatedUserWrite};
@@ -70,6 +72,9 @@ pub const USER_SPACE_END_EXCLUSIVE: u64 = ((USER_PML4_INDEX + 1) as u64) << 39;
 /// independently ROOT_OWNED_USER_TABLE. Keep PRESENT for ownership/reclaim,
 /// but clear USER_ACCESSIBLE so hardware and checked user-copy both deny it.
 pub const USER_INACCESSIBLE_LEAF: PageTableFlags = PageTableFlags::BIT_10;
+/// Software-defined bit (bit 52, ignored by hardware when PRESENT=1) marking a
+/// one-shot `PAGE_GUARD` leaf. Always paired with `USER_INACCESSIBLE_LEAF`.
+pub const GUARD_USER_LEAF: PageTableFlags = PageTableFlags::BIT_52;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PagerFaultLeaf {
     virtual_address: u64,
@@ -1537,6 +1542,9 @@ fn normalize_user_page_flags_with_policy(flags: PageTableFlags, policy: ExecMemo
         return Err(AddressSpaceError::ProtectionViolation);
     }
 
+    if flags.contains(GUARD_USER_LEAF) && !flags.contains(USER_INACCESSIBLE_LEAF) {
+        return Err(AddressSpaceError::ProtectionViolation);
+    }
     if flags.contains(USER_INACCESSIBLE_LEAF) {
         if flags.contains(PageTableFlags::WRITABLE) || !flags.contains(PageTableFlags::NO_EXECUTE) {
             return Err(AddressSpaceError::ProtectionViolation);

@@ -20,9 +20,6 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <pthread.h>
 #include <assert.h>
@@ -544,6 +541,28 @@ static BOOL read_source_mode( HKEY hkey, UINT index, DEVMODEW *mode )
     return TRUE;
 }
 
+static HKEY reg_open_source_key( HKEY root, const char *path )
+{
+    HKEY hkey = reg_open_ascii_key( root, path );
+#ifdef RUSTOS_WIN32U_PE
+    /* RustOS Ring0 registry stores SymbolicLinkValue without dereferencing
+     * REG_OPTION_CREATE_LINK handles on open; follow it explicitly here. */
+    if (hkey)
+    {
+        char buf[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[MAX_PATH * sizeof(WCHAR)])];
+        KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buf;
+        DWORD size = query_reg_value( hkey, symbolic_link_valueW, value, sizeof(buf) );
+        if (size && value->Type == REG_LINK)
+        {
+            HKEY target = reg_open_key( NULL, (const WCHAR *)value->Data, value->DataLength );
+            NtClose( hkey );
+            return target;
+        }
+    }
+#endif
+    return hkey;
+}
+
 static BOOL source_get_registry_settings( const struct source *source, DEVMODEW *mode )
 {
     BOOL ret = FALSE;
@@ -552,7 +571,7 @@ static BOOL source_get_registry_settings( const struct source *source, DEVMODEW 
 
     mutex = get_display_device_init_mutex();
 
-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
+    if (!(hkey = reg_open_source_key( config_key, source->path ))) ret = FALSE;
     else
     {
         ret = read_source_mode( hkey, ENUM_REGISTRY_SETTINGS, mode );
@@ -571,7 +590,7 @@ static BOOL source_set_registry_settings( const struct source *source, const DEV
 
     mutex = get_display_device_init_mutex();
 
-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
+    if (!(hkey = reg_open_source_key( config_key, source->path ))) ret = FALSE;
     else
     {
         ret = write_source_mode( hkey, ENUM_REGISTRY_SETTINGS, mode );
@@ -597,7 +616,7 @@ static BOOL source_set_current_settings( const struct source *source, const DEVM
 
     mutex = get_display_device_init_mutex();
 
-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
+    if (!(hkey = reg_open_source_key( config_key, source->path ))) ret = FALSE;
     else
     {
         ret = write_source_mode( hkey, ENUM_CURRENT_SETTINGS, mode );
@@ -703,7 +722,7 @@ static BOOL read_source_from_registry( unsigned int index, struct source *source
     size = sizeof("\\Registry\\Machine");
     if (value->DataLength / sizeof(WCHAR) <= size) return FALSE;
     for (i = 0; i < value->DataLength / sizeof(WCHAR) - size; i++) source->path[i] = value_str[size + i];
-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) return FALSE;
+    if (!(hkey = reg_open_source_key( config_key, source->path ))) return FALSE;
 
     /* StateFlags */
     if (query_reg_ascii_value( hkey, "StateFlags", value, sizeof(buffer) ) && value->Type == REG_DWORD)
@@ -2586,7 +2605,12 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
 {
     char path[MAX_PATH];
     DWORD source_id, monitor_id, monitor_count = 0, size;
+#ifdef RUSTOS_WIN32U_PE
+    char key_buf[offsetof(KEY_BASIC_INFORMATION, Name[64])];
+    KEY_BASIC_INFORMATION *key = (void *)key_buf;
+#else
     KEY_BASIC_INFORMATION key;
+#endif
     struct source *source;
     struct monitor *monitor;
     HANDLE mutex = NULL;
@@ -2601,6 +2625,21 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
     if (!video_key && !(video_key = reg_open_ascii_key( NULL, devicemap_video_keyA )))
         return FALSE;
 
+#ifdef RUSTOS_WIN32U_PE
+    /* RustOS NtQueryKey returns STATUS_BUFFER_TOO_SMALL when Name doesn't fit
+     * and leaves LastWriteTime as 0; supply space for the leaf name and only
+     * trust the timestamp cache when non-zero and caches are populated. */
+    status = NtQueryKey( video_key, KeyBasicInformation, key, sizeof(key_buf), &size );
+    if (status && status != STATUS_BUFFER_OVERFLOW && status != STATUS_BUFFER_TOO_SMALL)
+        return FALSE;
+
+    if (key->LastWriteTime.QuadPart && key->LastWriteTime.QuadPart <= last_query_display_time &&
+        !list_empty( &sources ) && !list_empty( &monitors ))
+    {
+        monitor_update_serial = serial;
+        return TRUE;
+    }
+#else
     status = NtQueryKey( video_key, KeyBasicInformation, &key,
                          offsetof(KEY_BASIC_INFORMATION, Name), &size );
     if (status && status != STATUS_BUFFER_OVERFLOW)
@@ -2611,6 +2650,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
         monitor_update_serial = serial;
         return TRUE;
     }
+#endif
 
     mutex = get_display_device_init_mutex();
 
@@ -2646,7 +2686,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
         }
 
         list_add_tail( &sources, &source->entry );
-        if (!(hkey = reg_open_ascii_key( config_key, source->path ))) continue;
+        if (!(hkey = reg_open_source_key( config_key, source->path ))) continue;
 
         for (monitor_id = 0;; monitor_id++)
         {
@@ -2665,7 +2705,11 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
     }
 
     if ((ret = !list_empty( &sources ) && !list_empty( &monitors )))
+#ifdef RUSTOS_WIN32U_PE
+        last_query_display_time = key->LastWriteTime.QuadPart;
+#else
         last_query_display_time = key.LastWriteTime.QuadPart;
+#endif
 
     set_winstation_monitors( FALSE );
     release_display_device_init_mutex( mutex );
@@ -5488,15 +5532,21 @@ static void get_text_metr_size( HDC hdc, LOGFONTW *lf, TEXTMETRICW *metric, UINT
     TEXTMETRICW tm;
     UINT ret;
     if (!metric) metric = &tm;
+    memset( metric, 0, sizeof(*metric) );
+    metric->tmHeight = -1;
     hfont = NtGdiHfontCreate( lf, sizeof(*lf), 0, 0, NULL );
     if (!hfont || !(hfontsav = NtGdiSelectFont( hdc, hfont )))
     {
-        metric->tmHeight = -1;
         if (psz) *psz = 10;
         if (hfont) NtGdiDeleteObjectApp( hfont );
         return;
     }
     ret = get_char_dimensions( hdc, metric, NULL );
+    if (!ret)
+    {
+        memset( metric, 0, sizeof(*metric) );
+        metric->tmHeight = -1;
+    }
     if (psz) *psz = ret ? ret : 10;
     NtGdiSelectFont( hdc, hfontsav );
     NtGdiDeleteObjectApp( hfont );
@@ -5981,6 +6031,92 @@ static char *get_app_compat_flags( const WCHAR *appname )
     return compat_flags;
 }
 
+/* RustOS: Windows applies the manifest's DPI awareness; Wine did not, which left
+ * every "dpiAware" application unaware (virtualised at 96 DPI) next to a
+ * system DPI above 96. */
+static char manifest_ascii_lower( char c ) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+/* Copies the text of the first <tag ...>text</tag> element, matching the local
+ * name case-insensitively, into out. */
+static BOOL manifest_element_text( const char *xml, SIZE_T size, const char *tag, char *out, SIZE_T out_size )
+{
+    SIZE_T tag_len = strlen( tag ), i, n;
+    const char *end = xml + size, *p = xml, *q;
+
+    while (p < end)
+    {
+        if (*p++ != '<') continue;
+        if (p < end && *p == '/') continue;
+        for (q = p; q < end && *q != '>' && *q != ' ' && *q != '/' && *q != ':'; q++) {}
+        if (q < end && *q == ':') for (p = ++q; q < end && *q != '>' && *q != ' ' && *q != '/'; q++) {}
+        if ((SIZE_T)(q - p) != tag_len) continue;
+        for (i = 0; i < tag_len && manifest_ascii_lower( p[i] ) == manifest_ascii_lower( tag[i] ); i++) {}
+        if (i != tag_len) continue;
+        while (q < end && *q != '>') q++;
+        if (q >= end || q[-1] == '/') return FALSE;
+        for (p = ++q, n = 0; q < end && *q != '<' && n + 1 < out_size; q++) out[n++] = manifest_ascii_lower( *q );
+        out[n] = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL manifest_has_word( const char *text, const char *word )
+{
+    SIZE_T len = strlen( word );
+    const char *p = text;
+
+    while (*p)
+    {
+        const char *q = p;
+        while (*q && *q != ',' && *q != ' ') q++;
+        if ((SIZE_T)(q - p) == len && !memcmp( p, word, len )) return TRUE;
+        p = *q ? q + 1 : q;
+    }
+    return FALSE;
+}
+
+static void apply_manifest_dpi_awareness(void)
+{
+    static const LDR_RESOURCE_INFO info = { 24 /* RT_MANIFEST */, 1 /* CREATEPROCESS_MANIFEST_RESOURCE_ID */, 0 };
+    const IMAGE_RESOURCE_DATA_ENTRY *entry;
+    char text[64];
+    ULONG size, context = 0;
+    void *data;
+
+    if (LdrFindResource_U( RtlGetCurrentPeb()->ImageBaseAddress, &info, 3, &entry ) ||
+        LdrAccessResource( RtlGetCurrentPeb()->ImageBaseAddress, entry, &data, &size ))
+        return;
+
+    /* <dpiAwareness> (2016) wins over <dpiAware> (2005), as on Windows. */
+    if (manifest_element_text( data, size, "dpiAwareness", text, sizeof(text) ))
+    {
+        const char *p = text;
+        while (*p && !context)
+        {
+            const char *q = p;
+            char word[24];
+            SIZE_T n = 0;
+            while (*q && *q != ',' && *q != ' ' && n + 1 < sizeof(word)) word[n++] = *q++;
+            word[n] = 0;
+            if (!strcmp( word, "permonitorv2" )) context = MAKE_NTUSER_DPI_CONTEXT( DPI_AWARENESS_PER_MONITOR_AWARE, 2, 0, 0 );
+            else if (!strcmp( word, "permonitor" )) context = NTUSER_DPI_PER_MONITOR_AWARE;
+            else if (!strcmp( word, "system" )) context = NTUSER_DPI_SYSTEM_AWARE;
+            else if (!strcmp( word, "unaware" )) context = NTUSER_DPI_UNAWARE;
+            while (*q == ',' || *q == ' ') q++;
+            p = q;
+        }
+    }
+    else if (manifest_element_text( data, size, "dpiAware", text, sizeof(text) ))
+    {
+        if (manifest_has_word( text, "true/pm" ) || manifest_has_word( text, "per" )) context = NTUSER_DPI_PER_MONITOR_AWARE;
+        else if (manifest_has_word( text, "true" )) context = NTUSER_DPI_SYSTEM_AWARE;
+    }
+
+    if (context) NtUserSetProcessDpiAwarenessContext( context, 0 );
+    TRACE( "manifest dpi awareness context %#x\n", context );
+}
+
 void sysparams_init(void)
 {
     WCHAR buffer[MAX_PATH+16], *p, *appname;
@@ -6101,6 +6237,7 @@ void sysparams_init(void)
         if (strstr( app_compat_flags, "DPIUNAWARE" )) NtUserSetProcessDpiAwarenessContext( NTUSER_DPI_UNAWARE, 0 );
     }
     free( app_compat_flags );
+    apply_manifest_dpi_awareness();
 }
 
 static BOOL update_desktop_wallpaper(void)
@@ -7038,7 +7175,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
 
 int get_system_metrics( int index )
 {
-    NONCLIENTMETRICSW ncm;
+    NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
     MINIMIZEDMETRICS mm;
     ICONMETRICSW im;
     RECT rect;
@@ -7284,7 +7421,7 @@ int get_system_metrics( int index )
 
 static int get_system_metrics_for_dpi( int index, unsigned int dpi )
 {
-    NONCLIENTMETRICSW ncm;
+    NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
     ICONMETRICSW im;
     UINT ret;
     HDC hdc;

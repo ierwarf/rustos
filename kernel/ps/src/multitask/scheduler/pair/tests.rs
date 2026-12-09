@@ -253,6 +253,8 @@ fn reset_before_publication_clears_all_cpu_pair_descriptors() {
 fn breaking_phase_refuses_new_break_flags_so_concurrent_wakes_retry_until_dissolved() {
     const PARTNER: usize = 92;
     const CPU: usize = 2;
+    const ENDPOINT: u64 = 0x1122;
+    use runqueue::wait::{REASON_ENDPOINT_RECEIVE, WaitInstance, set_reason, wait_instance};
     let _cpu = crate::multitask::cpu_local::test_publication_lock();
     let _runtime = scheduling_runtime::test_serial_guard();
     let _queue = runqueue::test_serial_guard();
@@ -260,7 +262,11 @@ fn breaking_phase_refuses_new_break_flags_so_concurrent_wakes_retry_until_dissol
 
     runqueue::admit_blocked(PARTNER);
     let blocked = runqueue::owner(PARTNER);
-    let paired = runqueue::pair_claim(PARTNER, blocked, CPU).unwrap();
+    runqueue::pair_claim(PARTNER, blocked, CPU).unwrap();
+    // PairClaim clears the reason; model a subsequent warm PairPark, which
+    // preserves the outgoing member's reason in the Paired owner word.
+    set_reason(PARTNER, REASON_ENDPOINT_RECEIVE, ENDPOINT);
+    let paired = runqueue::owner(PARTNER);
 
     let ctrl = &PAIR_CONTROLS[CPU];
     // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
@@ -276,10 +282,15 @@ fn breaking_phase_refuses_new_break_flags_so_concurrent_wakes_retry_until_dissol
     // ORDERING: single-threaded fixture read of the pair control word it just published.
     assert_eq!(ctrl.state.load(Ordering::Acquire) & FLAG_WAKE_PARTNER, 0);
 
-    let dissolved = runqueue::wait::dissolve_paired_to_blocked(PARTNER, 1, 0x1122, || {
-        runqueue::pair_break_blocked(PARTNER, paired).unwrap()
-    });
+    // The remote waker would record this exact token after the refused post.
+    let token = wait_instance(PARTNER);
+    assert!(matches!(token, WaitInstance::Waiting { kind: REASON_ENDPOINT_RECEIVE, id: ENDPOINT, .. }));
+    let dissolved = runqueue::wait::dissolve_paired_to_blocked(
+        PARTNER, REASON_ENDPOINT_RECEIVE, ENDPOINT,
+        || runqueue::pair_break_blocked(PARTNER, paired).unwrap(),
+    );
     assert_eq!(dissolved.state, RunOwnerState::Blocked);
+    assert_eq!(wait_instance(PARTNER), token, "retry must still name the live wait");
     // ORDERING: single-threaded fixture; Release mirrors the production publication order (partner descriptor first, phase word last).
     ctrl.partner_slot_plus1.store(0, Ordering::Release);
     ctrl.partner_owner_gen.store(0, Ordering::Release);

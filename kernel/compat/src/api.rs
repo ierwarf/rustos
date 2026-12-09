@@ -22,6 +22,21 @@ pub mod syscall {
         )
     }
 
+    /// Attempts lock-free redirection of a Windows PE user-mode hardware
+    /// exception onto `ntdll!KiUserExceptionDispatcher` for SEH/VEH handling.
+    pub fn try_dispatch_windows_user_exception(
+        vector: u8,
+        error_code: Option<u64>,
+        cr2: u64,
+        guard_page: bool,
+        frame: &mut kernel_hal::api::UserExceptionFrame,
+        xmm: &[u8; 256],
+    ) -> bool {
+        crate::user::syscall::windows::try_dispatch_windows_user_exception(
+            vector, error_code, cr2, guard_page, frame, xmm,
+        )
+    }
+
     pub fn service_deferred_transfer_releases() -> usize {
         crate::user::syscall::linux::service_deferred_transfer_releases()
     }
@@ -94,7 +109,23 @@ pub mod pager {
         crate::pager::service_deferred_work()
     }
 
-    pub use crate::pager::{AnonymousFaultOutcome, PopulateOutcome};
+    pub use crate::pager::{AnonymousFaultOutcome, GuardFaultOutcome, PopulateOutcome};
+
+    /// Resolves a present `PAGE_GUARD` leaf fault under `IF=0`.
+    pub fn serve_present_guard_page_fault(
+        request: rustos_user_abi::pager::PagerFaultRequestWire,
+        region: rustos_user_abi::pager::PagerVmRegionWire,
+    ) -> GuardFaultOutcome {
+        crate::pager::serve_present_guard_page_fault(request, region)
+    }
+
+    /// Resolves a lazy non-present `PAGE_GUARD` fault under `IF=0`.
+    pub fn serve_lazy_guard_page_fault(
+        request: rustos_user_abi::pager::PagerFaultRequestWire,
+        region: rustos_user_abi::pager::PagerVmRegionWire,
+    ) -> GuardFaultOutcome {
+        crate::pager::serve_lazy_guard_page_fault(request, region)
+    }
 
     /// Makes one page of the calling task's anonymous mapping resident from syscall context.
     pub fn populate_current_anonymous_page(page: u64, write: bool) -> PopulateOutcome {

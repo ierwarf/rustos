@@ -23,6 +23,7 @@ mod user_copy;
 pub(crate) use {current::with_current_user_copy_mm, user_copy::UserCopyAddressSpace};
 mod current_identity;
 mod deferred_wake;
+mod guard_pages;
 mod irq;
 mod irq_leaf;
 mod pager_fault;
@@ -75,13 +76,15 @@ pub use self::current::{
     take_deferred_fast_ipc_reply,
     complete_ipc_reply_wake_handoff_with_custody, complete_pager_fault_wake_handoff,
     complete_retired_task_cleanup, current_console_session, current_linux_thread_state,
-    current_pager_charge_snapshot, current_pager_fault_install_permit, current_pager_vma_snapshot,
+    current_pager_charge_snapshot, current_pager_committed_vma_snapshot,
+    current_pager_fault_install_permit, current_pager_vma_snapshot,
     current_scheduling_context_runtime_snapshot, current_thread_cpu_time_ns,
     current_kernel_stack_guard_probe_address, current_task_id,
     current_thread_may_have_pending_signals, current_user_abi, current_user_address_space,
     current_user_id, current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows, current_user_log_ids, current_user_process_id, current_user_process_identity,
     current_user_process_thread_count, current_user_snapshot, current_user_stack_state,
-    current_user_thread_id, current_user_wait_binding, demote_current_user_task_to_user_class,
+    current_user_thread_id, current_user_wait_binding, current_windows_exception_dispatcher,
+    demote_current_user_task_to_user_class,
     endpoint_receive_wait, receiver_wait_snapshot, ReceiveWait, exec_current_user_process, exec_user_process_by_pid,
     exec_user_process_by_pid_checked, exit_current_user_process, exit_current_user_task,
     halt_current_retired_task, inherit_ipc_priority, inherit_pager_fault_priority,
@@ -91,7 +94,8 @@ pub use self::current::{
     mark_user_process_exiting_once, next_retired_task_cleanup, retirement_work_pending,
     note_process_exit_status, pager_vma_regions_for_process, parent_process_id_of, process_generation_by_pid,
     publish_inherited_pager_vma_for_process,
-    publish_pager_vma_for_process, queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
+    publish_pager_vma_for_process, publish_resident_pager_vma_for_process,
+    queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
     release_ipc_priority, reserve_ipc_call_donation,
     reserve_ipc_priority, retain_current_user_process_state, retire_current_user_task_due_to_fault,
     revoke_pager_vma_for_process, service_deferred_work, take_capacity_release_pending,
@@ -120,7 +124,13 @@ pub use self::pager_fault::{
     take_next_pager_fault_for_rendezvous, take_pager_fault_waiter_for,
     unregister_pager_fault_waiter, PagerFaultReservation, PagerFaultSlotError, PagerFaultState,
 };
+pub use self::guard_pages::{
+    consume_current_guard_page, current_has_guard_page, current_process_has_write_watch,
+    current_range_has_guard_page, is_guard_page_armed_for_process,
+    mark_current_process_write_watch, update_guard_pages_for_process,
+};
 pub use self::pager_vma::{
+    commit_and_protect_for_process_with_ceiling as commit_and_protect_pager_vma_for_process_with_ceiling,
     first_mapping_conflict as first_user_mapping_conflict,
     move_for_process_with_ceiling as move_pager_vma_range_for_process_with_ceiling,
     protect_for_process_with_ceiling as protect_pager_vma_for_process_with_ceiling,
@@ -156,7 +166,9 @@ pub use self::scheduler::smp::drain_fast_ipc_eligibility_rejections;
 pub use self::scheduler::{
     adopt_ipc_register_simd, begin_ipc_register_simd, IpcRegisterSimdGuard,
     drain_scheduler_runtime_profile, AffinityCommit, AffinityError, FastIpcCallHandoffOutcome,
-    ProcessAffinitySnapshot,
+    ProcessAffinitySnapshot, StoppedUserContext, Win32SuspendError, current_debug_regs,
+    set_current_debug_regs, take_current_user_rax_override, win32_park_if_self_suspended,
+    win32_resume_thread, win32_suspend_count, win32_suspend_thread, win32_with_stopped_context,
 };
 pub use self::scheduling_api::{SchedulingContextAdmission, SchedulingContextRuntimeSnapshot};
 

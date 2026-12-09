@@ -383,6 +383,8 @@ pub(crate) fn check(config: &Config, show_timings: bool) -> Result<()> {
     timings.mark("layering");
     crate::timeout_audit::check(&config.root_dir)?;
     timings.mark("timeout-audit");
+    crate::abi_branch_audit::check(&config.root_dir)?;
+    timings.mark("abi-branch-audit");
     let manifests = load_manifests(&config.root_dir)?;
     timings.mark("manifests");
     crate::native_abi::check_native_abi_stamps(config)?;
@@ -884,6 +886,35 @@ const WINE_CORE_DLL_TARGETS: &[(&str, &str)] = &[
     ("gdi32.dll", "dlls/gdi32/x86_64-windows/gdi32.dll"),
     ("user32.dll", "dlls/user32/x86_64-windows/user32.dll"),
     ("imm32.dll", "dlls/imm32/x86_64-windows/imm32.dll"),
+    // RichEdit / text shaping / networking / PSAPI closure needed by KakaoTalk UI.
+    ("usp10.dll", "dlls/usp10/x86_64-windows/usp10.dll"),
+    ("riched20.dll", "dlls/riched20/x86_64-windows/riched20.dll"),
+    ("riched32.dll", "dlls/riched32/x86_64-windows/riched32.dll"),
+    ("msftedit.dll", "dlls/msftedit/x86_64-windows/msftedit.dll"),
+    ("psapi.dll", "dlls/psapi/x86_64-windows/psapi.dll"),
+    ("mpr.dll", "dlls/mpr/x86_64-windows/mpr.dll"),
+    ("iertutil.dll", "dlls/iertutil/x86_64-windows/iertutil.dll"),
+    ("wininet.dll", "dlls/wininet/x86_64-windows/wininet.dll"),
+    ("urlmon.dll", "dlls/urlmon/x86_64-windows/urlmon.dll"),
+    ("wbemprox.dll", "dlls/wbemprox/x86_64-windows/wbemprox.dll"),
+    ("bcryptprimitives.dll", "dlls/bcryptprimitives/x86_64-windows/bcryptprimitives.dll"),
+    ("rsaenh.dll", "dlls/rsaenh/x86_64-windows/rsaenh.dll"),
+    ("windowscodecs.dll", "dlls/windowscodecs/x86_64-windows/windowscodecs.dll"),
+    ("uiautomationcore.dll", "dlls/uiautomationcore/x86_64-windows/uiautomationcore.dll"),
+    ("rtworkq.dll", "dlls/rtworkq/x86_64-windows/rtworkq.dll"),
+    ("mfplat.dll", "dlls/mfplat/x86_64-windows/mfplat.dll"),
+    ("mf.dll", "dlls/mf/x86_64-windows/mf.dll"),
+    ("mfplay.dll", "dlls/mfplay/x86_64-windows/mfplay.dll"),
+    ("mfreadwrite.dll", "dlls/mfreadwrite/x86_64-windows/mfreadwrite.dll"),
+    ("dxva2.dll", "dlls/dxva2/x86_64-windows/dxva2.dll"),
+    ("evr.dll", "dlls/evr/x86_64-windows/evr.dll"),
+    ("d3d10core.dll", "dlls/d3d10core/x86_64-windows/d3d10core.dll"),
+    ("d3d10_1.dll", "dlls/d3d10_1/x86_64-windows/d3d10_1.dll"),
+    ("d3d10.dll", "dlls/d3d10/x86_64-windows/d3d10.dll"),
+    ("xmllite.dll", "dlls/xmllite/x86_64-windows/xmllite.dll"),
+    ("d2d1.dll", "dlls/d2d1/x86_64-windows/d2d1.dll"),
+    ("dwrite.dll", "dlls/dwrite/x86_64-windows/dwrite.dll"),
+    ("atl100.dll", "dlls/atl100/x86_64-windows/atl100.dll"),
 ];
 
 const WINE_NLS_FILES: &[&str] = &[
@@ -915,40 +946,137 @@ fn collect_wine_dll_inputs(
         wine_source_dir.join("VERSION"),
         wine_source_dir.join("configure"),
         wine_source_dir.join("include/wine/asm.h"),
+        wine_source_dir.join("include/wine/unixlib.h"),
         wine_source_dir.join("include/winternl.h"),
     ];
-    for dll_dir in [
-        "apisetschema",
-        "ntdll",
-        "kernelbase",
-        "kernel32",
-        "msvcrt",
-        "ucrtbase",
-        "vcruntime140",
-        "vcruntime140_1",
-        "nsi",
-        "ws2_32",
-    ] {
-        let dir = wine_source_dir.join("dlls").join(dll_dir);
-        if dir.is_dir() {
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
-                if path.is_file()
-                    && matches!(
-                        path.extension().and_then(|ext| ext.to_str()),
-                        Some("c" | "h" | "spec" | "s" | "in")
-                    )
-                {
-                    inputs.push(path);
-                }
-            }
-        }
+    collect_wine_dll_sources(&wine_source_dir.join("libs/winecrt0"), &mut inputs)?;
+    collect_wine_dll_sources(&config.root_dir.join("vendor/freetype/rustos"), &mut inputs)?;
+    collect_wine_dll_sources(&config.root_dir.join("vendor/freetype/include"), &mut inputs)?;
+    collect_wine_dll_sources(&config.root_dir.join("vendor/freetype/src"), &mut inputs)?;
+    // Every staged DLL's source directory, recursively (win32u keeps part of its
+    // sources in `dibdrv/`), so a source edit always restages the DLL.
+    let dll_dirs: BTreeSet<&str> = WINE_CORE_DLL_TARGETS
+        .iter()
+        .filter_map(|(_, rel_target)| rel_target.strip_prefix("dlls/")?.split('/').next())
+        .collect();
+    for dll_dir in dll_dirs {
+        collect_wine_dll_sources(&wine_source_dir.join("dlls").join(dll_dir), &mut inputs)?;
     }
     for nls in WINE_NLS_FILES {
         inputs.push(wine_source_dir.join("nls").join(nls));
     }
     inputs.sort();
     Ok(inputs)
+}
+
+fn collect_wine_dll_sources(dir: &Path, inputs: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_wine_dll_sources(&path, inputs)?;
+        } else if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("c" | "h" | "spec" | "s" | "in" | "rc" | "idl")
+        ) {
+            inputs.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn build_wine_freetype_staticlib(config: &Config, wine_build_dir: &Path) -> Result<PathBuf> {
+    let ft_dir = config.root_dir.join("vendor/freetype");
+    let out_dir = wine_build_dir.join("rustos-freetype");
+    let lib_path = out_dir.join("libfreetype.a");
+    let sources: &[&str] = &[
+        "rustos/ftsystem.c",
+        "src/base/ftinit.c",
+        "src/base/ftbase.c",
+        "src/base/ftbbox.c",
+        "src/base/ftbitmap.c",
+        "src/base/ftcolor.c",
+        "src/base/ftdebug.c",
+        "src/base/ftfstype.c",
+        "src/base/ftgasp.c",
+        "src/base/ftglyph.c",
+        "src/base/ftlcdfil.c",
+        "src/base/ftmm.c",
+        "src/base/ftpatent.c",
+        "src/base/ftstroke.c",
+        "src/base/ftsynth.c",
+        "src/base/fttype1.c",
+        "src/base/ftwinfnt.c",
+        "src/autofit/autofit.c",
+        "src/cff/cff.c",
+        "src/cid/type1cid.c",
+        "src/gzip/ftgzip.c",
+        "src/lzw/ftlzw.c",
+        "src/psaux/psaux.c",
+        "src/pshinter/pshinter.c",
+        "src/psnames/psmodule.c",
+        "src/raster/raster.c",
+        "src/sfnt/sfnt.c",
+        "src/smooth/smooth.c",
+        "src/truetype/truetype.c",
+        "src/type1/type1.c",
+        "src/type42/type42.c",
+        "src/winfonts/winfnt.c",
+    ];
+    let mut inputs = vec![config.root_dir.join("tools/xtask/src/build/mod.rs")];
+    collect_wine_dll_sources(&ft_dir.join("rustos"), &mut inputs)?;
+    collect_wine_dll_sources(&ft_dir.join("include"), &mut inputs)?;
+    collect_wine_dll_sources(&ft_dir.join("src"), &mut inputs)?;
+    if outputs_are_fresh(std::slice::from_ref(&lib_path), &inputs)? {
+        return Ok(lib_path);
+    }
+
+    fs::create_dir_all(&out_dir)?;
+    let cc = crate::util::env_os("MINGW_CC")
+        .unwrap_or_else(|| std::ffi::OsString::from("x86_64-w64-mingw32-gcc"));
+    let ar = crate::util::env_os("MINGW_AR")
+        .unwrap_or_else(|| std::ffi::OsString::from("x86_64-w64-mingw32-ar"));
+    let wine_msvcrt = config.root_dir.join("vendor/wine/include/msvcrt");
+    let mut objs = Vec::with_capacity(sources.len());
+    for rel in sources {
+        let src = ft_dir.join(rel);
+        let obj_name = Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("invalid FreeType source name")?;
+        let obj = out_dir.join(format!("{obj_name}.o"));
+        let mut cmd = Command::new(&cc);
+        cmd.arg("-c")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .arg(format!("-I{}", ft_dir.join("rustos").display()))
+            .arg(format!("-I{}", ft_dir.join("include").display()))
+            .arg(format!("-I{}", wine_msvcrt.display()))
+            .args([
+                "-D_MSVCR_VER=0",
+                "-D_ACRTIMP=",
+                "-D_CRTIMP=",
+                "-D__WINE_PE_BUILD",
+                "-DFT2_BUILD_LIBRARY",
+                "-DFT_CONFIG_MODULES_H=<ftmodule.h>",
+                "-DFT_CONFIG_STANDARD_LIBRARY_H=<ftstdlib.h>",
+                "-ffunction-sections",
+                "-fno-strict-aliasing",
+                "-mcmodel=small",
+                "-O2",
+            ]);
+        run_command(&mut cmd)?;
+        objs.push(obj);
+    }
+
+    remove_file_if_exists(&lib_path)?;
+    let mut ar_cmd = Command::new(&ar);
+    ar_cmd.arg("rcs").arg(&lib_path).args(&objs);
+    run_command(&mut ar_cmd)?;
+    Ok(lib_path)
 }
 
 fn build_windows_system_dlls(config: &Config, manifest: &PackageManifest) -> Result<()> {
@@ -1024,6 +1152,28 @@ fn build_windows_system_dlls(config: &Config, manifest: &PackageManifest) -> Res
         run_command(&mut configure_cmd)?;
     }
 
+    let makefile_path = wine_build_dir.join("Makefile");
+    if let Ok(makefile_meta) = fs::metadata(&makefile_path)
+        && let Ok(makefile_mtime) = makefile_meta.modified()
+    {
+        let watched_makefiles = [
+            wine_source_dir.join("dlls/win32u/Makefile.in"),
+            wine_source_dir.join("dlls/dwrite/Makefile.in"),
+        ];
+        if watched_makefiles.iter().any(|p| {
+            fs::metadata(p)
+                .and_then(|m| m.modified())
+                .map(|t| t > makefile_mtime)
+                .unwrap_or(false)
+        }) {
+            let mut status_cmd = Command::new("./config.status");
+            status_cmd.current_dir(&wine_build_dir);
+            run_command(&mut status_cmd)?;
+        }
+    }
+
+    let freetype_lib = build_wine_freetype_staticlib(config, &wine_build_dir)?;
+
     let jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -1038,7 +1188,17 @@ fn build_windows_system_dlls(config: &Config, manifest: &PackageManifest) -> Res
     dlls_cmd
         .current_dir(&wine_build_dir)
         .arg(format!("-j{jobs}"))
-        .arg("x86_64_CFLAGS=-D__RUSTOS__ -O2");
+        .arg("x86_64_CFLAGS=-D__RUSTOS__ -O2")
+        .arg(format!(
+            "x86_64_LDFLAGS=-Wl,--build-id {} {} {}",
+            freetype_lib.display(),
+            wine_build_dir
+                .join("libs/compiler-rt/x86_64-windows/libcompiler-rt.a")
+                .display(),
+            wine_build_dir
+                .join("dlls/ntdll/x86_64-windows/libntdll.a")
+                .display(),
+        ));
     for (_, rel_target) in WINE_CORE_DLL_TARGETS {
         dlls_cmd.arg(rel_target);
     }

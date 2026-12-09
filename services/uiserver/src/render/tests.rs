@@ -100,6 +100,7 @@ fn snapshot(pixels: Vec<u32>, damage: Rect) -> WaylandWindowSnapshot {
         server_decoration: true,
         drag_icon: false,
         popup: false,
+        parent_surface_id: None,
         content_version: 2,
         damage,
         pixels: Arc::new(pixels),

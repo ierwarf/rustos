@@ -108,6 +108,7 @@ impl Dispatch<xdg_surface::XdgSurface, SurfaceData> for WaylandState {
                     );
                     return;
                 }
+                state.discard_content_for_new_role(&data.shared);
                 if let Ok(mut surface) = data.shared.lock() {
                     surface.toplevel = Some(toplevel);
                     surface.needs_initial_configure = true;
@@ -256,7 +257,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, SurfaceData> for WaylandState {
     fn request(
         state: &mut Self,
         client: &Client,
-        _resource: &xdg_toplevel::XdgToplevel,
+        resource: &xdg_toplevel::XdgToplevel,
         request: xdg_toplevel::Request,
         data: &SurfaceData,
         _handle: &DisplayHandle,
@@ -357,6 +358,23 @@ impl Dispatch<xdg_toplevel::XdgToplevel, SurfaceData> for WaylandState {
                 let surface_id = data.shared.lock().ok().map(|s| s.surface_id);
                 if let Some(surface_id) = surface_id {
                     state.set_surface_minimized(surface_id, true);
+                }
+            }
+            xdg_toplevel::Request::SetParent { parent } => {
+                let parent_id = parent
+                    .as_ref()
+                    .and_then(|parent| parent.data::<SurfaceData>())
+                    .and_then(|parent| parent.shared.lock().ok().map(|s| s.surface_id));
+                let own_id = data.shared.lock().ok().map(|s| s.surface_id);
+                if parent_id.is_some() && state.parent_chain_reaches(parent_id, own_id) {
+                    resource.post_error(
+                        xdg_toplevel::Error::InvalidParent,
+                        "xdg_toplevel.set_parent: parent is a descendant".to_string(),
+                    );
+                    return;
+                }
+                if let Ok(mut surface) = data.shared.lock() {
+                    surface.parent_surface_id = parent_id;
                 }
             }
             xdg_toplevel::Request::Destroy => {

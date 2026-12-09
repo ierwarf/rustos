@@ -3293,13 +3293,22 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
         if ((status = __wine_init_unix_call()) ||
             (status = UNIX_CALL( process_attach, &params )))
         {
+#ifdef __RUSTOS__
+            WARN( "Failed to load unixlib, status %#lx (continuing without GL backend)\n", status );
+            qsort( context_attributes, ARRAY_SIZE(context_attributes), sizeof(*context_attributes), compare_context_attributes );
+            break;
+#else
             ERR( "Failed to load unixlib, status %#lx\n", status );
             return FALSE;
+#endif
         }
         qsort( context_attributes, ARRAY_SIZE(context_attributes), sizeof(*context_attributes), compare_context_attributes );
 
         /* fallthrough */
     case DLL_THREAD_ATTACH:
+#ifdef __RUSTOS__
+        if (!__wine_unixlib_handle) break;
+#endif
         if ((status = UNIX_CALL( thread_attach, NtCurrentTeb() )))
         {
             WARN( "Failed to initialize thread, status %#lx\n", status );

@@ -501,23 +501,70 @@ fn evidence_mtime(path: PathBuf) -> Result<u64> {
 /// lives in `formal/binding-exempt-paths.txt`, which is itself tracked and
 /// therefore inside this hash, and `formal/check-binding-exemptions.py` proves
 /// no file under `formal/` or `tools/` mentions an exempt path.
-fn binding_exempt_paths(root: &Path) -> Result<Vec<String>> {
+fn binding_exempt_rules(root: &Path) -> Vec<(bool, String)> {
     let list = root.join("formal/binding-exempt-paths.txt");
     let Ok(text) = fs::read_to_string(&list) else {
         // An absent list is an empty list: the binding then covers everything,
         // which is the conservative direction.
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    Ok(text
-        .lines()
+    text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
-        .collect())
+        .filter_map(|line| {
+            if let Some(rest) = line.strip_prefix('!') {
+                let pattern = rest.trim();
+                (!pattern.is_empty()).then(|| (false, pattern.to_owned()))
+            } else {
+                Some((true, line.to_owned()))
+            }
+        })
+        .collect()
+}
+
+fn binding_pattern_matches(pattern: &str, relative: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("**/*")
+        && !suffix.contains('/')
+    {
+        return relative.ends_with(suffix);
+    }
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        return relative == prefix
+            || (relative.starts_with(prefix) && relative.as_bytes().get(prefix.len()) == Some(&b'/'));
+    }
+    if let Some((prefix, suffix)) = pattern.split_once("/*/") {
+        if relative.len() <= prefix.len() + suffix.len() + 2 {
+            return false;
+        }
+        if !relative.starts_with(prefix) || !relative.ends_with(suffix) {
+            return false;
+        }
+        let after_prefix = &relative[prefix.len()..];
+        if !after_prefix.starts_with('/') {
+            return false;
+        }
+        let before_suffix = &after_prefix[1..after_prefix.len() - suffix.len()];
+        if !before_suffix.ends_with('/') {
+            return false;
+        }
+        let middle = &before_suffix[..before_suffix.len() - 1];
+        return !middle.is_empty() && !middle.contains('/');
+    }
+    relative == pattern
+}
+
+fn is_binding_exempt(relative: &str, rules: &[(bool, String)]) -> bool {
+    let mut exempt = false;
+    for (allow_exempt, pattern) in rules {
+        if binding_pattern_matches(pattern, relative) {
+            exempt = *allow_exempt;
+        }
+    }
+    exempt
 }
 
 pub(crate) fn source_tree_hash(root: &Path) -> Result<String> {
-    let exempt = binding_exempt_paths(root)?;
+    let rules = binding_exempt_rules(root);
     let output = Command::new("git")
         .args([
             "ls-files",
@@ -544,7 +591,7 @@ pub(crate) fn source_tree_hash(root: &Path) -> Result<String> {
         .collect::<Result<Vec<_>>>()?;
     paths.sort();
     paths.retain(|relative| {
-        !exempt.iter().any(|entry| entry == relative) && root.join(relative).is_file()
+        !( !rules.is_empty() && is_binding_exempt(relative, &rules) ) && root.join(relative).is_file()
     });
     let mut hasher = Sha256::new();
     for relative in paths {

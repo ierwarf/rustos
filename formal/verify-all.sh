@@ -155,7 +155,10 @@ else
 fi
 run_parallel_lane kani env FORMAL_PROOF_INDEX_ALREADY_PASSED=1 bash formal/run-kani.sh
 # Kani + loom + shuttle on the real Ring 3 / Ring 0 sources (formal/ring-proofs.tsv).
-run_parallel_lane ring-proofs bash formal/run-ring-proofs.sh
+# The scope is declared in formal/lane-scopes.toml and proven complete by the
+# lane's own sandboxed run, exactly like the concurrency triangle below.
+run_parallel_lane ring-proofs python3 formal/lane-cache.py run ring-proofs -- \
+    bash formal/run-ring-proofs.sh
 run_parallel_lane verus env FORMAL_PROOF_INDEX_ALREADY_PASSED=1 bash formal/run-verus.sh
 # Reuse the declared-input approximation; nightly re-audits without caching.
 run_parallel_lane concurrency-triangle python3 formal/lane-cache.py run concurrency-triangle -- \

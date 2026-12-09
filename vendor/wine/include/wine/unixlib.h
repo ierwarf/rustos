@@ -50,6 +50,9 @@ NTSYSAPI NTSTATUS ntdll_unmount_device( int fd, char *mount_point );
 
 /* exception handling */
 
+#ifdef RUSTOS_WIN32U_PE
+#include "wine/exception.h"
+#else
 #include <setjmp.h>
 
 NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
@@ -77,6 +80,8 @@ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
              __first = 0; \
          } \
     } while (0);
+
+#endif /* RUSTOS_WIN32U_PE */
 
 NTSYSAPI BOOLEAN KeAddSystemServiceTable( ULONG_PTR *funcs, ULONG_PTR *counters, ULONG limit,
                                           BYTE *arguments, ULONG index );

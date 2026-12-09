@@ -185,7 +185,13 @@ pub(crate) fn save_simd_state(slot: usize) {
 pub(crate) fn restore_simd_state(slot: usize) {
     irq_excluded(|| {
         let task_id = live_identity(slot, true);
-        task_table::get(slot).simd.bound(task_id, |state| unsafe { restore_state(state) });
+        let task = task_table::get(slot);
+        task.simd.bound(task_id, |state| unsafe { restore_state(state) });
+        let regs = core::array::from_fn(|i| task.debug_regs[i].load(Ordering::Relaxed));
+        crate::arch::simd::sync_debug_registers_for_cpu(
+            nucleus_core::util::lockdep::current_cpu_index(),
+            &regs,
+        );
     });
 }
 /// Lane variants of the two accessors above for a caller that already holds
@@ -217,7 +223,8 @@ pub(crate) unsafe fn save_simd_state_lane(slot: usize, task_id: u64) {
 #[cfg(not(test))]
 pub(crate) unsafe fn restore_simd_state_lane(slot: usize, task_id: u64) {
     // SAFETY: caller contract; the bank excludes every other accessor.
-    let image = unsafe { &mut *task_table::get(slot).simd.image.get() };
+    let task = task_table::get(slot);
+    let image = unsafe { &mut *task.simd.image.get() };
     debug_assert!(
         image.task_id == Some(task_id),
         "lane SIMD image names another task"
@@ -227,6 +234,34 @@ pub(crate) unsafe fn restore_simd_state_lane(slot: usize, task_id: u64) {
     if !image.register_ipc {
         unsafe { restore_state(&image.state) };
     }
+    let regs = core::array::from_fn(|i| task.debug_regs[i].load(Ordering::Relaxed));
+    crate::arch::simd::sync_debug_registers_for_cpu(
+        nucleus_core::util::lockdep::current_cpu_index(),
+        &regs,
+    );
+}
+
+/// Exclusive SIMD FXSAVE-prefix access for a remote suspended thread off all CPUs.
+pub(in crate::multitask::scheduler) fn with_stopped_simd_bytes<R>(
+    slot: usize,
+    task_id: u64,
+    f: impl FnOnce(&mut [u8; 512]) -> R,
+) -> Option<R> {
+    irq_excluded(|| {
+        let lifecycle = crate::multitask::current_identity::lifecycle(slot);
+        if lifecycle.retired || !lifecycle.suspended {
+            return None;
+        }
+        let cpu = nucleus_core::util::lockdep::current_cpu_index();
+        if cpu_leases::exclusive_image_bank_custody(slot, cpu) != Some(false) {
+            return None;
+        }
+        Some(
+            task_table::get(slot)
+                .simd
+                .bound(task_id, |state| f(state.raw_bytes_mut())),
+        )
+    })
 }
 
 #[cfg(test)]

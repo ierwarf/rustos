@@ -48,6 +48,7 @@ pub(in crate::multitask::scheduler) fn commit(
         || metadata.task_id != Some(id)
         || metadata.process_handle != Some(handle)
         || by_pid.is_some_and(|(pid, tid)| {
+            // abi(guard): the operation exists for one personality only
             pid != id || tid != id || context.user_abi != Some(UserAbi::Linux)
         })
     {

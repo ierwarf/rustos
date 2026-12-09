@@ -114,9 +114,9 @@ const MAX_WAYLAND_SHM_POOL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WAYLAND_BUFFER_DIMENSION: usize = 8192;
 const MAX_WAYLAND_BUFFER_PIXELS: usize = MAX_WAYLAND_SHM_POOL_BYTES / 4;
 const MAX_WAYLAND_CLIENT_ACCEPTS_PER_TICK: usize = 8;
-const MAX_WAYLAND_SURFACES: usize = 64;
+const MAX_WAYLAND_SURFACES: usize = 256;
 /// One client may not consume the whole compositor-wide surface table.
-const MAX_WAYLAND_SURFACES_PER_CLIENT: usize = 16;
+const MAX_WAYLAND_SURFACES_PER_CLIENT: usize = 128;
 /// Compositor-wide ceiling on retained surface snapshots (4-byte pixels).
 /// Each surface may hold up to `MAX_WAYLAND_BUFFER_PIXELS`; without a shared
 /// ceiling 64 surfaces could pin 4 GiB of heap.
@@ -125,16 +125,16 @@ const MAX_WAYLAND_CLIENTS: usize = 64;
 /// Live `wl_shm_pool` backing descriptors one client may pin. A pool's fd stays
 /// open until its last `wl_buffer` is gone, so the count tracks the fd, not the
 /// protocol object.
-const MAX_WAYLAND_SHM_POOLS_PER_CLIENT: usize = 32;
+const MAX_WAYLAND_SHM_POOLS_PER_CLIENT: usize = 128;
 /// Compositor-wide ceiling on pinned shm descriptors; the process descriptor
 /// table is shared with input, GPU and service IPC.
-const MAX_WAYLAND_SHM_POOLS_TOTAL: usize = 256;
-const MAX_WAYLAND_BUFFERS_PER_CLIENT: usize = 256;
-const MAX_WAYLAND_REGIONS_PER_CLIENT: usize = 64;
-const MAX_WAYLAND_DECORATIONS_PER_CLIENT: usize = 16;
-const MAX_WAYLAND_VIEWPORTS_PER_CLIENT: usize = 64;
-const MAX_WAYLAND_POSITIONERS_PER_CLIENT: usize = 64;
-const MAX_WAYLAND_OUTSTANDING_CONFIGURES: usize = 256;
+const MAX_WAYLAND_SHM_POOLS_TOTAL: usize = 512;
+const MAX_WAYLAND_BUFFERS_PER_CLIENT: usize = 512;
+const MAX_WAYLAND_REGIONS_PER_CLIENT: usize = 256;
+const MAX_WAYLAND_DECORATIONS_PER_CLIENT: usize = 128;
+const MAX_WAYLAND_VIEWPORTS_PER_CLIENT: usize = 256;
+const MAX_WAYLAND_POSITIONERS_PER_CLIENT: usize = 128;
+const MAX_WAYLAND_OUTSTANDING_CONFIGURES: usize = 512;
 const MAX_WAYLAND_TITLE_BYTES: usize = 256;
 /// Tracked output, pointer or keyboard objects one client may hold at once.
 const MAX_WAYLAND_RESOURCES_PER_CLIENT: usize = 8;
@@ -246,6 +246,10 @@ pub(crate) struct WaylandWindowSnapshot {
     pub(crate) drag_icon: bool,
     /// `xdg_popup`: borderless, painted above its parent, never focused by click.
     pub(crate) popup: bool,
+    /// The toplevel this one is a transient of (`xdg_toplevel.set_parent`), the
+    /// Windows owner: the window is painted right above it, raised with it,
+    /// hidden with it, and has no taskbar button of its own.
+    pub(crate) parent_surface_id: Option<u32>,
     pub(crate) content_version: u64,
     pub(crate) damage: Rect,
     pub(crate) pixels: Arc<Vec<u32>>,
@@ -263,6 +267,7 @@ impl PartialEq for WaylandWindowSnapshot {
             && self.server_decoration == other.server_decoration
             && self.drag_icon == other.drag_icon
             && self.popup == other.popup
+            && self.parent_surface_id == other.parent_surface_id
             && self.content_version == other.content_version
             && self.width == other.width
             && self.height == other.height
@@ -271,6 +276,13 @@ impl PartialEq for WaylandWindowSnapshot {
 }
 
 impl Eq for WaylandWindowSnapshot {}
+
+impl WaylandWindowSnapshot {
+    /// Whether the window is listed in the taskbar.
+    pub(crate) fn has_taskbar_slot(&self) -> bool {
+        !self.drag_icon && !self.popup && self.parent_surface_id.is_none()
+    }
+}
 
 /// The UI owner does not render while dispatching a Wayland turn. Return its
 /// pixel aliases before applying completed patches, then replace every window
@@ -1526,6 +1538,15 @@ struct WaylandSurfaceState {
     decoration_requested_server: bool,
     decoration_ack_server: bool,
     decoration_server: bool,
+    /// `xdg_toplevel.set_parent`: the toplevel this one is a transient of.
+    parent_surface_id: Option<u32>,
+    /// The transient has been placed over its parent (done once, when it first
+    /// maps).
+    placed_over_parent: bool,
+    /// Center of the parent the transient was placed on. Every later buffer
+    /// size keeps this center (the first commit of a Wine popup is not its
+    /// final size), until the user moves or resizes the dialog.
+    parent_center: Option<(usize, usize)>,
     decoration_configures: Vec<(u32, bool)>,
     pending_buffer: Option<Option<BufferAttachment>>,
     current_buffer: Option<BufferData>,

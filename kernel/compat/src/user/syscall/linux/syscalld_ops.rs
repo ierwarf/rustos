@@ -89,24 +89,13 @@ pub(super) fn syscall_linux_syscalld_uname(buf_ptr: u64) -> u64 {
 }
 
 pub(super) fn current_linux_euid() -> Option<u32> {
-    multitask::with_current_user_process_state(|_, abi, process_state| {
-        if abi == multitask::UserAbi::Linux {
-            process_state.linux_posix().euid
-        } else {
-            process_state.security().euid()
-        }
-    })
+    multitask::with_current_user_process_state(|_, _, process_state| process_state.security().euid())
 }
 
 pub(super) fn current_linux_uid_gid_euid_egid() -> Option<(u32, u32, u32, u32)> {
-    multitask::with_current_user_process_state(|_, abi, process_state| {
-        if abi == multitask::UserAbi::Linux {
-            let posix = process_state.linux_posix();
-            (posix.uid, posix.gid, posix.euid, posix.egid)
-        } else {
-            let sec = process_state.security();
-            (sec.uid(), sec.gid(), sec.euid(), sec.egid())
-        }
+    multitask::with_current_user_process_state(|_, _, process_state| {
+        let sec = process_state.security();
+        (sec.uid(), sec.gid(), sec.euid(), sec.egid())
     })
 }
 
@@ -149,10 +138,11 @@ pub(super) fn syscall_linux_syscalld_prlimit64(
             validate_user_write(old_limit_ptr, LINUX_RLIMIT_SIZE)?;
         }
         let old_limit = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            let privileged = process_state.security().euid() == 0;
             let posix = process_state.linux_posix_mut();
             let old = posix.rlimits[resource_idx];
             if let Some(new_lim) = new_limit {
-                if new_lim.rlim_max > old.rlim_max && posix.euid != 0 {
+                if new_lim.rlim_max > old.rlim_max && !privileged {
                     return Err(LINUX_EPERM);
                 }
                 posix.rlimits[resource_idx] = new_lim;
@@ -466,27 +456,15 @@ pub(super) fn syscall_linux_syscalld_setid(op: u16, id: u64) -> u64 {
             _ => return Err(LINUX_EINVAL),
         };
         multitask::with_current_user_process_state_mut(|_, _, process_state| {
-            let posix = process_state.linux_posix_mut();
-            let privileged = posix.euid == 0;
-            if is_gid {
-                if privileged {
-                    posix.gid = requested;
-                    posix.egid = requested;
-                    posix.sgid = requested;
-                } else if requested == posix.gid || requested == posix.egid {
-                    posix.egid = requested;
-                } else {
-                    return Err(LINUX_EPERM);
-                }
-            } else if privileged {
-                posix.uid = requested;
-                posix.euid = requested;
-                posix.suid = requested;
-            } else if requested == posix.uid || requested == posix.euid {
-                posix.euid = requested;
+            let [real, effective, saved] = process_state.security().ids(is_gid);
+            let next = if process_state.security().euid() == 0 {
+                [requested; 3]
+            } else if requested == real || requested == effective {
+                [real, requested, saved]
             } else {
                 return Err(LINUX_EPERM);
-            }
+            };
+            process_state.set_ids(is_gid, next);
             Ok(())
         })
         .ok_or(LINUX_ESRCH)?
@@ -523,13 +501,8 @@ pub(super) fn syscall_linux_syscalld_set_ids(op: u16, ids: [u64; 3]) -> u64 {
             optional_linux_id(ids[2])?
         };
         multitask::with_current_user_process_state_mut(|_, _, process_state| {
-            let posix = process_state.linux_posix_mut();
-            let privileged = posix.euid == 0;
-            let (old_r, old_e, old_s) = if is_gid {
-                (posix.gid, posix.egid, posix.sgid)
-            } else {
-                (posix.uid, posix.euid, posix.suid)
-            };
+            let privileged = process_state.security().euid() == 0;
+            let [old_r, old_e, old_s] = process_state.security().ids(is_gid);
             let (new_r, new_e, new_s) = if is_re {
                 if !privileged {
                     if real.is_some_and(|id| id != old_r && id != old_e)
@@ -558,11 +531,7 @@ pub(super) fn syscall_linux_syscalld_set_ids(op: u16, ids: [u64; 3]) -> u64 {
                     saved.unwrap_or(old_s),
                 )
             };
-            if is_gid {
-                (posix.gid, posix.egid, posix.sgid) = (new_r, new_e, new_s);
-            } else {
-                (posix.uid, posix.euid, posix.suid) = (new_r, new_e, new_s);
-            }
+            process_state.set_ids(is_gid, [new_r, new_e, new_s]);
             Ok(())
         })
         .ok_or(LINUX_ESRCH)?
@@ -682,14 +651,7 @@ pub(super) fn syscall_linux_syscalld_getres_id(
             SYSCALL_OFFLOAD_OP_LINUX_GETRESGID => true,
             _ => return Err(LINUX_EINVAL),
         };
-        let ids = multitask::with_current_user_process_state(|_, _, ps| {
-            let posix = ps.linux_posix();
-            if is_gid {
-                [posix.gid, posix.egid, posix.sgid]
-            } else {
-                [posix.uid, posix.euid, posix.suid]
-            }
-        })
+        let ids = multitask::with_current_user_process_state(|_, _, ps| ps.security().ids(is_gid))
         .ok_or(LINUX_ESRCH)?;
         for (ptr, val) in [(ruid_ptr, ids[0]), (euid_ptr, ids[1]), (suid_ptr, ids[2])] {
             if ptr != 0 {

@@ -38,11 +38,15 @@ def tracked(paths: list[str]) -> set[Path]:
 def scope(spec: dict) -> tuple[set[Path], set[Path]]:
     files = tracked(spec["paths"])
     all_tracked = tracked(["."])
-    for registry in spec.get("path_refs", []):
-        for token in re.findall(r"[A-Za-z0-9_./-]+\.[A-Za-z]+", (ROOT / registry).read_text()):
-            candidate = ROOT / token
-            if candidate in all_tracked:
-                files.add(candidate)
+    for pattern in spec.get("path_refs", []):
+        # A registry may be a glob (`formal/ring-proofs.d/*.tsv`); every match
+        # is both an input itself and a source of more path-like tokens.
+        for registry in sorted(ROOT.glob(pattern)):
+            files.add(registry)
+            for token in re.findall(r"[A-Za-z0-9_./-]+\.[A-Za-z]+", registry.read_text()):
+                candidate = ROOT / token
+                if candidate in all_tracked:
+                    files.add(candidate)
     for manifest in spec.get("manifests", []):
         workspace = Workspace(ROOT, manifest_path=ROOT / manifest)
         root_package = workspace.package_for_manifest(ROOT / manifest)
@@ -90,10 +94,12 @@ def sandboxed(command: list[str], files: set[Path], writable: list[str] = ()) ->
     return args + ["--chdir", str(ROOT), *command]
 
 
-def tool_inputs() -> dict[str, str]:
-    """Bind executable bytes and the actual herd model library used by the lane."""
+def tool_inputs(spec: dict | None = None) -> dict[str, str]:
+    """Bind executable bytes, plus the herd model library for a lane that runs herd."""
+    spec = spec or {}
     tools = ("bash", "python3", "cargo", "rustc", "rustup", "git", "rg", "jq",
-             "sha256sum", "timeout", "sort", "xargs", "wc", "bwrap")
+             "sha256sum", "timeout", "sort", "xargs", "wc", "bwrap",
+             *spec.get("tools", ()))
     result = {}
     for name in tools:
         resolved = shutil.which(name)
@@ -109,6 +115,12 @@ def tool_inputs() -> dict[str, str]:
         if not path.is_file():
             raise ValueError(f"missing toolchain binary: {path}")
         result[f"toolchain-{name}"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if "cargo-kani" in spec.get("tools", ()):
+        # The pinned bundle lives outside the checkout; its version is what the
+        # runner already refuses to differ from `formal/kani.lock`.
+        result["cargo-kani-version"] = subprocess.check_output(["cargo", "kani", "--version"], text=True)
+    if not spec.get("herd", True):
+        return result
     lock = tomllib.loads((HERE / "herdtools.lock").read_text())
     canonical = ROOT / "build/formal/tools" / f"herdtools7-{lock['version']}" / "usr/bin/herd7"
     herd = os.environ.get("HERD7") or (str(canonical) if os.access(canonical, os.X_OK) else shutil.which("herd7"))
@@ -147,7 +159,7 @@ def main() -> int:
     spec = tomllib.loads((HERE / "lane-scopes.toml").read_text())["lane"][lane]
     files, _ = scope(spec)
     try:
-        tools = tool_inputs()
+        tools = tool_inputs(spec)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"lane {lane}: cannot bind tools ({error}); running without cache", file=sys.stderr)
         return subprocess.run(command, cwd=ROOT).returncode

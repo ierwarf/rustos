@@ -445,6 +445,90 @@ fn resolve_cow_write_under_mutation(
     Ok(CowWriteResult::Replaced)
 }
 
+/// Reads the live 4 KiB user leaf flags for `virt` in the current address space,
+/// returning `None` if unmapped, non-present, or backed by a huge page.
+pub fn current_user_leaf_flags_at(virt: VirtAddr) -> Option<PageTableFlags> {
+    if validate_user_page_range(virt, 1).is_err() {
+        return None;
+    }
+    let root_phys = kernel_vm::current_root_phys();
+    let raw = with_prepared_user_leaf_atomic(root_phys, virt, |leaf| {
+        // ORDERING: acquire observes the flags published by the latest leaf
+        // installer; the answer is a snapshot and may be stale on return.
+        Ok(leaf.load(Ordering::Acquire))
+    })
+    .ok()?;
+    let flags = PageTableFlags::from_bits_truncate(raw);
+    if raw & TABLE_ENTRY_ADDR_MASK == 0 || !flags.contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    Some(flags)
+}
+
+/// Atomically clears a one-shot `GUARD_USER_LEAF` on `start` in the current
+/// address space and restores `restored_flags` (preserving `COW_USER_LEAF` and
+/// `ROOT_OWNED_USER_LEAF`).
+///
+/// Returns `Ok(Some(true))` if cleared, `Ok(Some(false))` if the page is not a
+/// present guard leaf, or `Ok(None)` if the exception should retry.
+pub fn try_clear_current_guard_leaf_at(
+    start: VirtAddr,
+    restored_flags: PageTableFlags,
+    policy: ExecMemoryPolicy,
+) -> Result<Option<bool>, AddressSpaceError> {
+    validate_user_page_range(start, 1)?;
+    let normalized = normalize_user_page_flags_with_policy(
+        restored_flags.difference(GUARD_USER_LEAF | USER_INACCESSIBLE_LEAF),
+        policy,
+    )?;
+    let root_phys = kernel_vm::current_root_phys();
+    let Some(mutation) =
+        kernel_hal::api::arch::tlb::try_begin_address_space_mutation_from_exception(root_phys)
+    else {
+        return Ok(None);
+    };
+    let cleared = with_prepared_user_leaf_atomic(root_phys, start, |leaf| {
+        // ORDERING: acquire validates that the leaf still carries the guard
+        // before it is cleared.
+        let mut current = leaf.load(Ordering::Acquire);
+        loop {
+            let flags = PageTableFlags::from_bits_truncate(current);
+            if current & TABLE_ENTRY_ADDR_MASK == 0
+                || !flags.contains(PageTableFlags::PRESENT | GUARD_USER_LEAF)
+            {
+                return Ok(false);
+            }
+            let updated_flags = preserve_4k_leaf_pat(flags, normalized);
+            let desired = (current & TABLE_ENTRY_ADDR_MASK) | updated_flags.bits();
+            // ORDERING: success releases the restored flags through the same
+            // leaf; failure acquires the competing leaf mutation. The caller
+            // flushes under the held address-space mutation.
+            match leaf.compare_exchange_weak(current, desired, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(true),
+                Err(next) => current = next,
+            }
+        }
+    });
+    match cleared {
+        Ok(true) => {
+            let _flushed = mutation.flush_for_reclaim();
+            Ok(Some(true))
+        }
+        Ok(false) => {
+            drop(mutation);
+            Ok(Some(false))
+        }
+        Err(AddressSpaceError::NotMapped) => {
+            drop(mutation);
+            Ok(Some(false))
+        }
+        Err(err) => {
+            drop(mutation);
+            Err(err)
+        }
+    }
+}
+
 /// Publishes every intermediate table the active root needs in order to hold a
 /// leaf for `start`, and reports how many this caller published.
 ///
@@ -1454,6 +1538,143 @@ impl ProcessAddressSpace {
             }
         }
         Ok(())
+    }
+
+    /// Converts every shared `COW_USER_LEAF` and immutable page in `[start, start + page_count * 4096)`
+    /// into an exclusively root-owned writable frame so later permission upgrades can proceed without
+    /// modifying shared backing frames.
+    pub fn privatize_cow_range_at(
+        &mut self,
+        start: VirtAddr,
+        page_count: usize,
+    ) -> Result<(), AddressSpaceError> {
+        validate_user_page_range(start, page_count)?;
+        self.demote_user_huge_pages(start, page_count)?;
+        self.privatize_immutable_pages(start, page_count)?;
+        let root = self.root_phys();
+        for index in 0..page_count {
+            let va = page_addr(start, index)?;
+            let Some((_, flags)) = self.translate_user_with_flags(va) else {
+                continue;
+            };
+            if !flags.contains(COW_USER_LEAF) {
+                continue;
+            }
+            loop {
+                let replacement =
+                    phys::alloc_frame_user().ok_or(AddressSpaceError::OutOfFrames)?;
+                let mutation = begin_address_space_mutation(root);
+                match resolve_cow_write_under_mutation(
+                    root.as_u64(),
+                    va,
+                    replacement.as_u64(),
+                    phys::CowFrameKind::PrivateFileSection,
+                    mutation,
+                ) {
+                    Ok(CowWriteResult::Replaced) => break,
+                    Ok(CowWriteResult::PromotedInPlace) | Ok(CowWriteResult::NotCow) => {
+                        phys::free_frame(replacement);
+                        break;
+                    }
+                    Ok(CowWriteResult::Retry) => {
+                        phys::free_frame(replacement);
+                    }
+                    Err(err) => {
+                        phys::free_frame(replacement);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans present root-owned 4 KiB user PTEs in `[start, start + page_count * 4096)`
+    /// for hardware `DIRTY`, demoting any 2 MiB huge leaves first so write-watch
+    /// tracking stays 4 KiB-exact. When `reset` is true, atomically clears `DIRTY`
+    /// on each reported (or matched, when `out` is `None`) leaf and flushes the
+    /// address space once via `flush_for_reclaim()`.
+    pub fn collect_and_maybe_reset_dirty_user_pages_at(
+        &mut self,
+        start: VirtAddr,
+        page_count: usize,
+        reset: bool,
+        mut out: Option<&mut Vec<u64>>,
+        max_out: usize,
+    ) -> Result<(), AddressSpaceError> {
+        validate_user_page_range(start, page_count)?;
+        if page_count == 0 || (out.is_some() && max_out == 0) {
+            return Ok(());
+        }
+        self.demote_user_huge_pages(start, page_count)?;
+        let root = self.root_phys();
+        let mut mutation: Option<kernel_hal::api::arch::tlb::AddressSpaceMutationGuard> = None;
+        let scan_result = for_each_user_pt_chunk_in_range(
+            root,
+            start,
+            page_count,
+            read_user_table_entry,
+            |pt_phys, chunk_virt, first_entry, entries_here| {
+                if out.as_ref().is_some_and(|v| v.len() >= max_out) {
+                    return Ok(());
+                }
+                for offset in 0..entries_here {
+                    if out.as_ref().is_some_and(|v| v.len() >= max_out) {
+                        break;
+                    }
+                    let index = first_entry + offset;
+                    let entry = read_user_leaf_entry(pt_phys, index);
+                    let flags = entry.flags();
+                    if entry.is_unused()
+                        || !flags.contains(
+                            PageTableFlags::PRESENT | ROOT_OWNED_USER_LEAF | PageTableFlags::DIRTY,
+                        )
+                    {
+                        continue;
+                    }
+                    let page_va = chunk_virt.as_u64() + (offset as u64) * PAGE_4KIB_U64;
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf.try_reserve(1)
+                            .map_err(|_| AddressSpaceError::OutOfFrames)?;
+                        buf.push(page_va);
+                    }
+                    if reset {
+                        if mutation.is_none() {
+                            mutation = Some(begin_address_space_mutation(root));
+                        }
+                        with_user_table_entry_atomic(pt_phys, index, |atom| {
+                            // ORDERING: acquire sees the dirty bit and frame the leaf
+                            // publishes before the bit is cleared.
+                            let mut current = atom.load(Ordering::Acquire);
+                            while (current & PageTableFlags::PRESENT.bits()) != 0
+                                && (current & PageTableFlags::DIRTY.bits()) != 0
+                            {
+                                let next = current & !PageTableFlags::DIRTY.bits();
+                                // ORDERING: success releases the cleared dirty bit;
+                                // failure acquires the competing leaf update. The held
+                                // mutation flushes afterwards.
+                                match atom.compare_exchange_weak(
+                                    current,
+                                    next,
+                                    // ORDERING: the success and failure orderings
+                                    // are the ones documented above.
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => break,
+                                    Err(observed) => current = observed,
+                                }
+                            }
+                        });
+                    }
+                }
+                Ok(())
+            },
+        );
+        if let Some(guard) = mutation {
+            guard.flush_for_reclaim();
+        }
+        scan_result
     }
 }
 

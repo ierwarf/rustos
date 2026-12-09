@@ -552,6 +552,11 @@ enum unix_funcs
     unix_funcs_count,
 };
 
+#if defined(__RUSTOS__) && !defined(WINE_UNIX_LIB)
+#define CRYPT32_CALL( func, params ) \
+    (__wine_unixlib_handle ? WINE_UNIX_CALL( unix_ ## func, params ) : (NTSTATUS)0xC0000002)
+#else
 #define CRYPT32_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
+#endif
 
 #endif

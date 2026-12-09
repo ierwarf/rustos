@@ -273,7 +273,7 @@ HWND WIN_CreateWindowEx( CREATESTRUCTW *cs, LPCWSTR className, HINSTANCE module,
 
     if (!NtUserGetClassInfoEx( module, &class, &info, &menu_name, FALSE ))
     {
-        TRACE( "%s %p -> not found\n", debugstr_us(&class), module );
+        ERR( "WINDBG_CW_NOCLASS %s mod=%p\n", debugstr_us(&class), module );
         SetLastError( ERROR_CLASS_DOES_NOT_EXIST );
         return FALSE;
     }
@@ -391,6 +391,9 @@ HWND WIN_CreateWindowEx( CREATESTRUCTW *cs, LPCWSTR className, HINSTANCE module,
     hwnd = NtUserCreateWindowEx( cs->dwExStyle, &class, NULL, &window_name, cs->style,
                                  cs->x, cs->y, cs->cx, cs->cy, cs->hwndParent, menu, module,
                                  cs->lpCreateParams, 0, cs->hInstance, className, !unicode );
+    if (!hwnd) ERR( "WINDBG_CW_FAIL cls=%s name=%s style=%lx ex=%lx parent=%p mod=%p err=%lx\n",
+                    debugstr_us(&class), debugstr_w(unicode ? cs->lpszName : NULL),
+                    cs->style, cs->dwExStyle, cs->hwndParent, module, GetLastError() );
     if (!hwnd && menu && menu != cs->hMenu) NtUserDestroyMenu( menu );
     if (!unicode && window_name.Buffer != name_buf) RtlFreeUnicodeString( &window_name );
     return hwnd;

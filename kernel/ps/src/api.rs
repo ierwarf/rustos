@@ -18,6 +18,9 @@ pub use crate::multitask::{
     adopt_ipc_register_simd, begin_ipc_register_simd, IpcRegisterSimdGuard,
     activate_suspended_user_task, activate_suspended_user_tasks,
     activate_suspended_user_tasks_with_commit, arm_block_current_task,
+    current_debug_regs, set_current_debug_regs, take_current_user_rax_override,
+    win32_park_if_self_suspended, win32_resume_thread, win32_suspend_count, win32_suspend_thread,
+    win32_with_stopped_context, StoppedUserContext, Win32SuspendError,
     arm_block_current_task_on_endpoint, arm_block_current_task_on_pager_fault,
     arm_block_current_task_on_pager_service, arm_block_current_task_on_reply,
     attach_reserved_ipc_priority, bind_reserved_ipc_priority, cancel_block_current_task,
@@ -33,22 +36,29 @@ pub use crate::multitask::{
     complete_ipc_reply_wake_handoff_with_custody, complete_pager_fault_wake_handoff,
     complete_retired_task_cleanup, consume_pager_fault_reply, current_linux_thread_state,
     take_capacity_release_pending,
-    current_pager_charge_snapshot, current_pager_fault_install_permit, current_pager_vma_snapshot,
+    commit_and_protect_pager_vma_for_process_with_ceiling, consume_current_guard_page,
+    current_has_guard_page, current_pager_charge_snapshot, current_pager_committed_vma_snapshot,
+    current_pager_fault_install_permit, current_pager_vma_snapshot, current_process_has_write_watch,
+    current_range_has_guard_page,
     current_thread_may_have_pending_signals, current_user_address_space,
     current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows,
     current_user_process_identity, current_user_process_thread_count, current_user_stack_state,
-    current_user_thread_id, current_user_wait_binding, demote_current_user_task_to_user_class,
+    current_user_thread_id, current_user_wait_binding, current_windows_exception_dispatcher,
+    demote_current_user_task_to_user_class,
     drain_scheduler_runtime_profile, endpoint_receive_wait, receiver_wait_snapshot, ReceiveWait, exec_current_user_process,
     exec_user_process_by_pid, exec_user_process_by_pid_checked, exit_current_user_process,
     exit_current_user_task, hardware_rsp_arrivals, inherit_ipc_priority,
-    inherit_pager_fault_priority, is_user_process_exiting, is_user_task_alive, linux_task_affinity,
+    inherit_pager_fault_priority, is_guard_page_armed_for_process, is_user_process_exiting,
+    is_user_task_alive, linux_task_affinity, mark_current_process_write_watch,
+    update_guard_pages_for_process,
     user_target_abi_if_alive,
     linux_thread_runnable_by_ids, linux_thread_snapshot_by_ids, set_linux_thread_comm_by_ids, live_user_process_identity_by_pid,
     live_user_process_identity_with_exact_exec_path,
     mark_user_process_exiting_once, next_retired_task_cleanup, note_process_exit_status, process_generation_by_pid,
     first_user_mapping_conflict, move_pager_vma_range_for_process_with_ceiling, pager_fault_snapshot, pager_vma_regions_for_process, protect_pager_vma_for_process_with_ceiling,
     publish_inherited_pager_vma_for_process,
-    publish_pager_vma_for_process, queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
+    publish_pager_vma_for_process, publish_resident_pager_vma_for_process,
+    queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
     register_pager_fault_waiter, release_ipc_priority,
     reserve_ipc_call_donation, reserve_ipc_priority, reserve_pager_fault_with_dispatch_grant,
     reserve_process_spawn, reserve_process_spawn_in, revoke_pager_vma_for_process,
@@ -339,6 +349,10 @@ pub mod process {
             admission,
             spawn_reservation,
         )
+    }
+
+    pub fn current_windows_exception_dispatcher() -> Option<u64> {
+        crate::multitask::current_windows_exception_dispatcher()
     }
 }
 

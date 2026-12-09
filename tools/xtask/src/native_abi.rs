@@ -224,7 +224,7 @@ mod tests {
             native,
             [
                 "devmgrd", "initd", "inputd", "ipcbench", "loaderd", "netd", "pagerd", "procd",
-                "rootd", "runtimed", "storaged", "syscalld", "uiserver", "vfsd", "wayclick"
+                "rootd", "runtimed", "storaged", "syscalld", "uiserver", "vfsd", "wayclick", "winsrvd"
             ]
         );
         for (id, _) in NOT_STAMPED {

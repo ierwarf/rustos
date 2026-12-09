@@ -448,6 +448,11 @@ by seL4 while preserving RustOS sender identity and deadline semantics:
   refusals on an otherwise idle CPU. A later IRQ reacquires actual typed wake
   custody and compares the observed serial under the same epoch leaf that
   establishes the pending phase; a changed epoch or recycled task invalidates it.
+  Dissolving a paired task back to `Blocked` preserves the serial when the wait
+  kind and object are unchanged, so a wake refused during `Breaking` can still
+  retry. A refused arm or untyped wake also keeps the live serial; it has not
+  created or completed a wait. A genuinely different restored wait invalidates
+  the old epoch. See the dual-backend `paired-wait-*` source witnesses.
   Refusal diagnostics inside a live dispatch scope only log/expedite: they must
   not acquire a nested dispatch owner to record an already-retained retry.
   A refusal is classified by that record: `Deferred` (retry recorded; the
@@ -458,7 +463,10 @@ by seL4 while preserving RustOS sender identity and deadline semantics:
   the task's armed deadline then belongs to an unrelated wait. The same rule
   covers the IPC lane: a committed lane whose claim lost falls back to the
   ordinary wake, and a refusal of that wake records the exact retry too
-  (`ipc_lane::{call,reply}_fallback`);
+  (`ipc_lane::{call,reply}_fallback`). A queued call returning from a committed
+  handoff still consumes its response through the ordinary bounded wait: expiry
+  wins before or during the take, and a handle-capacity rejection retires the
+  reply instead of leaving its transfer custody behind;
 - the sender-stamped receive half arms the scheduler first, then under one
   endpoint slot guard consumes the exact fast frame or priority-queue head, or
   publishes a bounded receiver waiter. Every non-waiting result cancels the

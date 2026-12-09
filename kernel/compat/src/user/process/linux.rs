@@ -188,6 +188,7 @@ pub(super) fn load_elf(image: &[u8]) -> Result<LoadedProcessImage, ProcessLoadEr
     }
 
     Ok(LoadedProcessImage {
+        // abi(identity): the image format decides the ABI of the process it creates
         abi: UserAbi::Linux,
         address_space,
         entry,

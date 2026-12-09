@@ -326,6 +326,19 @@ impl MemfdHandle {
         read_at_locked(state.frames.as_slice(), state.len, offset, dest)
     }
 
+    /// Read a whole kernel buffer or leave it untouched if the range is short.
+    pub fn read_exact_at(&self, offset: usize, dest: &mut [u8]) -> bool {
+        let object = self.object();
+        let state = object.state.lock();
+        if dest.is_empty() {
+            return true;
+        }
+        if offset.checked_add(dest.len()).is_none_or(|end| end > state.len) {
+            return false;
+        }
+        read_at_locked(state.frames.as_slice(), state.len, offset, dest) == dest.len()
+    }
+
     pub fn write_from(&mut self, src: &[u8]) -> Result<usize, MemfdError> {
         let mut scratch = Vec::new();
         self.write_from_with(src.len(), &mut scratch, &mut |at, dst| {

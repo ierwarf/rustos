@@ -23,6 +23,7 @@ pub mod pool_start;
 pub mod permissions;
 pub mod proc_fs;
 pub mod proc_snapshot;
+pub mod read_ahead;
 pub mod snapshot_budget;
 pub mod snapshot_geometry;
 pub mod snapshot_pipeline;

@@ -303,6 +303,77 @@ fn region_template(
 /// rendezvous, and nothing on the control path inherited the caller's priority.
 /// With anonymous faults answered in ring0, the pager holds no state this range
 /// needs, so there is nothing to tell it and nothing to wait for.
+/// Publishes one private anonymous `PagerVma` on `[start, end)` for any process
+/// (shared by ELF `mmap` and Windows `NtAllocateVirtualMemory`).
+///
+/// Returns `Ok(true)` when demand-paged, `Ok(false)` when demand paging is not
+/// available (absent pager endpoint or policy disabled) so the caller may fall
+/// back to eager mapping, or `Err(PagerVmaError)` on overlap/pressure/denial.
+pub(in crate::user::syscall) fn admit_private_anonymous_vma(
+    pid: u64,
+    expected: multitask::ExpectedMm,
+    start: u64,
+    end: u64,
+    rights: u32,
+    max_rights: u32,
+    commit_state: u16,
+) -> Result<bool, multitask::PagerVmaError> {
+    admit_private_anonymous_vma_with_residency(
+        pid,
+        expected,
+        start,
+        end,
+        rights,
+        max_rights,
+        commit_state,
+        false,
+    )
+}
+
+/// Admits one private-anonymous `PagerVma`, optionally over PTEs the caller has
+/// already populated (`pages_already_mapped = true`).
+#[expect(clippy::too_many_arguments, reason = "exact range, rights, and residency mode")]
+pub(in crate::user::syscall) fn admit_private_anonymous_vma_with_residency(
+    pid: u64,
+    expected: multitask::ExpectedMm,
+    start: u64,
+    end: u64,
+    rights: u32,
+    max_rights: u32,
+    commit_state: u16,
+    pages_already_mapped: bool,
+) -> Result<bool, multitask::PagerVmaError> {
+    let policy = crate::pager_policy::anonymous_policy();
+    let Some(endpoint) = fault_endpoint() else {
+        return Ok(false);
+    };
+    if policy.demand_enabled == 0 || in_pager_control_graph(pid, policy) {
+        return Ok(false);
+    }
+    let Some(mut template) = region_template(start, end, rights, RING0_ANONYMOUS_EPOCH, endpoint)
+    else {
+        return Err(multitask::PagerVmaError::Malformed);
+    };
+    template.object.rights = max_rights;
+    template.commit_state = commit_state;
+    if pages_already_mapped {
+        multitask::publish_resident_pager_vma_for_process(
+            pid,
+            Some(expected),
+            template,
+            policy.process_vma_ceiling as usize,
+        )?;
+    } else {
+        multitask::publish_pager_vma_for_process(
+            pid,
+            Some(expected),
+            template,
+            policy.process_vma_ceiling as usize,
+        )?;
+    }
+    Ok(true)
+}
+
 pub(super) fn admit_anonymous_region(
     target: MmTarget,
     start: u64,
@@ -318,7 +389,7 @@ pub(super) fn admit_anonymous_region(
 
 /// Why a library-object alias mapping could not publish its VMA.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum LibraryAdmission {
+pub(in crate::user::syscall) enum LibraryAdmission {
     /// This mapping cannot use the shared object (no pager transport, or the
     /// range is not vacant). Nothing was published; the eager copy path is
     /// still correct.
@@ -345,29 +416,52 @@ pub(super) fn admit_library_region(
     let Some(vma_prot) = pager_protection(prot) else {
         return Err(LibraryAdmission::Refused(LINUX_EINVAL));
     };
+    let policy = crate::pager_policy::anonymous_policy();
+    admit_library_region_vma_prot(
+        target.pid,
+        target.expected(),
+        start,
+        end,
+        vma_prot,
+        view,
+        file_offset,
+        policy.process_vma_ceiling as usize,
+    )
+}
+
+/// Shared library-region admission used by both Linux `mmap` and Windows PE/section views.
+pub(crate) fn admit_library_region_vma_prot(
+    pid: u64,
+    expected: multitask::ExpectedMm,
+    start: u64,
+    end: u64,
+    vma_prot: u32,
+    view: &crate::library_cache::ObjectView,
+    file_offset: u64,
+    process_vma_ceiling: usize,
+) -> Result<(), LibraryAdmission> {
     let Some(endpoint) = fault_endpoint() else {
         record_admission_class(
             &WIRED_TRANSPORT_ABSENT,
             "pager-wired-transport-absent",
-            target.pid,
+            pid,
         );
         return Err(LibraryAdmission::Unavailable);
     };
     let template = library_region_template(start, end, vma_prot, view, file_offset, endpoint)
         .ok_or(LibraryAdmission::Refused(LINUX_EINVAL))?;
-    let policy = crate::pager_policy::anonymous_policy();
     match multitask::publish_pager_vma_for_process(
-        target.pid,
-        Some(target.expected()),
+        pid,
+        Some(expected),
         template,
-        policy.process_vma_ceiling as usize,
+        process_vma_ceiling,
     ) {
         Ok(_) => Ok(()),
         Err(multitask::PagerVmaError::Pressure) => {
             record_admission_class(
                 &WIRED_PROCESS_VMA_CAPACITY,
                 "pager-vma-capacity-refused",
-                target.pid,
+                pid,
             );
             // The alias is only an optimization. A process at its pager-VMA
             // ceiling must keep mapping libraries through the eager copy, not

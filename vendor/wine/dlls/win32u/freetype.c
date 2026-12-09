@@ -21,11 +21,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
-#include "config.h"
+#include "rustos_config.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -87,7 +84,11 @@ static DWORD FT_SimpleVersion;
 
 static void *ft_handle = NULL;
 
+#ifdef __RUSTOS__
+#define MAKE_FUNCPTR(f) static typeof(f) * const p##f = f
+#else
 #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
+#endif
 MAKE_FUNCPTR(FT_Done_Face);
 MAKE_FUNCPTR(FT_Get_Char_Index);
 MAKE_FUNCPTR(FT_Get_First_Char);
@@ -216,8 +217,13 @@ struct font_mapping
 {
     struct list entry;
     int         refcount;
+#ifdef __RUSTOS__
+    WCHAR      *nt_path;
+    BOOL        is_section;
+#else
     dev_t       dev;
     ino_t       ino;
+#endif
     void       *data;
     size_t      size;
 };
@@ -900,6 +906,7 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
     TRACE( "unix_name %s, face_index %u, data_ptr %p, data_size %u, flags %#x\n",
            unix_name, face_index, data_ptr, data_size, flags );
 
+#ifndef __RUSTOS__
     if (unix_name)
     {
         if ((fd = open( unix_name, O_RDONLY )) == -1) return NULL;
@@ -913,6 +920,7 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
         close( fd );
         if (data_ptr == MAP_FAILED) return NULL;
     }
+#endif
 
     if (!(This = calloc( 1, sizeof(*This) ))) goto done;
 
@@ -1002,7 +1010,9 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
     }
 
 done:
+#ifndef __RUSTOS__
     if (unix_name) munmap( data_ptr, data_size );
+#endif
     return This;
 }
 
@@ -1037,7 +1047,8 @@ static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_p
     if (!HIWORD( flags )) flags |= ADDFONT_AA_FLAGS( default_aa_flags );
 
     ret = add_gdi_face( unix_face->family_name, unix_face->second_name, unix_face->style_name, unix_face->full_name,
-                        file, data_ptr, data_size, face_index, unix_face->fs, unix_face->ntm_flags, unix_face->weight,
+                        file, file ? NULL : data_ptr, file ? 0 : data_size, face_index, unix_face->fs,
+                        unix_face->ntm_flags, unix_face->weight,
                         unix_face->font_version, flags, unix_face->scalable ? NULL : &unix_face->size );
 
     TRACE("fsCsb = %08x %08x/%08x %08x %08x %08x\n",
@@ -1058,7 +1069,11 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
     WCHAR *filename = NULL;
 
     /* we always load external fonts from files - otherwise we would get a crash in update_reg_entries */
+#ifdef __RUSTOS__
+    assert(unix_name || dos_name || !(flags & ADDFONT_EXTERNAL_FONT));
+#else
     assert(unix_name || !(flags & ADDFONT_EXTERNAL_FONT));
+#endif
 
     if (!dos_name && unix_name && !ntdll_get_dos_file_name( unix_name, &filename, FILE_OPEN ))
         dos_name = filename;
@@ -1074,9 +1089,20 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
 /*************************************************************
  * freetype_add_font
  */
+static struct font_mapping *map_font_file( const char *name );
+static void unmap_font_file( struct font_mapping *mapping );
+
 static INT freetype_add_font( const WCHAR *file, UINT flags )
 {
     int ret = 0;
+#ifdef __RUSTOS__
+    struct font_mapping *mapping = map_font_file( (const char *)file );
+    if (mapping)
+    {
+        ret = AddFontToList( file, NULL, mapping->data, mapping->size, flags );
+        unmap_font_file( mapping );
+    }
+#else
     char *unixname = NULL;
 
     ntdll_get_unix_file_name( file, &unixname, FILE_OPEN_IF );
@@ -1085,6 +1111,7 @@ static INT freetype_add_font( const WCHAR *file, UINT flags )
         ret = AddFontToList( file, unixname, NULL, 0, flags );
         free( unixname );
     }
+#endif
     return ret;
 }
 
@@ -1454,6 +1481,20 @@ static void load_mac_fonts(void)
 
 static BOOL init_freetype(void)
 {
+#ifdef __RUSTOS__
+    if (FT_Init_FreeType(&library) != 0)
+    {
+        ERR("Can't init FreeType library\n");
+        return FALSE;
+    }
+    FT_Library_Version(library, &FT_Version.major, &FT_Version.minor, &FT_Version.patch);
+    TRACE("FreeType version is %d.%d.%d\n", FT_Version.major, FT_Version.minor, FT_Version.patch);
+    FT_SimpleVersion = ((FT_Version.major << 16) & 0xff0000) |
+                       ((FT_Version.minor <<  8) & 0x00ff00) |
+                       ((FT_Version.patch      ) & 0x0000ff);
+    FT_Library_SetLcdFilter(library, FT_LCD_FILTER_DEFAULT);
+    return TRUE;
+#else
     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if(!ft_handle) {
         WINE_MESSAGE(
@@ -1534,6 +1575,7 @@ sym_not_found:
     dlclose(ft_handle);
     ft_handle = NULL;
     return FALSE;
+#endif
 }
 
 /*************************************************************
@@ -1616,6 +1658,105 @@ static int calc_ppem_for_height(FT_Face ft_face, int height)
 
 static struct font_mapping *map_font_file( const char *name )
 {
+#ifdef __RUSTOS__
+    const WCHAR *nt_path = (const WCHAR *)name;
+    struct font_mapping *mapping;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING path_u;
+    IO_STATUS_BLOCK io = {{0}};
+    FILE_STANDARD_INFORMATION fsi;
+    HANDLE file_handle = 0, sec_handle = 0;
+    NTSTATUS status;
+    SIZE_T size = 0;
+    void *data = NULL;
+    BOOL is_section = FALSE;
+
+    if (!nt_path || !nt_path[0]) return NULL;
+    LIST_FOR_EACH_ENTRY( mapping, &mappings_list, struct font_mapping, entry )
+    {
+        if (mapping->nt_path && !ntdll_wcsicmp( mapping->nt_path, nt_path ))
+        {
+            mapping->refcount++;
+            /* most recently used last, so trimming drops the coldest first */
+            list_remove( &mapping->entry );
+            list_add_tail( &mappings_list, &mapping->entry );
+            return mapping;
+        }
+    }
+
+    RtlInitUnicodeString( &path_u, nt_path );
+    InitializeObjectAttributes( &attr, &path_u, OBJ_CASE_INSENSITIVE, 0, NULL );
+    status = NtOpenFile( &file_handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE );
+    if (status) return NULL;
+
+    memset( &fsi, 0, sizeof(fsi) );
+    status = NtQueryInformationFile( file_handle, &io, &fsi, sizeof(fsi), FileStandardInformation );
+    if (status || fsi.EndOfFile.QuadPart <= 0 || fsi.EndOfFile.QuadPart > (64 * 1024 * 1024))
+    {
+        NtClose( file_handle );
+        return NULL;
+    }
+    size = (SIZE_T)fsi.EndOfFile.QuadPart;
+
+    if (!NtCreateSection( &sec_handle, SECTION_MAP_READ, NULL, NULL, PAGE_READONLY, SEC_COMMIT, file_handle ))
+    {
+        SIZE_T view_size = 0;
+        if (!NtMapViewOfSection( sec_handle, GetCurrentProcess(), &data, 0, 0, NULL,
+                                 &view_size, ViewShare, 0, PAGE_READONLY ) && data)
+        {
+            is_section = TRUE;
+        }
+        NtClose( sec_handle );
+    }
+    if (!data)
+    {
+        SIZE_T total = 0;
+        data = malloc( size );
+        if (!data)
+        {
+            NtClose( file_handle );
+            return NULL;
+        }
+        while (total < size)
+        {
+            ULONG chunk = (size - total > 0x100000) ? 0x100000 : (ULONG)(size - total);
+            status = NtReadFile( file_handle, 0, NULL, NULL, &io, (char *)data + total, chunk, NULL, NULL );
+            if (status || !io.Information) break;
+            total += io.Information;
+        }
+        if (total != size)
+        {
+            free( data );
+            NtClose( file_handle );
+            return NULL;
+        }
+    }
+    NtClose( file_handle );
+
+    if (!(mapping = calloc( 1, sizeof(*mapping) )))
+    {
+        if (is_section) NtUnmapViewOfSection( GetCurrentProcess(), data );
+        else free( data );
+        return NULL;
+    }
+    mapping->nt_path = malloc( (wcslen(nt_path) + 1) * sizeof(WCHAR) );
+    if (!mapping->nt_path)
+    {
+        free( mapping );
+        if (is_section) NtUnmapViewOfSection( GetCurrentProcess(), data );
+        else free( data );
+        return NULL;
+    }
+    wcscpy( mapping->nt_path, nt_path );
+    mapping->refcount = 1;
+    mapping->is_section = is_section;
+    mapping->data = data;
+    mapping->size = size;
+    list_add_tail( &mappings_list, &mapping->entry );
+    return mapping;
+#else
     struct font_mapping *mapping;
     struct stat st;
     int fd;
@@ -1653,16 +1794,54 @@ static struct font_mapping *map_font_file( const char *name )
 error:
     close( fd );
     return NULL;
+#endif
 }
+
+static void free_font_mapping( struct font_mapping *mapping )
+{
+    list_remove( &mapping->entry );
+#ifdef __RUSTOS__
+    if (mapping->is_section) NtUnmapViewOfSection( GetCurrentProcess(), mapping->data );
+    else free( mapping->data );
+    free( mapping->nt_path );
+#else
+    munmap( mapping->data, mapping->size );
+#endif
+    free( mapping );
+}
+
+#ifdef __RUSTOS__
+/* A font file is mapped by copying it whole (there is no lazy file mapping), and
+ * the same few CJK files are opened again for every face and every realized
+ * font. Keep unreferenced mappings, coldest dropped first, so each is read once. */
+#define FONT_MAPPING_CACHE_BYTES (160u * 1024 * 1024)
+
+static void trim_font_mapping_cache(void)
+{
+    struct font_mapping *mapping, *next;
+    size_t idle = 0;
+
+    LIST_FOR_EACH_ENTRY( mapping, &mappings_list, struct font_mapping, entry )
+        if (!mapping->refcount) idle += mapping->size;
+
+    LIST_FOR_EACH_ENTRY_SAFE( mapping, next, &mappings_list, struct font_mapping, entry )
+    {
+        if (idle <= FONT_MAPPING_CACHE_BYTES) break;
+        if (mapping->refcount) continue;
+        idle -= mapping->size;
+        free_font_mapping( mapping );
+    }
+}
+#endif
 
 static void unmap_font_file( struct font_mapping *mapping )
 {
-    if (!--mapping->refcount)
-    {
-        list_remove( &mapping->entry );
-        munmap( mapping->data, mapping->size );
-        free( mapping );
-    }
+    if (--mapping->refcount) return;
+#ifdef __RUSTOS__
+    trim_font_mapping_cache();
+#else
+    free_font_mapping( mapping );
+#endif
 }
 
 static int load_VDMX(struct gdi_font *font, int height);
@@ -2009,7 +2188,24 @@ done:
 static BOOL fontconfig_enum_family_fallbacks( UINT pitch_and_family, int index,
                                               WCHAR buffer[LF_FACESIZE] )
 {
-#ifdef SONAME_LIBFONTCONFIG
+#ifdef __RUSTOS__
+    static const WCHAR noto_sans_cjk_kr[] = L"Noto Sans CJK KR";
+    static const WCHAR noto_sans[] = L"Noto Sans";
+    static const WCHAR noto_serif_cjk_kr[] = L"Noto Serif CJK KR";
+    static const WCHAR noto_mono[] = L"Noto Mono";
+    const WCHAR *pick = NULL;
+
+    if ((pitch_and_family & FIXED_PITCH) || (pitch_and_family & 0xf0) == FF_MODERN)
+        pick = (index == 0) ? noto_mono : (index == 1) ? noto_sans_cjk_kr : NULL;
+    else if ((pitch_and_family & 0xf0) == FF_ROMAN)
+        pick = (index == 0) ? noto_serif_cjk_kr : (index == 1) ? noto_sans_cjk_kr : NULL;
+    else
+        pick = (index == 0) ? noto_sans_cjk_kr : (index == 1) ? noto_sans : NULL;
+
+    if (!pick) return FALSE;
+    lstrcpynW( buffer, pick, LF_FACESIZE );
+    return TRUE;
+#elif defined(SONAME_LIBFONTCONFIG)
     FcPattern *pat;
     char *str;
     DWORD len;
@@ -2060,12 +2256,16 @@ static BOOL freetype_load_font( struct gdi_font *font )
 
     if (font->file[0])
     {
+#ifdef __RUSTOS__
+        data->mapping = map_font_file( (const char *)font->file );
+#else
         char *filename;
         if (!ntdll_get_unix_file_name( font->file, &filename, FILE_OPEN ))
         {
             data->mapping = map_font_file( filename );
             free( filename );
         }
+#endif
         if (!data->mapping)
         {
             WARN("failed to map %s\n", debugstr_w(font->file));

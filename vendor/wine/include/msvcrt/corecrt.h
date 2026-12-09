@@ -30,7 +30,9 @@
 #endif
 
 #ifdef WINE_UNIX_LIB
-# error msvcrt headers cannot be used in Unix code
+# ifndef RUSTOS_WIN32U_PE
+#  error msvcrt headers cannot be used in Unix code
+# endif
 #endif
 
 #ifndef _WIN32

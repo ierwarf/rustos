@@ -237,6 +237,14 @@ impl KernelVfsDescription {
         handle.0.as_any().downcast_ref::<Self>()
     }
 
+    pub fn kind(&self) -> RemoteVfsHandleKind {
+        self.kind
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn status_flags(&self) -> u32 {
         self.status_flags.load(Ordering::Acquire)
     }
@@ -407,7 +415,13 @@ impl KernelVfsDescription {
 
     fn write_at_inner(&self, offset: u64, src: &[u8]) -> Result<usize, i64> {
         match &self.backing {
-            KernelVfsBacking::TmpFile { fs, ino } => fs.write_at(*ino, offset, src),
+            KernelVfsBacking::TmpFile { fs, ino } => {
+                let n = fs.write_at(*ino, offset, src)?;
+                if n > 0 {
+                    crate::user::syscall::windows::notify_local_dir_change(&self.path, 3, 0x10);
+                }
+                Ok(n)
+            }
             KernelVfsBacking::VirtualDev(kind) => kind.write(src),
             KernelVfsBacking::TmpDir { .. }
             | KernelVfsBacking::EarlyDir { .. }
@@ -1336,6 +1350,7 @@ fn open_canonical(
             let (parent_ino, _) = lookup_tmp_ino(fs, parent_rel)?.ok_or(LINUX_ENOENT)?;
             match fs.create_regular(parent_ino, name, mode, &ident, o_excl)? {
                 TmpOpenTarget::Ino { ino, meta } => {
+                    crate::user::syscall::windows::notify_local_dir_change(canonical, 1, 0x1);
                     hit = Some((ino, meta));
                 }
                 TmpOpenTarget::Symlink => {
@@ -1810,6 +1825,7 @@ pub fn mkdirat(dirfd: i64, raw_path: &str, mode: u32) -> UnitPathOutcome {
             let parent_rel = match_tmp_mount(parent_abs).map(|(_, r)| r).unwrap_or("");
             let (parent_ino, _) = lookup_tmp_ino(fs, parent_rel)?.ok_or(LINUX_ENOENT)?;
             fs.mkdir(parent_ino, name, mode, &VfsIdentity::current())?;
+            crate::user::syscall::windows::notify_local_dir_change(&canonical, 1, 0x2);
             Ok(())
         })());
     }
@@ -1845,11 +1861,16 @@ pub fn unlinkat(dirfd: i64, raw_path: &str, removedir: bool) -> UnitPathOutcome 
             let parent_rel = match_tmp_mount(parent_abs).map(|(_, r)| r).unwrap_or("");
             let (parent_ino, _) = lookup_tmp_ino(fs, parent_rel)?.ok_or(LINUX_ENOENT)?;
             let ident = VfsIdentity::current();
-            if removedir {
+            let res = if removedir {
                 fs.rmdir(parent_ino, name, &ident)
             } else {
                 fs.unlink(parent_ino, name, &ident)
+            };
+            if res.is_ok() {
+                let filter = if removedir { 0x2 } else { 0x1 };
+                crate::user::syscall::windows::notify_local_dir_change(&canonical, 2, filter);
             }
+            res
         })());
     }
     if !is_rofs_virtual_mount(&canonical) {
@@ -1973,7 +1994,7 @@ pub fn renameat2(
                 let np_rel = match_tmp_mount(np).map(|(_, r)| r).unwrap_or("");
                 let (op_ino, _) = lookup_tmp_ino(ofs, op_rel)?.ok_or(LINUX_ENOENT)?;
                 let (np_ino, _) = lookup_tmp_ino(ofs, np_rel)?.ok_or(LINUX_ENOENT)?;
-                ofs.rename(
+                let res = ofs.rename(
                     op_ino,
                     oname,
                     np_ino,
@@ -1981,7 +2002,12 @@ pub fn renameat2(
                     noreplace,
                     exchange,
                     &VfsIdentity::current(),
-                )
+                );
+                if res.is_ok() {
+                    crate::user::syscall::windows::notify_local_dir_change(&old_abs, 4, 0x3);
+                    crate::user::syscall::windows::notify_local_dir_change(&new_abs, 5, 0x3);
+                }
+                res
             })())
         }
         (None, None) if !is_rofs_virtual_mount(&old_abs) && !is_rofs_virtual_mount(&new_abs) => {

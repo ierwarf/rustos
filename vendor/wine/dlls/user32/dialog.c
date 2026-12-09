@@ -1312,6 +1312,25 @@ HWND WINAPI GetDlgItem( HWND hwndDlg, INT id )
     HWND hwnd = GetWindow( hwndDlg, GW_CHILD );
 
     if (hwnd) hwnd = DIALOG_IdToHwnd( hwnd, id, FALSE );
+#ifdef __RUSTOS__
+    if (!hwnd && IsWindow( hwndDlg ))
+    {
+        static LONG reported;
+        if (InterlockedIncrement( &reported ) <= 6)
+        {
+            HWND child;
+            WCHAR cls[48];
+            ERR( "GetDlgItem miss dlg=%p id=%d style=%08lx\n", hwndDlg, id, (long)GetWindowLongW( hwndDlg, GWL_STYLE ));
+            for (child = GetWindow( hwndDlg, GW_CHILD ); child; child = GetWindow( child, GW_HWNDNEXT ))
+            {
+                cls[0] = 0;
+                GetClassNameW( child, cls, ARRAY_SIZE(cls) );
+                ERR( "  child %p id=%d class=%s style=%08lx\n", child, (int)GetWindowLongPtrW( child, GWLP_ID ),
+                     debugstr_w( cls ), (long)GetWindowLongW( child, GWL_STYLE ));
+            }
+        }
+    }
+#endif
     return hwnd;
 }
 

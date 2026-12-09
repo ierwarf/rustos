@@ -640,7 +640,9 @@ fn decode_process(word: u64, flags: u32) -> Option<ProcessHandle> {
 fn encode_abi(abi: Option<UserAbi>) -> u32 {
     let code = match abi {
         None => ABI_NONE,
+        // abi(identity): ABI encoding in the published task identity
         Some(UserAbi::Linux) => ABI_LINUX,
+        // abi(identity): ABI encoding in the published task identity
         Some(UserAbi::Windows) => ABI_WINDOWS,
     };
     code << ABI_SHIFT
@@ -648,7 +650,9 @@ fn encode_abi(abi: Option<UserAbi>) -> u32 {
 
 fn decode_abi(flags: u32) -> Option<UserAbi> {
     match (flags & ABI_MASK) >> ABI_SHIFT {
+        // abi(identity): ABI encoding in the published task identity
         ABI_LINUX => Some(UserAbi::Linux),
+        // abi(identity): ABI encoding in the published task identity
         ABI_WINDOWS => Some(UserAbi::Windows),
         _ => None,
     }

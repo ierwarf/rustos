@@ -161,7 +161,7 @@ fn scan_workspace(root: &Path) -> Result<Vec<Finding>> {
     Ok(findings)
 }
 
-fn is_test_path(relative: &str) -> bool {
+pub(crate) fn is_test_path(relative: &str) -> bool {
     let name = relative.rsplit('/').next().unwrap_or(relative);
     relative.split('/').any(|part| part == "tests" || part == "benches")
         || name == "tests.rs"
@@ -212,7 +212,7 @@ fn scan_source(path: &str, text: &str) -> Vec<Finding> {
 }
 
 /// Index just past the item that starts at `start`, after any attributes.
-fn skip_item(lines: &[&str], start: usize) -> usize {
+pub(crate) fn skip_item(lines: &[&str], start: usize) -> usize {
     let mut at = start;
     while at < lines.len() && lines[at].trim_start().starts_with("#[") {
         at += 1;
@@ -245,7 +245,7 @@ fn skip_item(lines: &[&str], start: usize) -> usize {
 /// Splits a line into code and trailing comment. String and char literal
 /// contents are blanked in the code half so braces and slashes inside them
 /// are not misread.
-fn split_code_comment(line: &str) -> (String, String) {
+pub(crate) fn split_code_comment(line: &str) -> (String, String) {
     let chars: Vec<char> = line.chars().collect();
     let mut code = String::new();
     let mut index = 0;
@@ -286,7 +286,7 @@ fn split_code_comment(line: &str) -> (String, String) {
     (code, String::new())
 }
 
-fn normalize(code: &str) -> String {
+pub(crate) fn normalize(code: &str) -> String {
     code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

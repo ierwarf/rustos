@@ -385,6 +385,24 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
  */
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
+#if defined(__RUSTOS__) && defined(__x86_64__)
+    /* RustOS publishes the invariant-TSC origin and scale in the unused tail of
+     * KUSER_SHARED_DATA (kernel/ps/src/user/windows_kuser.rs); the counter is
+     * ((tsc - base) * mult) >> 64 in 10 MHz ticks, identical to the system call. */
+    const volatile BYTE *shared = (const volatile BYTE *)user_shared_data;
+    if (*(const volatile ULONG *)(shared + 0xf00))
+    {
+        ULONGLONG mult = *(const volatile ULONGLONG *)(shared + 0xf08);
+        ULONGLONG base = *(const volatile ULONGLONG *)(shared + 0xf10);
+        ULONG lo, hi;
+        ULONGLONG tsc;
+
+        __asm__ __volatile__( "lfence\n\trdtsc" : "=a" (lo), "=d" (hi) :: "memory" );
+        tsc = ((ULONGLONG)hi << 32) | lo;
+        counter->QuadPart = (LONGLONG)(((unsigned __int128)(tsc > base ? tsc - base : 0) * mult) >> 64);
+        return TRUE;
+    }
+#endif
     NtQueryPerformanceCounter( counter, NULL );
     return TRUE;
 }

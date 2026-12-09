@@ -22,6 +22,9 @@
 #include "windef.h"
 #include "winbase.h"
 #include "ntsecapi.h"
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(bcryptprim);
 
 BOOL WINAPI ProcessPrng(BYTE *data, SIZE_T size)
 {

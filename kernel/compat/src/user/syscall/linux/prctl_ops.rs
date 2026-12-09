@@ -135,6 +135,7 @@ pub(super) fn syscall_linux_prctl(option: u64, a2: u64, a3: u64, a4: u64, a5: u6
             let comm = read_user_name(ptr)?;
             let stored = multitask::with_current_user_linux_state_mut(
                 |_, _, abi, _, _, thread_state| {
+                    // abi(guard): the operation exists for one personality only
                     if abi != crate::user::abi::UserAbi::Linux {
                         return false;
                     }

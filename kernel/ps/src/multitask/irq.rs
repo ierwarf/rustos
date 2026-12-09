@@ -438,6 +438,7 @@ extern "C" fn timer_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut S
     // the wait; AP clockevents remain independent scheduler preemption edges.
     if logical_index == 0 {
         crate::arch::rtc::service_clock_event();
+        crate::user::windows_kuser::tick();
     }
     if !scheduler_initialized() {
         complete_clockevent(logical_index);

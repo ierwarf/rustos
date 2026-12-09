@@ -31,10 +31,12 @@ const FILE_READ_CHUNK_CAP: usize = 256 * 1024;
 const FAT_LOGICAL_BLOCK_SIZES: [usize; 4] = [512, 1024, 2048, 4096];
 const MAX_DIR_INDEX_DIRS: usize = 32;
 const MAX_DIR_INDEX_ENTRIES_PER_DIR: usize = 16_384;
+// Retain decoded slots only for a bounded prefix of each immutable directory.
+const MAX_DIR_SNAPSHOTS_PER_DIR: usize = 1024;
 
-#[derive(Clone)]
 struct IndexedDirEntry {
     begin_offset: u64,
+    snapshot: Option<alloc::boxed::Box<fatfs::DirEntrySnapshot>>,
 }
 
 #[derive(Default)]
@@ -44,29 +46,57 @@ struct CachedDirIndex {
     short_names: BTreeSet<[u8; 11]>,
     free_runs: Vec<(u64, u32)>,
     end_pos: u64,
-    oversized: bool,
+    stamp: u64,
+    snapshot_proof: Option<u64>,
+    scan_only: bool,
 }
 
 impl CachedDirIndex {
+    fn disable_index(&mut self) {
+        self.scan_only = true;
+        self.entries.clear();
+        self.short_aliases.clear();
+        self.short_names.clear();
+        self.free_runs.clear();
+    }
+
     fn insert_entry(
         &mut self,
         file_name: &str,
         short_name_str: &str,
         short_name: [u8; 11],
         begin_offset: u64,
+        snapshot: Option<alloc::boxed::Box<fatfs::DirEntrySnapshot>>,
     ) {
-        self.short_names.insert(short_name);
-        if !file_name.is_ascii() {
+        // A non-ASCII long name can still have an ASCII 8.3 alias.
+        let lower = file_name.to_ascii_lowercase();
+        let alias = short_name_str.is_ascii().then(|| short_name_str.to_ascii_lowercase())
+            .filter(|alias| alias != &lower);
+        // Distinct on-media entries can fold to the same key, including
+        // lossy UTF-16 names. This index cannot preserve first-match order in
+        // an ambiguous directory; keep the authoritative bounded scan.
+        if self.short_aliases.contains_key(&lower)
+            || alias.as_ref().is_some_and(|alias| self.entries.contains_key(alias))
+            || !self.short_names.insert(short_name)
+        {
+            self.disable_index();
             return;
         }
-        let lower = file_name.to_ascii_lowercase();
-        if short_name_str.is_ascii() {
-            let short_lower = short_name_str.to_ascii_lowercase();
-            if short_lower != lower {
-                self.short_aliases.insert(short_lower, lower.clone());
+        if let Some(alias) = alias {
+            if self.short_aliases.insert(alias, lower.clone()).is_some() {
+                self.disable_index();
+                return;
             }
         }
-        self.entries.insert(lower, IndexedDirEntry { begin_offset });
+        if self.entries.insert(lower, IndexedDirEntry { begin_offset, snapshot }).is_some() {
+            self.disable_index();
+        }
+    }
+
+    fn find(&self, lower: &str) -> Option<&IndexedDirEntry> {
+        self.entries.get(lower).or_else(|| {
+            self.entries.get(self.short_aliases.get(lower)?)
+        })
     }
 }
 
@@ -748,22 +778,30 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub(crate) fn ensure_dir_indexed(&self, dir: &InnerDir<'_, D>, cluster_key: u32) -> Result<(), FatError> {
-        if self.device.lock().dir_index.contains_key(&cluster_key) {
-            return Ok(());
+        {
+            let mut dev = self.device.lock();
+            dev.tick = dev.tick.wrapping_add(1);
+            let stamp = dev.tick;
+            if let Some(index) = dev.dir_index.get_mut(&cluster_key) {
+                index.stamp = stamp;
+                return Ok(());
+            }
         }
         let limit = self.max_dir_entries();
         let max_raw_slots = limit.saturating_mul(21).max(65_536);
-        let mut index = CachedDirIndex::default();
+        let snapshot_proof = if self.read_only {
+            self.device.lock().device.read_cache_proof().map_err(fatfs::Error::Io)?
+        } else {
+            None
+        };
+        let mut index = CachedDirIndex { snapshot_proof, ..Default::default() };
         let mut seen = 0usize;
         let (free_runs, end_pos) = dir.scan_slots(max_raw_slots, |entry| {
             check_dir_walk(seen, limit)?;
             seen += 1;
-            if !index.oversized {
+            if !index.scan_only {
                 if index.entries.len() >= MAX_DIR_INDEX_ENTRIES_PER_DIR {
-                    index.oversized = true;
-                    index.entries.clear();
-                    index.short_aliases.clear();
-                    index.short_names.clear();
+                    index.disable_index();
                 } else {
                     let name = entry.file_name();
                     let short_str = entry.short_file_name();
@@ -772,19 +810,29 @@ impl<D: BlockDevice> FatVolume<D> {
                         &short_str,
                         entry.short_name_raw(),
                         entry.dir_stream_start(),
+                        (snapshot_proof.is_some() && seen <= MAX_DIR_SNAPSHOTS_PER_DIR)
+                            .then(|| alloc::boxed::Box::new(entry.snapshot())),
                     );
                 }
             }
             Ok(())
         })?;
-        if !index.oversized {
+        if !index.scan_only {
             index.free_runs = free_runs;
             index.end_pos = end_pos;
         }
         let mut dev = self.device.lock();
-        if dev.dir_index.len() >= MAX_DIR_INDEX_DIRS {
-            dev.dir_index.clear();
+        if snapshot_proof.is_some()
+            && dev.device.read_cache_proof().map_err(fatfs::Error::Io)? != snapshot_proof
+        {
+            return Err(fatfs::Error::Io(StorageError::WouldBlock));
         }
+        if dev.dir_index.len() >= MAX_DIR_INDEX_DIRS {
+            if let Some((&victim, _)) = dev.dir_index.iter().min_by_key(|(_, index)| index.stamp) {
+                dev.dir_index.remove(&victim);
+            }
+        }
+        index.stamp = dev.tick;
         dev.dir_index.insert(cluster_key, index);
         Ok(())
     }
@@ -804,26 +852,30 @@ impl<D: BlockDevice> FatVolume<D> {
         self.ensure_dir_indexed(dir, cluster_key)?;
         let lower = name.to_ascii_lowercase();
         let loc = {
-            let dev = self.device.lock();
+            let mut dev = self.device.lock();
+            // Linearize a cached lookup (including a negative result) against
+            // the same proof that admitted its immutable directory snapshot.
+            let proof = dev.dir_index.get(&cluster_key).and_then(|index| index.snapshot_proof);
+            if proof.is_some() && dev.device.read_cache_proof().map_err(fatfs::Error::Io)? != proof {
+                return Err(fatfs::Error::Io(StorageError::WouldBlock));
+            }
             match dev.dir_index.get(&cluster_key) {
-                Some(index) if !index.oversized => {
-                    if let Some(entry) = index.entries.get(&lower) {
-                        Some(Some(entry.begin_offset))
-                    } else if let Some(canon_lower) = index.short_aliases.get(&lower) {
-                        Some(index.entries.get(canon_lower).map(|e| e.begin_offset))
-                    } else {
-                        Some(None)
-                    }
-                }
+                Some(index) if !index.scan_only => Some(index.find(&lower).map(|entry| {
+                    let cached = entry.snapshot.as_deref().map(|snapshot| dir.cached_entry(snapshot));
+                    (entry.begin_offset, cached)
+                })),
                 _ => None,
             }
         };
         let Some(begin_opt) = loc else {
             return find_entry_case_insensitive(dir, name, self.max_dir_entries());
         };
-        let Some(begin_offset) = begin_opt else {
+        let Some((begin_offset, cached)) = begin_opt else {
             return Err(fatfs::Error::NotFound);
         };
+        if let Some(entry) = cached {
+            return Ok(entry);
+        }
         if let Some(entry) = dir.entry_at(begin_offset)? {
             if entry_matches(&entry, name) {
                 return Ok(entry);
@@ -850,7 +902,7 @@ impl<D: BlockDevice> FatVolume<D> {
         let plan = {
             let dev = self.device.lock();
             match dev.dir_index.get(&cluster_key) {
-                Some(index) if !index.oversized && index.entries.len() < MAX_DIR_INDEX_ENTRIES_PER_DIR => {
+                Some(index) if !index.scan_only && index.entries.len() < MAX_DIR_INDEX_ENTRIES_PER_DIR => {
                     let sfn = dir.generate_short_name_with(child, |cand| index.short_names.contains(cand))?;
                     let free_run_idx = index
                         .free_runs
@@ -903,6 +955,7 @@ impl<D: BlockDevice> FatVolume<D> {
                 &short_str,
                 entry.short_name_raw(),
                 entry.dir_stream_start(),
+                None,
             );
         }
         Ok(())
@@ -920,7 +973,7 @@ impl<D: BlockDevice> FatVolume<D> {
         let Some(index) = dev.dir_index.get_mut(&cluster_key) else {
             return;
         };
-        if index.oversized {
+        if index.scan_only {
             dev.dir_index.remove(&cluster_key);
             return;
         }
@@ -1592,6 +1645,60 @@ mod tests {
         // Six distinct 60 KiB regions; one fill each, nothing refetched.
         let reads = disk.dev.lock().device.reads;
         assert!(reads <= 6, "reads = {reads}");
+    }
+
+    #[test]
+    fn read_only_directory_slots_are_reused_only_under_the_same_proof() {
+        use storage_core::fs::{FsError, FsVolume};
+
+        struct ProofDisk { inner: MemBlockDevice, proof: u64 }
+        impl BlockDevice for ProofDisk {
+            fn logical_block_size(&self) -> usize { self.inner.logical_block_size() }
+            fn block_count(&self) -> u64 { self.inner.block_count() }
+            fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
+                self.inner.read_blocks(lba, out)
+            }
+            fn write_blocks(&mut self, lba: u64, bytes: &[u8]) -> IoResult<()> {
+                self.inner.write_blocks(lba, bytes)
+            }
+            fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { Ok(Some(self.proof)) }
+        }
+        let mut volume = FatVolume::new(ProofDisk { inner: format_disk(512, 4096, 46), proof: 1 }).unwrap();
+        {
+            let mut file = volume.create_file("Long file name.txt").unwrap();
+            assert_eq!(file.write(b"abc").unwrap(), 3);
+            file.flush().unwrap();
+        }
+        // Freeze the fully initialized fixture for read-only namespace use.
+        volume.read_only = true;
+        assert_eq!(FsVolume::metadata(&volume, "long file name.txt").unwrap().len, 3);
+        let alias = {
+            let dev = volume.device.lock();
+            let index = dev.dir_index.values().next().unwrap();
+            assert!(index.find("long file name.txt").unwrap().snapshot.is_some());
+            index.short_aliases.keys().next().unwrap().clone()
+        };
+        assert_eq!(FsVolume::metadata(&volume, &alias).unwrap().len, 3);
+        volume.device.lock().device.proof = 2;
+        assert!(matches!(FsVolume::metadata(&volume, &alias), Err(FsError::Io(StorageError::WouldBlock))));
+        assert!(matches!(FsVolume::metadata(&volume, "missing"), Err(FsError::Io(StorageError::WouldBlock))));
+    }
+
+    #[test]
+    fn ambiguous_directory_keys_do_not_alias_the_wrong_slot() {
+        let mut index = CachedDirIndex::default();
+        // These may be two different on-media UTF-16 names that both decode
+        // to the replacement character, with otherwise distinct short names.
+        index.insert_entry("a\u{fffd}.txt", "FIRST.TXT", *b"FIRST   TXT", 32, None);
+        index.insert_entry("a\u{fffd}.txt", "SECOND.TXT", *b"SECOND  TXT", 64, None);
+        assert!(index.scan_only);
+        assert!(index.find("first.txt").is_none());
+        assert!(index.find("second.txt").is_none());
+
+        let mut index = CachedDirIndex::default();
+        index.insert_entry("long file.txt", "FIRST.TXT", *b"FIRST   TXT", 32, None);
+        index.insert_entry("first.txt", "SECOND.TXT", *b"SECOND  TXT", 64, None);
+        assert!(index.scan_only, "short alias conflicts with a later long name");
     }
 
     #[test]

@@ -211,6 +211,7 @@ pub(super) fn commit_image(
     ] {
         current_identity::update_live_lifecycle(slot, id, gate, false);
     }
+    super::win32_stop::reset_constructed_task(slot, false);
     runqueue::admit_blocked(slot);
     frame_publication::bind_local_owner_generation(slot, runqueue::owner(slot).generation);
     // Capture physical custody BEFORE releasing the producer, not after a gap

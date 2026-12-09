@@ -144,6 +144,61 @@ const _: [(); 0] =
 const SYSCALL_ENTRY_STACK_BYTES: usize =
     (SYSCALL_SCHEDULE_CONTEXT_OFFSET + kernel_hal::api::SAVED_CONTEXT_BYTES + 15) & !15;
 const _: [(); 432] = [(); SYSCALL_ENTRY_STACK_BYTES];
+const SYSCALL_FRAME_FROM_TOP_BYTES: usize =
+    SYSCALL_ENTRY_STACK_BYTES + core::mem::size_of::<RegisterIpcBoundary>();
+
+/// Returns mutable access to the parked user `SyscallFrame` and saved 256-byte
+/// `XMM0..XMM15` tail at the top of a kernel stack when a stopped user task is
+/// currently inside a syscall (`saved_rsp <= frame_addr`).
+///
+/// # Safety
+/// Caller holds exclusive frame custody (`FrameWriter::with_stopped_win32`) for
+/// this non-executing task.
+pub(in crate::user::syscall) unsafe fn stopped_syscall_frame_and_xmm(
+    kernel_stack_base: u64,
+    kernel_stack_top: u64,
+    saved_rsp: usize,
+) -> Option<(&'static mut SyscallFrame, &'static mut [u8; 256])> {
+    let top_aligned = (kernel_stack_top as usize) & !0xF;
+    let frame_addr = top_aligned.checked_sub(SYSCALL_FRAME_FROM_TOP_BYTES)?;
+    let xmm_addr = frame_addr.checked_add(core::mem::size_of::<SyscallFrame>())?;
+    if frame_addr < kernel_stack_base as usize
+        || saved_rsp > frame_addr
+        || xmm_addr + 256 > top_aligned
+    {
+        return None;
+    }
+    // SAFETY: bounds checked inside `[kernel_stack_base, kernel_stack_top)` and
+    // below any nested kernel frames (`saved_rsp <= frame_addr`).
+    unsafe {
+        let boundary = &*register_ipc_boundary(frame_addr as *mut SyscallFrame);
+        if boundary.active != 0 {
+            return None;
+        }
+        Some((
+            &mut *(frame_addr as *mut SyscallFrame),
+            &mut *(xmm_addr as *mut [u8; 256]),
+        ))
+    }
+}
+
+/// Returns mutable access to the 256-byte `XMM0..XMM15` save area adjacent to
+/// an active ordinary `SyscallFrame`.
+///
+/// # Safety
+/// `frame` must be the live stack frame of the currently executing syscall.
+pub(in crate::user::syscall) unsafe fn current_syscall_xmm_mut(
+    frame: &mut SyscallFrame,
+) -> Option<&'static mut [u8; 256]> {
+    let ptr = core::ptr::from_mut(frame);
+    // SAFETY: live entry boundary was initialized by `syscall_entry`.
+    unsafe {
+        if (*register_ipc_boundary(ptr)).active != 0 {
+            return None;
+        }
+        Some(&mut *(ptr.cast::<u8>().add(core::mem::size_of::<SyscallFrame>()).cast::<[u8; 256]>()))
+    }
+}
 
 /// What a register-IPC syscall that blocked through the direct schedule needs to
 /// finish from its syscall frame alone. Written by the blocking code just before
@@ -431,6 +486,7 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
     let abi = if register_ipc {
         // The gate admits only a Linux task issuing a register IPC operation.
         ensure_user_return_contract_or_terminate(frame);
+        // abi(guard): register IPC is admitted only for Linux tasks
         UserAbi::Linux
     } else {
         validate_syscall_entry_or_terminate(frame)
@@ -491,6 +547,7 @@ fn syscall_return(
     // publishing this same image as a scheduler-owned IRET context.
     let return_abi = if register_ipc {
         ensure_user_return_contract_or_terminate(frame);
+        // abi(guard): register IPC is admitted only for Linux tasks
         UserAbi::Linux
     } else {
         validate_syscall_entry_or_terminate(frame)
@@ -498,7 +555,7 @@ fn syscall_return(
     let phase = syscall_profile::charge(syscall_profile::SyscallPhase::Validate, phase);
     trace_syscall_exit(frame, return_abi, result);
     syscall_profile::charge(syscall_profile::SyscallPhase::Trace, phase);
-    frame.rax = result;
+    frame.rax = multitask::take_current_user_rax_override().unwrap_or(result);
     if schedule_user_return {
         // Nonreturning path: finalize while masked BEFORE the generic save,
         // and retire the task marker rather than abandoning a live guard.
@@ -553,6 +610,7 @@ fn register_ipc_entry_expected(abi: UserAbi, operation: u64) -> bool {
         SYS_RUSTOS_IPC_REGISTER_CALL, SYS_RUSTOS_IPC_REGISTER_RECV, SYS_RUSTOS_IPC_REGISTER_REPLY,
         SYS_RUSTOS_IPC_REGISTER_REPLY_RECV,
     };
+    // abi(guard): register IPC is admitted only for Linux tasks
     abi == UserAbi::Linux
         && matches!(
             operation,
@@ -565,7 +623,9 @@ fn register_ipc_entry_expected(abi: UserAbi, operation: u64) -> bool {
 
 fn dispatch_syscall(frame: &mut SyscallFrame, abi: UserAbi) -> u64 {
     match abi {
+        // abi(dispatch): the syscall number space differs per ABI
         UserAbi::Linux => linux::dispatch_linux_syscall(frame),
+        // abi(dispatch): the syscall number space differs per ABI
         UserAbi::Windows => windows::dispatch_syscall(frame),
     }
 }

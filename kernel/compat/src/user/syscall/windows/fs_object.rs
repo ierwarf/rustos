@@ -9,12 +9,14 @@ use alloc::vec::Vec;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::windows::{
-    PAGE_SIZE, STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE,
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_NO_MORE_FILES,
+    PAGE_SIZE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_HANDLE, STATUS_NOT_A_REPARSE_POINT,
+    STATUS_ACCESS_DENIED, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_NO_MORE_FILES,
     STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, WIN32_EVENT_HANDLE_BASE,
-    WIN32_FD_HANDLE_BASE, WIN32_KEY_HANDLE_BASE, WIN32_MUTANT_HANDLE_BASE,
+    WIN32_FD_HANDLE_BASE, WIN32_JOB_HANDLE_BASE, WIN32_KEY_HANDLE_BASE, WIN32_MUTANT_HANDLE_BASE,
     WIN32_OBJ_DIR_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
-    WIN32_SEMAPHORE_HANDLE_BASE, WIN32_SYMLINK_HANDLE_BASE, WIN32_THREAD_HANDLE_BASE,
+    WIN32_IOCP_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE, WIN32_SYMLINK_HANDLE_BASE,
+    WIN32_THREAD_HANDLE_BASE, WIN32_TIMER_HANDLE_BASE,
 };
 
 use super::super::SyscallFrame;
@@ -48,6 +50,39 @@ fn normalize_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
+/// `\KernelObjects\` belongs to the Ring3 window server: a process may open a
+/// section there but only the server's publish call may create one.
+fn is_reserved_section_name(raw: &str) -> bool {
+    normalize_name(raw).starts_with("\\kernelobjects\\")
+}
+
+/// Registers (or replaces) a server-owned section. The previous memfd, if any,
+/// is released after the registry lock is dropped.
+pub(super) fn publish_reserved_section(
+    raw_name: &str,
+    memfd: multitask::MemfdHandle,
+    size: u64,
+    protect: u64,
+) {
+    let key = normalize_name(raw_name);
+    let old = {
+        let mut reg = WIN32_NAMED_SECTIONS.lock();
+        match reg.iter_mut().find(|entry| entry.name == key) {
+            Some(entry) => {
+                let old = core::mem::replace(&mut entry.memfd, memfd);
+                entry.size = size;
+                entry.protect = protect;
+                Some(old)
+            }
+            None => {
+                reg.push(NamedSectionEntry { name: key, memfd, size, protect });
+                None
+            }
+        }
+    };
+    drop(old);
+}
+
 fn install_memfd_handle(memfd: multitask::MemfdHandle) -> Result<u64, u64> {
     let entry = multitask::HandleEntry::new(
         multitask::KernelHandle::Memfd(memfd),
@@ -76,6 +111,9 @@ pub(super) fn register_or_open_named_section(
     }
     if !create {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+    }
+    if is_reserved_section_name(raw_name) {
+        return Err(STATUS_ACCESS_DENIED);
     }
     let charge_group = multitask::current_user_job_charge_group();
     let memfd = multitask::MemfdHandle::new(key.clone(), false, charge_group);
@@ -159,21 +197,49 @@ pub(super) fn nt_create_named_pipe_file(frame: &SyscallFrame) -> u64 {
     STATUS_SUCCESS
 }
 
+/// `FSCTL_*` codes the filesystem handlers answer.
+const FSCTL_IS_VOLUME_MOUNTED: u32 = 0x0009_0028;
+const FSCTL_GET_COMPRESSION: u32 = 0x0009_003c;
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
+const FSCTL_GET_OBJECT_ID: u32 = 0x0009_009c;
+const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+const FSCTL_PIPE_DISCONNECT: u32 = 0x0011_0004;
+const FSCTL_PIPE_LISTEN: u32 = 0x0011_0008;
+const FSCTL_PIPE_WAIT: u32 = 0x0011_0018;
+/// `NtFsControlFile` on a VFS file or pipe. A file reached through the Linux VFS
+/// is never a Windows reparse point, so `FSCTL_GET_REPARSE_POINT` reports
+/// `STATUS_NOT_A_REPARSE_POINT`; unknown codes are `STATUS_INVALID_DEVICE_REQUEST`.
 pub(super) fn nt_fs_control_file(frame: &SyscallFrame) -> u64 {
-    let (handle, _event, _apc, _apc_ctx) = (frame.r10, frame.rdx, frame.r8, frame.r9);
+    let handle = frame.r10;
     let io_status_ptr = read_stack_arg(frame, 4).unwrap_or(0);
     let fsctl_code = read_stack_arg(frame, 5).unwrap_or(0) as u32;
+    let out_ptr = read_stack_arg(frame, 8).unwrap_or(0);
+    let out_len = read_stack_arg(frame, 9).unwrap_or(0) as u32;
     let Some(_fd) = map_win32_file_handle(handle) else {
         return STATUS_INVALID_HANDLE;
     };
-    // FSCTL_PIPE_LISTEN (0x110008), FSCTL_PIPE_DISCONNECT (0x110004), FSCTL_PIPE_WAIT (0x110018)
-    match fsctl_code {
-        0x0011_0008 | 0x0011_0004 | 0x0011_0018 => {
-            write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
-            STATUS_SUCCESS
+    let (status, information) = match fsctl_code {
+        FSCTL_PIPE_LISTEN | FSCTL_PIPE_DISCONNECT | FSCTL_PIPE_WAIT | FSCTL_IS_VOLUME_MOUNTED => {
+            (STATUS_SUCCESS, 0)
         }
-        _ => rustos_user_abi::windows::STATUS_NOT_IMPLEMENTED,
-    }
+        // Sparseness is a property the Linux filesystems already provide on demand.
+        FSCTL_SET_SPARSE => (STATUS_SUCCESS, 0),
+        FSCTL_GET_COMPRESSION => {
+            // COMPRESSION_FORMAT_NONE: nothing is stored compressed.
+            if out_len < 2 {
+                (STATUS_BUFFER_TOO_SMALL, 0)
+            } else if usermem::write_current_user_bytes(out_ptr, &0_u16.to_le_bytes()).is_err() {
+                (STATUS_INVALID_PARAMETER, 0)
+            } else {
+                (STATUS_SUCCESS, 2)
+            }
+        }
+        FSCTL_GET_REPARSE_POINT => (STATUS_NOT_A_REPARSE_POINT, 0),
+        FSCTL_GET_OBJECT_ID => (STATUS_OBJECT_NAME_NOT_FOUND, 0),
+        _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
+    };
+    write_io_status(io_status_ptr, status, information);
+    status
 }
 
 pub(super) fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
@@ -257,11 +323,11 @@ pub(super) fn nt_query_directory_file(frame: &SyscallFrame) -> u64 {
     let (file_handle, _event, _apc, _apc_ctx) = (frame.r10, frame.rdx, frame.r8, frame.r9);
     let io_status_ptr = read_stack_arg(frame, 4).unwrap_or(0);
     let file_info_ptr = read_stack_arg(frame, 5).unwrap_or(0);
-    let length = read_stack_arg(frame, 6).unwrap_or(0) as usize;
+    let length = (read_stack_arg(frame, 6).unwrap_or(0) as u32) as usize;
     let info_class = (read_stack_arg(frame, 7).unwrap_or(0) as u32) as u64;
-    let return_single = read_stack_arg(frame, 8).unwrap_or(0) != 0;
+    let return_single = (read_stack_arg(frame, 8).unwrap_or(0) as u8) != 0;
     let file_name_ptr = read_stack_arg(frame, 9).unwrap_or(0);
-    let restart_scan = read_stack_arg(frame, 10).unwrap_or(0) != 0;
+    let restart_scan = (read_stack_arg(frame, 10).unwrap_or(0) as u8) != 0;
 
     if file_info_ptr == 0 || length < 16 {
         return STATUS_INVALID_PARAMETER;
@@ -461,12 +527,18 @@ pub(super) fn nt_query_object(frame: &SyscallFrame) -> u64 {
                 "Event"
             } else if (WIN32_MUTANT_HANDLE_BASE..WIN32_SEMAPHORE_HANDLE_BASE).contains(&handle) {
                 "Mutant"
-            } else if (WIN32_SEMAPHORE_HANDLE_BASE..WIN32_THREAD_HANDLE_BASE).contains(&handle) {
+            } else if (WIN32_SEMAPHORE_HANDLE_BASE..WIN32_TIMER_HANDLE_BASE).contains(&handle) {
                 "Semaphore"
+            } else if (WIN32_TIMER_HANDLE_BASE..WIN32_IOCP_HANDLE_BASE).contains(&handle) {
+                "Timer"
+            } else if (WIN32_IOCP_HANDLE_BASE..WIN32_THREAD_HANDLE_BASE).contains(&handle) {
+                "IoCompletion"
             } else if (WIN32_THREAD_HANDLE_BASE..WIN32_PROCESS_HANDLE_BASE).contains(&handle) {
                 "Thread"
-            } else if (WIN32_PROCESS_HANDLE_BASE..WIN32_KEY_HANDLE_BASE).contains(&handle) {
+            } else if (WIN32_PROCESS_HANDLE_BASE..WIN32_JOB_HANDLE_BASE).contains(&handle) {
                 "Process"
+            } else if (WIN32_JOB_HANDLE_BASE..WIN32_KEY_HANDLE_BASE).contains(&handle) {
+                "Job"
             } else if (WIN32_KEY_HANDLE_BASE..WIN32_OBJ_DIR_HANDLE_BASE).contains(&handle) {
                 "Key"
             } else if (WIN32_OBJ_DIR_HANDLE_BASE..WIN32_SYMLINK_HANDLE_BASE).contains(&handle) {

@@ -206,7 +206,8 @@ impl VfsState {
                 VFS_IPC_OP_FCNTL | VFS_IPC_OP_CURSOR_SETTLE | VFS_IPC_OP_FTRUNCATE |
                 VFS_IPC_OP_FILE_IDENTITY | VFS_IPC_OP_FCHMOD | VFS_IPC_OP_FALLOCATE | VFS_IPC_OP_FCHOWN |
                 VFS_IPC_OP_FILE_LOCK | VFS_IPC_OP_SHARED_BACKING |
-                VFS_IPC_OP_INOTIFY_ADD_WATCH | VFS_IPC_OP_INOTIFY_RM_WATCH)
+                VFS_IPC_OP_INOTIFY_ADD_WATCH | VFS_IPC_OP_INOTIFY_RM_WATCH
+                | VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL)
             && !self.has_funded_open_description(request.remote_id)
         {
             response.status=116; // ESTALE, forces reopen against new provider
@@ -255,6 +256,9 @@ impl VfsState {
             VFS_IPC_OP_INOTIFY_INIT => self.vfs_inotify_init(request, response),
             VFS_IPC_OP_INOTIFY_ADD_WATCH => self.vfs_inotify_add_watch(request, response),
             VFS_IPC_OP_INOTIFY_RM_WATCH => self.vfs_inotify_rm_watch(request, response),
+            VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL => {
+                self.vfs_win32_dir_notify_poll(request, response)
+            }
             VFS_IPC_OP_FILE_LOCK => self.vfs_file_lock(request, response),
             VFS_IPC_OP_SHARED_BACKING => self.vfs_shared_backing(request, response),
             VFS_IPC_OP_POLL_QUERY => self.vfs_poll_query(request, response),

@@ -6,7 +6,7 @@ use core::str;
 use core::{iter, slice};
 
 use crate::dir_entry::{
-    DirEntry, DirEntryData, DirFileEntryData, DirLfnEntryData, FileAttributes, ShortName, DIR_ENTRY_SIZE,
+    DirEntry, DirEntryData, DirEntrySnapshot, DirFileEntryData, DirLfnEntryData, FileAttributes, ShortName, DIR_ENTRY_SIZE,
 };
 #[cfg(feature = "lfn")]
 use crate::dir_entry::{LFN_ENTRY_LAST_FLAG, LFN_PART_LEN};
@@ -141,6 +141,22 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         let mut stream = self.stream.clone();
         stream.seek(SeekFrom::Start(offset))?;
         DirIter::new(stream, self.fs, true).read_dir_entry()
+    }
+
+    /// Rebinds a decoded entry without seeking through the FAT chain.
+    /// The caller must guarantee that it came from this directory, that
+    /// its media is still current, and that the directory has not changed.
+    #[must_use]
+    pub fn cached_entry(&self, snapshot: &DirEntrySnapshot) -> DirEntry<'a, IO, TP, OCC> {
+        DirEntry {
+            data: snapshot.data.clone(),
+            short_name: snapshot.short_name.clone(),
+            #[cfg(feature = "lfn")]
+            lfn_utf16: snapshot.lfn_utf16.clone(),
+            entry_pos: snapshot.entry_pos,
+            offset_range: snapshot.offset_range,
+            fs: self.fs,
+        }
     }
 
     /// Walks raw directory slots once, yielding each live non-volume `DirEntry`,

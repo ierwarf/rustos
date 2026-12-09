@@ -2,6 +2,15 @@
 # Run exact source-level witnesses mapped to selected high-risk TLA+ contracts.
 set -euo pipefail
 
+if [[ ${1-} == --static-only ]]; then
+    FORMAL_SOURCE_CONFORMANCE_STATIC_ONLY=1
+    shift
+fi
+if (( $# != 0 )); then
+    echo "usage: $0 [--static-only]" >&2
+    exit 2
+fi
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 artifact_dir="${FORMAL_SOURCE_CONFORMANCE_DIR:-$repo_root/build/formal/source-conformance}"
@@ -2087,6 +2096,16 @@ ipc-priority-queue/IpcPriorityQueue|kernel-ipc-runtime|ipc::tests::receiver_wait
 validator:pci-bar-sizing|kernel-hal|arch::pci::tests::mem64_bar_size_uses_the_lowest_implemented_mask_bit
 validator:pci-bar-sizing|kernel-hal|arch::pci::bar_sizing_tests::bar_sizing_obeys_the_probe_protocol_for_every_device_shape
 validator:pci-bar-sizing|kernel-hal|arch::pci::bar_sizing_tests::a_64bit_bar_in_the_last_dword_is_rejected_without_touching_the_next_register
+validator:winsrvd-session-ingress|winsrvd|listener::tests::peer_pid_is_the_process_the_kernel_recorded_at_connect
+validator:winsrvd-session-ingress|winsrvd|listener::tests::the_node_is_connectable_by_every_session_principal
+validator:winsrvd-session-ingress|winsrvd|listener::tests::a_live_listener_is_never_replaced_but_a_stale_node_is
+validator:winsrvd-session-ingress|winsrvd|wire::tests::hello_requires_magic_version_tid
+validator:winsrvd-session-ingress|winsrvd|wire::tests::framing_waits_then_completes_and_rejects_oversize
+validator:winsrvd-session-ingress|winsrvd|wire::tests::reply_truncates_data_to_client_limit
+validator:winsrvd-session-ingress|winsrvd|conn::tests::bad_hello_closes
+validator:winsrvd-session-ingress|winsrvd|conn::tests::bytes_may_arrive_in_pieces
+validator:winsrvd-session-ingress|winsrvd|conn::tests::unlisted_request_is_refused_not_faked
+validator:winsrvd-session-ingress|winsrvd|conn::tests::a_client_that_never_reads_is_closed_at_the_output_bound
 dvm-volume-io/DvmVolumeIo|vfsd|tests::dvm_block_range_rejects_empty_overflow_and_end_overrun
 dvm-volume-io/DvmVolumeIo|vfsd|tests::storage_geometry_rejects_provider_overflow_unknown_flags_and_foreign_binding
 dvm-volume-io/DvmVolumeIo|storage-fat|tests::fat_disk_rejects_untrusted_or_overflowing_geometry_before_allocation

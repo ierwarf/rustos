@@ -2519,7 +2519,7 @@ tokens = [
     "fn with_exec<R>(",
     "lifecycle(slot).exec_quiesced",
     "cpu_leases::exclusive_image_bank_custody(slot, cpu)?",
-    "FrameWriter::acquire(slot, Some(task_id), current, None, None)?",
+    "FrameWriter::acquire(slot, Some(task_id), current, false, None, None)?",
     "frame_publication::invalidate_before_image_write(slot)",
     "Some(f(&writer))",
 ]
@@ -3478,7 +3478,7 @@ path = "kernel/ps/src/multitask/scheduler/runqueue/wait.rs"
 tokens = ["fn reason(slot:", "epoch::with(slot, |_| reason_locked(slot))", "fn try_publish_arm(", "protocol::try_publish_arm(&task.owner, &task.wait_epoch, &task.wait_reason_id, kind, id)", "fn clear_arm(", "protocol::clear_arm(&task.owner, &task.wait_epoch)", "fn try_cancel_arm(", "protocol::try_cancel_arm(&task.owner, &task.wait_epoch)", "fn clear_wake_locked(", "protocol::clear_wake_locked(&task.owner, &task.wait_reason_id, &task.wait_blocked_since)", "fn clear_wake(", "protocol::clear_wake(&task.owner, &task.wait_epoch, &task.wait_reason_id, &task.wait_blocked_since)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/wait/protocol.rs"
-tokens = ["fn with_epoch", "f(&mut epoch.lock())", "fn try_publish_arm(", "with_epoch(epoch, |state|", "!state.can_arm() || !state.advance()", "reason_id.swap(id, Ordering::AcqRel)", "owner.publish_wait_arm(kind)", "reason_id.store(previous_id, Ordering::Release)", "fn clear_arm(", "with_epoch", "owner.clear_wait_arm()", "fn try_cancel_arm(", "with_epoch", "state.serial.checked_add(1)", "owner.try_cancel_arm()", "state.serial = next", "fn clear_wake_locked(", "owner.wake_wait_locked()", "reason_id.store(0, Ordering::Release)", "fn clear_wake(", "with_epoch", "clear_wake_locked(owner, reason_id, blocked_since)"]
+tokens = ["fn with_epoch", "f(&mut epoch.lock())", "fn try_publish_arm(", "with_epoch(epoch, |state|", "state.serial.checked_add(1)", "!state.can_arm()", "reason_id.swap(id, Ordering::AcqRel)", "owner.publish_wait_arm(kind)", "state.serial = next", "reason_id.store(previous_id, Ordering::Release)", "fn clear_arm(", "with_epoch", "owner.clear_wait_arm()", "fn try_cancel_arm(", "with_epoch", "state.serial.checked_add(1)", "owner.try_cancel_arm()", "state.serial = next", "fn clear_wake_locked(", "owner.wake_wait_locked()", "reason_id.store(0, Ordering::Release)", "fn clear_wake(", "with_epoch", "clear_wake_locked(owner, reason_id, blocked_since)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/wake_publication.rs"
 tokens = ["fn pager_reply_with(", "!typed_scope_valid(scope) || token == 0", "release_reply(token, ipc_donation::DonationNamespace::PagerFault)", "Binding::resolve(task_id)", "retained_wake_matching_sync(", "REASON_PAGER_FAULT, token", "publish_reply_binding(scope, binding)", "drop(binding)", "fn pager_service_with(", "!typed_scope_valid(scope) || process_id == 0", "Binding::capture(slot, id)", "binding.context.process_id != Some(process_id)", "retained_wake_matching(", "REASON_PAGER_SERVICE, 0", "fn retained_wake_matching(", "TypedWake::capture(&binding, kind, id)", "clear_wait(slot, typed.as_ref())", "on_wake(&binding)", "drop(typed)", "Ok(binding)"]

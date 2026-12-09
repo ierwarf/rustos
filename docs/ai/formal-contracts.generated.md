@@ -2,20 +2,20 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `ca86670b30c9f8d834be8ff201fb7689d1d929026b2bf60e8785118ba6f9225e`
+- Registry SHA-256: `2533f69481ac5768b19720289c29f25e69456ee317058246f9a83b3a62ecf088`
 - Models: `162`
-- Whole flows: `84`
-- Transitions: `1036`
+- Whole flows: `85`
+- Transitions: `1045`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1594`
+- Exact source witnesses: `1604`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`
 - Intentional-terminal exceptions: `87` (ceiling `87`)
-- Cyclic strongly connected components: `59`
+- Cyclic strongly connected components: `60`
 - Supporting model bindings: `139`
-- Explicit critical/high risk surfaces: `276`
-- Additional source mappings: `433`
+- Explicit critical/high risk surfaces: `282`
+- Additional source mappings: `436`
 
 | Flow | Severity | Owners | Models | Requirements | Hazards | Sinks |
 | --- | --- | --- | --- | ---: | ---: | --- |
@@ -102,4 +102,5 @@
 | `vfs-open-description` | `critical` | kernel-compat, kernel-ps, vfsd | userspace-wait-set/UserspaceWaitSet, vfs-delegated-description/VfsDelegatedDescription, vfs-open-description-recovery/VfsOpenDescriptionRecovery | 22 | 22 | retired |
 | `waitset` | `critical` | kernel-compat, kernel-ps, vfsd | service-mutation-recovery/ServiceMutationRecovery, userspace-wait-set/UserspaceWaitSet, userspace-wait-set/WaitSetRegistry | 15 | 15 | capacity-rejected, interrupted, ready, restore-rejected, revoked, timed-out |
 | `wayland-client-ingress` | `critical` | uiserver | wayland-accept-isolation/WaylandAcceptIsolation | 9 | 9 | delivered, rejected, revoked |
+| `winsrvd-session-ingress` | `critical` | winsrvd | validator:winsrvd-session-ingress | 9 | 9 | rejected, revoked |
 | `zero-trust-e2e` | `critical` | caller, kernel-ipc, object-owner, service-owner | zero-trust-service-flow/ZeroTrustServiceFlow | 10 | 10 | admitted, rejected, revoked, timed-out |

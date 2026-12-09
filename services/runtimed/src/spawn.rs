@@ -1207,7 +1207,7 @@ pub(super) fn probe_suspended_image(exec_path: &str) -> Result<(), i32> {
     Ok(())
 }
 
-fn spawn_exec_with_deadline(
+pub(super) fn spawn_exec_with_deadline(
     exec_path: &str,
     argv: &[String],
     env: &[String],
@@ -1344,7 +1344,7 @@ pub(super) fn bounded_timeout_ms(deadline_ns: Option<u64>) -> Result<u64, i32> {
     }
 }
 
-fn activate_spawned_process_with_deadline(pid: i32, deadline_ns: Option<u64>) -> Result<(), i32> {
+pub(super) fn activate_spawned_process_with_deadline(pid: i32, deadline_ns: Option<u64>) -> Result<(), i32> {
     let request = LoaderSpawnRequest {
         version: LOADER_REQUEST_ABI_VERSION,
         op: LOADER_OP_ACTIVATE,
@@ -1558,7 +1558,13 @@ fn build_exec_argv(exec_path: &str, argv: &[String]) -> Result<Vec<CString>, i32
     }
     argv.iter()
         .map(|arg| {
-            if !valid_exec_text(arg.as_str(), false) {
+            // Command-line arguments (especially Win32 child `CommandLine` tokens
+            // such as `Z:\...`) legitimately carry backslashes while still
+            // staying printable ASCII without NULs.
+            if arg.is_empty()
+                || arg.len() > super::MAX_EXEC_TEXT_BYTES
+                || !arg.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+            {
                 return Err(libc::EINVAL);
             }
             CString::new(arg.as_str()).map_err(|_| libc::EINVAL)

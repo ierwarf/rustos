@@ -1,12 +1,10 @@
-EXTRADEFS = -D_WIN32U_
+EXTRADEFS = -D_WIN32U_ -DWINE_UNIX_LIB -DRUSTOS_WIN32U_PE -D_ACRTIMP= -D_CRTIMP=
+EXTRAINCL = -I$(top_srcdir)/dlls/win32u/rustos -I$(top_srcdir)/dlls/win32u/wayland -I$(top_srcdir)/../freetype/rustos -I$(top_srcdir)/../freetype/include
 MODULE    = win32u.dll
-UNIXLIB   = win32u.so
 IMPORTLIB = win32u
 IMPORTS   = ntdll
-UNIX_CFLAGS  = $(FREETYPE_CFLAGS) $(FONTCONFIG_CFLAGS)
-UNIX_LIBS    = $(CORETEXT_LIBS) $(APPKIT_LIBS) $(PTHREAD_LIBS) -lm
 
-EXTRADLLFLAGS = -nodefaultlibs
+EXTRADLLFLAGS = -nodefaultlibs $(RUSTOS_FREETYPE_LIBS)
 
 SOURCES = \
 	bitblt.c \
@@ -47,6 +45,7 @@ SOURCES = \
 	printdrv.c \
 	rawinput.c \
 	region.c \
+	rustos_pe.c \
 	scroll.c \
 	spy.c \
 	syscall.c \
@@ -54,5 +53,32 @@ SOURCES = \
 	systray.c \
 	vertical.c \
 	vulkan.c \
+	wayland/display.c \
+	wayland/wayland.c \
+	wayland/wayland_data_device.c \
+	wayland/wayland_keyboard.c \
+	wayland/wayland_output.c \
+	wayland/wayland_pe_client.c \
+	wayland/wayland_pointer.c \
+	wayland/wayland_surface.c \
+	wayland/wayland_text_input.c \
+	wayland/waylanddrv_main.c \
+	wayland/window.c \
+	wayland/window_surface.c \
+	wayland/protocols/alpha-modifier-v1-protocol.c \
+	wayland/protocols/color-management-v1-protocol.c \
+	wayland/protocols/cursor-shape-v1-protocol.c \
+	wayland/protocols/fractional-scale-v1-protocol.c \
+	wayland/protocols/pointer-constraints-unstable-v1-protocol.c \
+	wayland/protocols/pointer-warp-v1-protocol.c \
+	wayland/protocols/relative-pointer-unstable-v1-protocol.c \
+	wayland/protocols/text-input-unstable-v3-protocol.c \
+	wayland/protocols/viewporter-protocol.c \
+	wayland/protocols/wayland-protocol.c \
+	wayland/protocols/wlr-data-control-unstable-v1-protocol.c \
+	wayland/protocols/xdg-decoration-unstable-v1-protocol.c \
+	wayland/protocols/xdg-output-unstable-v1-protocol.c \
+	wayland/protocols/xdg-shell-protocol.c \
+	wayland/protocols/xdg-toplevel-icon-v1-protocol.c \
 	window.c \
 	winstation.c

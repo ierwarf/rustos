@@ -914,9 +914,10 @@ the read-only accelerator; TmpFs has it (next section).
   grouped) does not authorize replay on this mount: further writes and barriers
   fail until a remount establishes a new owner. `fsync` still sends the real
   device barrier.
-- **Writable-device clean caches.** Vfsd's shared block owner may retain up to
-  32 MiB of clean physical blocks and the FAT volume up to 32 MiB of clean,
-  logical file pages. Storaged publishes a non-reusable read-proof token after
+- **Proof-bound clean caches.** Vfsd's block owner may retain up to 32 MiB of
+  clean physical blocks, including read-only media when the local proof is
+  available. Clean FAT file pages can use that proof too, within the same
+  32 MiB file-page budget and without a writable binding for read-only files. Storaged publishes a non-reusable read-proof token after
   its device barrier. The kernel binds it to the live service publication and
   the signed DVM generation. Vfsd checks the mount's exact proof before and
   after staging cached data, without storage IPC. Ring 0 cache admission tests
@@ -1201,6 +1202,21 @@ the read-only accelerator; TmpFs has it (next section).
   read-only description's validated length bounds each range read and cache
   decision, so vfsd must not re-open FAT metadata merely to serve a small
   `pread`; reopen/metadata policy remains explicit at `openat` and remount.
+  This complete-file cache is separate from the clean-page pool: a cursor
+  read can stage a bounded aligned page window after a nonzero offset,
+  without materializing the whole file or changing the read reply.
+- The FAT directory index retains the 32 most recently used directories.
+  On proof-bound read-only media it can retain the decoded slots for the first
+  1,024 entries per directory so lookup need not seek through the FAT chain.
+  Lookup verifies the exact proof used to build the index (including misses);
+  mutable volumes continue to reread the slot and use write invalidation. If
+  long names and 8.3 aliases collide as lookup keys (including lossy decoding),
+  the index gives way to the bounded directory scan rather than choosing a
+  different slot.
+- A proof-bound mapped FAT read validates the same proof before and after
+  returning nonempty data, even when an unaligned or large range bypasses the
+  file-page cache. The block adapter likewise validates the mount proof on
+  uncached transfers when a mount proof is present.
 - The FAT adapter retains one clean logical-block scratch line across adjacent
   small reads. Repeated directory-entry and FAT-chain reads within that block
   therefore cause one DVM block RPC, not one RPC per parser fragment. A write

@@ -1,6 +1,7 @@
 use crate::canvas::SurfaceCanvas;
 pub(crate) use crate::glyph_atlas::GlyphAtlas;
-use crate::glyph_atlas::GlyphMetrics;
+use crate::glyph_atlas::{GlyphMetrics, RasterGlyph};
+use std::sync::Arc;
 use crate::ui_assets;
 use crate::ui_config::FontRole;
 
@@ -97,11 +98,11 @@ pub(crate) fn draw_text_clipped(
         let mut cursor_x = x;
         let limit_x = x.saturating_add(max_width);
         for ch in text.chars() {
-            let glyph = atlas.glyph(ch);
+            let glyph = atlas.lookup(ch);
             let advance = if atlas.monospace {
                 atlas.cell_width
             } else {
-                glyph.advance.saturating_add(style.tracking_px)
+                glyph.advance().saturating_add(style.tracking_px)
             };
             if cursor_x >= limit_x {
                 break;
@@ -109,12 +110,12 @@ pub(crate) fn draw_text_clipped(
             let draw_width = if atlas.monospace {
                 atlas.cell_width
             } else {
-                glyph.width
+                glyph.width()
             };
             if cursor_x.saturating_add(draw_width) > limit_x {
                 break;
             }
-            atlas.blit(canvas, glyph, cursor_x, y, style.color);
+            glyph.blit(atlas, canvas, cursor_x, y, style.color);
             cursor_x = cursor_x.saturating_add(advance);
         }
     });
@@ -128,7 +129,7 @@ pub(crate) fn text_width(text: &str, style: TextStyle) -> usize {
             width.saturating_add(if atlas.monospace {
                 atlas.cell_width
             } else {
-                atlas.glyph(ch).advance.saturating_add(style.tracking_px)
+                atlas.lookup(ch).advance().saturating_add(style.tracking_px)
             })
         })
     })
@@ -144,15 +145,55 @@ pub(crate) fn draw_glyph_centered(
     style: TextStyle,
 ) {
     with_atlas(style.role, |atlas| {
-        let glyph = atlas.glyph(ch);
-        let offset = cell_width.saturating_sub(glyph.advance) / 2;
-        atlas.blit(canvas, glyph, x.saturating_add(offset), y, style.color);
+        let glyph = atlas.lookup(ch);
+        let offset = cell_width.saturating_sub(glyph.advance()) / 2;
+        glyph.blit(atlas, canvas, x.saturating_add(offset), y, style.color);
     });
 }
 
 /// Advance of one character in `style`, for laying out cells.
 pub(crate) fn glyph_advance(ch: char, style: TextStyle) -> usize {
-    with_atlas(style.role, |atlas| atlas.glyph(ch).advance)
+    with_atlas(style.role, |atlas| atlas.lookup(ch).advance())
+}
+
+enum Glyph<'a> {
+    Atlas(&'a GlyphMetrics),
+    Raster(Arc<RasterGlyph>),
+}
+
+impl Glyph<'_> {
+    fn advance(&self) -> usize {
+        match self {
+            Glyph::Atlas(glyph) => glyph.advance,
+            Glyph::Raster(glyph) => glyph.metrics.advance,
+        }
+    }
+
+    fn width(&self) -> usize {
+        match self {
+            Glyph::Atlas(glyph) => glyph.width,
+            Glyph::Raster(glyph) => glyph.metrics.width,
+        }
+    }
+
+    fn blit(
+        &self,
+        atlas: &GlyphAtlas,
+        canvas: &mut SurfaceCanvas<'_>,
+        x: usize,
+        y: usize,
+        color: u32,
+    ) {
+        match self {
+            Glyph::Atlas(glyph) => atlas.blit(canvas, glyph, x, y, color),
+            Glyph::Raster(glyph) => {
+                let metrics = &glyph.metrics;
+                if metrics.width != 0 && metrics.height != 0 {
+                    canvas.blit_alpha_mask(&glyph.alpha, metrics.width, metrics.height, x, y, color);
+                }
+            }
+        }
+    }
 }
 
 impl GlyphAtlas {
@@ -165,6 +206,17 @@ impl GlyphAtlas {
         color: u32,
     ) {
         self.blit(canvas, self.glyph(byte as char), x, y, color);
+    }
+
+    /// The glyph to draw for `ch`: the ASCII atlas, then the fallback face
+    /// (Hangul), then `?`.
+    fn lookup(&self, ch: char) -> Glyph<'_> {
+        if !ch.is_ascii() {
+            if let Some(raster) = self.fallback.as_ref().and_then(|face| face.glyph(ch)) {
+                return Glyph::Raster(raster);
+            }
+        }
+        Glyph::Atlas(self.glyph(ch))
     }
 
     fn glyph(&self, ch: char) -> &GlyphMetrics {
@@ -254,6 +306,31 @@ mod tests {
             assert_eq!(atlas.glyph('A').width, 0, "letters are outside the charset");
             assert!(widest_digit(FontRole::Clock) >= atlas.glyph('1').advance);
         });
+    }
+
+    #[test]
+    fn hangul_titles_are_measured_and_drawn_once_the_runtime_face_loads() {
+        let runtime = ui_assets::UiAssets::load(&ui_assets::repo_bundle_config()).unwrap();
+        let atlas = runtime.atlas(FontRole::UiMedium).unwrap();
+        let style = TextStyle::ui_medium(0x00ff_ffff);
+        let measure = |text: &str| -> usize {
+            text.chars().map(|ch| atlas.lookup(ch).advance() + style.tracking_px).sum()
+        };
+        assert!(measure("카카오톡") > 4 * measure("?"), "Hangul is wider than '?'");
+        let width = measure("카카오톡 KakaoTalk");
+        let height = atlas.line_height;
+        let mut pixels = vec![0; width * height];
+        let mut canvas = SurfaceCanvas::new(&mut pixels, width as u32, height as u32, width);
+        let mut x = 0;
+        for ch in "카카오톡 KakaoTalk".chars() {
+            let glyph = atlas.lookup(ch);
+            glyph.blit(atlas, &mut canvas, x, 0, style.color);
+            x += glyph.advance();
+        }
+        let hangul_columns = (0..measure("카카오톡"))
+            .filter(|col| (0..height).any(|row| pixels[row * width + col] != 0))
+            .count();
+        assert!(hangul_columns > measure("카카오톡") / 2, "Hangul draws ink");
     }
 
     #[test]

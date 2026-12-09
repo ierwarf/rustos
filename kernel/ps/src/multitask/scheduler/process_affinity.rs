@@ -51,6 +51,7 @@ impl Grant {
             if start.id != id || !context.user_mode || context.process_handle != Some(handle) {
                 return Err(AffinityError::MissingTask);
             }
+            // abi(guard): the operation exists for one personality only
             if context.user_abi != Some(UserAbi::Windows) {
                 return Err(AffinityError::WrongAbi);
             }
@@ -119,6 +120,7 @@ pub(in crate::multitask) fn set_current(
         crate::multitask::cpu_local::current_cpu_task_slot().ok_or(AffinityError::MissingTask)?;
     let (id, abi, handle, _) =
         stack_resources::context::current_user_binding().ok_or(AffinityError::MissingTask)?;
+    // abi(guard): the operation exists for one personality only
     if abi != UserAbi::Windows {
         return Err(AffinityError::WrongAbi);
     }

@@ -36,6 +36,9 @@
 #include "ntdll_misc.h"
 #include "ddk/ntddk.h"
 #include "ddk/wdm.h"
+#ifdef __RUSTOS__
+#include "wine/server.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(module);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
@@ -3423,13 +3426,450 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 }
 
 
+#ifdef __RUSTOS__
+/***********************************************************************
+ *           RustOS window-server client
+ *
+ * Wine's `wine_server_call` sends one request on the calling thread's own
+ * connection to `winsrvd` and reads the reply. The wire format is Wine's
+ * (server_protocol.h): a fixed 64-byte request, `request_size` data bytes,
+ * then a fixed 64-byte reply and `reply_size` data bytes. Each connection
+ * starts with a 16-byte hello {magic, protocol, tid, 0}; the server derives
+ * the process from the socket's peer credentials, never from the hello.
+ * The connection lives in the TEB's GdiTebBatch area, which x86_64 ntdll
+ * does not otherwise use, and is closed by the thread's exit path.
+ * Contract: docs/ai/abi/winsrvd.md.
+ */
+#define RUSTOS_SYS_UI_TRANSPORT 0x52550071
+#define RUSTOS_UI_SOCKET  0
+#define RUSTOS_UI_CONNECT 1
+#define RUSTOS_UI_SENDMSG 2
+#define RUSTOS_UI_RECVMSG 3
+#define RUSTOS_UI_CLOSE   6
+#define RUSTOS_EINTR (-4)
+#define RUSTOS_WINSRV_MAGIC 0x56525357
+#define RUSTOS_TLS_MAGIC 0x57534e43
+
+struct rustos_iov { void *base; UINT64 len; };
+struct rustos_msghdr
+{
+    void *name; UINT32 namelen;
+    struct rustos_iov *iov; UINT64 iovlen;
+    void *control; UINT64 controllen;
+    UINT32 flags;
+};
+C_ASSERT( sizeof(struct rustos_msghdr) == 56 );
+/* Nested user callbacks (window creation inside WM_CREATE inside a hook, ...)
+ * routinely go well past a handful of levels; the limit only guards the fixed
+ * per-thread bookkeeping that has to fit in the TEB's GdiTebBatch area. */
+#define RUSTOS_CALLBACK_DEPTH 56
+
+struct rustos_server_tls
+{
+    UINT init;                     /* RUSTOS_TLS_INIT once the area is ours */
+    UINT magic;
+    int fd;
+    UINT cb_depth;                 /* nesting depth of KeUserModeCallback */
+    UINT cb_len[RUSTOS_CALLBACK_DEPTH];                /* captured NtCallbackReturn length per depth */
+    void *cb_ptr[RUSTOS_CALLBACK_DEPTH];               /* captured NtCallbackReturn data per depth */
+    void *cb_frame[RUSTOS_CALLBACK_DEPTH];             /* KeUserModeCallback frame address per depth */
+};
+C_ASSERT( sizeof(struct rustos_server_tls) <= sizeof(((TEB *)0)->GdiTebBatch) );
+
+static INT64 rustos_ui( UINT64 op, UINT64 a, UINT64 b, UINT64 c )
+{
+    UINT64 result = RUSTOS_SYS_UI_TRANSPORT;
+    register UINT64 arg4 __asm__("r10") = c;
+    __asm__ volatile( "syscall" : "+a"(result) : "D"(op), "S"(a), "d"(b), "r"(arg4)
+                      : "rcx", "r11", "memory" );
+    return (INT64)result;
+}
+
+static void rustos_server_log( const char *text, INT64 value );
+
+static void rustos_server_log( const char *text, INT64 value )
+{
+    char line[96];
+    int n = 0;
+    char digits[24];
+    int d = 0;
+    UINT64 v = value < 0 ? (UINT64)-value : (UINT64)value;
+
+    while (text[n] && n < 64) { line[n] = text[n]; n++; }
+    if (value < 0) line[n++] = '-';
+    do { digits[d++] = '0' + v % 10; v /= 10; } while (v);
+    while (d) line[n++] = digits[--d];
+    line[n++] = '\n';
+    {
+        UINT64 result = 0x52550001;
+        register UINT64 arg4 __asm__("r10") = 0;
+        __asm__ volatile( "syscall" : "+a"(result) : "D"((UINT64)line), "S"((UINT64)n), "d"(0ULL), "r"(arg4)
+                          : "rcx", "r11", "memory" );
+    }
+}
+
+#define RUSTOS_TLS_INIT 0x52535453
+
+static struct rustos_server_tls *rustos_server_tls(void)
+{
+    struct rustos_server_tls *tls = (struct rustos_server_tls *)&NtCurrentTeb()->GdiTebBatch;
+
+    if (tls->init != RUSTOS_TLS_INIT)
+    {
+        memset( tls, 0, sizeof(*tls) );
+        tls->init = RUSTOS_TLS_INIT;
+    }
+    return tls;
+}
+
+static BOOL rustos_send_all( int fd, const void *data, SIZE_T len )
+{
+    const char *p = data;
+    while (len)
+    {
+        struct rustos_iov iov = { (void *)p, len };
+        struct rustos_msghdr msg = { .iov = &iov, .iovlen = 1 };
+        INT64 rc = rustos_ui( RUSTOS_UI_SENDMSG, fd, (UINT64)&msg, 0 );
+        if (rc == RUSTOS_EINTR) continue;
+        if (rc <= 0 || (UINT64)rc > len) return FALSE;
+        p += rc;
+        len -= rc;
+    }
+    return TRUE;
+}
+
+static BOOL rustos_recv_all( int fd, void *data, SIZE_T len )
+{
+    char *p = data;
+    while (len)
+    {
+        struct rustos_iov iov = { p, len };
+        struct rustos_msghdr msg = { .iov = &iov, .iovlen = 1 };
+        INT64 rc = rustos_ui( RUSTOS_UI_RECVMSG, fd, (UINT64)&msg, 0 );
+        if (rc == RUSTOS_EINTR) continue;
+        if (rc <= 0 || (UINT64)rc > len) return FALSE;
+        p += rc;
+        len -= rc;
+    }
+    return TRUE;
+}
+
+/* Sends every byte of `iov` with as few system calls as the socket allows; a
+ * partial send advances through the vector. Entries must be non-empty. */
+static BOOL rustos_send_vec( int fd, struct rustos_iov *iov, unsigned int count )
+{
+    UINT64 remaining = 0;
+    unsigned int i;
+
+    for (i = 0; i < count; i++) remaining += iov[i].len;
+    while (remaining)
+    {
+        struct rustos_msghdr msg = { .iov = iov, .iovlen = count };
+        INT64 rc = rustos_ui( RUSTOS_UI_SENDMSG, fd, (UINT64)&msg, 0 );
+        UINT64 left;
+
+        if (rc == RUSTOS_EINTR) continue;
+        if (rc <= 0 || (UINT64)rc > remaining) return FALSE;
+        remaining -= rc;
+        left = rc;
+        while (count && left >= iov->len) { left -= iov->len; iov++; count--; }
+        if (count && left)
+        {
+            iov->base = (char *)iov->base + left;
+            iov->len -= left;
+        }
+    }
+    return TRUE;
+}
+
+/* Receives a reply header and as much of its payload as arrives with it, in one
+ * system call when the server answered in one write. The server sends nothing
+ * but replies on this socket, so bytes after the header belong to this reply's
+ * payload and never exceed `reply_size`. `*data_got` reports how many payload
+ * bytes already landed in `data`. */
+static BOOL rustos_recv_reply( int fd, void *header, SIZE_T header_size, void *data, SIZE_T data_size,
+                               SIZE_T *data_got )
+{
+    SIZE_T got = 0;
+
+    *data_got = 0;
+    while (got < header_size)
+    {
+        struct rustos_iov iov[2] = { { (char *)header + got, header_size - got }, { data, data_size } };
+        struct rustos_msghdr msg = { .iov = iov, .iovlen = data_size ? 2 : 1 };
+        INT64 rc = rustos_ui( RUSTOS_UI_RECVMSG, fd, (UINT64)&msg, 0 );
+        UINT64 over;
+
+        if (rc == RUSTOS_EINTR) continue;
+        if (rc <= 0 || (UINT64)rc > (header_size - got) + data_size) return FALSE;
+        over = (UINT64)rc > header_size - got ? rc - (header_size - got) : 0;
+        got += rc - over;
+        if (over)
+        {
+            /* Payload bytes only follow a complete header. */
+            *data_got = over;
+            break;
+        }
+    }
+    return TRUE;
+}
+
+static BOOL rustos_server_path( char *path, SIZE_T size )
+{
+    static const WCHAR name[] = L"XDG_RUNTIME_DIR";
+    static const char leaf[] = "/winsrvd-0";
+    WCHAR dir[96];
+    SIZE_T len = 0, i;
+
+    if (RtlQueryEnvironmentVariable( NULL, name, ARRAY_SIZE(name) - 1, dir, ARRAY_SIZE(dir) - 1, &len ) ||
+        !len || len >= ARRAY_SIZE(dir) || dir[0] != '/' || len + sizeof(leaf) > size)
+        return FALSE;
+    for (i = 0; i < len; i++)
+    {
+        if (dir[i] >= 0x80) return FALSE;
+        path[i] = dir[i];
+    }
+    memcpy( path + len, leaf, sizeof(leaf) );
+    return TRUE;
+}
+
+static int rustos_server_connect(void)
+{
+    struct { USHORT family; char path[108]; } addr = { 1 };
+    UINT hello[4] = { RUSTOS_WINSRV_MAGIC, SERVER_PROTOCOL_VERSION, 0, 0 };
+    UINT status[2];
+    INT64 fd;
+
+    if (!rustos_server_path( addr.path, sizeof(addr.path) ))
+    {
+        rustos_server_log( "ntdll: winsrvd path unavailable (XDG_RUNTIME_DIR) tid=", HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) );
+        return -1;
+    }
+    hello[2] = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    if ((fd = rustos_ui( RUSTOS_UI_SOCKET, 0, 0, 0 )) < 0)
+    {
+        rustos_server_log( "ntdll: winsrvd socket failed rc=", fd );
+        return -1;
+    }
+    {
+        INT64 rc = rustos_ui( RUSTOS_UI_CONNECT, fd, (UINT64)&addr, 2 + strlen( addr.path ) + 1 );
+        if (rc < 0) rustos_server_log( "ntdll: winsrvd connect failed rc=", rc );
+        else if (!rustos_send_all( fd, hello, sizeof(hello) )) rc = -1000, rustos_server_log( "ntdll: winsrvd hello send failed", 0 );
+        else if (!rustos_recv_all( fd, status, sizeof(status) )) rc = -1001, rustos_server_log( "ntdll: winsrvd hello recv failed", 0 );
+        else if (status[0] || status[1] != SERVER_PROTOCOL_VERSION) rc = -1002, rustos_server_log( "ntdll: winsrvd hello refused status=", status[0] );
+        if (rc < 0)
+        {
+            rustos_ui( RUSTOS_UI_CLOSE, fd, 0, 0 );
+            return -1;
+        }
+    }
+    return (int)fd;
+}
+
+void rustos_server_thread_exit(void)
+{
+    struct rustos_server_tls *tls = rustos_server_tls();
+
+    if (tls->magic != RUSTOS_TLS_MAGIC) return;
+    rustos_ui( RUSTOS_UI_CLOSE, tls->fd, 0, 0 );
+    tls->magic = 0;
+}
+
+
+/***********************************************************************
+ *           In-process user callbacks
+ *
+ * On Windows and in Wine the kernel/unix side calls back into user32 through
+ * KeUserModeCallback; the callee finishes with NtCallbackReturn, which unwinds
+ * the callback frame. win32u runs in this process, so the callee is called
+ * directly and NtCallbackReturn just records the result and returns.
+ */
+NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG len, NTSTATUS status )
+{
+    struct rustos_server_tls *tls = rustos_server_tls();
+    UINT depth = tls->cb_depth;
+
+    if (depth == 0 || depth > RUSTOS_CALLBACK_DEPTH) return STATUS_NO_CALLBACK_ACTIVE;
+    depth--;
+    RtlFreeHeap( GetProcessHeap(), 0, tls->cb_ptr[depth] );
+    tls->cb_ptr[depth] = NULL;
+    tls->cb_len[depth] = 0;
+    if (ret_ptr && len)
+    {
+        void *copy = RtlAllocateHeap( GetProcessHeap(), 0, len );
+        if (!copy) return STATUS_NO_MEMORY;
+        memcpy( copy, ret_ptr, len );
+        tls->cb_ptr[depth] = copy;
+        tls->cb_len[depth] = len;
+    }
+    return status;
+}
+
+NTSTATUS WINAPI KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len )
+{
+    struct rustos_server_tls *tls = rustos_server_tls();
+    NTSTATUS (WINAPI **table)( void *, ULONG ) = NtCurrentTeb()->Peb->KernelCallbackTable;
+    NTSTATUS status;
+    UINT depth;
+
+    void *frame = __builtin_frame_address( 0 );
+
+    if (!table || !table[id]) return STATUS_INVALID_PARAMETER;
+    /* An exception unwinding out of a callback skips the decrement below, so
+     * drop every recorded frame that is not an ancestor of this call (the
+     * stack grows down: live ancestors sit at higher addresses). */
+    while (tls->cb_depth && tls->cb_frame[tls->cb_depth - 1] <= frame) tls->cb_depth--;
+    if (tls->cb_depth >= RUSTOS_CALLBACK_DEPTH)
+    {
+        static LONG logged;
+        if (!InterlockedExchange( &logged, 1 )) rustos_server_log( "ntdll: callback depth exceeded id=", id );
+        return STATUS_STACK_OVERFLOW;
+    }
+    depth = tls->cb_depth++;
+    tls->cb_frame[depth] = frame;
+    RtlFreeHeap( GetProcessHeap(), 0, tls->cb_ptr[depth] );
+    tls->cb_ptr[depth] = NULL;
+    tls->cb_len[depth] = 0;
+    status = table[id]( (void *)args, len );
+    tls->cb_depth--;
+    /* The data stays owned by this depth's slot until the next callback at the
+     * same depth, as the unix side keeps it on its stack until then. */
+    *ret_ptr = tls->cb_ptr[depth];
+    *ret_len = tls->cb_len[depth];
+    return status;
+}
+
+#define RUSTOS_UI_PUBLISH_EVENT 8
+
+static unsigned int rustos_create_queue_events( struct __server_request_info *req, HANDLE *queue_event,
+                                                HANDLE *idle_event )
+{
+    OBJECT_ATTRIBUTES attr = { sizeof(attr) };
+    INT64 token;
+    NTSTATUS status;
+
+    status = NtCreateEvent( queue_event, EVENT_ALL_ACCESS, &attr, SynchronizationEvent, FALSE );
+    if (status) return status;
+    status = NtCreateEvent( idle_event, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE );
+    if (status)
+    {
+        NtClose( *queue_event );
+        return status;
+    }
+    token = rustos_ui( RUSTOS_UI_PUBLISH_EVENT, (UINT64)*queue_event, 0, 0 );
+    if (token <= 0)
+    {
+        NtClose( *queue_event );
+        NtClose( *idle_event );
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memcpy( (char *)&req->u.req + 12, &(UINT){ (UINT)token }, sizeof(UINT) );
+    return STATUS_SUCCESS;
+}
+
+static void rustos_finish_queue_events( struct __server_request_info *req, unsigned int error,
+                                        HANDLE queue_event, HANDLE idle_event )
+{
+    if (error)
+    {
+        NtClose( queue_event );
+        NtClose( idle_event );
+        return;
+    }
+    req->u.reply.get_msg_queue_handle_reply.handle = wine_server_obj_handle( queue_event );
+    req->u.reply.get_msg_queue_handle_reply.idle_event = wine_server_obj_handle( idle_event );
+}
+
+static unsigned int rustos_server_call( void *req_ptr )
+{
+    struct __server_request_info *req = req_ptr;
+    struct rustos_server_tls *tls = rustos_server_tls();
+    data_size_t request_size = 0, reply_size, want = req->u.req.request_header.reply_size;
+    unsigned int i, error;
+    SIZE_T early = 0;
+    HANDLE queue_event = 0, idle_event = 0;
+    /* The reply overlays the request in the same union, so keep the request id. */
+    const int request_id = req->u.req.request_header.req;
+
+    if (tls->magic != RUSTOS_TLS_MAGIC)
+    {
+        int fd;
+        fd = rustos_server_connect();
+        if (fd < 0) return STATUS_CONNECTION_REFUSED;
+        tls->magic = RUSTOS_TLS_MAGIC;
+        tls->fd = fd;
+    }
+    if (request_id == REQ_get_msg_queue_handle)
+    {
+        /* The queue wake is an auto-reset NT event the server signals through the
+         * kernel; the server learns its published token from the request. */
+        unsigned int status = rustos_create_queue_events( req, &queue_event, &idle_event );
+        if (status) return status;
+    }
+    for (i = 0; i < req->data_count; i++) request_size += req->data[i].size;
+    req->u.req.request_header.request_size = request_size;
+    {
+        struct rustos_iov iov[1 + ARRAY_SIZE(req->data)];
+        unsigned int count = 0;
+
+        iov[count].base = &req->u.req;
+        iov[count++].len = sizeof(req->u.req);
+        for (i = 0; i < req->data_count; i++)
+        {
+            if (!req->data[i].size) continue;
+            iov[count].base = (void *)req->data[i].ptr;
+            iov[count++].len = req->data[i].size;
+        }
+        /* The kernel bounds one message at 1 MiB; larger requests keep the
+         * per-chunk sends. */
+        if (request_size <= 0x40000)
+        {
+            if (!rustos_send_vec( tls->fd, iov, count )) goto broken;
+        }
+        else
+            for (i = 0; i < count; i++)
+                if (!rustos_send_all( tls->fd, iov[i].base, iov[i].len )) goto broken;
+    }
+    if (!rustos_recv_reply( tls->fd, &req->u.reply, sizeof(req->u.reply),
+                            req->reply_data, req->reply_data ? want : 0, &early )) goto broken;
+    error = req->u.reply.reply_header.error;
+    reply_size = req->u.reply.reply_header.reply_size;
+    if (reply_size)
+    {
+        char scratch[256];
+        data_size_t take = req->reply_data ? min( reply_size, want ) : 0;
+        if (take > early)
+        {
+            if (!rustos_recv_all( tls->fd, (char *)req->reply_data + early, take - early )) goto broken;
+        }
+        else take = early;  /* never more than reply_size: the server sends nothing else */
+        for (reply_size -= take; reply_size;)
+        {
+            data_size_t chunk = min( reply_size, sizeof(scratch) );
+            if (!rustos_recv_all( tls->fd, scratch, chunk )) goto broken;
+            reply_size -= chunk;
+        }
+    }
+    if (request_id == REQ_get_msg_queue_handle)
+        rustos_finish_queue_events( req, error, queue_event, idle_event );
+    return error;
+
+broken:
+    if (queue_event) NtClose( queue_event );
+    if (idle_event) NtClose( idle_event );
+    rustos_server_thread_exit();
+    return STATUS_CONNECTION_DISCONNECTED;
+}
+#endif
+
+
 /***********************************************************************
  *           wine_server_call
  */
 unsigned int CDECL wine_server_call( void *req_ptr )
 {
 #ifdef __RUSTOS__
-    return STATUS_NOT_IMPLEMENTED;
+    return rustos_server_call( req_ptr );
 #else
     return WINE_UNIX_CALL( unix_wine_server_call, req_ptr );
 #endif

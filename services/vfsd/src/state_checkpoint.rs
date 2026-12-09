@@ -9,6 +9,7 @@ impl VfsState {
             cwd: BTreeMap::new(),
             handles: BTreeMap::new(),
             inotify: vfsd::inotify::InotifyRegistry::new(),
+            win32_dir_watches: vfsd::inotify::Win32DirWatchRegistry::new(),
             locks: vfsd::locks::LockTable::new(),
             volatile_checkpoint_operations: BTreeMap::new(),
             checkpoint_records: BTreeMap::new(),

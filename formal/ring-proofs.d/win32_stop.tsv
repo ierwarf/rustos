@@ -1,0 +1,8 @@
+# Lock-free Windows thread suspend count, deferred-wake handoff, and quiescence phase.
+source	win32_stop_protocol	lane_win32_stop	0	kani,loom,shuttle	kernel/ps/src/multitask/scheduler/thread_stop_protocol.rs	lock-free per-thread suspend count, stop phase, and wake deferral state machine
+proof	win32-stop-bounds-and-phase	kani	win32_stop_protocol	suspend_resume_preserves_bounds_and_phase_invariants	Suspend count never exceeds 127, count==0 implies Active/!pending_wake after resume, and Retired blocks further transitions
+proof	win32-stop-count-saturates	kani	win32_stop_protocol	suspend_count_saturates_at_the_maximum	The 128th suspension is refused with CountExceeded and the count stays at 127
+proof	win32-stop-wake-handoff-kani	kani	win32_stop_protocol	defer_wake_and_resume_linearize_cleanly	Deferring a wake under count>0 is consumed once on 1->0 resume
+proof	win32-stop-wake-vs-resume	loom+shuttle	win32_stop_protocol	wake_vs_resume_never_strands_or_double_wakes	Waker defer_wake_if_suspended racing 0->1->0 suspend/resume delivers exactly one wakeup with zero stranding
+proof	win32-stop-concurrent-counts	loom+shuttle	win32_stop_protocol	concurrent_suspend_resume_preserves_exact_count_and_retirement	Concurrent suspend/resume pairs preserve bounded count monotonicity and retirement freezes all subsequent transitions
+proof	win32-stop-quiescence-context	loom+shuttle	win32_stop_protocol	stop_quiescence_excludes_active_execution_during_context_edit	Stopping->Stopped handshake before remote context edit preserves the updated context across resume

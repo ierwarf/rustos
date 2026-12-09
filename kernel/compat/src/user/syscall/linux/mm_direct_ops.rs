@@ -49,6 +49,7 @@ impl MmOpGuard {
         f: impl FnOnce(MmTarget, &mut multitask::UserProcessState) -> Result<R, i64>,
     ) -> Result<(Self, R), i64> {
         let retained = multitask::retain_current_user_process_state().ok_or(LINUX_ESRCH)?;
+        // abi(guard): the operation exists for one personality only
         if retained.abi() != crate::user::abi::UserAbi::Linux {
             return Err(LINUX_ENOSYS);
         }

@@ -142,6 +142,7 @@ fn wayland_snapshot_equality_uses_content_version_not_pixels() {
         server_decoration: true,
         drag_icon: false,
         popup: false,
+        parent_surface_id: None,
         content_version: 7,
         damage: Rect::empty(),
         pixels: Arc::new(vec![1, 2, 3]),
@@ -165,6 +166,7 @@ fn pixel_snapshot(pixels: Arc<Vec<u32>>) -> WaylandWindowSnapshot {
         server_decoration: false,
         drag_icon: false,
         popup: false,
+        parent_surface_id: None,
         content_version: 1,
         damage: Rect::empty(),
         pixels,
@@ -1765,6 +1767,157 @@ fn undamaged_replacement_uses_original_buffer_dimensions_for_viewport() {
     assert_eq!(surface.original_pixels.len(), 16);
     assert_eq!((surface.width, surface.height), (2 * scale, 2 * scale));
     assert_eq!(surface.pixels.as_ref(), &vec![0xff22_2222; 4 * scale * scale][..]);
+}
+
+/// A surface that showed content under another role (a subsurface) and then
+/// becomes a toplevel starts unmapped, so its decoration is not refused for the
+/// stale buffer.
+#[test]
+fn a_surface_taking_the_toplevel_role_drops_stale_content_before_its_decoration() {
+    let mut display = test_display();
+    super::create_wayland_globals(&display.handle());
+    let mut state = super::WaylandState::new(1024, 768);
+    let (server, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(server, Arc::new(super::WaylandClientState::default()))
+        .unwrap();
+    wire::send(&mut peer, &wire::message(1, 1, &wire::u32s(&[2])));
+    pump(&mut display, &mut state);
+    let mut names = std::collections::HashMap::new();
+    for (object, opcode, payload) in wire::events(&mut peer) {
+        if object == 2 && opcode == 0 {
+            let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let len = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as usize;
+            names.insert(
+                String::from_utf8(payload[8..8 + len - 1].to_vec()).unwrap(),
+                name,
+            );
+        }
+    }
+    for (interface, version, id) in [
+        ("wl_compositor", 6, 3),
+        ("xdg_wm_base", 6, 4),
+        ("zxdg_decoration_manager_v1", 1, 5),
+    ] {
+        let mut args = wire::u32s(&[names[interface]]);
+        args.extend(wire::string(interface));
+        args.extend(wire::u32s(&[version, id]));
+        wire::send(&mut peer, &wire::message(2, 0, &args));
+    }
+    wire::send(&mut peer, &wire::message(3, 0, &wire::u32s(&[6])));
+    pump(&mut display, &mut state);
+    let file = shm_file(&[1, 2, 3, 0, 4, 5, 6, 0]);
+    let pool =
+        super::WaylandShmPoolState::new(std::os::fd::OwnedFd::from(file.try_clone().unwrap()), 8, test_ticket())
+            .unwrap();
+    let buffer = shm_buffer(Arc::new(std::sync::Mutex::new(pool)), 0, 2, 1, 8);
+    {
+        let mut surface = state.surfaces[0].shared.lock().unwrap();
+        surface.current_buffer = Some(buffer);
+        surface.width = 2;
+        surface.height = 1;
+    }
+    wire::events(&mut peer);
+    wire::send(&mut peer, &wire::message(4, 2, &wire::u32s(&[7, 6])));
+    wire::send(&mut peer, &wire::message(7, 1, &wire::u32s(&[8])));
+    wire::send(&mut peer, &wire::message(5, 1, &wire::u32s(&[9, 8])));
+    pump(&mut display, &mut state);
+    let events = wire::events(&mut peer);
+    assert!(
+        !events.iter().any(|(object, opcode, _)| *object == 1 && *opcode == 0),
+        "a decoration for a new toplevel must not raise wl_display.error: {events:?}"
+    );
+    let surface = state.surfaces[0].shared.lock().unwrap();
+    assert!(surface.current_buffer.is_none());
+    assert!(surface.decoration.is_some());
+}
+
+/// A dialog (`xdg_toplevel.set_parent`) is centered over its parent the first
+/// time it maps, and only then; a cycle of parents is a protocol error.
+#[test]
+fn a_transient_toplevel_is_centered_over_its_parent_once() {
+    let mut display = test_display();
+    super::create_wayland_globals(&display.handle());
+    let mut state = super::WaylandState::new(1024, 768);
+    let (server, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(server, Arc::new(super::WaylandClientState::default()))
+        .unwrap();
+    wire::send(&mut peer, &wire::message(1, 1, &wire::u32s(&[2])));
+    pump(&mut display, &mut state);
+    let mut names = std::collections::HashMap::new();
+    for (object, opcode, payload) in wire::events(&mut peer) {
+        if object == 2 && opcode == 0 {
+            let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let len = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as usize;
+            names.insert(
+                String::from_utf8(payload[8..8 + len - 1].to_vec()).unwrap(),
+                name,
+            );
+        }
+    }
+    for (interface, id) in [("wl_compositor", 3), ("xdg_wm_base", 4)] {
+        let mut args = wire::u32s(&[names[interface]]);
+        args.extend(wire::string(interface));
+        args.extend(wire::u32s(&[6, id]));
+        wire::send(&mut peer, &wire::message(2, 0, &args));
+    }
+    // Parent: surface 5, xdg_surface 6, toplevel 7. Dialog: 8, 9, 10.
+    for (surface, xdg, toplevel) in [(5, 6, 7), (8, 9, 10)] {
+        wire::send(&mut peer, &wire::message(3, 0, &wire::u32s(&[surface])));
+        wire::send(&mut peer, &wire::message(4, 2, &wire::u32s(&[xdg, surface])));
+        wire::send(&mut peer, &wire::message(xdg, 1, &wire::u32s(&[toplevel])));
+    }
+    wire::send(&mut peer, &wire::message(10, 1, &wire::u32s(&[7])));
+    pump(&mut display, &mut state);
+    wire::events(&mut peer);
+
+    let parent = state.surfaces[0].shared.clone();
+    let dialog = state.surfaces[1].shared.clone();
+    let parent_id = parent.lock().unwrap().surface_id;
+    assert_eq!(dialog.lock().unwrap().parent_surface_id, Some(parent_id));
+
+    parent.lock().unwrap().frame = Rect { x: 400, y: 200, width: 400, height: 300 };
+    dialog.lock().unwrap().frame = Rect { x: 10, y: 10, width: 200, height: 100 };
+    state.center_over_parent_once(&dialog);
+    let placed = dialog.lock().unwrap().frame;
+    assert_eq!((placed.x, placed.y), (500, 300), "centered over the parent");
+
+    // A Wine popup first commits a stale, larger buffer: a later buffer of
+    // another size keeps the parent's center.
+    {
+        let mut dialog = dialog.lock().unwrap();
+        super::WaylandState::apply_committed_buffer_frame(&mut dialog, 100, 60, 1024, 768);
+        let frame = dialog.frame;
+        assert_eq!(
+            (frame.x + frame.width / 2, frame.y + frame.height / 2),
+            (600, 350),
+            "still centered after the size changed: {frame:?}"
+        );
+    }
+
+    // Once: a later move by the user is not undone, nor re-centered.
+    let (surface_id, moved_y) = {
+        let dialog = dialog.lock().unwrap();
+        (dialog.surface_id, dialog.frame.y)
+    };
+    assert!(state.move_surface(surface_id, 50, moved_y));
+    state.center_over_parent_once(&dialog);
+    assert_eq!(dialog.lock().unwrap().frame.x, 50);
+    super::WaylandState::apply_committed_buffer_frame(&mut dialog.lock().unwrap(), 120, 80, 1024, 768);
+    assert_eq!(dialog.lock().unwrap().frame.x, 50);
+
+    // The parent cannot be made a child of its own descendant.
+    wire::send(&mut peer, &wire::message(7, 1, &wire::u32s(&[10])));
+    pump(&mut display, &mut state);
+    assert!(
+        wire::events(&mut peer)
+            .iter()
+            .any(|(object, opcode, _)| *object == 1 && *opcode == 0),
+        "a parent cycle must raise wl_display.error"
+    );
 }
 
 #[test]

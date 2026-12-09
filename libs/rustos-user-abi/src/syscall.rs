@@ -16,6 +16,8 @@ mod library_object;
 mod scheduling_context;
 pub mod smp_qualification;
 pub mod proc_exit_watch;
+pub mod platform;
+pub mod winsrv;
 mod vfs_executable_snapshot;
 mod vfs_shared_backing;
 pub use activation_batch::*;
@@ -36,6 +38,8 @@ pub use library_object::*;
 pub use scheduling_context::*;
 pub use smp_qualification::*;
 pub use proc_exit_watch::*;
+pub use platform::*;
+pub use winsrv::*;
 pub use vfs_executable_snapshot::*;
 pub use vfs_shared_backing::*;
 pub const SYS_RUSTOS_DEBUG_PRINT: u64 = 0x5255_0001;
@@ -344,6 +348,8 @@ pub const WIN32_UI_CLOSE: u64 = 6;
 /// wins over expiry; a receive that would still block at expiry returns EAGAIN.
 /// RUSTOS PE QueryPerformanceCounter uses the same monotonic time base.
 pub const WIN32_UI_RECVMSG_UNTIL: u64 = 7;
+/// Create a `CLOEXEC` pipe pair `[i32; 2]` at `pipefd_ptr`.
+pub const WIN32_UI_PIPE: u64 = 9;
 pub const VFS_CLEAN_CACHE_ABI_VERSION: u32 = 1;
 pub const VFS_CLEAN_CACHE_OP_SUPPLY: u32 = 1;
 pub const VFS_CLEAN_CACHE_OP_BIND: u32 = 2;
@@ -890,6 +896,73 @@ pub const SYSCALL_OFFLOAD_OP_WIN32_DEVICE_IOCTL: u16 = 115;
 pub const SYSCALL_OFFLOAD_OP_WIN32_DUPLICATE_OBJECT: u16 = 116;
 pub const SYSCALL_OFFLOAD_OP_WIN32_TERMINATE_THREAD: u16 = 117;
 pub const SYSCALL_OFFLOAD_PATH_CAPACITY: usize = 256;
+
+/// How `syscalld` treats one Win32 offload op.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Win32OffloadPolicy {
+    /// `syscalld` runs a real validator for this op; the kernel must ask it.
+    /// The check needs state the kernel stamps into the request (the online
+    /// CPU mask), so it cannot be evaluated by the asker.
+    Validated,
+    /// The check is a pure function of the request and lives in
+    /// `crate::win32_admission::win32_static_admission`. The kernel evaluates
+    /// that same function inline instead of paying a Ring0 -> `syscalld` ->
+    /// Ring0 round trip, and `syscalld` evaluates it for requests it receives.
+    Static,
+    /// `syscalld` admits the op without inspecting the request, so asking
+    /// would only cost a Ring0 -> Ring3 -> Ring0 round trip.
+    Unconditional,
+    /// Not a Win32 offload op; `syscalld` refuses it.
+    Unknown,
+}
+
+/// Single source of truth for which Win32 offload ops carry policy. Both the
+/// kernel (to skip the round trip) and `syscalld` (to dispatch) match on it, so
+/// an op cannot silently become unconditional on one side only.
+pub const fn win32_offload_policy(op: u16) -> Win32OffloadPolicy {
+    use Win32OffloadPolicy::{Static, Unconditional, Unknown, Validated};
+    match op {
+        SYSCALL_OFFLOAD_OP_WIN32_WRITE_FILE
+        | SYSCALL_OFFLOAD_OP_WIN32_READ_FILE
+        | SYSCALL_OFFLOAD_OP_WIN32_CLOSE
+        | SYSCALL_OFFLOAD_OP_WIN32_GET_CONSOLE_MODE
+        | SYSCALL_OFFLOAD_OP_WIN32_SET_CONSOLE_MODE
+        | SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY
+        | SYSCALL_OFFLOAD_OP_WIN32_FREE_VIRTUAL_MEMORY
+        | SYSCALL_OFFLOAD_OP_WIN32_PROTECT_VIRTUAL_MEMORY
+        | SYSCALL_OFFLOAD_OP_WIN32_QUERY_VIRTUAL_MEMORY => Static,
+        SYSCALL_OFFLOAD_OP_WIN32_QUERY_SYSTEM_INFORMATION
+        | SYSCALL_OFFLOAD_OP_WIN32_QUERY_PROCESS_AFFINITY
+        | SYSCALL_OFFLOAD_OP_WIN32_SET_PROCESS_AFFINITY
+        | SYSCALL_OFFLOAD_OP_WIN32_SET_THREAD_AFFINITY
+        | SYSCALL_OFFLOAD_OP_WIN32_GET_CURRENT_PROCESSOR_NUMBER => Validated,
+        SYSCALL_OFFLOAD_OP_WIN32_DELAY_EXECUTION
+        | SYSCALL_OFFLOAD_OP_WIN32_YIELD
+        | SYSCALL_OFFLOAD_OP_WIN32_EXIT_PROCESS
+        | SYSCALL_OFFLOAD_OP_WIN32_TERMINATE_THREAD
+        | SYSCALL_OFFLOAD_OP_WIN32_OPEN_FILE
+        | SYSCALL_OFFLOAD_OP_WIN32_QUERY_FILE
+        | SYSCALL_OFFLOAD_OP_WIN32_SET_FILE
+        | SYSCALL_OFFLOAD_OP_WIN32_CREATE_SECTION
+        | SYSCALL_OFFLOAD_OP_WIN32_MAP_VIEW
+        | SYSCALL_OFFLOAD_OP_WIN32_UNMAP_VIEW
+        | SYSCALL_OFFLOAD_OP_WIN32_QUERY_INFO_PROCESS
+        | SYSCALL_OFFLOAD_OP_WIN32_SET_INFO_PROCESS
+        | SYSCALL_OFFLOAD_OP_WIN32_QUERY_INFO_THREAD
+        | SYSCALL_OFFLOAD_OP_WIN32_SET_INFO_THREAD
+        | SYSCALL_OFFLOAD_OP_WIN32_QUERY_TIME
+        | SYSCALL_OFFLOAD_OP_WIN32_QUERY_LOCALE
+        | SYSCALL_OFFLOAD_OP_WIN32_OPEN_KEY
+        | SYSCALL_OFFLOAD_OP_WIN32_CREATE_EVENT
+        | SYSCALL_OFFLOAD_OP_WIN32_WAIT_OBJECT
+        | SYSCALL_OFFLOAD_OP_WIN32_CONTINUE
+        | SYSCALL_OFFLOAD_OP_WIN32_INIT_NLS
+        | SYSCALL_OFFLOAD_OP_WIN32_GET_NLS_SECTION
+        | SYSCALL_OFFLOAD_OP_WIN32_DEVICE_IOCTL
+        | SYSCALL_OFFLOAD_OP_WIN32_DUPLICATE_OBJECT => Unconditional,
+        _ => Unknown,
+    }
+}
 pub const SYSCALL_OFFLOAD_PAYLOAD_CAPACITY: usize = 0x200;
 pub const SYSCALL_OFFLOAD_FAST_PAYLOAD_CAPACITY: usize = 32;
 pub const MM_BROKER_ABI_VERSION: u16 = 3;
@@ -1110,6 +1183,8 @@ pub const VFS_IPC_OP_BULK_READ: u16 = 46;
 /// Kernel maintenance publishes at most this many already-observed CLOSEs
 /// at once. A reply bit acknowledges the corresponding exact receipt.
 pub const VFS_IPC_OP_CHECKPOINT_ACK_BATCH: u16 = 47;
+/// Poll/arm Windows `NtNotifyChangeDirectoryFile` watch events on an open directory.
+pub const VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL: u16 = 48;
 pub const VFS_CLOSE_ACK_BATCH_MAX: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1178,6 +1253,9 @@ pub const VFS_WRITE_FLAG_CURSOR_SYNC: u32 = 1 << 0;
 /// Stateless `PREAD64` reads up to `VFS_IPC_PAYLOAD_CAPACITY` can request a
 /// header followed by exact payload instead of a zero-padded 64 KiB reply.
 pub const VFS_PREAD_FLAG_SMALL_REPLY: u32 = 1 << 0;
+/// Optional `PREAD64` arg2 hint: the kernel is reading at a live file cursor.
+/// This does not change the positioned operation, its arguments, or framing.
+pub const VFS_PREAD_HINT_SEQUENTIAL: u64 = 1;
 /// Opt in to short metadata replies using the previously unused `arg3`.
 pub const VFS_METADATA_REPLY_EXACT: u64 = 1;
 pub const VFS_SMALL_READ_MAX_BYTES: usize = VFS_IPC_PAYLOAD_CAPACITY;
@@ -2346,6 +2424,8 @@ pub const COMMERCIAL_MAX_SESSIOND_OP_TTY_LINE_DISCIPLINE: u16 = 2;
 pub const COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE: u16 = 3;
 pub const COMMERCIAL_MAX_SESSIOND_OP_FOREGROUND_FOCUS: u16 = 4;
 pub const COMMERCIAL_MAX_SESSIOND_OP_UI_BOOTSTRAP: u16 = 5;
+pub const COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD: u16 = 6;
+pub const COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD: u16 = 7;
 pub const COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_READ: u64 = 0x100;
 pub const COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_WRITE: u64 = 0x101;
 pub const COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_READINESS: u64 = 0x102;
@@ -3464,7 +3544,9 @@ pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<us
     let len = payload_len as usize;
     let valid = match op {
         VFS_IPC_OP_OPENAT => len <= VFS_IPC_PATH_CAPACITY,
-        VFS_IPC_OP_GETDENTS64 | VFS_IPC_OP_READLINKAT => len <= VFS_IPC_PAYLOAD_CAPACITY,
+        VFS_IPC_OP_GETDENTS64 | VFS_IPC_OP_READLINKAT | VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL => {
+            len <= VFS_IPC_PAYLOAD_CAPACITY
+        }
         VFS_IPC_OP_FSTAT | VFS_IPC_OP_NEWFSTATAT => len == 0 || len == LINUX_STAT_SIZE,
         VFS_IPC_OP_STATX => len == 0 || len == LINUX_STATX_SIZE,
         VFS_IPC_OP_STATFS => len == 0 || len == VfsStatFsWire::WIRE_BYTES,

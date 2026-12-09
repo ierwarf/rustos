@@ -74,12 +74,75 @@ static inline struct debug_info *get_info(void)
     return (struct debug_info *)((char *)NtCurrentTeb() + offset);
 }
 
+int WINAPI __wine_dbg_write( const char *str, unsigned int len );
 static void init_options(void)
 {
 #ifdef __RUSTOS__
-    static struct __wine_debug_channel empty_debug_options[1] = { { 0 } };
-    debug_options = empty_debug_options;
-    nb_debug_options = 0;
+    /* WINEDEBUG as in Wine: [class]+chan / [class]-chan, comma separated, with
+     * "all" for the default. Without WINEDEBUG only fixme and err are on. */
+    static struct __wine_debug_channel opts[64 + 1];
+    static WCHAR env_name[] = { 'W','I','N','E','D','E','B','U','G',0 };
+    WCHAR wide[512];
+    char spec[512];
+    SIZE_T len = 0;
+    unsigned int i, n = 0;
+    const char *p;
+    unsigned char dflt = (1 << __WINE_DBCL_FIXME) | (1 << __WINE_DBCL_ERR);
+
+    if (!RtlQueryEnvironmentVariable( NULL, env_name, 9, wide, ARRAY_SIZE(wide) - 1, &len ) && len)
+    {
+        for (i = 0; i < len && i < sizeof(spec) - 1; i++) spec[i] = (char)wide[i];
+        spec[i] = 0;
+        for (p = spec; *p;)
+        {
+            unsigned char mask = 0xf;   /* fixme, err, warn, trace */
+            char name[__WINE_DBCL_INIT + 40];
+            unsigned int nlen = 0, cls_end = 0;
+            int enable;
+            const char *tok = p;
+
+            while (*p && *p != ',') p++;
+            /* optional class prefix before the +/- */
+            for (i = 0; tok + i < p && tok[i] != '+' && tok[i] != '-'; i++) {}
+            if (tok + i >= p) { if (*p) p++; continue; }
+            if (i)
+            {
+                mask = 0;
+                if (!strncmp( tok, "fixme", i )) mask = 1 << __WINE_DBCL_FIXME;
+                else if (!strncmp( tok, "err", i )) mask = 1 << __WINE_DBCL_ERR;
+                else if (!strncmp( tok, "warn", i )) mask = 1 << __WINE_DBCL_WARN;
+                else if (!strncmp( tok, "trace", i )) mask = 1 << __WINE_DBCL_TRACE;
+            }
+            cls_end = i;
+            enable = tok[cls_end] == '+';
+            for (i = cls_end + 1; tok + i < p && nlen < sizeof(name) - 1; i++) name[nlen++] = tok[i];
+            name[nlen] = 0;
+            if (!mask || !nlen || nlen > 14) { if (*p) p++; continue; }
+            if (!strcmp( name, "all" )) dflt = enable ? (dflt | mask) : (dflt & ~mask);
+            else
+            {
+                for (i = 0; i < n; i++) if (!strcmp( opts[i].name, name )) break;
+                if (i == n && n < 64)
+                {
+                    strcpy( opts[n].name, name );
+                    opts[n].flags = dflt;
+                    n++;
+                }
+                if (i < 64) opts[i].flags = enable ? (opts[i].flags | mask) : (opts[i].flags & ~mask);
+            }
+            if (*p) p++;
+        }
+        /* keep the table sorted for the binary search, default entry last */
+        for (i = 1; i < n; i++)
+            for (unsigned int j = i; j > 0 && strcmp( opts[j - 1].name, opts[j].name ) > 0; j--)
+            {
+                struct __wine_debug_channel t = opts[j]; opts[j] = opts[j - 1]; opts[j - 1] = t;
+            }
+    }
+    opts[n].name[0] = 0;
+    opts[n].flags = dflt;
+    debug_options = opts;
+    nb_debug_options = n;
 #else
     unsigned int offset = page_size * (sizeof(void *) / 4);
 
@@ -271,6 +334,9 @@ void WINAPI RtlExitUserThread( ULONG status )
 
     NtQueryInformationThread( GetCurrentThread(), ThreadAmILastThread, &last, sizeof(last), NULL );
     if (last) RtlExitUserProcess( status );
+#ifdef __RUSTOS__
+    rustos_server_thread_exit();
+#endif
     LdrShutdownThread();
     for (;;) NtTerminateThread( GetCurrentThread(), status );
 }

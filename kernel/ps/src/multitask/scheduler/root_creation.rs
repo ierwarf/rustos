@@ -597,6 +597,7 @@ fn publish(
     ] {
         identity::update_live_lifecycle(slot, id, gate, value);
     }
+    super::win32_stop::reset_constructed_task(slot, suspended);
     linux_thread_state::install_reserved(root.ticket(), bootstrap.linux_thread_state);
     assert!(runqueue::affinity_payload::initialize_reserved(
         root.ticket(), admission.task_mask, admission.process_mask,

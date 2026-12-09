@@ -6,6 +6,298 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## agy session completion: Win32 features, PR-gate speed (2026-12-09)
+
+- **Done:** agy's four Win32 features (PAGE_GUARD/lazy commit, PE/NLS cache,
+  thread suspend/context with the `win32_stop` proof, write-watch/Job/
+  `NtNotifyChangeDirectoryFile`/`NtCreateUserProcess`) are kept and verified;
+  duplicated code was folded into `Cohort::set_gate` and
+  `win32_stop::reset_constructed_task`. `winsrvd` session ingress is a
+  registered validator (9 mutants, `validator:winsrvd-session-ingress`).
+  Stale mutation, concurrency-triangle and SMP-source anchors were repaired.
+- **PR-gate over-invalidation:** `.md` is exempt from `source_tree_sha256`
+  (`formal/binding-exempt-paths.txt`, last match wins; `formal/**` and
+  `AGENTS.md` stay bound). `ring-proofs` now runs Kani in one `-j` call beside
+  loom/shuttle and is cached through `formal/lane-cache.py`
+  (`docs/ai/ring-proofs.md`).
+- **Verified:** `cargo xtask check`; native tests for kernel-ps (1326),
+  kernel-compat (661), winsrvd (60); ring-proofs lane cold pass (60 Kani,
+  386 proofs) and cached reuse; implementation-mutation registry check;
+  `formal-preflight.sh` 22/24; 4-vCPU `kvm-smoke` for `nt-probe.desktop`
+  (`--expect 'ntprobe: PASS'`) and `kakaotalk.desktop` (45 s hold) both passed
+  with no guest exit. The KakaoTalk run does not prove a window was created.
+- **Not verified:** PR seal. `formal/selftest.sh` still fails only on the
+  `/dev` kernel-policy-boundary guard (see the older blocker below); the
+  other gate lanes were not rerun in this batch, and that `.md` edits keep an
+  existing seal valid was not exercised end to end. The concurrent
+  loom-beside-Kani runner ran once under `lane-cache`; no repeat for flakiness.
+
+## Hangul, Windows startup cost, declarative registry seed (2026-12-09)
+
+- **uiserver Hangul:** `ui.conf` `fallback =` names a second face
+  (`fonts/ui-only/NotoSansKR-Medium-subset.otf`, kept out of `fonts/` because
+  `stage/browser_runtime.rs` installs every top-level font there as a system
+  font). `glyph_atlas::FallbackRaster` rasterizes characters the baked ASCII atlas
+  lacks, cached (4096 glyphs); the runtime asset loader attaches it (about +250 ms
+  on that background thread). Verified by screendump: KakaoTalk caption
+  "카카오톡 업데이트".
+- **Wine-side Hangul:** GDI has no per-glyph fallback beyond FontLink. Wine keys
+  `FontLink\SystemLink` by the face *full name* (`Noto Sans Regular`, not the
+  family) and ignores values named after a `FontSubstitutes` alias; the seed
+  (`registry_seed::KEYS`) links the Noto Sans/Mono faces to
+  `NotoSansCJK-Regular.ttc,Noto Sans CJK KR`. Verified in `win-ui-test`
+  ("한글 표시 시험" drawn through `TextOutW`). KakaoTalk's own dialog body was
+  boxes before the key fix; not re-screenshotted after it.
+- **Registry:** every seeded literal moved to `libs/rustos-user-abi/src/registry_seed.rs`
+  (`KEYS`, `SYMLINKS`, `paths`, `fonts`); `registry.rs` only renders it. The two
+  font alias lists (they had diverged) are one table now.
+- **Startup cost:** `Static` Win32 admission (`win32_admission.rs`) removes the
+  Ring0->syscalld IPC for read/write/close/console/virtual-memory ops
+  (NtReadFile alone was ~78k calls in a KakaoTalk start; before this about 2.4 s of
+  its startup was admission IPC, estimate from the profile, not re-measured as a
+  before/after pair). `freetype.c` keeps font mappings (patch 17) so a process
+  copies each font file once instead of twice. Not fixed: every Windows process
+  still reads ~150 system font files whole at start (~0.7 s, no lazy file mapping
+  in the Windows path; the real fix is lazy `NtMapViewOfSection` or stream-based
+  face enumeration), Themida's user CPU (~2.4 s), KakaoTalk reading thousands of
+  skin PNGs.
+- **Owned dialogs (message box misplacement):** the first centering used the
+  stale first-commit size of a Wine popup; uiserver now keeps the parent's center
+  and re-centers each buffer size until the user moves/resizes, paints an owned
+  window right above its owner (raised/minimized with it) and gives it no taskbar
+  button (`docs/ai/abi/winui.md` "Owned dialogs"). `win-ui-test` opens a captioned
+  owned dialog at (16,16) as the guest check. Not done: modal input blocking
+  (`xdg_dialog_v1`). The real KakaoTalk disk-space box is not reproduced by smoke.
+- **ELF/EXE credential split (fixed, found by the survey of ABI branches):** Linux
+  `setuid`/`setresuid` wrote `LinuxPosixPolicy` ids while peer credentials, `/proc`,
+  IPC stamps, ownership and `logical_admin` read `ProcessSecurityContext`, so a
+  privilege drop was invisible to them. The ids (+ saved ids) now live only in
+  `ProcessSecurityContext`; `LinuxPosixPolicy` keeps rlimits/umask/nice/pgid/sid.
+  `cargo xtask abi-branches` (in `check`) ratchets every `UserAbi::Linux/Windows`
+  branch (tag `abi(dispatch|identity|guard|policy)` or baseline). The 51 existing
+  sites were tagged from their shape (generic `guard` reason for the Linux-only
+  operations), not audited one by one. Not checked: `services/syscalld`
+  `linux_policy.rs` still has its own `handle_setuid` (is it live or a leftover?).
+- **Wine/Windows contract survey (2026-12-09, from the Wine tuning question):** fixed
+  `CREATE_SUSPENDED` (wrong flag value 0x4 vs 0x1), real suspend counts for unstarted threads,
+  honest `STATUS_NOT_SUPPORTED` for running threads (was fake success), thread exit codes
+  (`GetExitCodeThread` always 0). `nt-probe` `suspend.*` guards it (76 checks pass), KakaoTalk
+  still reaches its update dialog. **Open, ordered by value:** (1) stop a running Windows thread +
+  Get/SetThreadContext of another thread (needs scheduler work, see `abi/win32-nt.md`); (2) PE
+  image/file views copy the file per process (`nt_map_view_of_section`, `map_pe_image_section`)
+  instead of sharing frames like the ELF library object path, with a 32 MiB image/view cap;
+  (3) `PAGE_GUARD` ignored and commit is eager; (4) no `NtCreateUserProcess`/Job objects/
+  `NtNotifyChangeDirectoryFile`/`NtGetWriteWatch`; (5) overlapped I/O is synchronous (no
+  `STATUS_PENDING` outside socket connect), `C:` names are lower-cased, registry is not persistent.
+- **Unverified:** `formal/verify-all.sh --profile pr`; resize/maximize and a real
+  click on a decorated window; wall-clock win-ui-test/KakaoTalk start after the
+  admission change (the last profiled KakaoTalk run showed t=7.8 s total with
+  `0x6` NtReadFile 1.8 s, `0x28` 1.1 s, `0x5b` 2.0 s waiting).
+
+## Windows pointer input + server-side window frame (2026-12-09)
+
+- **Done:** `winsrvd` `get_window_children_from_point` returns the full z-ordered hit list (descendants first, the
+  queried parent last, `geometry::windows_from_point`); before, win32u dropped every mouse message
+  (`peek_message dropping msg 201`). The vendored Wayland driver now asks uiserver for server-side decoration
+  (`zxdg_toplevel_decoration_v1`, `pGetWindowStyleMasks`, configure inset) for captioned windows, so the title bar and
+  min/max/close are uiserver's; it also acks and commits a processed configure on its own (a window that paints once
+  never got its frame otherwise). Contracts: `docs/ai/abi/winui.md`, `docs/ai/abi/winsrvd.md`,
+  `vendor/wine/RUSTOS-PATCHES.md` entry 16.
+- **Verified:** `cargo test -p winsrvd` (56), `cargo xtask formal-contracts check`, KVM 4 vCPU:
+  `win-input-probe` PASS (SendInput click), KakaoTalk and `win-ui-test` show the uiserver title bar.
+- **Not verified:** a real pointer click through uiserver -> wl_pointer -> a decorated Wine window; resize and
+  maximize with the configure inset; `formal/verify-all.sh --profile pr`; the KakaoTalk dialog progress bar
+  was missing once in a decorated screenshot (timing vs surface-size not isolated).
+- **Known limit:** uiserver's caption font is an ASCII-only atlas, so Hangul titles show `?`. Fix needs runtime
+  glyph rasterization plus a CJK font asset (Noto Sans CJK is only in the Wine image).
+- `apps/windows/win-input-probe` stays as the mouse regression guard.
+
+## exe/elf unification: personality state published by loaderd, no Ring0 identity literals (2026-12-09)
+
+- **Done:** `loaderd` embeds the platform profile (`services/loaderd/build.rs` via `libs/platform-profile`) and
+  publishes it (`windows_platform.rs`, `pe_loader.rs`) before the first PE image is mapped; the `.exe` gate,
+  `services/runtimed/src/platform.rs`, the staged `platform.conf` and xtask's `write_platform_profile` are removed.
+  `WindowsPlatform` is v2 (176 bytes: + user, computer, `drive_c`); `[identity]`/`[windows]` sections in `ui.conf`.
+  `rustos_user_abi::platform::layout` holds the only Windows path/env tables; `registry.rs` (`apply_identity`),
+  `nt_dispatch.rs` DOS-path translation and the `C:` tree, and loaderd's default PE environment use them, so the
+  `/tmp/win-c`, `rustos`, `RUSTOS` and `C:\users\rustos` literals are gone from Ring0 and loaderd.
+- **Design choice vs the earlier proposal:** the Windows default environment is derived from the shared `layout`
+  tables instead of a new `windows` scope in `runtime-env.tsv` (the registry needs the same values, so one Rust
+  table serves both; a tsv scope would have been a second source).
+- **Not done:** `C:` is a profile path (default `/tmp/win-c`, RAM-backed TmpFs, parent must exist), not a
+  vfsd-registered mount; the two font alias tables in `registry.rs`; `ui.conf` edits need a loaderd rebuild (the
+  runtime `/assets/ui` override only affects uiserver).
+- **Behaviour change to know:** a PE now fails at launch (`pe step failed ... publish-platform`) if the kernel
+  refuses the record; before publication `C:` maps to a non-existent host path (not found).
+
+## Wine/RustOS platform profile: one source for locale, time zone, DPI (2026-12-09)
+
+Plan and contract: `docs/ai/wine-platform-profile-plan.md`, `docs/ai/abi/winui.md` "Platform profile". Korean is the
+shipped default (LCID 0412, ACP/OEMCP 949, KST, 200% -> DPI 192).
+
+- **Done:** `libs/platform-profile` (typed parser/renderer shared by uiserver, runtimed, xtask; `output_scale`,
+  `system_dpi = 96 x output_scale`); xtask stages canonical `platform.conf`; runtimed publishes it with
+  `SYS_RUSTOS_WIN32_PLATFORM_PUBLISH` (0x5255_0078) before the first `.exe` launch only (publishing from the generic
+  exec-env path made the uiserver bootstrap fail once with EAGAIN while the boot volume was not ready); kernel-compat
+  renders it into the registry (`Nls`, `TimeZoneInformation`, `Time Zones\<zone>`, `LogPixels`), NLS init, TEB,
+  `NtQueryDefaultLocale`, `SystemTimeOfDayInformation` bias and `SystemCurrentTime/DynamicTimeZoneInformation`.
+  No default in Ring0: an unpublished profile fails NLS init with `STATUS_NOT_FOUND`.
+- **Bugs found on the way (fixed):** `NtQuerySystemInformation` returned a hard-coded "UTC" zone with bias 0, so
+  `GetTimeZoneInformation` failed (`TIME_ZONE_ID_INVALID`: key "UTC" absent) and `GetLocalTime` was UTC;
+  loaderd wrote `0x0409` into the TEB `CurrentLocale` (now 0, resolved lazily from the user LCID).
+- **Verified:** `ntprobe: PASS (0x3c checks)` (4-vCPU KVM; new `platform.*` checks: ACP, OEMCP, LCIDs, TZ bias,
+  local-time offset, system DPI after `SetProcessDPIAware`); `kakaotalk.desktop` 4-vCPU run boots and renders the
+  update dialog with a 2880x1800 output; `cargo xtask check`, `formal-contracts check`, native syscall numbers;
+  unit tests for platform-profile, rustos-user-abi, runtimed, xtask, kernel-compat (incl.
+  `registry_renders_the_shipped_platform_profile`), loaderd, uiserver.
+- **Not verified:** the KakaoTalk main window / `x2.0` skin (the run stops at the update dialog; its text is tiny
+  because TrueType rendering is unavailable, see below); `formal/verify-all.sh --profile pr`; Windows processes
+  started outside runtimed while unpublished (they fail NLS init by design); no Loom proof (the publish slot is a
+  `spin::Once`).
+- **KakaoTalk "tall, blurry" window (fixed, 4-vCPU KVM trace, not yet seen on screen):** with DPI 192, KakaoTalk
+  (manifest `dpiAware=true`) ran unaware because Wine ignores manifest awareness, so it built its x1 skin
+  (main window 392x642) and Wine scaled it up; `winsrvd` also wrote constant `dpi_context=0`, `dpi=96:96` into every
+  window, so the updater dialog became a 1616x516 window around an 808x258 picture. Now the manifest is applied
+  (`0xc011` system-aware), the main window is 784x1284 (= 2 x 392x642, the x2.0 skin) and the updater is 808x258 with
+  no white area. The main login window did not appear within the 170 s hold, so its pixels are unchecked.
+- **Stale driver file (deleted):** the active display driver is Wine's own `vendor/wine/dlls/win32u/wayland/*` over
+  `wayland_pe_client.c` (`rustos_wayland_init_driver`). The untracked, unbuilt `rustosdrv.c` was removed at the user's
+  request; older entries below that describe it ("verified `rustosdrv: connected output`") are history.
+  `win32u/rustos/key_repeat.h` and `key_repeat_test.c` were only used by it and are now unreferenced.
+- **Remaining:** P4 (user/profile paths and font alias tables from the profile), P5 (change notifications), `LANG`/TZ
+  for Linux apps from the same profile, FreeType under `RUSTOS_WIN32U_PE` (text is bitmap-font tiny at 192 DPI).
+
+## F5 restage: boot disk writer (2026-12-09)
+
+`cargo xtask kvm-run --build` spent ~155 s of a ~165 s restage in `write_boot_disk_image`; every other stage
+phase together is ~5 s, and a no-change build is 0.2 s (stamp). Cause (perf + `stage:` phase timings, which are
+now always printed): the whole 1 GiB / 10.7k-file tree was pushed through `fatfs` file by file in the
+unoptimised debug xtask (per-path directory walks, every payload byte through `CachedDiskIo`), then read back
+through `fatfs` again to verify.
+
+- **Now:** `tools/xtask/src/stage/fat_image.rs`. `fatfs::format_volume` still writes the boot sector; the module
+  reads the geometry back (FAT16 or FAT32; FAT12 refused), plans the tree (short names as `fatfs` derives them,
+  LFN slots, case-fold collisions are an error instead of a silent merge), writes directories, both FATs and
+  FSInfo once, and `copy_file_range`s each file into its contiguous run. `verify` mounts the image with `fatfs`,
+  walks it, and compares every file's size and extents with its source (exact file set, no extras).
+  Boot disk step 151 s -> ~1.9 s; restage 155 s -> ~6 s.
+- **Verified:** `cargo test -p xtask` stage and `fat_image` tests (FAT16 edge sizes/collisions, FAT32 with a root
+  chain and FSInfo, root overflow, out of clusters, corrupted payload, stray file); `fsck.fat -n` on the real
+  image (10977 files, clean; its only note is the boot-sector label with no root label entry); 1-vCPU
+  `kvm-smoke` and a 4-vCPU `--launch-desktop nt-probe.desktop` boot (`ntprobe: PASS`; private contract writes
+  into the new image through `fatfs` work).
+- **Not changed, ~1.3 s per launch:** `kvm-run` still copies `build/rustos-boot.img` to `build/kvm/dvm-block-disk.img`
+  (ext4 has no reflink). Linking instead needs the stage to replace the image by rename rather than truncating it in place.
+- **Remaining restage cost:** `ld-cache+aliases` 2.2 s, `prebuilt-runtime` 0.7 s, `manifests` 0.5 s. The image
+  layout differs from the old `fatfs` order (children by name, files contiguous in path order), not in content.
+
+## Loom/Shuttle coverage sweep (2026-12-09)
+
+Request: put Loom and Shuttle on every lock-free path that had none, and fix
+the bugs they find. Contract and coverage table: `ring-proofs.md`
+("Windows startup follow-up").
+
+- **Bugs found by both backends and fixed:** `runqueue/wait/protocol.rs` advanced the wait epoch on a refused
+  arm (`try_publish_arm`) and a refused wake (`wake`), invalidating the live wait's retry token; both now advance only on
+  success. `dissolve_paired_to_blocked` advanced the epoch when restoring the same wait; `restore_paired_wait`
+  now keeps the serial unless `(kind, id)` changes. APC slot: a stalled reclaimer could remove a different target's
+  later APC through the shared `READY` value (exact tickets now). KUSER frame and bias were elected independently
+  (one installer owns both). These are scheduler defects, not shown to cause the recorded 5 s stalls.
+- **New source-bound witnesses:** `win32_apc`, `kuser_publication`, `process_identity_word`, plus extensions to
+  `allocator_upper` and `wake_retry_queue_audit` (registry in `formal/ring-proofs.d/*.tsv`; `run-source-conformance.sh
+  --static-only` added).
+- **Verified:** `check-ring-proofs.py` + `cargo test` in `formal/ring-proof-kernel` (544 + 1 passed, 181 s);
+  `run-source-conformance.sh --static-only`; native `kernel/ps` (1324) and `kernel/compat` (659) tests; `cargo xtask check`.
+- **Not run:** `formal/verify-all.sh --profile pr` (push gate), mutation lane for the new witnesses, KVM boot with
+  the epoch change. Not covered by a proof: Win32 waiter-to-scheduler notification, winsrvd/Wine shared memory,
+  HAL exception hook/IDT installation.
+
+## NT surface completion: user APCs, tokens, information classes (2026-12-08)
+
+Owner contract: `abi/win32-nt.md`. Everything below is unit-tested; the guest
+behavior is covered by `apps/windows/nt-probe` (`ntprobe: PASS (0x3c checks)` in
+4-vCPU KVM, `--launch-desktop nt-probe.desktop`) and `kakaotalk.desktop` (45 s
+hold, no `WIN_UNKNOWN_SYS`, no `WIN_APC_DROP`).
+
+- **Added:** alertable waits and user APCs (`NtQueueApcThread[Ex[2]]`,
+  `NtTestAlert`, alertable `NtDelayExecution`/waits, nested `KiUserApcDispatcher`
+  frames); `token.rs` (tokens, `NtAdjustPrivilegesToken`, `NtDuplicateToken`, pseudo handles -4/-5/-6,
+  `STATUS_BUFFER_TOO_SMALL` size probes); `NtCancelIoFile[Ex]`; FSCTLs; file classes 7/8/16/17/18, volume 1/7,
+  accurate access/change times; process classes 3/12/21/22/27/29/33/43 and thread classes 2/3/13/14/16/17/20/22/24;
+  `NtQuery/SetTimerResolution`.
+- **Bugs found and fixed on the way:**
+  - `NtQueryInformationToken` returned `STATUS_INFO_LENGTH_MISMATCH` for a short buffer, so the two-call
+    `GetTokenInformation` pattern failed (`ERROR_BAD_LENGTH` instead of `ERROR_INSUFFICIENT_BUFFER`); it also
+    ignored the token handle and `TokenLinkedToken` wrote 4 bytes for a handle. `NtOpenThreadToken` returned the process token.
+  - `nt_wait_for_alert_by_thread_id` re-checked the alert flag before registering its waiter, so an alert raised in
+    between was lost; it now re-checks after registering.
+  - Windows context selectors: `NtContinue` returns with `iretq`, and the GDT selectors are 0x23/0x1b, not 0x33/0x2b.
+    The first APC frame used 0x33/0x2b and faulted (`#GP` -> `STATUS_ACCESS_VIOLATION` at the `iretq`). The APC frames,
+    `nt_raise_exception` machine frame and the new-thread `CONTEXT` now use the live selectors.
+  - `GetFileInformationByHandle` (needs `FileAllInformation`) and volume class 1 were `STATUS_INVALID_INFO_CLASS`.
+- **Remaining / not verified:** `NtSetInformationToken`, `NtNotifyChange*`, job objects, process/thread times, thread
+  name storage (`SetThreadDescription` is accepted but not stored), `FileNameInformation`, special user APCs, windowed
+  KakaoTalk visibility, `formal/verify-all.sh --profile pr`, Loom/Shuttle proofs for the APC pool and the
+  alertable-wait registration (`apc.rs` is a CAS pool; a model of `has_pending` vs `queue_user_apc` wake would be the proof).
+  `NtQuerySystemInformationEx(181)` with a process handle that is not resolvable stays `STATUS_INVALID_HANDLE`.
+- **Perf items still deferred** are those listed under the bottleneck batch below.
+
+## Kernel bottleneck batch from the Wine researcher report (2026-12-08)
+
+Each report claim was checked against the tree before acting on it.
+
+- **Done (unit-tested; KVM result below):**
+  - Item 1, `syscalld` round trips: `rustos_user_abi::syscall::win32_offload_policy` classifies every Win32 offload op as `Validated`, `Unconditional` or `Unknown`. `syscalld` dispatches on it and the kernel's `admit_syscalld` skips the Ring0 -> Ring3 -> Ring0 call for `Unconditional` ops, which `syscalld` admitted without reading the request (identity fields come from the kernel snapshot, so the call decided nothing). A `Validated` op without a validator is refused. The 14 validated ops (file read/write/close, console mode, VM alloc/free/protect/query, system information, affinity, processor number) still ask `syscalld`.
+  - Item 4, VMA bookkeeping: `Win32ProcessObjects::vmas` is now `Win32VmaMap` (`kernel/ps/src/user/win32_vma.rs`), a non-overlapping, coalescing run map. The old unsorted `Vec` could hold overlapping entries after a commit inside a reservation, ignored partial decommit/protect, and was scanned linearly. Commit across adjacent runs of one allocation now works; `VirtualQuery` region extents follow the runs.
+  - Item 2, waiter table: `WaiterTable` keeps an occupancy bitmap, so wake, register and removal visit live waiters only. The old `[Option<SyncWaiter>; 256]` scan copied each ~1.6 KB `Copy` slot through `is_some_and`.
+  - Item 5, transport (partial): `rustos_server_call` sends header plus data as one `sendmsg` (requests above 256 KiB keep per-chunk sends) and receives the reply header together with the start of its payload. Typical call: 2 syscalls instead of 3-4.
+  - Item 7, QPC: the invariant-TSC origin and scale are published at `KUSER_SHARED_DATA+0xf00..0xf18`; `RtlQueryPerformanceCounter` reads them with `rdtsc` and no syscall. `NtQueryPerformanceCounter` uses the same fixed-point formula, so the two paths agree. Only published while the invariant TSC is the clocksource, otherwise the syscall remains.
+- **Refuted or not worth it, with evidence:**
+  - Item 3, "skip the 32 `movdqu` at syscall entry": the save is the user FP context custody for a task that blocks or is preempted inside the syscall (`SavedContext` is built from that frame); skipping it would corrupt user XMM state. Not changed.
+  - Item 3, `wrfsbase`: `FsBase::write` is one of three `wrmsr` per switch; the other two (`GS_BASE`, `KERNEL_GS_BASE`) cannot use `wrgsbase` without an NMI-unsafe `swapgs` window. Gain is one MSR write (~2% of the 5k-cycle IPC budget), needs `CR4.FSGSBASE` on every AP. Not done without a measurement.
+  - Item 7, `exception.c` `WINDBG_*` dumps: already removed earlier this session.
+- **Deferred (large, needs measurement or a cross-service ABI):**
+  - Item 4: demand-zero/2 MiB commit (needs a Win32 fault hook), shared PE/NLS pages with CoW, `PAGE_GUARD` and `PAGE_WRITECOMBINE` (`protect_to_page_flags` still masks `& 0xff`, so a guard page is silently an ordinary page).
+  - Item 5: shared-memory SPSC ring for `winsrvd`, epoll instead of rebuilt `pollfd` vectors.
+  - Item 6: `vfsd` composite ops (`open_with_stat`, `getdents_with_stat`) and a read-snapshot registry.
+  - Item 2: per-object wait queues and a Ring0 address futex shared with Linux. The remaining global tables (`WIN32_THREAD_ALERTS`, `WIN32_IOCP_QUEUES`, `WIN32_NAMED_SYNC`) still scan linearly.
+
+## KakaoTalk compat continuation: SEH, timers, static-review fixes (2026-12-08)
+
+- **Verified (`kakaotalk.desktop`, 4 vCPU KVM, before the last batch of info-class edits):** KakaoTalk passes Themida, SEH/VEH delivery, C++ exceptions, window and dialog creation, wayland driver init and runs its message loop with no err/exception output except one legitimate `GetDlgItem` miss. Whether a window is actually *visible* is **not** confirmed (uiserver only logged a 0x0 "Wayland App" surface).
+- **Implemented this session:**
+  - Exception delivery: `user_exceptions.rs` latches CR2 and passes the xmm image; `build_windows_exception_payload` fills MxCsr/xmm; `#GP` reclassified (privileged instruction -> `STATUS_PRIVILEGED_INSTRUCTION`); user write targets are pre-faulted before `copy_to_user`. `NtContinue`/`NtContinueEx` are an `iretq` asm path in `vendor/wine/dlls/ntdll/signal_x86_64.c` (restores rcx/r11, which the kernel `SyscallFrame` cannot).
+  - `loader.c` callback stack: depth 56, abandoned frames popped on unwind (fixed `WM_NCCREATE` failing for nested windows).
+  - `winsrvd`: `get_window_list` follows Wine sibling/children semantics (fixed MFC `GetDlgItem`/`CNotSupportedException`); `get_window_info` size-0 query; `update_rawinput_devices`/`get_rawinput_buffer`; non-success replies are logged (first 4 per request/status).
+  - NT sync: waitable timers (`sync/timers.rs`, `Win32SyncBody::Timer`, wait loop sleeps to the earliest due timer); IOCP requeues an entry when the user write fails; `NtSignalAndWaitForSingleObject`; `NtCreateKeyedEvent` (same process-private keyed event as `NtOpenKeyedEvent`).
+  - Info classes: process 18/20/24, file 6/35/59; `NtSetInformationFile` now applies `FileBasicInformation` access/write times through `vfs_set_fd_times`, handles `FileDispositionInformationEx`, accepts mode/completion-notification classes and returns `STATUS_INVALID_INFO_CLASS` otherwise (was fake success). `NtSetInformationProcess/Thread` accept only validated advisory classes, really clear TLS cells for `ThreadZeroTlsCell`, return `STATUS_NOT_SUPPORTED` for another thread's affinity.
+  - Removed instrumentation: `exception.c` WINDBG dumps (file reverted to upstream), `WINDBG_MSGBOX`, RNG success logs, first-`wine_server_call` log, `WIN_SEC_TRACE`, `winsrvd` `TRACE_ALL`.
+- **Still unimplemented (callers get an explicit error, not fake success):**
+  - Syscalls outside `WineNtApi` return `SYSCALL_ERR_INVALID` (logged as `WIN_UNKNOWN_SYS`): `NtSetInformationToken`, `NtNotifyChange*`, job objects. (User APCs, `NtCancelIoFile*`, `NtAdjustPrivilegesToken`, `NtDuplicateToken` and the timer-resolution calls were added later the same day; see the next section.)
+  - Not implemented: process CPU times (`ProcessTimes`; only per-thread CPU time exists) and thread times, further `NtQuerySystemInformation` classes, non-AFD `NtDeviceIoControlFile`, Get/SetContext of other threads. winsrvd `get_process_idle_event` (needs Ring0 handle minting; `WaitForInputIdle` fails), non-basic `send_message` kinds, d3dkmt_* and process-enumeration requests.
+  - Unix-side calls with no RustOS fallback: secur32 Schannel/GNUTLS, msv1_0 NTLM, crypt32 root store, dnsapi, netapi32, winspool, dwrite. TrueType text (`init_freetype_lib`). `KUSER_SHARED_DATA` at `0x7ffe0000` is outside the user PML4 slot.
+  - Keep as failure-only diagnostics: `WINDBG_*` ERR lines in `user32/win.c`, `win32u/window.c`, gdiplus, windowscodecs, `advapi32/crypt.c`; `GetDlgItem` miss log in `user32/dialog.c`.
+- **Not run:** `formal/verify-all.sh --profile pr`, Loom/Shuttle proof for `winsrv_wake` and the timer wait path.
+
+## winsrvd bring-up, win32u Wayland driver, and KakaoTalk bring-up (2026-12-08)
+
+- **Done & verified (`win-ui-test.desktop` KVM):**
+  - `services/winsrvd`: completed clipboard (`clipboard.rs`), hooks (`hook.rs`), paint/regions (`req_paint.rs`), input/focus/capture/foreground (`req_input.rs`), and 100 generated request handlers (`gen_winsrv_protocol.py --check`, 55 unit tests passing). Removed superseded `compat/windows/services/winsys/winui/*`.
+  - `vendor/wine/dlls/win32u/rustosdrv.c`: built-in PE Wayland display driver (`wl_output`, `xdg_toplevel`/`xdg_popup`/`zxdg_toplevel_decoration_v1`, `wl_shm`, `wl_pointer`/`wl_keyboard` + `key_repeat.h`, `zwp_text_input_v3`). Verified in KVM (`win-ui-test.desktop` logs `rustosdrv: connected output 2880x1800 scale 2`, `rustosdrv: first buffer committed 512x250`, zero display/window errors).
+  - Kernel & Wine PE fixes verified:
+    - `kernel/compat/src/user/syscall/windows/process_thread.rs`: `nt_create_thread_ex` buffer sized to `teb_size` (4 pages); `write_child_teb` populates `ActivationContextStackPointer`/`FrameListCache` and `StaticUnicodeString` (unblocking `RtlCreateUserThread` under active manifests).
+    - `kernel/compat/src/user/syscall/windows/registry.rs` & `nt_dispatch.rs`: `normalize_registry_path` collapses consecutive `\\` and `nt_open_or_create_key` dereferences `SymbolicLinkValue` (fixes `lock_display_devices`).
+    - `kernel/compat/src/user/syscall/windows/*.rs`: masked 32-bit/`BOOLEAN` `read_stack_arg` reads; `services/winsrvd` stamps caller `pid`/`tid` in `alloc_user_handle`.
+    - `vendor/wine/dlls/win32u/sysparams.c`: `get_text_metr_size` zero-initializes `TEXTMETRICW` with `tmHeight = -1` fallback when `NtGdiGetTextMetricsW` fails without FreeType (fixing `SM_CXMIN`/`SM_CYMIN` stack garbage `6750318`).
+    - `vendor/wine/libs/winecrt0/unix_lib.c`, `dlls/crypt32/`, `dlls/opengl32/`, `tools/xtask/src/build/mod.rs`: `get_dispatcher()` falls back to `unix_call_fallback` when `ntdll`'s `__wine_unix_call_dispatcher` is NULL (fixing `winspool.drv` `rip=0` jump); `crypt32`/`opengl32` skip abort on missing unixlib under `__RUSTOS__`; `xtask` tracks `libs/winecrt0` & `unixlib.h`.
+    - `formal/contracts.toml` & `docs/ai/formal-contracts.generated.md`: mapped `services/winsrvd/src/{main,handlers}.rs` (`cargo xtask dev-plan`, `cargo xtask formal-contracts check` passing).
+- **Verified boundary (`kakaotalk.desktop` KVM):**
+  - All Wine/native import DLLs (`CRYPT32.dll`, `opengl32.dll`, `WINSPOOL.DRV`, `Vox.dll`, `Vox3.dll`, etc.) load and initialize; `KakaoTalk.exe` reaches `add_user_atom` (x10) and `get_class_windows` (x7) before hitting an unhandled user `#PF` at `.themida` (`cr2=0x0`, `signal(11)`).
+- **Remaining KakaoTalk / WinUI blockers (not implemented in this batch):**
+  1. Hardware exception -> `ntdll!KiUserExceptionDispatcher` SEH/VEH delivery (`#PF`/`#UD`/`#BP`/`#GP`): `kernel/executive/src/hal_hooks.rs` / `kernel/hal/src/arch/idt/handlers.rs` immediately retire unhandled Windows user faults (`cr2=0x0` in `.themida` terminates with `SIGSEGV` instead of running SEH/VEH); interrupt-gate delivery also needs full GPR capture + lock-free runtime metadata without taking `ProcessStateLock` under `IF=0`.
+  2. `0x7ffe0000` (`KUSER_SHARED_DATA`) sits below `USER_SPACE_BASE = 1<<39` (third-party code bypassing `PEB.SharedData` will fault without MM address-space changes).
+  3. TrueType fonts under `RUSTOS_WIN32U_PE` (`init_freetype_lib` returns `NULL`, no text rendering yet); interactive `win-ui-test` IME/input acceptance & Loom proof for `winsrv_wake` & full `formal/verify-all.sh --profile pr` seal remain unrun.
+
 ## Chrome link click did nothing (Job page-table budget)
 
 - Symptom: clicking a Google result link in Chrome did nothing. The debugcon
@@ -90,6 +382,39 @@ Historical entries prior to 2026-11-25 live in `git log` (e.g.
   read-only NT section `\KernelObjects\__wine_session` (seqlock objects), so
   `winsrvd` must publish that section; `nt_open_section` currently ignores
   requested access and returns read-write, which must be fixed for it.
+- `winsrvd` implementation (2026-12-07, in progress; nothing committed):
+  - Design changed from "service id + endpoint ownership" to connection-derived
+    authority (`abi/winsrvd.md` sections 3, 5, 8): no `IPC_SERVICE_*` id, no rootd
+    rows. Done and unit-tested: `SYS_RUSTOS_WINSRV_SIGNAL (0x5255_0076)` and
+    `WIN32_UI_PUBLISH_EVENT` (kernel token table
+    `kernel/compat/src/user/syscall/windows/sync/winsrv_wake.rs`, `modify_event_object`
+    refactor of `nt_modify_event`, `local_unix::connected_peer_pid`); the
+    `services/winsrvd` skeleton (`startup = desktop`, poll loop, framing, hello,
+    every request answered `STATUS_NOT_IMPLEMENTED` and logged once per name
+    as `winsrvd: unimplemented request <name> pid= tid=`);
+    `tools/agent/gen_winsrv_protocol.py` (offsets from the mingw C layout into
+    `services/winsrvd/src/wire/generated.rs`, 308 requests, protocol 979); PE
+    `ntdll` `wine_server_call` client in `vendor/wine/dlls/ntdll/loader.c`
+    (per-thread connection in the TEB's `GdiTebBatch`, closed in
+    `RtlExitUserThread`); `RUSTOS-PATCHES.md` item 13.
+  - NOT done: every request handler (state: desktops, windows, classes, queues);
+    the private `bind-wake` request and the client `get_msg_queue_handle` shim;
+    session shared memory `\KernelObjects\__wine_session` (needs a shared
+    read-only memfd view in Windows `NtMapViewOfSection`, which copies today, and
+    `nt_open_section` read-only); Loom/Shuttle proof of the token table;
+    `formal/verify-all.sh --profile pr`; the `cargo xtask check` wiring of
+    `gen_winsrv_protocol.py --check`; the display driver.
+  - **Boot evidence (4 vCPU KVM, 2026-12-07):** `winsrvd` listens; neither
+    KakaoTalk nor `win-ui-test` ever connects, and `ntdll`'s new first-call log
+    never prints. Cause: the image's `win32u.dll` is syscall stubs only
+    (`NtUserGetMessage` = `syscall` eax `0x141b`); Wine runs the real window code
+    in `win32u.so`, which RustOS does not build. `win-ui-test` ends with
+    `message loop failed`. Next decision (user): build `win32u`'s `SOURCES`
+    in-process as PE (needs: replacing the syscall stubs, a direct
+    `KeUserModeCallback`, no `win32u.so` driver loading, FreeType or no TrueType
+    text, a display user driver) versus any alternative. Until then the handlers
+    are not worth writing. The `ntdll` debug lines (`rustos_server_log`) are
+    temporary.
 - Windows app candidates (2026-12-07; web evidence is community/bug-tracker level,
   nothing here was run on RustOS). Order is by prerequisites, not popularity:
   - Test apps: KakaoTalk (in progress; its video playback path is unknown, the
@@ -281,7 +606,7 @@ Historical entries prior to 2026-11-25 live in `git log` (e.g.
 - Not verified: PR seal (blocked), KVM smoke, Kani lane, nightly mutation audit.
 - Blocker (pre-existing at HEAD, kernel_vfs/mod.rs untouched): the
   `formal/check-kernel-policy-boundary.sh` `/dev` guard fails because
-  `kernel/compat/.../kernel_vfs/mod.rs` (lines ~766, 788, 1803, 1838) classifies
+  `kernel/compat/src/user/syscall/linux/kernel_vfs/mod.rs` (lines ~766, 788, 1803, 1838) classifies
   `/dev/*` by path. Fix is a VFS policy move to vfsd and needs namespace and
   bootstrap verification; do not bypass the guard.
 - Unproven race candidate (source-level only, from the phys-refill note): a
@@ -310,7 +635,7 @@ Historical entries prior to 2026-11-25 live in `git log` (e.g.
   preceded it; pid 317's later `#PF` (`pager-user-fault-vma-rejected`) came 2 ms after
   and looks like teardown fallout. Added a bounded diagnostic
   `linux-read2-nonpositive` (arg0 = fd<<32 | result, arg1 = pid<<32 | tid) in
-  `kernel/compat/.../error_ops.rs::note_short_read_failure`; remove it once the
+  `kernel/compat/src/user/syscall/linux/error_ops.rs::note_short_read_failure`; remove it once the
   cause is fixed. Rerun Chrome and read that milestone before changing any fix.
 - Second Chrome repro (00:25): same pid 160 tid 160 `!EX:03`, but at image vaddr
   `0xc4e9817` (base `0x8dba400000`): `clock_gettime(CLOCK_MONOTONIC)` returned nonzero
@@ -3331,3 +3656,21 @@ and push. Base: `1d489bbd848044ef30f188202c6f2dbe8245b32a` (`master`).
 - **Note on final code tweak:** `tkill`/`tgkill` 32-bit `pid`/`tid` truncation and
   `futex_impl` short-circuit reordering were applied after the 15/15 KVM matrix
   and verified by host tests, build, and the final PR formal seal.
+
+## KakaoTalk "click shows nothing" investigation (2026-12-08)
+
+- **Window path works, but slowly.** With Wine `WINEDEBUG=+waylanddrv,+win,+winsrvd` (temporary env entry in `services/loaderd/src/pe_runtime.rs`, removed) a 4-vCPU `kakaotalk.desktop` run created the `KakaoTalk Update` dialog (`#32770`, 404x128) as an `xdg_toplevel` with shm buffers; `uiserver` reported `wayland_windows=2`. It appears about 27-30 s after launch. The main `EVA_Window_Dblclk` window is created without `WS_VISIBLE`, so only the updater dialog shows.
+- **Where the 30 s goes** (temporary open/read trace in `nt_dispatch.rs`, removed): ~9.7k `NtCreateFile` opens by the app (skin images under `/apps/kakaotalk/skin/default/image/{2.0,3.0}` and `layout`, same file up to 9x; ~820 opens of `/usr/share/fonts/...noto`, 66 of the two CJK `.ttc`) and ~85k `NtReadFile` calls (4 B and 4 KiB), in two bursts, plus a ~12-20 s stretch with continuous `storaged` reads and few opens. Kernel timestamps in this log are bursty, so per-phase times are approximate. The file-level attribution from those samples is below.
+- **16-vCPU `kvm-run` (user's run):** the main thread (pid 161) blocked from ~43 s on a vfsd reply (handle `0x100e1`) and hit the 30 s `ipc-service-reply-timeout`; `runtimed` hit a 5 s one at the same time. Cause not found; not reproduced at 4 vCPUs.
+- Benign: `get_class_windows 0xc0010578`, `create_class 0xc0010582`, `/pipe/svcctl` + `/pipe/lrpc/lsasspirpc` + `/PhysicalDrive-1` open failures, `err:secur32/dnsapi/vulkan/wgl` init noise. Second launch (pid 168) fails `NtLockFile 0xc0000055` (single-instance lock) as expected.
+- **Window visibility audit:** only the updater (`0x100BC`) received a Wayland toplevel role and a rendered buffer. Its progress control (`msctls_progress32`, `0x100BE`) and `Static` text (`0x100C0`) are shown as children, not separate surfaces. The two root `EVA_Window_Dblclk` windows (`0x1003C`, main `0x1004E`), timer (`_eva_Win32Timer_WinClass`, `0x100B4`), OLE/clipboard message windows, and default/Wine IME helpers were not shown. The worker thread also created a hidden zero-size `0x100B6` (class lost in the log) and its own `Default IME` (`0x100BA`). Child EVA panes, list controls, edit controls, scroll controls, and tooltips under the hidden main window did not become desktop windows. The verbose trace drops some records in bursts, so this does not establish a complete child-HWND census.
+- **Re-attribution:** joining the sampled `TDBG rw` records to opens by `(pid, fd)` places 577 consecutive 1-in-64 samples (~36.9k four-byte reads) on `/apps/kakaotalk/full_version.info`, before the main skin burst. A following 4 KiB stream includes the app's PE/DLL files. The traced data does not support attributing the long stretch to CJK fonts alone.
+- **Optimization:** `vfsd` can now supply proof-bound clean pages from read-only FAT and read ahead within 32 KiB aligned windows on small, nonzero-offset cursor reads. Explicit small `pread`, mutable/non-FAT files, and watched reads do not use the new read-ahead policy. The existing cache validates the live storage/service proof; a failed speculative read retries the exact demand. See `docs/ai/performance/file-read-path.md`.
+- **Performance:** paired 4-vCPU read-only DVM-shmem runs (uninstrumented signed images, 2 GiB, `--launch-desktop kakaotalk.desktop --hold-seconds 50`) logged 151,552 storaged reads in both controls versus 94,208 in both candidates before the second mapped window. That is about 38% less aggregate read work. Launch-to-window was 32.132/29.105 s before versus 30.046/30.073 s after, so a window latency gain is not established. Logs: `logs/kakao-read/{control,candidate}-{1,2}.debugcon`.
+- **Remaining startup work:** a third candidate boot (`phase-4`) measured 29.471 s to the window. Its last periodic `storaged` sample was at +25.586 s; the early high-rate reads subsided by +6.2 s, but the lower-rate reads continued alongside the skin/layout phase. `NtCreateFile` was also making a redundant `FSTAT` IPC after each remote open solely for the file type. The follow-up uses the type already bound by `OPENAT` and copies the resolved path only for directories. With both changes, two matching boots (`open-{1,2}`) reached the compositor marker at 28.881/28.889 s and both logged 94,208 storaged reads. The interval after the early burst still needs per-operation attribution.
+- **Validation:** `cargo xtask check`, signed `cargo xtask build`, and host unit tests for kernel-compat, rustos-user-abi, vfsd, and storage-fat passed for the read-ahead batch. The 4-vCPU controls and candidates passed KVM smoke; after the open change, workspace check, the signed build, kernel-compat's 658 tests, and `ntprobe: PASS (0x30 checks)` (including directory opens) passed again. The PR formal profile was not re-sealed. Some 4-vCPU boot logs on both sides have pre-launch reply-timeout diagnostics (for example control-2 pid 95 at 0.60 s and open-2 pid 71 at 0.39 s); these were not KakaoTalk's 30 s timeout. A 16-vCPU automatic launch reached the updater dialogue's child controls and passed the 50 s smoke hold without the earlier reply timeout, but the slow-present window-count marker was absent; actual visibility was not independently verified and the earlier timeout remains unexplained.
+- **Startup follow-up (in progress):** temporary main-thread syscall aggregation (`logs/kakao-read/nt-phase-1.milestone-wall`) at a 29.1 s 4-vCPU launch attributed 8.7 s to `NtCreateFile`, 5.1 s to `NtReadFile`, 4.6 s to `NtMapViewOfSection`, 1.7 s to `NtQueryVolumeInformationFile`, 1.4 s to `NtQueryAttributesFile`, 1.0 s to `NtClose`, and a separate 2.0 s wait. The baseline diagnostic saw the updater, but its smoke did not pass: concurrent DVM block/GPU output split the probe's required GPU ready record. With read-only FAT physical caching and decoded directory slots, local Win32 disk type queries, and existing bulk reads for Win32 sections, `io-phase-1` passed KVM and reached the updater in 22.933 s with 19,456 storaged reads. `NtMapViewOfSection` fell to 2.48 s and volume-device queries to ~5 ms, but `NtCreateFile` still took 7.9 s.
+- **Allocation follow-up:** `vfs-attr-1` (passed, 23.733 s with diagnostic logging) put the rising open latency in vfsd's metadata turn (median ~40 µs early, ~598 µs in the middle), not Win32 path preparation (~3 µs). The old shared service allocator linearly searched and reinserted into its address-ordered list on every allocation/free. Replaced that list with an in-band AVL index with a subtree maximum, exact neighbour coalescing, and no change to the futex/growth boundary. Temporary guest diagnostics removed. Synthetic fragmented churn fell from ~349–361 ms to ~4.0–4.6 ms; that test measures heap work, not application startup. Host runtime (75), storage-fat (59), vfsd (291) and kernel-compat (658) suites, workspace check, signed build, 11 impacted native contract witnesses and static source conformance passed. `run-source-conformance.sh` now honors `--static-only` instead of silently running the full witness set. Same-image guest NT regression probe passed `0x32` checks, including the new file type assertions. The PR formal profile was not re-sealed.
+- **Independent pixels:** `avl-pixels-4`, `avl-confirm-4` and `avl-pixels-16` showed the updater in about 10–11 s after automatic launch. `avl-click-gtk-16b` drove the desktop icon via the DVM tablet socket and showed the updater about 11–12 s after click, with no `ipc-service-reply-timeout` in that run. The host harness temporarily used the GTK backend to make the tablet available; the signed guest image was unchanged and the host override was removed. All four passed the 50 s hold. See `docs/ai/performance/file-read-path.md` for scanout intervals and `logs/kakao-read/` for the captures. The screen shows the updater, not the main/login window. `netd` logged `DVM network transport unavailable` when KakaoTalk tried to create a TCP socket; these offline runs do not establish whether a connected update/login reaches the main window.
+- **Unresolved tail:** `avl-1` reached the compositor's advisory marker at +10.341 s; `avl-2` took +20.236 s just to create updater controls. The latter passed smoke; its old wrapper exited 1 for a missing slow-present timing line, not a guest failure. Both slow bulk IPC calls spent 5 s in the queued send/handoff/wait path. Scheduler snapshots for the vfsd→storaged leg (`0x1000a`) report requests taken and response present while the exact caller waited for the reply, so track wake/dispatch separately from storage service time. The nested KakaoTalk→vfsd waits (`0x10004`) were still pending. No scheduler change was in this image. The speculative early clean-cache bind on read-only reopen was removed; it was not in these images.
+- **Static optimization pass (8 independent GPT-6.1 Terra xhigh reviews):** NT read/write now uses the admitted buffer/length snapshot, and NT open decodes the name once for both device and filesystem routing. vfsd metadata borrows the relative path and volume, avoiding creation of a parent cache key and extra references. Positioned kernel bulk reads stage straight from validated memfd chunks (user reads keep bounded bounce/copyout). The pass also keeps an unchanged paired wait epoch across queue-custody return, consumes queued handoff replies through the normal deadline/retirement path, checks proof-bound FAT range reads even on cache bypass, and scans ambiguous directory keys instead of returning another slot. Added focused regressions for retry identity, short bulk payloads, and FAT proof/alias behavior. Static inspection does not attribute either `avl-2` stall to the paired race. The ~2 s NT wait still lacks a correlated handle/timeout/presentation trace. No build, tests, or KVM run for this batch; next validation is a coherent signed build, focused host tests and the same 4/16-vCPU pixel workload. Keep inline VFS reply retention and compact STATX framing separate until there is post-AVL phase evidence and a wire/lifetime design.

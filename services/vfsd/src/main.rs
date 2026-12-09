@@ -85,6 +85,7 @@ use rustos_user_abi::syscall::{
     VFS_IPC_OP_FCHMOD, VFS_IPC_OP_FALLOCATE, VFS_IPC_OP_FILE_LOCK, VFS_IPC_OP_SHARED_BACKING,
     VFS_IPC_OP_CHOWN, VFS_IPC_OP_FCHOWN, VFS_IPC_OP_LINKAT,
     VFS_IPC_OP_INOTIFY_INIT, VFS_IPC_OP_INOTIFY_ADD_WATCH, VFS_IPC_OP_INOTIFY_RM_WATCH,
+    VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL,
     VFS_IPC_OP_BULK_READ, VFS_BULK_READ_MAX_BYTES,
     VFS_IPC_PATH_CAPACITY, VFS_IPC_PAYLOAD_CAPACITY, VFS_POLL_QUERY_EPOLL_CREATE,
     VFS_POLL_BATCH_MAX, VFS_POLL_KEYED_BATCH_MAX,
@@ -986,6 +987,7 @@ struct VfsState {
     cwd: BTreeMap<u64, String>,
     handles: BTreeMap<u64, RemoteHandle>,
     inotify: vfsd::inotify::InotifyRegistry,
+    win32_dir_watches: vfsd::inotify::Win32DirWatchRegistry,
     /// Advisory file locks (`VFS_IPC_OP_FILE_LOCK`). Not checkpointed: locks
     /// die with a vfsd restart exactly as the kernel would drop them with the
     /// descriptions, and clients re-take them after reopening.

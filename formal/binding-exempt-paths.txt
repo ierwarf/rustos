@@ -15,12 +15,27 @@
 # file is itself tracked and therefore inside the binding, so the list cannot be
 # extended without changing the hash it governs.
 #
-# `docs/benchmarks/README.md` is deliberately absent: `formal/CONFORMANCE.md`
-# cites it as phase-closure evidence, which makes it part of the provenance
-# story even though no checker parses it.
-docs/ai/session-handoff.md
-docs/ai/performance-hardening.md
-docs/ai/structural-ownership-design.md
-docs/ai/task-router.md
-docs/validation/ring3-8stage-status.md
-docs/validation/ring3-provider-custody-acceptance.md
+# `docs/benchmarks/README.md` is kept bound (`!docs/benchmarks/README.md`):
+# `formal/CONFORMANCE.md` cites it as phase-closure evidence, which makes it
+# part of the provenance story even though no checker parses it.
+#
+# Exempt pure documentation markdown outside the exact formal, evidence, and
+# contract-checked docs below. Rules evaluate in order (last match wins).
+# `check-binding-exemptions.py` rejects any rule that matches a non-`.md` file
+# or an exempted path read by formal verification or benchmark evidence.
+**/*.md
+!formal/**
+!AGENTS.md
+!docs/ai-map.md
+!docs/ai/README.md
+!docs/ai/token-policy.md
+!docs/ai/system-flows.md
+!docs/ai/formal-scope-policy.md
+!docs/ai/formal-contracts.generated.md
+!docs/benchmarks/README.md
+!docs/ai/performance/timeout-inventory.md
+!docs/ai/commands.md
+!docs/ai/contracts-abi.md
+!docs/ai/contracts-infra.md
+!docs/ai/physical-gpu-status.md
+!vendor/*/RUSTOS-PATCHES.md

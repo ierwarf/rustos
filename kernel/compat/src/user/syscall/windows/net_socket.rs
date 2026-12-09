@@ -237,9 +237,9 @@ pub(super) fn nt_device_io_control_file(frame: &SyscallFrame) -> u64 {
     let io_status_ptr = read_stack_arg(frame, 4).unwrap_or(0);
     let ioctl_code = read_stack_arg(frame, 5).unwrap_or(0) as u32;
     let in_buf = read_stack_arg(frame, 6).unwrap_or(0);
-    let in_len = read_stack_arg(frame, 7).unwrap_or(0) as usize;
+    let in_len = (read_stack_arg(frame, 7).unwrap_or(0) as u32) as usize;
     let out_buf = read_stack_arg(frame, 8).unwrap_or(0);
-    let out_len = read_stack_arg(frame, 9).unwrap_or(0) as usize;
+    let out_len = (read_stack_arg(frame, 9).unwrap_or(0) as u32) as usize;
 
     if is_nsi_handle(handle) {
         return handle_nsi_ioctl(ioctl_code, in_buf, in_len, out_buf, out_len, io_status_ptr);

@@ -12,8 +12,6 @@ use boot_protocol::{
     EARLY_SYSTEM_ENTRY_BYTES, EARLY_SYSTEM_HEADER_BYTES, EARLY_SYSTEM_MAX_ENTRIES,
     EARLY_SYSTEM_PAYLOAD_ALIGNMENT, EarlySystemEntry, EarlySystemHeader,
 };
-use fatfs::Seek as FatSeek;
-use fatfs::Write as FatWrite;
 use rustos_user_abi::application_request::ApplicationRequest;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
@@ -30,6 +28,7 @@ use crate::util::{
 };
 
 mod browser_runtime;
+mod fat_image;
 mod library_cache;
 mod runtime_libs;
 
@@ -333,6 +332,11 @@ fn compute_stage_fingerprint(config: &Config, manifests: &[PackageManifest]) -> 
         hash_str(&mut hasher, "env-v", &v);
     }
 
+    hash_small_file_or_meta(
+        &mut hasher,
+        "platform-profile-source",
+        &config.root_dir.join(platform_profile::SOURCE_PATH),
+    )?;
     hash_str(&mut hasher, "build-dir", &config.build_dir.to_string_lossy());
     hash_str(&mut hasher, "image-dir", &config.image_dir.to_string_lossy());
     hash_str(
@@ -510,6 +514,34 @@ fn write_stage_stamp(config: &Config, input_digest: String) -> Result<()> {
     Ok(())
 }
 
+/// Per-phase wall time of a full restage, always printed: a restage is the
+/// slow path, and its cost split must be visible without a special flag.
+struct StagePhases {
+    started: std::time::Instant,
+    previous: std::time::Instant,
+    steps: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl StagePhases {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self { started: now, previous: now, steps: Vec::new() }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.steps.push((name, now.duration_since(self.previous)));
+        self.previous = now;
+    }
+
+    fn report(&self) {
+        for (name, elapsed) in &self.steps {
+            eprintln!("stage: timing {name}={:.3}s", elapsed.as_secs_f64());
+        }
+        eprintln!("stage: timing total={:.3}s", self.started.elapsed().as_secs_f64());
+    }
+}
+
 pub(crate) fn stage(config: &Config) -> Result<()> {
     let manifests = load_manifests(&config.root_dir)?;
     let input_digest = compute_stage_fingerprint(config, &manifests)?;
@@ -517,21 +549,26 @@ pub(crate) fn stage(config: &Config) -> Result<()> {
         return Ok(());
     }
     let _ = fs::remove_file(stage_stamp_path(config));
+    let mut phases = StagePhases::new();
 
     remove_dir_if_exists(&config.image_dir)?;
     cleanup_stale_build_paths(config)?;
+    phases.mark("clean");
 
     stage_image_asset_overlay(&config.image_asset_overlay_dir, &config.image_dir)?;
     let runtime_baseline = runtime_libs::RuntimeBaseline::capture(&config.image_dir)?;
+    phases.mark("overlay+baseline");
     apply_configured_autostart_policy(config)?;
 
     for manifest in &manifests {
         stage_manifest(config, manifest)?;
     }
+    phases.mark("manifests");
     // The kernel bootstrap allowlist spawns rootd and its five boot services
     // without loaderd, so their stamps are proven here instead of at spawn.
     crate::native_abi::verify_staged_native_elfs(config, &manifests)?;
     let prebuilt_elfs = runtime_libs::stage_prebuilt_app_runtime_libraries(config, &manifests)?;
+    phases.mark("prebuilt-runtime");
     stage_boot_manager(config)?;
     stage_nucleus_signature(config)?;
 
@@ -549,17 +586,23 @@ pub(crate) fn stage(config: &Config) -> Result<()> {
     write_windows_dll_registry(config, &manifests)?;
     write_linux_runtime_access_registry(config)?;
     write_runtime_env_registry(config)?;
+    phases.mark("registries");
     for note in browser_runtime::stage_browser_runtime_files(config)? {
         eprintln!("stage: {note}");
     }
     generate_dynamic_linker_cache(&config.image_dir)?;
     materialize_image_file_aliases(&config.image_dir)?;
+    phases.mark("ld-cache+aliases");
     runtime_baseline.verify(&config.image_dir)?;
     let library_uses = runtime_libs::verify_relocations(&config.image_dir, &prebuilt_elfs)?;
     library_cache::stage_plan(&config.image_dir, &library_uses)?;
+    phases.mark("verify-relocations");
     write_early_system_image(config)?;
+    phases.mark("early-image");
     write_boot_disk_image(config)?;
+    phases.mark("boot-disk");
     write_stage_stamp(config, input_digest)?;
+    phases.report();
     Ok(())
 }
 
@@ -993,104 +1036,37 @@ fn write_boot_disk_image(config: &Config) -> Result<()> {
         .truncate(true)
         .open(&config.boot_disk_image)?;
     image.set_len(image_bytes)?;
-    let mut image = fatfs::StdIoWrapper::new(CachedDiskIo::new(
-        image.into_parts().0,
-        image_bytes,
-        true,
-    ));
-    fatfs::format_volume(
-        &mut image,
-        fatfs::FormatVolumeOptions::new()
-            .bytes_per_sector(512)
-            .bytes_per_cluster(32 * 1024)
-            .volume_label(*b"RUSTOS     ")
-            .volume_id(0x5255_5354),
-    )?;
-    image.seek(fatfs::SeekFrom::Start(0))?;
-    // Use NullTimeProvider so every FAT directory carries the zero FAT date
-    // (reported by storage-fat as mtime=0). This makes the boot image
+    let image = image.into_parts().0;
+    // `fatfs` only formats the volume; the tree is laid out by `fat_image`.
+    // NullTimeProvider-equivalent: every directory entry carries the zero FAT
+    // date (reported by storage-fat as mtime=0), which keeps the boot image
     // reproducible and lets fontconfig's FcCacheTimeValid accept the
     // pre-generated /usr/share/fontconfig-cache/*.cache-12 files.
-    let fs = fatfs::FileSystem::new(
-        image,
-        fatfs::FsOptions::new().time_provider(fatfs::NullTimeProvider::new()),
-    )?;
     {
-        let root = fs.root_dir();
-        let mut copy_buf = vec![0_u8; 256 * 1024];
-        for file in &files {
-            ensure_fat_parent_dirs(&root, &file.relative)?;
-            let mut dst = root.create_file(file.relative.as_str())?;
-            dst.truncate()?;
-            copy_host_file_to_fat_with_buf(&file.source, &mut dst, &mut copy_buf)?;
-            fatfs::Write::flush(&mut dst)?;
-        }
+        let mut formatted = fatfs::StdIoWrapper::new(CachedDiskIo::new(
+            image.try_clone()?,
+            image_bytes,
+            true,
+        ));
+        fatfs::format_volume(
+            &mut formatted,
+            fatfs::FormatVolumeOptions::new()
+                .bytes_per_sector(512)
+                .bytes_per_cluster(32 * 1024)
+                .volume_label(*b"RUSTOS     ")
+                .volume_id(0x5255_5354),
+        )?;
+        fatfs::Write::flush(&mut formatted)?;
     }
-    fs.unmount()?;
+    fat_image::populate(&image, &files)?;
+    image.sync_data()?;
+    drop(image);
     verify_boot_disk_image_contract(&config.boot_disk_image, &files)?;
     Ok(())
 }
 
-fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let n = reader.read(&mut buf[filled..])?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    Ok(filled)
-}
-
 fn verify_boot_disk_image_contract(boot_disk_image: &Path, files: &[ImageFile]) -> Result<()> {
-    let raw = fs::File::open(boot_disk_image)
-        .with_context(|| format!("failed to reopen boot disk {}", boot_disk_image.display()))?;
-    let image_len = raw.metadata()?.len();
-    let image = fatfs::StdIoWrapper::new(CachedDiskIo::new(raw.into_parts().0, image_len, false));
-    let fs = fatfs::FileSystem::new(image, fatfs::FsOptions::new())?;
-    let root = fs.root_dir();
-    let mut expected_buf = vec![0_u8; 256 * 1024];
-    let mut actual_buf = vec![0_u8; 256 * 1024];
-    for file in files {
-        let mut source = fs::File::open(&file.source)
-            .with_context(|| format!("failed to reread staged source {}", file.source.display()))?;
-        let mut staged = root
-            .open_file(file.relative.as_str())
-            .with_context(|| format!("missing staged boot-disk file {}", file.relative))?;
-        let mut total_expected = 0_u64;
-        loop {
-            let exp_n = read_exact_or_eof(&mut source, &mut expected_buf)?;
-            if exp_n == 0 {
-                let extra = fatfs::Read::read(&mut staged, &mut actual_buf[..1])?;
-                if extra != 0 {
-                    bail!("boot-disk payload mismatch for {}", file.relative);
-                }
-                break;
-            }
-            total_expected += exp_n as u64;
-            let mut act_done = 0;
-            while act_done < exp_n {
-                let n = fatfs::Read::read(&mut staged, &mut actual_buf[act_done..exp_n])?;
-                if n == 0 {
-                    bail!("boot-disk payload mismatch for {}", file.relative);
-                }
-                act_done += n;
-            }
-            if actual_buf[..exp_n] != expected_buf[..exp_n] {
-                bail!("boot-disk payload mismatch for {}", file.relative);
-            }
-        }
-        if total_expected != file.len {
-            bail!(
-                "staged source changed while writing boot disk: {}",
-                file.source.display()
-            );
-        }
-    }
-    drop(root);
-    fs.unmount()?;
-    Ok(())
+    fat_image::verify(boot_disk_image, files)
 }
 
 fn gpt_crc32(bytes: &[u8]) -> u32 {
@@ -1522,6 +1498,7 @@ fn boot_disk_image_len(payload_bytes: u64) -> u64 {
     requested.max(MIN_IMAGE_BYTES).div_ceil(MIB) * MIB
 }
 
+#[cfg(test)]
 fn ensure_fat_parent_dirs<D: fatfs::ReadWriteSeek, T: fatfs::TimeProvider>(
     root: &fatfs::Dir<'_, D, T, fatfs::LossyOemCpConverter>,
     path: &str,
@@ -1545,25 +1522,6 @@ where
             continue;
         }
         root.create_dir(current.as_str())?;
-    }
-    Ok(())
-}
-
-fn copy_host_file_to_fat_with_buf<D: fatfs::ReadWriteSeek, T: fatfs::TimeProvider>(
-    src: &Path,
-    dst: &mut fatfs::File<'_, D, T, fatfs::LossyOemCpConverter>,
-    buf: &mut [u8],
-) -> Result<()>
-where
-    D::Error: std::error::Error + Send + Sync + 'static,
-{
-    let mut src = fs::File::open(src)?;
-    loop {
-        let read = src.read(buf)?;
-        if read == 0 {
-            break;
-        }
-        dst.write_all(&buf[..read])?;
     }
     Ok(())
 }

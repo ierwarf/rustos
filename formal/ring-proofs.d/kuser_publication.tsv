@@ -1,0 +1,4 @@
+source	kuser_publication	kuser_publication	0	loom,shuttle	kernel/ps/src/user/windows_kuser/publication.rs	KUSER creator election and frame+bias publication
+rule	kuser_publication	pub(super)	pub(crate)
+proof	kuser-frame-bias-publication	loom+shuttle	kuser_publication	kuser_frame_and_wall_bias_are_from_one_creator	Two creators and one observer: a ready frame is paired with its creator's bias even when that bias is zero
+proof	kuser-clock-update-custody	loom+shuttle	kuser_publication	kuser_only_one_updater_owns_ready_frame	Competing callbacks cannot overlap mutable clock updates or write before the frame publishes

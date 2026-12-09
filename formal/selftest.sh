@@ -108,6 +108,7 @@ python3 formal/run-spec-mutations.py --check
 python3 formal/test-lane-cache.py
 python3 formal/test-implementation-mutation-runner.py
 python3 formal/test-classify-mutation-severity.py
+python3 formal/test-check-kani-output.py
 python3 formal/test-recovery-runner.py
 for registry in \
     formal/abi-divergences.tsv \

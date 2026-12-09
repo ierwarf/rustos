@@ -4033,11 +4033,8 @@ fn call_queued_and_wait_payload(
                     claim.commit();
                 }
                 let _ = charge_phase(IpcCallPhase::EnqueueWake, wake_mark);
-                if let Some(response) =
-                    reply_wait::take_endpoint_response_for_wait(reply, handle_capacity)?
-                {
-                    return Ok(response);
-                }
+                // The handoff can resume at the deadline. Use the same
+                // first poll and retirement rules as an ordinary queued wait.
                 return wait_for_service_reply_with_handles_and_deadline_payload(
                     reply,
                     handle_capacity,

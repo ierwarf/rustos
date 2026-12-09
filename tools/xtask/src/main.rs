@@ -13,6 +13,7 @@ mod soak;
 mod stage;
 mod storage_epoch;
 mod testinfra;
+mod abi_branch_audit;
 mod timeout_audit;
 mod util;
 mod verify;

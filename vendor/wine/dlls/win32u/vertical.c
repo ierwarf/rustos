@@ -2,9 +2,6 @@
 /* generated from https://www.unicode.org/Public/18.0.0/ucd/UCD.zip:VerticalOrientation.txt */
 /* DO NOT EDIT!! */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include "windef.h"
 

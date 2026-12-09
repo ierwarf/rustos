@@ -18,6 +18,7 @@ impl FrameWriter {
         slot: usize,
         task_id: Option<u64>,
         current: bool,
+        stopped_cohort: bool,
         intent: Option<crate::multitask::current_identity::exec_intent::Credential>,
         ticket: Option<&super::admission::Ticket>,
     ) -> Option<Self> {
@@ -28,6 +29,7 @@ impl FrameWriter {
             if intent.is_some() {
                 crate::multitask::scheduler::exec_transaction::refuse(reason)
             } else {
+                let _ = reason;
                 None
             }
         };
@@ -46,15 +48,17 @@ impl FrameWriter {
             if !owned {
                 return fail(Why::WriterIntent);
             }
-            #[cfg(not(test))]
-            if !crate::multitask::current_identity::execution::banks::image_custody(slot, cpu) {
-                return fail(Why::WriterBankCustody);
-            }
-            #[cfg(test)]
-            if crate::multitask::current_identity::execution::count(slot) != 0
-                && !crate::multitask::current_identity::execution::banks::image_custody(slot, cpu)
-            {
-                return None;
+            use crate::multitask::current_identity::execution as exec_banks;
+            let custody_ok = if stopped_cohort {
+                !current && exec_banks::banks::image_custody_stopped_cohort(slot)
+            } else if cfg!(test) {
+                // Unit fixtures run without CPU banks; only a held pin needs bank custody.
+                exec_banks::count(slot) == 0 || exec_banks::banks::image_custody(slot, cpu)
+            } else {
+                exec_banks::banks::image_custody(slot, cpu)
+            };
+            if !custody_ok {
+                return if cfg!(test) { None } else { fail(Why::WriterBankCustody) };
             }
             if super::super::outgoing_image::frozen(slot) {
                 return fail(Why::WriterFrozen);
@@ -161,7 +165,7 @@ pub(super) fn with_reserved_image<R>(
     f: impl FnOnce(&FrameWriter) -> R,
 ) -> R {
     irq_excluded(|| {
-        let writer = FrameWriter::acquire(slot, None, false, None, Some(ticket))
+        let writer = FrameWriter::acquire(slot, None, false, false, None, Some(ticket))
             .expect("reserved frame construction lacks exact ticket custody");
         f(&writer)
     })
@@ -174,7 +178,7 @@ pub(super) fn initialize_reserved_storage(
     f: impl FnOnce(&mut [u8]),
 ) {
     irq_excluded(|| {
-        let mut writer = FrameWriter::acquire(slot, None, false, None, Some(ticket))
+        let mut writer = FrameWriter::acquire(slot, None, false, false, None, Some(ticket))
             .expect("reserved stack initialization lacks exact ticket custody");
         writer.initialize(f);
     })
@@ -186,7 +190,7 @@ pub(in crate::multitask::scheduler) fn with_unpublished<R>(
     f: impl FnOnce(&FrameWriter) -> R,
 ) -> R {
     irq_excluded(|| {
-        let writer = FrameWriter::acquire(slot, None, false, None, None)
+        let writer = FrameWriter::acquire(slot, None, false, false, None, None)
             .expect("frame construction lacks exclusive unpublished custody");
         f(&writer)
     })
@@ -195,7 +199,7 @@ pub(in crate::multitask::scheduler) fn with_unpublished<R>(
 #[cfg(test)]
 pub(super) fn initialize_storage(slot: usize, f: impl FnOnce(&mut [u8])) {
     irq_excluded(|| {
-        let mut writer = FrameWriter::acquire(slot, None, false, None, None)
+        let mut writer = FrameWriter::acquire(slot, None, false, false, None, None)
             .expect("stack initialization lacks unpublished custody");
         writer.initialize(f);
     });
@@ -223,7 +227,7 @@ fn with_current_exec_on<R>(
         if cpu_leases::exclusive_image_bank_custody(slot, cpu) != Some(true) {
             return None;
         }
-        let writer = FrameWriter::acquire(slot, Some(task_id), true, None, None)?;
+        let writer = FrameWriter::acquire(slot, Some(task_id), true, false, None, None)?;
         frame_publication::invalidate_before_image_write(slot);
         Some(f(&writer))
     })
@@ -243,11 +247,38 @@ pub(in crate::multitask::scheduler) fn with_exec<R>(
         }
         let cpu = nucleus_core::util::lockdep::current_cpu_index();
         let current = cpu_leases::exclusive_image_bank_custody(slot, cpu)?;
-        let writer = FrameWriter::acquire(slot, Some(task_id), current, None, None)?;
+        let writer = FrameWriter::acquire(slot, Some(task_id), current, false, None, None)?;
         // Invalidate every earlier token before the first byte write. This is
         // publication-only; full frame publication remains the caller's job.
         frame_publication::invalidate_before_image_write(slot);
         Some(f(&writer))
+    })
+}
+
+/// Exclusive remote frame byte access for a stopped/suspended user thread whose
+/// execution banks and CPU owner have already drained while a job-control `Cohort`
+/// holds the sole `BindingPin`.
+pub(in crate::multitask::scheduler) fn with_stopped_win32<R>(
+    slot: usize,
+    task_id: u64,
+    cohort: &crate::multitask::current_identity::cohort::Cohort,
+    f: impl FnOnce(*mut u8, usize) -> R,
+) -> Option<R> {
+    if !cohort.owns_pinned_job_control(slot, task_id) {
+        return None;
+    }
+    irq_excluded(|| {
+        let lifecycle = crate::multitask::current_identity::lifecycle(slot);
+        if lifecycle.retired || !lifecycle.suspended {
+            return None;
+        }
+        let cpu = nucleus_core::util::lockdep::current_cpu_index();
+        if cpu_leases::exclusive_image_bank_custody(slot, cpu) != Some(false) {
+            return None;
+        }
+        let writer = FrameWriter::acquire(slot, Some(task_id), false, true, None, None)?;
+        frame_publication::invalidate_before_image_write(slot);
+        Some(f(writer.base.as_ptr(), writer.len))
     })
 }
 
@@ -271,7 +302,7 @@ pub(in crate::multitask::scheduler) fn with_owned_exec<R>(
         if !current && !crate::multitask::current_identity::lifecycle(slot).exec_quiesced {
             return refuse(ImageRefusal::NotQuiesced);
         }
-        let Some(writer) = FrameWriter::acquire(slot, Some(task_id), current, Some(intent), None)
+        let Some(writer) = FrameWriter::acquire(slot, Some(task_id), current, false, Some(intent), None)
         else {
             return refuse(ImageRefusal::WriterAcquire);
         };

@@ -17,3 +17,5 @@ pub mod timerfd;
 pub mod unix_socket;
 pub mod vma_map;
 pub mod win32_sync;
+pub mod win32_vma;
+pub mod windows_kuser;

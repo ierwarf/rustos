@@ -20,7 +20,8 @@ use nucleus_core::util::{
     ring::RingBuffer,
 };
 use rustos_user_abi::syscall::{
-    COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY, VFS_CLOSE_ACK_BATCH_MAX,
+    COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY, COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD,
+    COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD, VFS_CLOSE_ACK_BATCH_MAX,
     VFS_IPC_OP_CHECKPOINT_ACK_BATCH, VFS_IPC_RESPONSE_HEADER_BYTES, VfsCloseAck,
 };
 use rustos_user_abi::wire::UserWire;
@@ -1882,6 +1883,83 @@ fn call_sessiond_commercial(
             Ok(response.status)
         },
     )
+}
+
+pub(crate) fn win32_spawn_child_via_sessiond(
+    exec_path: &str,
+    argv_blob: &[u8],
+    console_session: u64,
+    defer_start: bool,
+) -> LinuxResult<u64> {
+    let snapshot = multitask::current_user_snapshot().ok_or(LINUX_EINVAL)?;
+    let mut request = alloc_box_zeroed::<CommercialMaxProtocolRequest>();
+    let path_bytes = exec_path.as_bytes();
+    if path_bytes.is_empty()
+        || path_bytes.len() > request.path.len()
+        || argv_blob.len() > request.payload.len()
+    {
+        return Err(LINUX_EINVAL);
+    }
+    request.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
+    request.header.protocol = COMMERCIAL_MAX_PROTOCOL_SESSIOND;
+    request.header.op = COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD;
+    request.header.service_id = IPC_SERVICE_SESSIOND;
+    request.header.subject_pid = snapshot.process_id();
+    request.header.subject_tid = snapshot.thread_id();
+    request.arg0 = console_session;
+    request.arg1 = u64::from(defer_start);
+    request.path[..path_bytes.len()].copy_from_slice(path_bytes);
+    request.path_len = path_bytes.len() as u32;
+    request.payload[..argv_blob.len()].copy_from_slice(argv_blob);
+    request.payload_len = argv_blob.len() as u32;
+
+    let response = call_checked_service_rpc_boxed::<
+        CommercialMaxProtocolRequest,
+        CommercialMaxProtocolResponse,
+    >(
+        "sessiond",
+        IPC_SERVICE_SESSIOND,
+        request.header.op,
+        request.header.subject_pid,
+        request.header.subject_tid,
+        request.as_ref(),
+        ipc_ops::ServiceIpcClass::BulkData,
+        Some(10_000),
+        true,
+        None,
+        |response: &CommercialMaxProtocolResponse| {
+            ipc_ops::validate_commercial_response_envelope(&request, response)?;
+            if response.descriptor_count != 1 {
+                return Err(LINUX_EINVAL);
+            }
+            Ok(response.status)
+        },
+    )?;
+    if response.status != 0 {
+        return Err(i64::from(response.status.unsigned_abs()));
+    }
+    if response.value0 == 0 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(response.value0)
+}
+
+pub(crate) fn win32_activate_child_via_sessiond(child_pid: u64) -> LinuxResult<()> {
+    let response = call_sessiond_commercial(
+        COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD,
+        child_pid,
+        0,
+        0,
+        0,
+        &[],
+        ipc_ops::ServiceIpcClass::BulkData,
+        Some(10_000),
+        true,
+    )?;
+    if response.status != 0 {
+        return Err(i64::from(response.status.unsigned_abs()));
+    }
+    Ok(())
 }
 
 fn check_console_readiness_response(response: &CommercialMaxProtocolResponse) -> LinuxResult<()> {

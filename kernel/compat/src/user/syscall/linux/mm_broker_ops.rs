@@ -17,6 +17,10 @@ use super::*;
 
 mod file_shared;
 mod pager_admission;
+pub(in crate::user::syscall) use pager_admission::{
+    admit_library_region_vma_prot, admit_private_anonymous_vma,
+    admit_private_anonymous_vma_with_residency, LibraryAdmission,
+};
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -839,6 +843,85 @@ fn wants_no_storage_wait(args: &RustosMmBrokerArgs) -> bool {
     args.flags & MM_BROKER_FLAG_NO_STORAGE_WAIT != 0
 }
 
+pub(in crate::user::syscall) struct PreparedLibraryMapping {
+    pub(in crate::user::syscall) view: crate::library_cache::ObjectView,
+    pub(in crate::user::syscall) pins: Vec<kernel_mm::api::frame_source::FrameSourcePin>,
+    pub(in crate::user::syscall) file_len: u64,
+}
+
+fn pin_library_range(
+    object: u64,
+    file_len: u64,
+    first_page: u64,
+    alias_pages: u64,
+) -> Option<(crate::library_cache::ObjectView, Vec<kernel_mm::api::frame_source::FrameSourcePin>)> {
+    let registry = REGISTRY.lock();
+    let Ok(view) = registry.view(object) else {
+        return None;
+    };
+    if view.len != file_len {
+        return None;
+    }
+    let pins = match registry.pin_range(&KernelSources, object, first_page, alias_pages) {
+        Ok(pins) => pins,
+        Err(error) => {
+            drop(registry);
+            crate::library_cache::note_decline(
+                crate::library_cache::Decline::PinFailed,
+                library_error_detail(error),
+            );
+            return None;
+        }
+    };
+    Some((view, pins))
+}
+
+/// Shared ELF/Win32 helper: binds `fd` to a `library_cache` object, demand-fills
+/// `[first_page, first_page + requested_pages)` bounded by EOF, and returns the
+/// pinned cached frames together with the `ObjectView` for `PagerVma` admission.
+pub(in crate::user::syscall) fn prepare_shared_file_mapping(
+    pid: u64,
+    expected: multitask::ExpectedMm,
+    fd: u64,
+    first_page: u64,
+    requested_pages: u64,
+) -> Result<Option<PreparedLibraryMapping>, i64> {
+    if requested_pages == 0 {
+        return Ok(None);
+    }
+    let t = MmTarget {
+        pid,
+        process_generation: expected.process_generation,
+        mm_generation: expected.mm_generation,
+    };
+    let Some((object, file_len)) =
+        broker_bind_library_inner(t, fd, requested_pages.saturating_mul(PAGE_SIZE), 0)?
+    else {
+        return Ok(None);
+    };
+    let Some((alias_pages, _)) = library_alias_page_split(first_page, requested_pages, file_len) else {
+        return Ok(None);
+    };
+    let source = file_mapping_source(t, fd)?;
+    if REGISTRY.lock().is_demand(object)
+        && !fill_demand_pages(
+            t,
+            &source,
+            object,
+            file_len,
+            first_page,
+            alias_pages,
+            CallerDeadline::NONE,
+        )
+    {
+        return Ok(None);
+    }
+    let Some((view, pins)) = pin_library_range(object, file_len, first_page, alias_pages) else {
+        return Ok(None);
+    };
+    Ok(Some(PreparedLibraryMapping { view, pins, file_len }))
+}
+
 /// `MM_BROKER_OP_PREPARE_RESIDENT`: the PREPARE half of a file-backed `mmap`.
 ///
 /// Makes the library pages that `[offset, offset + len)` of a bound description
@@ -922,13 +1005,6 @@ fn map_library_alias(
         .checked_add(alias_pages.checked_mul(PAGE_SIZE).ok_or(LINUX_EOVERFLOW)?)
         .ok_or(LINUX_EOVERFLOW)?;
     let page_flags = protection_to_page_flags(args.prot)?;
-    // A demand object holds only the pages earlier mappings needed. Make this
-    // range resident (reading each missing page from vfsd exactly once across
-    // all processes) before pinning it; if that is not possible the eager copy
-    // below serves the mapping.
-    // A COMMIT with `MM_BROKER_FLAG_NO_STORAGE_WAIT` never fills: a page that is
-    // not resident makes `pin_range` report `Incomplete`, which the caller turns
-    // into `MM_BROKER_STATUS_NOT_RESIDENT` before any side effect.
     if !wants_no_storage_wait(args)
         && REGISTRY.lock().is_demand(object)
         && !fill_demand_pages(
@@ -943,26 +1019,8 @@ fn map_library_alias(
     {
         return Ok(None);
     }
-    let (view, pins) = {
-        let registry = REGISTRY.lock();
-        let Ok(view) = registry.view(object) else {
-            return Ok(None);
-        };
-        if view.len != file_len {
-            return Ok(None);
-        }
-        let pins = match registry.pin_range(&KernelSources, object, first_page, alias_pages) {
-            Ok(pins) => pins,
-            Err(error) => {
-                drop(registry);
-                crate::library_cache::note_decline(
-                    crate::library_cache::Decline::PinFailed,
-                    library_error_detail(error),
-                );
-                return Ok(None);
-            }
-        };
-        (view, pins)
+    let Some((view, pins)) = pin_library_range(object, file_len, first_page, alias_pages) else {
+        return Ok(None);
     };
 
     match pager_admission::admit_library_region(t, start, alias_end, args.prot, &view, args.offset) {

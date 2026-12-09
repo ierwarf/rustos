@@ -71,6 +71,95 @@ fn cancel_reserved_fault(
         mm_api::frame_capability::cancel_frame_grant(reservation.zeroed_frame_capability, binding);
 }
 
+fn try_handle_guard_page_fault(
+    error_code: Option<u64>,
+    cr2: u64,
+) -> Option<hal_api::UserFaultDisposition> {
+    use rustos_user_abi::pager::{VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
+    let error = error_code?;
+    const PRESENT: u64 = 1 << 0;
+    const USER: u64 = 1 << 2;
+    const RESERVED: u64 = 1 << 3;
+    const PROTECTION_KEY: u64 = 1 << 5;
+    const SHADOW_STACK: u64 = 1 << 6;
+    const SGX: u64 = 1 << 15;
+    if error & USER == 0 || error & (RESERVED | PROTECTION_KEY | SHADOW_STACK | SGX) != 0 {
+        return None;
+    }
+    let page = cr2 & !(PAGER_PAGE_BYTES - 1);
+    let is_present = (error & PRESENT) != 0;
+    if is_present {
+        let leaf_flags = mm_api::paging::current_user_leaf_flags_at(ps_api::VirtAddr::new(page))?;
+        if !leaf_flags.contains(mm_api::paging::GUARD_USER_LEAF) {
+            return None;
+        }
+    } else {
+        match ps_api::current_has_guard_page(page) {
+            None => return Some(hal_api::UserFaultDisposition::Resumed),
+            Some(false) => return None,
+            Some(true) => {}
+        }
+    }
+    let vma = match ps_api::current_pager_committed_vma_snapshot(page) {
+        Ok(vma) => vma,
+        Err(ps_api::PagerVmaError::Unstable) => return Some(hal_api::UserFaultDisposition::Resumed),
+        Err(_) => return None,
+    };
+    if !is_present && vma.region.object.object_type != VM_OBJECT_ANONYMOUS {
+        return None;
+    }
+    let Some(task_generation) = vma.task_id.checked_add(1) else {
+        return None;
+    };
+    let Some(object_delta) = page.checked_sub(vma.region.start) else {
+        return None;
+    };
+    let Some(object_offset) = vma.region.object_offset.checked_add(object_delta) else {
+        return None;
+    };
+    let access = if vma.region.prot & VM_PROT_READ != 0 {
+        VM_ACCESS_READ
+    } else if vma.region.prot & VM_PROT_WRITE != 0 {
+        VM_ACCESS_WRITE
+    } else if vma.region.prot & VM_PROT_EXECUTE != 0 {
+        VM_ACCESS_EXECUTE
+    } else {
+        return None;
+    };
+    let request = PagerFaultRequestWire {
+        version: PAGER_FAULT_ABI_VERSION,
+        access,
+        fault_flags: 0,
+        reserved0: 0,
+        fault_token: 0,
+        process_handle: vma.region.process_handle,
+        process_generation: vma.region.process_generation,
+        task_id: vma.task_id,
+        task_generation,
+        mm_generation: vma.region.mm_generation,
+        vma_generation: vma.region.vma_generation,
+        virtual_address: page,
+        object_offset,
+        deadline_ns: 0,
+        scheduling_domain: 0,
+        charge_token: 0,
+        object: vma.region.object,
+        reserved1: [0; 2],
+    };
+    let outcome = if is_present {
+        compat_api::pager::serve_present_guard_page_fault(request, vma.region)
+    } else {
+        compat_api::pager::serve_lazy_guard_page_fault(request, vma.region)
+    };
+    match outcome {
+        compat_api::pager::GuardFaultOutcome::GuardTriggered => {
+            Some(hal_api::UserFaultDisposition::GuardPage)
+        }
+        compat_api::pager::GuardFaultOutcome::Retry => Some(hal_api::UserFaultDisposition::Resumed),
+        compat_api::pager::GuardFaultOutcome::NotGuard => None,
+    }
+}
+
 fn try_handle_current_user_page_fault(
     error_code: Option<u64>,
     cr2: u64,
@@ -90,6 +179,9 @@ fn try_handle_current_user_page_fault(
             cr2,
             rip,
         );
+    }
+    if let Some(guard_disp) = try_handle_guard_page_fault(error_code, cr2) {
+        return guard_disp;
     }
     let Some((access, fault_flags)) = page_fault_access(error_code) else {
         return hal_api::UserFaultDisposition::Unhandled;
@@ -295,6 +387,24 @@ fn note_refused_frame() {
     }
 }
 
+fn try_dispatch_user_exception(
+    vector: u8,
+    error_code: Option<u64>,
+    cr2: u64,
+    guard_page: bool,
+    frame: &mut hal_api::UserExceptionFrame,
+    xmm: &[u8; 256],
+) -> bool {
+    compat_api::syscall::try_dispatch_windows_user_exception(
+        vector,
+        error_code,
+        cr2,
+        guard_page,
+        frame,
+        xmm,
+    )
+}
+
 fn retire_current_user_task_due_to_fault(
     vector: u8,
     error_code: Option<u64>,
@@ -321,6 +431,7 @@ fn retire_current_user_task_due_to_fault(
 }
 
 fn uses_linux_fault_policy(abi: Option<ps_api::UserAbi>) -> bool {
+    // abi(policy): a Linux task gets signal-style fault retirement; other ABIs take the default
     abi == Some(ps_api::UserAbi::Linux)
 }
 
@@ -395,6 +506,7 @@ pub fn register() {
         // no pager owns still returns `Unhandled` and falls through to the
         // unchanged retirement policy below.
         try_handle_current_user_page_fault: Some(try_handle_current_user_page_fault),
+        try_dispatch_user_exception: Some(try_dispatch_user_exception),
         retire_current_user_task_due_to_fault: Some(retire_current_user_task_due_to_fault),
         halt_current_retired_task: Some(ps_api::halt_current_retired_task),
         is_scheduler_initialized: Some(ps_api::is_initialized),

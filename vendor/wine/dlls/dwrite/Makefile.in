@@ -1,8 +1,9 @@
 MODULE    = dwrite.dll
 IMPORTLIB = dwrite
-UNIXLIB   = dwrite.so
 IMPORTS   = user32 gdi32 advapi32
-UNIX_CFLAGS = $(FREETYPE_CFLAGS)
+EXTRADEFS = -D__RUSTOS__
+EXTRAINCL = -I$(top_srcdir)/../freetype/rustos -I$(top_srcdir)/../freetype/include
+EXTRADLLFLAGS = $(RUSTOS_FREETYPE_LIBS)
 
 SOURCES = \
 	analyzer.c \

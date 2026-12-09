@@ -20,9 +20,6 @@
  */
 
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <assert.h>
 #include "ntstatus.h"
@@ -45,7 +42,12 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
 #define QS_HARDWARE     0x40000000
 #define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
 
+#ifdef __RUSTOS__
+/* RustOS maps the live KUSER_SHARED_DATA page where the loader put PEB.SharedData. */
+# define user_shared_data ((const struct _KUSER_SHARED_DATA *)(NtCurrentTeb()->Peb->SharedData))
+#else
 static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
+#endif
 
 static const struct ratio no_dpi;
 

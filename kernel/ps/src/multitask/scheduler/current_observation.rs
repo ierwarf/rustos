@@ -40,6 +40,7 @@ pub(in crate::multitask) fn set_tls(value: u64) {
 fn set_tls_in(scope: &DispatchPreemption<'_>, value: u64) -> bool {
     let Some(current) = OriginalCurrent::borrow(scope) else { return false; };
     let context = current.context();
+    // abi(guard): the operation exists for one personality only
     if !context.user_mode || context.user_abi != Some(crate::user::abi::UserAbi::Linux) {
         return false;
     }
@@ -84,6 +85,7 @@ impl Target {
     }
     fn linux(&self, pid: u64) -> Option<crate::multitask::LinuxThreadSnapshot> {
         if self.context.process_id != Some(pid)
+            // abi(guard): the operation exists for one personality only
             || self.context.user_abi != Some(crate::user::abi::UserAbi::Linux) {
             return None;
         }
@@ -119,6 +121,7 @@ pub(in crate::multitask) fn thread_runnable(pid: u64, id: u64) -> Option<bool> {
     without_interrupts(|| {
         let target = Target::capture(id)?;
         if target.context.process_id != Some(pid)
+            // abi(guard): the operation exists for one personality only
             || target.context.user_abi != Some(crate::user::abi::UserAbi::Linux)
         {
             return None;
@@ -138,6 +141,7 @@ pub(in crate::multitask) fn set_thread_comm(
             return false;
         };
         if target.context.process_id != Some(pid)
+            // abi(guard): the operation exists for one personality only
             || target.context.user_abi != Some(crate::user::abi::UserAbi::Linux)
         {
             return false;

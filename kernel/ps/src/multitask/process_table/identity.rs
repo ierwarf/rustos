@@ -26,6 +26,9 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
+#[path = "identity_word.rs"]
+mod identity_word;
+
 use kernel_object::api::identity::{ObjectIdentity, ObjectKind, ObjectOwner};
 
 use super::PROCESS_TABLE;
@@ -131,6 +134,7 @@ enum ProcessRefPin {
 pub(super) struct SlotPublication {
     pub(super) process_id: u64,
     pub(super) job: JobId,
+    pub(super) windows_exception_dispatcher: u64,
     pub(super) mm_generation: u32,
     pub(super) live: bool,
     pub(super) mm_owner_live: bool,
@@ -148,6 +152,8 @@ static MM_VMA_OWNER_HANDLE: AtomicDir<AtomicU64> = AtomicDir::new();
 static PROCESS_ID: AtomicDir<AtomicU64> = AtomicDir::new();
 /// Immutable membership payload, committed with the exact process generation.
 static PROCESS_JOB: AtomicDir<AtomicU64> = AtomicDir::new();
+/// Windows `KiUserExceptionDispatcher` user address committed with the slot (`0` = none).
+static WINDOWS_EXCEPTION_DISPATCHER: AtomicDir<AtomicU64> = AtomicDir::new();
 /// State pointer committed by the release store to PROCESS_IDENTITY.
 static PROCESS_STATE_PTR: AtomicDir<AtomicPtr<ProcessStateLock<ProcessStateBundle>>> =
     AtomicDir::new();
@@ -159,6 +165,7 @@ pub(super) fn ensure_slot_storage(index: usize) -> bool {
         && MM_VMA_OWNER_HANDLE.ensure(index, || AtomicU64::new(0))
         && PROCESS_ID.ensure(index, || AtomicU64::new(0))
         && PROCESS_JOB.ensure(index, || AtomicU64::new(0))
+        && WINDOWS_EXCEPTION_DISPATCHER.ensure(index, || AtomicU64::new(0))
         && PROCESS_STATE_PTR.ensure(index, || AtomicPtr::new(core::ptr::null_mut()))
 }
 
@@ -214,29 +221,39 @@ pub(super) fn publish_slot_visibility(
     if publication.is_some() {
         super::pin_owner::bind(index, generation);
     }
-    let (process_id, job, state, mm_vma_owner, committed, mm_owner_committed) =
-        publication.map_or((0, 0, core::ptr::null_mut(), 0, 0, 0), |publication| {
-            let identity_word = encode_identity(generation, publication.mm_generation);
-            let committed = publication.live.then_some(identity_word).unwrap_or(0);
-            let mm_owner_committed = publication
-                .mm_owner_live
-                .then_some(identity_word)
-                .unwrap_or(0);
-            (
-                publication.process_id,
-                publication.job.to_raw(),
-                publication.state,
-                encode_owner_handle(publication.mm_vma_owner),
-                committed,
-                mm_owner_committed,
-            )
-        });
+    let (
+        process_id,
+        job,
+        windows_exception_dispatcher,
+        state,
+        mm_vma_owner,
+        committed,
+        mm_owner_committed,
+    ) = publication.map_or((0, 0, 0, core::ptr::null_mut(), 0, 0, 0), |publication| {
+        let identity_word = encode_identity(generation, publication.mm_generation);
+        let committed = publication.live.then_some(identity_word).unwrap_or(0);
+        let mm_owner_committed = publication
+            .mm_owner_live
+            .then_some(identity_word)
+            .unwrap_or(0);
+        (
+            publication.process_id,
+            publication.job.to_raw(),
+            publication.windows_exception_dispatcher,
+            publication.state,
+            encode_owner_handle(publication.mm_vma_owner),
+            committed,
+            mm_owner_committed,
+        )
+    });
     // ORDERING: Acquire pairs with the previous commit's Release store, and the
     // payload words below were written under the same table lock this caller
     // holds, so equality proves the committed publication is already exact.
     if PROCESS_IDENTITY[index].load(Ordering::Acquire) == committed
         && MM_OWNER_IDENTITY[index].load(Ordering::Acquire) == mm_owner_committed
         && PROCESS_JOB[index].load(Ordering::Relaxed) == job
+        && WINDOWS_EXCEPTION_DISPATCHER[index].load(Ordering::Relaxed)
+            == windows_exception_dispatcher
         && PROCESS_STATE_PTR[index].load(Ordering::Relaxed) == state
         && MM_VMA_OWNER_HANDLE[index].load(Ordering::Relaxed) == mm_vma_owner
         && PROCESS_ID[index].load(Ordering::Relaxed) == process_id
@@ -245,37 +262,42 @@ pub(super) fn publish_slot_visibility(
     }
     #[cfg(test)]
     SLOT_REVOCATIONS.fetch_add(1, Ordering::Relaxed);
-    // ORDERING: Release revokes the old generation before membership payload
-    // replacement. A reader acquiring a replacement job observes this revoke.
-    PROCESS_IDENTITY[index].store(0, Ordering::Release);
-    MM_OWNER_IDENTITY[index].store(0, Ordering::Release);
-    // ORDERING: Release binds a changed membership payload to the preceding
-    // process-generation revocation, even before the final commit is visible.
-    PROCESS_JOB[index].store(job, Ordering::Release);
-    PROCESS_STATE_PTR[index].store(state, Ordering::Relaxed);
-    MM_VMA_OWNER_HANDLE[index].store(mm_vma_owner, Ordering::Relaxed);
-    PROCESS_ID[index].store(process_id, Ordering::Relaxed);
-    // ORDERING: Release commits MM-owner and process identity payloads.
-    MM_OWNER_IDENTITY[index].store(mm_owner_committed, Ordering::Release);
-    PROCESS_IDENTITY[index].store(committed, Ordering::Release);
+    identity_word::publish(&PROCESS_IDENTITY[index], committed, || {
+        // ORDERING: withdraw MM-owner visibility too, before its payload changes.
+        MM_OWNER_IDENTITY[index].store(0, Ordering::Release);
+        identity_word::store_payload(&PROCESS_JOB[index], job);
+        identity_word::store_payload(&WINDOWS_EXCEPTION_DISPATCHER[index], windows_exception_dispatcher);
+        // ORDERING: the surrounding identity publication releases these fields.
+        PROCESS_STATE_PTR[index].store(state, Ordering::Relaxed);
+        MM_VMA_OWNER_HANDLE[index].store(mm_vma_owner, Ordering::Relaxed);
+        PROCESS_ID[index].store(process_id, Ordering::Relaxed);
+        // ORDERING: publish MM-owner state before the process commit.
+        MM_OWNER_IDENTITY[index].store(mm_owner_committed, Ordering::Release);
+    });
 }
 
 /// Reads immutable membership through exact published process/MM generation.
 /// Missing or transitioning publication refuses; this is not a membership
 /// census and deliberately has no locked fallback during exec or retirement.
 pub(in crate::multitask) fn published_process_job(handle: ProcessHandle) -> Option<JobId> {
-    let identity = PROCESS_IDENTITY.get(handle.index())?;
-    // ORDERING: Acquire observes payloads committed for this exact process.
-    let before = identity.load(Ordering::Acquire);
-    if before == 0 || before >> 32 != u64::from(handle.generation()) {
-        return None;
-    }
-    // ORDERING: Acquire joins any replacement membership to its preceding
-    // revocation; the final read cannot authorize a new tenant as the old one.
-    let job = PROCESS_JOB.get(handle.index())?.load(Ordering::Acquire);
-    // ORDERING: Acquire revalidates both slot and MM generation after payload.
-    let after = identity.load(Ordering::Acquire);
-    (before == after && job != 0).then(|| JobId::from_raw(job))
+    identity_word::read_payload(
+        PROCESS_IDENTITY.get(handle.index())?,
+        PROCESS_JOB.get(handle.index())?,
+        handle.generation(),
+    ).map(JobId::from_raw)
+}
+
+/// Reads the published `KiUserExceptionDispatcher` user address through exact
+/// published process/MM generation. Missing, transitioning, or zero addresses
+/// return `None`.
+pub(in crate::multitask) fn published_windows_exception_dispatcher(
+    handle: ProcessHandle,
+) -> Option<u64> {
+    identity_word::read_payload(
+        PROCESS_IDENTITY.get(handle.index())?,
+        WINDOWS_EXCEPTION_DISPATCHER.get(handle.index())?,
+        handle.generation(),
+    )
 }
 
 /// Reads a committed exact identity without consulting the table.
@@ -841,11 +863,13 @@ pub(in crate::multitask) fn publication_divergence_count() -> u64 {
 
 #[cfg(test)]
 pub(super) fn identity_word_for_test(index: usize) -> u64 {
+    // ORDERING: the same Acquire a lock-free reader uses on this word.
     PROCESS_IDENTITY[index].load(Ordering::Acquire)
 }
 
 #[cfg(test)]
 pub(super) fn set_identity_word_for_test(index: usize, word: u64) {
+    // ORDERING: the same Release a writer uses to publish this word.
     PROCESS_IDENTITY[index].store(word, Ordering::Release);
 }
 

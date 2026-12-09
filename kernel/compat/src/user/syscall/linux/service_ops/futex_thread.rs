@@ -656,6 +656,7 @@ pub fn clone_linux_thread(
     };
     let child_thread_state = match multitask::with_current_user_linux_state_mut(
         |_, _, abi, _address_space, _, linux_thread_state| {
+            // abi(guard): the operation exists for one personality only
             if abi != crate::user::abi::UserAbi::Linux {
                 return Err(LINUX_ENOSYS);
             }
@@ -693,6 +694,7 @@ pub fn clone_linux_thread(
     };
 
     let mut bootstrap = multitask::UserTaskBootstrap::new(
+        // abi(identity): fork and clone create Linux tasks
         crate::user::abi::UserAbi::Linux,
         VirtAddr::new(frame.user_rip),
         VirtAddr::new(child_stack),
@@ -1157,6 +1159,7 @@ fn current_futex_binding() -> Result<(u64, u64, multitask::RetainedCurrentUserAd
     let Some((task_id, abi, address_space_root)) = multitask::current_user_wait_binding() else {
         return Err(LINUX_ENOSYS);
     };
+    // abi(guard): the operation exists for one personality only
     if abi != crate::user::abi::UserAbi::Linux {
         return Err(LINUX_ENOSYS);
     }
@@ -1579,6 +1582,7 @@ pub fn cleanup_linux_thread_exit() {
     }
     let cleanup = multitask::with_current_user_linux_state_mut(
         |process_id, task_id, abi, _, _, linux_thread_state| {
+            // abi(guard): the operation exists for one personality only
             if abi != crate::user::abi::UserAbi::Linux {
                 return None;
             }
@@ -1629,6 +1633,7 @@ pub fn syscall_linux_arch_prctl(_code: u64, _arg: u64) -> u64 {
         linux_abi::ARCH_SET_FS => {
             let Some(result) =
                 multitask::with_current_user_linux_state_mut(|_, _, abi, _, _, thread_state| {
+                    // abi(guard): the operation exists for one personality only
                     if abi != crate::user::abi::UserAbi::Linux {
                         return false;
                     }
@@ -1660,6 +1665,7 @@ pub fn syscall_linux_arch_prctl(_code: u64, _arg: u64) -> u64 {
 pub fn syscall_linux_set_tid_address(user_ptr: u64) -> u64 {
     let Some(result) =
         multitask::with_current_user_linux_state_mut(|_, tid, abi, _, _, thread_state| {
+            // abi(guard): the operation exists for one personality only
             if abi != crate::user::abi::UserAbi::Linux {
                 return None;
             }
@@ -1750,6 +1756,7 @@ fn procd_tgkill(tgid: u64, tid: u64, signal: u64) -> u64 {
                     if signal == 0 {
                         return Ok(());
                     }
+                    // abi(policy): a Windows process has no signal delivery; SIGKILL from another process terminates it
                     if target_abi == multitask::UserAbi::Windows
                         && sender_pid != tgid
                         && signal == linux_abi::SIGKILL
@@ -1781,6 +1788,7 @@ pub fn syscall_linux_set_robust_list(head_ptr: u64, len: u64) -> u64 {
     // `get_robust_list`, exit cleanup and fork read; the syscalld mirror it
     // used to update was never consulted, so no round trip is needed.
     let updated = multitask::with_current_user_linux_state_mut(|_, _, abi, _, _, thread_state| {
+        // abi(guard): the operation exists for one personality only
         if abi != crate::user::abi::UserAbi::Linux {
             return false;
         }

@@ -55,9 +55,14 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, PVOID pvReserved)
             DisableThreadLibraryCalls(hInst);
             init_empty_store();
             crypt_oid_init();
+#ifdef __RUSTOS__
+            if (!__wine_init_unix_call())
+                CRYPT32_CALL( process_attach, NULL );
+#else
             if (__wine_init_unix_call())
                 return FALSE;
             CRYPT32_CALL( process_attach, NULL );
+#endif
             break;
         case DLL_PROCESS_DETACH:
             if (pvReserved) break;

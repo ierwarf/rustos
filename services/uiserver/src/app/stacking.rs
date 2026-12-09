@@ -63,9 +63,46 @@ impl WindowStack {
             WindowId::Console(id) => consoles.iter().any(|w| w.session_handle == id),
             WindowId::Wayland(id) => wayland.iter().any(|w| w.surface_id == id),
         };
+        // An owned window (Windows owner/owned) is painted right above its
+        // owner and raised with it, so only owner-less windows take part in
+        // the ordinary passes and each brings its owned windows along.
+        let owner_of = |id: u32| {
+            wayland
+                .iter()
+                .find(|w| w.surface_id == id)
+                .and_then(|w| w.parent_surface_id)
+                .filter(|owner| wayland.iter().any(|w| w.surface_id == *owner))
+        };
+        let is_owned = |id| matches!(id, WindowId::Wayland(id) if owner_of(id).is_some());
+        let root_of = |id| match id {
+            WindowId::Wayland(mut surface) => {
+                for _ in 0..wayland.len() {
+                    match owner_of(surface) {
+                        Some(owner) => surface = owner,
+                        None => break,
+                    }
+                }
+                WindowId::Wayland(surface)
+            }
+            other => other,
+        };
+        let focused_root = focused.map(root_of);
+        let mut focus_chain = Vec::new();
+        if let Some(WindowId::Wayland(mut surface)) = focused {
+            while focus_chain.len() < wayland.len() {
+                focus_chain.push(surface);
+                match owner_of(surface) {
+                    Some(owner) => surface = owner,
+                    None => break,
+                }
+            }
+        }
+        let mut group = |id: WindowId, visit: &mut dyn FnMut(WindowId)| {
+            Self::visit_owner_group(wayland, &focus_chain, id, wayland.len(), visit)
+        };
         for &id in &self.0 {
-            if is_live(id) && Some(id) != focused && !is_overlay(id) {
-                visit(id);
+            if is_live(id) && Some(id) != focused_root && !is_overlay(id) && !is_owned(id) {
+                group(id, &mut visit);
             }
         }
         // Newly announced identities follow the same console-then-Wayland
@@ -79,12 +116,16 @@ impl WindowStack {
                     .map(|window| WindowId::Wayland(window.surface_id)),
             )
         {
-            if !self.0.contains(&id) && Some(id) != focused && !is_overlay(id) {
-                visit(id);
+            if !self.0.contains(&id)
+                && Some(id) != focused_root
+                && !is_overlay(id)
+                && !is_owned(id)
+            {
+                group(id, &mut visit);
             }
         }
-        if let Some(id) = focused.filter(|id| !is_overlay(*id)) {
-            visit(id);
+        if let Some(id) = focused_root.filter(|id| !is_overlay(*id)) {
+            group(id, &mut visit);
         }
         for popup in wayland
             .iter()
@@ -97,6 +138,37 @@ impl WindowStack {
             .filter(|window| window.drag_icon)
         {
             visit(WindowId::Wayland(icon.surface_id));
+        }
+    }
+
+    /// `id`, then the windows it owns, each followed by its own. The branch
+    /// leading to the focused window (`focus_chain`) goes last.
+    fn visit_owner_group(
+        wayland: &[crate::wayland::WaylandWindowSnapshot],
+        focus_chain: &[u32],
+        id: WindowId,
+        depth: usize,
+        visit: &mut dyn FnMut(WindowId),
+    ) {
+        visit(id);
+        let WindowId::Wayland(owner) = id else {
+            return;
+        };
+        if depth == 0 {
+            return;
+        }
+        let owned = |window: &&crate::wayland::WaylandWindowSnapshot| {
+            window.parent_surface_id == Some(owner) && !window.popup && !window.drag_icon
+        };
+        for on_focus_branch in [false, true] {
+            for window in wayland
+                .iter()
+                .filter(owned)
+                .filter(|w| focus_chain.contains(&w.surface_id) == on_focus_branch)
+            {
+                let child = WindowId::Wayland(window.surface_id);
+                Self::visit_owner_group(wayland, focus_chain, child, depth - 1, visit);
+            }
         }
     }
 }
@@ -417,7 +489,36 @@ mod tests {
             server_decoration: true,
             drag_icon,
             popup,
+            parent_surface_id: None,
         }
+    }
+
+    #[test]
+    fn an_owned_window_is_painted_right_above_its_owner_and_raised_with_it() {
+        // 1 owns 2 (owner of 3); 4 is unrelated and was raised last.
+        let mut wayland: Vec<_> = (1..=4).map(|id| ordering_window(id, false, false)).collect();
+        wayland[1].parent_surface_id = Some(1);
+        wayland[2].parent_surface_id = Some(2);
+        let order = |stack: Vec<WindowId>, focused: Option<u32>| {
+            let mut seen = Vec::new();
+            WindowStack(stack).visit_draw_order(&[], &wayland, 0, focused, |id| seen.push(id));
+            seen
+        };
+        let stack = vec![Wayland(1), Wayland(2), Wayland(3), Wayland(4)];
+        assert_eq!(
+            order(stack.clone(), Some(4)),
+            [Wayland(1), Wayland(2), Wayland(3), Wayland(4)]
+        );
+        // Another window above the owner: the owned windows still follow it.
+        assert_eq!(
+            order(vec![Wayland(4), Wayland(1), Wayland(2), Wayland(3)], None),
+            [Wayland(4), Wayland(1), Wayland(2), Wayland(3)]
+        );
+        // Focusing the innermost dialog raises its whole owner chain.
+        assert_eq!(
+            order(vec![Wayland(1), Wayland(4)], Some(3)),
+            [Wayland(4), Wayland(1), Wayland(2), Wayland(3)]
+        );
     }
 
     #[test]

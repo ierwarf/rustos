@@ -242,6 +242,8 @@ struct ProcessObject {
     waited: bool,
     /// The job this process was created into. Fixed for the process's life.
     job: jobs::JobId,
+    /// Windows `KiUserExceptionDispatcher` user address (`0` when unset/non-Windows).
+    windows_exception_dispatcher: u64,
     /// Kernel stack bytes billed to `job` for this process's live threads
     /// (`Class::Thread`); refunded one thread at a time and on drop.
     thread_kmem: u64,
@@ -290,6 +292,10 @@ impl ProcessObject {
             .address_space()
             .pin_execution()
             .expect("new process missing MM execution owner");
+        let windows_exception_dispatcher = state
+            .windows_runtime()
+            .map(|r| r.ki_user_exception_dispatcher)
+            .unwrap_or(0);
         Self {
             process_id,
             parent_process_id,
@@ -312,6 +318,7 @@ impl ProcessObject {
             child_state_change: None,
             waited: parent_process_id.is_none(),
             job,
+            windows_exception_dispatcher,
             thread_kmem: 0,
             state_lock: Arc::new(ProcessStateLock::new(ProcessStateBundle::new(
                 process_id,
@@ -356,6 +363,7 @@ impl ProcessObject {
             child_state_change: None,
             waited: parent_process_id.is_none(),
             job,
+            windows_exception_dispatcher: 0,
             thread_kmem: 0,
             state_lock,
             retired_state_locks: Vec::new(),
@@ -568,7 +576,7 @@ mod mm_execution;
 pub(in crate::multitask) mod pin_owner;
 pub(super) use identity::{
     mm_owner_identity, published_live_process_identity, published_mm_owner_identity,
-    published_mm_vma_target, published_process_job,
+    published_mm_vma_target, published_process_job, published_windows_exception_dispatcher,
 };
 #[cfg(test)]
 use identity::{clear_publication_for_test, process_state_is_visible};
@@ -659,6 +667,7 @@ fn publish_slot_visibility(index: usize, slot: &ProcessSlot) {
         .map(|object| identity::SlotPublication {
             process_id: object.process_id,
             job: object.job,
+            windows_exception_dispatcher: object.windows_exception_dispatcher,
             mm_generation: object.mm_generation,
             live: !object.exiting && !object.exec_in_progress && !object.exec_state_staged,
             mm_owner_live: (!object.exiting || object.mm_borrowers > 0)
@@ -1216,6 +1225,7 @@ pub fn stage_exec_state_checked(
             object.mm_owner = None;
             object.mm_execution = new_mm.pin_for_publication();
             object.mm_generation = reservation.next_mm_generation;
+            object.windows_exception_dispatcher = 0;
             object.exec_state_staged = true;
             let index = reservation.handle.index();
             let slot = &table.slots[index];
@@ -1272,6 +1282,7 @@ pub fn stage_exec_state_checked(
             );
             object.mm_execution = new_mm.pin_for_publication();
             object.mm_generation = reservation.next_mm_generation;
+            object.windows_exception_dispatcher = 0;
             object.exec_state_staged = true;
             let index = reservation.handle.index();
             let slot = &table.slots[index];
@@ -3094,5 +3105,90 @@ pub(crate) mod tests {
         assert_eq!(reap_exited_processes(), 1, "child reaped first");
         assert_eq!(reap_exited_processes(), 1, "unpinned parent reaped second");
         assert_eq!(live_process_count(), 0);
+    }
+
+    #[test]
+    fn published_windows_exception_dispatcher_tracks_live_generation_and_revocation() {
+        use super::published_windows_exception_dispatcher;
+        use crate::user::process_state::WindowsProcessRuntimeState;
+
+        let _isolation = isolate_process_table();
+
+        let no_dispatcher_handle = create_process(940_001, new_state()).expect("linux handle");
+        assert_eq!(
+            published_windows_exception_dispatcher(no_dispatcher_handle),
+            None,
+            "non-Windows / zero dispatcher must read as None"
+        );
+
+        let dispatcher_addr = 0x0000_7ff8_1234_5678;
+        let win_state = UserProcessState::new(
+            ProcessAddressSpace::empty_for_tests(),
+            None,
+            None,
+            None,
+            Some(WindowsProcessRuntimeState {
+                ki_user_exception_dispatcher: dispatcher_addr,
+                ..WindowsProcessRuntimeState::default()
+            }),
+            false,
+            "/test/win.exe",
+        );
+        let handle = create_process(940_002, win_state).expect("windows handle");
+        assert_eq!(
+            published_windows_exception_dispatcher(handle),
+            Some(dispatcher_addr),
+            "live Windows generation must publish dispatcher address"
+        );
+
+        let wrong_gen = ProcessHandle::new(handle.index(), handle.generation().wrapping_add(1));
+        assert_eq!(
+            published_windows_exception_dispatcher(wrong_gen),
+            None,
+            "wrong generation must return None"
+        );
+
+        // Cleared / revoked publication returns None, and republishing restores it.
+        clear_publication_for_test(handle.index());
+        assert_eq!(published_windows_exception_dispatcher(handle), None);
+        {
+            let table = super::PROCESS_TABLE.lock();
+            super::publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
+        }
+        assert_eq!(
+            published_windows_exception_dispatcher(handle),
+            Some(dispatcher_addr)
+        );
+
+        // Exec staging / exiting hides publication.
+        {
+            let mut table = super::PROCESS_TABLE.lock();
+            table.slots[handle.index()]
+                .object
+                .as_mut()
+                .unwrap()
+                .exec_in_progress = true;
+            super::publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
+        }
+        assert_eq!(published_windows_exception_dispatcher(handle), None);
+        {
+            let mut table = super::PROCESS_TABLE.lock();
+            table.slots[handle.index()]
+                .object
+                .as_mut()
+                .unwrap()
+                .exec_in_progress = false;
+            super::publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
+        }
+        assert_eq!(
+            published_windows_exception_dispatcher(handle),
+            Some(dispatcher_addr)
+        );
+
+        // Reaping clears the slot and advances generation so stale handle reads None.
+        detach_task(handle).expect("detach win");
+        detach_task(no_dispatcher_handle).expect("detach linux");
+        assert_eq!(reap_exited_processes(), 2);
+        assert_eq!(published_windows_exception_dispatcher(handle), None);
     }
 }

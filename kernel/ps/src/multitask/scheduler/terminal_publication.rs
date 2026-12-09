@@ -159,6 +159,7 @@ pub(super) unsafe fn guarded(mut owner: Producer, eligible_cpus: &dyn Fn(usize) 
         identity::update_live_lifecycle(slot, id, identity::LifecycleGate::Retired, true),
         "terminal producer lost exact lifecycle authority"
     );
+    crate::multitask::task_table::get(slot).win32_stop.mark_retired();
     if let Some(turn) = process_turn.as_mut() {
         turn.mark_stopped();
     }

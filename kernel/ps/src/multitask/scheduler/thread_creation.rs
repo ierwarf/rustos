@@ -363,6 +363,7 @@ fn publish(
     ] {
         identity::update_live_lifecycle(slot, id, gate, value);
     }
+    super::win32_stop::reset_constructed_task(slot, true);
     linux_thread_state::install_reserved(r.ticket(), bootstrap.linux_thread_state);
     assert!(runqueue::affinity_payload::initialize_reserved(
         r.ticket(), publication.task_mask, publication.membership.mask(),

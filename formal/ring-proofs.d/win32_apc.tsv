@@ -1,0 +1,9 @@
+# Lock-free APC payload publication and reuse in the real pool.
+source	win32_apc_pool	win32_apc_audit	0	loom,shuttle	kernel/compat/src/user/syscall/windows/sync/apc/pool.rs	production APC allocation delivery and reclaim; test capacity reduced to one slot
+rule	win32_apc_pool	pub(in crate::user::syscall::windows)	pub(crate)
+rule	win32_apc_pool	pub(super)	pub(crate)
+rule	win32_apc_pool	args: [const { AtomicU64::new(0) }; 3],	args: core::array::from_fn(|_| AtomicU64::new(0)),
+rule	win32_apc_pool	slots: [const { Slot::new() }; N],	slots: core::array::from_fn(|_| Slot::new()),
+proof	win32-apc-reuse-exact-ticket	loom+shuttle	win32_apc_pool	apc_stale_reclaim_cannot_remove_replacement	An allocator stalled in its liveness lookup cannot reclaim a reused slot with a new live target
+proof	win32-apc-deliver-once	loom+shuttle	win32_apc_pool	apc_parallel_take_delivers_the_exact_payload_once	Competing takes cannot misdeliver or duplicate an exact published APC and its payload
+proof	win32-apc-publish-notify	loom+shuttle	win32_apc_pool	apc_queue_then_notify_cannot_miss_modeled_wait_registration	Production queue-then-notify with a model waiter lock: either the receiver sees the APC or the producer observes its registration

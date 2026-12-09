@@ -409,6 +409,12 @@ mod lane_wake_retry_audit {
 #[cfg(test)]
 mod wake_retry_queue_audit_concurrency;
 #[cfg(test)]
+mod win32_apc_concurrency;
+#[cfg(test)]
+mod kuser_publication_concurrency;
+#[cfg(test)]
+mod process_identity_word_concurrency;
+#[cfg(test)]
 mod runtimed_exit_custody_concurrency;
 #[cfg(test)]
 mod dvm_input_mapping_concurrency;
@@ -475,3 +481,8 @@ mod dvm_block_ticket_concurrency;
 mod phys_refill_concurrency;
 #[cfg(test)]
 mod vfs_dirty_identity_concurrency;
+lane!(lane_win32_stop, "lane_win32_stop_shim.rs");
+#[cfg(kani)]
+mod lane_win32_stop_kani;
+#[cfg(test)]
+mod lane_win32_stop_concurrency;

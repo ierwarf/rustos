@@ -183,7 +183,10 @@ GpStatus WINGDIPAPI GdipCreateFont(GDIPCONST GpFontFamily *fontFamily,
     DeleteDC(hdc);
     DeleteObject(hfont);
 
-    if (!ret) return NotTrueTypeFont;
+    if (!ret) {
+        ERR("WINDBG_GDIP_CFONT failed face=%s\n", debugstr_w(lfw.lfFaceName));
+        return NotTrueTypeFont;
+    }
 
     *font = calloc(1, sizeof(GpFont));
     if (!*font) return OutOfMemory;
@@ -223,7 +226,10 @@ GpStatus WINGDIPAPI GdipCreateFontFromLogfontW(HDC hdc,
     SelectObject(hdc, oldfont);
     DeleteObject(hfont);
 
-    if (!ret) return NotTrueTypeFont;
+    if (!ret) {
+        ERR("WINDBG_GDIP_CFONT_LF failed face=%s lf=%s\n", debugstr_w(facename), debugstr_w(logfont->lfFaceName));
+        return NotTrueTypeFont;
+    }
 
     *font = calloc(1, sizeof(GpFont));
     if (!*font) return OutOfMemory;
@@ -793,6 +799,8 @@ GpStatus WINGDIPAPI GdipCreateFontFamilyFromName(GDIPCONST WCHAR *name,
     }
 
     DeleteDC(hdc);
+    if (status != Ok)
+        ERR("WINDBG_GDIP_FONT name=%s status=%d\n", debugstr_w(name), status);
     return status;
 }
 

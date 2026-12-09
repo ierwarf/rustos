@@ -12,3 +12,6 @@ rule	wake_retry_wait_protocol	pub(in crate::multitask)	pub(crate)
 rule	wake_retry_wait_protocol	pub(super)	pub(crate)
 proof	wake-retry-queue-remote-wake	loom+shuttle	wake_retry_queue_audit	retry_queue_retirement_races_remote_wake_epoch	Masked owner inserts and drains actual retry queue while a remote wake advances the actual wait epoch; Loom tracks slab payload; no actual retry service or binding
 proof	wake-retry-queue-wait-epoch	loom+shuttle	wake_retry_wait_protocol	retry_wait_epoch_advances_under_remote_wake	Remote wake advances the real epoch and a later arm gets a distinct serial; exact wake delivery is outside this witness
+proof	paired-wait-retry-identity	loom+shuttle	wake_retry_wait_protocol	paired_wait_survives_dissolution_without_changing_retry_identity	Production restore and owner transitions preserve the retry key for the same wait and invalidate it when the object changes
+proof	paired-wait-refused-arm	loom+shuttle	wake_retry_wait_protocol	refused_arm_preserves_existing_paired_wait	Refused arm before or after pair dissolution cannot change the live wait epoch
+proof	paired-wait-refused-wake	loom+shuttle	wake_retry_wait_protocol	refused_wake_preserves_existing_paired_wait	A refused legacy wake of a Paired owner leaves the wait epoch and reason intact for exact retry

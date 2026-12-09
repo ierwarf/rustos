@@ -23,6 +23,7 @@ impl Recipient {
         let pin = identity::execution::pin_donation(slot, id)?;
         let context = stack_resources::context::read(slot)?;
         if stack_resources::task_start::read(slot)?.id != id || !context.user_mode
+            // abi(guard): the operation exists for one personality only
             || context.user_abi != Some(UserAbi::Linux) || context.process_id != Some(pid)
             || context.process_handle.is_none() { return None; }
         Some(Self { pin, context })
@@ -85,6 +86,7 @@ impl Group {
         for &(slot, id) in &members[..len] {
             let context = stack_resources::context::read(slot)?;
             if stack_resources::task_start::read(slot)?.id != id || !context.user_mode
+                // abi(guard): the operation exists for one personality only
                 || context.user_abi != Some(UserAbi::Linux) || context.process_handle != Some(handle)
                 || context.process_id != Some(pid) { return None; }
         }

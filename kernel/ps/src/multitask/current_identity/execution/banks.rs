@@ -113,6 +113,17 @@ pub(in crate::multitask) fn image_custody(slot: usize, current: Option<usize>) -
         Some(cpu) => count(slot) == 1 && BANKS[cpu].current.load(Ordering::Acquire) == slot + 1,
     }
 }
+/// Exclusive non-executing image custody when a stopped job-control `Cohort`
+/// holds the sole `BindingPin` (`count == 1`) and no CPU bank owns `slot`.
+pub(in crate::multitask) fn image_custody_stopped_cohort(slot: usize) -> bool {
+    count(slot) == 1
+        && !BANKS.iter().any(|bank| {
+            let enc = slot + 1;
+            bank.current.load(Ordering::Acquire) == enc
+                || bank.prepared.load(Ordering::Acquire) == enc
+                || bank.outgoing.load(Ordering::Acquire) == enc
+        })
+}
 #[cfg(test)]
 pub(in crate::multitask) struct FixtureRestore {
     cpu: usize,

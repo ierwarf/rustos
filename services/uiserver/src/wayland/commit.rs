@@ -839,6 +839,10 @@ impl WaylandState {
         } else if surface.pending_configure_geometry_serial.is_none() {
             let mut next_x = surface.frame.x;
             let mut next_y = surface.frame.y;
+            if let Some((center_x, center_y)) = surface.parent_center {
+                next_x = center_x.saturating_sub(visible_w / 2);
+                next_y = center_y.saturating_sub(visible_h / 2);
+            }
             if let Some(anchor) = surface.resize_anchor {
                 if anchor.anchor_right {
                     let outer_w =
@@ -915,6 +919,9 @@ impl WaylandState {
         }
         if outcome.dirty {
             self.mark_dirty();
+        }
+        if outcome.mapped {
+            self.center_over_parent_once(shared);
         }
         self.sync_surface_output(shared, outcome.mapped);
         if outcome.trigger_initial_configure {

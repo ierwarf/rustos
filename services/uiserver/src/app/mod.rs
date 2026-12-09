@@ -901,6 +901,7 @@ mod visual_update_tests {
             server_decoration: true,
             drag_icon,
             popup: false,
+            parent_surface_id: None,
         };
         let w1 = win(1, false, false);
         let w2 = win(2, false, false);

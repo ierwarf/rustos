@@ -291,11 +291,12 @@ fn wait_arm_refusals_leave_the_word_and_the_reason_payload_untouched() {
     assert!(!wait::try_publish_arm(&owner, &epoch, &reason, 1, 9));
     assert!(owner.load() == not_runnable);
     assert_eq!(reason.load(Ordering::Relaxed), 41, "refused arm kept its payload write");
-    assert_eq!(epoch.lock().serial, 1, "a refused arm still advances the epoch");
+    assert_eq!(epoch.lock().serial, 0, "a refused arm must not invalidate a live epoch");
 
     let owner = RunOwnerWord::from_snapshot(running);
     assert!(wait::try_publish_arm(&owner, &epoch, &reason, 1, 9));
     assert!(owner.load().wait_armed && reason.load(Ordering::Relaxed) == 9);
+    assert_eq!(epoch.lock().serial, 1, "a published arm owns the next epoch");
 }
 
 /// The custody table keeps every blocked-return and wake row: `ReturnBlocked`

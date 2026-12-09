@@ -30,20 +30,7 @@ lazy_static! {
             msi_interrupt_handler,
             crate::arch::msi::MSI_VECTOR_FIRST..=crate::arch::msi::MSI_VECTOR_LAST
         );
-        #[cfg(rustos_boot_image)]
-        unsafe {
-            // Kernel-mode faults inside the direct user-copy routines resume at
-            // their fixups; demand-committed kernel stack pages commit on the
-            // dedicated #PF IST stack so pushing the fault frame on an
-            // uncommitted page never escalates to #DF; all other faults pivot
-            // off IST2 before entering the original handler.
-            let original = idt.page_fault.handler_addr().as_u64();
-            idt.page_fault
-                .set_handler_addr(VirtAddr::new(
-                    crate::arch::user_access::page_fault_entry_addr(original),
-                ))
-                .set_stack_index(crate::arch::gdt::PAGE_FAULT_IST_INDEX);
-        }
+        user_exceptions::install(&mut idt);
         unsafe {
             idt.non_maskable_interrupt
                 .set_handler_fn(non_maskable_interrupt_handler)
@@ -95,3 +82,6 @@ pub fn init() {
 }
 
 mod handlers;
+mod user_exceptions;
+
+pub use user_exceptions::UserExceptionFrame;

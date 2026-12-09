@@ -182,6 +182,7 @@ pub(super) unsafe fn transfer_terminal_sigchld(
     for (slot, id) in super::task_directory::pid_ordered_candidates(pid, Some(retiring)) {
         let Some(binding) = super::wake_publication::Binding::capture(slot, id) else { continue; };
         let context = binding.context();
+        // abi(guard): the operation exists for one personality only
         if !context.user_mode || context.user_abi != Some(UserAbi::Linux) || context.process_id != Some(pid) {
             continue;
         }
@@ -229,6 +230,7 @@ pub(in crate::multitask) fn current_binding() -> Option<CurrentLinuxThreadBindin
 
 pub(in crate::multitask) fn current_state() -> Option<LinuxThreadState> {
     let binding = current_binding()?;
+    // abi(guard): the operation exists for one personality only
     if binding.abi != UserAbi::Linux {
         return None;
     }

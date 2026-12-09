@@ -61,6 +61,16 @@ def main() -> int:
             return 1
         if evidence.get("status") != "passed":
             return 1
+    contracts = subprocess.run(
+        ["python3", str(root / "formal/check-rust-source-contracts.py"), "--docs-only"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if contracts.returncode != 0:
+        if contracts.stderr:
+            sys.stderr.write(contracts.stderr)
+        return 1
     print(
         f"formal gate reused exact-tree seal profile={args.profile} "
         f"artifacts={len(artifacts)}"

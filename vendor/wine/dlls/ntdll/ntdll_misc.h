@@ -185,4 +185,8 @@ extern void *__os_arm64x_helper8;
 
 #endif
 
+#ifdef __RUSTOS__
+extern void rustos_server_thread_exit(void);
+#endif
+
 #endif

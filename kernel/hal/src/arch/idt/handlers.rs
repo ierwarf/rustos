@@ -145,7 +145,8 @@ fn rustos_default_handler_aligned(
             crate::hooks::UserFaultDisposition::Retired => {
                 crate::hooks::halt_current_retired_task();
             }
-            crate::hooks::UserFaultDisposition::Unhandled => {}
+            crate::hooks::UserFaultDisposition::Unhandled
+            | crate::hooks::UserFaultDisposition::GuardPage => {}
         }
     }
     if !user_mode
@@ -213,7 +214,8 @@ fn rustos_default_handler_aligned(
             crate::hooks::UserFaultDisposition::Retired => {
                 crate::hooks::halt_current_retired_task();
             }
-            crate::hooks::UserFaultDisposition::Unhandled => {}
+            crate::hooks::UserFaultDisposition::Unhandled
+            | crate::hooks::UserFaultDisposition::GuardPage => {}
         }
 
         // Retirement refusal is a broken-kernel emergency, not an ordinary

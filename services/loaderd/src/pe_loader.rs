@@ -8,6 +8,10 @@ fn map_pe_segments_fd(
     env: &[&str],
     deadline: AbsoluteDeadline,
 ) -> Result<RustosProcSetWindowsRuntimeBrokerArgs, i32> {
+    // Windows processes read the platform from Ring0 from their first NLS call.
+    // SAFETY: the publication syscall validates the embedded record itself.
+    unsafe { loaderd::windows_platform::ensure_published() }
+        .map_err(|err| pe_step_err(exec_path, "publish-platform", err))?;
     let mut main = load_pe_image_fd(fd, exec_path, pe_default_load_base()?, false)
         .map_err(|err| pe_step_err(exec_path, "load-pe-image-main", err))?;
     let mut modules = Vec::<LoadedPeModule>::new();

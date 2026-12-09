@@ -18,9 +18,6 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <stdarg.h>
 
@@ -31,7 +28,6 @@
 #include "ntuser_private.h"
 #include "ntuser.h"
 #include "wine/asm.h"
-#include "wine/unixlib.h"
 #include "win32syscalls.h"
 
 ULONG_PTR zero_bits = 0;
@@ -115,6 +111,8 @@ WRAP_FUNC( NtUserDeferWindowPosAndBand, /* UINT, UINT */
 
 #endif  /* __aarch64__ && __APPLE__ */
 
+/* RustOS: win32u runs in-process (no win32u.so, no syscall table). */
+
 static void stub_syscall( const char *name )
 {
     CONTEXT context = { .ContextFlags = CONTEXT_FULL };
@@ -127,76 +125,30 @@ static void stub_syscall( const char *name )
         .ExceptionInformation[1] = (ULONG_PTR)name,
     };
     NtGetContextThread( GetCurrentThread(), &context );
-#ifdef __i386__
-    rec.ExceptionAddress = (void *)context.Eip;
-#elif defined __x86_64__
     rec.ExceptionAddress = (void *)context.Rip;
-#elif defined __arm__ || defined __aarch64__
-    rec.ExceptionAddress = (void *)context.Pc;
-#endif
     NtRaiseException( &rec, &context, TRUE );
 }
 
-#define SYSCALL_STUB(name) static void name(void) { stub_syscall( #name ); }
+/* Windows entry points Wine does not implement (`@ stub -syscall` in the spec). */
+#define SYSCALL_STUB(name) NTSTATUS WINAPI name(void) { stub_syscall( #name ); return STATUS_NOT_IMPLEMENTED; }
 ALL_SYSCALL_STUBS
 
-static ULONG_PTR syscalls[] =
+NTSTATUS rustos_win32u_init(void)
 {
-#define SYSCALL_ENTRY(id,name,args) (ULONG_PTR)name,
-    ALL_SYSCALLS
-#undef SYSCALL_ENTRY
-};
-
-static BYTE arguments[ARRAY_SIZE(syscalls)] =
-{
-#define SYSCALL_ENTRY(id,name,args) args,
-    ALL_SYSCALLS
-#undef SYSCALL_ENTRY
-};
-
-static const char *syscall_names[] =
-{
-#define SYSCALL_ENTRY(id,name,args) #name,
-    ALL_SYSCALLS
-#undef SYSCALL_ENTRY
-};
-
-static const char *usercall_names[NtUserCallCount] =
-{
-#define USER32_CALLBACK_ENTRY(name) "NtUser" #name,
-    ALL_USER32_CALLBACKS
-#undef USER32_CALLBACK_ENTRY
-};
-
-static pthread_key_t user_thread_info_key;
-
-NTSTATUS __wine_unix_lib_init(void)
-{
-#ifdef _WIN64
-    if (NtCurrentTeb()->WowTebOffset)
-    {
-        SYSTEM_BASIC_INFORMATION info;
-
-        NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL);
-        zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
-    }
-#endif
-    KeAddSystemServiceTable( syscalls, NULL, ARRAY_SIZE(syscalls), arguments, 1 );
-    ntdll_add_syscall_debug_info( 1, syscall_names, usercall_names );
-    pthread_key_create( &user_thread_info_key, NULL );
     return STATUS_SUCCESS;
 }
 
 struct user_thread_info *get_user_thread_info(void)
 {
-    struct user_thread_info *info = pthread_getspecific( user_thread_info_key );
+    TEB *cur = NtCurrentTeb();
+    struct user_thread_info *info = cur ? cur->Win32ThreadInfo : NULL;
 
     if (!info)
     {
         TEB *teb = NtCurrentTeb();
 
         info = calloc( 1, sizeof(*info) );
-        pthread_setspecific( user_thread_info_key, info );
+        if (NtCurrentTeb()) NtCurrentTeb()->Win32ThreadInfo = info;
         list_init( &info->known_pointers );
 
         if (teb)
@@ -213,4 +165,13 @@ struct user_thread_info *get_user_thread_info(void)
         }
     }
     return info;
+}
+
+/* RustOS: under WINE_UNIX_LIB the headers declare NtCurrentTeb as a function
+ * exported by the unix ntdll; in this PE it is the usual %gs-relative read. */
+TEB *NtCurrentTeb(void)
+{
+    TEB *teb;
+    __asm__( "movq %%gs:0x30,%0" : "=r"(teb) );
+    return teb;
 }

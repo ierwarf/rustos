@@ -122,17 +122,7 @@ impl WaylandState {
         ));
         state.alive = false;
         state.minimized = true;
-        state.pixels = Arc::default();
-        state.original_pixels = Arc::default();
-        state.original_width = 0;
-        state.original_height = 0;
-        state.width = 0;
-        state.height = 0;
-        state.stride_pixels = 0;
-        state.current_buffer = None;
-        state.content_version = next_content_version(state.content_version);
-        state.pending_buffer = None;
-        self.abandon_commits(&mut state);
+        self.clear_content(&mut state);
         let pending_releases = state.pending_buffer_releases.drain(..).collect::<Vec<_>>();
         state.pending_callbacks.clear();
         state.on_output = false;
@@ -145,6 +135,138 @@ impl WaylandState {
         self.mark_dirty();
         diag_line(format!("uiserver: retire_surface end surface={surface_id}"));
         true
+    }
+
+    /// Whether following `parent` links upward from `start` reaches `target`
+    /// (a cycle `xdg_toplevel.set_parent` must refuse).
+    pub(super) fn parent_chain_reaches(&self, start: Option<u32>, target: Option<u32>) -> bool {
+        let Some(target) = target else {
+            return false;
+        };
+        let mut cursor = start;
+        for _ in 0..MAX_WAYLAND_SURFACES {
+            let Some(id) = cursor else {
+                return false;
+            };
+            if id == target {
+                return true;
+            }
+            cursor = self
+                .find_surface_by_id(id)
+                .and_then(|surface| surface.lock().ok().and_then(|s| s.parent_surface_id));
+        }
+        true
+    }
+
+    /// A transient (`xdg_toplevel.set_parent`) is centered over its parent when
+    /// it first maps, the placement dialogs get on every desktop; the client's
+    /// own coordinates mean nothing to a compositor. The parent's center is
+    /// remembered so a later buffer of another size stays centered
+    /// (`apply_committed_buffer_frame`); a user move or resize drops it.
+    pub(super) fn center_over_parent_once(&mut self, shared: &Arc<Mutex<WaylandSurfaceState>>) {
+        let (parent_id, frame, decoration_server) = {
+            let Ok(mut state) = shared.lock() else {
+                return;
+            };
+            if state.on_output || state.placed_over_parent || state.is_child() {
+                return;
+            }
+            state.placed_over_parent = true;
+            let Some(parent_id) = state.parent_surface_id else {
+                return;
+            };
+            (parent_id, state.frame, state.decoration_server && !state.fullscreen)
+        };
+        let Some(parent) = self.find_surface_by_id(parent_id) else {
+            return;
+        };
+        let parent_frame = {
+            let Ok(parent) = parent.lock() else {
+                return;
+            };
+            if parent.minimized || parent.fullscreen {
+                return;
+            }
+            parent.frame
+        };
+        let center = (
+            parent_frame.x + parent_frame.width / 2,
+            parent_frame.y + parent_frame.height / 2,
+        );
+        let centered = Rect {
+            x: center.0.saturating_sub(frame.width / 2),
+            y: center.1.saturating_sub(frame.height / 2),
+            width: frame.width,
+            height: frame.height,
+        };
+        let placed = clamp_wayland_frame_with_decoration(
+            centered,
+            self.display_width,
+            self.display_height,
+            decoration_server,
+        );
+        if let Ok(mut state) = shared.lock() {
+            state.frame = placed;
+            state.parent_center = Some(center);
+        }
+        self.mark_dirty();
+    }
+
+    /// Whether an owner of `surface` is minimized: Windows hides an owned window
+    /// with its owner.
+    pub(super) fn owner_minimized(&self, surface: &WaylandSurfaceState) -> bool {
+        let mut cursor = surface.parent_surface_id;
+        for _ in 0..MAX_WAYLAND_SURFACES {
+            let Some(id) = cursor.filter(|id| *id != surface.surface_id) else {
+                return false;
+            };
+            let Some(owner) = self.find_surface_by_id(id) else {
+                return false;
+            };
+            let Ok(owner) = owner.lock() else {
+                return false;
+            };
+            if owner.minimized {
+                return true;
+            }
+            cursor = owner.parent_surface_id;
+        }
+        false
+    }
+
+    /// Drops everything a surface shows or has queued to show. The caller
+    /// releases `pending_buffer_releases` once it has dropped the lock.
+    fn clear_content(&mut self, state: &mut WaylandSurfaceState) {
+        state.pixels = Arc::default();
+        state.original_pixels = Arc::default();
+        state.original_width = 0;
+        state.original_height = 0;
+        state.width = 0;
+        state.height = 0;
+        state.stride_pixels = 0;
+        state.current_buffer = None;
+        state.content_version = next_content_version(state.content_version);
+        state.pending_buffer = None;
+        self.abandon_commits(state);
+    }
+
+    /// A surface that changes role (a subsurface or popup that becomes a
+    /// toplevel) starts unmapped: the content the old role showed is not the
+    /// new toplevel's, and `zxdg_decoration_manager_v1` refuses a decoration
+    /// once a buffer is attached.
+    pub(super) fn discard_content_for_new_role(&mut self, shared: &Arc<Mutex<WaylandSurfaceState>>) {
+        let releases = {
+            let Ok(mut state) = shared.lock() else {
+                return;
+            };
+            self.clear_content(&mut state);
+            state.pending_buffer_releases.drain(..).collect::<Vec<_>>()
+        };
+        for buffer in releases {
+            super::dmabuf::note_release(&buffer);
+            buffer.release();
+        }
+        self.mark_dirty();
     }
 
     /// Make a surface retired by `xdg_toplevel.destroy` usable for a new
@@ -205,6 +327,9 @@ impl WaylandState {
         state.decoration_configures.clear();
         state.decoration_ack_server = false;
         state.decoration_server = false;
+        state.parent_surface_id = None;
+        state.placed_over_parent = false;
+        state.parent_center = None;
         drop(state);
         if !self
             .surfaces
@@ -308,6 +433,7 @@ impl WaylandState {
         }
         state.frame.x = clamped.x;
         state.frame.y = clamped.y;
+        state.parent_center = None;
         drop(state);
         self.mark_dirty();
         true
@@ -538,6 +664,7 @@ impl WaylandState {
             state.pre_fullscreen_frame = None;
             state.resizing = true;
             state.resize_anchor = next_anchor;
+            state.parent_center = None;
             state.frame = clamped;
             true
         };

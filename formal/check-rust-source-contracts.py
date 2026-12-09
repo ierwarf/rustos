@@ -32,6 +32,8 @@ RETIRED_PATH_REFERENCES = {
         "consumed into syscalld routing; kernel/ps/src/user/linux.rs is the truth",
     "kernel/ps/src/multitask/syscall_simd.rs":
         "the per-syscall FPU snapshot was deleted, not relocated",
+    "services/runtimed/src/platform.rs":
+        "the Windows platform record is embedded and published by loaderd now",
 }
 
 HEADER_FIELDS = (
@@ -263,19 +265,27 @@ def check_documented_source_paths(errors: list[str]) -> int:
     return checked
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    docs_only = argv == ["--docs-only"]
+    if argv and not docs_only:
+        print("usage: check-rust-source-contracts.py [--docs-only]", file=sys.stderr)
+        return 2
     errors: list[str] = []
-    files = tracked_rust_files()
-    risks = risk_surface_paths()
-    debt = check_high_risk_headers(risks, errors)
-    check_debt_ledger(debt, errors)
-    check_production_markers(files, errors)
+    if not docs_only:
+        files = tracked_rust_files()
+        risks = risk_surface_paths()
+        debt = check_high_risk_headers(risks, errors)
+        check_debt_ledger(debt, errors)
+        check_production_markers(files, errors)
     documented = check_documented_source_paths(errors)
 
     if errors:
         for error in errors:
             print(f"rust source contract: {error}", file=sys.stderr)
         return 1
+    if docs_only:
+        print(f"rust doc path contracts passed documented_paths={documented}")
+        return 0
     print(
         "rust source contracts passed: "
         f"{len(files)} Rust files, {len(risks)} critical/high surfaces, "
@@ -285,4 +295,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

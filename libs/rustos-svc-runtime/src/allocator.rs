@@ -1,8 +1,8 @@
 //! Reclaiming allocator for long-lived RustOS policy services.
 //!
 //! The kernel supplies a bootstrap heap so service startup never depends on a
-//! userspace pager.  Freed allocations are returned to an address-ordered free
-//! list and adjacent spans are coalesced, which bounds resident memory by peak
+//! userspace pager. Freed allocations are returned to an address-ordered AVL
+//! index and adjacent spans coalesce, which bounds resident memory by peak
 //! live demand instead of cumulative allocation traffic.  If the bootstrap
 //! region cannot satisfy a request, a raw anonymous `mmap` adds another region.
 //!
@@ -33,7 +33,7 @@ use core::alloc::{GlobalAlloc, Layout};
 #[cfg(feature = "global-allocator")]
 use core::cell::UnsafeCell;
 #[cfg(feature = "global-allocator")]
-use core::mem::{align_of, size_of};
+use core::mem::size_of;
 #[cfg(feature = "global-allocator")]
 use core::ptr;
 #[cfg(feature = "global-allocator")]
@@ -51,11 +51,9 @@ const GROW_CHUNK_BYTES: usize = 1024 * 1024;
 const ALLOCATION_COOKIE: usize = 0x5255_5354_4f53_414c;
 
 #[cfg(feature = "global-allocator")]
-#[repr(C)]
-struct FreeBlock {
-    size: usize,
-    next: *mut FreeBlock,
-}
+mod free_spans;
+#[cfg(feature = "global-allocator")]
+use free_spans::{FreeSpans, ALIGN as FREE_ALIGN, NODE_BYTES as MIN_FREE_BYTES};
 
 #[cfg(feature = "global-allocator")]
 #[repr(C)]
@@ -66,10 +64,6 @@ struct AllocationHeader {
 }
 
 #[cfg(feature = "global-allocator")]
-const FREE_ALIGN: usize = align_of::<FreeBlock>();
-#[cfg(feature = "global-allocator")]
-const MIN_FREE_BYTES: usize = size_of::<FreeBlock>();
-#[cfg(feature = "global-allocator")]
 const HEADER_BYTES: usize = size_of::<AllocationHeader>();
 /// Smallest tail worth splitting off when an allocation shrinks in place.
 #[cfg(feature = "global-allocator")]
@@ -77,14 +71,12 @@ const SHRINK_SPLIT_BYTES: usize = 256;
 
 #[cfg(feature = "global-allocator")]
 struct AllocatorState {
-    free_head: *mut FreeBlock,
+    spans: FreeSpans,
 }
 
 #[cfg(feature = "global-allocator")]
 impl AllocatorState {
-    const EMPTY: Self = Self {
-        free_head: ptr::null_mut(),
-    };
+    const EMPTY: Self = Self { spans: FreeSpans::new() };
 
     unsafe fn add_region(&mut self, base: usize, len: usize) -> bool {
         let Some(start) = align_up(base, FREE_ALIGN) else {
@@ -97,72 +89,50 @@ impl AllocatorState {
         if end <= start || end - start < MIN_FREE_BYTES {
             return false;
         }
-        self.insert_free_span(start, end - start);
-        true
+        self.spans.add(start, end - start)
     }
 
     unsafe fn allocate(&mut self, layout: Layout) -> *mut u8 {
         let alignment = layout.align().max(FREE_ALIGN);
         let requested = layout.size().max(1);
-        let mut link: *mut *mut FreeBlock = &mut self.free_head;
-
-        while !(*link).is_null() {
-            let block = *link;
-            let block_start = block as usize;
-            let block_size = (*block).size;
-            let Some(block_end) = block_start.checked_add(block_size) else {
-                return ptr::null_mut();
-            };
-            let Some(user) = align_up(
-                match block_start.checked_add(HEADER_BYTES) {
-                    Some(value) => value,
-                    None => return ptr::null_mut(),
-                },
-                alignment,
-            ) else {
-                return ptr::null_mut();
-            };
+        let Some(minimum) = requested.checked_add(HEADER_BYTES) else { return ptr::null_mut() };
+        let fit = self.spans.first_fit(minimum.max(MIN_FREE_BYTES), |span| {
+            let block_end = span.start.checked_add(span.size)?;
+            let user = align_up(span.start.checked_add(HEADER_BYTES)?, alignment)?;
             let header_start = user - HEADER_BYTES;
-            let allocation_start = if header_start - block_start >= MIN_FREE_BYTES {
+            let allocation_start = if header_start - span.start >= MIN_FREE_BYTES {
                 header_start
             } else {
-                block_start
+                span.start
             };
-            let Some(requested_end) = user.checked_add(requested) else {
-                return ptr::null_mut();
-            };
-            let Some(mut allocation_end) = align_up(requested_end, FREE_ALIGN) else {
-                return ptr::null_mut();
-            };
-
-            if allocation_end <= block_end {
-                if block_end - allocation_end < MIN_FREE_BYTES {
-                    allocation_end = block_end;
-                }
-
-                let next = (*block).next;
-                *link = next;
-                if allocation_start - block_start >= MIN_FREE_BYTES {
-                    self.insert_free_span(block_start, allocation_start - block_start);
-                }
-                if block_end - allocation_end >= MIN_FREE_BYTES {
-                    self.insert_free_span(allocation_end, block_end - allocation_end);
-                }
-
-                let header = (user - HEADER_BYTES) as *mut AllocationHeader;
-                ptr::write(
-                    header,
-                    AllocationHeader {
-                        span_start: allocation_start,
-                        span_size: allocation_end - allocation_start,
-                        cookie: ALLOCATION_COOKIE ^ user,
-                    },
-                );
-                return user as *mut u8;
+            // Every live span must fit an in-band node when returned.
+            let end = user.checked_add(requested)?.max(allocation_start.checked_add(MIN_FREE_BYTES)?);
+            let mut allocation_end = align_up(end, FREE_ALIGN)?;
+            if allocation_end > block_end {
+                return None;
             }
-            link = &mut (*block).next;
+            if block_end - allocation_end < MIN_FREE_BYTES {
+                allocation_end = block_end;
+            }
+            Some((span.start, block_end, user, allocation_start, allocation_end))
+        });
+        let Some((start, end, user, alloc_start, alloc_end)) = fit else { return ptr::null_mut() };
+        self.spans.remove(start);
+        if alloc_start != start {
+            self.spans.insert_disjoint(start, alloc_start - start);
         }
-        ptr::null_mut()
+        if alloc_end != end {
+            self.spans.insert_disjoint(alloc_end, end - alloc_end);
+        }
+        ptr::write(
+            (user - HEADER_BYTES) as *mut AllocationHeader,
+            AllocationHeader {
+                span_start: alloc_start,
+                span_size: alloc_end - alloc_start,
+                cookie: ALLOCATION_COOKIE ^ user,
+            },
+        );
+        user as *mut u8
     }
 
     unsafe fn deallocate(&mut self, allocation: *mut u8) -> bool {
@@ -176,7 +146,9 @@ impl AllocatorState {
         }
         let span_start = (*header).span_start;
         let span_size = (*header).span_size;
-        if span_size < HEADER_BYTES
+        if span_size < MIN_FREE_BYTES
+            || !span_start.is_multiple_of(FREE_ALIGN)
+            || !span_size.is_multiple_of(FREE_ALIGN)
             || span_start > header_start
             || span_start
                 .checked_add(span_size)
@@ -185,8 +157,7 @@ impl AllocatorState {
             return false;
         }
         (*header).cookie = 0;
-        self.insert_free_span(span_start, span_size);
-        true
+        self.spans.add(span_start, span_size)
     }
 
     /// Resize a live allocation without moving it. Returns false when the
@@ -211,9 +182,10 @@ impl AllocatorState {
         if span_start > header_start || span_end < user {
             return false;
         }
+        let Some(minimum_end) = span_start.checked_add(MIN_FREE_BYTES) else { return false };
         let Some(wanted_end) = user
             .checked_add(new_size.max(1))
-            .and_then(|end| align_up(end, FREE_ALIGN))
+            .and_then(|end| align_up(end.max(minimum_end), FREE_ALIGN))
         else {
             return false;
         };
@@ -223,69 +195,27 @@ impl AllocatorState {
             let tail = span_end - wanted_end;
             if tail >= SHRINK_SPLIT_BYTES {
                 (*header).span_size = wanted_end - span_start;
-                self.insert_free_span(wanted_end, tail);
+                let added = self.spans.add(wanted_end, tail);
+                debug_assert!(added);
             }
             return true;
         }
-        // Growth: absorb the free block that starts exactly at the span end.
-        let mut link: *mut *mut FreeBlock = &mut self.free_head;
-        while !(*link).is_null() && (*link as usize) < span_end {
-            link = &mut (**link).next;
-        }
-        let block = *link;
-        if block.is_null() || block as usize != span_end {
-            return false;
-        }
-        let block_size = (*block).size;
-        let Some(block_end) = span_end.checked_add(block_size) else {
-            return false;
-        };
+        // Growth: absorb the free span that starts exactly at the live end.
+        let Some(block_size) = self.spans.size_at(span_end) else { return false };
+        let Some(block_end) = span_end.checked_add(block_size) else { return false };
         if wanted_end > block_end {
             return false;
         }
-        let next = (*block).next;
-        *link = next;
+        self.spans.remove(span_end);
         let mut new_end = wanted_end;
         if block_end - new_end < MIN_FREE_BYTES {
             new_end = block_end;
         }
         (*header).span_size = new_end - span_start;
         if block_end > new_end {
-            self.insert_free_span(new_end, block_end - new_end);
+            self.spans.insert_disjoint(new_end, block_end - new_end);
         }
         true
-    }
-
-    unsafe fn insert_free_span(&mut self, start: usize, size: usize) {
-        debug_assert_eq!(start & (FREE_ALIGN - 1), 0);
-        debug_assert!(size >= MIN_FREE_BYTES);
-
-        let block = start as *mut FreeBlock;
-        (*block).size = size;
-        (*block).next = ptr::null_mut();
-
-        let mut previous: *mut FreeBlock = ptr::null_mut();
-        let mut link: *mut *mut FreeBlock = &mut self.free_head;
-        while !(*link).is_null() && (*link as usize) < start {
-            previous = *link;
-            link = &mut (**link).next;
-        }
-        (*block).next = *link;
-        *link = block;
-
-        // Only the new span's neighbours can have become adjacent, so merge
-        // locally instead of rescanning the whole free list on every free.
-        let next = (*block).next;
-        if !next.is_null() && start.checked_add((*block).size) == Some(next as usize) {
-            (*block).size += (*next).size;
-            (*block).next = (*next).next;
-        }
-        if !previous.is_null()
-            && (previous as usize).checked_add((*previous).size) == Some(start)
-        {
-            (*previous).size += (*block).size;
-            (*previous).next = (*block).next;
-        }
     }
 }
 
@@ -625,7 +555,7 @@ mod tests {
         }
     }
 
-    /// Walk the free list and the live headers and assert the heap invariants:
+    /// Walk the free tree and the live headers and assert the heap invariants:
     /// free blocks are address-ordered, aligned, large enough, non-adjacent
     /// (fully coalesced) and disjoint from every live span; live spans are
     /// disjoint, contain their header and user bytes, and the free plus live
@@ -638,19 +568,16 @@ mod tests {
     ) {
         let state = &*allocator.state.get();
         let mut spans: std::vec::Vec<(usize, usize, bool)> = std::vec::Vec::new();
-        let mut block = state.free_head;
         let mut previous_end = 0_usize;
-        while !block.is_null() {
-            let start = block as usize;
-            let size = (*block).size;
+        state.spans.walk_checked(|span| {
+            let (start, size) = (span.start, span.size);
             assert_eq!(start & (FREE_ALIGN - 1), 0);
             assert!(size >= MIN_FREE_BYTES && size & (FREE_ALIGN - 1) == 0);
-            assert!(start >= previous_end, "free list unordered or overlapping");
+            assert!(start >= previous_end, "free spans unordered or overlapping");
             assert!(start != previous_end || previous_end == 0, "uncoalesced");
             previous_end = start + size;
             spans.push((start, size, true));
-            block = (*block).next;
-        }
+        });
         for &(allocation, layout, _) in live {
             let user = allocation as usize;
             assert_eq!(user % layout.align(), 0);
@@ -749,9 +676,12 @@ mod tests {
                 allocator.dealloc(allocation, layout);
             }
             let state = &*allocator.state.get();
-            assert!(!state.free_head.is_null());
-            assert!((*state.free_head).next.is_null(), "fully coalesced");
-            assert_eq!((*state.free_head).size, region_len);
+            let mut free = 0;
+            state.spans.walk_checked(|span| {
+                assert_eq!(span.size, region_len);
+                free += 1;
+            });
+            assert_eq!(free, 1, "fully coalesced");
         }
     }
 
@@ -789,7 +719,9 @@ mod tests {
             allocator.dealloc(moved, moved_layout);
             allocator.dealloc(pin, pin_layout);
             let state = &*allocator.state.get();
-            assert!((*state.free_head).next.is_null(), "fully coalesced");
+            let mut free = 0;
+            state.spans.walk_checked(|_| free += 1);
+            assert_eq!(free, 1, "fully coalesced");
         }
     }
 

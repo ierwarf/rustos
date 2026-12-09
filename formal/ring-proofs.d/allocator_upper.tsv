@@ -1,10 +1,14 @@
 # Allocator source with mapped host backing and tracked metadata access scopes.
-source	allocator_upper	allocator_upper	3	loom,shuttle	libs/rustos-svc-runtime/src/allocator.rs	service allocator real locking and mapped free-list operations
+source	allocator_upper	allocator_upper	3	loom,shuttle	libs/rustos-svc-runtime/src/allocator.rs	service allocator real locking and mapped AVL operations
+source	allocator_free_spans	allocator_upper	3	loom,shuttle	libs/rustos-svc-runtime/src/allocator/free_spans.rs	intrusive address-ordered free spans used by the live allocator
 source	allocator_upper_lock	allocator_upper	3	loom,shuttle	libs/rustos-svc-runtime/src/alloc_lock.rs	allocator futex lock protocol
 rule	allocator_upper	#[cfg(feature = "global-allocator")]	/* enable the production allocator body in the host proof */
 rule	allocator_upper	#[cfg(not(feature = "global-allocator"))]	#[cfg(any())]
 rule	allocator_upper	#[cfg(all(test, feature = "global-allocator"))]	#[cfg(any())]
 rule	allocator_upper	use crate::alloc_lock::{AllocLock, CONTENDED};	use super::allocator_upper_lock::{AllocLock, CONTENDED};
+rule	allocator_upper	mod free_spans;	use super::allocator_free_spans as free_spans;
+rule	allocator_free_spans	pub(super)	pub(crate)
+rule	allocator_free_spans	const fn new()	const  fn new()
 rule	allocator_upper	use crate::syscall;	use super::syscall;
 rule	allocator_upper	use crate::BootstrapHeap;	use super::BootstrapHeap;
 rule	allocator_upper	pub unsafe fn init(heap: BootstrapHeap)	#[cfg(any())] pub unsafe fn init(heap: BootstrapHeap)
@@ -18,3 +22,4 @@ rule	allocator_upper	unsafe fn allocate_with_growth<F>(	pub(crate) unsafe fn all
 rule	allocator_upper	word.as_ptr()	core::ptr::null()
 proof	allocator-upper-mapped-concurrent	loom+shuttle	allocator_upper	allocator_upper_mapped_concurrent	concurrent allocation and free use the production lock; two live ranges do not overlap and Loom tracks metadata under the lock
 proof	allocator-upper-real-lock	loom+shuttle	allocator_upper_lock	allocator_upper_lock_integration	production lock drives allocator mapped metadata operations
+proof	allocator-upper-avl-reclaim	loom+shuttle	allocator_free_spans	allocator_upper_avl_reclaims_concurrent_fragments	Real intrusive AVL coalesces concurrently freed alternating fragments into one reusable span under the production allocator lock

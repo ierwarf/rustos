@@ -221,6 +221,13 @@ fn build_windows_runtime_blob(
     } else {
         argv
     };
+    // The personality's machine facts (user, computer, paths) are the published
+    // platform's; the request only overrides them by name.
+    let platform = loaderd::windows_platform::platform()?;
+    let default_env = loaderd::windows_platform::default_environment(&platform);
+    let mut merged_env: Vec<&str> = env.to_vec();
+    loaderd::windows_platform::merge_defaults(&mut merged_env, &default_env);
+    let env = &merged_env[..];
     let command_line = loaderd::windows_strings::command_line(argv_view);
     let base_module_name = file_name_from_path(exec_path);
     let module_directory = directory_name_from_path(exec_path);
@@ -552,7 +559,7 @@ fn build_windows_runtime_blob(
             &builder.bytes[environment_w],
         )?;
         let total_end = wine_params_addr.checked_add(params_size).ok_or(EOVERFLOW)?;
-        build_and_map_wine_peb_teb_kusd(
+        build_and_map_wine_peb_teb(
             prepare_handle,
             wine_peb_addr,
             wine_teb_addr,
@@ -722,7 +729,7 @@ fn build_and_map_wine_process_parameters(
     Ok(alloc_size)
 }
 
-fn build_and_map_wine_peb_teb_kusd(
+fn build_and_map_wine_peb_teb(
     prepare_handle: u64,
     peb_addr: u64,
     teb_addr: u64,
@@ -756,7 +763,8 @@ fn build_and_map_wine_peb_teb_kusd(
     teb[0x28..0x30].copy_from_slice(&public_runtime_address.to_le_bytes()); // ArbitraryUserPointer
     teb[0x30..0x38].copy_from_slice(&teb_addr.to_le_bytes()); // Tib.Self
     teb[0x60..0x68].copy_from_slice(&peb_addr.to_le_bytes()); // Peb
-    teb[264..268].copy_from_slice(&0x0409_u32.to_le_bytes()); // CurrentLocale
+    // CurrentLocale (0x108) stays 0: `GetThreadLocale` then resolves it from the
+    // user LCID, which is the published platform profile (no locale literal here).
     map_data_pages_from_image(
         prepare_handle,
         &teb,
@@ -766,32 +774,8 @@ fn build_and_map_wine_peb_teb_kusd(
         PROC_BROKER_MAP_PRIVATE | PROC_BROKER_MAP_READ | PROC_BROKER_MAP_WRITE,
     )?;
 
-    let mut kusd = vec![0_u8; 4096];
-    kusd[0x004..0x008].copy_from_slice(&0x0100_0000_u32.to_le_bytes()); // TickCountMultiplier
-    let sysroot = "C:\\windows";
-    for (i, u) in sysroot.encode_utf16().enumerate() {
-        kusd[0x030 + i * 2..0x030 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
-    }
-    kusd[0x244..0x248].copy_from_slice(&0x0020_0000_u32.to_le_bytes()); // LargePageMinimum
-    kusd[0x260..0x264].copy_from_slice(&19045_u32.to_le_bytes()); // NtBuildNumber
-    kusd[0x264..0x268].copy_from_slice(&1_u32.to_le_bytes()); // NtProductType = WinNt
-    kusd[0x268] = 1; // ProductTypeIsValid
-    kusd[0x26a..0x26c].copy_from_slice(&9_u16.to_le_bytes()); // AMD64
-    kusd[0x26c..0x270].copy_from_slice(&10_u32.to_le_bytes()); // NtMajorVersion
-    kusd[0x270..0x274].copy_from_slice(&0_u32.to_le_bytes()); // NtMinorVersion
-    for feat in [2usize, 3, 6, 8, 9, 10, 12, 13, 14, 17, 23] {
-        kusd[0x274 + feat] = 1;
-    }
-    kusd[0x2d8..0x2dc].copy_from_slice(&1_u32.to_le_bytes()); // ActiveConsoleId
-    kusd[0x3c0..0x3c4].copy_from_slice(&1_u32.to_le_bytes()); // ActiveProcessorCount
-    map_data_pages_from_image(
-        prepare_handle,
-        &kusd,
-        0,
-        kusd_addr,
-        4096,
-        PROC_BROKER_MAP_PRIVATE | PROC_BROKER_MAP_READ,
-    )?;
+    // KUSER_SHARED_DATA is not built here: the kernel maps its live page at
+    // `kusd_addr` when the process is committed (`windows_kuser`).
     Ok(())
 }
 

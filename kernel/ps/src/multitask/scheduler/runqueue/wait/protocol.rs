@@ -58,6 +58,33 @@ pub(super) fn with_epoch<R>(epoch: &WaitEpochLeaf, f: impl FnOnce(&mut State) ->
     f(&mut epoch.lock())
 }
 
+/// Restores the partner's wait under the same leaf that protects exact wake
+/// observation. Changing only physical owner custody does not end a wait.
+pub(super) fn restore_paired_wait<R>(
+    owner: &RunOwnerWord,
+    epoch: &WaitEpochLeaf,
+    reason_id: &AtomicU64,
+    kind: u8,
+    id: u64,
+    break_to_blocked: impl FnOnce() -> R,
+) -> R {
+    with_epoch(epoch, |state| {
+        let previous_kind = owner.load().wait_reason_kind;
+        // ORDERING: reads the reason id after the packed reason kind, under the same leaf.
+        let previous_id = reason_id.load(Ordering::Acquire);
+        if (previous_kind, previous_id) != (kind, id) {
+            assert!(state.advance(), "paired break wait epoch exhausted");
+        }
+        let blocked = break_to_blocked();
+        // ORDERING: publish the reason id before the kind, still under the leaf.
+        reason_id.store(if kind == 0 { 0 } else { id }, Ordering::Release);
+        if kind != 0 {
+            owner.set_wait_reason(kind);
+        }
+        blocked
+    })
+}
+
 /// Publishes an arm and its exact reason in one owner-word edit. Refuses while
 /// a typed wake is pending, when the epoch is exhausted, or when the task is not
 /// `Running` with run intent (a terminal stop or a raced wake).
@@ -69,13 +96,17 @@ pub(super) fn try_publish_arm(
     id: u64,
 ) -> bool {
     with_epoch(epoch, |state| {
-        if !state.can_arm() || !state.advance() {
+        let Some(next) = state.serial.checked_add(1) else {
+            return false;
+        };
+        if !state.can_arm() {
             return false;
         }
         // ORDERING: same epoch leaf owns payload through the arm/reason CAS.
         // A pending typed wake cannot be overtaken by any later arm.
         let previous_id = reason_id.swap(id, Ordering::AcqRel);
         if owner.publish_wait_arm(kind) {
+            state.serial = next;
             return true;
         }
         // ORDERING: refused Running admission must not rewrite a blocked wait.
@@ -109,11 +140,14 @@ pub(super) fn try_cancel_arm(owner: &RunOwnerWord, epoch: &WaitEpochLeaf) -> boo
     })
 }
 
-/// Shared untyped wake CAS; also invalidates a captured typed admission.
+/// A successful untyped wake invalidates typed admission. A Paired owner
+/// can refuse the CAS, so leave the live epoch untouched on refusal.
 pub(super) fn wake(owner: &RunOwnerWord, epoch: &WaitEpochLeaf) {
     with_epoch(epoch, |state| {
-        assert!(state.advance(), "scheduler wait wake epoch exhausted");
-        owner.wake_wait_locked();
+        let next = state.serial.checked_add(1).expect("scheduler wait wake epoch exhausted");
+        if owner.wake_wait_locked() {
+            state.serial = next;
+        }
     });
 }
 

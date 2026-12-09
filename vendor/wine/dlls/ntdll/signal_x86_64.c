@@ -42,9 +42,94 @@
 /*******************************************************************
  *         syscalls
  */
+#ifdef __RUSTOS__
+/* NtCallbackReturn is implemented in-process (loader.c): callbacks run on the
+ * calling thread, so there is no kernel callback frame to unwind. */
+#define NtCallbackReturn rustos_syscall_NtCallbackReturn
+/* NtContinue is a user-mode context restore below: a syscall return cannot
+ * restore rcx, r11 or the xmm registers. */
+#define NtContinue rustos_syscall_NtContinue
+#define NtContinueEx rustos_syscall_NtContinueEx
+#endif
 #define SYSCALL_ENTRY(id,name,args) __ASM_SYSCALL_FUNC( id, name )
 ALL_SYSCALLS
+#ifdef __RUSTOS__
+#undef NtCallbackReturn
+#undef NtContinue
+#undef NtContinueEx
+#endif
 #undef SYSCALL_ENTRY
+
+#ifdef __RUSTOS__
+/*******************************************************************
+ *              NtContinue / NtContinueEx (NTDLL.@)
+ *
+ * Restores a full CONTEXT_CONTROL|CONTEXT_INTEGER context (plus xmm and mxcsr
+ * with CONTEXT_FLOATING_POINT) by building an iretq frame, so every general
+ * register including rcx and r11 comes back exactly. The alert flag and the
+ * NtContinueEx argument only matter for APC delivery, which does not go
+ * through here.
+ */
+__ASM_GLOBAL_FUNC( NtContinue,
+                   "movq %rcx,%r11\n\t"
+                   "movl 0x30(%r11),%eax\n\t"
+                   "movl %eax,%ecx\n\t"
+                   "andl $0x3,%ecx\n\t"
+                   "cmpl $0x3,%ecx\n\t"
+                   "jne 2f\n\t"                 /* control and integer parts are both required */
+                   "testl $0x8,%eax\n\t"
+                   "jz 1f\n\t"
+                   "ldmxcsr 0x34(%r11)\n\t"
+                   "movups 0x1a0(%r11),%xmm0\n\t"
+                   "movups 0x1b0(%r11),%xmm1\n\t"
+                   "movups 0x1c0(%r11),%xmm2\n\t"
+                   "movups 0x1d0(%r11),%xmm3\n\t"
+                   "movups 0x1e0(%r11),%xmm4\n\t"
+                   "movups 0x1f0(%r11),%xmm5\n\t"
+                   "movups 0x200(%r11),%xmm6\n\t"
+                   "movups 0x210(%r11),%xmm7\n\t"
+                   "movups 0x220(%r11),%xmm8\n\t"
+                   "movups 0x230(%r11),%xmm9\n\t"
+                   "movups 0x240(%r11),%xmm10\n\t"
+                   "movups 0x250(%r11),%xmm11\n\t"
+                   "movups 0x260(%r11),%xmm12\n\t"
+                   "movups 0x270(%r11),%xmm13\n\t"
+                   "movups 0x280(%r11),%xmm14\n\t"
+                   "movups 0x290(%r11),%xmm15\n"
+                   "1:\t"
+                   "movzwl 0x42(%r11),%ecx\n\t"  /* SegSs */
+                   "pushq %rcx\n\t"
+                   "pushq 0x98(%r11)\n\t"        /* Rsp */
+                   "movl 0x44(%r11),%ecx\n\t"    /* EFlags without NT/IOPL/VM */
+                   "andl $0x240dd5,%ecx\n\t"
+                   "orl $0x202,%ecx\n\t"
+                   "pushq %rcx\n\t"
+                   "movzwl 0x38(%r11),%ecx\n\t"  /* SegCs */
+                   "pushq %rcx\n\t"
+                   "pushq 0xf8(%r11)\n\t"        /* Rip */
+                   "movq 0x80(%r11),%rcx\n\t"
+                   "movq 0x88(%r11),%rdx\n\t"
+                   "movq 0x90(%r11),%rbx\n\t"
+                   "movq 0xa0(%r11),%rbp\n\t"
+                   "movq 0xa8(%r11),%rsi\n\t"
+                   "movq 0xb0(%r11),%rdi\n\t"
+                   "movq 0xb8(%r11),%r8\n\t"
+                   "movq 0xc0(%r11),%r9\n\t"
+                   "movq 0xc8(%r11),%r10\n\t"
+                   "movq 0xd8(%r11),%r12\n\t"
+                   "movq 0xe0(%r11),%r13\n\t"
+                   "movq 0xe8(%r11),%r14\n\t"
+                   "movq 0xf0(%r11),%r15\n\t"
+                   "movq 0x78(%r11),%rax\n\t"
+                   "movq 0xd0(%r11),%r11\n\t"
+                   "iretq\n"
+                   "2:\t"
+                   "movl $0xc000000d,%eax\n\t"   /* STATUS_INVALID_PARAMETER */
+                   "ret" )
+
+__ASM_GLOBAL_FUNC( NtContinueEx,
+                   "jmp " __ASM_NAME("NtContinue") )
+#endif
 
 
 /**************************************************************************
@@ -1151,6 +1236,11 @@ void WINAPI LdrInitializeThunk( CONTEXT *context, ULONG_PTR unk2, ULONG_PTR unk3
     }
     loader_init( context, (void **)&context->Rcx );
     TRACE_(relay)( "\1Starting thread proc %p (arg=%p)\n", (void *)context->Rcx, (void *)context->Rdx );
+    if (context->Rip == (ULONG_PTR)RtlUserThreadStart)
+    {
+        RtlUserThreadStart( (PRTL_THREAD_START_ROUTINE)context->Rcx, (void *)context->Rdx );
+        for (;;) NtTerminateThread( GetCurrentThread(), STATUS_SUCCESS );
+    }
     NtContinue( context, TRUE );
 #else
     loader_init( context, (void **)&context->Rcx );

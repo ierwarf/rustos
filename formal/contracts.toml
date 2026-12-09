@@ -621,6 +621,12 @@ flows = ["service-heap-lifecycle"]
 reason = "Every long-lived policy service shares this allocator; cumulative leaks or corrupt reuse can terminate multiple core owners."
 
 [[risk_surfaces]]
+path = "libs/rustos-svc-runtime/src/allocator/free_spans.rs"
+severity = "critical"
+flows = ["service-heap-lifecycle"]
+reason = "The intrusive index owns all free extents; rotations and coalescing must preserve exact span backing and the fit bound."
+
+[[risk_surfaces]]
 path = "services/syscalld/src/linux_policy.rs"
 severity = "critical"
 flows = ["memory-map", "service-heap-lifecycle", "cpu-affinity-observation", "task-affinity-lifecycle"]
@@ -1313,6 +1319,36 @@ path = "services/devmgrd/src/main.rs"
 severity = "critical"
 flows = ["commercial-envelope", "service-call-authority"]
 reason = "Device discovery and delegated ioctl policy can mint kernel capabilities and must remain bounded and owner-authenticated."
+
+[[risk_surfaces]]
+path = "services/winsrvd/src/main.rs"
+severity = "high"
+flows = ["service-call-authority"]
+reason = "Win32 window/message server bootstrap owns per-session socket, SHM session publication, and client thread lifecycle for untrusted PE processes."
+
+[[risk_surfaces]]
+path = "services/winsrvd/src/listener.rs"
+severity = "critical"
+flows = ["winsrvd-session-ingress"]
+reason = "The session socket node is connectable by every desktop principal; peer identity, replacement of a stale node and the bound on a stalled client decide who can reach window state."
+
+[[risk_surfaces]]
+path = "services/winsrvd/src/conn.rs"
+severity = "critical"
+flows = ["winsrvd-session-ingress"]
+reason = "Hello admission, frame decoding and the output bound turn untrusted client bytes into window-server requests."
+
+[[risk_surfaces]]
+path = "services/winsrvd/src/wire.rs"
+severity = "critical"
+flows = ["winsrvd-session-ingress"]
+reason = "Request framing bounds and the hello check are the only validation before a request reaches a handler."
+
+[[risk_surfaces]]
+path = "services/winsrvd/src/handlers.rs"
+severity = "high"
+flows = ["service-call-authority"]
+reason = "Win32 server request dispatch enforces caller pid/tid ownership over USER handles, queues, input state, clipboard, and desktop state."
 
 [[source_mappings]]
 path = "kernel/src/main.rs"
@@ -2788,6 +2824,10 @@ path = "libs/rustos-svc-runtime/src/allocator.rs"
 models = ["service-heap-lifecycle/ServiceHeapLifecycle"]
 
 [[source_mappings]]
+path = "libs/rustos-svc-runtime/src/allocator/free_spans.rs"
+models = ["service-heap-lifecycle/ServiceHeapLifecycle"]
+
+[[source_mappings]]
 path = "services/syscalld/src/linux_policy.rs"
 models = [
     "cpu-affinity-observation/CpuAffinityObservation",
@@ -2966,6 +3006,18 @@ path = "services/devmgrd/src/main.rs"
 models = [
     "commercial-service-envelope/CommercialServiceEnvelope",
     "devmgrd-sessiond-isolation/DevmgrdSessiondIsolation",
+    "service-call-authority/ServiceCallAuthority",
+]
+
+[[source_mappings]]
+path = "services/winsrvd/src/main.rs"
+models = [
+    "service-call-authority/ServiceCallAuthority",
+]
+
+[[source_mappings]]
+path = "services/winsrvd/src/handlers.rs"
+models = [
     "service-call-authority/ServiceCallAuthority",
 ]
 

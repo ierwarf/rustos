@@ -24,6 +24,7 @@ fn window(outer: Rect, alpha: u32) -> WaylandWindowSnapshot {
         server_decoration: true,
         drag_icon: false,
         popup: false,
+        parent_surface_id: None,
         content_version: 1,
         damage: Rect::empty(),
         pixels: Arc::new(vec![(alpha << 24) | 0x123456; width * height]),

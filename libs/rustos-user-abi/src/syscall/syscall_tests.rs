@@ -123,11 +123,13 @@ fn large_vfs_write_requires_exact_bounded_file_cursor_envelope() {
 #[test]
 fn small_read_reply_is_exact_and_cannot_export_bytes_on_error() {
     use super::{
-        VFS_IPC_OP_PREAD64, VFS_PREAD_FLAG_SMALL_REPLY, VFS_SMALL_READ_MAX_BYTES,
-        decode_vfs_small_read,
+        VFS_IPC_OP_PREAD64, VFS_PREAD_FLAG_SMALL_REPLY, VFS_PREAD_HINT_SEQUENTIAL,
+        VFS_SMALL_READ_MAX_BYTES, decode_vfs_small_read,
     };
     let mut request = VfsIpcRequest { op: VFS_IPC_OP_PREAD64,
         flags: VFS_PREAD_FLAG_SMALL_REPLY, arg1: VFS_SMALL_READ_MAX_BYTES as u64, ..VfsIpcRequest::default() };
+    assert!(request.wants_small_read_reply());
+    request.arg2 = VFS_PREAD_HINT_SEQUENTIAL;
     assert!(request.wants_small_read_reply());
     request.arg1 = VFS_SMALL_READ_MAX_BYTES as u64 + 1;
     assert!(!request.wants_small_read_reply());
@@ -1018,5 +1020,33 @@ fn vfs_clean_cache_broker_abi_layout_and_ops_are_stable() {
             VFS_CLEAN_CACHE_OP_ACK_DIRTY,
         ],
         [1, 2, 3, 4, 5, 6, 7]
+    );
+}
+
+#[test]
+fn every_win32_offload_op_is_classified_and_policy_ops_are_validated() {
+    use super::{
+        SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY, SYSCALL_OFFLOAD_OP_WIN32_WAIT_OBJECT,
+        SYSCALL_OFFLOAD_OP_WIN32_WRITE_FILE, Win32OffloadPolicy, win32_offload_policy,
+    };
+    // 80..=117 are all assigned Win32 offload ops; anything outside is not one.
+    for op in 80_u16..=117 {
+        assert_ne!(win32_offload_policy(op), Win32OffloadPolicy::Unknown, "op {op}");
+    }
+    for op in [0_u16, 79, 118, 1000] {
+        assert_eq!(win32_offload_policy(op), Win32OffloadPolicy::Unknown, "op {op}");
+    }
+    assert_eq!(win32_offload_policy(SYSCALL_OFFLOAD_OP_WIN32_WRITE_FILE), Win32OffloadPolicy::Static);
+    assert_eq!(
+        win32_offload_policy(SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY),
+        Win32OffloadPolicy::Static
+    );
+    assert_eq!(
+        win32_offload_policy(super::SYSCALL_OFFLOAD_OP_WIN32_QUERY_SYSTEM_INFORMATION),
+        Win32OffloadPolicy::Validated
+    );
+    assert_eq!(
+        win32_offload_policy(SYSCALL_OFFLOAD_OP_WIN32_WAIT_OBJECT),
+        Win32OffloadPolicy::Unconditional
     );
 }

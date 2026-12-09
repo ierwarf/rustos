@@ -23,9 +23,6 @@
  *
  */
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <pthread.h>
 #include "ntstatus.h"

@@ -80,6 +80,12 @@ pub struct ProcessSecurityContext {
     gid: u32,
     euid: u32,
     egid: u32,
+    /// Saved set-user/group ids (`setresuid`). The single owner of every
+    /// process id a personality observes: Linux `setuid` and friends write
+    /// here, so credential consumers (peer credentials, `/proc`, IPC stamps,
+    /// `logical_admin`) never see a stale copy.
+    suid: u32,
+    sgid: u32,
     /// `PR_SET_NO_NEW_PRIVS`: one-way per-process flag. Inherited by fork and
     /// preserved across exec (`for_exec`); RustOS has no setuid/file-capability
     /// exec path, so recording it is the whole truthful behavior today.
@@ -115,6 +121,8 @@ impl ProcessSecurityContext {
             gid,
             euid: uid,
             egid: gid,
+            suid: uid,
+            sgid: gid,
             no_new_privs: false,
             dumpable: true,
             oom_score_adj: 0,
@@ -135,6 +143,8 @@ impl ProcessSecurityContext {
             gid,
             euid,
             egid,
+            suid: euid,
+            sgid: egid,
             no_new_privs: false,
             dumpable: true,
             oom_score_adj: 0,
@@ -153,6 +163,8 @@ impl ProcessSecurityContext {
             self.euid,
             self.egid,
         );
+        next.suid = self.suid;
+        next.sgid = self.sgid;
         next.no_new_privs = self.no_new_privs;
         next.oom_score_adj = self.oom_score_adj;
         next.capabilities = self.capabilities;
@@ -195,15 +207,31 @@ impl ProcessSecurityContext {
         self.egid
     }
 
-    fn set_uid(&mut self, uid: u32) {
-        self.uid = uid;
-        self.euid = uid;
-        self.logical_admin = self.uid == 0 && self.gid == 0 && self.euid == 0 && self.egid == 0;
+    pub fn suid(self) -> u32 {
+        self.suid
     }
 
-    fn set_gid(&mut self, gid: u32) {
-        self.gid = gid;
-        self.egid = gid;
+    pub fn sgid(self) -> u32 {
+        self.sgid
+    }
+
+    /// `(real, effective, saved)` of the user or the group id.
+    pub fn ids(self, group: bool) -> [u32; 3] {
+        if group {
+            [self.gid, self.egid, self.sgid]
+        } else {
+            [self.uid, self.euid, self.suid]
+        }
+    }
+
+    /// Replaces the user or group id triple. `logical_admin` follows the ids:
+    /// a process that drops root is no longer root-equivalent for kernel policy.
+    fn set_ids(&mut self, group: bool, [real, effective, saved]: [u32; 3]) {
+        if group {
+            (self.gid, self.egid, self.sgid) = (real, effective, saved);
+        } else {
+            (self.uid, self.euid, self.suid) = (real, effective, saved);
+        }
         self.logical_admin = self.uid == 0 && self.gid == 0 && self.euid == 0 && self.egid == 0;
     }
 }
@@ -242,12 +270,6 @@ pub const LINUX_DEFAULT_UMASK: u32 = 0o022;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LinuxPosixPolicy {
-    pub uid: u32,
-    pub gid: u32,
-    pub euid: u32,
-    pub egid: u32,
-    pub suid: u32,
-    pub sgid: u32,
     pub rlimits: [LinuxRlimit; LINUX_RLIMIT_COUNT],
     pub umask: u32,
     pub nice: i32,
@@ -288,14 +310,8 @@ impl LinuxPosixPolicy {
         limits
     }
 
-    pub fn from_security(security: ProcessSecurityContext) -> Self {
+    pub fn new() -> Self {
         Self {
-            uid: security.uid(),
-            gid: security.gid(),
-            euid: security.euid(),
-            egid: security.egid(),
-            suid: security.euid(),
-            sgid: security.egid(),
             rlimits: Self::default_rlimits(),
             umask: LINUX_DEFAULT_UMASK,
             nice: 0,
@@ -524,7 +540,7 @@ impl WindowsLoadedModule {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WindowsProcessRuntimeState {
     pub image_base: u64,
     pub image_size: u64,
@@ -572,6 +588,7 @@ pub struct WindowsProcessRuntimeState {
     pub strerror_eio_ptr: u64,
     pub strerror_erange_ptr: u64,
     pub strerror_unknown_ptr: u64,
+    pub ki_user_exception_dispatcher: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -587,16 +604,23 @@ pub struct Win32SectionObject {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Win32ThreadHandleObject {
     pub handle: u64,
+    pub owner_pid: u64,
     pub tid: u64,
     pub teb_address: u64,
     pub start_address: u64,
-    pub suspended: bool,
+    pub deferred_activation: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Win32ProcessHandleObject {
     pub handle: u64,
     pub pid: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Win32JobHandleObject {
+    pub handle: u64,
+    pub job_id: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -653,11 +677,51 @@ pub struct Win32NsiHandleObject {
     pub handle: u64,
 }
 
+/// Enabled and removed privileges of one token: bit `n` of each mask is entry
+/// `n` of the table the Windows token owner (`kernel-compat` `token.rs`) defines.
+/// A fresh token holds its default-enabled privileges (`SeChangeNotifyPrivilege`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Win32TokenPrivileges {
+    pub enabled: u32,
+    pub removed: u32,
+}
+
+impl Win32TokenPrivileges {
+    /// Bit 1 is `SeChangeNotifyPrivilege`, the only privilege a standard user
+    /// token enables by default.
+    pub const DEFAULT_ENABLED: u32 = 0b0_0010;
+}
+
+impl Default for Win32TokenPrivileges {
+    fn default() -> Self {
+        Self { enabled: Self::DEFAULT_ENABLED, removed: 0 }
+    }
+}
+
+/// An open token handle. A handle of the process's own token names the shared
+/// `Win32ProcessObjects::primary_token`; a duplicate carries its own copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Win32TokenHandleObject {
+    pub handle: u64,
+    pub kind: Win32TokenKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Win32TokenKind {
+    /// The process token itself.
+    Process,
+    /// `NtDuplicateToken` result. `impersonation_level` is `None` for a primary token.
+    Copy { impersonation_level: Option<u32>, privileges: Win32TokenPrivileges },
+}
+
+pub use super::win32_vma::Win32VmaMap;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Win32MappedView {
     pub base: u64,
     pub size: u64,
     pub allocation_base: u64,
+    pub allocation_protect: u32,
     pub state: u32,
     pub protect: u32,
     pub mem_type: u32,
@@ -669,18 +733,35 @@ pub struct Win32ProcessObjects {
     pub next_event_seq: u64,
     pub next_mutant_seq: u64,
     pub next_semaphore_seq: u64,
+    pub next_iocp_seq: u64,
+    pub next_timer_seq: u64,
     pub next_thread_seq: u64,
     pub next_process_seq: u64,
+    pub next_job_seq: u64,
     pub next_key_seq: u64,
     pub next_obj_dir_seq: u64,
     pub next_symlink_seq: u64,
     pub next_afd_seq: u64,
     pub next_nsi_seq: u64,
+    pub next_token_seq: u64,
+    /// `ProcessDefaultHardErrorMode` (`SetErrorMode`).
+    pub default_hard_error_mode: u32,
+    /// Resolution (100 ns) this process asked of the system timer through
+    /// `NtSetTimerResolution`; `0` when it asked for none.
+    pub timer_resolution_request: u32,
+    /// Privilege state shared by every handle of the process token.
+    pub primary_token: Win32TokenPrivileges,
+    pub tokens: Vec<Win32TokenHandleObject>,
     pub sections: Vec<Win32SectionObject>,
     /// Event, mutant and semaphore handles; the handle range selects the kind.
     pub sync: Vec<Win32SyncHandle>,
     pub threads: Vec<Win32ThreadHandleObject>,
+    /// Exit status a thread passed to `NtTerminateThread`, keyed by thread id,
+    /// for `GetExitCodeThread` after it ended. Dropped with the last handle of
+    /// the thread.
+    pub thread_exit_codes: BTreeMap<u64, u32>,
     pub processes: Vec<Win32ProcessHandleObject>,
+    pub jobs: Vec<Win32JobHandleObject>,
     pub keys: Vec<Win32KeyHandleObject>,
     pub obj_dirs: Vec<Win32ObjDirHandleObject>,
     pub symlinks: Vec<Win32SymlinkHandleObject>,
@@ -688,7 +769,8 @@ pub struct Win32ProcessObjects {
     pub dir_paths: Vec<(u64, String)>,
     pub afd_sockets: Vec<Win32AfdSocketObject>,
     pub nsi_handles: Vec<Win32NsiHandleObject>,
-    pub vmas: Vec<Win32MappedView>,
+    pub write_watch_regions: Vec<(u64, u64)>,
+    pub vmas: Win32VmaMap,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -882,7 +964,7 @@ impl UserProcessState {
         let security = ProcessSecurityContext::new(logical_admin);
         let mut local = Box::new(UserProcessLocal {
             linux_sigactions: [LinuxSigAction::default(); MAX_SIGNAL_NUMBER + 1],
-            linux_posix: LinuxPosixPolicy::from_security(security),
+            linux_posix: LinuxPosixPolicy::new(),
             windows_runtime,
             win32_objects: Win32ProcessObjects::default(),
             handles: HandleTable::new(),
@@ -1636,8 +1718,9 @@ impl UserProcessState {
         self.local.exec_path()
     }
 
-    pub fn set_uid(&mut self, uid: u32) {
-        self.local.security.set_uid(uid);
+    /// Replaces the user (`group == false`) or group id triple of the process.
+    pub fn set_ids(&mut self, group: bool, ids: [u32; 3]) {
+        self.local.security.set_ids(group, ids);
     }
 
     /// One-way: there is deliberately no way to clear the flag.
@@ -1662,10 +1745,6 @@ impl UserProcessState {
     pub fn set_oom_score_adj(&mut self, value: i64) -> Option<()> {
         self.local.security.oom_score_adj = i16::try_from(value).ok().filter(|v| (-1000..=1000).contains(v))?;
         Some(())
-    }
-
-    pub fn set_gid(&mut self, gid: u32) {
-        self.local.security.set_gid(gid);
     }
 
     /// Pin open-description reference drops while a concurrent `fork` acquires
@@ -2000,6 +2079,37 @@ mod tests {
         assert_eq!(admin.gid(), 0);
         assert_eq!(admin.euid(), 0);
         assert_eq!(admin.egid(), 0);
+    }
+
+    #[test]
+    fn dropping_ids_updates_the_one_credential_store_and_ends_logical_admin() {
+        use crate::user::process_state::UserProcessState;
+        use kernel_mm::api::ProcessAddressSpace;
+        let mut state = UserProcessState::new(
+            ProcessAddressSpace::empty_for_tests(),
+            Some(crate::user::linux::LinuxProcessState::default()),
+            None, None, None, true, "/p",
+        );
+        assert!(state.security().is_logical_admin());
+        assert_eq!(state.security().ids(false), [0, 0, 0]);
+
+        // Every consumer reads the same triple, so a privilege drop is seen by
+        // peer credentials, /proc and the admin check alike.
+        state.set_ids(false, [1000, 1000, 1000]);
+        assert_eq!(state.security().ids(false), [1000, 1000, 1000]);
+        assert_eq!(state.security().euid(), 1000);
+        assert!(!state.security().is_logical_admin());
+
+        // Saved ids survive exec and fork (copied by value) with the rest.
+        state.set_ids(false, [1000, 1001, 1002]);
+        let exec = state.security().for_exec();
+        assert_eq!(exec.ids(false), [1000, 1001, 1002]);
+
+        // Dropping only the group also ends root-equivalence.
+        state.set_ids(false, [0, 0, 0]);
+        assert!(state.security().is_logical_admin());
+        state.set_ids(true, [1000, 1000, 1000]);
+        assert!(!state.security().is_logical_admin());
     }
 
     #[test]

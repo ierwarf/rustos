@@ -89,6 +89,14 @@ fn pin_unix_socket(fd: u64) -> Option<PinnedUnixSocket> {
     .flatten()
 }
 
+/// Process id of the peer of the connected stream socket `fd`, or `None` when
+/// `fd` is not a connected socket of the caller.
+pub(in crate::user::syscall) fn connected_peer_pid(fd: u64) -> Option<u64> {
+    let sock = pin_unix_socket(fd)?;
+    let pid = sock.0.peer_credentials().pid();
+    (pid > 0).then_some(pid as u64)
+}
+
 fn current_credentials() -> SocketCredentials {
     let pid = multitask::current_user_process_id().unwrap_or(0) as i32;
     let (uid, gid) = multitask::with_current_process_credentials(|sec| (sec.euid(), sec.egid()))

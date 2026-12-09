@@ -2038,7 +2038,7 @@ fn render_dock_gpu_texture(state: &AppState) -> Result<(Rect, Vec<u32>), GpuScen
         for (index, window) in state
             .wayland_windows
             .iter()
-            .filter(|window| !window.drag_icon && !window.popup)
+            .filter(|window| window.has_taskbar_slot())
             .enumerate()
         {
             let rect = taskbar_slot_rect(
@@ -2702,7 +2702,7 @@ fn render_scene_layers(
     }
     for (index, window) in wayland_windows
         .iter()
-        .filter(|window| !window.drag_icon && !window.popup)
+        .filter(|window| window.has_taskbar_slot())
         .enumerate()
     {
         let rect = taskbar_slot_rect(width, height, console_windows.len().saturating_add(index));

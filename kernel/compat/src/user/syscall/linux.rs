@@ -16,7 +16,7 @@ mod ipc_profile;
 pub(crate) mod ipc_server_profile;
 mod kernel_vfs;
 mod memory_ops;
-mod mm_broker_ops;
+pub(super) mod mm_broker_ops;
 mod mm_direct_ops;
 mod mm_query_ops;
 mod mm_request_lease;
@@ -41,6 +41,7 @@ mod support;
 mod syscalld_ops;
 mod win32_ui_transport;
 pub(super) use win32_ui_transport::dispatch_win32_ui;
+use win32_ui_transport::syscall_rustos_winsrv_signal;
 
 pub(super) fn debug_print(ptr: u64, len: u64) -> u64 {
     debug_ops::syscall_linux_rustos_debug_print(ptr, len)
@@ -272,6 +273,15 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
             syscall_linux_rustos_smp_qualification_bind(rdi)
         }
         linux_abi::SYS_RUSTOS_PROC_EXIT_WATCH => syscall_linux_rustos_proc_exit_watch(rdi),
+        rustos_user_abi::syscall::SYS_RUSTOS_WINSRV_SIGNAL => {
+            syscall_rustos_winsrv_signal(rdi, rsi)
+        }
+        rustos_user_abi::syscall::SYS_RUSTOS_WINSRV_SESSION_PUBLISH => {
+            win32_ui_transport::syscall_rustos_winsrv_session_publish(rdi)
+        }
+        rustos_user_abi::syscall::SYS_RUSTOS_WIN32_PLATFORM_PUBLISH => {
+            win32_ui_transport::syscall_rustos_win32_platform_publish(rdi, rsi)
+        }
         linux_abi::SYS_RUSTOS_SPAWN_EXEC => syscall_linux_loader_spawn_exec(rdi),
         SYS_RUSTOS_SCHED_DEMOTE_SELF => syscall_linux_rustos_sched_demote_self(),
         linux_abi::SYS_RUSTOS_PROC_PREPARE_BROKER => {

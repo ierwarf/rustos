@@ -132,6 +132,7 @@ impl Grant {
 }
 
 pub(in crate::multitask) fn linux_mask(target: u64, online: u64) -> Result<u64, AffinityError> {
+    // abi(guard): thread affinity grant of a Linux task
     Grant::current(target, UserAbi::Linux)?.mask(online)
 }
 pub(in crate::multitask) fn set(

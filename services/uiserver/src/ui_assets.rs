@@ -281,6 +281,29 @@ fn load_after_volume_ready(path: &Path, waited: &mut bool) -> Result<UiAssets, S
         .map_err(|failure| failure.message().to_string())
 }
 
+/// Parse the fallback face once, however many roles name it.
+fn load_fallback_face(
+    faces: &mut BTreeMap<PathBuf, Arc<fontdue::Font>>,
+    path: &Path,
+) -> Result<Arc<fontdue::Font>, String> {
+    if let Some(face) = faces.get(path) {
+        return Ok(Arc::clone(face));
+    }
+    let bytes = ui_config::read_bounded(path, MAX_FONT_FILE_BYTES)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    // Captions are drawn one `char` at a time, so GSUB-only glyphs are unused.
+    let settings = fontdue::FontSettings {
+        load_substitutions: false,
+        ..fontdue::FontSettings::default()
+    };
+    let face = Arc::new(
+        fontdue::Font::from_bytes(bytes, settings)
+            .map_err(|err| format!("cannot parse {}: {err}", path.display()))?,
+    );
+    faces.insert(path.to_path_buf(), Arc::clone(&face));
+    Ok(face)
+}
+
 fn read_error(path: &Path, what: &str, err: &std::io::Error) -> LoadError {
     let message = format!("cannot read {what}{}: {err}", path.display());
     // An oversized file stays oversized. Anything else, including "no such
@@ -328,8 +351,19 @@ impl UiAssets {
                 faces.insert(path.clone(), Arc::new(face));
             }
             let scaled_spec = spec.scaled(config.display_scale_percent);
-            let atlas = build_atlas(&faces[&path], &scaled_spec)
+            let mut atlas = build_atlas(&faces[&path], &scaled_spec)
                 .map_err(|err| LoadError::Invalid(format!("font {}: {err}", path.display())))?;
+            if let Some(fallback) = &spec.fallback {
+                let fallback_path = base.join(fallback);
+                // Hangul captions are an enhancement: without the face the
+                // role keeps drawing `?`, and everything else still loads.
+                match load_fallback_face(&mut faces, &fallback_path) {
+                    Ok(face) => atlas = atlas.with_fallback(face, &scaled_spec, &faces[&path]),
+                    Err(message) => crate::sys::diag_line(format!(
+                        "uiserver: fallback font unavailable role={role:?}: {message}"
+                    )),
+                }
+            }
             atlases.insert(*role, atlas);
         }
         let summary = format!(
@@ -343,9 +377,11 @@ impl UiAssets {
         let retained_faces = config
             .fonts
             .values()
-            .filter_map(|spec| {
-                let path = base.join(&spec.file);
-                faces.get(&path).map(|face| (spec.file.clone(), Arc::clone(face)))
+            .flat_map(|spec| std::iter::once(&spec.file).chain(spec.fallback.as_ref()))
+            .filter_map(|file| {
+                faces
+                    .get(&base.join(file))
+                    .map(|face| (file.clone(), Arc::clone(face)))
             })
             .collect();
         Ok(Self {
@@ -365,7 +401,10 @@ impl UiAssets {
         for (role, spec) in &config.fonts {
             let face = self.faces.get(&spec.file)?;
             let scaled_spec = spec.scaled(scale.percent());
-            let atlas = build_atlas(face, &scaled_spec).ok()?;
+            let mut atlas = build_atlas(face, &scaled_spec).ok()?;
+            if let Some(fallback) = spec.fallback.as_ref().and_then(|file| self.faces.get(file)) {
+                atlas = atlas.with_fallback(Arc::clone(fallback), &scaled_spec, face);
+            }
             atlases.insert(*role, atlas);
         }
         Some(Self {
@@ -435,6 +474,25 @@ mod tests {
             assert!(matches!(a.alpha, std::borrow::Cow::Borrowed(_)));
             assert!(matches!(a.glyphs, std::borrow::Cow::Borrowed(_)));
         }
+    }
+
+    #[test]
+    fn the_shipped_runtime_bundle_rasterizes_hangul_captions() {
+        let runtime = UiAssets::load(&repo_bundle_config()).expect("shipped runtime bundle");
+        for role in [FontRole::UiMedium, FontRole::UiLarge] {
+            let atlas = runtime.atlas(role).unwrap();
+            let fallback = atlas.fallback.as_ref().expect("Hangul fallback configured");
+            for ch in ['가', '카', '톡', '힣', 'ㅋ'] {
+                let glyph = fallback.glyph(ch).unwrap_or_else(|| panic!("{role:?} has no {ch}"));
+                assert!(glyph.metrics.width > 0 && glyph.metrics.height == atlas.line_height);
+                assert!(glyph.alpha.iter().any(|a| *a != 0), "{ch} has no ink");
+            }
+            assert!(fallback.glyph('A').is_some(), "ASCII subset is present");
+            assert!(fallback.glyph('\u{1F600}').is_none(), "emoji is outside the subset");
+        }
+        assert!(runtime.atlas(FontRole::Terminal).unwrap().fallback.is_none());
+        let rescaled = runtime.rescaled(UiScale::new(100).unwrap()).expect("rescale");
+        assert!(rescaled.atlas(FontRole::UiMedium).unwrap().fallback.is_some());
     }
 
     #[test]

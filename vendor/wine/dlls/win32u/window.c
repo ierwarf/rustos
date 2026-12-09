@@ -19,9 +19,6 @@
  */
 
 
-#if 0
-#pragma makedep unix
-#endif
 
 #include <assert.h>
 
@@ -5983,7 +5980,10 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     ex_style = cs.dwExStyle & ~WS_EX_LAYERED;
     if (!(win = create_window_handle( parent, owner, class_name, class_instance,
                                       &cs, ansi, style, ex_style )))
+    {
+        ERR("WINDBG_NTUSER_CW step=handle cls=%s err=%lx\n", debugstr_us(class_name), RtlGetLastWin32Error());
         return 0;
+    }
     hwnd = win->handle;
 
     /* Fill the window structure */
@@ -6025,10 +6025,11 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     cbtc.lpcs = &cs;
     if (call_hooks( WH_CBT, HCBT_CREATEWND, (WPARAM)hwnd, (LPARAM)&cbtc, sizeof(cbtc) ))
     {
+        ERR("WINDBG_NTUSER_CW step=cbt cls=%s hwnd=%p err=%lx\n", debugstr_us(class_name), hwnd, RtlGetLastWin32Error());
         free_window_handle( hwnd );
         return 0;
     }
-    if (!(win = get_win_ptr( hwnd ))) return 0;
+    if (!(win = get_win_ptr( hwnd ))) { ERR("WINDBG_NTUSER_CW step=winptr cls=%s hwnd=%p\n", debugstr_us(class_name), hwnd); return 0; }
 
     /*
      * Correct the window styles.
@@ -6101,6 +6102,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     surface = get_window_surface( hwnd, SWP_NOZORDER | SWP_NOACTIVATE, FALSE, &new_rects, &surface_rect );
     if (!apply_window_pos( hwnd, 0, SWP_NOZORDER | SWP_NOACTIVATE, surface, &new_rects, NULL ))
     {
+        ERR("WINDBG_NTUSER_CW step=pos1 cls=%s hwnd=%p err=%lx\n", debugstr_us(class_name), hwnd, RtlGetLastWin32Error());
         if (surface) window_surface_release( surface );
         goto failed;
     }
@@ -6111,7 +6113,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     TRACE( "hwnd %p cs %d,%d %dx%d %s\n", hwnd, cs.x, cs.y, cs.cx, cs.cy, debugstr_window_rects(&new_rects) );
     if (!send_message_timeout( hwnd, WM_NCCREATE, 0, (LPARAM)&cs, SMTO_NORMAL, 0, ansi ))
     {
-        WARN( "%p: aborted by WM_NCCREATE\n", hwnd );
+        ERR("WINDBG_NTUSER_CW step=nccreate cls=%s hwnd=%p err=%lx\n", debugstr_us(class_name), hwnd, RtlGetLastWin32Error());
         goto failed;
     }
 
@@ -6145,11 +6147,14 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
 
     /* send WM_CREATE */
     if (send_message_timeout( hwnd, WM_CREATE, 0, (LPARAM)&cs, SMTO_NORMAL, 0, ansi ) == -1)
+    {
+        ERR("WINDBG_NTUSER_CW step=wmcreate cls=%s hwnd=%p err=%lx\n", debugstr_us(class_name), hwnd, RtlGetLastWin32Error());
         goto failed;
+    }
 
     /* call the driver */
 
-    if (!user_driver->pCreateWindow( hwnd )) goto failed;
+    if (!user_driver->pCreateWindow( hwnd )) { ERR("WINDBG_NTUSER_CW step=driver cls=%s hwnd=%p err=%lx\n", debugstr_us(class_name), hwnd, RtlGetLastWin32Error()); goto failed; }
 
     NtUserNotifyWinEvent( EVENT_OBJECT_CREATE, hwnd, OBJID_WINDOW, 0 );
 

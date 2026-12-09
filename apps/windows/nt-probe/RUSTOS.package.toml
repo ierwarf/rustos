@@ -1,0 +1,17 @@
+id = "nt-probe"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "mingw-c-exe"
+source = "main.c"
+extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows", "-ladvapi32"]
+
+[install]
+path = "apps/windows/nt-probe/nt-probe.exe"
+
+[[desktop.entries]]
+display_name = "nt probe"
+console_hosted = false
+weight_micros = 100

@@ -37,6 +37,21 @@ pub enum Win32SyncBody {
         max_count: i32,
         count: AtomicI32,
     },
+    IoCompletion {
+        max_concurrency: u32,
+    },
+    /// A waitable timer. Its signal state is derived from `due_ns`, so no
+    /// kernel timer callback is needed: a waiter observes it lazily and the
+    /// wait loop sleeps until the earliest armed `due_ns` of its objects.
+    Timer {
+        /// `NotificationTimer` (stays signaled) rather than `SynchronizationTimer`.
+        manual_reset: bool,
+        fired: AtomicBool,
+        /// Absolute monotonic nanoseconds of the next expiry; `0` when disarmed.
+        due_ns: AtomicU64,
+        /// Repeat period in nanoseconds; `0` for a one-shot timer.
+        period_ns: AtomicU64,
+    },
 }
 
 #[derive(Debug)]
@@ -91,6 +106,22 @@ impl Win32SyncObject {
             Win32SyncBody::Semaphore {
                 max_count,
                 count: AtomicI32::new(count),
+            },
+        )
+    }
+
+    pub fn io_completion(name: Option<String>, max_concurrency: u32) -> Arc<Self> {
+        Self::new(name, Win32SyncBody::IoCompletion { max_concurrency })
+    }
+
+    pub fn timer(name: Option<String>, manual_reset: bool) -> Arc<Self> {
+        Self::new(
+            name,
+            Win32SyncBody::Timer {
+                manual_reset,
+                fired: AtomicBool::new(false),
+                due_ns: AtomicU64::new(0),
+                period_ns: AtomicU64::new(0),
             },
         )
     }

@@ -19,5 +19,9 @@ rustos-release-verifier = { path = "../../libs/rustos-release-verifier" }
 rustos-component-model = { path = "../../libs/rustos-component-model" }
 sha2 = { version = "0.10", default-features = false }
 
+[build-dependencies]
+platform-profile = { path = "../../libs/platform-profile" }
+
 [dev-dependencies]
+platform-profile = { path = "../../libs/platform-profile" }
 ed25519-dalek = { version = "2", default-features = false }

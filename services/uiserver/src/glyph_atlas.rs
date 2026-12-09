@@ -3,6 +3,8 @@
 use crate::ui_config::FontSpec;
 use fontdue::{Font, Metrics};
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const ASCII_START: u8 = 32;
 const ASCII_END: u8 = 126;
@@ -29,17 +31,114 @@ pub(crate) struct GlyphAtlas {
     pub(crate) line_height: usize,
     pub(crate) cell_width: usize,
     pub(crate) monospace: bool,
+    /// Rasterizes the characters outside printable ASCII (Hangul captions)
+    /// from a second face, on first use. `None` draws them as `?`.
+    pub(crate) fallback: Option<Arc<FallbackRaster>>,
 }
 
-/// Rasterize printable ASCII of `face` as `spec` describes. Each glyph gets a
-/// cell as tall as the line, with the baseline placed so text of the same face
-/// lines up when drawn at one `y`.
-pub(crate) fn build_atlas(face: &Font, spec: &FontSpec) -> Result<GlyphAtlas, String> {
+/// One glyph rasterized on demand: a `width` x `line_height` alpha cell.
+#[derive(Debug)]
+pub(crate) struct RasterGlyph {
+    pub(crate) metrics: GlyphMetrics,
+    pub(crate) alpha: Vec<u8>,
+}
+
+/// More glyphs than any window title needs; the cache is dropped when it fills
+/// so a hostile title stream cannot grow it without bound.
+const MAX_FALLBACK_CACHE_GLYPHS: usize = 4096;
+
+/// A second face that covers the characters the ASCII atlas does not, laid out
+/// on the primary face's line and baseline so mixed text stays aligned.
+pub(crate) struct FallbackRaster {
+    face: Arc<Font>,
+    px: f32,
+    line_height: usize,
+    baseline: isize,
+    cache: Mutex<HashMap<char, Option<Arc<RasterGlyph>>>>,
+}
+
+impl std::fmt::Debug for FallbackRaster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackRaster")
+            .field("px", &self.px)
+            .field("line_height", &self.line_height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FallbackRaster {
+    /// The glyph of `ch`, or `None` when the face has no such character.
+    pub(crate) fn glyph(&self, ch: char) -> Option<Arc<RasterGlyph>> {
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(hit) = cache.get(&ch) {
+                return hit.clone();
+            }
+        }
+        let built = self.rasterize(ch).map(Arc::new);
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() >= MAX_FALLBACK_CACHE_GLYPHS {
+                cache.clear();
+            }
+            cache.insert(ch, built.clone());
+        }
+        built
+    }
+
+    fn rasterize(&self, ch: char) -> Option<RasterGlyph> {
+        if self.face.lookup_glyph_index(ch) == 0 {
+            return None;
+        }
+        let (metrics, bitmap) = self.face.rasterize(ch, self.px);
+        let width = measured_cell_width(&metrics, false);
+        if width > MAX_GLYPH_CELL_WIDTH {
+            return None;
+        }
+        let alpha = rasterize_glyph_cell(
+            width,
+            self.line_height,
+            self.baseline,
+            false,
+            &metrics,
+            &bitmap,
+        );
+        Some(RasterGlyph {
+            metrics: GlyphMetrics {
+                width,
+                height: self.line_height,
+                advance: width,
+                atlas_offset: 0,
+            },
+            alpha,
+        })
+    }
+}
+
+impl GlyphAtlas {
+    /// Lets this role draw the characters of `face` that its ASCII atlas lacks.
+    pub(crate) fn with_fallback(mut self, face: Arc<Font>, spec: &FontSpec, primary: &Font) -> Self {
+        if self.monospace {
+            return self;
+        }
+        let Ok((line_height, baseline)) = line_layout(primary, spec) else {
+            return self;
+        };
+        self.fallback = Some(Arc::new(FallbackRaster {
+            face,
+            px: f32::from(spec.size_px),
+            line_height,
+            baseline,
+            cache: Mutex::new(HashMap::new()),
+        }));
+        self
+    }
+}
+
+/// Line height and baseline row of `face` as `spec` sizes it.
+fn line_layout(face: &Font, spec: &FontSpec) -> Result<(usize, isize), String> {
     let px = f32::from(spec.size_px);
     let line_metrics = face
         .horizontal_line_metrics(px)
         .ok_or_else(|| "font has no horizontal metrics".to_string())?;
-
     let natural_line_height = line_metrics.new_line_size.ceil().max(1.0) as usize;
     let line_height = spec.line_height_px.map_or(natural_line_height, usize::from);
     if line_height > MAX_GLYPH_CELL_WIDTH {
@@ -49,6 +148,15 @@ pub(crate) fn build_atlas(face: &Font, spec: &FontSpec) -> Result<GlyphAtlas, St
     }
     let baseline = line_metrics.ascent.ceil() as isize
         + line_height.saturating_sub(natural_line_height) as isize / 2;
+    Ok((line_height, baseline))
+}
+
+/// Rasterize printable ASCII of `face` as `spec` describes. Each glyph gets a
+/// cell as tall as the line, with the baseline placed so text of the same face
+/// lines up when drawn at one `y`.
+pub(crate) fn build_atlas(face: &Font, spec: &FontSpec) -> Result<GlyphAtlas, String> {
+    let px = f32::from(spec.size_px);
+    let (line_height, baseline) = line_layout(face, spec)?;
 
     let mut rasterized = Vec::with_capacity(GLYPH_COUNT);
     let mut monospace_width = 0usize;
@@ -123,6 +231,7 @@ pub(crate) fn build_atlas(face: &Font, spec: &FontSpec) -> Result<GlyphAtlas, St
         line_height,
         cell_width,
         monospace: spec.monospace,
+        fallback: None,
     })
 }
 

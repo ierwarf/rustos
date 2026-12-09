@@ -70,6 +70,17 @@ enum XtaskCommand {
     },
     #[command(name = "dev-plan")]
     DevPlan,
+    /// Check the ratchet on code that branches on the process ABI
+    /// (`UserAbi::Linux` / `UserAbi::Windows`).
+    ///
+    /// Fails when an untagged site appears that
+    /// `docs/ai/abi-branch-baseline.tsv` does not list.
+    #[command(name = "abi-branches")]
+    AbiBranches {
+        /// Regenerate the baseline instead of checking.
+        #[arg(long)]
+        write: bool,
+    },
     /// Inventory timeouts and polling in Ring 3 services and check the ratchet.
     ///
     /// Fails when an untagged sleep, duration literal or timing constant appears
@@ -308,6 +319,10 @@ pub(crate) fn run() -> Result<()> {
         let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
         return crate::dev::print_plan(&root);
     }
+    if let Some(XtaskCommand::AbiBranches { write }) = &cli.command {
+        let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
+        return crate::abi_branch_audit::run(&root, *write);
+    }
     if let Some(XtaskCommand::Timeouts { write }) = &cli.command {
         let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
         return crate::timeout_audit::run(&root, *write);
@@ -343,6 +358,9 @@ pub(crate) fn run() -> Result<()> {
             dry_run,
         }) => build::clean(&config, stale, scratch, auto, dry_run),
         Some(XtaskCommand::DevPlan) => unreachable!("dev-plan returned before loading config"),
+        Some(XtaskCommand::AbiBranches { .. }) => {
+            unreachable!("abi-branches returned before loading config")
+        }
         Some(XtaskCommand::Timeouts { .. }) => {
             unreachable!("timeouts returned before loading config")
         }

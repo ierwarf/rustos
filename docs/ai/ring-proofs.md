@@ -65,8 +65,21 @@ The first audit batch added 21 dual-backend witnesses and one Loom-only
 witness. See `formal/ring-proof-kernel/*_evidence.md` for each lane's checked
 invariants and open paths. Production transitions with modeled payload or
 wake delivery do not certify their production callers or hardware plumbing.
-The combined proof runner uses serial test execution: parallel focused runs
-reported Shuttle execution-state diagnostics despite returning success.
+The runner keeps loom/shuttle serial (`--test-threads=1`): parallel focused
+runs reported Shuttle execution-state diagnostics despite returning success.
+Speed comes from running that serial suite in the background beside Kani, and
+from verifying every registered Kani harness in one `cargo kani -j` call
+(`RING_PROOFS_KANI_JOBS`, default capped at 12). `formal/check-kani-output.py`
+attributes each result block to the harness its thread started and requires
+`VERIFICATION:- SUCCESSFUL` plus a satisfied cover; harnesses it cannot prove
+are re-run alone, so a CBMC timeout under load still gets an attributable
+verdict. In `verify-all.sh` the lane is wrapped by `formal/lane-cache.py`
+(`[lane.ring-proofs]` in `formal/lane-scopes.toml`): an unchanged scope is
+reused, a changed registered source or registry reruns it. Measured once on
+this host: cold run 3 min 10 s, unchanged rerun 0.6 s.
+The win32 stop protocol has a separate saturation harness
+(`suspend_count_saturates_at_the_maximum`, `win32-stop-count-saturates`),
+split out so the phase-invariant harness keeps its small unwind bound.
 
 - **Pager policy:** observing a field from a new publication must invalidate
   the old snapshot sequence. Each policy field now publishes with Release and
@@ -126,7 +139,7 @@ and assembly arrival remain separate boundaries. The task-table publication
 and retry-queue witnesses use production install/enqueue/pop code; they do not
 cover real intrusive queue reuse or scheduler `record_on`/`service_with`.
 
-The service allocator exercises its real lock and free list on host memory;
+The service allocator exercises its real lock and free-span index on host memory;
 Loom tracks the metadata access and both backends check two live ranges for
 overlap. Real futex, growth and realloc are not included in that witness.
 Additional witnesses cover procd SLOW queue custody, heartbeat startup rollback,
@@ -142,6 +155,39 @@ custody in initd, rootd billing, syscalld file-map, runtimed exit watches,
 netd poll reattachment, and Wayland snapshot release. None of those proves
 external broker/HAL/IPC behavior; the remaining resident IPC transition
 still needs the actual owner CAS and resident hook in the same witness.
+
+## Windows startup follow-up
+
+The registry now binds both backends to the production sources below. The
+suite does not count per-file atomic uses as coverage; only the stated
+transition is established.
+
+| Source-bound witness | Covered | Outside the witness |
+| --- | --- | --- |
+| `paired-wait-*` | Owner-word pair dissolution, exact retry epoch, and refused arm/wake under the epoch leaf | IRQ masking, scheduler frame/pin custody, servicing a real remote retry and KakaoTalk timing |
+| `allocator-upper-avl-reclaim` | Production heap lock and intrusive AVL coalescing of interleaved frees, then allocation without growth | Real futex, kernel mmap, arbitrary heap layouts and whole-service behavior |
+| `win32-apc-*` | Single-slot publication, stale reap versus reuse, exactly one untorn delivery, and publish before notification against a modeled waiter lock | Target liveness hooks, real alertable waiter/dispatch, more than one slot |
+| `kuser-*` | Exact frame/bias publication and shared-page writer admission | x86 `KSYSTEM_TIME`/QPC readers, Wine volatile loads, frame ownership and local IRQ latency |
+| `process-identity-checked-payload` | Production release/acquire bridge for exact job and exception-dispatcher scalars | Actual process-table writer lock, mapped user dispatch, MM-owner pointer and lifetime checks |
+
+Both backends failed the original scheduler protocol: a refused arm and a
+refused wake left the owner and reason intact while advancing its epoch. The
+fix advances only on success; restoring the same wait after pair dissolution
+also keeps its serial. The old sequential witness expected refused arms to
+advance, so it now checks the corrected contract. These are scheduler defects,
+not evidence that they caused the recorded five-second application stalls.
+
+The APC audit found a scan/reuse race with the old shared `READY` value: a
+stalled reclaimer could remove a different target's subsequent APC. Exact,
+non-reused READY tickets close that race, and the consumer reads data only
+while it owns the ticket. KUSER's frame and bias were elected independently;
+now one installer owns both. The ordinary VFS and NT optimizations (mount
+borrows, proof-bound FAT reads, read-ahead sizing, short memfd reads, approved
+arguments and queued reply consumption) are sequential or use one existing
+lock; use native tests and the existing deadline model rather than duplicate
+concurrency fixtures for them. Cross-language winsrvd/Wine shared memory,
+Win32 waiter-to-scheduler notification, and HAL exception hook/IDT installation
+remain distinct integration/proof work, not verified by these tests.
 
 ## Findings
 
@@ -308,3 +354,19 @@ These run the selected production protocol sources with model synchronization.
 The application/TCP state machines under the net state mutex, exact ref-ACK
 wire validation, and smoltcp reset delivery are not modelled packet-by-packet;
 use the native netd suites and `service-mutation-recovery` contract there.
+
+## Win32 thread suspend/context protocol (`win32_stop`)
+
+`formal/ring-proofs.d/win32_stop.tsv` covers `ThreadStopWord`
+(`kernel/ps/src/multitask/scheduler/thread_stop_protocol.rs`):
+- Kani (`win32-stop-bounds-and-phase`, `win32-stop-wake-handoff-kani`): bounded
+  `0..=127` suspend counter, `Active` / `!pending_wake` invariants at `0`,
+  monotonic retirement freeze, and deferred-wake handoff.
+- Loom + Shuttle (`win32-stop-wake-vs-resume`, `win32-stop-concurrent-counts`,
+  `win32-stop-quiescence-context`): linearizability between concurrent
+  `suspend` / `resume` / `defer_wake_if_suspended` / `try_mark_stopped` /
+  `mark_retired` transitions without stranded or double wakeups.
+
+Real scheduler CPU parking (`win32_stop.rs`), IPI delivery, and Ring3/syscall
+frame reads/writes sit above this atomic state machine and are validated by
+native tests and `nt-probe` in 4-vCPU KVM.

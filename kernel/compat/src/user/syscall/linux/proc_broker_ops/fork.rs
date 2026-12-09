@@ -239,6 +239,7 @@ fn build_fork_bootstrap(
     child_thread_state.pending_sigchld_events = 0;
 
     let mut bootstrap = multitask::UserTaskBootstrap::new(
+        // abi(identity): fork and clone create Linux tasks
         crate::user::abi::UserAbi::Linux,
         VirtAddr::new(args.registers.rip),
         VirtAddr::new(if args.stack_ptr != 0 {

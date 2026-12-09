@@ -57,8 +57,8 @@ static inline void *get_dispatcher( const char *name )
     void **dispatcher;
 
     LdrGetDllHandle( NULL, 0, &ntdll_name, &module );
-    dispatcher = RtlFindExportedRoutineByName( module, "__wine_unix_call_dispatcher" );
-    return dispatcher ? *dispatcher : (void *)unix_call_fallback;
+    dispatcher = RtlFindExportedRoutineByName( module, name );
+    return (dispatcher && *dispatcher) ? *dispatcher : (void *)unix_call_fallback;
 }
 
 static NTSTATUS WINAPI unix_call_init( unixlib_handle_t handle, unsigned int code, void *args )

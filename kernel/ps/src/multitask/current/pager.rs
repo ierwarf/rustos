@@ -131,6 +131,29 @@ pub fn publish_pager_vma_for_process(
     template: rustos_user_abi::pager::PagerVmRegionWire,
     ceiling: usize,
 ) -> Result<rustos_user_abi::pager::PagerVmRegionWire, crate::multitask::pager_vma::PagerVmaError> {
+    publish_pager_vma_inner(process_id, expected, template, ceiling, true)
+}
+
+/// Publishes one private anonymous VMA over leaves that the caller has already
+/// materialized in the page table (for example, eager PE section streaming or
+/// privatized file views). Preserves stack-guard, `ExpectedMm`, VMA non-overlap,
+/// ceiling, and `ExecMemoryPolicy` checks without requiring empty PTEs.
+pub fn publish_resident_pager_vma_for_process(
+    process_id: u64,
+    expected: Option<crate::multitask::pager_vma::ExpectedMm>,
+    template: rustos_user_abi::pager::PagerVmRegionWire,
+    ceiling: usize,
+) -> Result<rustos_user_abi::pager::PagerVmRegionWire, crate::multitask::pager_vma::PagerVmaError> {
+    publish_pager_vma_inner(process_id, expected, template, ceiling, false)
+}
+
+fn publish_pager_vma_inner(
+    process_id: u64,
+    expected: Option<crate::multitask::pager_vma::ExpectedMm>,
+    template: rustos_user_abi::pager::PagerVmRegionWire,
+    ceiling: usize,
+    require_vacant: bool,
+) -> Result<rustos_user_abi::pager::PagerVmRegionWire, crate::multitask::pager_vma::PagerVmaError> {
     let retained = process_table::retain_process_by_pid(process_id)
         .ok_or(crate::multitask::pager_vma::PagerVmaError::Stale)?;
     let page_count = usize::try_from(
@@ -143,12 +166,14 @@ pub fn publish_pager_vma_for_process(
         if !state.mapping_below_stack_guard(template.start, template.end) {
             return Err(crate::multitask::pager_vma::PagerVmaError::Denied);
         }
-        let vacant = state
-            .address_space()
-            .user_range_is_unmapped(VirtAddr::new(template.start), page_count)
-            .map_err(|_| crate::multitask::pager_vma::PagerVmaError::Pressure)?;
-        if !vacant {
-            return Err(crate::multitask::pager_vma::PagerVmaError::Overlap);
+        if require_vacant {
+            let vacant = state
+                .address_space()
+                .user_range_is_unmapped(VirtAddr::new(template.start), page_count)
+                .map_err(|_| crate::multitask::pager_vma::PagerVmaError::Pressure)?;
+            if !vacant {
+                return Err(crate::multitask::pager_vma::PagerVmaError::Overlap);
+            }
         }
         let identity = retained
             .live_identity()
@@ -215,6 +240,23 @@ pub fn current_pager_vma_snapshot(
         let (task_id, handle, process) = published_current_pager_binding()
             .ok_or(crate::multitask::pager_vma::PagerVmaError::Stale)?;
         let region = crate::multitask::pager_vma::lookup(handle, process, address, access)?;
+        Ok(crate::multitask::pager_vma::PagerVmaSnapshot {
+            task_id,
+            process_id: process.process_id(),
+            region,
+        })
+    })
+}
+
+/// Resolve one current-task committed region without access-mask denial (for `PAGE_GUARD` faults).
+pub fn current_pager_committed_vma_snapshot(
+    address: u64,
+) -> Result<crate::multitask::pager_vma::PagerVmaSnapshot, crate::multitask::pager_vma::PagerVmaError>
+{
+    interrupts::without_interrupts(|| {
+        let (task_id, handle, process) = published_current_pager_binding()
+            .ok_or(crate::multitask::pager_vma::PagerVmaError::Stale)?;
+        let region = crate::multitask::pager_vma::lookup_committed(handle, process, address)?;
         Ok(crate::multitask::pager_vma::PagerVmaSnapshot {
             task_id,
             process_id: process.process_id(),

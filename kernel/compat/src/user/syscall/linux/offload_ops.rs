@@ -226,6 +226,7 @@ pub(super) fn map_lifecycle_notify_for_consumer(
         | PageTableFlags::USER_ACCESSIBLE
         | PageTableFlags::NO_EXECUTE;
     let Some(result) = multitask::with_current_user_process_state_mut(|_, abi, process_state| {
+        // abi(guard): the operation exists for one personality only
         if abi != crate::user::abi::UserAbi::Linux {
             return Err(LINUX_ENOSYS);
         }

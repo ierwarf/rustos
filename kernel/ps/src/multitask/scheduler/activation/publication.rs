@@ -144,6 +144,7 @@ fn commit_with_notify<G>(
             owner.cohort.unsuspend(slot, id),
             "activation lost exact cohort member"
         );
+        crate::multitask::task_table::get(slot).win32_stop.reset_running();
         let lifecycle = identity::lifecycle(slot);
         if lifecycle.retired {
             continue;

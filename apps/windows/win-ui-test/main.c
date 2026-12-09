@@ -20,19 +20,6 @@ static void trace(const char *text, size_t size)
 static WCHAR typed[48];
 static unsigned count, clicks;
 
-/* The compositor caption font currently covers printable ASCII only. Show
- * the exact UTF-16 units there rather than disguising two valid Korean
- * characters as two identical replacement glyphs. */
-static unsigned display_char(WCHAR *out, WCHAR ch)
-{
-    static const WCHAR hex[] = L"0123456789ABCDEF";
-    if (ch >= 32 && ch <= 126) { out[0] = ch; return 1; }
-    out[0] = 'U'; out[1] = '+';
-    for (unsigned i = 0; i < 4; ++i) out[i + 2] = hex[(ch >> (12 - 4 * i)) & 15];
-    out[6] = ' ';
-    return 7;
-}
-
 static void title(HWND hwnd)
 {
     WCHAR out[128];
@@ -51,8 +38,8 @@ static void title(HWND hwnd)
         out[n++] = ':';
         out[n++] = ' ';
         for (unsigned i = count > 10 ? count - 10 : 0; i < count; ++i)
-            n += display_char(out + n, typed[i]);
-        if (preview) { out[n++] = '['; n += display_char(out + n, preview); out[n++] = ']'; }
+            out[n++] = typed[i];
+        if (preview) { out[n++] = '['; out[n++] = preview; out[n++] = ']'; }
     }
     out[n] = 0;
     SetWindowTextW(hwnd, out);
@@ -83,6 +70,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 fill(dc, (RECT){32 + i * 12, 185, 40 + i * 12, 215},
                      typed[i] >= 0x3130 ? RGB(239, 189, 91) : RGB(181, 205, 240));
             SetPixel(dc, 24, 24, RGB(255, 255, 255));
+            /* Hangul through GDI: the default GUI font has no Hangul glyphs,
+             * so this only renders when the font link to the CJK face works. */
+            static const WCHAR sample[] =
+                L"\xd55c\xae00" L" " L"\xd45c\xc2dc" L" " L"\xc2dc\xd5d8" L" | Hangul";
+            HGDIOBJ old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            TextOutW(dc, 40, 60, sample, (int)(sizeof(sample) / sizeof(*sample)) - 1);
+            SelectObject(dc, old);
         }
         if (!EndPaint(hwnd, &paint)) TRACE("win ui test: paint failed\n");
         return 0;
@@ -126,6 +122,45 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 }
 
+/* An owned, borderless popup like an application's own message box: the
+ * application centers it on its owner in screen coordinates, as Windows
+ * documents for dialogs, and expects the desktop to keep it there. */
+static LRESULT CALLBACK popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(hwnd, &paint);
+        RECT client;
+        if (dc && GetClientRect(hwnd, &client)) {
+            fill(dc, client, RGB(250, 250, 250));
+            fill(dc, (RECT){0, client.bottom - 40, client.right, client.bottom}, RGB(32, 153, 119));
+            SetBkMode(dc, TRANSPARENT);
+            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+            static const WCHAR text[] = L"owned popup";
+            TextOutW(dc, 16, 16, text, (int)(sizeof(text) / sizeof(*text)) - 1);
+        }
+        if (dc) EndPaint(hwnd, &paint);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void open_owned_popup(HINSTANCE instance, HWND owner)
+{
+    static const WCHAR name[] = L"RustOS.WinUiTest.Popup";
+    WNDCLASSW cls = {.lpfnWndProc = popup_proc, .hInstance = instance, .lpszClassName = name};
+    const int width = 300, height = 140;
+    if (!RegisterClassW(&cls)) return;
+    /* A MessageBox-style dialog: managed (captioned) toplevel owned by the
+     * main window. Its screen position is deliberately arbitrary: the
+     * compositor, not the coordinates, decides where an owned dialog goes. */
+    if (!CreateWindowExW(WS_EX_DLGMODALFRAME, name, L"owned dialog",
+                         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, 16, 16, width, height,
+                         owner, NULL, instance, NULL))
+        TRACE("win ui test: popup create failed\n");
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmdline, int show)
 {
     (void)prev; (void)cmdline; (void)show;
@@ -137,6 +172,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmdline, int show)
         NULL, NULL, instance, NULL);
     if (!hwnd) { TRACE("win ui test: create failed\n"); return 1; }
     UpdateWindow(hwnd);
+    open_owned_popup(instance, hwnd);
     MSG event;
     int status;
     while ((status = GetMessageW(&event, NULL, 0, 0)) > 0) {

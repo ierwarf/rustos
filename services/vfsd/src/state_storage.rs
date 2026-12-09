@@ -2,7 +2,9 @@
 
 use rustos_user_abi::syscall::{
     ProductExecutableSnapshotEvidence, VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
+    VFS_PREAD_HINT_SEQUENTIAL,
 };
+use vfsd::read_ahead::ReadAheadWindow;
 
 static DATA_FAT_MOUNTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -743,12 +745,16 @@ impl VfsState {
             }
             return storage.read_node(handle.mount_id, handle.node, start, &mut dest[..want]);
         }
+        let sequential = request.op == VFS_IPC_OP_PREAD64
+            && request.arg2 == VFS_PREAD_HINT_SEQUENTIAL
+            && self.inotify.total_watch_count() == 0;
         storage.read_open_path_into(
             handle.mount_id,
             handle.path.as_str(),
             handle.len,
             request.pid,
             id,
+            sequential,
             start,
             dest,
         )
@@ -842,9 +848,10 @@ impl VfsStorage {
         if let Some(read) = early_system::read(path, start, dest)? {
             return Ok(read);
         }
-        self.read_mounted_path_into(path, file_len, false, 0, start, dest)
+        self.read_mounted_path_into(path, file_len, false, 0, false, start, dest)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_open_path_into(
         &mut self,
         mount_id: u64,
@@ -852,6 +859,7 @@ impl VfsStorage {
         fallback_len: u64,
         pid: u64,
         remote_id: u64,
+        sequential: bool,
         start: u64,
         dest: &mut [u8],
     ) -> Result<usize, i32> {
@@ -871,7 +879,7 @@ impl VfsStorage {
                 return Ok(read);
             }
         }
-        self.read_mounted_path_into(path, fallback_len, true, remote_id, start, dest)
+        self.read_mounted_path_into(path, fallback_len, true, remote_id, sequential, start, dest)
     }
 
     fn resolve_mount_for_read(&mut self, path: &str) -> Result<alloc::sync::Arc<ReadResolveEntry>, i32> {
@@ -922,12 +930,14 @@ impl VfsStorage {
         Ok(resolved)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_mounted_path_into(
         &mut self,
         path: &str,
         fallback_len: u64,
         resolve_open_len: bool,
         remote_id: u64,
+        sequential: bool,
         start: u64,
         dest: &mut [u8],
     ) -> Result<usize, i32> {
@@ -973,6 +983,7 @@ impl VfsStorage {
             &resolved.volume,
             resolved.read_map_source.as_deref(),
             remote_id,
+            sequential,
             file_len,
             start,
             dest,
@@ -988,6 +999,7 @@ impl VfsStorage {
         volume: &alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
         read_map_source: Option<&dyn vfsd::mount_table::ReadMapSupport>,
         remote_id: u64,
+        sequential: bool,
         file_len: u64,
         start: u64,
         dest: &mut [u8],
@@ -1034,7 +1046,9 @@ impl VfsStorage {
         }
 
         if let Some(rms) = read_map_source {
-            return self.read_mapped_file_on(rel_path, key, rms, remote_id, file_len, start, dest);
+            return self.read_mapped_file_on(
+                rel_path, key, rms, remote_id, file_len, start, dest, sequential && is_immutable,
+            );
         }
         volume
             .read_at(rel_path, start, dest)
@@ -1165,6 +1179,7 @@ impl VfsStorage {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_mapped_with_readahead(
         &mut self,
         read_map_source: &dyn vfsd::mount_table::ReadMapSupport,
@@ -1173,46 +1188,44 @@ impl VfsStorage {
         len: u64,
         offset: u64,
         output: &mut [u8],
+        small_immutable_stream: bool,
     ) -> Result<usize, storage_core::file_io::RangeError> {
-        const READAHEAD_BYTES: usize = rustos_user_abi::syscall::VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES;
-        if remote_id != 0
-            && clean_cache::is_enabled()
-            && offset.is_multiple_of(4096)
-            && output.len() >= 32 * 1024
-        {
-            let ra_len = usize::try_from(len.saturating_sub(offset))
-                .unwrap_or(usize::MAX)
-                .min(READAHEAD_BYTES);
-            if ra_len > output.len() {
-                if self.readahead_buf.len() < READAHEAD_BYTES {
-                    self.readahead_buf.resize(READAHEAD_BYTES, 0);
-                }
-                let outcome = read_map_source.read_mapped_at_tracked(
-                    map,
-                    offset,
-                    &mut self.readahead_buf[..ra_len],
-                )?;
-                let copy_len = outcome.bytes.min(output.len());
-                output[..copy_len].copy_from_slice(&self.readahead_buf[..copy_len]);
-                if let Some(proof_serial) = outcome.proof_serial {
-                    if !outcome.from_local_cache {
-                        let id = map.identity();
-                        clean_cache::supply(
-                            id.volume,
-                            id.object,
-                            id.generation,
-                            self.dvm_storage_epoch,
-                            proof_serial,
-                            len,
-                            offset,
-                            &self.readahead_buf[..outcome.bytes],
-                            remote_id,
-                        );
-                    }
-                }
-                return Ok(copy_len);
+        let filled = (|| -> Option<usize> {
+            if remote_id == 0 || !clean_cache::is_enabled() {
+                return None;
             }
+            let window = ReadAheadWindow::plan(len, offset, output.len(), small_immutable_stream)?;
+            if self.readahead_buf.len() < window.len {
+                self.readahead_buf
+                    .try_reserve_exact(window.len - self.readahead_buf.len())
+                    .ok()?;
+                self.readahead_buf.resize(window.len, 0);
+            }
+            let staged = &mut self.readahead_buf[..window.len];
+            let outcome = read_map_source.read_mapped_at_tracked(map, window.offset, staged).ok()?;
+            let proof_serial = outcome.proof_serial?;
+            output.copy_from_slice(window.demand(staged.get(..outcome.bytes)?, output.len())?);
+            if !outcome.from_local_cache {
+                let id = map.identity();
+                clean_cache::supply(
+                    id.volume,
+                    id.object,
+                    id.generation,
+                    self.dvm_storage_epoch,
+                    proof_serial,
+                    len,
+                    window.offset,
+                    staged,
+                    remote_id,
+                );
+            }
+            Some(output.len())
+        })();
+        if let Some(bytes) = filled {
+            return Ok(bytes);
         }
+        // Speculation cannot shorten a successful demand or surface an
+        // error reading bytes beyond it. Retry exactly the requested span.
         let outcome = read_map_source.read_mapped_at_tracked(map, offset, output)?;
         if let Some(proof_serial) = outcome.proof_serial {
             if !outcome.from_local_cache {
@@ -1243,6 +1256,7 @@ impl VfsStorage {
         len: u64,
         offset: u64,
         output: &mut [u8],
+        small_immutable_stream: bool,
     ) -> Result<usize, i32> {
         if let Some(map) = self.read_maps.get(key).cloned() {
             if map.len() == len {
@@ -1253,6 +1267,7 @@ impl VfsStorage {
                     len,
                     offset,
                     output,
+                    small_immutable_stream,
                 ) {
                     Ok(bytes) => {
                         if self.last_read_map_key.as_ref() != Some(key) {
@@ -1272,8 +1287,9 @@ impl VfsStorage {
             return Err(EIO);
         }
         self.last_read_map_key = Some(key.clone());
-        self.read_mapped_with_readahead(read_map_source, &map, remote_id, len, offset, output)
-            .map_err(map_range_error)
+        self.read_mapped_with_readahead(
+            read_map_source, &map, remote_id, len, offset, output, small_immutable_stream,
+        ).map_err(map_range_error)
     }
 
     /// Resolves a snapshot request into either a warm cache hit or an
@@ -1765,6 +1781,23 @@ impl VfsStorage {
         }
     }
 
+    fn prepare_mount_lookup(&mut self, abs_path: &str) -> Result<(), i32> {
+        self.ensure_tmpfs_mounts();
+        // A memory-filesystem path never needs the boot disk.
+        let on_tmpfs = matches!(
+            self.mounts.resolve(abs_path),
+            Some((entry, _))
+                if entry.mount_point != "/" && entry.volume.capabilities().posix_nodes()
+        );
+        if !on_tmpfs {
+            self.ensure_mounted()?;
+        }
+        if let Some(errno) = self.mounts.data_mount_error(abs_path) {
+            return Err(errno);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity)]
     fn resolve_mount(
         &mut self,
@@ -1782,19 +1815,7 @@ impl VfsStorage {
         ),
         i32,
     > {
-        self.ensure_tmpfs_mounts();
-        // A memory-filesystem path never needs the boot disk.
-        let on_tmpfs = matches!(
-            self.mounts.resolve(abs_path),
-            Some((entry, _))
-                if entry.mount_point != "/" && entry.volume.capabilities().posix_nodes()
-        );
-        if !on_tmpfs {
-            self.ensure_mounted()?;
-        }
-        if let Some(errno) = self.mounts.data_mount_error(abs_path) {
-            return Err(errno);
-        }
+        self.prepare_mount_lookup(abs_path)?;
         let (entry, rel) = self.mounts.resolve(abs_path).ok_or(ENOENT)?;
         let caps = entry.volume.capabilities();
         let is_immutable = entry.volume.is_immutable();
@@ -2082,11 +2103,7 @@ impl VfsStorage {
             if reset_len || entry.refs == 1 {
                 entry.live_len = len;
             }
-            if (allow_clean_bind || allow_writable_bind)
-                && clean_cache::is_enabled()
-                && remote_id != 0
-                && !resolved.is_immutable
-            {
+            if allow_writable_bind && clean_cache::is_enabled() && remote_id != 0 {
                 let in_shared = {
                     let mut shared = SHARED_PATH_FILES.lock();
                     shared.sync_generation(self.mount_generation);
@@ -3224,7 +3241,11 @@ impl VfsStorage {
             // when the bounded cache fills.
             return Ok(Metadata::plain(RemoteKind::File, len, path_inode(path.as_bytes())));
         }
-        let (_mid, rel_path, key, _pk, caps, _imm, volume, _rms) = self.resolve_mount(path)?;
+        // Metadata does not retain the volume or use the parent key.
+        self.prepare_mount_lookup(path)?;
+        let (mount, rel_path) = self.mounts.resolve(path).ok_or(ENOENT)?;
+        let case_policy = mount.volume.capabilities().case_policy;
+        let key = cache_key_for_mount(mount.id, case_policy, rel_path);
         if self.open_nodes.get(&key).is_some_and(|n| n.pending_unlink) {
             return Err(ENOENT);
         }
@@ -3243,7 +3264,7 @@ impl VfsStorage {
                 (other, _) => other,
             };
         }
-        let result = match volume.metadata(&rel_path) {
+        let result = match mount.volume.metadata(rel_path) {
             Ok(meta) => Ok(Metadata::plain(
                 match meta.kind {
                     FsNodeKind::File
@@ -3253,7 +3274,7 @@ impl VfsStorage {
                     FsNodeKind::Directory => RemoteKind::Directory,
                 },
                 shared_len.unwrap_or(meta.len),
-                vfsd::path::path_inode_for_policy(path.as_bytes(), caps.case_policy),
+                vfsd::path::path_inode_for_policy(path.as_bytes(), case_policy),
             )),
             Err(err) => Err(vfsd::map_fs_error(err)),
         };
