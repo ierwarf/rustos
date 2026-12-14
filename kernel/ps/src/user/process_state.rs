@@ -26,7 +26,9 @@ use x86_64::structures::paging::PageTableFlags;
 
 use crate::memory::paging::{self, AddressSpaceError, ProcessAddressSpace};
 use crate::user::handles::{HandleTable, KernelHandle};
-pub use crate::user::win32_sync::{Win32SyncBody, Win32SyncHandle, Win32SyncObject};
+pub use crate::user::win32_sync::{
+    Win32IoCompletionPacket, Win32IoCompletionQueue, Win32SyncBody, Win32SyncHandle, Win32SyncObject,
+};
 use crate::user::linux::{
     LinuxMemoryMapState, LinuxProcessState, LinuxRlimit, LinuxRuntimeProfile, LinuxSigAction,
     MAX_SIGNAL_NUMBER, RLIMIT_CORE, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_STACK,
@@ -248,6 +250,10 @@ pub struct UserMmState {
     /// App DMA-BUF mappings. Not inherited by fork (the child has no PTEs for
     /// them and holds no custody); the child must import its own capability.
     device_buffer_mappings: BTreeMap<u64, DeviceBufferMapping>,
+    /// GPU pool mappings leased from the DVM. Not inherited by fork, like the
+    /// DMA-BUF mappings. The hold is released after the unmap's TLB shootdown,
+    /// or by retirement of this state.
+    pool_mappings: BTreeMap<u64, PoolMapping>,
     /// Fixed physical windows (scanout/GPU surfaces) mapped into this process.
     /// They have no shared region to hold, and the surface handle's own record
     /// dies with the fd, so this map is the only thing that keeps the PTEs
@@ -729,6 +735,11 @@ pub struct Win32MappedView {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Win32ProcessObjects {
+    /// File identity `(st_dev, st_ino)` behind each section view, keyed by the
+    /// view's allocation base. A view of a volume-backed file is a private copy,
+    /// so `NtAreMappedFilesTheSame` can only tell two views of one file apart
+    /// from two files by this record. Removed with the view.
+    pub view_backing: alloc::collections::BTreeMap<u64, (u64, u64)>,
     pub next_section_seq: u64,
     pub next_event_seq: u64,
     pub next_mutant_seq: u64,
@@ -801,6 +812,23 @@ struct DeviceBufferMapping {
 }
 
 impl DeviceBufferMapping {
+    fn end(&self) -> u64 {
+        self.start.saturating_add(self.len)
+    }
+}
+
+/// One admitted GPU pool mapping. The `Arc` lets a partial munmap keep the
+/// remaining pieces' custody; the lease's mapping count drops only when the
+/// last piece is gone (after PTE removal and TLB shootdown, or after
+/// retirement reclaim).
+#[derive(Clone, Debug)]
+struct PoolMapping {
+    start: u64,
+    len: u64,
+    hold: alloc::sync::Arc<crate::user::pool_lease::PoolMappingHold>,
+}
+
+impl PoolMapping {
     fn end(&self) -> u64 {
         self.start.saturating_add(self.len)
     }
@@ -950,6 +978,7 @@ impl UserProcessState {
             shared_memfd_mappings: BTreeMap::new(),
             shared_region_mappings: BTreeMap::new(),
             device_buffer_mappings: BTreeMap::new(),
+            pool_mappings: BTreeMap::new(),
             external_physical_mappings: BTreeMap::new(),
             memlock: MemlockLedger::new(),
             mapping_kmem: kernel_mm::api::kmem_charge::SharedMeter::new(
@@ -1383,6 +1412,72 @@ impl UserProcessState {
         self.sync_mapping_kmem();
     }
 
+    /// Records custody for a pool mapping whose PTEs were just installed. The
+    /// hold is released only by `release_pool_mappings_in_range` after the
+    /// unmap's TLB shootdown, or by retirement of this whole state.
+    pub fn record_pool_mapping(
+        &mut self,
+        start: u64,
+        len: u64,
+        hold: crate::user::pool_lease::PoolMappingHold,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let end = start.saturating_add(len);
+        self.release_pool_mappings_in_range(start, end);
+        self.mm.pool_mappings.insert(
+            start,
+            PoolMapping { start, len, hold: alloc::sync::Arc::new(hold) },
+        );
+        self.sync_mapping_kmem();
+    }
+
+    pub fn pool_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        overlapping_entries(&self.mm.pool_mappings, start, end, |_, m| m.end())
+            .filter_map(|(_, mapping)| {
+                overlap_segment(mapping.start, mapping.end(), start, end)
+                    .map(|(seg_start, len)| (seg_start, seg_start.saturating_add(len)))
+            })
+            .collect()
+    }
+
+    /// Every virtual range this process maps from `lease`, for forced revoke.
+    pub fn pool_segments_for_lease(&self, lease: crate::user::pool_lease::LeaseId) -> Vec<(u64, u64)> {
+        self.mm
+            .pool_mappings
+            .values()
+            .filter(|mapping| mapping.hold.lease() == lease)
+            .map(|mapping| (mapping.start, mapping.end()))
+            .collect()
+    }
+
+    pub fn release_pool_mappings_in_range(&mut self, start: u64, end: u64) {
+        let keys = overlapping_keys(&self.mm.pool_mappings, start, end, |_, m| m.end());
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            let Some(mapping) = self.mm.pool_mappings.remove(&key) else {
+                continue;
+            };
+            let mapping_end = mapping.end();
+            if start > mapping.start {
+                self.mm.pool_mappings.insert(
+                    mapping.start,
+                    PoolMapping { start: mapping.start, len: start - mapping.start, hold: mapping.hold.clone() },
+                );
+            }
+            if end < mapping_end {
+                self.mm.pool_mappings.insert(
+                    end,
+                    PoolMapping { start: end, len: mapping_end - end, hold: mapping.hold.clone() },
+                );
+            }
+        }
+        self.sync_mapping_kmem();
+    }
+
     pub fn device_buffer_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         overlapping_entries(&self.mm.device_buffer_mappings, start, end, |_, m| m.end())
             .filter_map(|(_, mapping)| {
@@ -1528,6 +1623,7 @@ impl UserProcessState {
         (self.mm.shared_memfd_mappings.len() * core::mem::size_of::<SharedMemfdMapping>()
             + self.mm.shared_region_mappings.len() * core::mem::size_of::<SharedRegionMapping>()
             + self.mm.device_buffer_mappings.len() * core::mem::size_of::<DeviceBufferMapping>()
+            + self.mm.pool_mappings.len() * core::mem::size_of::<PoolMapping>()
             + self.mm.external_physical_mappings.len() * core::mem::size_of::<(u64, u64)>()
             + self.mm.address_space.immutable_mapping_metadata_bytes())
             as u64
@@ -1592,6 +1688,7 @@ impl UserProcessState {
         has_overlapping_entry(&self.mm.shared_memfd_mappings, start, end, |_, m| m.end())
             || has_overlapping_entry(&self.mm.shared_region_mappings, start, end, |_, m| m.end())
             || has_overlapping_entry(&self.mm.device_buffer_mappings, start, end, |_, m| m.end())
+            || has_overlapping_entry(&self.mm.pool_mappings, start, end, |_, m| m.end())
             || has_overlapping_entry(
                 &self.mm.external_physical_mappings,
                 start,
@@ -1799,6 +1896,7 @@ impl UserProcessState {
             shared_memfd_mappings: self.mm.shared_memfd_mappings.clone(),
             shared_region_mappings: self.mm.shared_region_mappings.clone(),
             device_buffer_mappings: BTreeMap::new(),
+            pool_mappings: BTreeMap::new(),
             external_physical_mappings: self.mm.external_physical_mappings.clone(),
             memlock: MemlockLedger::new(),
             // A fork child is billed when it is published, not when cloned.
@@ -1865,6 +1963,7 @@ impl UserProcessState {
             shared_memfd_mappings,
             shared_region_mappings,
             device_buffer_mappings,
+            pool_mappings,
             external_physical_mappings,
             memlock,
             mapping_kmem,
@@ -1904,6 +2003,7 @@ impl UserProcessState {
             shared_memfd_mappings,
             shared_region_mappings,
             device_buffer_mappings,
+            pool_mappings,
             external_physical_mappings,
             memlock,
             mapping_kmem,

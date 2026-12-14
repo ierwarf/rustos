@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod endpoint_priority;
 mod endpoint_receive;
+pub(crate) mod queued_timing;
 mod receiver_reservation;
 mod reply_mirror;
 mod reply_publication;
@@ -33,10 +34,10 @@ mod slab;
 mod virtual_rendezvous;
 mod virtual_slot_table;
 
-pub use endpoint_priority::EndpointCallPriority;
+pub use endpoint_priority::{EndpointCallPriority, EndpointNotifyWake};
 use endpoint_priority::EndpointObject;
 pub use endpoint_receive::{
-    EndpointNotifyWake, EndpointReceive, EndpointReceivePayload, allow_notify_service,
+    EndpointReceive, EndpointReceivePayload, allow_notify_service,
     notify_endpoint, notify_services, notify_service_lifecycle, is_owned_by_process, published_request_retains_custody, receive_or_wait, receive_or_wait_inline,
     receive_or_wait_inline_payload, receive_or_wait_notifiable_inline_payload,
     received_request_custody_conditions, received_request_retains_custody,
@@ -836,6 +837,8 @@ struct EndpointMessageObject {
     // here until the normal reply transition moves it into response handles.
     prepared_reply_handles: Option<Vec<KernelTransferredHandle>>,
     response: Option<EndpointResponse>,
+    #[cfg(rustos_ipc_phase_profile)]
+    timing: queued_timing::QueuedReplyTiming,
     /// Sender Job group and bytes billed as `Class::IpcMessage` while this
     /// message object exists; refunded by `Drop`, which covers every removal
     /// path (completion, cancellation, endpoint failure, publication refusal).
@@ -1695,6 +1698,8 @@ fn enqueue_endpoint_call_with_handles_owned_faultable(
         attached_handles: request_handles,
         prepared_reply_handles: None,
         response: None,
+        #[cfg(rustos_ipc_phase_profile)]
+        timing: queued_timing::QueuedReplyTiming::default(),
         kmem: kmem_guard.0.take(),
     }) {
         Ok(message_id) => message_id,
@@ -1743,6 +1748,10 @@ fn enqueue_endpoint_call_with_handles_owned_faultable(
                 return false;
             }
             message.published = true;
+            #[cfg(rustos_ipc_phase_profile)]
+            {
+                message.timing.enqueued_tsc = nucleus_core::debug::phase_profile::phase_now();
+            }
             true
         });
         if published != Some(true) {
@@ -2607,7 +2616,9 @@ pub fn add_endpoint_receiver_waiter_with_capacity(
             if endpoint_object.has_pending() {
                 return Ok(true);
             }
-            endpoint_receive::register_receiver(endpoint_object, task_id, request_capacity)?;
+            if !endpoint_object.register_receiver(task_id, request_capacity) {
+                return Err(IpcError::NoMemory);
+            }
             Ok(false)
         })
         .ok_or(IpcError::InvalidHandle)?
@@ -2921,6 +2932,10 @@ fn complete_endpoint_reply_prepared(
                     message.response = response.take();
                     reply_object.used = true;
                     reply_publication::note_reply_published(reply.raw());
+                    #[cfg(rustos_ipc_phase_profile)]
+                    {
+                        message.timing.reply_published_tsc = nucleus_core::debug::phase_profile::phase_now();
+                    }
                     Ok(ReplyCompletion {
                         caller_task_id,
                         scheduling_context: reply_object.scheduling_context.take(),

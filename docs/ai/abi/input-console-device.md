@@ -118,9 +118,12 @@
   coalescing/publication. This prevents a hot reader
   from starving transport progress. The worker declares an ingestion handoff
   before taking the queue mutex; request threads that race it release rather
-  than barge and retry only after the worker owns one bounded critical section.
-  The worker uses nonblocking try-lock plus scheduler yield, so it never parks
-  behind a missed service-local futex wake while the transport ring fills.
+  than barge. Readers wait on the handoff predicate under its condition-variable
+  mutex; ingress waits for the current payload owner on the queue mutex, then
+  clears the handoff and wakes the readers while it owns the payload. The
+  production `queue_handoff.rs` is checked by both Loom and Shuttle for ingress
+  precedence and reader progress. Those models do not test the guest futex or
+  scheduler's delivery of the notification.
   This closes the service-local priority inversion and makes the
   single-consumer claim true in implementation rather than merely by
   convention. Inputd returns a bounded

@@ -1,0 +1,15 @@
+C GpuRpcCompletionCreditMutant
+"Returning a completion credit early races the record copy"
+{ consumer=0; record=1; }
+
+P0(atomic_int *consumer, atomic_int *record) {
+    atomic_store_explicit(consumer, 1, memory_order_release);
+    int copy = atomic_load_explicit(record, memory_order_relaxed);
+}
+
+P1(atomic_int *consumer, atomic_int *record) {
+    int seen = atomic_load_explicit(consumer, memory_order_acquire);
+    atomic_store_explicit(record, 2, memory_order_relaxed);
+}
+
+exists (0:copy=2 /\ 1:seen=1)

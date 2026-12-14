@@ -1811,8 +1811,9 @@ tokens = [
     "fn commit_context_switch_at_rsp(",
     "dispatch_turn::begin_commit(logical_index)",
     "commit.assert_arrived(logical_index, rsp)",
+    "resident::parking_generation(outgoing)",
     "TRANSITION_ACTIVE[logical_index].store(false, Ordering::Release)",
-    "resident::commit_outgoing(logical_index, outgoing, commit.physical_banks())",
+    "resident::commit_outgoing(",
     "commit.finish()",
 ]
 
@@ -3272,7 +3273,7 @@ path = "kernel/ps/src/multitask/current_identity/execution.rs"
 tokens = ["fn pin_wake(", "retirement_cleanup::with_wake_binding(slot", "with_writer(slot", "writer.lifecycle.retired", "writer.lifecycle.suspended", "writer.exec_intent.is_some()", "pin_binding(slot, writer, id)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/wake_publication.rs"
-tokens = ["fn guarded_owned(", "TaskExecutionOwner::Current(current_cpu)", "cpu_leases::owns_current(current_cpu, slot)", "clear_wait(slot, typed.as_ref())", "runqueue::owner(slot).state == runqueue::RunOwnerState::Blocked", "publish(slot, current_cpu, cpu)", "TaskExecutionOwner::Transition(target)", "clear_wait(slot, typed.as_ref())", "request_break_with_wake(pair_cpu, slot, owner.generation)", "publish(slot, target, cpu)", "observed_frame_token(slot, cpu, false)", "pin_for_identity(token, binding.pin.id())", "frame_readers::acquire(&pin, cpu)", "now.frame_epoch != token.frame_epoch", "validate_published_saved_context(", "terminal_quarantine::begin(", "drop(reader)", "drop(pin)", "drop(binding)", "terminal_publication::guarded(stop", "kernel_creation::ready_floor(cpu, Some(system))", "publish(slot, target, cpu)"]
+tokens = ["fn guarded_owned(", "TaskExecutionOwner::Current(current_cpu)", "cpu_leases::owns_current(current_cpu, slot)", "clear_wait_if_custody(slot, typed.as_ref())", "runqueue::WakeWaitCustody::NeedsBlockedPublish", "publish_clearing(slot, current_cpu, cpu, typed.as_ref())", "TaskExecutionOwner::Transition(target)", "clear_wait_if_custody(slot, typed.as_ref())", "request_break_with_wake(pair_cpu, slot, owner.generation)", "publish_clearing(slot, target, cpu, typed.as_ref())", "observed_frame_token(slot, cpu, false)", "pin_for_identity(token, binding.pin.id())", "frame_readers::acquire(&pin, cpu)", "now.frame_epoch != token.frame_epoch", "validate_published_saved_context(", "terminal_quarantine::begin(", "drop(reader)", "drop(pin)", "drop(binding)", "terminal_publication::guarded(stop", "kernel_creation::ready_floor(cpu, Some(system))", "publish_clearing(slot, target, cpu, typed.as_ref())"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
 tokens = ["fn quiescent(", "TaskExecutionOwner::Current(cpu)", "cpu_leases::owns_current(cpu, slot)", "execution::banks::owns_current(cpu, slot)", "execution::count(slot) == current_ref", "fn guarded(", "retain_for_finalization(owner)", "if !quiescent(slot)", "terminal::Turn::begin(handle, (slot, id))"]
@@ -3472,7 +3473,10 @@ tokens = ["fn rehome_queued_owned(", "Some((cohort, id))", "fn rehome_queued_inn
 # Original typed wait loans arbitrate payload/arm without RunOwner generation churn.
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/wait/epoch.rs"
-tokens = ["struct TypedWake", "binding: &'a Binding", "fn capture(", "state.pending.is_some()", "super::reason_locked(binding.slot()) != (kind, id)", "owner(binding.slot()).state.is_terminal()", "state.serial.checked_add(1)?", "state.pending = Some(state.serial)", "fn clear(&self)", "self.cleared.get()", "state.pending != Some(self.serial)", "state.serial != self.serial", "super::reason_locked(self.binding.slot()) != (self.kind, self.id)", "owner(self.binding.slot()).state.is_terminal()", "state.advance()", "super::clear_wake_locked(self.binding.slot())", "impl Drop for TypedWake", "state.pending = None"]
+tokens = ["struct TypedWake", "binding: &'a Binding", "fn capture(", "super::protocol::try_begin_pending(", "fn clear(&self)", "self.cleared.get()", "state.pending != Some(self.serial)", "state.serial != self.serial", "super::reason_locked(self.binding.slot()) != (self.kind, self.id)", "owner(self.binding.slot()).state.is_terminal()", "state.advance()", "super::clear_wake_locked(self.binding.slot())", "impl Drop for TypedWake", "super::protocol::release_pending("]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/runqueue/wait/protocol.rs"
+tokens = ["fn try_begin_pending(", "state.pending.is_some()", "expected_serial.is_some_and(|serial| serial != state.serial)", "observed.wait_reason_kind != kind", "observed.state.is_terminal()", "state.serial.checked_add(1)?", "state.pending = Some(state.serial)", "fn release_pending(", "state.pending = None"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/wait.rs"
 tokens = ["fn reason(slot:", "epoch::with(slot, |_| reason_locked(slot))", "fn try_publish_arm(", "protocol::try_publish_arm(&task.owner, &task.wait_epoch, &task.wait_reason_id, kind, id)", "fn clear_arm(", "protocol::clear_arm(&task.owner, &task.wait_epoch)", "fn try_cancel_arm(", "protocol::try_cancel_arm(&task.owner, &task.wait_epoch)", "fn clear_wake_locked(", "protocol::clear_wake_locked(&task.owner, &task.wait_reason_id, &task.wait_blocked_since)", "fn clear_wake(", "protocol::clear_wake(&task.owner, &task.wait_epoch, &task.wait_reason_id, &task.wait_blocked_since)"]
@@ -3676,9 +3680,8 @@ tokens = [
 path = "kernel/ps/src/multitask/scheduler/runqueue/wait/epoch.rs"
 tokens = [
     "fn capture_at_serial(", "Self::capture_expected(binding, kind, id, Some(serial))",
-    "fn capture_expected(", "with(binding.slot(), |state|",
-    "expected_serial.is_some_and(|serial| serial != state.serial)",
-    "state.pending = Some(state.serial)",
+    "fn capture_expected(", "super::protocol::try_begin_pending(",
+    "expected_serial,",
 ]
 
 [[required_sequences]]
@@ -3711,7 +3714,7 @@ tokens = [
     "runqueue::owner_sequenced(slot)", "pub(super) fn take(",
     "compare_exchange(generation, BUSY", "pub(super) fn on_owner_transition(",
     "pub(in crate::multitask) fn commit_outgoing(", "cpu_leases::take_outgoing(cpu)", "banks::take_outgoing(cpu)",
-    "parkable(from, &pin, &permit)", "kernel_frame_rsp(cpu, from, generation)", "outgoing_arch(cpu, from)",
+    "let Some(generation) = generation else { return }", "kernel_frame_rsp(cpu, from, generation)", "outgoing_arch(cpu, from)",
 ]
 
 [[required_sequences]]

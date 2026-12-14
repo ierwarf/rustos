@@ -1,0 +1,14 @@
+X86_64 WinsrvObjectSnapshotMutant
+"Publishing replacement identity before the odd transition lets Wine accept it under the old version"
+{
+uint64_t seq=2; uint64_t id=1; uint64_t payload=1;
+uint64_t 1:rax; uint64_t 1:rbx; uint64_t 1:rcx; uint64_t 1:rdx;
+}
+P0                     | P1                   ;
+movq $2,(id)           | movq (seq),%rax      ;
+lock addq $1,(seq)     | movq (id),%rbx       ;
+mfence                 | movq (payload),%rcx  ;
+movq $2,(payload)      | movq (seq),%rdx      ;
+mfence                 |                      ;
+lock addq $1,(seq)     |                      ;
+exists ((1:rax=2 /\ 1:rdx=2 /\ (1:rbx=2 \/ 1:rcx=2)) \/ (1:rax=4 /\ 1:rdx=4 /\ (1:rbx=1 \/ 1:rcx=1)))

@@ -14,28 +14,29 @@ fn pending_slot_reservation_is_global_and_bounded() {
 
 #[test]
 fn poisoned_deferred_queue_is_drained_for_fail_closed_replies() {
-    let queue = Mutex::new(VecDeque::from([1_u8, 2_u8]));
+    let mut queue = local_poll_batch::LocalPollQueue::new();
+    queue.push_back(1_u64);
+    queue.push_back(2_u64);
+    let queue = Mutex::new(queue);
     let guard = queue.lock().unwrap();
-    let (drained, poisoned) = take_deferred_queue(Err(std::sync::PoisonError::new(guard)));
+    let (drained, poisoned) = take_deferred_queue(Err(std::sync::PoisonError::new(guard)), |n| *n);
     assert!(poisoned);
-    assert_eq!(drained, VecDeque::from([1_u8, 2_u8]));
-    assert!(queue.lock().unwrap().is_empty());
+    assert_eq!(drained, VecDeque::from([1, 2]));
+    assert!(queue.lock().unwrap().queued().is_empty());
 }
 
 #[test]
 fn idle_deferred_pass_retains_queue_storage_for_the_next_batch() {
-    let queue = Mutex::new(VecDeque::<u8>::with_capacity(8));
-    let capacity = queue.lock().unwrap().capacity();
-    let (drained, poisoned) = take_deferred_queue(queue.lock());
-    assert!(!poisoned);
-    assert!(drained.is_empty());
-    assert_eq!(queue.lock().unwrap().capacity(), capacity);
-    queue.lock().unwrap().extend([1, 2, 3]);
-    let (drained, poisoned) = take_deferred_queue(queue.lock());
-    assert!(!poisoned);
+    let mut queue = local_poll_batch::LocalPollQueue::new();
+    for n in 1..4_u64 { queue.push_back(n); }
+    let capacity = queue.queued().capacity();
+    let mut drained = queue.detach(|n| *n);
     assert_eq!(drained, VecDeque::from([1, 2, 3]));
     assert_eq!(drained.capacity(), capacity);
-    assert!(queue.lock().unwrap().is_empty());
+    drained.clear();
+    queue.reattach(drained);
+    assert!(queue.detach(|n| *n).is_empty());
+    assert_eq!(queue.queued().capacity(), capacity);
 }
 
 #[test]
@@ -223,6 +224,41 @@ fn far_future_poll_admission_stays_on_the_readiness_rail() {
         request.deadline_ns,
         NOW_NS + rustos_user_abi::performance::IPC_READINESS_QUERY_HARD_LIMIT_MS * 1_000_000
     );
+}
+
+/// Run in isolation: no deferred polls, and the same bookkeeping as a
+/// receive turn with an immediate reply (including the post-reply pass).
+#[test]
+#[ignore]
+fn idle_local_poll_receive_turn_bench() {
+    const TURNS: usize = 250_000;
+    for workers in [1, 4] {
+        let mut samples = Vec::new();
+        for _ in 0..7 {
+            let start = std::sync::Barrier::new(workers + 1);
+            let end = std::sync::Barrier::new(workers + 1);
+            let elapsed = std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..TURNS {
+                            service_local_poll_waiters();
+                            assert!(std::hint::black_box(next_local_poll_budget_ms()).is_none());
+                            service_local_poll_waiters();
+                        }
+                        end.wait();
+                    });
+                }
+                let at = std::time::Instant::now();
+                start.wait();
+                end.wait();
+                at.elapsed()
+            });
+            samples.push(elapsed.as_nanos() as f64 / (TURNS * workers) as f64);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("idle_local_poll_bench workers={workers} ns_per_turn={samples:?}");
+    }
 }
 
 #[test]

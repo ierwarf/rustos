@@ -1,0 +1,7 @@
+source	remote_mailbox	lane_wake_retry_audit	0	loom,shuttle	kernel/ps/src/multitask/scheduler/runqueue/remote_mailbox.rs	exact scheduler mailbox upsert, drain and pending edge
+rule	remote_mailbox	use crate::multitask::irq_pool::{SlabPool, SlabQueue};	use super::{SlabPool, SlabQueue};
+rule	remote_mailbox	pub(super)	pub(crate)
+mirror	remote_mailbox	kernel/ps/src/multitask/scheduler/runqueue.rs	REMOTE_WAKE_MAILBOXES[cpu].lock().publish(
+mirror	remote_mailbox	kernel/ps/src/multitask/scheduler/runqueue/ipc_handoff.rs	REMOTE_WAKE_MAILBOXES[cpu].lock().drain_batch(
+proof	mailbox-exact-late-duty	loom+shuttle	remote_mailbox	late_old_duty_cannot_displace_reused_slots_mailbox_record	actual owner withdraw/release/re-admit and slab upsert preserve the newer generation and allow exactly one adoption
+proof	mailbox-drain-rearm	loom+shuttle	remote_mailbox	partial_drain_and_concurrent_publish_leave_an_edge_or_a_record	partial drains retain pending, empty drains clear it, and a post-empty producer owes a new notification

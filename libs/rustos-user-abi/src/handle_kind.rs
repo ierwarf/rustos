@@ -23,6 +23,8 @@ pub const HANDLE_KIND_PIPE: u64 = 12;
 pub const HANDLE_KIND_EVENTFD: u64 = 13;
 pub const HANDLE_KIND_TIMERFD: u64 = 14;
 pub const HANDLE_KIND_KERNEL_VFS: u64 = 15;
+pub const HANDLE_KIND_VIRTGPU_PRIME: u64 = 16;
+pub const HANDLE_KIND_SYNC_FILE: u64 = 17;
 
 /// Codes that were published and then retired. They stay reserved forever.
 pub const RETIRED_HANDLE_KIND_CODES: &[u64] = &[];
@@ -45,6 +47,8 @@ pub const HANDLE_KINDS: &[(&str, u64)] = &[
     ("EVENTFD", HANDLE_KIND_EVENTFD),
     ("TIMERFD", HANDLE_KIND_TIMERFD),
     ("KERNEL_VFS", HANDLE_KIND_KERNEL_VFS),
+    ("VIRTGPU_PRIME", HANDLE_KIND_VIRTGPU_PRIME),
+    ("SYNC_FILE", HANDLE_KIND_SYNC_FILE),
 ];
 
 #[cfg(test)]

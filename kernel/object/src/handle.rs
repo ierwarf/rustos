@@ -262,6 +262,7 @@ pub enum HandleRights {
     Memfd(FileHandleRights),
     DisplaySurface(SharedRegionRights),
     DeviceBuffer(SharedRegionRights),
+    VirtgpuPrime(SharedRegionRights),
     Job(JobHandleRights),
 }
 
@@ -278,7 +279,8 @@ impl HandleRights {
             (Self::Socket(parent), Self::Socket(child)) => child.is_subset_of(parent),
             (Self::Job(parent), Self::Job(child)) => child.is_subset_of(parent),
             (Self::DisplaySurface(parent), Self::DisplaySurface(child))
-            | (Self::DeviceBuffer(parent), Self::DeviceBuffer(child)) => {
+            | (Self::DeviceBuffer(parent), Self::DeviceBuffer(child))
+            | (Self::VirtgpuPrime(parent), Self::VirtgpuPrime(child)) => {
                 child.is_subset_of(parent)
             }
             (Self::Console, Self::Console) | (Self::Epoll, Self::Epoll) => true,
@@ -291,7 +293,9 @@ impl HandleRights {
             Self::File(rights) | Self::Memfd(rights) => rights.contains(FileHandleRights::TRANSFER),
             Self::Socket(rights) => rights.contains(SocketHandleRights::TRANSFER),
             Self::Device(rights) => rights.contains(DeviceHandleRights::TRANSFER),
-            Self::DisplaySurface(rights) | Self::DeviceBuffer(rights) => rights.contains(SharedRegionRights::TRANSFER),
+            Self::DisplaySurface(rights)
+            | Self::DeviceBuffer(rights)
+            | Self::VirtgpuPrime(rights) => rights.contains(SharedRegionRights::TRANSFER),
             Self::Job(rights) => rights.contains(JobHandleRights::TRANSFER),
             Self::Console | Self::Epoll => false,
         }
@@ -309,7 +313,9 @@ impl HandleRights {
         match self {
             Self::File(rights) | Self::Memfd(rights) => rights.contains(FileHandleRights::READ),
             Self::Device(rights) => rights.contains(DeviceHandleRights::READ),
-            Self::DisplaySurface(rights) | Self::DeviceBuffer(rights) => rights.contains(SharedRegionRights::READ),
+            Self::DisplaySurface(rights)
+            | Self::DeviceBuffer(rights)
+            | Self::VirtgpuPrime(rights) => rights.contains(SharedRegionRights::READ),
             _ => false,
         }
     }

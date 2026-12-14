@@ -485,6 +485,11 @@ pub(super) fn direct_mmap(
                 KernelHandle::DisplaySurface(_) => MmapFdKind::DisplaySurface,
                 KernelHandle::DeviceBuffer(_) => MmapFdKind::DeviceBuffer,
                 KernelHandle::Device(_) => MmapFdKind::Device,
+                // A render node maps its buffer objects as device memory.
+                KernelHandle::RemoteVfs(r) if crate::user::sysops::render_node::is_render_handle(r) =>
+                {
+                    MmapFdKind::Device
+                }
                 _ => MmapFdKind::Other,
             };
             Some((

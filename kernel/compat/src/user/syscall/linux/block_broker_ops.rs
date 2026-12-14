@@ -52,12 +52,13 @@ fn log_block_broker_rejection(stage: &str, args: &RustosBlockBrokerArgs) {
     let (pid, tid) = multitask::current_user_log_ids().unwrap_or((0, 0));
     nucleus_core::debug::write_debugcon_only_line(
         alloc::format!(
-            "dvm-block: broker rejected stage={} count={} pid={} tid={} op={} abi={} expected={} flags={:#x} expected_generation={} lba={} blocks={} buffer={:#x}/{} timeout_ms={} ticket={}:{} out_ticket={:#x} out_info={:#x}",
+            "dvm-block: broker rejected stage={} count={} pid={} tid={} op={} disk={} abi={} expected={} flags={:#x} expected_generation={} lba={} blocks={} buffer={:#x}/{} timeout_ms={} ticket={}:{} out_ticket={:#x} out_info={:#x}",
             stage,
             count,
             pid,
             tid,
             args.op,
+            args.disk,
             args.abi_version,
             BLOCK_BROKER_ABI_VERSION,
             args.flags,
@@ -82,6 +83,8 @@ pub(super) fn syscall_linux_rustos_block_broker(args_ptr: u64) -> u64 {
         if args.abi_version != BLOCK_BROKER_ABI_VERSION
             || !submission_generation_shape_valid(args.op, args.expected_generation)
             || args.flags & !BLOCK_BROKER_KNOWN_FLAGS != 0
+            || args.reserved0 != 0
+            || (args.disk != 0 && !op_names_a_disk(args.op))
         {
             log_block_broker_rejection("envelope", &args);
             return Err(LINUX_EINVAL);
@@ -138,6 +141,24 @@ pub(super) fn syscall_linux_rustos_block_broker(args_ptr: u64) -> u64 {
     })())
 }
 
+// The disk selector of storaged requests and the kernel's disk table must agree.
+const _: () = assert!(
+    rustos_user_abi::syscall::COMMERCIAL_MAX_STORAGED_DISK_MASK as u32 + 1
+        == driver_domain_protocol::DVM_BLOCK_MAX_EXTRA_DISKS + 1
+);
+
+/// Only INFO and submissions pick a disk; later operations are bound to a disk
+/// by the ticket they carry.
+fn op_names_a_disk(op: u16) -> bool {
+    matches!(
+        op,
+        BLOCK_BROKER_OP_DVM_INFO
+            | BLOCK_BROKER_OP_DVM_SUBMIT_READ
+            | BLOCK_BROKER_OP_DVM_SUBMIT_WRITE
+            | BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH
+    )
+}
+
 fn submission_generation_shape_valid(op: u16, expected_generation: u64) -> bool {
     match op {
         BLOCK_BROKER_OP_DVM_WAIT_READY => true,
@@ -186,7 +207,7 @@ fn broker_dvm_info(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
     {
         return Err(LINUX_EINVAL);
     }
-    let info = block_api::dvm_info().map_err(dvm_error_to_linux_errno)?;
+    let info = block_api::dvm_info(args.disk).map_err(dvm_error_to_linux_errno)?;
     let wire = DvmBlockInfoWire {
         generation: info.generation,
         capacity_sectors: info.capacity_sectors,
@@ -198,7 +219,7 @@ fn broker_dvm_info(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
         } else {
             0
         },
-        reserved0: 0,
+        disk_count: info.disk_count,
     };
     write_user_struct_as(args.out_info_ptr, &wire)?;
     Ok(0)
@@ -215,7 +236,7 @@ fn broker_dvm_submit(args: &RustosBlockBrokerArgs, write: bool) -> Result<u64, i
     {
         return Err(LINUX_EINVAL);
     }
-    let info = block_api::dvm_info().map_err(dvm_error_to_linux_errno)?;
+    let info = block_api::dvm_info(args.disk).map_err(dvm_error_to_linux_errno)?;
     if info.generation != args.expected_generation {
         return Err(LINUX_ESTALE);
     }
@@ -228,9 +249,9 @@ fn broker_dvm_submit(args: &RustosBlockBrokerArgs, write: bool) -> Result<u64, i
             .map_err(|_| LINUX_ENOMEM)?;
         bytes.resize(byte_len, 0);
         read_user_bytes_as(args.buffer_ptr, &mut bytes)?;
-        block_api::submit_dvm_write(args.expected_generation, sector, &bytes, args.flags & BLOCK_BROKER_FLAG_FUA != 0)
+        block_api::submit_dvm_write(args.disk, args.expected_generation, sector, &bytes, args.flags & BLOCK_BROKER_FLAG_FUA != 0)
     } else {
-        block_api::submit_dvm_read(args.expected_generation, sector, u32::try_from(byte_len).map_err(|_| LINUX_EINVAL)?)
+        block_api::submit_dvm_read(args.disk, args.expected_generation, sector, u32::try_from(byte_len).map_err(|_| LINUX_EINVAL)?)
     }
     .map_err(dvm_error_to_linux_errno)?;
     write_dvm_ticket(args.out_ticket_ptr, ticket).inspect_err(|_| {
@@ -252,7 +273,7 @@ fn broker_dvm_flush(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
     {
         return Err(LINUX_EINVAL);
     }
-    let ticket = block_api::submit_dvm_flush(args.expected_generation).map_err(dvm_error_to_linux_errno)?;
+    let ticket = block_api::submit_dvm_flush(args.disk, args.expected_generation).map_err(dvm_error_to_linux_errno)?;
     write_dvm_ticket(args.out_ticket_ptr, ticket).inspect_err(|_| {
         let _ = block_api::cancel_dvm(ticket);
     })?;

@@ -92,6 +92,10 @@ pub(super) fn take_bulk_read_max_nanos() -> u64 {
 }
 
 pub(super) struct BootBlockDevice {
+    /// Disk behind the transport this device reads (0 is the boot disk).
+    pub(super) disk: u32,
+    /// Disks the transport describes, as reported when this device opened.
+    pub(super) disk_count: u32,
     pub(super) generation: u64,
     pub(super) block_size: usize,
     pub(super) block_count: u64,
@@ -107,8 +111,9 @@ pub(super) struct BootBlockDevice {
 }
 
 impl BootBlockDevice {
-    pub(super) fn open() -> Result<Self, i32> {
+    pub(super) fn open_disk(disk: u32) -> Result<Self, i32> {
         let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO);
+        request.header.set_storaged_disk(disk);
         request.arg3 = stamped_end_ns(request.header.subject_tid);
         let response = call_storaged(&request)?;
         if response.status != 0
@@ -122,6 +127,9 @@ impl BootBlockDevice {
             });
         }
         let info = read_block_info(&response.payload).ok_or(EIO)?;
+        if disk >= info.disk_count {
+            return Err(EINVAL);
+        }
         let (block_size, block_count) = admit_dvm_block_geometry_with_allowed_flags(
             info,
             response.value0,
@@ -140,7 +148,12 @@ impl BootBlockDevice {
             .try_reserve_exact(write_words)
             .map_err(|_| ENOMEM)?;
         bulk_write_request.resize(write_words, 0);
+        // Only the boot disk has the clean-cache proof and the page cache that
+        // revalidates against it; other disks read straight through storaged.
+        let boot = disk == 0;
         let mut device = Self {
+            disk,
+            disk_count: info.disk_count,
             generation: info.generation,
             block_size,
             block_count,
@@ -150,7 +163,7 @@ impl BootBlockDevice {
             bulk_write_request,
             // Read-only media can use the same generation proof. The legacy
             // INFO path below only admits writable geometry.
-            pages: if !read_only || uses_local_cache_proof() {
+            pages: if boot && (!read_only || uses_local_cache_proof()) {
                 vfsd::block_page_cache::BlockPageCache::new(block_size)
             } else {
                 None
@@ -160,7 +173,7 @@ impl BootBlockDevice {
             mount_cache_proof: None,
             uncertain_batch: false,
         };
-        if uses_local_cache_proof() {
+        if boot && uses_local_cache_proof() {
             device.mount_cache_proof = Some(query_cache_proof(info.generation).map_err(|error| {
                 if error == StorageError::WouldBlock { EAGAIN } else { EIO }
             })?);
@@ -218,7 +231,7 @@ impl BootBlockDevice {
                     || response.payload_len as usize != size_of::<DvmBlockInfoWire>()
                     || info.logical_block_size as usize != self.block_size
                     || info.capacity_sectors != self.block_count * (self.block_size as u64 / 512)
-                    || info.reserved0 != 0 || info.flags != 0
+                    || info.disk_count == 0 || info.flags != 0
                 {
                     return Err(EIO);
                 }
@@ -311,7 +324,9 @@ impl BootBlockDevice {
         let operation_end_ns = super::operation_end::current(request.header.subject_tid);
         // A large range keeps several storaged calls in flight; a small one, or
         // a pool that is unavailable or busy, reads on this thread.
+        request.header.set_storaged_disk(self.disk);
         if let Some(result) = super::bulk_lanes::read_parallel(
+            self.disk,
             self.generation,
             self.block_size,
             max_blocks,
@@ -374,6 +389,7 @@ impl BootBlockDevice {
             let block_count = remaining_blocks.min(bulk_max_blocks);
             let byte_len = block_count as usize * self.block_size;
             let response = match call_storaged_bulk_write(
+                self.disk,
                 self.generation,
                 chunk_lba,
                 block_count,
@@ -453,7 +469,10 @@ impl BlockDevice for BootBlockDevice {
     fn read_cache_proof(&mut self) -> IoResult<Option<u64>> {
         // Storaged publishes the same generation-bound proof for a read-only
         // device. Clean file pages can use it without granting write custody.
-        if !uses_file_pages() {
+        // Only the boot disk has a cache proof; any other disk reports none,
+        // which makes the FAT layer read it uncached instead of failing every
+        // read with WouldBlock for lack of a mount proof.
+        if self.disk != 0 || !uses_file_pages() {
             return Ok(None);
         }
         self.local_read_proof().map(Some)
@@ -486,7 +505,7 @@ impl BlockDevice for BootBlockDevice {
             frame.extend_from_slice(run.bytes);
         }
         let response = call_storaged_bulk_write(
-            self.generation, 0, group.len() as u64, batch::FLAG, &frame, &mut self.bulk_write_request,
+            self.disk, self.generation, 0, group.len() as u64, batch::FLAG, &frame, &mut self.bulk_write_request,
         );
         if let Ok(response) = response {
             let completed = response.value1 as usize;
@@ -517,6 +536,7 @@ impl BlockDevice for BootBlockDevice {
             return Ok(());
         }
         let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH);
+        request.header.set_storaged_disk(self.disk);
         request.arg0 = self.generation;
         request.arg3 = stamped_end_ns(request.header.subject_tid);
         let response = call_storaged(&request)
@@ -917,6 +937,7 @@ fn submit_storage_mutation_once(
 }
 
 fn call_storaged_bulk_write(
+    disk: u32,
     generation: u64,
     lba: u64,
     block_count: u64,
@@ -937,7 +958,8 @@ fn call_storaged_bulk_write(
             ));
         }
     })?;
-    let base = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK);
+    let mut base = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK);
+    base.header.set_storaged_disk(disk);
     // The instant this call stops waiting; storaged refuses to start the write
     // after it, so an abandoned write cannot land late as an unknown outcome.
     let write_end_ns = stamped_end_ns(base.header.subject_tid);

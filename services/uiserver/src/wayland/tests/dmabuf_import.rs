@@ -7,6 +7,7 @@
 use super::*;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use wayland_server::Resource;
 
 const DMABUF: u32 = 3;
 const ARGB8888: u32 = 0x3432_5241;
@@ -18,6 +19,8 @@ struct Fixture {
     display: wayland_server::Display<super::super::WaylandState>,
     state: super::super::WaylandState,
     peer: UnixStream,
+    client: wayland_server::Client,
+    compositor_global: u32,
     /// Client ids must be allocated densely, so every new object takes the next one.
     next_id: u32,
 }
@@ -27,18 +30,22 @@ fn fixture() -> Fixture {
     super::super::create_wayland_globals(&display.handle());
     let mut state = super::super::WaylandState::new(1024, 768);
     let (server, mut peer) = UnixStream::pair().unwrap();
-    display
+    let client = display
         .handle()
         .insert_client(server, Arc::new(super::super::WaylandClientState::default()))
         .unwrap();
     wire::send(&mut peer, &wire::message(1, 1, &wire::u32s(&[2])));
     pump(&mut display, &mut state);
     let mut name = None;
+    let mut compositor_global = None;
     for (object, opcode, payload) in wire::events(&mut peer) {
         if object == 2 && opcode == 0 {
             let len = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as usize;
-            if &payload[8..8 + len - 1] == b"zwp_linux_dmabuf_v1" {
-                name = Some(u32::from_ne_bytes(payload[0..4].try_into().unwrap()));
+            let id = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            match &payload[8..8 + len - 1] {
+                b"zwp_linux_dmabuf_v1" => name = Some(id),
+                b"wl_compositor" => compositor_global = Some(id),
+                _ => {}
             }
         }
     }
@@ -48,10 +55,28 @@ fn fixture() -> Fixture {
     wire::send(&mut peer, &wire::message(2, 0, &args));
     pump(&mut display, &mut state);
     wire::events(&mut peer);
-    Fixture { display, state, peer, next_id: 4 }
+    Fixture {
+        display,
+        state,
+        peer,
+        client,
+        compositor_global: compositor_global.expect("compositor global"),
+        next_id: 4,
+    }
 }
 
 impl Fixture {
+    fn create_surface(&mut self) -> u32 {
+        let compositor = self.next_object();
+        let mut args = wire::u32s(&[self.compositor_global]);
+        args.extend(wire::string("wl_compositor"));
+        args.extend(wire::u32s(&[4, compositor]));
+        wire::send(&mut self.peer, &wire::message(2, 0, &args));
+        let surface = self.next_object();
+        wire::send(&mut self.peer, &wire::message(compositor, 0, &wire::u32s(&[surface])));
+        surface
+    }
+
     fn create_params(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -167,6 +192,81 @@ fn genuine_capability_imports_once_and_params_cannot_be_reused() {
         let events = f.events();
         assert_eq!(display_error(&events), Some((params, ALREADY_USED)), "{events:?}");
     });
+}
+
+fn prime_identity(fd: std::os::fd::RawFd) -> Option<super::super::dmabuf::FdIdentity> {
+    let mut identity = genuine_identity(fd)?;
+    identity.rdev = rustos_user_abi::syscall::VIRTGPU_PRIME_STAT_RDEV;
+    Some(identity)
+}
+
+#[test]
+fn first_frame_callback_is_due_even_before_any_buffer_attach() {
+    let mut f = fixture();
+    let surface = f.create_surface();
+    let callback = f.next_object();
+    wire::send(&mut f.peer, &wire::message(surface, 3, &wire::u32s(&[callback])));
+    wire::send(&mut f.peer, &wire::message(surface, 6, &[]));
+    assert!(!is_event(&f.events(), callback, 0));
+    assert!(f.state.window_snapshots().is_empty());
+    assert_eq!(f.state.pending_frame_callback_work(), Some(super::super::Rect::empty()));
+    f.state.send_frame_callbacks();
+    assert!(is_event(&f.events(), callback, 0));
+    assert_eq!(f.state.pending_frame_callback_work(), None);
+}
+
+#[test]
+fn committed_virgl_buffer_without_cpu_pixels_is_frame_callback_eligible() {
+    let mut f = fixture();
+    let cap = memfd(1 << 16);
+    let params = f.create_params();
+    f.add(params, &cap, 256);
+    let buffer = f.next_object();
+    f.create_immed(params, buffer, 8, 8);
+    let surface = f.create_surface();
+    let callback = f.next_object();
+    wire::send(&mut f.peer, &wire::message(surface, 1, &wire::u32s(&[buffer, 0, 0])));
+    wire::send(&mut f.peer, &wire::message(surface, 3, &wire::u32s(&[callback])));
+    wire::send(&mut f.peer, &wire::message(surface, 6, &[]));
+    let events = super::super::dmabuf::with_test_fd_ops(prime_identity, revoked, || f.events());
+    assert_eq!(display_error(&events), None, "{events:?}");
+    let windows = f.state.window_snapshots();
+    assert_eq!(windows.len(), 1);
+    assert!(windows[0].pixels.is_empty());
+    assert!(windows[0].virgl_dmabuf.is_some());
+    assert_eq!(f.state.pending_frame_callback_work(), Some(windows[0].frame));
+    f.state.send_frame_callbacks();
+    assert!(is_event(&f.events(), callback, 0));
+    assert_eq!(f.state.pending_frame_callback_work(), None);
+}
+
+#[test]
+fn virgl_release_waits_for_every_attachment_and_in_flight_snapshot() {
+    let mut f = fixture();
+    let cap = memfd(1 << 16);
+    let params = f.create_params();
+    f.add(params, &cap, 256);
+    let id = f.next_object();
+    f.create_immed(params, id, 8, 8);
+    let events = super::super::dmabuf::with_test_fd_ops(prime_identity, revoked, || f.events());
+    assert_eq!(display_error(&events), None, "PRIME must not use the CPU liveness probe");
+    let buffer: super::super::wl_buffer::WlBuffer = f.client
+        .object_from_protocol_id(&f.display.handle(), id)
+        .unwrap();
+    let spec = buffer.data::<super::super::BufferData>().unwrap()
+        .shared.virgl_dmabuf.as_ref().unwrap();
+    let first_attachment = spec.acquire_lease(buffer.clone());
+    let gpu_slot = Arc::clone(&first_attachment);
+    let second_attachment = spec.acquire_lease(buffer.clone());
+    assert!(Arc::ptr_eq(&first_attachment, &second_attachment));
+    drop(first_attachment);
+    drop(second_attachment);
+    assert!(!is_event(&f.events(), id, 0));
+    drop(gpu_slot);
+    assert_eq!(f.events().iter().filter(|(object, op, _)| (*object, *op) == (id, 0)).count(), 1);
+    // Re-attaching after release starts a new custody interval.
+    drop(spec.acquire_lease(buffer.clone()));
+    assert!(is_event(&f.events(), id, 0));
 }
 
 #[test]

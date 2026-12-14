@@ -1,0 +1,217 @@
+# Host-only source scopes. Select a concrete operation or a single owner turn,
+# not a whole process. Selectors are syntactic; other calls remain opaque.
+version = 1
+
+[effects]
+lock = ["method:lock", "method:try_lock", "fn:scheduler_mut", "fn:acquire_vfs_cursor_gate"]
+global_iocp_lock = ["method:WIN32_IOCP_QUEUES.lock"]
+collection_scan = ["method:retain", "method:find", "method:position", "method:any", "method:all"]
+loop = ["control:for", "control:while", "control:loop"]
+ipi = ["fn:super::msi::send_tlb_shootdown_ipi"]
+mm_flush = ["method:flush_for_reclaim", "fn:tlb::flush_all", "fn:begin_address_space_mutation"]
+scalar_frame_draw = ["fn:phys::alloc_frame_user"]
+batch_frame_draw = ["fn:phys::alloc_frames_batch_user"]
+local_frame_take = ["method:batch.take"]
+copy = ["fn:ptr::copy_nonoverlapping", "fn:core::ptr::copy_nonoverlapping", "method:copy_from_slice", "method:copy_from_user", "method:copy_to_user", "fn:copy_exact_payload_to_user", "fn:copy_from_user", "fn:copy_to_user", "fn:copy_tx_from_user", "fn:copy_rx_to_user", "method:extend_from_slice", "fn:read_user_bytes_as", "fn:usermem::copy_from_current_user_to_vec", "fn:rep_movsb", "method:copy_from_shared"]
+service_roundtrip = ["fn:call_vfs_ipc_request_within", "fn:call_vfs_ipc_request", "method:control", "method:control_retry", "method:rpc", "fn:call_service_endpoint_with_class", "fn:call_service_endpoint_with_class_deadline", "fn:call_service_endpoint_at_epoch_with_deadline"]
+syscall = ["fn:syscall1"]
+block_read = ["fn:read_direct", "method:read_before"]
+runnable_scan = ["fn:runqueue::local_runnable_slots"]
+blocking_wait = ["fn:wait_for_reply", "method:wait_ticket_set", "fn:wait_for_ticket_set", "fn:multitask::commit_block_current_task_and_yield", "control:await"]
+block_submit = ["method:submit_read", "method:submit_write"]
+gpu_submit = ["fn:display_gpu_submit_ext"]
+shadow_transfer = ["method:self.sync_shadow", "method:self.stage_exec_shadow"]
+shadow_read = ["method:read_exact_at"]
+shadow_publish = ["method:write_exact_at"]
+scratch_prefix = ["method:scratch.prefix", "method:shadow_scratch.prefix"]
+shadow_chunk = ["method:self.transfer_shadow_chunk"]
+port_queue = ["method:queue.pop_batch", "method:queue.requeue_front"]
+queue_mutation = ["method:push_back", "method:push_front", "method:pop_front", "method:drain"]
+
+[quantities."fn:rep_movsb"]
+arg = 2
+unit = "bytes"
+
+# Generic pointer copy takes elements, not necessarily u8 bytes.
+[quantities."fn:ptr::copy_nonoverlapping"]
+arg = 2
+unit = "elements"
+
+[quantities."fn:core::ptr::copy_nonoverlapping"]
+arg = 2
+unit = "elements"
+
+[[scope]]
+id = "dispatch-local-pick"
+domain = "scheduler"
+path = "kernel/ps/src/multitask/scheduler/local_dispatch.rs"
+symbol = "choose_local_next_with"
+unit = "local scheduling decision"
+
+[[scope]]
+id = "ipc-user-payload"
+domain = "ipc"
+path = "kernel/compat/src/user/syscall/linux/ipc_ops.rs"
+symbol = "copy_payload_from_user"
+unit = "admitted request payload"
+
+[[scope]]
+id = "mm-shootdown"
+domain = "mm"
+path = "kernel/hal/src/arch/tlb_shootdown.rs"
+symbol = "finish_shootdown"
+unit = "address-space mutation, targets/retries explicit"
+
+[[scope]]
+id = "mm-immutable-private"
+domain = "mm"
+path = "kernel/mm/src/memory/address_space/immutable.rs"
+symbol = "ProcessAddressSpace::privatize_immutable_pages"
+unit = "immutable range write upgrade"
+
+[[scope]]
+id = "mm-private-frame-refill"
+domain = "mm"
+path = "kernel/mm/src/memory/address_space/immutable.rs"
+symbol = "PrivateFrameBatch::take"
+unit = "local frame claim with at most one bounded refill"
+
+[[scope]]
+id = "vfs-positioned-dir"
+domain = "vfs"
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta.rs"
+symbol = "getdents_pinned"
+unit = "positioned directory page"
+
+[[scope]]
+id = "vfs-job-control"
+domain = "vfs"
+path = "services/vfsd/src/open_billing.rs"
+symbol = "OpenDescriptionBilling::control_retry"
+unit = "durable billing control and retry"
+
+[[scope]]
+id = "block-read-admission"
+domain = "storage"
+path = "services/storaged/src/block.rs"
+symbol = "read_into_with_info"
+unit = "admitted range read"
+
+[[scope]]
+id = "net-ring-receive"
+domain = "network"
+path = "kernel/io-manager/src/io/dvm_network.rs"
+symbol = "receive_batch_into"
+unit = "packet ring receive batch"
+
+[[scope]]
+id = "net-stream-send"
+domain = "network"
+path = "kernel/compat/src/user/syscall/linux/stream_tx.rs"
+symbol = "try_send"
+unit = "local stream send attempt"
+
+[[scope]]
+id = "input-ring-drain"
+domain = "input"
+path = "services/inputd/src/main.rs"
+symbol = "drain_transport"
+unit = "HID receive batch"
+
+[[scope]]
+id = "gpu-virtio-exec"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "RenderFile::execbuffer"
+unit = "virtgpu submission"
+
+[[scope]]
+id = "gpu-shadow-sync"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "RenderFile::sync_shadow"
+unit = "initial download into an unpublished BO shadow"
+
+[[scope]]
+id = "gpu-shadow-stage"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "RenderFile::stage_exec_shadow"
+unit = "one BO's exact submission snapshot and upload"
+
+[[scope]]
+id = "gpu-shadow-delta"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render/shadow_delta.rs"
+symbol = "try_for_each_changed_run"
+unit = "compare one fenced reply with its exact outbound chunk"
+
+[[scope]]
+id = "gpu-shadow-scratch"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "ShadowScratch::prefix"
+unit = "bounded per-ioctl bounce buffer growth"
+
+[[scope]]
+id = "gpu-shadow-chunk"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "RenderFile::transfer_shadow_chunk"
+unit = "one checked shadow chunk, upload or download"
+
+[[scope]]
+id = "gpu-explicit-transfer"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "RenderFile::transfer"
+unit = "one explicit staged transfer with one DVM ioctl"
+
+[[scope]]
+id = "win32-iocp-post"
+domain = "win32"
+path = "kernel/ps/src/user/win32_sync.rs"
+symbol = "Win32IoCompletionQueue::push"
+unit = "one port-local enqueue"
+
+[[scope]]
+id = "win32-iocp-remove"
+domain = "win32"
+path = "kernel/ps/src/user/win32_sync.rs"
+symbol = "Win32IoCompletionQueue::pop_batch"
+unit = "one port-local dequeue attempt, possibly batched"
+
+[[scope]]
+id = "win32-iocp-depth"
+domain = "win32"
+path = "kernel/ps/src/user/win32_sync.rs"
+symbol = "Win32IoCompletionQueue::depth"
+unit = "one port-local depth query"
+
+[[scope]]
+id = "win32-iocp-requeue"
+domain = "win32"
+path = "kernel/ps/src/user/win32_sync.rs"
+symbol = "Win32IoCompletionQueue::requeue_front"
+unit = "one failed-copyout rollback"
+
+[[scope]]
+id = "win32-iocp-post-and-wake"
+domain = "win32"
+path = "kernel/compat/src/user/syscall/windows/sync/iocp.rs"
+symbol = "post_completion"
+unit = "post then wake exact port waiter"
+
+[[scope]]
+id = "win32-iocp-wait"
+domain = "win32"
+path = "kernel/compat/src/user/syscall/windows/sync/iocp.rs"
+symbol = "dequeue_blocking"
+unit = "arm/recheck port while awaiting completion"
+
+[[scope]]
+id = "win32-iocp-wake"
+domain = "win32"
+path = "kernel/compat/src/user/syscall/windows/sync/iocp.rs"
+symbol = "wake_iocp_waiter"
+unit = "one compat waiter notification"

@@ -9,23 +9,26 @@
 //! - **Evidence:** `local_socket_poll_tests`, `hardening_tests`, `netd-deferred-reply-lifecycle`, and the `netd-local-poll-detach-rerun` ring proof.
 
 use super::*;
+use local_poll_batch::LocalPollQueue;
+use serialized_pass::has_pending_slots;
+
+fn poll_deadline(waiter: &DeferredLocalPoll) -> u64 {
+    waiter.request.deadline_ns
+}
 
 /// Milliseconds until the soonest deferred local poll must be answered, or
 /// `None` when nothing is deferred.
 ///
 /// # Why the service loop cannot block forever while this is `Some`
-/// A deferred local poll is answered only by `service_local_poll_waiters`, and
-/// that runs only around a received request. With the endpoint idle, a waiter
-/// whose deadline has passed was therefore neither replied to nor timed out -
-/// it simply waited for unrelated traffic to arrive and remind netd it existed.
-/// Unrelated traffic is not a latency bound anyone should depend on. While any
-/// poll is deferred the loop waits with this budget instead.
+/// Queued and detached polls are answered by the serialized pass. Its
+/// owner can be a blocking executor, not an IPC receiver, so detachment
+/// must not erase the receive deadline while the endpoint is idle.
 pub(super) fn next_local_poll_budget_ms() -> Option<u64> {
-    let waiters = local_poll_waiters().lock().ok()?;
-    let earliest = waiters
-        .iter()
-        .map(|waiter| waiter.request.deadline_ns)
-        .min()?;
+    if !has_pending_slots(&PENDING_LOCAL_POLLS) {
+        return None;
+    }
+    let waiters = local_poll_waiters().lock().unwrap_or_else(PoisonError::into_inner);
+    let earliest = waiters.deadline(poll_deadline)?;
     let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
     Some(local_poll_budget_ms_for_deadline(earliest, now_ns))
 }
@@ -39,9 +42,9 @@ pub(super) fn local_poll_budget_ms_for_deadline(earliest_ns: u64, now_ns: u64) -
         .clamp(1, NETD_MAX_IDLE_WAIT_MS)
 }
 
-pub(super) fn local_poll_waiters() -> &'static Mutex<VecDeque<DeferredLocalPoll>> {
-    static WAITERS: OnceLock<Mutex<VecDeque<DeferredLocalPoll>>> = OnceLock::new();
-    WAITERS.get_or_init(|| Mutex::new(VecDeque::new()))
+fn local_poll_waiters() -> &'static Mutex<LocalPollQueue<DeferredLocalPoll>> {
+    static WAITERS: OnceLock<Mutex<LocalPollQueue<DeferredLocalPoll>>> = OnceLock::new();
+    WAITERS.get_or_init(|| Mutex::new(LocalPollQueue::new()))
 }
 
 pub(super) fn defer_local_poll_request(request: NetdIpcRequest, reply_cap: u64) -> Result<(), i32> {
@@ -94,12 +97,18 @@ pub(super) fn defer_local_poll_request_at(
 /// repeats until no request is outstanding, so every commit that precedes a
 /// call is observed by a pass that starts after it.
 pub(super) fn service_local_poll_waiters() {
+    // The revision RMW after enrolment pairs with a readiness commit before
+    // that publisher reaches this check. This is not a queue-length hint:
+    // reserved and detached waiters still count until their terminal reply.
+    if !has_pending_slots(&PENDING_LOCAL_POLLS) {
+        return;
+    }
     static PASS: SerializedPass = SerializedPass::new();
     PASS.run(service_local_poll_waiters_pass);
 }
 
-pub(super) fn service_local_poll_waiters_pass() {
-    let (mut pending, queue_poisoned) = take_deferred_queue(local_poll_waiters().lock());
+fn service_local_poll_waiters_pass() {
+    let (mut pending, queue_poisoned) = take_deferred_queue(local_poll_waiters().lock(), poll_deadline);
     if pending.is_empty() {
         return;
     }
@@ -120,9 +129,12 @@ pub(super) fn service_local_poll_waiters_pass() {
     });
     match local_poll_waiters().lock() {
         Ok(mut waiters) => {
-            local_poll_batch::reattach_batch(&mut waiters, pending);
+            waiters.reattach(pending);
         }
-        Err(_) => {
+        Err(poisoned) => {
+            // Remove the detached deadline even on poison. Keep any new
+            // queued arrivals for a later poison-drain pass.
+            poisoned.into_inner().reattach(VecDeque::new());
             // The queue is no longer usable. Resolve every detached
             // request and release its reservation rather than leaking
             // reply capabilities or permanently exhausting admission.
@@ -177,7 +189,10 @@ where
     None
 }
 
-pub(super) fn take_deferred_queue<T>(locked: LockResult<MutexGuard<'_, VecDeque<T>>>) -> (VecDeque<T>, bool) {
+pub(super) fn take_deferred_queue<T>(
+    locked: LockResult<MutexGuard<'_, LocalPollQueue<T>>>,
+    deadline_of: impl Fn(&T) -> u64,
+) -> (VecDeque<T>, bool) {
     let (mut waiters, poisoned) = match locked {
         Ok(waiters) => (waiters, false),
         Err(poisoned) => {
@@ -188,13 +203,7 @@ pub(super) fn take_deferred_queue<T>(locked: LockResult<MutexGuard<'_, VecDeque<
             (poisoned.into_inner(), true)
         }
     };
-    if waiters.is_empty() {
-        // Idle passes must not discard the allocation retained by the last
-        // completed batch; no elements need to be detached in this case.
-        (VecDeque::new(), poisoned)
-    } else {
-        (std::mem::take(&mut *waiters), poisoned)
-    }
+    (waiters.detach(deadline_of), poisoned)
 }
 
 pub(super) fn release_local_poll_slot(pid: u64) {

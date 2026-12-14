@@ -301,3 +301,82 @@ mod tests {
         assert_eq!(&encode_native_abi_note(1)[..], &generic[..]);
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    const BOUND: usize = 24;
+
+    fn note_at(bytes: &[u8], at: usize) -> bool {
+        // namesz 7, descsz 4, type 1 and the exact owner name at `at`.
+        at + 12 + 7 <= bytes.len()
+            && le32(bytes, at) == Some(NATIVE_ABI_NOTE_NAME_SIZE)
+            && le32(bytes, at + 4) == Some(NATIVE_ABI_NOTE_DESC_SIZE)
+            && le32(bytes, at + 8) == Some(NATIVE_ABI_NOTE_TYPE)
+            && bytes[at + 12] == b'R'
+            && bytes[at + 13] == b'u'
+            && bytes[at + 14] == b's'
+            && bytes[at + 15] == b't'
+            && bytes[at + 16] == b'O'
+            && bytes[at + 17] == b'S'
+            && bytes[at + 18] == 0
+    }
+
+    /// `PT_NOTE` bytes come from an untrusted ELF. The walk must be total
+    /// (no panic, overflow or out-of-range read for any framing) and a
+    /// `Valid` stamp must be backed by a real, exact RustOS note whose
+    /// descriptor is the reported revision.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn untrusted_note_segment_is_walked_totally_and_valid_names_a_real_stamp() {
+        let bytes: [u8; BOUND] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= BOUND);
+        let align: usize = kani::any();
+        let outcome = parse_native_abi_note_aligned(&bytes[..len], align);
+        kani::cover!(matches!(outcome, NoteOutcome::Valid(_)));
+        kani::cover!(matches!(outcome, NoteOutcome::Malformed));
+        kani::cover!(matches!(outcome, NoteOutcome::Absent) && len >= 12);
+        if let NoteOutcome::Valid(revision) = outcome {
+            let seg = &bytes[..len];
+            let aligned = if align == 8 { 8 } else { 4 };
+            let mut backed = false;
+            let mut at = 0;
+            while at + 19 <= BOUND {
+                if note_at(seg, at) {
+                    let desc_at = (at + 12 + 7 + aligned - 1) & !(aligned - 1);
+                    if le32(seg, desc_at) == Some(revision) {
+                        backed = true;
+                    }
+                }
+                at += 1;
+            }
+            assert!(backed);
+        }
+    }
+
+    /// The runtime's own note round-trips for every revision, a second stamp
+    /// anywhere after it is refused, and every strict prefix that still starts
+    /// a RustOS note is `Malformed` rather than silently `Absent`.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn runtime_stamp_round_trips_and_duplicates_and_truncations_are_malformed() {
+        let first: u32 = kani::any();
+        let second: u32 = kani::any();
+        let note = encode_native_abi_note(first);
+        assert!(parse_native_abi_note(&note) == NoteOutcome::Valid(first));
+        kani::cover!(first == NATIVE_ABI_REVISION_CURRENT);
+
+        let mut pair = [0_u8; 2 * NATIVE_ABI_NOTE_ENCODED_SIZE];
+        pair[..NATIVE_ABI_NOTE_ENCODED_SIZE].copy_from_slice(&note);
+        pair[NATIVE_ABI_NOTE_ENCODED_SIZE..].copy_from_slice(&encode_native_abi_note(second));
+        assert!(parse_native_abi_note(&pair) == NoteOutcome::Malformed);
+
+        let cut: usize = kani::any();
+        kani::assume(cut >= 12 && cut < NATIVE_ABI_NOTE_ENCODED_SIZE);
+        kani::cover!(cut == 12);
+        kani::cover!(cut == NATIVE_ABI_NOTE_ENCODED_SIZE - 1);
+        assert!(parse_native_abi_note(&note[..cut]) == NoteOutcome::Malformed);
+    }
+}

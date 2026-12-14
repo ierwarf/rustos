@@ -1,7 +1,6 @@
 # RustOS Agent Instructions
 
-Keep model context small. This `AGENTS.md` is the only stable repository prompt
-prefix; everything else is read on demand.
+This `AGENTS.md` is the only stable repository prompt prefix.
 
 ## Project
 
@@ -62,13 +61,8 @@ the correctness of the result.
 
 - Use `rg`, Serena, shell commands and `apply_patch` as the task suggests.
   Serena is a preference, not a mandatory gate.
-- Batch independent searches, reads and edits. Do not repeat exploration or
-  reread unchanged files.
-- Keep generated output and large logs (`logs/`, `target/`, `build/`,
-  `vendor/`, `perf.data`, `Cargo.lock`) out of model context; capture them to a
-  file and read a bounded part.
-- Read focused reference docs on demand, not up front:
-  resume `docs/ai/session-handoff.md` then `git status --short`; routing
+- Batch independent searches, reads and edits.
+- Reference docs: resume `docs/ai/session-handoff.md` then `git status --short`; routing
   `docs/ai/task-router.md`; kernel APIs `docs/ai/kernel-api-map.md`;
   ABI/services `docs/ai/contracts-abi.md`; SMP `docs/ai/smp-contract.md`;
   build/KVM/performance skills under `.agents/skills/`;

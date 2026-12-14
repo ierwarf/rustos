@@ -483,6 +483,8 @@ mod tests {
             height: 1,
             stride_pixels: 1,
             pixels: Arc::new(vec![0xff12_3456]),
+            virgl_dmabuf: None,
+            has_alpha: true,
             content_version: 1,
             damage: Rect::empty(),
             minimized: false,

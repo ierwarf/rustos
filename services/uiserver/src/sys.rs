@@ -29,9 +29,10 @@ pub(crate) use device_abi::{
     POINTER_BUTTON_LEFT, POINTER_BUTTON_MIDDLE, POINTER_BUTTON_RIGHT, POINTER_BUTTON_X1,
     POINTER_BUTTON_X2,
 };
+pub(crate) use device_abi::DisplayGpuExternalSource;
 use device_abi::{
-    DISPLAY_SURFACE_FLAG_GPU_ATLAS, DisplayGpuDamage, DisplayGpuSubmitRequest,
-    DisplayPresentRectRequest, DisplayPresentRequest,
+    DISPLAY_SURFACE_FLAG_GPU_ATLAS, DisplayGpuDamage, DisplayGpuSubmitExtRequest,
+    DisplayGpuSubmitRequest, DisplayPresentRectRequest, DisplayPresentRequest,
 };
 
 const SYS_READ: usize = 0;
@@ -462,6 +463,7 @@ const DISPLAY_IOCTL_PRESENT: usize = device_abi::DISPLAY_IOCTL_PRESENT as usize;
 const DISPLAY_IOCTL_PRESENT_RECT: usize = device_abi::DISPLAY_IOCTL_PRESENT_RECT as usize;
 const DISPLAY_IOCTL_GPU_GET_INFO: usize = device_abi::DISPLAY_IOCTL_GPU_GET_INFO as usize;
 const DISPLAY_IOCTL_GPU_SUBMIT: usize = device_abi::DISPLAY_IOCTL_GPU_SUBMIT as usize;
+const DISPLAY_IOCTL_GPU_SUBMIT_EXT: usize = device_abi::DISPLAY_IOCTL_GPU_SUBMIT_EXT as usize;
 const DISPLAY_IOCTL_GPU_QUERY_COMPLETION: usize =
     device_abi::DISPLAY_IOCTL_GPU_QUERY_COMPLETION as usize;
 const CONSOLE_IOCTL_GET_STATE: usize = console_abi::CONSOLE_IOCTL_GET_STATE as usize;
@@ -729,15 +731,17 @@ pub(crate) fn display_create_gpu_atlas_surface(
     Ok(surface)
 }
 
-pub(crate) fn display_gpu_submit(
+pub(crate) fn display_gpu_submit_ext(
     fd: RawFd,
     surface_handle: u32,
     damage: &[driver_domain_protocol::DvmGpuAtlasDamage],
     batch: &[u8],
+    external_sources: &[DisplayGpuExternalSource],
 ) -> Result<(), i32> {
     if batch.is_empty()
         || batch.len() > driver_domain_protocol::DVM_GPU_RENDER_MAX_BATCH_BYTES
         || damage.len() > driver_domain_protocol::DVM_GPU_ATLAS_MAX_DAMAGE_RECTS as usize
+        || external_sources.len() >= driver_domain_protocol::DVM_GPU_RENDER_MAX_SOURCES as usize
     {
         return Err(EINVAL);
     }
@@ -750,7 +754,7 @@ pub(crate) fn display_gpu_submit(
             height: rect.height,
         })
         .collect();
-    let mut request = DisplayGpuSubmitRequest {
+    let mut base = DisplayGpuSubmitRequest {
         surface_handle,
         flags: DISPLAY_GPU_SUBMIT_FLAG_STAGED_COPY,
         reserved: 0,
@@ -763,7 +767,17 @@ pub(crate) fn display_gpu_submit(
             damage.as_ptr() as u64
         },
     };
-    ioctl_with_mut(fd, DISPLAY_IOCTL_GPU_SUBMIT, &mut request)
+    if external_sources.is_empty() {
+        ioctl_with_mut(fd, DISPLAY_IOCTL_GPU_SUBMIT, &mut base)
+    } else {
+        let mut ext = DisplayGpuSubmitExtRequest {
+            base,
+            external_sources_ptr: external_sources.as_ptr() as u64,
+            external_source_count: u32::try_from(external_sources.len()).map_err(|_| EINVAL)?,
+            reserved: 0,
+        };
+        ioctl_with_mut(fd, DISPLAY_IOCTL_GPU_SUBMIT_EXT, &mut ext)
+    }
 }
 
 pub(crate) fn display_gpu_query_completion(

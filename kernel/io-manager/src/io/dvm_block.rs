@@ -25,11 +25,12 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use driver_domain_protocol::{
     DVM_BLOCK_APERTURE_BYTES, DVM_BLOCK_COMPLETION_RING_OFFSET, DVM_BLOCK_DATA_OFFSET,
+    DVM_BLOCK_DISK_RECORD_BYTES, DVM_BLOCK_DISK_TABLE_OFFSET, DVM_BLOCK_MAX_EXTRA_DISKS,
     DVM_BLOCK_FLAG_DVM_READY, DVM_BLOCK_FLAG_RUSTOS_READY, DVM_BLOCK_HEADER_BYTES,
     DVM_BLOCK_HEADER_RECORD_BYTES, DVM_BLOCK_KNOWN_FLAGS, DVM_BLOCK_MAGIC, DVM_BLOCK_QUEUE_DEPTH,
     DVM_BLOCK_RECORD_BYTES, DVM_BLOCK_REQUEST_FLAG_FUA, DVM_BLOCK_REQUEST_RING_OFFSET,
     DVM_BLOCK_VERSION, DvmBlockCompletion, DvmBlockCompletionStatus, DvmBlockHeader,
-    DvmBlockOperation, DvmBlockRequest,
+    DvmBlockDisk, DvmBlockOperation, DvmBlockRequest,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 
@@ -56,7 +57,8 @@ const CAPACITY_SECTORS_OFFSET: usize = 48;
 const LOGICAL_BLOCK_SIZE_OFFSET: usize = 56;
 const PHYSICAL_BLOCK_SIZE_OFFSET: usize = 60;
 const FLAGS_OFFSET: usize = 64;
-const RESERVED_OFFSET: usize = 68;
+const EXTRA_DISKS_OFFSET: usize = 68;
+const MAX_EXTRA_DISKS: usize = DVM_BLOCK_MAX_EXTRA_DISKS as usize;
 const REQUEST_PRODUCER_OFFSET: usize = 72;
 const REQUEST_CONSUMER_OFFSET: usize = 80;
 const COMPLETION_PRODUCER_OFFSET: usize = 88;
@@ -110,6 +112,8 @@ pub(crate) struct DvmBlockTicket {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DvmBlockInfo {
     pub(crate) generation: u64,
+    /// Disks behind the aperture, disk 0 included.
+    pub(crate) disk_count: u32,
     pub(crate) capacity_sectors: u64,
     pub(crate) logical_block_size: u32,
     pub(crate) physical_block_size: u32,
@@ -147,6 +151,8 @@ struct DvmBlockState {
     base: *mut u8,
     doorbell: *mut u8,
     geometry: DvmBlockHeader,
+    /// Signed records of disks `1..=geometry.extra_disks`; slots past that are `EMPTY`.
+    disks: [DvmBlockDisk; MAX_EXTRA_DISKS],
     request_producer: u64,
     completion_consumer: u64,
     next_request_id: u64,
@@ -165,6 +171,7 @@ impl DvmBlockState {
             base,
             doorbell,
             geometry: header,
+            disks: [DvmBlockDisk::EMPTY; MAX_EXTRA_DISKS],
             request_producer: header.request_producer,
             completion_consumer: header.completion_consumer,
             next_request_id: 1,
@@ -173,6 +180,14 @@ impl DvmBlockState {
             revoked: false,
             ready_observed: header.flags & DVM_BLOCK_FLAG_DVM_READY != 0,
         }
+    }
+
+    /// The aperture header as the named disk sees it: geometry, features and
+    /// read-only flag of that disk, everything else aperture-wide.
+    fn disk_header(&mut self, disk: u32) -> Result<DvmBlockHeader, DvmBlockError> {
+        let header = self.current_header()?;
+        let count = self.geometry.extra_disks as usize;
+        header.disk_view(&self.disks[..count], disk).ok_or(DvmBlockError::Invalid)
     }
 
     fn current_header(&mut self) -> Result<DvmBlockHeader, DvmBlockError> {
@@ -213,8 +228,10 @@ impl DvmBlockState {
                 == self.geometry.logical_block_size
             && load_u32(self.base, PHYSICAL_BLOCK_SIZE_OFFSET, Ordering::Acquire)
                 == self.geometry.physical_block_size
-            // ORDERING: Acquire load of the reserved word, which must stay zero.
-            && load_u32(self.base, RESERVED_OFFSET, Ordering::Acquire) == 0;
+            // ORDERING: Acquire load of the signed disk count, same pairing as the other immutable words.
+            && load_u32(self.base, EXTRA_DISKS_OFFSET, Ordering::Acquire)
+                == self.geometry.extra_disks
+            && self.disk_table_matches();
         if !immutable_header_matches {
             self.revoke(DvmBlockRevokeReason::HeaderImmutableMismatch);
             return Err(DvmBlockError::Revoked);
@@ -249,8 +266,18 @@ impl DvmBlockState {
         Ok(flags)
     }
 
+    /// Every signed disk record still reads back exactly as admitted. The DVM
+    /// can write the header page, so a changed byte is a revoke, not an input.
+    fn disk_table_matches(&self) -> bool {
+        self.disks[..self.geometry.extra_disks as usize]
+            .iter()
+            .enumerate()
+            .all(|(index, disk)| read_disk_record(self.base, index) == disk.encode())
+    }
+
     fn submit(
         &mut self,
+        disk: u32,
         expected_generation: u64,
         operation: DvmBlockOperation,
         sector: u64,
@@ -258,13 +285,14 @@ impl DvmBlockState {
         data_len: u32,
         fua: bool,
     ) -> Result<DvmBlockTicket, DvmBlockError> {
-        self.submit_with_fault_decision(expected_generation, operation, sector, data, data_len, fua, |operation| {
+        self.submit_with_fault_decision(disk, expected_generation, operation, sector, data, data_len, fua, |operation| {
             nucleus_core::util::fault_injection::should_fail(fault_point_for_operation(operation))
         })
     }
 
     fn submit_with_fault_decision(
         &mut self,
+        disk: u32,
         expected_generation: u64,
         operation: DvmBlockOperation,
         sector: u64,
@@ -273,7 +301,7 @@ impl DvmBlockState {
         fua: bool,
         inject_fault: impl FnOnce(DvmBlockOperation) -> bool,
     ) -> Result<DvmBlockTicket, DvmBlockError> {
-        let header = self.current_header()?;
+        let header = self.disk_header(disk)?;
         // STATE keeps signed rebind and this admission mutually exclusive.
         // Refuse stale/zero epochs before touching IDs, slots, data or doorbells.
         if expected_generation == 0 || expected_generation != header.generation {
@@ -315,6 +343,7 @@ impl DvmBlockState {
             operation,
             flags: if fua { DVM_BLOCK_REQUEST_FLAG_FUA } else { 0 },
             data_slot: slot as u32,
+            disk,
             sector,
             data_len,
         };
@@ -436,7 +465,13 @@ impl DvmBlockState {
                 self.revoke(DvmBlockRevokeReason::Duplicate);
                 return Err(DvmBlockError::Protocol);
             }
-            if !ticket::completion_matches(self.geometry, pending.request, completion) {
+            let extra = self.geometry.extra_disks as usize;
+            let Some(view) = self.geometry.disk_view(&self.disks[..extra], pending.request.disk)
+            else {
+                self.revoke(DvmBlockRevokeReason::Mismatch);
+                return Err(DvmBlockError::Protocol);
+            };
+            if !ticket::completion_matches(view, pending.request, completion) {
                 self.revoke(DvmBlockRevokeReason::Mismatch);
                 return Err(DvmBlockError::Protocol);
             }
@@ -606,6 +641,7 @@ pub(crate) fn try_install() -> bool {
         INSTALLED.store(true, Ordering::Release);
         return true;
     }
+    let storage_epoch_key = crate::storage::boot_volume::storage_epoch_verifying_key().ok();
     let mut installed: Option<(
         DvmBlockState,
         crate::arch::pci::PciDevice,
@@ -675,6 +711,11 @@ pub(crate) fn try_install() -> bool {
             crate::driver::mmio::unmap(mapped.cast());
             return false;
         }
+        let Some(disks) = read_signed_disks(mapped, header, storage_epoch_key) else {
+            reject_stage = "disk-table";
+            crate::driver::mmio::unmap(mapped.cast());
+            return false;
+        };
         let Ok(registers_len) = usize::try_from(registers.size) else {
             reject_stage = "register-bar-host-width";
             crate::driver::mmio::unmap(mapped.cast());
@@ -700,11 +741,9 @@ pub(crate) fn try_install() -> bool {
             crate::driver::mmio::unmap(doorbell.cast());
             return false;
         }
-        installed = Some((
-            DvmBlockState::new(mapped, doorbell, header),
-            device,
-            resource,
-        ));
+        let mut candidate = DvmBlockState::new(mapped, doorbell, header);
+        candidate.disks = disks;
+        installed = Some((candidate, device, resource));
         false
     });
     let Some((mut state, device, shared_bar)) = installed else {
@@ -767,8 +806,9 @@ pub(crate) fn try_install() -> bool {
     state.signal_request();
     nucleus_core::debug::write_debugcon_only_line(
         alloc::format!(
-            "dvm-block: transport installed generation={} sectors={} logical={} physical={} shared_start={:#x} shared_size={:#x} shared_prefetchable={} shared_64={} cache=wb",
+            "dvm-block: transport installed generation={} disks={} sectors={} logical={} physical={} shared_start={:#x} shared_size={:#x} shared_prefetchable={} shared_64={} cache=wb",
             state.geometry.generation,
+            state.geometry.disk_count(),
             state.geometry.capacity_sectors,
             state.geometry.logical_block_size,
             state.geometry.physical_block_size,
@@ -824,12 +864,16 @@ fn try_rebind_signed_epoch_with_key(state: &mut DvmBlockState, key_bytes: [u8; 3
     {
         return false;
     }
+    let Some(disks) = read_signed_disks(state.base, header, Some(key_bytes)) else {
+        return false;
+    };
     let base = state.base;
     let doorbell = state.doorbell;
     if !publish_rustos_ready(base, header.flags) {
         return false;
     }
     let mut replacement = DvmBlockState::new(base, doorbell, header);
+    replacement.disks = disks;
     replacement.geometry.flags |= DVM_BLOCK_FLAG_RUSTOS_READY;
     // ORDERING: Release clears the stale interrupt hint of the previous epoch before the new epoch is signalled.
     IRQ_PENDING.store(false, Ordering::Release);
@@ -867,6 +911,64 @@ fn verify_epoch_signature_with_key(header: DvmBlockHeader, key_bytes: [u8; 32]) 
     })
 }
 
+/// Volatile snapshot of table record `index` (disk `index + 1`).
+fn read_disk_record(base: *mut u8, index: usize) -> [u8; DVM_BLOCK_DISK_RECORD_BYTES] {
+    let start = DVM_BLOCK_DISK_TABLE_OFFSET + index * DVM_BLOCK_DISK_RECORD_BYTES;
+    let mut bytes = [0_u8; DVM_BLOCK_DISK_RECORD_BYTES];
+    for (offset, byte) in bytes.iter_mut().enumerate() {
+        // SAFETY: `index < MAX_EXTRA_DISKS` at every caller, so `start + offset` stays inside the header page
+        // (const-asserted in the protocol crate); volatile because the DVM may write the page.
+        *byte = unsafe { core::ptr::read_volatile(base.add(start + offset)) };
+    }
+    bytes
+}
+
+/// Decode and verify every table record of `header` against the L0 key. A
+/// record that is malformed, unsigned, signed for another epoch or slot, or a
+/// non-empty slot past the signed count refuses the whole aperture.
+fn read_signed_disks(
+    base: *mut u8,
+    header: DvmBlockHeader,
+    key_bytes: Option<[u8; 32]>,
+) -> Option<[DvmBlockDisk; MAX_EXTRA_DISKS]> {
+    let mut disks = [DvmBlockDisk::EMPTY; MAX_EXTRA_DISKS];
+    let count = header.extra_disks as usize;
+    if count > MAX_EXTRA_DISKS {
+        return None;
+    }
+    for index in 0..MAX_EXTRA_DISKS {
+        let bytes = read_disk_record(base, index);
+        if index >= count {
+            if bytes.iter().any(|byte| *byte != 0) {
+                return None;
+            }
+            continue;
+        }
+        let disk = DvmBlockDisk::decode(&bytes)?;
+        if !verify_disk_signature_with_key(disk, header.generation, index as u32 + 1, key_bytes?) {
+            return None;
+        }
+        disks[index] = disk;
+    }
+    Some(disks)
+}
+
+fn verify_disk_signature_with_key(
+    disk: DvmBlockDisk,
+    generation: u64,
+    index: u32,
+    key_bytes: [u8; 32],
+) -> bool {
+    crate::arch::simd::wide_simd_section(|| {
+        let Ok(key) = VerifyingKey::from_bytes(&key_bytes) else {
+            return false;
+        };
+        let signature = Signature::from_bytes(&disk.signature);
+        key.verify_strict(&disk.signing_bytes(generation, index), &signature)
+            .is_ok()
+    })
+}
+
 fn epoch_signature_matches(base: *mut u8, expected: &[u8; 64]) -> bool {
     let sig_ptr = unsafe { base.add(EPOCH_SIGNATURE_OFFSET) };
     if (sig_ptr as usize).is_multiple_of(8) {
@@ -900,7 +1002,12 @@ const fn ivshmem_doorbell_value(peer_id: u16, vector_index: u16) -> u32 {
     ((peer_id as u32) << 16) | vector_index as u32
 }
 
-pub(crate) fn submit_read(expected_generation: u64, sector: u64, data_len: u32) -> Result<DvmBlockTicket, DvmBlockError> {
+pub(crate) fn submit_read(
+    disk: u32,
+    expected_generation: u64,
+    sector: u64,
+    data_len: u32,
+) -> Result<DvmBlockTicket, DvmBlockError> {
     if !try_install() {
         return Err(DvmBlockError::Unavailable);
     }
@@ -908,7 +1015,7 @@ pub(crate) fn submit_read(expected_generation: u64, sector: u64, data_len: u32) 
         .lock()
         .as_mut()
         .ok_or(DvmBlockError::Unavailable)?
-        .submit(expected_generation, DvmBlockOperation::Read, sector, &[], data_len, false);
+        .submit(disk, expected_generation, DvmBlockOperation::Read, sector, &[], data_len, false);
     if result.is_ok() {
         // Pending read custody is now visible. A pump awaiting an older set
         // needs to re-snapshot even if this request's completion IRQ is late.
@@ -927,15 +1034,16 @@ pub(crate) fn generation_is_live(expected: u64) -> bool {
     STATE.lock().as_mut().is_some_and(|state| generation_is_live_for_state(state, expected))
 }
 
-pub(crate) fn info() -> Result<DvmBlockInfo, DvmBlockError> {
+pub(crate) fn info(disk: u32) -> Result<DvmBlockInfo, DvmBlockError> {
     if !try_install() {
         return Err(DvmBlockError::Unavailable);
     }
     let mut guard = STATE.lock();
     let state = guard.as_mut().ok_or(DvmBlockError::Unavailable)?;
-    let header = state.current_header()?;
+    let header = state.disk_header(disk)?;
     Ok(DvmBlockInfo {
         generation: header.generation,
+        disk_count: header.disk_count(),
         capacity_sectors: header.capacity_sectors,
         logical_block_size: header.logical_block_size,
         physical_block_size: header.physical_block_size,
@@ -965,6 +1073,7 @@ fn readiness_changed_for_state(state: &mut DvmBlockState, expected: u64) -> Resu
 }
 
 pub(crate) fn submit_write(
+    disk: u32,
     expected_generation: u64,
     sector: u64,
     data: &[u8],
@@ -978,10 +1087,10 @@ pub(crate) fn submit_write(
         .lock()
         .as_mut()
         .ok_or(DvmBlockError::Unavailable)?
-        .submit(expected_generation, DvmBlockOperation::Write, sector, data, data_len, fua)
+        .submit(disk, expected_generation, DvmBlockOperation::Write, sector, data, data_len, fua)
 }
 
-pub(crate) fn submit_flush(expected_generation: u64) -> Result<DvmBlockTicket, DvmBlockError> {
+pub(crate) fn submit_flush(disk: u32, expected_generation: u64) -> Result<DvmBlockTicket, DvmBlockError> {
     if !try_install() {
         return Err(DvmBlockError::Unavailable);
     }
@@ -989,7 +1098,7 @@ pub(crate) fn submit_flush(expected_generation: u64) -> Result<DvmBlockTicket, D
         .lock()
         .as_mut()
         .ok_or(DvmBlockError::Unavailable)?
-        .submit(expected_generation, DvmBlockOperation::Flush, 0, &[], 0, false)
+        .submit(disk, expected_generation, DvmBlockOperation::Flush, 0, &[], 0, false)
 }
 
 pub(crate) fn poll_ready(

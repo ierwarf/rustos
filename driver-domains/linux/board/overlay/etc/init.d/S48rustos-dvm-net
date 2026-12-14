@@ -103,6 +103,33 @@ load_display_drivers() {
     done
 }
 
+# The GPU render RPC aperture exists only when the host attached the optional
+# RSDVMGR1 ivshmem channel; the fixed-header UIO adapter binds exactly that
+# aperture, so its absence is a normal boot and not an error.
+gpu_rpc_uio_present() {
+    for name_file in /sys/class/uio/uio*/name; do
+        [ -r "$name_file" ] || continue
+        [ "$(cat "$name_file")" = rustos-dvm-gpu-rpc ] && return 0
+    done
+    return 1
+}
+
+# GPU pool mode: the host passes `rustos_gpu_pool_window=...` on the kernel
+# command line when it attaches the shared pool. The worker then serves the
+# native render-node backend and needs the lease-owning share module (a
+# production module) loaded first. The pool simulator exists only in test
+# images; a release image has no such module, so the optional load is a no-op.
+gpu_pool_requested() {
+    grep -q 'rustos_gpu_pool_window=' /proc/cmdline 2>/dev/null
+}
+
+load_gpu_pool_modules() {
+    modprobe rustos_dvm_gpu_share || return 1
+    if [ -n "$(find "/lib/modules/$(uname -r)" -name 'rustos_gpu_pool_sim.ko*' -print -quit 2>/dev/null)" ]; then
+        modprobe rustos_gpu_pool_sim || return 1
+    fi
+}
+
 start_relays() {
     mkdir -p "$run_dir" && chmod 0700 "$run_dir" || return 1
     # The Ethernet relay is independent. The display relay is admitted only
@@ -144,9 +171,20 @@ start_relays() {
         stop_relay gpu
         return 1
     fi
+    if modprobe rustos_dvm_gpu_rpc_uio 2>/dev/null && gpu_rpc_uio_present; then
+        if gpu_pool_requested && ! load_gpu_pool_modules; then
+            # Without the lease owner the worker cannot serve BO_SHARE; never
+            # fall back to a worker that would ignore the requested pool.
+            echo "rustos-dvm: GPU pool modules unavailable; not starting the render worker" >&2
+        else
+            start_relay gpu-rpc /usr/libexec/rustos-dvm-gpu-rpc
+        fi
+    fi
 }
 
 stop_relays() {
+    # The render worker holds virtio-gpu render fds; release them first.
+    stop_relay gpu-rpc
     # Stop display first so it releases DRM master before networking or reboot.
     stop_relay display
     stop_relay gpu

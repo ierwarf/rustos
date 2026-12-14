@@ -193,24 +193,41 @@ impl WaylandState {
             if !surface.alive
                 || surface.cursor_role
                 || (surface.drag_icon_role && !surface.drag_icon_active)
-                || surface.pixels.is_empty()
-                || surface.width == 0
-                || surface.height == 0
+                || !surface.has_committed_content()
                 || surface.stride_pixels < surface.width
             {
                 continue;
             }
-            let Some(required_len) = surface
-                .stride_pixels
-                .checked_mul(surface.height.saturating_sub(1))
-                .and_then(|prefix| prefix.checked_add(surface.width))
-            else {
-                continue;
-            };
-            if required_len > surface.pixels.len() {
-                continue;
+            if surface.virgl_dmabuf.is_none() {
+                let Some(required_len) = surface
+                    .stride_pixels
+                    .checked_mul(surface.height.saturating_sub(1))
+                    .and_then(|prefix| prefix.checked_add(surface.width))
+                else {
+                    continue;
+                };
+                if required_len > surface.pixels.len() {
+                    continue;
+                }
             }
-            let (pixels, width, height, stride_pixels, frame, damage) = if surface.drag_icon_active
+            let (pixels, virgl_dmabuf, width, height, stride_pixels, frame, damage) =
+                if let Some(virgl) = surface.virgl_dmabuf.clone() {
+                    if surface.drag_icon_active {
+                        continue;
+                    }
+                    let Some(frame) = self.surface_frame(&surface, 0) else {
+                        continue;
+                    };
+                    (
+                        Arc::default(),
+                        Some(virgl),
+                        surface.width,
+                        surface.height,
+                        surface.stride_pixels,
+                        frame,
+                        surface.last_damage,
+                    )
+                } else if surface.drag_icon_active
             {
                 let x = i64::from(self.pointer_x).saturating_add(surface.drag_icon_offset_x);
                 let y = i64::from(self.pointer_y).saturating_add(surface.drag_icon_offset_y);
@@ -235,6 +252,7 @@ impl WaylandState {
                 if crop_x == 0 && crop_y == 0 {
                     (
                         surface.pixels.clone(),
+                        None,
                         width,
                         height,
                         surface.stride_pixels,
@@ -252,6 +270,7 @@ impl WaylandState {
                     }
                     (
                         Arc::new(pixels),
+                        None,
                         width,
                         height,
                         width,
@@ -271,6 +290,7 @@ impl WaylandState {
                 };
                 (
                     surface.pixels.clone(),
+                    None,
                     surface.width,
                     surface.height,
                     surface.stride_pixels,
@@ -290,6 +310,8 @@ impl WaylandState {
                 content_version: surface.content_version,
                 damage,
                 pixels,
+                virgl_dmabuf,
+                has_alpha: !surface.buffer_opaque,
                 width,
                 height,
                 stride_pixels,
@@ -388,7 +410,7 @@ impl WaylandState {
                 // Visibility is a legitimate reason to withhold a callback; the
                 // compositor's own buffer bookkeeping is not, and the audit's
                 // `V5-WAYLAND-HOL-013` is exactly this coupling.
-                if surface.alive && !surface.minimized && !surface.pending_callbacks.is_empty() {
+                if surface.has_serviceable_frame_callbacks() {
                     core::mem::take(&mut surface.pending_callbacks)
                 } else {
                     continue;
@@ -576,24 +598,22 @@ impl WaylandState {
                 < MAX_WAYLAND_RESOURCES_PER_CLIENT
     }
 
-    pub(super) fn pending_frame_callback_rect(&self) -> Rect {
-        let mut rect = Rect::empty();
+    /// Some(empty) is valid protocol work, e.g. a frame callback requested
+    /// before the first attach. Geometry is only for the diagnostic sampler.
+    pub(super) fn pending_frame_callback_work(&self) -> Option<Rect> {
+        let mut work = None::<Rect>;
         for surface in &self.surfaces {
             let Ok(surface) = surface.shared.lock() else {
                 continue;
             };
-            if !surface.alive
-                || surface.minimized
-                || surface.pending_callbacks.is_empty()
-                || surface.pixels.is_empty()
-                || surface.width == 0
-                || surface.height == 0
-            {
-                continue;
+            if surface.has_serviceable_frame_callbacks() {
+                let rect = work.get_or_insert_with(Rect::empty);
+                if surface.has_committed_content() {
+                    *rect = rect.union(surface.frame);
+                }
             }
-            rect = rect.union(surface.frame);
         }
-        rect
+        work
     }
 
     pub(super) fn prune_pointer_resources(&mut self) {
@@ -621,7 +641,7 @@ impl WaylandState {
             let Ok(state) = surface.shared.lock() else {
                 continue;
             };
-            if !state.alive || state.width == 0 || state.height == 0 || state.pixels.is_empty() {
+            if !state.alive || !state.has_committed_content() {
                 continue;
             }
             if state.client_id.as_ref() != Some(&client_id) {
@@ -711,7 +731,7 @@ impl WaylandState {
             .keyboard_focus
             .as_ref()
             .map(|focus| focus.surface.id());
-        let (xdg_surface, toplevel, decoration, decoration_server, width, height, states_bytes) = {
+        let (xdg_surface, toplevel, decoration, decoration_server, width, height, states_bytes, initial) = {
             let Ok(state) = surface.lock() else {
                 return None;
             };
@@ -759,6 +779,7 @@ impl WaylandState {
                 i32::try_from(logical_w).unwrap_or(0),
                 i32::try_from(logical_h).unwrap_or(0),
                 states_bytes,
+                state.needs_initial_configure.then_some(state.surface_id),
             )
         };
 
@@ -772,6 +793,9 @@ impl WaylandState {
         }
         let serial = self.next_configure_serial();
         xdg_surface.configure(serial);
+        if let Some(surface_id) = initial {
+            super::note_first_configure(surface_id, serial, false);
+        }
 
         if let Ok(mut state) = surface.lock() {
             state

@@ -264,7 +264,7 @@ kernel/compat/src/user/syscall/linux/app_buffer_broker_ops.rs	0	0
 kernel/compat/src/user/syscall/linux/frame_source_ops.rs	0	0
 kernel/compat/src/user/syscall/linux/library_object_ops.rs	0	0
 kernel/compat/src/user/syscall/linux/mm_request_lease.rs	0	19
-kernel/io-manager/src/io/dvm_display/app_buffer.rs	0	10
+kernel/io-manager/src/io/dvm_display/app_buffer.rs	0	0
 kernel/mm/src/memory/frame_source.rs	0	7
 kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/netd_refs.rs	0	0
 kernel/mm/src/memory/address_space/huge.rs	0	0
@@ -281,3 +281,5 @@ services/winsrvd/src/main.rs	0	0
 services/winsrvd/src/listener.rs	0	0
 services/winsrvd/src/conn.rs	0	0
 services/winsrvd/src/wire.rs	0	0
+kernel/mm/src/memory/phys/cache_custody.rs	0	0
+kernel/ps/src/multitask/scheduler/runqueue/remote_mailbox.rs	0	0

@@ -324,8 +324,11 @@ pub(super) fn inherit_pager_vmas(
     published
         .try_reserve_exact(parent_regions.len())
         .map_err(|_| LINUX_ENOMEM)?;
+    // All inherited ranges share one bounded contention window; a large
+    // address space must not multiply the retry deadline by its VMA count.
+    let retry_until_ns = crate::arch::clock::monotonic_nanos().saturating_add(250_000_000);
     for region in parent_regions {
-        match pager_admission::admit_inherited_region(child_pid, *region) {
+        match pager_admission::admit_inherited_region(child_pid, *region, retry_until_ns) {
             Ok(child_region) => published.push((child_region.start, child_region.vma_generation)),
             Err(errno) => {
                 revoke_inherited_pager_vmas(child_pid, &published);
@@ -1476,6 +1479,45 @@ fn broker_map_device_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<()
             .handles()
             .get_entry(args.fd)
             .ok_or(LINUX_EBADF)?;
+        if let Some(node) = crate::user::sysops::render_node::resolve(entry) {
+            if !entry.rights().allows_read()
+                || (page_flags.contains(PageTableFlags::WRITABLE) && !entry.rights().allows_write())
+            {
+                return Err(LINUX_EACCES);
+            }
+            let mapping = node?.map_buffer(
+                crate::user::sysops::render_node::RenderMapTarget {
+                    pid: t.pid,
+                    process_generation: t.process_generation,
+                    mm_generation: t.mm_generation,
+                },
+                args.offset,
+                args.len,
+                page_flags.contains(PageTableFlags::WRITABLE),
+            )?;
+            if mapping.frames.len() != page_count {
+                return Err(LINUX_EINVAL);
+            }
+            if !process_state.admit_mapping_records(1) {
+                return Err(LINUX_ENOMEM);
+            }
+            // Any failure below drops `mapping.hold`, which is correct: no
+            // PTE was left, so the lease or shadow pin is simply released.
+            let region = process_state.address_space_mut()
+                .map_existing_user_pages_at(VirtAddr::new(start), &mapping.frames, page_flags)
+                .map_err(address_space_error_to_linux_errno)?;
+            match mapping.hold {
+                crate::user::sysops::render_node::RenderMappingHold::Shadow(hold) => {
+                    // args.offset is a render token, not the backing offset.
+                    process_state.record_shared_memfd_mapping(region.start.as_u64(), args.len, 0, page_flags, hold);
+                }
+                crate::user::sysops::render_node::RenderMappingHold::Pool(hold) => {
+                    process_state.record_pool_mapping(region.start.as_u64(), args.len, hold);
+                }
+            }
+            process_state.set_mapping_cursor(region.end().as_u64());
+            return Ok((RustosMmMapBrokerResult { addr: region.start.as_u64(), len: args.len }, true));
+        }
         match entry.handle() {
             KernelHandle::DisplaySurface(_) => {
                 if !entry.rights().allows_shared_map() {
@@ -1727,6 +1769,13 @@ fn broker_unmap(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
     let len = checked_len(args.len)?;
     let start = checked_page_addr(args.addr)?;
     let end = checked_mapping_end(start, page_count(len)?)?;
+    unmap_user_range(t, start, end)
+}
+
+/// Unmap `[start, end)` of `t` and release every external custody record of
+/// the range after the TLB shootdown. Shared by `munmap` and the forced revoke
+/// of GPU pool mappings.
+pub(super) fn unmap_user_range(t: MmTarget, start: u64, end: u64) -> Result<(), i64> {
     let vma_ceiling = crate::pager_policy::anonymous_policy().process_vma_ceiling as usize;
     let mut mutation_errno = None;
     let result = retry_transient_range_edit("munmap", || {
@@ -1753,6 +1802,7 @@ fn broker_unmap(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
                 state.release_shared_memfd_mappings_in_range(start, end);
                 state.release_shared_region_mappings_in_range(start, end);
                 state.release_device_buffer_mappings_in_range(start, end);
+                state.release_pool_mappings_in_range(start, end);
                 state.release_external_physical_mappings_in_range(start, end);
                 // Drop a surface's mapping record only when this munmap
                 // covers its whole region. A partial unmap leaves PTEs of the
@@ -1780,10 +1830,38 @@ fn broker_unmap(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
             nucleus_core::debug::record_milestone(
                 nucleus_core::debug::LogCategory::Compat,
                 "pager-vma-unmap-refused",
-                args.target_pid,
+                t.pid,
                 refusal as u64,
             );
             Err(LINUX_EFAULT)
+        }
+    }
+}
+
+/// Forced revoke of GPU pool mappings: unmap every range `pid` maps from
+/// `lease`. Each unmap is TLB-synchronous and releases the lease hold only
+/// after the shootdown, so the pool barrier can open once the last hold is
+/// gone. A refusal (memory pressure, contention) leaves the hold in place and
+/// the next pump retries.
+pub(crate) fn unmap_pool_holder(
+    pid: u64,
+    process_generation: u32,
+    mm_generation: u32,
+    lease: kernel_ps::api::pool_lease::LeaseId,
+) {
+    let target = MmTarget { pid, process_generation, mm_generation };
+    let segments = multitask::with_process_state_by_generation_mut(pid, process_generation, mm_generation, |state| {
+        state.pool_segments_for_lease(lease)
+    })
+    .unwrap_or_default();
+    for (start, end) in segments {
+        if let Err(errno) = unmap_user_range(target, start, end) {
+            nucleus_core::debug::record_milestone(
+                nucleus_core::debug::LogCategory::Compat,
+                "gpu-pool-forced-unmap-refused",
+                start,
+                errno as u64,
+            );
         }
     }
 }
@@ -1963,6 +2041,7 @@ fn unmap_process_range(
         );
         external_segments.extend(process_state.external_physical_overlap_segments(start, end));
         external_segments.extend(process_state.device_buffer_overlap_segments(start, end));
+        external_segments.extend(process_state.pool_overlap_segments(start, end));
         external_segments.extend(
             process_state
                 .handles()

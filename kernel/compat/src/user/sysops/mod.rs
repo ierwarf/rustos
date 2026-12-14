@@ -4,6 +4,9 @@ pub(crate) mod console;
 pub(crate) mod device;
 pub mod linux;
 pub(crate) mod stat;
+pub(crate) mod amdgpu_render;
+pub(crate) mod render_node;
+mod virtgpu_render;
 pub mod usermem {
     pub use kernel_ps::api::sysops::usermem::*;
 }

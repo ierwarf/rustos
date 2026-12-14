@@ -49,7 +49,12 @@ restart/unpublication. `netd` owns all TX/RX checksum verification (using a
 4-lane `u64`/`u32` SIMD accumulator) with asymmetric default TCP buffers
 (`512 KiB` RX / `1024 KiB` TX).
 
-Note: `AF_UNIX` stream, seqpacket, and datagram sockets (including `SCM_RIGHTS` and pathname bindings) now live in Ring0 (`kernel/ps/src/user/unix_socket.rs`, billed to the client Job via `page_lease.rs`); see [local-fd.md](local-fd.md) and [ipc.md](ipc.md). Pathname `AF_UNIX` bind/connect delegates traversal/inode creation to `vfsd` with caller credentials (`VFS_IPC_OP_MKNOD` / `STAT` / `UNLINKAT`); abstract names stay kernel-local.
+`AF_UNIX` stream, seqpacket, and datagram sockets (including `SCM_RIGHTS`
+and pathname bindings) live in Ring0 and bill their owning Job; see
+[local-fd.md](local-fd.md). On vfsd paths, the namespace owner still decides
+traversal and permissions, using one `MKNOD` for bind or one
+`UNIX_SOCKET_LOOKUP` for connect/addressed sends. See the
+[pathname socket contract](vfs-storage.md#chrome-compatibility-surfaces-tmpfs-procfs-locks-sockets).
 
 The producer fixes that transaction end before payload preparation and reuses
 it for every foreground retry. The kernel reply wait floors the same monotonic
@@ -189,37 +194,56 @@ length-checked response) means the caller abandoned the call; it is counted
 separately from real reply faults and the operation's effect is not rolled back.
 The full INET readiness sweep is requested when a poll turn changed socket
 state or captured an ICMP error, and otherwise at most every 20 ms to find
-timer-only smoltcp transitions, instead of after every poll turn. All socket poll/epoll waits now
-query netd readiness generation (one `NETD_IPC_OP_POLL_BATCH` exchange per scan,
-per-socket generations), register the shared bounded wait token, and
-re-query before sleeping and after wake. Because the DVM packet ring currently
-exposes only a brokered interrupt hint, netd owns one INET ingress worker.
-After a receive batch, it uses a short 1 ms batching cadence for up to eight
-quiet turns. When idle with sockets, it waits for RX through the broker without
-holding the network state lock; the next TCP timer and a 10 ms watchdog bound
-each wait. With no INET sockets it uses its 100 ms condition-variable wait. It admits at most one
-64-slot ring's worth of ingress packets per turn. Every shared-stack poll, including polls inside request
-handlers, and cross-socket datagram/error staging participates in one tracked
+timer-only smoltcp transitions, instead of after every poll turn. Readiness
+queries not satisfied by shared rings use batched per-socket generations and
+recheck around the bounded wait token. The single request receiver also owns
+INET stack turns. It parks at one bounded receive point for IPC, doorbells,
+local work notifications, and the next protocol or deferred-poll deadline,
+without holding the network state lock. Only classified polling-only
+hardware uses the 10 ms RX cadence; doorbell mode retains a separate idle
+receive backstop. A stack turn has a bounded packet budget. Every shared-stack
+poll and cross-socket datagram/error staging participates in one tracked
 network-state transaction. Socket-table mutations retain dirty identities.
 Draining a TCP receive queue or filling its send queue also dirties that
 socket, even when no packet was processed, so the next readable or writable
-edge advances the generation. Unix checks also include their old/current peer, without scanning unrelated
-Unix sockets. Shared INET advancement examines the resident INET set, as
+edge advances the generation. Shared INET advancement examines the resident INET set, as
 smoltcp itself does; the packet budget is not a socket-count-independent CPU
 bound. Changed readiness and its per-socket generation are recorded under the
 same mutex, including error returns and final close. Poll replies flush those
 records before reading their generation. Broker signals occur only after
 unlock; strictly-newer generation matching tolerates out-of-order signals
 from concurrent publishers. This lets new external packets wake an already
-sleeping generic wait without moving network policy into ring0.
+sleeping generic wait without moving network policy into ring0. A healthy
+attached TCP ring can satisfy a complete, positive, ordinary level-triggered
+`epoll` data mask directly. Empty or partial readiness, exceptional events,
+edge/one-shot accounting, and sockets without a live ring stay with netd. The
+byte ring cannot infer the TCP hangup state from the two half-close flags.
+If netd's fallback sees an empty RX ring after userspace consumed the last
+byte, it records that observation before returning the generation, so the
+next byte produces a new wait-set event. `POLL_BATCH` evaluates the whole
+batch under one state lock, refreshes the interface view at most once (when
+there is a route subscriber), then settles all dirty readiness once before
+serializing the result generations. The kernel peer can consume ring data or
+TX credits during that evaluation, but only the locked producer can renew
+those levels. Each result still has its own events and errno. A pure TCP or
+unicast netlink snapshot does not post a stack-work notification on guard
+release. Listener replenishment, datagram staging, route refresh and lazy
+stack installation retain it; readiness-generation and armed stream wakes
+are independent of that notification.
 
 Final INET and netlink retirement leaves the previous readiness observation
 intact until the state guard records the live-to-absent transition. That
 publisher removes the observation/live generation and emits the final wake
 exactly once; pre-clearing the observation would suppress close notification.
 Full netlink sweeps walk the live table directly and separately visit retired
-dirty tokens. Deferred poll passes rotate and retain their existing deque,
-preserving FIFO order and the existing rerun handshake. Loopback reception
+dirty tokens. Deferred local poll passes retain their deque allocation and
+FIFO reattachment order. They leave the oldest detached deadline visible
+until reattachment, including when a blocking executor owns the pass. Idle
+receivers skip both the pass latch and the queue lock when reservations are
+zero. Each enroller installs its reply and then uses an AcqRel zero-delta RMW
+on the readiness revision: either the revision recheck observes the commit
+or the commit's next pass sees a nonzero reservation. Detached replies
+continue to hold reservations until terminal settlement. Loopback reception
 moves the already-owned packet buffer into the smoltcp RxToken; external
 transport receives continue to borrow their bounded initialized scratch.
 

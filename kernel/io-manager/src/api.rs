@@ -36,6 +36,9 @@ pub enum VfsError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DvmBlockTransportInfo {
     pub generation: u64,
+    /// Disks behind the transport, disk 0 included; the other fields describe
+    /// the disk the query named.
+    pub disk_count: u32,
     pub capacity_sectors: u64,
     pub logical_block_size: u32,
     pub physical_block_size: u32,
@@ -117,10 +120,11 @@ pub mod block {
         crate::io::dvm_block::generation_is_live(expected)
     }
 
-    pub fn dvm_info() -> Result<DvmBlockTransportInfo, DvmBlockError> {
-        crate::io::dvm_block::info()
+    pub fn dvm_info(disk: u32) -> Result<DvmBlockTransportInfo, DvmBlockError> {
+        crate::io::dvm_block::info(disk)
             .map(|info| DvmBlockTransportInfo {
                 generation: info.generation,
+                disk_count: info.disk_count,
                 capacity_sectors: info.capacity_sectors,
                 logical_block_size: info.logical_block_size,
                 physical_block_size: info.physical_block_size,
@@ -131,25 +135,31 @@ pub mod block {
     }
 
     /// Submit only to the exact admitted epoch, checked under the transport lock.
-    pub fn submit_dvm_read(expected_generation: u64, sector: u64, data_len: u32) -> Result<DvmBlockTicket, DvmBlockError> {
-        crate::io::dvm_block::submit_read(expected_generation, sector, data_len)
+    pub fn submit_dvm_read(
+        disk: u32,
+        expected_generation: u64,
+        sector: u64,
+        data_len: u32,
+    ) -> Result<DvmBlockTicket, DvmBlockError> {
+        crate::io::dvm_block::submit_read(disk, expected_generation, sector, data_len)
             .map(map_dvm_ticket)
             .map_err(map_dvm_error)
     }
 
     pub fn submit_dvm_write(
+        disk: u32,
         expected_generation: u64,
         sector: u64,
         data: &[u8],
         fua: bool,
     ) -> Result<DvmBlockTicket, DvmBlockError> {
-        crate::io::dvm_block::submit_write(expected_generation, sector, data, fua)
+        crate::io::dvm_block::submit_write(disk, expected_generation, sector, data, fua)
             .map(map_dvm_ticket)
             .map_err(map_dvm_error)
     }
 
-    pub fn submit_dvm_flush(expected_generation: u64) -> Result<DvmBlockTicket, DvmBlockError> {
-        crate::io::dvm_block::submit_flush(expected_generation)
+    pub fn submit_dvm_flush(disk: u32, expected_generation: u64) -> Result<DvmBlockTicket, DvmBlockError> {
+        crate::io::dvm_block::submit_flush(disk, expected_generation)
             .map(map_dvm_ticket)
             .map_err(map_dvm_error)
     }
@@ -264,6 +274,11 @@ pub mod boot {
         crate::io::dvm_block::try_install()
     }
 
+    /// The optional render RPC aperture; `false` is a normal configuration.
+    pub fn init_dvm_gpu_rpc_provider() -> bool {
+        crate::io::dvm_gpu_rpc::try_install()
+    }
+
     pub fn boot_volume_transport_hint() -> Option<BootVolumeTransport> {
         crate::storage::boot_volume::boot_volume_transport_hint()
     }
@@ -301,6 +316,124 @@ pub mod console {
 
     pub fn write(bytes: &[u8]) {
         crate::io::console::write(bytes);
+    }
+}
+
+/// Render RPC to the DVM's virtio-gpu worker. Mechanism only: admission of
+/// which process may open a render node is Ring3 policy upstream.
+pub mod gpu_rpc {
+    pub use crate::io::dvm_gpu_rpc::{GpuRpcError, GpuRpcReply};
+
+    pub fn ready() -> bool {
+        crate::io::dvm_gpu_rpc::ready()
+    }
+
+    pub fn capset_mask() -> u64 {
+        crate::io::dvm_gpu_rpc::capset_mask()
+    }
+
+    /// PCI identity of the worker's virtio-gpu device (`None` until ready).
+    pub fn identity() -> Option<driver_domain_protocol::DvmGpuRpcIdentity> {
+        crate::io::dvm_gpu_rpc::identity()
+    }
+
+    pub fn generation() -> Option<u64> {
+        crate::io::dvm_gpu_rpc::generation()
+    }
+
+    /// True once the worker published a GPU pool and serves native render fds.
+    pub fn pool_ready() -> bool {
+        crate::io::dvm_gpu_rpc::pool_ready()
+    }
+
+    /// Test images only: the render backend is the pool simulator.
+    pub fn pool_sim() -> bool {
+        crate::io::dvm_gpu_rpc::pool_sim()
+    }
+
+    /// The worker's published pool, only when its range is a verified
+    /// virtio-pmem window disjoint from the display apertures.
+    pub fn verified_pool_window() -> Option<driver_domain_protocol::GpuPoolWindow> {
+        let descriptor = crate::io::dvm_gpu_rpc::pool_descriptor()?;
+        let window = descriptor.window()?;
+        crate::io::dvm_display::verify_gpu_pool_window(window.base, window.bytes).then_some(window)
+    }
+
+    /// Publish `WINDOW_QUIESCENT`: every mapping of older generations is gone.
+    pub fn publish_window_quiescent(generation: u64) {
+        crate::io::dvm_gpu_rpc::publish_window_quiescent(generation);
+    }
+
+    /// Queue `BO_UNSHARE` (never blocks).
+    pub fn enqueue_pool_unshare(generation: u64, share_id: u64) {
+        crate::io::dvm_gpu_rpc::enqueue_pool_release(crate::io::dvm_gpu_rpc::PoolRelease::Share { generation, share_id });
+    }
+
+    /// Queue `POOL_RELEASE_GENERATION` (never blocks).
+    pub fn enqueue_pool_generation_release(old_generation: u64) {
+        crate::io::dvm_gpu_rpc::enqueue_pool_release(crate::io::dvm_gpu_rpc::PoolRelease::Generation { old_generation });
+    }
+
+    /// Retry queued pool releases that found the ring full.
+    pub fn flush_pool_releases() {
+        crate::io::dvm_gpu_rpc::flush_pool_releases();
+    }
+
+    pub fn call(
+        context: u32,
+        op: u16,
+        args: [u64; 12],
+        payload: &[u8],
+        response: &mut [u8],
+    ) -> Result<GpuRpcReply, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::call(context, op, args, payload, response)
+    }
+
+    pub fn call_for_generation(
+        expected_generation: u64,
+        context: u32,
+        op: u16,
+        args: [u64; 12],
+        payload: &[u8],
+        response: &mut [u8],
+    ) -> Result<(GpuRpcReply, u64), GpuRpcError> {
+        crate::io::dvm_gpu_rpc::call_for_generation(
+            expected_generation,
+            context,
+            op,
+            args,
+            payload,
+            response,
+        )
+    }
+
+    pub fn pause() {
+        crate::io::dvm_gpu_rpc::pause();
+    }
+
+    pub fn fence_wait_for_generation(
+        expected_generation: u64,
+        ticket: u64,
+        timeout_nanos: u64,
+    ) -> Result<i32, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::fence_wait_for_generation(
+            expected_generation,
+            ticket,
+            timeout_nanos,
+        )
+    }
+
+    pub fn fence_release(ticket: u64) {
+        crate::io::dvm_gpu_rpc::fence_release(ticket);
+    }
+
+    pub fn fence_release_context(context: u32) {
+        crate::io::dvm_gpu_rpc::fence_release_context(context);
+    }
+
+    /// Non-blocking DVM PRIME export release safe for descriptor `Drop`.
+    pub fn enqueue_prime_release(provider_generation: u64, export_id: u64) {
+        crate::io::dvm_gpu_rpc::enqueue_prime_release(provider_generation, export_id);
     }
 }
 

@@ -887,26 +887,10 @@ fn cleanup_failed_spawn(
 /// Children whose kill was refused. Retried by the reaper until the kernel
 /// confirms the kill or reports the pid gone. Keyed by pid, so bounded by the
 /// pid space and idempotent.
-static UNRETIRED_PIDS: std::sync::Mutex<std::collections::BTreeSet<i32>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-static HAS_UNRETIRED_PIDS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn unretired_pids() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<i32>> {
-    UNRETIRED_PIDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+static UNRETIRED: super::unretired_pids::UnretiredPids = super::unretired_pids::UnretiredPids::new();
 
 fn record_unretired_pid(pid: i32) {
-    let mut guard = unretired_pids();
-    let inserted = guard.insert(pid);
-    // ORDERING: Release publishes non-empty unretired-pid state after mutex insertion.
-    // Keep the guard until publication so cleanup cannot clear the set and
-    // publish false before this insertion publishes a stale true.
-    HAS_UNRETIRED_PIDS.store(true, Ordering::Release);
-    drop(guard);
-    if inserted {
+    if UNRETIRED.record(pid) {
         super::wake::handle().notify();
     }
 }
@@ -933,18 +917,16 @@ fn retire_failed_spawn_or_abort(pid: i32, stage: &str) {
 
 /// Retry deferred child kills and Job-session refunds on the reaper worker.
 fn retry_deferred_cleanup() {
-    let pids: Vec<i32> = unretired_pids().iter().copied().collect();
+    let pids = UNRETIRED.snapshot();
     if !pids.is_empty() {
         for pid in pids {
             // The receiver may enqueue another cleanup while procd is slow.
             // Never retain the publication mutex across that provider call.
             if cleanup_failed_spawn(pid, terminate_pid).is_ok() {
-                unretired_pids().remove(&pid);
+                UNRETIRED.retire(pid);
             }
         }
-        let guard = unretired_pids();
-        // ORDERING: Release pairs with Acquire in `reap_children` once remaining pids are updated.
-        HAS_UNRETIRED_PIDS.store(!guard.is_empty(), Ordering::Release);
+        UNRETIRED.republish();
     }
     if session_accounting::has_deferred() {
         session_accounting::retry_deferred();
@@ -984,8 +966,7 @@ mod wait_status_tests {
 /// Whether a failed provider call still owes its retry: a refused child kill
 /// or a session refund.
 fn cleanup_pending() -> bool {
-    // ORDERING: Acquire pairs with Release stores in `record_unretired_pid`/`retry_deferred_cleanup`.
-    HAS_UNRETIRED_PIDS.load(Ordering::Acquire) || session_accounting::has_deferred()
+    UNRETIRED.pending() || session_accounting::has_deferred()
 }
 
 /// Run one deferred-cleanup retry on the worker. The retry talks to

@@ -41,6 +41,27 @@ pub(super) enum EndpointQueueLane {
     System,
 }
 
+/// Receivers published when the endpoint latched a notification. Wake delivery
+/// occurs after the caller releases the endpoint guard.
+#[derive(Clone, Copy, Debug)]
+pub struct EndpointNotifyWake {
+    receivers: [u64; super::MAX_ENDPOINT_WAITERS],
+    len: usize,
+}
+
+impl EndpointNotifyWake {
+    pub fn receivers(&self) -> &[u64] {
+        &self.receivers[..self.len]
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReceiverEnrollment {
+    Empty,
+    Waiting,
+    Full,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct EndpointReceiverWaiter {
     pub(super) task_id: u64,
@@ -106,7 +127,7 @@ pub(super) struct EndpointObject {
     /// repeated notifications coalesce. Only a bounded receive consumes it,
     /// and only after a queued or fast request has been offered first, so a
     /// notification can never hide or reorder a request.
-    pub(super) notified: bool,
+    notified: bool,
     /// Bit `n` lets the process that currently owns service `n` notify this
     /// endpoint. The owner sets bits (`allow_notify_service`); nothing clears one
     /// short of the endpoint's destruction. The grant names a *service*, not a
@@ -163,6 +184,57 @@ impl EndpointObject {
     pub(super) fn waiter_capacity_available(&self) -> bool {
         self.waiting_receivers.len() + usize::from(self.fast_reply.is_some())
             < super::MAX_ENDPOINT_WAITERS
+    }
+
+    pub(super) fn register_receiver(&mut self, task_id: u64, request_capacity: usize) -> bool {
+        if let Some(waiter) = self.waiting_receivers.iter_mut().find(|w| w.task_id == task_id) {
+            waiter.request_capacity = request_capacity;
+            // A polling receiver has already looked for work from the sender
+            // that reserved this entry; the old reservation is no longer live.
+            waiter.reservation = 0;
+            self.history.record(b'r', 0, task_id);
+        } else {
+            if !self.waiter_capacity_available() {
+                return false;
+            }
+            self.waiting_receivers.push_back(EndpointReceiverWaiter {
+                task_id,
+                request_capacity,
+                reservation: 0,
+            });
+            self.history.record(b'R', self.waiting_receivers.len().min(255) as u8, task_id);
+        }
+        true
+    }
+
+    /// After the caller finds no deliverable request, consume a bounded
+    /// receive's latch or enroll the already armed receiver under this guard.
+    pub(super) fn enroll_receiver(
+        &mut self,
+        task_id: u64,
+        request_capacity: usize,
+        may_wait: bool,
+        consume_notification: bool,
+    ) -> ReceiverEnrollment {
+        // Even an expired bounded receive returns to examine its sources.
+        let notified = consume_notification && core::mem::take(&mut self.notified);
+        if !may_wait || notified {
+            ReceiverEnrollment::Empty
+        } else if self.register_receiver(task_id, request_capacity) {
+            ReceiverEnrollment::Waiting
+        } else {
+            ReceiverEnrollment::Full
+        }
+    }
+
+    pub(super) fn latch_notification(&mut self) -> EndpointNotifyWake {
+        self.notified = true;
+        let mut wake = EndpointNotifyWake { receivers: [0; super::MAX_ENDPOINT_WAITERS], len: 0 };
+        for waiter in self.waiting_receivers.iter().take(super::MAX_ENDPOINT_WAITERS) {
+            wake.receivers[wake.len] = waiter.task_id;
+            wake.len += 1;
+        }
+        wake
     }
 
     /// Claims the first parked receiver that no sender has claimed and that is

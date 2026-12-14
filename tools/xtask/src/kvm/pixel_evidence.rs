@@ -98,6 +98,10 @@ fn chrome_browser_lifetime(log: &str) -> Result<Option<u64>> {
 /// Judge the `pixel-probe` lines in a (rejoined) debugcon log. Passes when one
 /// Chrome-titled window of browser size reports non-uniform, non-blank content.
 fn verify_chrome_pixels(log: &str) -> Result<ChromePixelVerdict> {
+    verify_chrome_pixels_where(log, |title| title.to_ascii_lowercase().contains("chrom"))
+}
+
+fn verify_chrome_pixels_where(log: &str, title_matches: impl Fn(&str) -> bool) -> Result<ChromePixelVerdict> {
     let lines: Vec<PixelProbeLine> = log.lines().filter_map(parse_pixel_probe_line).collect();
     if lines.is_empty() {
         bail!(
@@ -105,7 +109,7 @@ fn verify_chrome_pixels(log: &str) -> Result<ChromePixelVerdict> {
              ui_pixel_probe), no Wayland window committed, or the log lost the lines"
         );
     }
-    let is_chrome = |line: &&PixelProbeLine| line.title.to_ascii_lowercase().contains("chrom");
+    let is_chrome = |line: &&PixelProbeLine| title_matches(&line.title);
     let qualifying = |line: &&PixelProbeLine| {
         line.width.saturating_mul(line.height) >= CHROME_MIN_WINDOW_AREA
             && line.non_black > 0

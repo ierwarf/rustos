@@ -123,6 +123,7 @@ pub use crate::user::linux::{
     LinuxVma, LinuxVmaFlags, LinuxVmaName,
 };
 pub use crate::user::eventfd::{EventFdError, EventFdHandle, EVENTFD_MAX_COUNTER};
+pub use crate::user::sync_file::SyncFileHandle;
 pub use crate::user::timerfd::{TimerFdError, TimerFdHandle, TimerFdRead, TimerFdSpec};
 pub use crate::user::local_wait::{
     deadline_ns_of as local_fd_deadline_ns_of, readiness_of as local_fd_readiness_of,
@@ -236,6 +237,20 @@ pub mod epoll {
 
 pub mod handles {
     pub use crate::user::handles::*;
+}
+
+pub mod pool_lease {
+    pub use crate::user::pool_lease::*;
+}
+
+pub mod alarm {
+    pub use crate::user::alarm::set;
+
+    /// Deliver every due `SIGALRM`; housekeeping only (it looks processes up
+    /// and queues signals).
+    pub fn service() -> usize {
+        crate::user::alarm::service(crate::arch::clock::monotonic_nanos())
+    }
 }
 
 pub mod linux {

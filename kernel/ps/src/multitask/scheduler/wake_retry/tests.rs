@@ -231,3 +231,45 @@ fn retry_drops_a_token_whose_slot_names_another_task() {
         runqueue::wait::clear_arm(slot);
     });
 }
+
+#[test]
+fn pending_typed_wake_refusal_records_retry_and_rescues_exact_wait() {
+    root(|slot| {
+        let scope = scope();
+        drain(&scope);
+        runqueue::test_running_claim(slot, 0, runqueue::weight::value(slot));
+        assert!(runqueue::wait::try_publish_arm(slot, runqueue::wait::REASON_ENDPOINT_REPLY, TOKEN));
+        assert_eq!(runqueue::wait::commit(slot), runqueue::WaitCommitOutcome::Committed);
+        assert!(matches!(
+            runqueue::publish_return(slot, 0, runqueue::weight::value(slot), true),
+            runqueue::ReturnPublication::Blocked { .. }
+        ));
+
+        let binding = wake_publication::Binding::capture(slot, ID).unwrap();
+        let pending = runqueue::wait::TypedWake::capture(
+            &binding,
+            runqueue::wait::REASON_ENDPOINT_REPLY,
+            TOKEN,
+        )
+        .unwrap();
+        // While another producer holds the pending phase, fallback must STILL
+        // record a retry token for this exact (serial, kind, id).
+        assert!(matches!(
+            wait_instance(slot),
+            WaitInstance::WakePending { kind: runqueue::wait::REASON_ENDPOINT_REPLY, id: TOKEN, .. }
+        ));
+        assert!(record_in(&scope, ID, Some((runqueue::wait::REASON_ENDPOINT_REPLY, TOKEN))));
+        // Before the pending phase drops, service keeps the retry politely.
+        assert_eq!(service(&scope), 0);
+        assert_eq!(pending_on(&scope), 1);
+
+        // First producer transiently fails and drops without clearing; the
+        // recorded retry rescues the still-Blocked waiter on the next pass.
+        drop(pending);
+        drop(binding);
+        assert_eq!(service(&scope), 1);
+        assert_eq!(pending_on(&scope), 0);
+        assert_eq!(runqueue::wait::wait_instance(slot), WaitInstance::Idle);
+        assert_eq!(runqueue::owner(slot).state, runqueue::RunOwnerState::Local);
+    });
+}

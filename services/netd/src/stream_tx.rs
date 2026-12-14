@@ -2,7 +2,8 @@
 //! `NetState`; `netd` owns all TCP/socket policy and `smoltcp` buffering.
 
 use super::*;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::Ordering;
+use rustos_user_abi::stream_wait;
 use rustos_user_abi::syscall::{
     NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
     NET_BROKER_OP_STREAM_WAKE, NET_STREAM_DETACH_PAUSE_TX, NET_STREAM_DETACH_RESUME_TX,
@@ -126,10 +127,6 @@ fn wake_waiters(token: u64) {
     let _ = broker(NET_BROKER_OP_STREAM_WAKE, token, 0, 0, 0);
 }
 
-fn take_arm(arm: &core::sync::atomic::AtomicU32) -> bool {
-    arm.load(Ordering::Acquire) == 1 && arm.swap(0, Ordering::AcqRel) == 1
-}
-
 impl StreamTx {
     fn ensure_free_slot(&mut self) -> Option<usize> {
         if let Some(idx) = self.slots.iter().position(|s| s.token == 0) {
@@ -240,8 +237,8 @@ impl StreamTx {
             let slot_idx = self.attached[&token];
             let hdr = self.slots[slot_idx].header();
             if hdr.tx_flags.fetch_or(STREAM_TX_FLAG_CLOSED, Ordering::Release) & STREAM_TX_FLAG_CLOSED == 0 {
-                fence(Ordering::SeqCst);
-                if take_arm(&hdr.tx_wait_armed) {
+                stream_wait::publication_barrier();
+                if stream_wait::take(&hdr.tx_wait_armed) {
                     wake_waiters(token);
                 }
             }
@@ -298,24 +295,16 @@ impl StreamTx {
         let tx_head_now = hdr.tx_head.load(Ordering::Acquire);
         let avail_after = tx_head_now.wrapping_sub(tx_tail) as usize;
         if avail_after == 0 {
-            hdr.tx_work_armed.store(1, Ordering::Release);
-            fence(Ordering::SeqCst);
+            stream_wait::arm([Some(&hdr.tx_work_armed)]);
             if hdr.tx_head.load(Ordering::Acquire) != tx_tail && socket.can_send() {
                 more = true;
             }
-        } else if socket.can_send() {
-            fence(Ordering::SeqCst);
-            more = true;
         } else {
-            fence(Ordering::SeqCst);
+            stream_wait::publication_barrier();
+            more = socket.can_send();
         }
-        let tx_free = STREAM_RING_TX_BYTES.saturating_sub(avail_after);
-        if (moved > 0 && (tx_free >= 65536 || avail_after == 0))
-            || !socket.may_send()
-        {
-            if take_arm(&hdr.tx_wait_armed) {
-                wake_waiters(token);
-            }
+        if stream_wait::notify_tx_space(&hdr.tx_wait_armed, moved, !socket.may_send()) {
+            wake_waiters(token);
         }
         (moved > 0, more, dirty)
     }
@@ -368,17 +357,16 @@ impl StreamTx {
         }
         let mut more = false;
         if socket.can_recv() && free == 0 {
-            hdr.rx_space_armed.store(1, Ordering::Release);
-            fence(Ordering::SeqCst);
+            stream_wait::arm([Some(&hdr.rx_space_armed)]);
             rx_tail = hdr.rx_tail.load(Ordering::Acquire);
             if (rx_head.wrapping_sub(rx_tail) as usize) < STREAM_RING_RX_BYTES {
                 more = true;
             }
         } else {
-            fence(Ordering::SeqCst);
+            stream_wait::publication_barrier();
         }
         if moved > 0 || flags_added != 0 {
-            if take_arm(&hdr.rx_wait_armed) {
+            if stream_wait::take(&hdr.rx_wait_armed) {
                 wake_waiters(token);
             }
         }
@@ -663,6 +651,82 @@ mod tests {
         state.stream_tx.slots.push(slot);
         state.stream_tx.attached.insert(7, 0);
         (state, client)
+    }
+
+    /// Isolated measurement of the shipping POLL_BATCH handler, using an
+    /// attached connection observed through duplicated descriptors.
+    #[test]
+    #[ignore]
+    fn attached_tcp_poll_batch_bench() {
+        let (state, _) = state_with_ring();
+        *lock_net_state() = state;
+        const STRIDE: usize = size_of::<NetdPollQueryWire>();
+        const TURNS: usize = 30_000;
+        for entries in [1, 16, 64] {
+            let mut request = NetdIpcRequest::default();
+            request.payload_len = (entries * STRIDE) as u32;
+            for query in request.payload[..entries * STRIDE].chunks_exact_mut(STRIDE) {
+                query[..8].copy_from_slice(&7_u64.to_le_bytes());
+                query[8..12].copy_from_slice(&(linux_abi::POLLOUT as u32).to_le_bytes());
+            }
+            let mut response = NetdIpcResponse::default();
+            let mut run = |turns| {
+                let at = std::time::Instant::now();
+                for _ in 0..turns {
+                    assert_eq!(handle_poll_batch(std::hint::black_box(&request), &mut response), 0);
+                    std::hint::black_box(&response);
+                }
+                at.elapsed().as_nanos() as f64 / turns as f64
+            };
+            run(TURNS / 10);
+            let mut samples = (0..7).map(|_| run(TURNS)).collect::<Vec<_>>();
+            samples.sort_by(f64::total_cmp);
+            assert_eq!(response.value, entries as u64);
+            for result in response.payload[..response.payload_len as usize].chunks_exact(size_of::<NetdPollResultWire>()) {
+                assert_eq!(u32::from_le_bytes(result[8..12].try_into().unwrap()), linux_abi::POLLOUT as u32);
+            }
+            println!("attached_tcp_poll_batch_bench entries={entries} ns_per_batch={samples:?}");
+        }
+    }
+
+    #[test]
+    fn empty_ring_rx_query_records_the_transition_before_waiting() {
+        let (mut state, _) = state_with_ring();
+        let token = 7;
+        let netlink = 8;
+        state.netlink_sockets.insert(netlink, crate::netlink_tests::netlink_socket(libc::SOCK_RAW as u64));
+        state.stream_tx.slots[0].header().rx_head.store(1, Ordering::Release);
+        state.inet_sockets.mark_dirty(token);
+        state.record_readiness_changes();
+        let readable = state.socket_readiness_generation(token);
+        // Consuming the byte writes only the shared cursor, not NetState.
+        state.stream_tx.slots[0].header().rx_tail.store(1, Ordering::Release);
+        crate::netlink_tests::make_readable(&mut state, netlink);
+        const QUERY: usize = size_of::<NetdPollQueryWire>();
+        const RESULT: usize = size_of::<NetdPollResultWire>();
+        let mut queries = [0; 4 * QUERY];
+        for (query, id) in queries.chunks_exact_mut(QUERY).zip([token, 90, netlink, token]) {
+            query[..8].copy_from_slice(&id.to_le_bytes());
+            query[8..12].copy_from_slice(&(linux_abi::POLLIN as u32).to_le_bytes());
+        }
+        let mut results = [0; 4 * RESULT];
+        let state_lock = Mutex::new(state);
+        let mut state = NetStateGuard::new(state_lock.lock().unwrap());
+        crate::poll::evaluate_poll_batch(&mut state, &queries, &mut results);
+        assert!(!state.will_publish_local_work(), "TCP and unicast netlink snapshots owe no stack turn");
+        let observed = state.observed_readiness_generation(token);
+        assert!(observed > readable);
+        for (result, (generation, events, status)) in results.chunks_exact(RESULT).zip([
+            (observed, 0, 0), (0, 0, libc::EBADF), (observed, linux_abi::POLLIN as u32, 0), (observed, 0, 0),
+        ]) {
+            assert_eq!(u64::from_le_bytes(result[..8].try_into().unwrap()), generation);
+            assert_eq!(u32::from_le_bytes(result[8..12].try_into().unwrap()), events);
+            assert_eq!(i32::from_le_bytes(result[12..].try_into().unwrap()), status);
+        }
+        state.stream_tx.slots[0].header().rx_head.store(2, Ordering::Release);
+        state.inet_sockets.mark_dirty(token);
+        state.record_readiness_changes();
+        assert!(state.socket_readiness_generation(token) > observed);
     }
 
     fn attempt(state: &mut NetState, handle: SocketHandle, shutdown: bool, fail: u64) -> Result<VecDeque<u8>, i32> {

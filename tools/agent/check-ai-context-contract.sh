@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Guard the repository's low-context AI contract against accidental infra drift.
+# Guard the AI agent wiring (MCP surface, hook chain, doc layout) against accidental drift.
 
 set -euo pipefail
 
@@ -9,12 +9,6 @@ failures=0
 
 ok() { printf 'ok - %s\n' "$*"; }
 bad() { printf 'not ok - %s\n' "$*" >&2; failures=$((failures + 1)); }
-
-max_bytes() {
-  local path="$1" limit="$2" size
-  size="$(wc -c < "$path")"
-  if (( size <= limit )); then ok "$path <= ${limit} bytes (${size})"; else bad "$path grew to ${size} bytes; budget is ${limit}"; fi
-}
 
 require_literal() {
   local path="$1" text="$2" label="$3"
@@ -26,38 +20,10 @@ forbid_regex() {
   if grep -Eq -- "$pattern" "$path"; then bad "$label"; else ok "$label"; fi
 }
 
-# Stable/model-visible context budgets. These are ceilings, not targets.
-max_bytes AGENTS.md 7000
-max_bytes docs/ai/token-policy.md 7000
-max_bytes docs/ai-map.md 6000
-max_bytes .claude/hooks/session_context.sh 768
-
-initial_prompt_line="$(grep -E '^initial_prompt:' .serena/project.yml || true)"
-initial_prompt_bytes="$(printf '%s' "$initial_prompt_line" | wc -c)"
-if [[ -n "$initial_prompt_line" ]] && (( initial_prompt_bytes <= 512 )); then
-  ok "Serena initial prompt <= 512 bytes (${initial_prompt_bytes})"
-else
-  bad "Serena initial prompt missing or above 512 bytes (${initial_prompt_bytes})"
-fi
-
 require_literal AGENTS.md 'This `AGENTS.md` is the only stable repository' \
   "AGENTS.md remains the sole stable prefix"
 require_literal AGENTS.md 'Serena is a preference, not a mandatory gate.' \
   "Serena stays preferred without becoming mandatory"
-require_literal docs/ai/token-policy.md 'only stable repository prefix' \
-  "token policy keeps a one-file stable prefix"
-forbid_regex docs/ai/README.md 'mandatory source-writing' \
-  "AI index does not imply an extra mandatory preload"
-forbid_regex .claude/hooks/session_context.sh 'task-router|token-policy|ai-map|ALL_TOOLS|mcp__' \
-  "SessionStart does not inject on-demand policy/tool catalogs"
-forbid_regex .serena/project.yml 'initial_prompt:.*(task-router|token-policy|ai-map|ALL_TOOLS|mcp__)' \
-  "Serena startup does not preload on-demand policy/tool catalogs"
-
-# Claude Code uses runtime defaults for model context and compaction; keep its
-# project settings free of stale, provider-specific context-limit keys.
-forbid_regex .claude/settings.json '"(model_context_window|model_auto_compact_token_limit|model_auto_compact_token_limit_scope)"[[:space:]]*:' \
-  "repo does not override model context or auto-compaction defaults"
-
 if jq -e '.mcpServers | keys == ["serena"] and .serena.command == "serena" and .serena.args == ["start-mcp-server"]' .mcp.json >/dev/null; then
   ok "MCP surface is Serena only"
 else

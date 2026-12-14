@@ -10,7 +10,8 @@
 
 `address-space-lifecycle-contract.md` §1 has landed: a Linux fork inherits the
 parent's complete VMA reservation before the child runs. The physical frame
-catalog and its boot-sized exact-mapping pool have also landed. Windows
+catalog and the initially boot-provisioned exact-mapping pool have also landed.
+The pool can now grow as described below. Windows
 `CreateProcess` deliberately does not use the fork path; it constructs a fresh
 image address space.
 
@@ -30,10 +31,10 @@ authority to write a private COW page. That authority is the conjunction of:
 
 The exact mapping record is needed even when the PTE has a software COW tag:
 the tag classifies the hardware fault, but cannot recover a frame identity or
-resolve a concurrent unmap/exit. Descriptor and mapping metadata are
-boot-sized and pre-admitted before publication. The only fresh allocation on a
-copying write fault is its already-reserved data frame; metadata does not
-allocate or take a sleepable lock.
+resolve a concurrent unmap/exit. Descriptors are sized at boot; exact mapping
+records are pre-admitted before publication from a bounded pool. A COW write
+fault claims a data frame without allocating mapping metadata or taking a
+sleepable lock.
 
 ## 2. Frame and root states
 
@@ -47,7 +48,7 @@ Exclusive(root, va) -> Shared(readers >= 2) -> Replacing(root, va)
 
 `readers` counts exact live root/virtual mappings, not process handles or VMA
 intent. The physical descriptor holds the first mapping inline and links any
-additional `(root, virtual_address)` records from a boot-sized pool. Each root
+additional `(root, virtual_address)` records from the bounded pool. Each root
 also counts its live data leaves. Therefore an old exec address space can
 coexist with its replacement, and exit/unmap cannot release a physical frame
 merely because a process slot or MM generation changed.
@@ -241,14 +242,45 @@ requirements.
 
 ## Frame exhaustion during the clone
 
-`OutOfFrames` from `clone_user_space_cow` (page-table frames, eager-copied
-non-COW leaves, charge or mapping-pool refusal) is retried by the fork broker
-outside every fork lock for at most 250 ms (5 ms steps, housekeeping kicked each
-step) before the fork reports `ENOMEM`. The terminal `linux-fork-stage` record
-(stage 1) carries the `AddressSpaceError` in the low byte of its detail and the
-free page count at refusal above it, so a refusal can be classified as real
-exhaustion versus a quota. Unsupported `CLONE_NEW*` flags are refused with
-`EINVAL` by the plan check before any frame is touched.
+Transient `Unstable` failures when acquiring the parent's installer hold or
+publishing the suspended child's inherited reservation set are retried outside
+all VMA/process locks. Child publication reuses the exact template and spends
+at most one 250 ms retry window for the whole VMA set, not per entry. Exhausted
+contention reports `EAGAIN`, not `ENOMEM`; a stale incarnation reports `ESRCH`.
+The child stays suspended and rollback still removes every published range on
+terminal failure. The installer gate transfers the count to a guard immediately
+on registration: both a sequence mismatch and a failed final snapshot drop it.
+Otherwise the initial snapshot could match, the final snapshot return Unstable,
+and the `?` path strand the count across VMA withdrawal and process-slot reuse.
+The SeqCst handoff is unchanged; the regression injects the exact fallible read.
+
+A stage-1 `linux-fork-stage` record packs free physical pages above a distinct
+low-byte cause (stable legacy 8: frame allocation; 10: fork heap metadata;
+11: COW mapping pool; 12: root charge; 13: per-frame alias count). Linux still
+sees `ENOMEM` for these resource failures. Only a frame-shortage or alias-pool
+refusal gets bounded retry; a hard quota or fork metadata allocation failure
+does not masquerade as physical shortage. The broker releases the failed clone
+and all fork locks before waiting or growing the mapping pool.
+
+COW fan-out can exceed one alias per physical page, so the boot pool can grow
+on demand using up to 64 permanent blocks of 16,384 records (24 MiB on x86-64).
+A grower initializes a block and publishes its directory entry before grafting
+the chain to the existing tagged free list with one successful AcqRel CAS.
+Frame-role locks, fault claim paths, and release paths never allocate these
+blocks; every released alias returns to the common pool. The hard cap fails
+closed. Fork's exact rollback journal reserves 256-entry blocks instead of a
+single leaf-count-sized contiguous heap allocation. Rollback order and the
+parent TLB acknowledgement before child visibility are unchanged. Immutable
+image aliases are cloned under the child's existing backing custody directly
+into the unpublished root, without a second frame-sized vector or splitting
+backing intervals just because per-page permissions differ. A successful
+refill emits `cow-mapping-pool-grow`; that marker is not expected on every fork.
+Unsupported `CLONE_NEW*` flags are refused with `EINVAL` before any frame is touched.
+
+External references consulted for this change: [fork(2)](https://man7.org/linux/man-pages/man2/fork.2.html)
+separates COW/page-table cost from copying payload, [Linux page tables](https://docs.kernel.org/mm/page_tables.html)
+explains sparse hierarchical metadata, and [overcommit accounting](https://docs.kernel.org/mm/overcommit-accounting.html)
+distinguishes commit policy from free frames. These do not change RustOS Job limits.
 
 ## Fork sharing of file-private and image regions
 

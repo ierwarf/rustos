@@ -89,6 +89,7 @@ pub(super) fn linux_makedev(major: u32, minor: u32) -> u64 {
 pub(super) fn device_rdev_for_path(path: &str) -> Option<(u32, u32)> {
     match path {
         "/dev/dri/card0" => Some((226, 0)),
+        "/dev/dri/renderD128" => Some((226, 128)),
         "/dev/null" => Some((1, 3)),
         "/dev/zero" => Some((1, 5)),
         "/dev/full" => Some((1, 7)),

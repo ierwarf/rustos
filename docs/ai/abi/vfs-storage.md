@@ -144,7 +144,9 @@
   policy plus the narrow native-input wait/completion substrate, and non-system
   console-input readiness is `sessiond` policy. sessiond advances its generation only on an empty-to-ready
   line-discipline transition; the readiness query is non-consuming and bounded
-  by the application's remaining deadline. Live console output/error are
+  by the application's remaining deadline. Descriptors of the same session
+  share one successful query per scan, keyed to the current endpoint epoch;
+  wait-set rechecks always take a new sample. Live console output/error are
   immediately writable, but they observe the same session generation so close
   becomes `POLLHUP` even when the caller requested only hangup events.
   Closing a session advances that generation and a subsequent query returns non-live, which compat exposes as `POLLHUP` without
@@ -459,6 +461,8 @@ the read-only accelerator; TmpFs has it (next section).
   file (needs a cross-process memory read). `/proc/cpuinfo`
   and `/sys/devices/system/cpu/{online,possible,present}` report the kernel's
   admitted hardware CPUs (`PROC_FACTS_OP_ONLINE_CPUS`), not vfsd's affinity mask.
+  `/sys/dev/char/226:128/**` (the render node's PCI identity for libdrm) is
+  served from `PROC_FACTS_OP_RENDER_IDENTITY`; see [GPU render RPC](gpu-rpc.md).
   Vfsd-generated virtual files (no kernel facts): `/proc/<pid>/mountinfo` (the
   mount table in mountinfo syntax), `/proc/<pid>/cgroup` (membership of the single
   cgroup namespace, no hierarchy mounted), and constant
@@ -480,12 +484,21 @@ the read-only accelerator; TmpFs has it (next section).
   path-backed files (recorded path) and proc snapshots, `ENXIO` for sockets, pipes
   and anonymous inodes. Unavailable Linux fields are omitted rather than
   fabricated.
-- **Pathname `AF_UNIX` socket nodes.** `bind(AF_UNIX, path)` (executed by Ring0
-  `UnixSocketHandle`) creates an `S_IFSOCK` inode through vfsd `MKNOD`; `vfsd`
-  also exposes `stat` (`AT_SYMLINK_NOFOLLOW`) and socket-only `UNLINKAT`. The inode is
-  visible to `stat`/`access`/`unlink` and is not freed on socket close; a second
-  bind gives EADDRINUSE until `unlink`, connect to a gone node gives ENOENT.
-  Abstract names remain kernel-local without a vfsd inode.
+- **Pathname `AF_UNIX` socket nodes.** On vfsd-owned paths, `MKNOD` (34)
+  returns the new socket's `(value=mount_id, aux=node_id)` in the creation
+  reply. `UNIX_SOCKET_LOOKUP` (49) follows links, checks socket kind and
+  effective-caller write permission on the same metadata, and returns that
+  same identity shape for `connect` and addressed datagram sends. Both use
+  attested credentials; the kernel binds remote identities to the exact vfsd
+  publication epoch. `UNIX_SOCKET_ROLLBACK` (50) is only for failed bind:
+  it takes `arg1=mount_id, arg2=node_id`, requires normal unlink permission,
+  and compares the exact socket under the VFS lock before unlinking. It is
+  not replayed into a replacement provider. These calls use header-only
+  replies and compact requests when the full path fits the inline budget.
+  Kernel-owned paths take no VFS RPC. Ordinary `stat`/`access`/`unlink`
+  remain available; closing the socket does not unlink its node. Duplicate
+  bind reports `EADDRINUSE`, lookup of a removed path reports `ENOENT`, and
+  abstract names remain kernel-local.
 
 ### TmpFs writable `MAP_SHARED` (shared-frame backing)
 
@@ -590,6 +603,38 @@ the read-only accelerator; TmpFs has it (next section).
   and returns the saved error for `/data` and its descendants instead of
   treating them as boot-volume paths. A disk without a second partition is
   distinct from a second partition that failed admission.
+- **Drive-letter namespace (`/drives`):** `/drives` is a vfsd carrier tmpfs.
+  `/drives/c` is the `/data` volume itself (`MountTable::drive_c_alias`) when a
+  writable data partition mounted, else a 512 MiB RAM tmpfs mounted after disk admission
+  (`mount_drive_c_ram`, root mode 1777); a failed data mount makes `/drives/c` return
+  the saved error. Partitions beyond the second mount at `/drives/d`.. in order
+  (failures kept in `drive_failures`). The kernel routes `/drives` to vfsd like `/data`.
+  **Disk layout** (`tools/xtask/src/disk_image.rs`): the RustOS VM boots from an ESP disk
+  (`build/rustos-esp.img`: GPT, one 64 MiB FAT32 partition, only `EFI/BOOT/BOOTX64.EFI`,
+  never mounted by vfsd and never lettered) and the read-only system disk
+  (`build/rustos-system.img`, same system partition content as below). The storage DVM
+  serves the **OS disk** (disk 0 of the block transport): GPT with P0 `RUSTOSSYSTEM`
+  (4 GiB fixed slot at LBA 2048, FAT32, attributes read-only|hidden|no-drive-letter,
+  mounted read-only as `/`; everything in `build/image` except `EFI/`, rewritten by xtask
+  every run, in place for an existing `--os-disk`) and P1 `RUSTOSC` (4 GiB FAT32 = `C:`,
+  `/data`, never touched by a refresh). FAT32 limits a file to 4 GiB, so `C:` cannot hold
+  larger files. The system tree must fit the 4 GiB slot (xtask refuses a larger tree).
+  Each further disk of the DVM block transport (see "Multi-disk DVM block transport",
+  `--disk` files in attach order) is mounted behind the OS disk's letters
+  (`MountTable::mount_extra_disk` -> `mount_lettered`): every FAT partition of disk N, in
+  partition order, takes a letter, or the whole disk when it has no partition table.
+  **Letter book** (`services/vfsd/src/drive_letters.rs`, `LetterBook`): a partition's letter
+  is remembered by its GPT partition GUID (`storage_core::PartitionInfo::guid`; a disk with
+  no GPT is keyed by its FAT volume serial) in `/data/.rustos/drive-letters` (text, `d
+  gpt:<guid>` / `e fat:<serial>` lines, written temp + rename, hidden/system directory),
+  loaded after `/data` mounts. A known partition keeps its letter regardless of attach
+  order; a new one gets the lowest free letter from `D:` (never `C:`) and is recorded;
+  a partition that fails to mount keeps its recorded letter unassigned (`ENOENT`, logged),
+  so later letters never shift. A partition without an identity, or a duplicate GUID, gets
+  a transient letter that is not recorded. An existing book that cannot be read or parsed
+  is never overwritten; malformed lines are dropped and logged. No writable `/data` (RAM
+  `C:`, read-only device, failed mount) means letters are not persisted. Letters stop at
+  `Y:`; a disk that fails to mount is logged and skipped.
 - `vfsd` keys path caches (`metadata_cache`, `dir_entries_cache`,
   `file_bytes_cache`, `read_maps`, `executable_snapshot_cache`) by
   `CacheKey = (mount_id, case_normalized_rel_path)` (`CasePolicy` lowercases
@@ -679,7 +724,7 @@ the read-only accelerator; TmpFs has it (next section).
   caller supplied a larger VFS buffer; an owned immutable entry is read in
   bounded 4-KiB chunks. An entry that disappears between INFO and READ is
   corruption and fails closed rather than falling through to mutable storage.
-- The boot disk is a storage-DVM backing artifact, never a ring0 mount. Xtask
+- The OS disk (system partition) is a storage-DVM backing artifact, never a ring0 mount. Xtask
   reopens every staged FAT file after image construction and compares its
   exact bytes; early-system creation separately requires every allowlisted
   file, rejects duplicates/empty payloads, and signs the completed image.
@@ -804,6 +849,32 @@ the read-only accelerator; TmpFs has it (next section).
   transport's device `O_RDONLY` only (it never holds a writable descriptor),
   and refuses WRITE/DISCARD/WRITE_ZEROES while admitting only reads and the
   FLUSH media barrier; vfsd's `BootBlockDevice` rejects writes on RO media.
+- **Multi-disk DVM block transport.** One aperture and one ring pair carry up to
+  eight disks. Disk 0 is the header record. Disks 1..=7 are 128-byte records at
+  header-page offset 256 (`DvmBlockDisk`: geometry, features, `READ_ONLY` flag, an
+  L0 Ed25519 signature over magic `RSDVMDSK`, version, disk index, generation and
+  geometry). The epoch signature covers the new `extra_disks` word (header bytes
+  68..72, formerly reserved zero), so a table cannot be grown or shrunk without
+  the L0 key. Each request names its disk in bytes 36..40 (formerly reserved
+  zero); `DvmBlockHeader::disk_view` gives the per-disk effective header so
+  admission and completion checks run unchanged against that disk's capacity,
+  block size, features and read-only bit. The kernel (`dvm_block.rs`) verifies the
+  table signatures at install and epoch rebind and re-compares the table bytes on
+  every live check, revoking on any change; slots past `extra_disks` must be zero.
+  The broker ABI is v5: `RustosBlockBrokerArgs.disk` selects the disk for INFO and
+  submits (any other op requires zero), and `DvmBlockInfoWire.disk_count` replaces
+  the old reserved word. storaged takes the disk from
+  `CommercialMaxProtocolHeader.flags & COMMERCIAL_MAX_STORAGED_DISK_MASK` (only
+  storaged block ops may set it). storaged's read-ahead engine, clean-cache proof
+  and page cache serve disk 0 only; other disks use one direct request per call
+  (no read-ahead). vfsd's `BootBlockDevice::open_disk(n)` has no page cache or
+  cache proof for n != 0. The Linux relay maps disk N to the Nth admitted storage
+  controller in PCI-path order and checks each device's geometry and read-only
+  state against its own record, so a missing or extra controller, or any geometry
+  mismatch, fails closed. Same-size swaps of two disks are not detected (no
+  per-disk identity binding yet). The block evidence record
+  (`block-evidence-v1`) still describes disk 0 only. Operation IDs are global and
+  sequential; the durable-through watermark is kept per disk.
 - **KVM harness frontend.** Both the read-only boot volume and
   `--writable-storage` attach one `virtio-blk-pci` (queued, unlike the former
   emulated ATAPI frontend that executed one command at a time) on a q35 DVM

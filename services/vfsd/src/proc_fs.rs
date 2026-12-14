@@ -132,6 +132,9 @@ pub enum SysFile {
     CpuPossible,
     /// `/sys/devices/system/cpu/present`
     CpuPresent,
+    /// A file of the render-node identity tree (`crate::sys_render`); its
+    /// bytes depend on the path, so readers pass the path along.
+    RenderAttr,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -756,6 +759,7 @@ pub fn sys_virtual_file(path: &str) -> Option<SysFile> {
         "/sys/devices/system/cpu/online" => Some(SysFile::CpuOnline),
         "/sys/devices/system/cpu/possible" => Some(SysFile::CpuPossible),
         "/sys/devices/system/cpu/present" => Some(SysFile::CpuPresent),
+        _ if crate::sys_render::is_file_path(path) => Some(SysFile::RenderAttr),
         _ => None,
     }
 }
@@ -764,7 +768,7 @@ pub fn sys_virtual_file(path: &str) -> Option<SysFile> {
 /// static child entry names.
 pub fn sys_dir_children(path: &str) -> Option<&'static [&'static str]> {
     Some(match path {
-        "/sys" => &["class", "devices", "fs", "kernel"],
+        "/sys" => &["bus", "class", "dev", "devices", "fs", "kernel"],
         "/sys/devices" => &["system"],
         "/sys/devices/system" => &["cpu"],
         "/sys/devices/system/cpu" => &["online", "possible", "present"],
@@ -1354,7 +1358,7 @@ mod tests {
 
         assert_eq!(
             sys_dir_children("/sys"),
-            Some(&["class", "devices", "fs", "kernel"][..])
+            Some(&["bus", "class", "dev", "devices", "fs", "kernel"][..])
         );
         assert_eq!(sys_dir_children("/sys/devices"), Some(&["system"][..]));
         assert_eq!(

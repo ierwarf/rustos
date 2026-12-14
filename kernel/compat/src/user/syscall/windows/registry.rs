@@ -19,6 +19,7 @@ use rustos_user_abi::windows::{
 };
 
 use super::super::SyscallFrame;
+use super::drive_map;
 use super::nt_dispatch::{
     read_object_attributes_unicode, read_stack_arg, write_user_u32_checked, write_user_u64,
     ObjectAttributes64, UnicodeString64,
@@ -850,25 +851,20 @@ pub(super) fn nt_query_directory_object(frame: &SyscallFrame) -> u64 {
     let Some(dir_path) = dir_path else {
         return STATUS_INVALID_HANDLE;
     };
-    let entries: &[(&str, &str)] = match dir_path.to_ascii_lowercase().as_str() {
-        "\\" => &[
-            ("??", "Directory"),
-            ("Device", "Directory"),
-            ("BaseNamedObjects", "Directory"),
-            ("Registry", "Directory"),
-            ("SystemRoot", "SymbolicLink"),
-        ],
-        "\\??" | "\\dosdevices" => &[("C:", "SymbolicLink"), ("Nsi", "Device")],
-        "\\device" => &[("Afd", "Device"), ("HarddiskVolume1", "Device"), ("Nsi", "Device")],
-        "\\registry" => &[("Machine", "Key"), ("User", "Key")],
-        _ => &[],
+    let lower_dir = dir_path.to_ascii_lowercase();
+    // Only the two drive directories depend on what vfsd has mounted, so only
+    // they pay for probing the mount roots.
+    let drives = match lower_dir.as_str() {
+        "\\??" | "\\dosdevices" | "\\device" => drive_map::mounted_drive_map(),
+        _ => 0,
     };
+    let entries = object_directory_entries(&lower_dir, drives);
     let start_idx = if context_ptr != 0 {
         usermem::read_current_user_struct::<u32>(context_ptr).unwrap_or(0) as usize
     } else {
         0
     };
-    let Some(&(name, kind)) = entries.get(start_idx) else {
+    let Some((name, kind)) = entries.get(start_idx) else {
         return STATUS_NO_MORE_ENTRIES;
     };
     let _ = single_entry;
@@ -903,6 +899,41 @@ pub(super) fn nt_query_directory_object(frame: &SyscallFrame) -> u64 {
     STATUS_SUCCESS
 }
 
+/// Children of the object directory `lower_dir` (lower-case path). `drives`
+/// is the mounted drive map, which decides the `\??` and `\Device` volumes.
+fn object_directory_entries(lower_dir: &str, drives: drive_map::DriveMap) -> Vec<(String, &'static str)> {
+    let fixed = |entries: &[(&str, &'static str)]| {
+        entries.iter().map(|&(name, kind)| (String::from(name), kind)).collect::<Vec<_>>()
+    };
+    match lower_dir {
+        "\\" => fixed(&[
+            ("??", "Directory"),
+            ("Device", "Directory"),
+            ("BaseNamedObjects", "Directory"),
+            ("Registry", "Directory"),
+            ("SystemRoot", "SymbolicLink"),
+        ]),
+        "\\??" | "\\dosdevices" => {
+            let mut entries: Vec<_> = drive_map::dos_device_entries(drives)
+                .into_iter()
+                .map(|name| (name, "SymbolicLink"))
+                .collect();
+            entries.push((String::from("Nsi"), "Device"));
+            entries
+        }
+        "\\device" => {
+            let mut entries = fixed(&[("Afd", "Device")]);
+            entries.extend(
+                drive_map::volume_device_entries(drives).into_iter().map(|name| (name, "Device")),
+            );
+            entries.push((String::from("Nsi"), "Device"));
+            entries
+        }
+        "\\registry" => fixed(&[("Machine", "Key"), ("User", "Key")]),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn nt_open_symbolic_link_object(frame: &SyscallFrame) -> u64 {
     let (handle_ptr, _access, oa_ptr) = (frame.r10, frame.rdx, frame.r8);
     if handle_ptr == 0 || oa_ptr == 0 {
@@ -917,6 +948,13 @@ pub(super) fn nt_open_symbolic_link_object(frame: &SyscallFrame) -> u64 {
         reg.ensure_seeded();
         reg.symlinks.get(&lower).cloned()
     };
+    // `\??\D:` and later exist only while vfsd has the volume mounted, so
+    // they are answered from the live drive map instead of the static seed.
+    let entry = entry.or_else(|| {
+        let letter = drive_map::dos_device_letter(&raw_name)?;
+        (drive_map::mounted_drive_map() & drive_map::letter_bit(letter) != 0)
+            .then(|| (raw_name.clone(), drive_map::device_for_letter(letter)))
+    });
     let Some((path, target)) = entry else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
@@ -982,6 +1020,22 @@ pub(super) fn nt_query_symbolic_link_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dos_device_directory_follows_the_drive_map() {
+        let none = object_directory_entries("\\??", drive_map::drive_map_with(|_| false));
+        assert_eq!(none, [(String::from("C:"), "SymbolicLink"), (String::from("Nsi"), "Device")]);
+        let two = drive_map::drive_map_with(|letter| letter == 'd');
+        let dos = object_directory_entries("\\dosdevices", two);
+        assert_eq!(dos.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["C:", "D:", "Nsi"]);
+        let device = object_directory_entries("\\device", two);
+        assert_eq!(
+            device.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["Afd", "HarddiskVolume1", "HarddiskVolume2", "Nsi"]
+        );
+        assert_eq!(object_directory_entries("\\", two).len(), 5);
+        assert!(object_directory_entries("\\nowhere", two).is_empty());
+    }
 
     #[test]
     fn registry_seeds_defaults_and_supports_set_query_and_enum() {

@@ -446,7 +446,7 @@ impl VfsState {
                     if create || truncate {
                         return Err(EROFS);
                     }
-                    let bytes = lock_vfs_storage().sys_virtual_file_bytes(sys_file)?;
+                    let bytes = lock_vfs_storage().sys_virtual_file_bytes(sys_file, path)?;
                     let len = bytes.len() as u64;
                     pending_proc_snapshot = Some(bytes);
                     Metadata::plain(RemoteKind::File, len, path_inode(path.as_bytes()))
@@ -811,7 +811,13 @@ impl VfsStorage {
         }
     }
 
-    fn sys_virtual_file_bytes(&self, _file: vfsd::proc_fs::SysFile) -> Result<Vec<u8>, i32> {
+    fn sys_virtual_file_bytes(&self, file: vfsd::proc_fs::SysFile, path: &str) -> Result<Vec<u8>, i32> {
+        if file == vfsd::proc_fs::SysFile::RenderAttr {
+            return match vfsd::sys_render::lookup(path, crate::render_identity().as_ref()) {
+                Some(vfsd::sys_render::SysNode::File(bytes)) => Ok(bytes),
+                _ => Err(ENOENT),
+            };
+        }
         // online, possible and present are all the admitted hardware CPUs: the
         // fixed topology has no hotplug-capable-but-offline slots.
         let mask = online_cpu_mask().ok_or(EIO)?;
@@ -831,10 +837,11 @@ impl VfsStorage {
     fn read_sys_file_into(
         &self,
         file: vfsd::proc_fs::SysFile,
+        path: &str,
         start: u64,
         dest: &mut [u8],
     ) -> Result<usize, i32> {
-        let bytes = self.sys_virtual_file_bytes(file)?;
+        let bytes = self.sys_virtual_file_bytes(file, path)?;
         Ok(copy_file_cache_range(&bytes, start, dest))
     }
 
@@ -873,7 +880,7 @@ impl VfsStorage {
                 }
             }
             if let Some(file) = vfsd::proc_fs::sys_virtual_file(path) {
-                return self.read_sys_file_into(file, start, dest);
+                return self.read_sys_file_into(file, path, start, dest);
             }
             if let Some(read) = early_system::read(path, start, dest)? {
                 return Ok(read);
@@ -895,12 +902,7 @@ impl VfsStorage {
         if let Some(errno) = self.mounts.data_mount_error(path) {
             return Err(errno);
         }
-        let on_tmpfs = matches!(
-            self.mounts.resolve(path),
-            Some((entry, _))
-                if entry.mount_point != "/" && entry.volume.capabilities().posix_nodes()
-        );
-        if !on_tmpfs {
+        if !self.on_memory_mount(path) {
             self.ensure_mounted()?;
         }
         if let Some(errno) = self.mounts.data_mount_error(path) {
@@ -1601,10 +1603,30 @@ impl VfsStorage {
         }
     }
 
+    /// A memory-filesystem path never needs the boot disk, except the drive
+    /// namespace: which volume (or RAM drive) a letter names is decided only
+    /// once the disk has been admitted, and until then `/drives/<x>` would
+    /// resolve to the empty `/drives` carrier.
+    fn on_memory_mount(&self, abs_path: &str) -> bool {
+        !vfsd::drive_letters::is_drive_path(abs_path)
+            && matches!(
+                self.mounts.resolve(abs_path),
+                Some((entry, _))
+                    if entry.mount_point != "/" && entry.volume.capabilities().posix_nodes()
+            )
+    }
+
     /// Whether `abs_path` lies on a memory-filesystem mount (and therefore is
     /// never one of the virtual `/dev`, `/proc`, `/sys` trees or boot FAT).
     fn tmpfs_owns(&mut self, abs_path: &str) -> bool {
         self.ensure_tmpfs_mounts();
+        // Until the disk is admitted `/drives/<x>` would resolve to the empty
+        // `/drives` carrier and a request would land in it instead of on the
+        // volume the letter names; settle the letters first. A disk that is
+        // not ready answers `false`, and the volume path reports why.
+        if vfsd::drive_letters::is_drive_path(abs_path) && self.ensure_mounted().is_err() {
+            return false;
+        }
         matches!(
             self.mounts.resolve(abs_path),
             Some((entry, _))
@@ -1705,7 +1727,7 @@ impl VfsStorage {
 
     fn ensure_mounted(&mut self) -> Result<(), i32> {
         if !self.mounts.has_root() {
-            let device = BootBlockDevice::open().inspect_err(|&errno| {
+            let device = BootBlockDevice::open_disk(0).inspect_err(|&errno| {
                 if !block::is_transient_storage_not_ready(errno) {
                     debug_line(&format!(
                         "vfsd: volume unavailable stage=block-info errno={errno}"
@@ -1713,6 +1735,7 @@ impl VfsStorage {
                 }
             })?;
             let storage_epoch = device.generation;
+            let disk_count = device.disk_count;
             let cache_proof = device.mount_cache_proof;
             let device_read_only = device.read_only;
             let shared_dev = SharedBlockDevice::new(device, crate::futex_park::FAT_LOCK_PARK);
@@ -1748,6 +1771,68 @@ impl VfsStorage {
                 }
                 DATA_FAT_MOUNTED.store(recovery.is_ok(), core::sync::atomic::Ordering::Release);
             }
+            // Disks behind the OS disk follow `C:` and the OS disk's own later
+            // partitions; every volume takes the letter its partition owns in
+            // the letter book. They use no Ring0 clean cache: its proof covers
+            // the OS disk only.
+            for disk in 1..disk_count {
+                match BootBlockDevice::open_disk(disk) {
+                    Ok(extra) if extra.generation == storage_epoch => {
+                        let extra_read_only = extra.read_only;
+                        let shared = SharedBlockDevice::new(extra, crate::futex_park::FAT_LOCK_PARK);
+                        if let Err(errno) = self.mounts.mount_extra_disk(
+                            shared,
+                            extra_read_only,
+                            storage_epoch,
+                            None,
+                            // File pages revalidate against the boot disk's
+                            // clean-cache proof, which other disks do not have.
+                            false,
+                        ) {
+                            debug_line(&format!(
+                                "vfsd: disk {disk} unavailable stage=partition-scan errno={errno}"
+                            ));
+                        }
+                    }
+                    Ok(_) => debug_line(&format!(
+                        "vfsd: disk {disk} unavailable stage=block-info errno={}",
+                        crate::ESTALE
+                    )),
+                    Err(errno) => debug_line(&format!(
+                        "vfsd: disk {disk} unavailable stage=block-info errno={errno}"
+                    )),
+                }
+            }
+            match self.mounts.letter_book_notice() {
+                Some((errno, _)) if errno != 0 => debug_line(&format!(
+                    "vfsd: drive letter book unreadable errno={errno}; letters are not persisted this boot"
+                )),
+                Some((_, dropped)) => debug_line(&format!(
+                    "vfsd: drive letter book had {dropped} unusable line(s); they were dropped"
+                )),
+                None => {}
+            }
+            match self.mounts.persist_drive_letters() {
+                Err(errno) => debug_line(&format!(
+                    "vfsd: drive letter book not stored errno={errno}; letters are not persisted this boot"
+                )),
+                Ok(stored) => {
+                    let report = self.mounts.drive_letter_report();
+                    if stored || !report.is_empty() {
+                        debug_line(&format!(
+                            "vfsd: drive letters stored={stored} book=[{report}]"
+                        ));
+                    }
+                }
+            }
+            for &(letter, errno) in self.mounts.drive_failures() {
+                debug_line(&format!(
+                    "vfsd: drive {}: volume unavailable stage=fat-admission errno={errno}",
+                    letter.to_ascii_uppercase()
+                ));
+            }
+            // `C:` is the data volume when the disk has one, else a RAM drive.
+            self.mounts.mount_drive_c_ram(tmpfs_clock, Some(shared_frames::create_memfd_frames));
             self.dvm_storage_epoch = storage_epoch;
             self.dvm_cache_proof = cache_proof;
             self.read_resolve_cache = [const { None }; 16];
@@ -1783,13 +1868,7 @@ impl VfsStorage {
 
     fn prepare_mount_lookup(&mut self, abs_path: &str) -> Result<(), i32> {
         self.ensure_tmpfs_mounts();
-        // A memory-filesystem path never needs the boot disk.
-        let on_tmpfs = matches!(
-            self.mounts.resolve(abs_path),
-            Some((entry, _))
-                if entry.mount_point != "/" && entry.volume.capabilities().posix_nodes()
-        );
-        if !on_tmpfs {
+        if !self.on_memory_mount(abs_path) {
             self.ensure_mounted()?;
         }
         if let Some(errno) = self.mounts.data_mount_error(abs_path) {
@@ -2775,29 +2854,29 @@ impl VfsStorage {
         volume.readlink(&rel_path).map_err(vfsd::map_fs_error)
     }
 
-    fn mknod_path(&mut self, abs_path: &str, mode: u64, attrs: FsCreateAttrs) -> i32 {
+    fn mknod_path(
+        &mut self,
+        abs_path: &str,
+        mode: u64,
+        attrs: FsCreateAttrs,
+    ) -> Result<Option<(u64, u64)>, i32> {
         use rustos_user_abi::syscall::{vfs_mknod_kind, VfsMknodKind};
-        let Some(kind) = vfs_mknod_kind(mode) else {
-            return EINVAL;
-        };
-        match kind {
-            VfsMknodKind::Device => return EPERM,
-            VfsMknodKind::Regular | VfsMknodKind::Socket | VfsMknodKind::Fifo => {}
+        let kind = vfs_mknod_kind(mode).ok_or(EINVAL)?;
+        if kind == VfsMknodKind::Device {
+            return Err(EPERM);
         }
         if self.is_virtual_path(abs_path) {
-            return EROFS;
+            return Err(EROFS);
         }
-        let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
-            match self.resolve_mount(abs_path) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
+        let (mount, rel_path, key, parent_key, caps, _imm, volume, _rms) =
+            self.resolve_mount(abs_path)?;
         if caps.read_only {
-            return EROFS;
+            return Err(EROFS);
         }
         let result = match kind {
-            VfsMknodKind::Socket => volume.mknod_socket(&rel_path, attrs),
-            VfsMknodKind::Fifo => volume.mknod_fifo(&rel_path, attrs),
+            VfsMknodKind::Socket => volume.mknod_socket(&rel_path, attrs)
+                .map(|node| Some((mount, node))),
+            VfsMknodKind::Fifo => volume.mknod_fifo(&rel_path, attrs).map(|_| None),
             VfsMknodKind::Regular => volume
                 .open_prepare_with(
                     &rel_path,
@@ -2808,16 +2887,12 @@ impl VfsStorage {
                     },
                     attrs,
                 )
-                .map(|_| ()),
+                .map(|_| None),
             VfsMknodKind::Device => unreachable!(),
         };
-        match result {
-            Ok(()) => {
-                self.invalidate_path_caches(&key, parent_key.as_ref());
-                0
-            }
-            Err(err) => vfsd::map_fs_error(err),
-        }
+        let socket = result.map_err(vfsd::map_fs_error)?;
+        self.invalidate_path_caches(&key, parent_key.as_ref());
+        Ok(socket)
     }
 
     fn chmod_path(&mut self, abs_path: &str, mode: u32) -> i32 {
@@ -3214,13 +3289,21 @@ impl VfsStorage {
         }
         if path == "/sys" || path.starts_with("/sys/") {
             if let Some(file) = vfsd::proc_fs::sys_virtual_file(path) {
-                let len = self.sys_virtual_file_bytes(file)?.len() as u64;
+                let len = self.sys_virtual_file_bytes(file, path)?.len() as u64;
                 return Ok(Metadata::plain(RemoteKind::File, len, path_inode(path.as_bytes())));
             }
             if vfsd::proc_fs::sys_dir_children(path).is_some() {
                 return Ok(Metadata::plain(RemoteKind::Directory, 0, path_inode(path.as_bytes())));
             }
-            return Err(ENOENT);
+            return match vfsd::sys_render::lookup(path, crate::render_identity().as_ref()) {
+                Some(vfsd::sys_render::SysNode::Dir(_)) => {
+                    Ok(Metadata::plain(RemoteKind::Directory, 0, path_inode(path.as_bytes())))
+                }
+                Some(vfsd::sys_render::SysNode::Symlink(target)) => {
+                    Ok(Metadata::plain(RemoteKind::Symlink, target.len() as u64, path_inode(path.as_bytes())))
+                }
+                _ => Err(ENOENT),
+            };
         }
         if path == "/dev" || path.starts_with("/dev/") {
             match devmgrd_lookup(path) {
@@ -3513,6 +3596,15 @@ fn virtual_dir_entries(path: &str, caller_pid: u64) -> Result<Option<Vec<DirEntr
                 else { RemoteKind::Directory };
             DirEntry::new(name, kind)
         }).collect()));
+    }
+    if let Some(vfsd::sys_render::SysNode::Dir(entries)) =
+        vfsd::sys_render::lookup(path, crate::render_identity().as_ref())
+    {
+        return Ok(Some(entries.into_iter().map(|(name, kind)| DirEntry::new(&name, match kind {
+            vfsd::sys_render::SysKind::Dir => RemoteKind::Directory,
+            vfsd::sys_render::SysKind::File => RemoteKind::File,
+            vfsd::sys_render::SysKind::Symlink => RemoteKind::Symlink,
+        })).collect()));
     }
     if path.starts_with("/sys/") { return Err(ENOENT); }
     Ok(None)

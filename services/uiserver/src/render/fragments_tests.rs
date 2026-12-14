@@ -28,6 +28,8 @@ fn window(outer: Rect, alpha: u32) -> WaylandWindowSnapshot {
         content_version: 1,
         damage: Rect::empty(),
         pixels: Arc::new(vec![(alpha << 24) | 0x123456; width * height]),
+        virgl_dmabuf: None,
+        has_alpha: true,
         width,
         height,
         stride_pixels: width,
@@ -846,6 +848,14 @@ fn single_pass_opaque_subrect_handles_full_inset_and_translucent_windows() {
     // Interior pixel translucent -> empty.
     Arc::make_mut(&mut win.pixels)[(inset + 5) * 200 + inset + 5] = 0x8011_2233;
     assert_eq!(wayland_opaque_subrect_local(&win, 200, 160), Rect::empty());
+
+    // XRGB buffers (`!has_alpha`) are opaque in O(1) without pixel scanning.
+    win.has_alpha = false;
+    assert_eq!(
+        wayland_opaque_subrect_local(&win, 200, 160),
+        rect(0, 0, 200, 160),
+        "XRGB surface must treat the whole frame as opaque in O(1)"
+    );
 }
 
 #[test]

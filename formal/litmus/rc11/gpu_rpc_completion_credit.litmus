@@ -1,0 +1,15 @@
+C GpuRpcCompletionCredit
+"The peer may overwrite a completion record only after RustOS copied it"
+{ consumer=0; record=1; }
+
+P0(atomic_int *consumer, atomic_int *record) {
+    int copy = atomic_load_explicit(record, memory_order_relaxed);
+    atomic_store_explicit(consumer, 1, memory_order_release);
+}
+
+P1(atomic_int *consumer, atomic_int *record) {
+    int seen = atomic_load_explicit(consumer, memory_order_acquire);
+    atomic_store_explicit(record, 2, memory_order_relaxed);
+}
+
+exists (0:copy=2 /\ 1:seen=1)

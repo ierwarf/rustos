@@ -1,7 +1,10 @@
 use super::*;
 use crate::memory::paging::ProcessAddressSpace;
 use crate::user::process_state::UserProcessState;
-use rustos_user_abi::pager::{VM_OBJECT_ANONYMOUS, VM_PROT_READ, VM_PROT_WRITE};
+use rustos_user_abi::pager::{
+    PagerEndpointCapabilityWire, PagerObjectIdentityWire, VM_OBJECT_ANONYMOUS, VM_PROT_READ,
+    VM_PROT_WRITE,
+};
 use std::sync::Mutex;
 
 /// The publication table is a process-wide bounded array whose free slots
@@ -754,6 +757,21 @@ fn fork_hold_makes_fault_readers_retry_without_publishing_a_hole() {
         Ok(region)
     );
     revoke(handle, live, region.start, region.vma_generation).unwrap();
+}
+
+#[test]
+fn rejected_installer_after_registration_does_not_pin_vma_slot() {
+    let slot = Box::leak(Box::new(PublishedPagerVma::empty()));
+    let old = template(0x60_000);
+    slot.publish(Some(old)).unwrap();
+    assert!(matches!(slot.try_acquire_fault_install_with_recheck(old, || Err(PagerVmaError::Unstable)),
+        Err(PagerVmaError::Unstable)));
+    slot.publish(None).expect("recheck failure must return the exact installer");
+    let new = template(0x62_000);
+    slot.publish(Some(new)).unwrap();
+    let permit = slot.try_acquire_fault_install(new).unwrap();
+    drop(permit);
+    assert_eq!(slot.publish(None), Ok(()));
 }
 
 #[test]

@@ -17,7 +17,9 @@
 //! no retry). Storage not yet readable and transient launch errors retry on a
 //! bounded backoff for a bounded number of attempts (see `MAX_LAUNCH_ATTEMPTS`).
 //! Forbidden: launching anything but a manual, non-service catalog program;
-//! acting on a contract more than once per boot.
+//! acting on a contract more than once per boot. The Chrome diagnostic may
+//! select fixed local-test argv for the signed manual Chrome entry; request
+//! data cannot replace the catalog, executable, authority, or argument bytes.
 
 use std::time::Instant;
 
@@ -40,7 +42,22 @@ const MAX_LAUNCH_ATTEMPTS: u32 = 32;
 /// Contract reads while the volume is not yet readable (unchanged bound).
 const MAX_CONTRACT_READ_ATTEMPTS: u32 = 20;
 
-type ContractLoad = Result<Option<String>, i32>;
+const CHROME_GPU_PROFILE: &str = "profile=chrome-gpu-diagnostic-v1";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Profile {
+    #[default]
+    Catalog,
+    ChromeGpuDiagnostic,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DesktopRequest {
+    id: String,
+    profile: Profile,
+}
+
+type ContractLoad = Result<Option<DesktopRequest>, i32>;
 
 #[derive(Debug, Eq, PartialEq)]
 enum Phase {
@@ -56,6 +73,7 @@ enum Phase {
 
 pub(crate) struct LaunchDesktopRequest {
     phase: Phase,
+    profile: Profile,
     retry_after: Option<Instant>,
     failures: u32,
     last_error: Option<i32>,
@@ -67,6 +85,7 @@ impl Default for LaunchDesktopRequest {
     fn default() -> Self {
         Self {
             phase: Phase::Unresolved,
+            profile: Profile::Catalog,
             retry_after: None,
             failures: 0,
             last_error: None,
@@ -79,7 +98,7 @@ impl Default for LaunchDesktopRequest {
 /// One bounded positioned read. Only a genuinely absent file means "no
 /// request"; every other failure is surfaced so a requested launch is never
 /// silently dropped.
-pub(crate) fn load_contract() -> ContractLoad {
+fn load_contract() -> ContractLoad {
     snapshot_to_request(read_bounded_config_snapshot(CONTRACT_PATH, CONTRACT_MAX_BYTES))
 }
 
@@ -96,8 +115,8 @@ fn snapshot_to_request(snapshot: Result<String, std::io::Error>) -> ContractLoad
     }
 }
 
-/// Exact layout: header line, `desktop_id=<id>` line, one final newline.
-fn parse_contract(contents: &str) -> Result<String, ()> {
+/// Exact header and desktop ID, with one optional fixed Chrome test profile.
+fn parse_contract(contents: &str) -> Result<DesktopRequest, ()> {
     let mut lines = contents.split_terminator('\n');
     if lines.next() != Some(CONTRACT_HEADER) {
         return Err(());
@@ -106,10 +125,15 @@ fn parse_contract(contents: &str) -> Result<String, ()> {
         .next()
         .and_then(|line| line.strip_prefix("desktop_id="))
         .ok_or(())?;
+    let profile = match lines.next() {
+        None => Profile::Catalog,
+        Some(CHROME_GPU_PROFILE) if id == "chrome.desktop" => Profile::ChromeGpuDiagnostic,
+        _ => return Err(()),
+    };
     if lines.next().is_some() || !contents.ends_with('\n') || !valid_desktop_id(id) {
         return Err(());
     }
-    Ok(id.to_owned())
+    Ok(DesktopRequest { id: id.to_owned(), profile })
 }
 
 /// The registry file-name grammar: `[A-Za-z0-9_-]+` before `.desktop`, no
@@ -161,8 +185,9 @@ impl LaunchDesktopRequest {
             Ok(None) => {
                 self.phase = Phase::Done;
             }
-            Ok(Some(id)) => {
-                debug_line(format!("runtimed: kvm launch-desktop requested desktop_id={id}").as_str());
+            Ok(Some(DesktopRequest { id, profile })) => {
+                debug_line(format!("runtimed: kvm launch-desktop requested desktop_id={id} profile={profile:?}").as_str());
+                self.profile = profile;
                 self.failures = 0;
                 self.retry_after = None;
                 self.last_error = None;
@@ -327,11 +352,22 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
         state.kvm_launch_desktop.finish_failed(&id, "not-a-desktop-program", libc::EPERM);
         return true;
     }
+    let chrome_diagnostic = state.kvm_launch_desktop.profile == Profile::ChromeGpuDiagnostic;
+    if chrome_diagnostic && (id != "chrome.desktop" || metadata.package_id != "chrome"
+        || metadata.exec.trim_start_matches('/') != "apps/chrome/chrome"
+        || metadata.startup != crate::StartupMode::None || metadata.logical_admin) {
+        state.kvm_launch_desktop.finish_failed(&id, "not-the-manual-chrome-package", libc::EPERM);
+        return true;
+    }
     if state
         .running
         .values()
         .any(|process| process.desktop_file_id == id)
     {
+        if chrome_diagnostic {
+            state.kvm_launch_desktop.finish_failed(&id, "diagnostic-needs-fresh-chrome", libc::EALREADY);
+            return true;
+        }
         debug_line(
             format!("runtimed: kvm launch-desktop launched desktop_id={id} already_running=1")
                 .as_str(),
@@ -356,8 +392,8 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
         weight_micros: metadata.weight_micros,
         logical_admin: metadata.logical_admin,
         console_hosted: metadata.console_hosted,
-        args: metadata.args,
-        env: metadata.env,
+        args: if chrome_diagnostic { super::kvm_chrome_gpu_profile::args() } else { metadata.args },
+        env: if chrome_diagnostic { super::kvm_chrome_gpu_profile::env() } else { metadata.env },
         application_request: metadata.application_request,
         private_smp_qualification: None,
     };
@@ -418,6 +454,7 @@ mod tests {
     fn request() -> LaunchDesktopRequest {
         LaunchDesktopRequest {
             phase: Phase::Unresolved,
+            profile: Profile::Catalog,
             retry_after: None,
             failures: 0,
             last_error: None,
@@ -428,7 +465,17 @@ mod tests {
 
     #[test]
     fn the_exact_contract_names_one_id() {
-        assert_eq!(parse_contract(GOOD).as_deref(), Ok("chrome.desktop"));
+        let request = parse_contract(GOOD).unwrap();
+        assert_eq!(request.id, "chrome.desktop");
+        assert_eq!(request.profile, Profile::Catalog);
+    }
+
+    #[test]
+    fn only_chrome_can_select_the_fixed_gpu_profile() {
+        let valid = format!("{GOOD}{CHROME_GPU_PROFILE}\n");
+        assert_eq!(parse_contract(&valid).unwrap().profile, Profile::ChromeGpuDiagnostic);
+        assert!(parse_contract(&valid.replace("chrome.desktop", "other.desktop")).is_err());
+        assert!(parse_contract(&format!("{valid}arg=--flag\n")).is_err());
     }
 
     #[test]
@@ -464,7 +511,7 @@ mod tests {
         assert_eq!(snapshot_to_request(Err(std::io::Error::from_raw_os_error(libc::EAGAIN))), Err(libc::EAGAIN));
         assert_eq!(snapshot_to_request(Err(std::io::Error::from(std::io::ErrorKind::TimedOut))), Err(libc::EIO));
         assert_eq!(snapshot_to_request(Ok(String::from("junk\n"))), Err(libc::EINVAL));
-        assert_eq!(snapshot_to_request(Ok(GOOD.to_owned())), Ok(Some(String::from("chrome.desktop"))));
+        assert_eq!(snapshot_to_request(Ok(GOOD.to_owned())), parse_contract(GOOD).map(Some).map_err(|()| libc::EINVAL));
     }
 
     #[test]

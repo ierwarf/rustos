@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn fork_journal_keeps_exact_rollback_order_across_block_boundaries() {
+    let mut journal = ForkJournal { blocks: Vec::new(), len: 0 };
+    for start in (0..768).step_by(64) {
+        journal.reserve_next(64).unwrap();
+        for i in start..start + 64 { journal.push_reserved(i); }
+    }
+    assert_eq!(journal.len, 768);
+    assert_eq!(journal.blocks.len(), 3);
+    *journal.get_mut(256) = 900;
+    assert_eq!(*journal.get(255), 255);
+    assert_eq!(*journal.get(256), 900);
+    assert_eq!(*journal.get(257), 257);
+    assert_eq!((0..257).rev().map(|i| *journal.get(i)).take(3).collect::<Vec<_>>(), [900, 255, 254]);
+}
+
+#[test]
 fn byte_len_to_page_count_rounds_up() {
     assert_eq!(byte_len_to_page_count(1).unwrap(), 1);
     assert_eq!(byte_len_to_page_count(PAGE_4KIB).unwrap(), 1);

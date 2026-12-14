@@ -332,6 +332,7 @@ dependencies = [
 name = "devmgrd"
 version = "0.1.0"
 dependencies = [
+ "gpu-policy",
  "libc",
  "rustos-svc-runtime",
  "rustos-user-abi",
@@ -518,6 +519,13 @@ dependencies = [
  "r-efi",
  "wasip2",
  "wasip3",
+]
+
+[[package]]
+name = "gpu-policy"
+version = "0.1.0"
+dependencies = [
+ "driver-domain-protocol",
 ]
 
 [[package]]
@@ -1938,6 +1946,8 @@ dependencies = [
  "fs-err",
  "libc",
  "platform-profile",
+ "proc-macro2",
+ "quote",
  "runtime-control",
  "rustos-driver-domain-host",
  "rustos-fault-injection",
@@ -1950,7 +1960,7 @@ dependencies = [
  "session-profile",
  "sha2",
  "storage-core",
- "storage-fat",
+ "syn",
  "tempfile",
  "toml",
  "walkdir",

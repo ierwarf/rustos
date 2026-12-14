@@ -91,6 +91,11 @@ fn spawn_guests(
         stop_guest(&mut rustos);
         return Err(error);
     }
+    if let Err(error) = wait_for_gpu_rpc_peers(layout, 1) {
+        let mut rustos = rustos;
+        stop_guest(&mut rustos);
+        return Err(error.context("RustOS did not claim gpu-rpc ivshmem peer ID 0 before DVM launch"));
+    }
 
     let dvm = match spawn_dvm_guest(
         bins,
@@ -139,6 +144,41 @@ fn select_rustos_guest_memory_mib(options: &SmokeOptions, requested: Option<&str
 
 const DEFAULT_GUEST_MIB: u64 = 2048;
 const DESKTOP_GUEST_MIB: u64 = 4096;
+const BASE_DVM_RAM_MIB: u64 = 1024;
+// Topology default, not a resource grant. The extra memory covers normal
+// virtio GEM/shmem and PRIME imports alongside Linux and the compositor.
+const APP_RENDER_DVM_RAM_MIB: u64 = 2048;
+// The signed DVM display module binds its pixel aperture at 4 GiB. CH
+// places any RAM above the 3 GiB PCI gap there, so larger DVM display
+// profiles require a relocatable aperture in that module first.
+const DVM_DISPLAY_MAX_RAM_MIB: u64 = 3 * 1024;
+
+fn select_dvm_ram_mib(app_render: bool, display: bool, pool_probe: bool, requested: Option<&str>) -> Result<u64> {
+    let Some(text) = requested else {
+        return Ok(if app_render && !pool_probe { APP_RENDER_DVM_RAM_MIB } else { BASE_DVM_RAM_MIB });
+    };
+    let mib = text.parse::<u64>().ok()
+        .filter(|mib| (BASE_DVM_RAM_MIB..=32 * 1024).contains(mib))
+        .with_context(|| format!("KVM_DVM_MEMORY_MIB={text:?} must be an integer in 1024..=32768"))?;
+    // Keep the simulator's node-0 geometry independent of the KVM desktop
+    // profile. Node 1 is separately sized via --gpu-pool-mib.
+    if pool_probe && mib != BASE_DVM_RAM_MIB {
+        bail!("--gpu-pool-probe requires KVM_DVM_MEMORY_MIB unset or {BASE_DVM_RAM_MIB}");
+    }
+    if display && mib > DVM_DISPLAY_MAX_RAM_MIB {
+        bail!("KVM_DVM_MEMORY_MIB={mib} exceeds the display DVM limit of {DVM_DISPLAY_MAX_RAM_MIB} MiB (the signed display module uses a fixed 4 GiB pixel aperture)");
+    }
+    Ok(mib)
+}
+
+fn dvm_guest_memory_mib(options: &SmokeOptions) -> Result<u64> {
+    let requested = match std::env::var("KVM_DVM_MEMORY_MIB") {
+        Ok(text) => Some(text),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("read KVM_DVM_MEMORY_MIB"),
+    };
+    select_dvm_ram_mib(options.dvm_gpu_rpc, options.gui_dvm_surfaces, options.gpu_pool_probe, requested.as_deref())
+}
 
 /// Guest-physical address where Cloud Hypervisor places the virtio-pmem windows
 /// for a guest with `ram_mib` of RAM: Cloud Hypervisor reserves 3 GiB..4 GiB for
@@ -187,10 +227,17 @@ fn spawn_rustos_guest(
         .arg("off")
         .arg("--firmware")
         .arg(&bins.firmware)
+        // Disk order is boot order: the ESP carries the UEFI loader, GRUB then
+        // finds the kernel on the system disk. Neither is ever written.
         .arg("--disk")
         .arg(format!(
             "path={},readonly=on,image_type=raw,sparse=off",
-            ch_option_path(&layout.runtime_disk)?
+            ch_option_path(&layout.esp_disk)?
+        ))
+        .arg("--disk")
+        .arg(format!(
+            "path={},readonly=on,image_type=raw,sparse=off",
+            ch_option_path(&layout.system_disk)?
         ))
         .arg("--serial")
         .arg(format!(
@@ -225,7 +272,15 @@ fn spawn_rustos_guest(
             rustos_ram_mib,
         );
     }
+    if let Some(pool) = layout.gpu_pool.as_ref() {
+        // The pool continues the virtio-pmem region behind the pixel and
+        // app-buffer apertures; Ring0 verifies the exact range.
+        rustos_command
+            .arg("--pmem")
+            .arg(gpu_pool_rustos_pmem_arg(pool, gpu_pool_gpa_for(rustos_ram_mib))?);
+    }
     append_dvm_network_ivshmem(&mut rustos_command, layout, 0);
+    append_dvm_gpu_rpc_ivshmem(&mut rustos_command, layout, 0);
     if let Some(doorbell) = layout.dvm_block_doorbell.as_deref() {
         let aperture = layout
             .dvm_block_aperture
@@ -365,7 +420,8 @@ fn spawn_dvm_guest(
             fs::remove_file(sock).with_context(|| format!("remove stale {}", sock.display()))?;
         }
     }
-    let passt_socket = if let Some(passt_bin) = bins.passt.as_deref() {
+    // Start the L0 user-mode network sidecar whenever DVM networking is active.
+    let passt_socket = if let Some(passt_bin) = bins.passt.as_deref().filter(|_| options.dvm_network_shmem) {
         let child = spawn_passt_sidecar(
             passt_bin,
             &layout.dvm_net_passt_socket,
@@ -378,7 +434,7 @@ fn spawn_dvm_guest(
     };
 
     let mut dvm_command = Command::new(&bins.vmm);
-    let dvm_append = if options.exercise_input {
+    let mut dvm_append = if options.exercise_input {
         format!(
             "console=ttyS0 preempt=full rustos.dvm.input-selftest=1 rustos.dvm.display-width={} rustos.dvm.display-height={}",
             layout.display_geometry.width, layout.display_geometry.height
@@ -389,6 +445,18 @@ fn spawn_dvm_guest(
             layout.display_geometry.width, layout.display_geometry.height
         )
     };
+    if options.app_dmabuf_probe {
+        dvm_append.push_str(AppBackingMode::from_options(options).boot_arg());
+    }
+    if options.gpu_render_selftest {
+        dvm_append.push_str(GPU_RENDER_SELFTEST_BOOT_ARG);
+    }
+    if let Some(pool) = layout.gpu_pool.as_ref() {
+        dvm_append.push_str(&gpu_pool_dvm_cmdline(
+            gpu_pool_gpa_for(rustos_guest_memory_mib(options)?),
+            pool.bytes,
+        ));
+    }
     if guest_display == GuestDisplay::DvmGtk {
         let render_node =
             host_render_node.context("GTK display lost its validated host render node")?;
@@ -399,15 +467,11 @@ fn spawn_dvm_guest(
         );
         dvm_command.env("DRI_PRIME", dri_prime);
     }
+    println!("xtask: Linux DVM RAM={} MiB (excluding any GPU pool)", layout.dvm_ram_mib);
     dvm_command
         .arg("--cpus")
         .arg("boot=2")
-        .arg("--memory")
-        .arg(if passt_socket.is_some() {
-            "size=1024M,shared=on"
-        } else {
-            "size=1024M"
-        })
+        .args(gpu_pool_dvm_memory_args(passt_socket.is_some(), layout.gpu_pool.as_ref(), layout.dvm_ram_mib, 2)?)
         .arg("--console")
         .arg("off")
         .arg("--kernel")
@@ -486,16 +550,17 @@ fn spawn_dvm_guest(
                 .as_deref()
                 .context("GUI-DVM control exists without a pixel backend")?,
             true,
-            DEFAULT_GUEST_MIB,
+            layout.dvm_ram_mib,
         );
         append_dvm_app_buffer_aperture(
             &mut dvm_command,
             layout.gui_dvm_app_buffers.as_deref().context("GUI-DVM app-buffer backend missing")?,
             false,
-            DEFAULT_GUEST_MIB,
+            layout.dvm_ram_mib,
         );
     }
     append_dvm_network_ivshmem(&mut dvm_command, layout, 1);
+    append_dvm_gpu_rpc_ivshmem(&mut dvm_command, layout, 1);
     if let Some(doorbell) = layout.dvm_block_doorbell.as_deref() {
         let aperture = layout
             .dvm_block_aperture
@@ -507,7 +572,7 @@ fn spawn_dvm_guest(
             .as_deref()
             .context("DVM block aperture exists without a private backing disk")?;
         if layout.writable_storage {
-            append_dvm_writable_virtual_storage(&mut dvm_command, disk);
+            append_dvm_writable_virtual_storage(&mut dvm_command, disk, &layout.dvm_block_extra_disks);
         } else {
             append_dvm_virtual_storage(&mut dvm_command, disk);
         }
@@ -585,6 +650,13 @@ fn dvm_storage_device_arg(disk: &Path, readonly: bool) -> String {
     )
 }
 
+fn dvm_extra_storage_device_arg(disk: &Path, index: usize) -> String {
+    format!(
+        "path={},readonly=off,image_type=raw,sparse=off,id=dvm-storage-disk-{index}",
+        disk.display()
+    )
+}
+
 fn append_dvm_virtual_storage(command: &mut Command, disk: &Path) {
     command
         .arg("--disk")
@@ -604,10 +676,14 @@ fn append_dvm_display_pixels(command: &mut Command, path: &Path, read_only: bool
     ));
 }
 
-fn append_dvm_writable_virtual_storage(command: &mut Command, disk: &Path) {
-    command
-        .arg("--disk")
-        .arg(dvm_storage_device_arg(disk, false));
+/// Disk 0 first, then the extra disks in disk order. Cloud Hypervisor creates
+/// the virtio-blk devices in argument order, so PCI order is disk order, which
+/// is how the Linux relay maps controllers to the signed disk table.
+fn append_dvm_writable_virtual_storage(command: &mut Command, disk: &Path, extra_disks: &[PathBuf]) {
+    command.arg("--disk").arg(dvm_storage_device_arg(disk, false));
+    for (slot, extra) in extra_disks.iter().enumerate() {
+        command.arg(dvm_extra_storage_device_arg(extra, slot + 1));
+    }
 }
 
 fn append_dvm_app_buffer_aperture(command: &mut Command, path: &Path, _prealloc: bool, guest_mib: u64) {
@@ -651,6 +727,19 @@ fn append_dvm_network_ivshmem(command: &mut Command, layout: &KvmLayout, peer: u
         command.arg("--ivshmem").arg(format!(
             "path={},size={DVM_NET_REGION_BYTES}",
             path.display()
+        ));
+    }
+}
+
+fn append_dvm_gpu_rpc_ivshmem(command: &mut Command, layout: &KvmLayout, peer: u8) {
+    if let (Some(path), Some(socket)) = (
+        layout.dvm_gpu_rpc_shmem.as_deref(),
+        layout.dvm_gpu_rpc_doorbell.as_deref(),
+    ) {
+        command.arg("--ivshmem").arg(format!(
+            "path={},size={DVM_GPU_RPC_REGION_BYTES},socket={},peer={peer},vectors=1",
+            path.display(),
+            socket.display()
         ));
     }
 }
@@ -844,7 +933,8 @@ fn wait_for_parallel_boot(
             !options.gui_dvm_surfaces
                 || dvm_display_relay_meets_fps(&dvm_log, minimum, options.ui_proof_windows)
         });
-        let dvm_runtime_ready = !runtime_stall_or_crash_observed(&dvm_log);
+        let dvm_runtime_ready =
+            !dvm_runtime_stall_or_crash_observed(&dvm_log, options.gpu_render_selftest);
         let ui_fps_ready = ui_render_fps_ready
             && ui_input_ready
             && wayclick_fps_ready
@@ -875,7 +965,36 @@ fn wait_for_parallel_boot(
         let dvm_network_traffic_ready = network_exercise_ready(
             options.exercise_network, options.exercise_google_ping, dvm_network, &rustos_log,
         );
+        // A startup scrub may contain the same range as a later successful
+        // export. Do not stop the guests on marker membership alone: wait
+        // for the exact post-use retirement chain to appear in the log.
+        let app_dmabuf_evidence = (options.app_dmabuf_probe && rustos_ready).then(|| {
+            validate_app_dmabuf_probe_log(&rustos_log)?;
+            validate_app_backing_probe_log(&rustos_log, &dvm_log, AppBackingMode::from_options(options))
+        });
+        let app_dmabuf_ready = !options.app_dmabuf_probe || matches!(app_dmabuf_evidence, Some(Ok(_)));
+        // Ready only when the probe's whole record is clean and the DVM's own
+        // header attests the simulator image and the exact pool window.
+        let gpu_pool_evidence = (options.gpu_pool_probe && rustos_ready)
+            .then(|| gpu_pool_probe_evidence(options, layout, &rustos_log));
+        let gpu_pool_ready = !options.gpu_pool_probe || matches!(gpu_pool_evidence, Some(Ok(_)));
+        let gpu_rpc_failure = if options.dvm_gpu_rpc {
+            dvm_gpu_submission_failure(&dvm_log).or_else(|| {
+                options
+                    .virtgpu_render_probe
+                    .then(|| virtgpu_probe_failure(&rustos_log))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let chrome_gpu_failure = options.chrome_gpu_launch_probe
+            .then(|| chrome_gpu_probe_failure(&rustos_log)).flatten();
         if rustos_ready
+            && gpu_rpc_failure.is_none()
+            && chrome_gpu_failure.is_none()
+            && app_dmabuf_ready
+            && gpu_pool_ready
             && smp_runtime_ready
             && smp_ring3_qualification_ready
             && dvm_ready
@@ -900,6 +1019,9 @@ fn wait_for_parallel_boot(
                     .then(|| local_fd_probe_failure(&rustos_log))
                     .flatten()
             })
+            .or(gpu_rpc_failure)
+            .or_else(|| options.gpu_pool_probe.then(|| gpu_pool_probe_failure(&rustos_log)).flatten())
+            .or(chrome_gpu_failure)
             .or_else(|| {
                 options
                     .chrome_compat_probe
@@ -915,7 +1037,11 @@ fn wait_for_parallel_boot(
             .or_else(|| {
                 options
                     .app_dmabuf_probe
-                    .then(|| app_dmabuf_probe_failure(&rustos_log))
+                    .then(|| {
+                        app_dmabuf_probe_failure(&rustos_log).or_else(|| {
+                            dvm_log.lines().find(|line| line.contains("rustos-dvm-app-backing: FAIL")).map(str::to_owned)
+                        })
+                    })
                     .flatten()
             })
             .or_else(|| {
@@ -938,6 +1064,12 @@ fn wait_for_parallel_boot(
                 &rustos_log,
                 options.rustos_vcpus,
             ));
+            if let Some(Err(error)) = app_dmabuf_evidence {
+                missing_rustos.push(format!("app DMA-BUF lifecycle: {error:#}"));
+            }
+            if let Some(Err(error)) = gpu_pool_evidence {
+                missing_rustos.push(format!("GPU pool probe: {error:#}"));
+            }
             if options.smp_ring3_qualification && !smp_ring3_qualification_ready {
                 missing_rustos.push("smp-ring3-qualification-v1".to_owned());
             }
@@ -1072,14 +1204,21 @@ fn held_state_failure(rustos_log: &str, dvm_log: &str, options: &SmokeOptions) -
     if runtime_stall_or_crash_observed(rustos_log) {
         return Some(runtime_failure_detail(rustos_log));
     }
-    if runtime_stall_or_crash_observed(dvm_log) {
+    if dvm_runtime_stall_or_crash_observed(dvm_log, options.gpu_render_selftest) {
         return Some(format!("Linux DVM: {}", runtime_failure_detail(dvm_log)));
     }
     if let Some(failure) = launch_desktop_failure(rustos_log) {
         return Some(failure);
     }
-    if options.chrome_web_probe && let Err(failure) = chrome_browser_lifetime(rustos_log) {
+    if (options.chrome_web_probe || options.chrome_gpu_launch_probe)
+        && let Err(failure) = chrome_browser_lifetime(rustos_log) {
         return Some(failure.to_string());
+    }
+    if options.dvm_gpu_rpc && let Some(failure) = dvm_gpu_submission_failure(dvm_log) {
+        return Some(failure);
+    }
+    if options.chrome_gpu_launch_probe && let Some(failure) = chrome_gpu_probe_failure(rustos_log) {
+        return Some(failure);
     }
     if options.gui_dvm_surfaces
         && let Some(failure) = dvm_display_failure(dvm_log, options.physical_gpu_bdf.is_some())
@@ -1200,6 +1339,9 @@ impl RecoveryHarness<'_> {
             }
             if let Some(path) = self.layout.gui_dvm_app_buffers.as_deref() {
                 create_dvm_app_buffer_aperture(path).context("reset DVM app-buffer aperture")?;
+            }
+            if let Some(pool) = self.layout.gpu_pool.as_ref() {
+                create_gpu_pool_backing(&pool.file, pool.bytes).context("reset GPU pool window")?;
             }
             if let Some(path) = self.layout.dvm_network_shmem.as_deref() {
                 create_dvm_network_shmem(path).context("reset DVM network region")?;

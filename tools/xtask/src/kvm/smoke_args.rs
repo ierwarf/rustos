@@ -30,8 +30,12 @@ struct SmokeOptions {
     dvm_network_shmem: bool,
     dvm_block_shmem: bool,
     writable_storage: bool,
-    /// Persistent `/data` disk image reused across runs (kvm-run, kvm-smoke).
-    data_disk: Option<PathBuf>,
+    /// Persistent OS disk (`--os-disk`): owns `C:`, kept across runs. Without
+    /// it the OS disk is a private per-run image.
+    os_disk: Option<PathBuf>,
+    /// Further whole disks in attach order (`--disk`); each partition gets its
+    /// own drive letter, kept by partition GUID.
+    disks: Vec<PathBuf>,
     rustos_vcpus: u8,
     /// Interactive desktop runs need room for real applications, not just boot.
     desktop_memory_default: bool,
@@ -47,6 +51,7 @@ struct SmokeOptions {
     screendump: Option<PathBuf>,
     /// Boot Chrome with DVM networking + capture & verify non-blank rendered PPM pixels.
     chrome_web_probe: bool,
+    chrome_gpu_launch_probe: bool,
     /// Percent of the host cores the run may use that are kept busy for the
     /// whole run (`--host-cpu-pressure`, see `kvm/host_pressure.rs`). `None`
     /// is the idle-host profile; `Some` is a distinct timing profile.
@@ -92,6 +97,22 @@ struct SmokeOptions {
     library_map_probe: bool,
     /// Arm the `apps/wayclick` app DMA-BUF probe (`app_dmabuf_probe.rs`).
     app_dmabuf_probe: bool,
+    /// Exercise GPU-owned textures and a fence on the DVM's virtio-gpu node.
+    app_dmabuf_virtio_gpu: bool,
+    /// Run the DVM's raw virtio-gpu 3D self-test (clear, fence, readback) over
+    /// the render-node surface a Mesa virgl winsys uses. Virtual DVM only.
+    gpu_render_selftest: bool,
+    /// Fifth fixed ivshmem channel: RustOS app render RPC to the DVM virgl worker.
+    dvm_gpu_rpc: bool,
+    /// Arm `apps/virtgpuprobe` on the boot OS disk and require its pass markers.
+    virtgpu_render_probe: bool,
+    mesa_virgl_probe: bool,
+    /// A0v: run `apps/gpupoolprobe` against the pool-simulator DVM image with a
+    /// shared host-file GPU pool window (`gpu_pool_probe.rs`).
+    gpu_pool_probe: bool,
+    /// Pool size in MiB (`--gpu-pool-mib`); resolved to the default with
+    /// `--gpu-pool-probe`, refused without it.
+    gpu_pool_mib: Option<u64>,
     /// Arm the `mode=mmapcost` branch of `apps/libmapprobe` (`mmap_cost_probe.rs`).
     mmap_cost_probe: bool,
     /// File sizes (MiB) the mmap-cost probe measures.
@@ -153,7 +174,8 @@ where
         dvm_network_shmem: false,
         dvm_block_shmem: false,
         writable_storage: false,
-        data_disk: None,
+        os_disk: None,
+        disks: Vec::new(),
         rustos_vcpus: DEFAULT_RUSTOS_VCPUS,
         desktop_memory_default: false,
         smp_iteration: false,
@@ -161,6 +183,7 @@ where
         launch_desktop: None,
         screendump: None,
         chrome_web_probe: false,
+        chrome_gpu_launch_probe: false,
         host_cpu_pressure: None,
         smp_formal_profile_override: None,
         smp_ring3_qualification: false,
@@ -182,6 +205,13 @@ where
         kernel_stack_guard_fault_probe: false,
         library_map_probe: false,
         app_dmabuf_probe: false,
+        app_dmabuf_virtio_gpu: false,
+        gpu_render_selftest: false,
+        dvm_gpu_rpc: false,
+        virtgpu_render_probe: false,
+        mesa_virgl_probe: false,
+        gpu_pool_probe: false,
+        gpu_pool_mib: None,
         mmap_cost_probe: false,
         mmap_cost_sizes_mib: MMAP_COST_DEFAULT_SIZES_MIB.to_vec(),
         library_reclaim_probe: false,
@@ -226,11 +256,14 @@ where
             "--dvm-network-shmem" => options.dvm_network_shmem = true,
             "--dvm-block-shmem" => options.dvm_block_shmem = true,
             "--writable-storage" => options.writable_storage = true,
-            "--data-disk" => {
-                if options.data_disk.is_some() {
-                    bail!("--data-disk may be given once");
+            "--os-disk" => {
+                if options.os_disk.is_some() {
+                    bail!("--os-disk may be given once");
                 }
-                options.data_disk = Some(PathBuf::from(next_value(&mut args, "--data-disk")?));
+                options.os_disk = Some(PathBuf::from(next_value(&mut args, "--os-disk")?));
+            }
+            "--disk" => {
+                options.disks.push(PathBuf::from(next_value(&mut args, "--disk")?));
             }
             "--rustos-vcpus" => {
                 options.rustos_vcpus = parse_rustos_vcpus(next_value(&mut args, "--rustos-vcpus")?)?
@@ -264,6 +297,7 @@ where
                 options.screendump = Some(PathBuf::from(next_value(&mut args, "--screendump")?));
             }
             "--chrome-web-probe" => options.chrome_web_probe = true,
+            "--chrome-gpu-launch-probe" => options.chrome_gpu_launch_probe = true,
             "--host-cpu-pressure" => {
                 if options.host_cpu_pressure.is_some() {
                     bail!("--host-cpu-pressure was supplied more than once");
@@ -316,6 +350,23 @@ where
             "--kernel-stack-guard-fault-probe" => options.kernel_stack_guard_fault_probe = true,
             "--library-map-probe" => options.library_map_probe = true,
             "--app-dmabuf-probe" => options.app_dmabuf_probe = true,
+            "--app-dmabuf-virtio-gpu" => {
+                options.app_dmabuf_probe = true;
+                options.app_dmabuf_virtio_gpu = true;
+            }
+            "--gpu-render-selftest" => options.gpu_render_selftest = true,
+            "--dvm-gpu-rpc" => options.dvm_gpu_rpc = true,
+            "--mesa-virgl-probe" => options.mesa_virgl_probe = true,
+            "--gpu-pool-probe" => options.gpu_pool_probe = true,
+            "--gpu-pool-mib" => {
+                let value = next_value(&mut args, &arg)?;
+                let mib = value
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid --gpu-pool-mib value: {value}"))?;
+                if options.gpu_pool_mib.replace(validate_gpu_pool_mib(mib)?).is_some() {
+                    bail!("--gpu-pool-mib supplied more than once");
+                }
+            }
             "--mmap-cost-probe" => options.mmap_cost_probe = true,
             "--mmap-cost-sizes-mib" => {
                 options.mmap_cost_sizes_mib = parse_mmap_cost_sizes(&next_value(&mut args, &arg)?)?;
@@ -465,6 +516,24 @@ where
             options.expected_markers.push(String::from(CHROME_WINDOW_MARKER));
         }
     }
+    if options.chrome_gpu_launch_probe {
+        if options.chrome_web_probe || options.dvm_network_shmem || options.exercise_network
+            || options.physical_gpu_bdf.is_some() || options.physical_usb_bdf.is_some()
+            || options.os_disk.is_some() || !options.disks.is_empty() || options.writable_storage
+            || options.chrome_compat_probe || options.app_dmabuf_probe
+            || options.recovery_probe != RecoveryProbe::None
+        {
+            bail!("--chrome-gpu-launch-probe needs an offline virtual DVM and a private throwaway volume");
+        }
+        if options.launch_desktop.as_deref().is_some_and(|id| id != "chrome.desktop") {
+            bail!("--chrome-gpu-launch-probe only launches its private chrome.desktop entry");
+        }
+        options.launch_desktop = Some("chrome.desktop".to_owned());
+        options.dvm_gpu_rpc = true;
+        options.hold_seconds.get_or_insert(15);
+        options.expected_markers.push(CHROME_GPU_PASS.to_owned());
+        options.expected_dvm_markers.push(CHROME_GPU_EXTERNAL_DRAW.to_owned());
+    }
     if options.screendump.is_some() {
         let contradiction = if options.storage_only || options.expect_block_flush_fault {
             Some("--storage-dvm-only")
@@ -563,6 +632,77 @@ where
             .expected_markers
             .push(format!("{MMAP_COST_DONE_MARKER}{}", options.mmap_cost_sizes_mib.len()));
     }
+    if options.app_dmabuf_virtio_gpu && options.physical_gpu_bdf.is_some() {
+        bail!("--app-dmabuf-virtio-gpu never uses physical GPU passthrough");
+    }
+    if options.gpu_render_selftest {
+        if options.physical_gpu_bdf.is_some() {
+            bail!("--gpu-render-selftest exercises the virtual virtio-gpu render node, never a physical GPU");
+        }
+        // The virtio-gpu GL device exists only in the GUI-DVM topology.
+        options.gui_dvm_surfaces = true;
+    }
+    if options.mesa_virgl_probe {
+        // The Mesa cases ride on the render-node probe and its channel.
+        options.dvm_gpu_rpc = true;
+        if !Path::new("apps/mesavirgl/bundle/lib/libgallium-26.1.2.so").is_file() {
+            bail!("--mesa-virgl-probe needs the private Mesa bundle; run `python3 tools/agent/build-mesa-virgl.py` first");
+        }
+    }
+    if options.gpu_pool_mib.is_some() && !options.gpu_pool_probe {
+        bail!("--gpu-pool-mib needs --gpu-pool-probe");
+    }
+    if options.gpu_pool_probe {
+        // The pool lane replaces the virtio-gpu behind the render fd with the
+        // pool simulator and gives the DVM a second NUMA node, so it shares no
+        // boot with another GPU topology, a real desktop or a recovery run.
+        let conflict = if options.mesa_virgl_probe {
+            Some("--mesa-virgl-probe")
+        } else if options.chrome_gpu_launch_probe {
+            Some("--chrome-gpu-launch-probe")
+        } else if options.gpu_render_selftest {
+            Some("--gpu-render-selftest")
+        } else if options.app_dmabuf_probe {
+            Some("--app-dmabuf-probe")
+        } else if options.chrome_web_probe {
+            Some("--chrome-web-probe")
+        } else if options.launch_desktop.is_some() {
+            Some("--launch-desktop")
+        } else if options.physical_gpu_bdf.is_some() || options.physical_usb_bdf.is_some() {
+            Some("physical hardware")
+        } else if options.recovery_probe != RecoveryProbe::None {
+            Some("--recovery-probe")
+        } else {
+            None
+        };
+        if let Some(other) = conflict {
+            bail!("--gpu-pool-probe boots the pool-simulator test image and cannot combine with {other}");
+        }
+        options.gpu_pool_mib.get_or_insert(GPU_POOL_DEFAULT_MIB);
+        options.dvm_gpu_rpc = true;
+    }
+    if options.dvm_gpu_rpc {
+        if options.physical_gpu_bdf.is_some() {
+            bail!("--dvm-gpu-rpc forwards to the virtual virtio-gpu render node, never a physical GPU");
+        }
+        if options.recovery_probe != RecoveryProbe::None {
+            bail!("--dvm-gpu-rpc has no restart-cohort recovery contract yet");
+        }
+        if options.gpu_render_selftest {
+            bail!("--gpu-render-selftest deliberately rejects a fenced command; run it separately from --dvm-gpu-rpc");
+        }
+        if options.dvm_network_shmem || options.physical_usb_bdf.is_some() {
+            bail!("--dvm-gpu-rpc is an offline lab topology until GPU client isolation is qualified");
+        }
+        // The probe is a session program: it starts with the graphical session.
+        options.gui_dvm_surfaces = true;
+        if options.gpu_pool_probe {
+            options.expected_markers.extend(gpu_pool_probe_markers());
+        } else {
+            options.virtgpu_render_probe = true;
+            options.expected_markers.extend(virtgpu_probe_markers(options.mesa_virgl_probe));
+        }
+    }
     if options.app_dmabuf_probe {
         // wayclick starts with the graphical session from the DVM-backed volume,
         // and the app aperture exists only in the GUI-DVM topology.
@@ -574,8 +714,8 @@ where
         options.gui_dvm_surfaces = true;
         options.expected_markers.extend(local_fd_probe_markers());
     }
-    if options.chrome_probe_persist.is_some() && (!options.chrome_compat_probe || options.data_disk.is_none()) {
-        bail!("--chrome-probe-persist requires --chrome-compat-probe and --data-disk");
+    if options.chrome_probe_persist.is_some() && (!options.chrome_compat_probe || options.os_disk.is_none()) {
+        bail!("--chrome-probe-persist requires --chrome-compat-probe and --os-disk");
     }
     if options.chrome_compat_probe {
         // Session programs start only once the graphical session is up, and the
@@ -689,10 +829,17 @@ where
     {
         bail!("--kernel-stack-guard-fault-probe is a dedicated negative fault proof and cannot combine with positive session/storage/UI modes");
     }
-    if options.data_disk.is_some() {
-        // A persistent data disk only exists in the writable GPT topology.
+    if options.os_disk.is_some() {
+        // A persistent OS disk carries a writable `C:`, which only exists in
+        // the writable storage topology.
         options.writable_storage = true;
         options.dvm_block_shmem = true;
+    }
+    if !options.disks.is_empty() {
+        // Further disks are disks of the one writable storage DVM.
+        options.writable_storage = true;
+        options.dvm_block_shmem = true;
+        validate_disks(&options.disks, options.os_disk.as_deref())?;
     }
     if options.writable_storage {
         if !options.dvm_block_shmem {
@@ -833,6 +980,31 @@ fn validate_smp_evidence_cohort(value: &str) -> Result<()> {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
     {
         bail!("--smp-evidence-cohort must be exactly 32 lowercase hexadecimal characters");
+    }
+    Ok(())
+}
+
+/// The disk table has room for the OS disk plus seven more, and each file is
+/// attached once: two virtio-blk devices over one image would corrupt it.
+pub(crate) fn validate_disks(disks: &[PathBuf], os_disk: Option<&Path>) -> Result<()> {
+    if disks.len() > driver_domain_protocol::DVM_BLOCK_MAX_EXTRA_DISKS as usize {
+        bail!(
+            "--disk may be given at most {} times",
+            driver_domain_protocol::DVM_BLOCK_MAX_EXTRA_DISKS
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for path in disks.iter().map(PathBuf::as_path).chain(os_disk) {
+        if path.exists() && !path.is_file() {
+            bail!("disk {} exists but is not a regular file", path.display());
+        }
+        if path.to_string_lossy().contains(',') {
+            bail!("disk path contains an unsupported Cloud Hypervisor option separator: {}", path.display());
+        }
+        let identity = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !seen.insert(identity) {
+            bail!("disk {} is attached more than once", path.display());
+        }
     }
     Ok(())
 }

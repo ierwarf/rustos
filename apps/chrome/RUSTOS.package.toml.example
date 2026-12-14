@@ -26,7 +26,7 @@ launch = "new-session"
 # the browser deliberately. Peak thread/process counts have not been measured.
 # Interim: RustOS has no user namespaces or setuid sandbox yet, and /data may be
 # absent, so Chrome runs unsandboxed with its profile on tmpfs.
-args = ["/apps/chrome/chrome", "--ozone-platform=wayland", "--enable-wayland-ime", "--no-sandbox", "--disable-gpu", "--disable-background-networking", "--user-data-dir=/tmp/chrome-profile", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--disable-component-update", "--disable-sync", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--metrics-recording-only", "--disable-breakpad", "--disable-features=Translate,MediaRouter,OptimizationHints", "about:blank"]
+args = ["/apps/chrome/chrome", "--ozone-platform=wayland", "--enable-wayland-ime", "--no-sandbox", "--disable-background-networking", "--user-data-dir=/tmp/chrome-profile", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--disable-component-update", "--disable-sync", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--metrics-recording-only", "--disable-breakpad", "--disable-audio-output", "--disable-features=Translate,MediaRouter,OptimizationHints", "about:blank"]
 # Startup work Chrome would otherwise do on every launch against services this
 # image does not have (all names verified present in the 157 binary; none touch
 # the sandbox policy): `--no-first-run` skips the first-run flow, including the
@@ -39,4 +39,11 @@ args = ["/apps/chrome/chrome", "--ozone-platform=wayland", "--enable-wayland-ime
 # `Translate` features skip background network and service starts. Env:
 # `GSETTINGS_BACKEND=memory` stops GIO from searching for the dconf module and
 # `GIO_USE_VFS=local` from connecting to gvfsd, neither of which exists here.
-env = ["GSETTINGS_BACKEND=memory", "GIO_USE_VFS=local"]
+# GPU: Chrome's GPU process renders through the compat virtio-gpu render node
+# (`/dev/dri/renderD128`, forwarded to the Linux DVM's virgl) with the private
+# LLVM-free Mesa in `apps/mesavirgl` (EGL, GBM and libgallium; the vendor file
+# and backend directory are named below). `--disable-gpu` is gone, and none of
+# `--enable-unsafe-swiftshader`, `--disable-gpu-sandbox` or
+# `--ignore-gpu-blocklist` replaces it. `--no-sandbox` stays until RustOS has
+# user namespaces, so this entry is still not the sandboxed product profile.
+env = ["GSETTINGS_BACKEND=memory", "GIO_USE_VFS=local", "LD_LIBRARY_PATH=/apps/mesavirgl/lib", "__EGL_VENDOR_LIBRARY_DIRS=/apps/mesavirgl/share/glvnd/egl_vendor.d", "GBM_BACKENDS_PATH=/apps/mesavirgl/lib/gbm"]

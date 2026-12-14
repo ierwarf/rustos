@@ -1,0 +1,15 @@
+# Stream A: the lock-free published VMA slot behind the fork hold (pager_vma/slot.rs).
+source	a_pager_slot	lane_a_pager_slot	0	kani,loom,shuttle	kernel/ps/src/multitask/pager_vma/slot.rs	pager VMA slot sequence publication, installer permit and fork hold
+rule	a_pager_slot	pub(super)	pub
+rule	a_pager_slot	for _ in 0..1_000_000 {	for _ in 0..2 {
+mirror	a_pager_slot	kernel/ps/src/multitask/pager_vma.rs	const MAX_PUBLICATION_SEQUENCE: u64 = u64::MAX - 3;
+mirror	a_pager_slot	kernel/ps/src/multitask/pager_vma/fork_hold.rs	slots[slot_index].begin_fork_hold(regions[position])
+mirror	a_pager_slot	kernel/ps/src/multitask/pager_vma/fork_hold.rs	slots[slot_index].finish_fork_hold(before);
+proof	a-pager-slot-extent-not-torn	loom+shuttle	a_pager_slot	pager_slot_extent_prefilter_is_never_torn	a stable_extent that returns Some is exactly one published (start, end) pair across a republish
+proof	a-pager-slot-snapshot-not-torn	shuttle	a_pager_slot	pager_slot_snapshot_is_never_torn	a snapshot is exactly one published region or Unstable across a republish
+proof	a-pager-slot-fork-hold-readers	loom+shuttle	a_pager_slot	pager_slot_fork_hold_readers_retry_never_see_a_hole	a reader racing begin/finish_fork_hold sees the unchanged region or Unstable, never an empty slot
+proof	a-pager-slot-installer-excludes-withdrawal	shuttle	a_pager_slot	pager_slot_withdrawal_never_overlaps_an_installer_permit	publish(None) that returns Ok never overlaps a live installer permit
+proof	a-pager-slot-installer-excludes-hold	loom+shuttle	a_pager_slot	pager_slot_fork_hold_never_overlaps_an_installer_permit	begin_fork_hold that returns Ok never overlaps a live installer permit
+proof	a-pager-slot-installer-recheck-exit	loom+shuttle	a_pager_slot	pager_slot_failed_recheck_releases_installer_before_reuse	post-registration snapshot errors cannot leave installer custody pinned and must allow the subsequent withdrawal and reuse
+proof	a-pager-slot-round-trip	kani	a_pager_slot	pager_slot_publication_round_trips_every_field	every wire field of one publication is read back from its own atomic and a withdrawal reads as empty
+proof	a-pager-slot-sequence-bounds	kani	a_pager_slot	pager_slot_sequence_never_wraps_or_changes_parity	publish, fork hold and release never wrap the sequence, keep parity, and a refused guard leaves it untouched

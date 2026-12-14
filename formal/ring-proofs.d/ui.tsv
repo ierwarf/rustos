@@ -9,5 +9,6 @@ mirror	ui_input_level	kernel/compat/src/user/syscall/linux/ipc_ops.rs	registry_m
 mirror	ui_input_level	kernel/compat/src/user/syscall/linux/ipc_ops.rs	Ok(levels.publish(epoch, index, generation, ready))
 proof	ui-main-park	loom+shuttle	ui_wake	ui_main_park_cannot_miss_two_coalescing_publications	Thread park tokens and generation recheck cover publications both before and after the final sample, with no timeout
 proof	ui-wayland-rearm	loom+shuttle	ui_wake	ui_wayland_ack_requires_a_claimed_edge	An exact permit is minted once; a callback-only turn never acknowledges a racing publication
+proof	ui-wayland-callback-readiness	loom+shuttle	ui_wake	ui_wayland_callback_turn_cannot_strand_backend_readiness	A callback-only turn cannot lose either of two published backend edges or acknowledge without consuming a permit
 proof	ui-input-restart	loom+shuttle	ui_input_level	ui_input_restart_does_not_strand_the_first_ready_event	Provider-local restart does not reset the wait-set revision; delayed retired publication cannot mutate the new level
 proof	ui-input-stale-queue	loom+shuttle	ui_input_level	ui_input_rejects_a_late_empty_snapshot	Publication after queue unlock allows reordering but cannot override a newer ready level

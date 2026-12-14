@@ -23,7 +23,7 @@ case "$mode" in
         touch "$out/start"
         status=0
         cargo xtask kvm-smoke --no-build --timeout 120 --rustos-vcpus 1 \
-            --gui-dvm-surfaces --data-disk "$disk" --launch-desktop diskbench.desktop \
+            --gui-dvm-surfaces --os-disk "$disk" --launch-desktop diskbench.desktop \
             --expect "$marker" >"$out/kvm.log" 2>&1 || status=$?
         test build/kvm/rustos-debugcon.log -nt "$out/start"
         cp build/kvm/{rustos-debugcon.log,linux-dvm-serial.log} "$out/"

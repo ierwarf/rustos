@@ -214,6 +214,7 @@ impl Dispatch<wl_shm_pool::WlShmPool, ShmPoolData> for WaylandState {
                             stride,
                             has_alpha,
                             app_dmabuf: false,
+                            virgl_dmabuf: None,
                             _ticket: ticket,
                         }),
                     },

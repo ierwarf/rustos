@@ -12,11 +12,14 @@
 #include <fcntl.h>
 #include <gbm.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -37,14 +40,21 @@
 #define GPU_HEADER_BYTES 64U
 #define GPU_SOURCE_BYTES 64U
 #define GPU_COMMAND_BYTES 64U
+#define GPU_MAX_SOURCES 9U
 #define GPU_MAX_COMMANDS 512U
-#define GPU_MAX_BATCH_BYTES (GPU_HEADER_BYTES + GPU_SOURCE_BYTES + GPU_MAX_COMMANDS * GPU_COMMAND_BYTES)
+#define GPU_MAX_BATCH_BYTES (GPU_HEADER_BYTES + GPU_MAX_SOURCES * GPU_SOURCE_BYTES + GPU_MAX_COMMANDS * GPU_COMMAND_BYTES)
 #define GPU_MAX_BUDGET_US 50000U
 #define GPU_MAX_DIMENSION 8192U
 #define GPU_MAX_SOURCE_BYTES (256ULL * 1024ULL * 1024ULL)
 #define GPU_BATCH_FLAG_PRESENT 1U
 #define GPU_SOURCE_REQUIRED_FLAGS 3U
+#define GPU_SOURCE_FLAG_EXTERNAL_VIRGL 4U
 #define GPU_PIXEL_FORMAT_BGRA8888 1U
+#define GPU_PIXEL_FORMAT_BGRX8888 2U
+#define GPU_PIXEL_FORMAT_RGBA8888 3U
+#define GPU_PIXEL_FORMAT_RGBX8888 4U
+#define GPU_EXT_CACHE_CAP 32U
+#define GPU_PRIME_SOCKET_PATH "/run/rustos-dvm/gpu-rpc-prime.sock"
 #define GPU_NO_SOURCE UINT32_MAX
 #define GPU_COMMAND_CLEAR 1U
 #define GPU_COMMAND_SOLID_QUAD 2U
@@ -59,6 +69,7 @@ typedef void (*rustos_gl_egl_image_target_texture_fn)(GLenum target, void *image
 
 struct gpu_batch_header {
     uint32_t command_count;
+    uint32_t source_count;
     uint32_t context_id;
     uint32_t context_epoch;
     uint64_t submit_value;
@@ -73,8 +84,22 @@ struct gpu_source {
     uint32_t width;
     uint32_t height;
     uint32_t stride_bytes;
+    uint32_t pixel_format;
+    uint32_t flags;
     uint32_t binding_slot;
     uint64_t content_epoch;
+};
+
+struct gpu_ext_texture {
+    bool used;
+    uint64_t generation;
+    uint64_t export_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    EGLImageKHR image;
+    GLuint texture;
+    uint64_t last_used;
 };
 
 struct gpu_command {
@@ -123,6 +148,10 @@ struct rustos_gpu_runtime {
     GLuint dmabuf_source_textures[GPU_OUTPUT_COUNT];
     EGLImageKHR dmabuf_source_images[GPU_OUTPUT_COUNT];
     int dmabuf_sources_ready;
+    int prime_sock_fd;
+    uint64_t ext_use_tick;
+    bool logged_virgl_draw;
+    struct gpu_ext_texture ext_cache[GPU_EXT_CACHE_CAP];
     GLuint vertex_buffer;
     GLuint vertex_array;
     GLint rect_uniform;
@@ -426,18 +455,242 @@ static int fixed_bounded(int32_t value) {
     return value != INT32_MIN && value >= -GPU_TRANSFORM_LIMIT && value <= GPU_TRANSFORM_LIMIT;
 }
 
+static uint32_t drm_fourcc_for_pixel_format(uint32_t pixel_format) {
+    switch (pixel_format) {
+    case GPU_PIXEL_FORMAT_BGRA8888:
+        return DRM_FORMAT_ARGB8888;
+    case GPU_PIXEL_FORMAT_BGRX8888:
+        return DRM_FORMAT_XRGB8888;
+    case GPU_PIXEL_FORMAT_RGBA8888:
+        return DRM_FORMAT_ABGR8888;
+    case GPU_PIXEL_FORMAT_RGBX8888:
+        return DRM_FORMAT_XBGR8888;
+    default:
+        return 0U;
+    }
+}
+
+static int prime_connect(struct rustos_gpu_runtime *runtime) {
+    struct sockaddr_un addr;
+    int fd;
+    if (runtime->prime_sock_fd >= 0)
+        return runtime->prime_sock_fd;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", GPU_PRIME_SOCKET_PATH);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    runtime->prime_sock_fd = fd;
+    return fd;
+}
+
+static int prime_fetch_dmabuf_fd(struct rustos_gpu_runtime *runtime,
+                                 uint64_t generation, uint64_t export_id,
+                                 uint64_t *size_bytes_out) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int sock = prime_connect(runtime);
+        uint64_t req[2] = {generation, export_id};
+        struct {
+            int32_t status;
+            uint32_t reserved;
+            uint64_t size_bytes;
+        } resp;
+        struct iovec iov = {.iov_base = &resp, .iov_len = sizeof(resp)};
+        uint8_t cbuf[CMSG_SPACE(sizeof(int))];
+        struct msghdr msg;
+        ssize_t n;
+        int dmabuf_fd = -1;
+
+        if (sock < 0)
+            return -1;
+        do {
+            n = send(sock, req, sizeof(req), MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)sizeof(req)) {
+            close(runtime->prime_sock_fd);
+            runtime->prime_sock_fd = -1;
+            continue;
+        }
+        memset(&resp, 0, sizeof(resp));
+        memset(cbuf, 0, sizeof(cbuf));
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        do {
+            n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+        } while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)sizeof(resp)) {
+            close(runtime->prime_sock_fd);
+            runtime->prime_sock_fd = -1;
+            continue;
+        }
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                memcpy(&dmabuf_fd, CMSG_DATA(cmsg), sizeof(dmabuf_fd));
+                break;
+            }
+        }
+        if (resp.status != 0 || dmabuf_fd < 0) {
+            if (dmabuf_fd >= 0)
+                close(dmabuf_fd);
+            errno = resp.status < 0 ? -resp.status : EPROTO;
+            return -1;
+        }
+        *size_bytes_out = resp.size_bytes;
+        return dmabuf_fd;
+    }
+    return -1;
+}
+
+static int load_dmabuf_image_functions(struct rustos_gpu_runtime *runtime) {
+    const char *egl_extensions = eglQueryString(runtime->egl_display, EGL_EXTENSIONS);
+    const char *gl_extensions = (const char *)glGetString(GL_EXTENSIONS);
+
+    if (!extension_present(egl_extensions, "EGL_KHR_image_base") ||
+        !extension_present(egl_extensions, "EGL_EXT_image_dma_buf_import") ||
+        !extension_present(egl_extensions, "EGL_EXT_image_dma_buf_import_modifiers") ||
+        !extension_present(gl_extensions, "GL_OES_EGL_image")) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    runtime->create_image =
+        (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    runtime->destroy_image =
+        (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+    runtime->image_target_texture = (rustos_gl_egl_image_target_texture_fn)
+        eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (runtime->create_image == NULL || runtime->destroy_image == NULL ||
+        runtime->image_target_texture == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return 0;
+}
+
+static int acquire_external_source_texture(struct rustos_gpu_runtime *runtime,
+                                           const struct gpu_source *src,
+                                           GLuint *texture_out) {
+    uint32_t fourcc;
+    uint64_t size_bytes = 0U;
+    uint64_t min_bytes;
+    int dmabuf_fd;
+    EGLImageKHR image;
+    GLuint tex = 0U;
+    uint32_t slot_index = 0U;
+    uint64_t oldest_tick = UINT64_MAX;
+
+    runtime->stage = "gpu-batch-virgl-image";
+    /* A staged CPU atlas does not run import_dmabuf_sources(), but its
+     * external virgl layers still need the EGL image entry points. */
+    if ((runtime->create_image == NULL || runtime->destroy_image == NULL ||
+         runtime->image_target_texture == NULL) && load_dmabuf_image_functions(runtime) != 0)
+        return -1;
+    for (uint32_t i = 0U; i < GPU_EXT_CACHE_CAP; i++) {
+        struct gpu_ext_texture *entry = &runtime->ext_cache[i];
+        if (entry->used && entry->generation == src->generation &&
+            entry->export_id == src->token && entry->width == src->width &&
+            entry->height == src->height && entry->pixel_format == src->pixel_format) {
+            entry->last_used = ++runtime->ext_use_tick;
+            *texture_out = entry->texture;
+            return 0;
+        }
+        if (!entry->used) {
+            slot_index = i;
+            oldest_tick = 0U;
+        } else if (oldest_tick > 0U && entry->last_used < oldest_tick) {
+            oldest_tick = entry->last_used;
+            slot_index = i;
+        }
+    }
+    fourcc = drm_fourcc_for_pixel_format(src->pixel_format);
+    if (fourcc == 0U) {
+        errno = EPROTO;
+        return -1;
+    }
+    dmabuf_fd = prime_fetch_dmabuf_fd(runtime, src->generation, src->token, &size_bytes);
+    if (dmabuf_fd < 0)
+        return -1;
+    min_bytes = (uint64_t)(src->height - 1U) * src->stride_bytes + (uint64_t)src->width * 4U;
+    if (size_bytes < min_bytes) {
+        close(dmabuf_fd);
+        errno = EPROTO;
+        return -1;
+    }
+    const EGLint attributes[] = {
+        EGL_WIDTH, (EGLint)src->width,
+        EGL_HEIGHT, (EGLint)src->height,
+        EGL_LINUX_DRM_FOURCC_EXT, (EGLint)fourcc,
+        EGL_DMA_BUF_PLANE0_FD_EXT, dmabuf_fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)src->stride_bytes,
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(DRM_FORMAT_MOD_LINEAR & 0xffffffffULL),
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(DRM_FORMAT_MOD_LINEAR >> 32),
+        EGL_NONE,
+    };
+    image = runtime->create_image(runtime->egl_display, EGL_NO_CONTEXT,
+                                  EGL_LINUX_DMA_BUF_EXT, NULL, attributes);
+    close(dmabuf_fd);
+    if (image == EGL_NO_IMAGE_KHR) {
+        errno = EIO;
+        return -1;
+    }
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    runtime->image_target_texture(GL_TEXTURE_2D, (void *)image);
+    if (tex == 0U || glGetError() != GL_NO_ERROR) {
+        if (tex != 0U)
+            glDeleteTextures(1, &tex);
+        (void)runtime->destroy_image(runtime->egl_display, image);
+        errno = EIO;
+        return -1;
+    }
+    if (runtime->ext_cache[slot_index].used) {
+        if (runtime->ext_cache[slot_index].texture != 0U)
+            glDeleteTextures(1, &runtime->ext_cache[slot_index].texture);
+        if (runtime->ext_cache[slot_index].image != EGL_NO_IMAGE_KHR)
+            (void)runtime->destroy_image(runtime->egl_display,
+                                         runtime->ext_cache[slot_index].image);
+    }
+    runtime->ext_cache[slot_index] = (struct gpu_ext_texture){
+        .used = true,
+        .generation = src->generation,
+        .export_id = src->token,
+        .width = src->width,
+        .height = src->height,
+        .pixel_format = src->pixel_format,
+        .image = image,
+        .texture = tex,
+        .last_used = ++runtime->ext_use_tick,
+    };
+    *texture_out = tex;
+    return 0;
+}
+
 static int parse_batch(const struct rustos_gpu_runtime *runtime, const uint8_t *bytes,
                        size_t length, struct gpu_batch_header *header,
-                       struct gpu_source *source) {
-    uint64_t source_bytes;
+                       struct gpu_source *sources) {
+    uint64_t aggregate_source_bytes = 0U;
     size_t required;
-    if (runtime == NULL || bytes == NULL || header == NULL || source == NULL ||
+    if (runtime == NULL || bytes == NULL || header == NULL || sources == NULL ||
         length < GPU_HEADER_BYTES + GPU_SOURCE_BYTES || length > GPU_MAX_BATCH_BYTES ||
         memcmp(bytes, GPU_BATCH_MAGIC, 8U) != 0 ||
         read_le32(bytes + 8U) != GPU_BATCH_VERSION ||
         read_le32(bytes + 12U) != GPU_HEADER_BYTES ||
         read_le32(bytes + 16U) != GPU_COMMAND_BYTES ||
-        read_le32(bytes + 52U) != 1U || read_le32(bytes + 56U) != GPU_BATCH_FLAG_PRESENT ||
+        read_le32(bytes + 56U) != GPU_BATCH_FLAG_PRESENT ||
         memcmp(bytes + 60U, "\0\0\0\0", 4U) != 0) {
         errno = EPROTO;
         return -1;
@@ -448,46 +701,75 @@ static int parse_batch(const struct rustos_gpu_runtime *runtime, const uint8_t *
     header->submit_value = read_le64(bytes + 32U);
     header->acquire_value = read_le64(bytes + 40U);
     header->budget_us = read_le32(bytes + 48U);
-    required = GPU_HEADER_BYTES + GPU_SOURCE_BYTES +
-               (size_t)header->command_count * GPU_COMMAND_BYTES;
-    if (header->command_count == 0U || header->command_count > GPU_MAX_COMMANDS ||
+    header->source_count = read_le32(bytes + 52U);
+    if (header->source_count == 0U || header->source_count > GPU_MAX_SOURCES ||
+        header->command_count == 0U || header->command_count > GPU_MAX_COMMANDS ||
         header->context_id == 0U || header->context_epoch == 0U ||
         header->submit_value == 0U || header->acquire_value == 0U ||
         header->acquire_value > header->submit_value || header->budget_us == 0U ||
-        header->budget_us > GPU_MAX_BUDGET_US || required != length) {
+        header->budget_us > GPU_MAX_BUDGET_US) {
         errno = EPROTO;
         return -1;
     }
-    bytes += GPU_HEADER_BYTES;
-    if (memcmp(bytes + 56U, "\0\0\0\0\0\0\0\0", 8U) != 0 ||
-        read_le32(bytes + 36U) != GPU_PIXEL_FORMAT_BGRA8888 ||
-        read_le32(bytes + 40U) != GPU_SOURCE_REQUIRED_FLAGS) {
+    required = GPU_HEADER_BYTES + (size_t)header->source_count * GPU_SOURCE_BYTES +
+               (size_t)header->command_count * GPU_COMMAND_BYTES;
+    if (required != length) {
         errno = EPROTO;
         return -1;
     }
-    source->token = read_le64(bytes);
-    source->generation = read_le64(bytes + 8U);
-    source->acquire_value = read_le64(bytes + 16U);
-    source->width = read_le32(bytes + 24U);
-    source->height = read_le32(bytes + 28U);
-    source->stride_bytes = read_le32(bytes + 32U);
-    source->binding_slot = read_le32(bytes + 44U);
-    source->content_epoch = read_le64(bytes + 48U);
-    source_bytes = (uint64_t)source->stride_bytes * source->height;
-    if (source->token == 0U || source->generation == 0U ||
-        source->acquire_value == 0U || source->acquire_value > header->acquire_value ||
-        source->width != runtime->atlas_width || source->height != runtime->atlas_height ||
-        source->stride_bytes != runtime->atlas_stride_bytes ||
-        source->binding_slot >= GPU_OUTPUT_COUNT || source->content_epoch == 0U ||
-        source_bytes == 0U || source_bytes > GPU_MAX_SOURCE_BYTES) {
-        errno = EPROTO;
-        return -1;
+    for (uint32_t s = 0U; s < header->source_count; s++) {
+        const uint8_t *src_bytes = bytes + GPU_HEADER_BYTES + (size_t)s * GPU_SOURCE_BYTES;
+        struct gpu_source *src = &sources[s];
+        uint64_t source_bytes;
+
+        if (memcmp(src_bytes + 56U, "\0\0\0\0\0\0\0\0", 8U) != 0) {
+            errno = EPROTO;
+            return -1;
+        }
+        src->token = read_le64(src_bytes);
+        src->generation = read_le64(src_bytes + 8U);
+        src->acquire_value = read_le64(src_bytes + 16U);
+        src->width = read_le32(src_bytes + 24U);
+        src->height = read_le32(src_bytes + 28U);
+        src->stride_bytes = read_le32(src_bytes + 32U);
+        src->pixel_format = read_le32(src_bytes + 36U);
+        src->flags = read_le32(src_bytes + 40U);
+        src->binding_slot = read_le32(src_bytes + 44U);
+        src->content_epoch = read_le64(src_bytes + 48U);
+        source_bytes = (uint64_t)src->stride_bytes * src->height;
+        if (src->token == 0U || src->generation == 0U || src->width == 0U || src->height == 0U ||
+            src->width > GPU_MAX_DIMENSION || src->height > GPU_MAX_DIMENSION ||
+            src->stride_bytes < src->width * 4U || (src->stride_bytes & 3U) != 0U ||
+            source_bytes == 0U || source_bytes > GPU_MAX_SOURCE_BYTES ||
+            aggregate_source_bytes > GPU_MAX_SOURCE_BYTES - source_bytes) {
+            errno = EPROTO;
+            return -1;
+        }
+        aggregate_source_bytes += source_bytes;
+        if (s == 0U) {
+            if (src->pixel_format != GPU_PIXEL_FORMAT_BGRA8888 ||
+                src->flags != GPU_SOURCE_REQUIRED_FLAGS ||
+                src->acquire_value == 0U || src->acquire_value > header->acquire_value ||
+                src->width != runtime->atlas_width || src->height != runtime->atlas_height ||
+                src->stride_bytes != runtime->atlas_stride_bytes ||
+                src->binding_slot >= GPU_OUTPUT_COUNT || src->content_epoch == 0U) {
+                errno = EPROTO;
+                return -1;
+            }
+        } else {
+            if (src->flags != (GPU_SOURCE_REQUIRED_FLAGS | GPU_SOURCE_FLAG_EXTERNAL_VIRGL) ||
+                drm_fourcc_for_pixel_format(src->pixel_format) == 0U ||
+                src->binding_slot != 0U) {
+                errno = EPROTO;
+                return -1;
+            }
+        }
     }
     return 0;
 }
 
-static int parse_command(const struct rustos_gpu_runtime *runtime, const uint8_t *bytes,
-                         uint32_t index, struct gpu_command *command) {
+static int parse_command(const struct rustos_gpu_runtime *runtime, uint32_t source_count,
+                         const uint8_t *bytes, uint32_t index, struct gpu_command *command) {
     uint64_t x_end;
     uint64_t y_end;
     command->kind = read_le32(bytes);
@@ -550,7 +832,7 @@ static int parse_command(const struct rustos_gpu_runtime *runtime, const uint8_t
             errno = EPROTO;
             return -1;
         }
-    } else if (command->source_index != 0U || command->source_width == 0U ||
+    } else if (command->source_index >= source_count || command->source_width == 0U ||
                command->source_height == 0U ||
                (uint32_t)command->source_u + command->source_width > UINT16_MAX ||
                (uint32_t)command->source_v + command->source_height > UINT16_MAX) {
@@ -666,6 +948,7 @@ int rustos_gpu_runtime_open(int drm_fd, uint32_t output_width, uint32_t output_h
     if (runtime == NULL)
         return -1;
     runtime->drm_fd = drm_fd;
+    runtime->prime_sock_fd = -1;
     runtime->egl_display = EGL_NO_DISPLAY;
     runtime->egl_context = EGL_NO_CONTEXT;
     runtime->egl_surface = EGL_NO_SURFACE;
@@ -795,8 +1078,6 @@ fail:
 int rustos_gpu_runtime_import_dmabuf_sources(struct rustos_gpu_runtime *runtime,
                                              const int *source_fds,
                                              size_t source_count) {
-    const char *egl_extensions;
-    const char *gl_extensions;
     size_t index;
     if (runtime == NULL || source_fds == NULL || source_count != GPU_OUTPUT_COUNT ||
         runtime->dmabuf_sources_ready) {
@@ -804,27 +1085,15 @@ int rustos_gpu_runtime_import_dmabuf_sources(struct rustos_gpu_runtime *runtime,
         return -1;
     }
     runtime->stage = "gpu-dmabuf-extension-contract";
-    egl_extensions = eglQueryString(runtime->egl_display, EGL_EXTENSIONS);
-    gl_extensions = (const char *)glGetString(GL_EXTENSIONS);
-    if (!extension_present(egl_extensions, "EGL_KHR_image_base") ||
-        !extension_present(egl_extensions, "EGL_EXT_image_dma_buf_import") ||
-        !extension_present(egl_extensions, "EGL_EXT_image_dma_buf_import_modifiers") ||
-        !extension_present(egl_extensions, "EGL_KHR_wait_sync") ||
-        !extension_present(gl_extensions, "GL_OES_EGL_image")) {
+    if (!extension_present(eglQueryString(runtime->egl_display, EGL_EXTENSIONS), "EGL_KHR_wait_sync")) {
         errno = EOPNOTSUPP;
         return -1;
     }
-    runtime->create_image =
-        (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
-    runtime->destroy_image =
-        (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+    if (load_dmabuf_image_functions(runtime) != 0)
+        return -1;
     runtime->wait_sync =
         (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
-    runtime->image_target_texture = (rustos_gl_egl_image_target_texture_fn)
-        eglGetProcAddress("glEGLImageTargetTexture2DOES");
-    if (runtime->create_image == NULL || runtime->destroy_image == NULL ||
-        runtime->wait_sync == NULL ||
-        runtime->image_target_texture == NULL) {
+    if (runtime->wait_sync == NULL) {
         errno = ENOSYS;
         return -1;
     }
@@ -1000,8 +1269,11 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                                     _Atomic uint64_t *watchdog_deadline_ns,
                                     struct rustos_gpu_frame *frame) {
     struct gpu_batch_header header;
-    struct gpu_source source;
+    struct gpu_source sources[GPU_MAX_SOURCES];
+    GLuint bound_textures[GPU_MAX_SOURCES] = {0};
+    GLuint active_texture = 0U;
     uint32_t index;
+    bool external_source_drawn = false;
     int source_referenced = 0;
     uint64_t now_ns, remaining_ns;
     if (runtime != NULL)
@@ -1015,22 +1287,34 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         batch == NULL || frame == NULL || watchdog_deadline_ns == NULL ||
         generation == 0U || sequence == 0U || operation_started_ns == 0U ||
         atlas_bytes != (size_t)runtime->atlas_stride_bytes * runtime->atlas_height) {
+        runtime->stage = "gpu-batch-input-shape";
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
     errno = 0;
-    if (parse_batch(runtime, batch, batch_bytes, &header, &source) != 0) {
+    if (parse_batch(runtime, batch, batch_bytes, &header, sources) != 0) {
         int saved = errno == 0 ? EPROTO : errno;
+        runtime->stage = "gpu-batch-wire";
         return reject_source_acquire_fence(source_acquire_fence_fd, saved);
     }
-    if (source.binding_slot != binding_slot || source.generation != generation ||
+    if (sources[0].binding_slot != binding_slot || sources[0].generation != generation ||
         (runtime->atlas_generation != 0U && generation != runtime->atlas_generation) ||
         sequence <= runtime->last_sequence ||
         header.submit_value != runtime->expected_submit + 1U ||
         header.acquire_value <= runtime->completed_acquire ||
-        source.content_epoch <= runtime->last_content_epoch ||
+        sources[0].content_epoch <= runtime->last_content_epoch ||
         (runtime->expected_submit != 0U &&
          (header.context_id != runtime->context_id ||
           header.context_epoch != runtime->context_epoch))) {
+        runtime->stage = "gpu-batch-timeline";
+        fprintf(stderr, "rustos-dvm-display: rejected gpu timeline slot=%u/%u generation=%llu/%llu/%llu sequence=%llu previous=%llu submit=%llu previous=%llu acquire=%llu previous=%llu content=%llu previous=%llu context=%u/%u epoch=%u/%u\n",
+                sources[0].binding_slot, binding_slot,
+                (unsigned long long)sources[0].generation, (unsigned long long)generation,
+                (unsigned long long)runtime->atlas_generation,
+                (unsigned long long)sequence, (unsigned long long)runtime->last_sequence,
+                (unsigned long long)header.submit_value, (unsigned long long)runtime->expected_submit,
+                (unsigned long long)header.acquire_value, (unsigned long long)runtime->completed_acquire,
+                (unsigned long long)sources[0].content_epoch, (unsigned long long)runtime->last_content_epoch,
+                header.context_id, runtime->context_id, header.context_epoch, runtime->context_epoch);
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
     for (index = 0U; index < damage_count; index++) {
@@ -1039,6 +1323,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         uint32_t prior;
         if (damage[index].width == 0U || damage[index].height == 0U ||
             x_end > runtime->atlas_width || y_end > runtime->atlas_height) {
+            runtime->stage = "gpu-batch-damage-bounds";
             return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
         }
         for (prior = 0U; prior < index; prior++) {
@@ -1046,6 +1331,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                 (uint64_t)damage[index].x < (uint64_t)damage[prior].x + damage[prior].width &&
                 (uint64_t)damage[prior].y < (uint64_t)damage[index].y + damage[index].height &&
                 (uint64_t)damage[index].y < (uint64_t)damage[prior].y + damage[prior].height) {
+                runtime->stage = "gpu-batch-damage-overlap";
                 return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
             }
         }
@@ -1054,6 +1340,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         (damage_count != 1U || damage[0].x != 0U || damage[0].y != 0U ||
          damage[0].width != runtime->atlas_width ||
          damage[0].height != runtime->atlas_height)) {
+        runtime->stage = "gpu-batch-initial-damage";
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
     memset(frame, 0, sizeof(*frame));
@@ -1090,13 +1377,19 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                                              frame->operation_deadline_ns))
             ;
     }
+    bound_textures[0] = runtime->dmabuf_sources_ready
+        ? runtime->dmabuf_source_textures[binding_slot]
+        : runtime->source_texture;
+    for (index = 1U; index < header.source_count; index++) {
+        if (acquire_external_source_texture(runtime, &sources[index], &bound_textures[index]) != 0)
+            return reject_source_acquire_fence(source_acquire_fence_fd, errno);
+    }
     runtime->stage = runtime->dmabuf_sources_ready
         ? "gpu-batch-dmabuf-acquire"
         : "gpu-batch-atlas-upload";
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, runtime->dmabuf_sources_ready
-        ? runtime->dmabuf_source_textures[binding_slot]
-        : runtime->source_texture);
+    active_texture = bound_textures[0];
+    glBindTexture(GL_TEXTURE_2D, active_texture);
     if (runtime->dmabuf_sources_ready) {
         if (wait_external_source_acquire(runtime, source_acquire_fence_fd) != 0)
             return -1;
@@ -1133,7 +1426,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     }
     runtime->completed_acquire = header.acquire_value;
-    runtime->last_content_epoch = source.content_epoch;
+    runtime->last_content_epoch = sources[0].content_epoch;
     runtime->stage = "gpu-batch-render-clock";
     if (monotonic_ns(&frame->render_started_ns) != 0 ||
         gpu_deadline_after(frame->render_started_ns, (uint64_t)header.budget_us * 1000ULL,
@@ -1157,14 +1450,21 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                 (GLfloat)runtime->output_height);
     glUniform1i(glGetUniformLocation(runtime->program, "u_source"), 0);
     for (index = 0U; index < header.command_count; index++) {
-        const uint8_t *encoded = batch + GPU_HEADER_BYTES + GPU_SOURCE_BYTES +
+        const uint8_t *encoded = batch + GPU_HEADER_BYTES +
+                                 (size_t)header.source_count * GPU_SOURCE_BYTES +
                                  (size_t)index * GPU_COMMAND_BYTES;
         struct gpu_command command;
         GLfloat color[4];
-        if (parse_command(runtime, encoded, index, &command) != 0)
+        if (parse_command(runtime, header.source_count, encoded, index, &command) != 0)
             return -1;
-        if (command.kind == GPU_COMMAND_TEXTURED_QUAD)
+        if (command.kind == GPU_COMMAND_TEXTURED_QUAD) {
             source_referenced = 1;
+            external_source_drawn |= command.source_index != 0U;
+            if (bound_textures[command.source_index] != active_texture) {
+                active_texture = bound_textures[command.source_index];
+                glBindTexture(GL_TEXTURE_2D, active_texture);
+            }
+        }
         unpack_color(command.rgba, color);
         if (command.kind == GPU_COMMAND_CLEAR) {
             glDisable(GL_BLEND);
@@ -1205,6 +1505,11 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
     }
     if (finish_frame(runtime, frame) != 0)
         return -1;
+    if (external_source_drawn && !runtime->logged_virgl_draw) {
+        fprintf(stderr, "rustos-dvm-display: virgl-dmabuf draw submitted sequence=%llu\n",
+                (unsigned long long)sequence);
+        runtime->logged_virgl_draw = true;
+    }
     runtime->expected_submit = header.submit_value;
     runtime->atlas_generation = generation;
     runtime->last_sequence = sequence;
@@ -1252,6 +1557,18 @@ void rustos_gpu_runtime_close(struct rustos_gpu_runtime *runtime) {
             (void)runtime->destroy_image(runtime->egl_display,
                                          runtime->dmabuf_source_images[index]);
     }
+    for (index = 0U; index < GPU_EXT_CACHE_CAP; index++) {
+        if (runtime->ext_cache[index].used) {
+            if (runtime->ext_cache[index].texture != 0U)
+                glDeleteTextures(1, &runtime->ext_cache[index].texture);
+            if (runtime->ext_cache[index].image != EGL_NO_IMAGE_KHR &&
+                runtime->destroy_image != NULL)
+                (void)runtime->destroy_image(runtime->egl_display,
+                                             runtime->ext_cache[index].image);
+        }
+    }
+    if (runtime->prime_sock_fd >= 0)
+        close(runtime->prime_sock_fd);
     if (runtime->program != 0U)
         glDeleteProgram(runtime->program);
     for (index = 0U; index < GPU_OUTPUT_COUNT; index++) {

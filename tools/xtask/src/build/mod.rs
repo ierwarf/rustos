@@ -122,6 +122,25 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
         &module_path,
         &format!("#define RUSTOS_GPU_ATLAS_VERSION {version}"),
     )?;
+    let max_sources = driver_domain_protocol::DVM_GPU_RENDER_MAX_SOURCES;
+    require_contract_token(
+        &runtime,
+        &runtime_path,
+        &format!("#define GPU_MAX_SOURCES {max_sources}U"),
+    )?;
+    require_contract_token(
+        &module,
+        &module_path,
+        &format!("#define RUSTOS_GPU_RENDER_MAX_SOURCES {max_sources}"),
+    )?;
+    require_contract_token(
+        &runtime,
+        &runtime_path,
+        &format!(
+            "#define GPU_SOURCE_FLAG_EXTERNAL_VIRGL {}U",
+            driver_domain_protocol::DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL,
+        ),
+    )?;
     let prime_version = driver_domain_protocol::DVM_GPU_PRIME_COMPLETION_VERSION;
     require_contract_token(
         &relay,
@@ -279,7 +298,7 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
         "runtime->egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL,",
     )?;
     for token in [
-        "!extension_present(egl_extensions, \"EGL_KHR_wait_sync\") ||",
+        "if (!extension_present(eglQueryString(runtime->egl_display, EGL_EXTENSIONS), \"EGL_KHR_wait_sync\")) {",
         "result = runtime->wait_sync(runtime->egl_display, sync, 0);",
         "runtime->stage = \"gpu-prime-internal-source\";",
     ] {
@@ -351,6 +370,66 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
         (&relay, &relay_path, "unlink(RUSTOS_DVM_DISPLAY_READY_LOCK)"),
     ] {
         reject_contract_token(contents, path, token)?;
+    }
+    validate_dvm_gpu_rpc_contract(&source_root)
+}
+
+/// The `RSDVMGR1` geometry is written three times (Rust protocol crate, the
+/// UIO adapter that admits the aperture, and the render worker); each C copy
+/// must carry the crate's value so a one-sided edit cannot ship.
+fn validate_dvm_gpu_rpc_contract(source_root: &Path) -> Result<()> {
+    use driver_domain_protocol as p;
+    let worker_path = source_root.join("rustos-dvm-gpu-rpc.c");
+    let module_path = source_root.join("rustos_dvm_gpu_rpc_uio.c");
+    let worker = fs::read_to_string(&worker_path)
+        .with_context(|| format!("read DVM gpu-rpc worker {}", worker_path.display()))?;
+    let module = fs::read_to_string(&module_path)
+        .with_context(|| format!("read DVM gpu-rpc adapter {}", module_path.display()))?;
+    let mib = p::DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES / (1024 * 1024);
+    for (contents, path, prefix) in [
+        (&worker, &worker_path, "#define "),
+        (&module, &module_path, "#define RUSTOS_DVM_GPU_RPC_"),
+    ] {
+        for token in [
+            format!("{prefix}VERSION {}U", p::DVM_GPU_RPC_TRANSPORT_VERSION),
+            format!("{prefix}HEADER_BYTES {}U", p::DVM_GPU_RPC_TRANSPORT_HEADER_BYTES),
+            format!("{prefix}RECORD_BYTES {}U", p::DVM_GPU_RPC_TRANSPORT_RECORD_BYTES),
+            format!("{prefix}RING_DEPTH {}U", p::DVM_GPU_RPC_TRANSPORT_RING_DEPTH),
+            format!("{prefix}SLOT_BYTES ({}U * 1024U)", p::DVM_GPU_RPC_TRANSPORT_SLOT_BYTES / 1024),
+            format!("{prefix}SLOT_COUNT {}U", p::DVM_GPU_RPC_TRANSPORT_SLOT_COUNT),
+            format!("{prefix}APERTURE_BYTES ({mib}ULL * 1024ULL * 1024ULL)"),
+            format!("{prefix}DATA_OFFSET ({}ULL * 1024ULL)", p::DVM_GPU_RPC_TRANSPORT_DATA_OFFSET / 1024),
+        ] {
+            require_contract_token(contents, path, &token)?;
+        }
+    }
+    for token in [
+        format!("#define OFF_FLAGS {}U", p::DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET),
+        format!("#define OFF_GENERATION {}U", p::DVM_GPU_RPC_TRANSPORT_GENERATION_OFFSET),
+        format!("#define OFF_CAPSET_MASK {}U", p::DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET),
+        format!("#define OFF_REQ_PRODUCER {:#x}U", p::DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET),
+        format!("#define OFF_REQ_CONSUMER {:#x}U", p::DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET),
+        format!("#define OFF_CMP_PRODUCER {:#x}U", p::DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET),
+        format!("#define OFF_CMP_CONSUMER {:#x}U", p::DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET),
+        format!("#define FLAG_RUSTOS_READY {}U", p::DVM_GPU_RPC_FLAG_RUSTOS_READY),
+        format!("#define FLAG_DVM_READY {}U", p::DVM_GPU_RPC_FLAG_DVM_READY),
+        format!("#define OP_GETPARAM {}U", p::DVM_GPU_RPC_OP_GETPARAM),
+        format!("#define OP_GET_CAPS {}U", p::DVM_GPU_RPC_OP_GET_CAPS),
+        format!("#define OP_CONTEXT_CREATE {}U", p::DVM_GPU_RPC_OP_CONTEXT_CREATE),
+        format!("#define OP_CONTEXT_DESTROY {}U", p::DVM_GPU_RPC_OP_CONTEXT_DESTROY),
+        format!("#define OP_RESOURCE_CREATE {}U", p::DVM_GPU_RPC_OP_RESOURCE_CREATE),
+        format!("#define OP_RESOURCE_DESTROY {}U", p::DVM_GPU_RPC_OP_RESOURCE_DESTROY),
+        format!("#define OP_TRANSFER_TO_HOST {}U", p::DVM_GPU_RPC_OP_TRANSFER_TO_HOST),
+        format!("#define OP_TRANSFER_FROM_HOST {}U", p::DVM_GPU_RPC_OP_TRANSFER_FROM_HOST),
+        format!("#define OP_EXECBUFFER {}U", p::DVM_GPU_RPC_OP_EXECBUFFER),
+        format!("#define OP_WAIT {}U", p::DVM_GPU_RPC_OP_WAIT),
+        format!("#define OP_FENCE_SIGNAL {}U", p::DVM_GPU_RPC_OP_FENCE_SIGNAL),
+        format!("#define OP_PRIME_EXPORT {}U", p::DVM_GPU_RPC_OP_PRIME_EXPORT),
+        format!("#define OP_PRIME_RELEASE {}U", p::DVM_GPU_RPC_OP_PRIME_RELEASE),
+        format!("#define OP_PRIME_IMPORT {}U", p::DVM_GPU_RPC_OP_PRIME_IMPORT),
+        format!("#define MAX_EXEC_HANDLES {}U", p::DVM_GPU_RPC_MAX_EXEC_HANDLES),
+    ] {
+        require_contract_token(&worker, &worker_path, &token)?;
     }
     Ok(())
 }
@@ -1843,3 +1922,14 @@ fn canonical_forward_dll_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dvm_gpu_rpc_contract_tests {
+    use super::*;
+
+    #[test]
+    fn worker_and_adapter_match_the_protocol_crate() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../driver-domains/linux/package/rustos-dvm-display/src");
+        validate_dvm_gpu_rpc_contract(&root).unwrap();
+    }
+}

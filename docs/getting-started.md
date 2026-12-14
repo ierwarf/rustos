@@ -33,7 +33,8 @@ cargo xtask selftest
 cargo xtask fuzz-host --target all
 ```
 
-`build` stages a signed UEFI boot disk at `build/rustos-boot.img`. With no
+`build` stages a signed system disk at `build/rustos-system.img` (kernel, services and
+apps) and a small ESP disk at `build/rustos-esp.img` (only `EFI/BOOT/BOOTX64.EFI`). With no
 `RUSTOS_GRUB_*` configuration, xtask creates a local development key under
 `build/dev-grub-gpg`. Release keys stay outside the repository.
 
@@ -103,7 +104,8 @@ cargo xtask selftest
 cargo xtask fuzz-host --target all
 ```
 
-`build`는 서명된 UEFI boot disk `build/rustos-boot.img`를 만듭니다.
+`build`는 서명된 system disk `build/rustos-system.img`(커널·서비스·앱)와 작은 ESP disk
+`build/rustos-esp.img`(`EFI/BOOT/BOOTX64.EFI`만)를 만듭니다.
 `RUSTOS_GRUB_*`가 없으면 xtask는 `build/dev-grub-gpg`에 개발용 키를 만듭니다.
 release key는 repository 밖에 둡니다.
 

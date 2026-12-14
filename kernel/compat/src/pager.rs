@@ -57,20 +57,13 @@ static CONTENDED_COW_WRITES: AtomicU64 = AtomicU64::new(0);
 /// Present-write candidates rejected after exact PTE/ledger validation.
 static REJECTED_COW_WRITES: AtomicU64 = AtomicU64::new(0);
 
-static SHORTAGE_SINCE_NS: AtomicU64 = AtomicU64::new(0);
-static SHORTAGE_LAST_NS: AtomicU64 = AtomicU64::new(0);
+static SHORTAGE: ShortageEpisode = ShortageEpisode::new();
 static SHORTAGE_RETRIES: AtomicU64 = AtomicU64::new(0);
 
 /// The outcome of a fault that found no frame anywhere.
 fn frame_shortage_outcome() -> AnonymousFaultOutcome {
     let now = crate::arch::clock::monotonic_nanos().max(1);
-    let (since, within_grace) = shortage_window(
-        SHORTAGE_SINCE_NS.load(Ordering::Relaxed),
-        SHORTAGE_LAST_NS.load(Ordering::Relaxed),
-        now,
-    );
-    SHORTAGE_SINCE_NS.store(since, Ordering::Relaxed);
-    SHORTAGE_LAST_NS.store(now, Ordering::Relaxed);
+    let (since, within_grace) = SHORTAGE.record_empty_supply(now);
     if !within_grace {
         return AnonymousFaultOutcome::Refused;
     }
@@ -93,9 +86,7 @@ fn frame_shortage_outcome() -> AnonymousFaultOutcome {
 
 /// A fault found a frame: the episode, if any, is over.
 fn frame_supply_recovered() {
-    if SHORTAGE_SINCE_NS.load(Ordering::Relaxed) != 0 {
-        SHORTAGE_SINCE_NS.store(0, Ordering::Relaxed);
-    }
+    SHORTAGE.recovered();
 }
 
 /// Pages ring0 offers to populate for this fault, including the faulting page.
@@ -1213,9 +1204,11 @@ pub(crate) fn reject_rendezvous_dispatch(
 #[path = "pager/file_source.rs"]
 mod file_source;
 mod geometry;
+mod shortage;
 #[cfg(test)]
 use geometry::{FRAME_SHORTAGE_GRACE_NS, SHORTAGE_EPISODE_GAP_NS};
-use geometry::{anon_folio_start, anon_huge_start, shortage_window};
+use geometry::{anon_folio_start, anon_huge_start};
+use shortage::ShortageEpisode;
 use file_source::complete_cached_file_reply;
 
 fn complete_claimed_reply(claimed: ps_api::PagerFaultReservation, reply: PagerFaultReplyWire) {
@@ -1398,8 +1391,8 @@ pub fn service_deferred_work() -> usize {
 mod tests {
     use super::{
         FRAME_SHORTAGE_GRACE_NS, SHORTAGE_EPISODE_GAP_NS, crosses_report_boundary, dispatch_wire,
-        shortage_window,
     };
+    use super::geometry::shortage_window;
     use crate::multitask::{PagerFaultReservation, PagerFaultState};
     use rustos_user_abi::pager::{
         PAGER_FAULT_ABI_VERSION, PagerEndpointCapabilityWire, PagerFaultRequestWire,

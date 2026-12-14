@@ -1,0 +1,15 @@
+C BlockIrqWaiterMutant
+"Without the fence pair the IRQ sweep and the readiness check can both miss"
+{ pending=0; chunks=0; }
+
+P0(atomic_int *pending, atomic_int *chunks) {
+    atomic_fetch_add_explicit(chunks, 1, memory_order_acq_rel);
+    int hint = atomic_load_explicit(pending, memory_order_acquire);
+}
+
+P1(atomic_int *pending, atomic_int *chunks) {
+    atomic_store_explicit(pending, 1, memory_order_release);
+    int bound = atomic_load_explicit(chunks, memory_order_acquire);
+}
+
+exists (0:hint=0 /\ 1:bound=0)

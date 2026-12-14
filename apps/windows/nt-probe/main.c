@@ -417,6 +417,9 @@ static void check_dir_notify(void)
     if (f != INVALID_HANDLE_VALUE) {
         DWORD w = 0;
         WriteFile(f, "hi", 2, &w, NULL);
+        /* A durable barrier: on a writable boot disk C: is the data volume,
+         * so this is what lets a host-side image check see the C: tree. */
+        FlushFileBuffers(f);
         CloseHandle(f);
     }
 
@@ -663,6 +666,52 @@ static void check_identity(void)
     expect(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY), "identity.programdata-dir", attrs);
 }
 
+/* Drive letters follow what vfsd has mounted: C: always, D:.. one per extra
+ * volume or disk. Every reported letter must be a fixed disk with a directory
+ * root and take a durable write of its own, so a host-side image check can
+ * find the file on the right disk. */
+static void check_drives(void)
+{
+    DWORD map = GetLogicalDrives();
+    expect((map & 4) != 0, "drives.c-in-map", map);
+    expect(GetDriveTypeA("C:\\") == DRIVE_FIXED, "drives.c-fixed", GetDriveTypeA("C:\\"));
+    for (char letter = 'C'; letter <= 'Y'; letter++) {
+        if (!(map & (1UL << (letter - 'A')))) continue;
+        char root[4] = { letter, ':', '\\', 0 };
+        char file[32] = { letter, ':', '\\', 0 };
+        lstrcatA(file, "ntprobe-drive.txt");
+        expect(GetDriveTypeA(root) == DRIVE_FIXED, "drives.fixed", (unsigned char)letter);
+        DWORD attrs = GetFileAttributesA(root);
+        expect(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY), "drives.root", attrs);
+        /* The step that failed rides in the detail's high bits, and the Win32
+         * error in the next byte, so a failure names its own cause. */
+        unsigned long long step = 0;
+        DWORD err = 0;
+        HANDLE f = CreateFileA(file, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        int ok = f != INVALID_HANDLE_VALUE;
+        if (!ok) { step = 1; err = GetLastError(); }
+        if (ok) {
+            char text[3] = { letter, ':', 0 };
+            DWORD io = 0;
+            char back[3] = { 0 };
+            if (!WriteFile(f, text, 2, &io, NULL) || io != 2) { ok = 0; step = 2; }
+            else if (!FlushFileBuffers(f)) { ok = 0; step = 3; }
+            else if (SetFilePointer(f, 0, NULL, FILE_BEGIN) != 0) { ok = 0; step = 4; }
+            else if (!ReadFile(f, back, 2, &io, NULL) || io != 2) { ok = 0; step = 5; }
+            else if (back[0] != letter || back[1] != ':') { ok = 0; step = 6; }
+            if (!ok) err = GetLastError();
+            CloseHandle(f);
+        }
+        if (!ok) step |= (unsigned long long)(err & 0xffff) << 8;
+        expect(ok, "drives.file", ((unsigned long long)step << 8) | (unsigned char)letter);
+        if (ok) {
+            char line[] = "ntprobe: drive X: writable\n";
+            line[15] = letter;
+            trace(line, sizeof line - 1);
+        }
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line, int show)
 {
     (void)instance; (void)previous; (void)show;
@@ -689,6 +738,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line,
     check_platform();
     trace("ntprobe: stage identity\n", 24);
     check_identity();
+    trace("ntprobe: stage drives\n", 22);
+    check_drives();
     trace("ntprobe: stage vm\n", 18);
     check_virtual_memory_features();
     trace("ntprobe: stage job_proc\n", 24);

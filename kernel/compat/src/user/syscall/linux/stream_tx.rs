@@ -5,7 +5,8 @@
 use super::marshal::LINUX_EPROTO;
 use super::*;
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::sync::atomic::{Ordering, fence};
+use rustos_user_abi::stream_wait;
 use rustos_user_abi::syscall::{
     NET_BROKER_BATCH_REGION_BYTES, NET_STREAM_DETACH_PAUSE_RX, NET_STREAM_DETACH_PAUSE_TX,
     NET_STREAM_DETACH_RESUME_RX, NET_STREAM_DETACH_RESUME_TX, NET_STREAM_DETACH_RETIRE,
@@ -381,11 +382,47 @@ pub(super) fn rx_avail(token: u64) -> Option<usize> {
     (avail <= STREAM_RING_RX_BYTES).then_some(avail)
 }
 
-pub(super) fn poll_attached(token: u64, events: u32) -> Option<(u32, u64)> {
-    let binding = with_publication(|p| p)?;
-    if !service_ops::vfs_socket::live_netd_socket_ref(token, binding.2) {
+const READ_DATA_EVENTS: u32 = linux_abi::POLLIN as u32 | linux_abi::POLLRDNORM as u32;
+const WRITE_DATA_EVENTS: u32 = linux_abi::POLLOUT as u32 | linux_abi::POLLWRNORM as u32;
+
+fn ring_data_readiness(
+    events: u32, rx_flags: u32, tx_flags: u32, rx_avail: usize, tx_used: usize,
+) -> Option<u32> {
+    // FIN, reset, urgent data and hangup are stack state. Never infer
+    // terminal events by combining half-close flags in the byte ring.
+    if events == 0 || events & !(READ_DATA_EVENTS | WRITE_DATA_EVENTS) != 0
+        || rx_flags != 0 || tx_flags != 0
+        || rx_avail > STREAM_RING_RX_BYTES || tx_used > STREAM_RING_TX_BYTES
+    {
         return None;
     }
+    let read = if rx_avail > 0 { READ_DATA_EVENTS } else { 0 };
+    let write = if tx_used < STREAM_RING_TX_BYTES { WRITE_DATA_EVENTS } else { 0 };
+    Some(events & (read | write))
+}
+
+pub(super) fn poll_attached(token: u64, events: u32) -> Option<(u32, u64)> {
+    attached_readiness(token, events, None)
+}
+
+pub(super) fn epoll_ready_attached(token: u64, events: u32, epoch: u64) -> Option<(u32, u64)> {
+    attached_readiness(token, events, Some(epoch))
+}
+
+fn attached_readiness(token: u64, events: u32, epoll_epoch: Option<u64>) -> Option<(u32, u64)> {
+    let binding = with_publication(|p| p)?;
+    if epoll_epoch.is_some_and(|epoch| epoch != binding.2)
+        || !service_ops::vfs_socket::live_netd_socket_ref(token, binding.2)
+    {
+        return None;
+    }
+    // Sample before reading readiness: a transition between checking an
+    // empty ring and arming the wait set must publish a newer generation.
+    let generation = broker_ops::waitset_broker_ops::published_provider_readiness(
+        rustos_user_abi::syscall::WAITSET_PROVIDER_NETD,
+        token,
+    )
+    .map_or(1, |(_, generation)| generation);
     let revents = with_binding(binding, |reg| {
         if reg.epoch != binding.2 {
             return None;
@@ -396,60 +433,53 @@ pub(super) fn poll_attached(token: u64, events: u32) -> Option<(u32, u64)> {
             return None;
         }
         let hdr = slot.backing.header();
-        let compute = || -> Option<u32> {
+        let compute = || {
             let rx_head = hdr.rx_head.load(Ordering::Acquire);
-            let rx_flags = hdr.rx_flags.load(Ordering::Acquire);
             let tx_tail = hdr.tx_tail.load(Ordering::Acquire);
-            let tx_flags = hdr.tx_flags.load(Ordering::Acquire);
-            if (rx_flags & STREAM_RX_FLAG_RETIRED != 0)
-                || (tx_flags & STREAM_TX_FLAG_RETIRED != 0)
-            {
-                return None;
-            }
-            let rx_avail = rx_head.wrapping_sub(slot.rx_tail_shadow) as usize;
-            let tx_used = slot.tx_head_shadow.wrapping_sub(tx_tail) as usize;
-            if rx_avail > STREAM_RING_RX_BYTES || tx_used > STREAM_RING_TX_BYTES {
-                return None;
-            }
-            let tx_free = STREAM_RING_TX_BYTES - tx_used;
-            let mut r = 0_u32;
-            if rx_avail > 0 || (rx_flags & (STREAM_RX_FLAG_EOF | STREAM_RX_FLAG_RESET) != 0) {
-                r |= linux_abi::POLLIN as u32;
-            }
-            if rx_flags & STREAM_RX_FLAG_EOF != 0 {
-                r |= linux_abi::POLLRDHUP as u32;
-            }
-            if tx_free > 0 && (tx_flags & (STREAM_TX_FLAG_CLOSED | STREAM_TX_FLAG_RESET) == 0) {
-                r |= linux_abi::POLLOUT as u32;
-            }
-            if (rx_flags & STREAM_RX_FLAG_RESET != 0) || (tx_flags & STREAM_TX_FLAG_RESET != 0) {
-                r |= linux_abi::POLLERR as u32;
-            }
-            if (rx_flags & STREAM_RX_FLAG_EOF != 0) && (tx_flags & STREAM_TX_FLAG_CLOSED != 0) {
-                r |= linux_abi::POLLHUP as u32;
-            }
-            Some(r & (events | linux_abi::POLLERR as u32 | linux_abi::POLLHUP as u32))
+            ring_data_readiness(
+                events, hdr.rx_flags.load(Ordering::Acquire), hdr.tx_flags.load(Ordering::Acquire),
+                rx_head.wrapping_sub(slot.rx_tail_shadow) as usize,
+                slot.tx_head_shadow.wrapping_sub(tx_tail) as usize,
+            )
         };
-        let mut r = compute()?;
-        if r == 0 {
-            if events & (linux_abi::POLLIN as u32 | linux_abi::POLLRDHUP as u32) != 0 {
-                hdr.rx_wait_armed.store(1, Ordering::Release);
-            }
-            if events & linux_abi::POLLOUT as u32 != 0 {
-                hdr.tx_wait_armed.store(1, Ordering::Release);
-            }
-            fence(Ordering::SeqCst);
-            r = compute()?;
+        let ready = compute()?;
+        if epoll_epoch.is_some() {
+            // Ring RX can lag bytes still in the stack. Only an immediately
+            // returnable, complete data mask substitutes for the batch.
+            return (ready == events).then_some(ready);
         }
-        Some(r)
+        if ready != 0 {
+            return Some(ready);
+        }
+        // Preserve poll's ring-empty arm/recheck.
+        stream_wait::arm([
+            (events & READ_DATA_EVENTS != 0).then_some(&hdr.rx_wait_armed),
+            (events & WRITE_DATA_EVENTS != 0).then_some(&hdr.tx_wait_armed),
+        ]);
+        compute()
     })
     .ok()??;
-    let generation = broker_ops::waitset_broker_ops::published_provider_readiness(
-        rustos_user_abi::syscall::WAITSET_PROVIDER_NETD,
-        token,
-    )
-    .map_or(1, |(_, generation)| generation);
     Some((revents, generation))
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+
+    #[test]
+    fn stream_ring_reports_only_ordinary_data_levels() {
+        let read = linux_abi::POLLIN as u32;
+        let write = linux_abi::POLLOUT as u32;
+        assert_eq!(ring_data_readiness(read | write, 0, 0, 1, STREAM_RING_TX_BYTES - 1), Some(read | write));
+        assert_eq!(ring_data_readiness(read | write, 0, 0, 0, 0), Some(write));
+        assert_eq!(ring_data_readiness(write, 0, 0, 1, STREAM_RING_TX_BYTES), Some(0));
+        for mask in [0, linux_abi::POLLPRI as u32, linux_abi::POLLRDHUP as u32] {
+            assert_eq!(ring_data_readiness(mask, 0, 0, 1, 0), None);
+        }
+        assert_eq!(ring_data_readiness(read, STREAM_RX_FLAG_EOF, 0, 1, 0), None);
+        assert_eq!(ring_data_readiness(write, 0, STREAM_TX_FLAG_CLOSED, 1, 0), None);
+        assert_eq!(ring_data_readiness(write, STREAM_RX_FLAG_RESET, 0, 1, 0), None);
+    }
 }
 
 /// SAFETY: Caller must hold `rx_busy == true` (for RX) or `tx_busy == true` (for TX)
@@ -498,10 +528,6 @@ unsafe fn copy_tx_from_user(
         ring_off = (ring_off + chunk) & (STREAM_RING_TX_BYTES - 1);
     }
     Ok(())
-}
-
-fn take_shared_arm(arm: &AtomicU32) -> bool {
-    arm.load(Ordering::Acquire) == 1 && arm.swap(0, Ordering::AcqRel) == 1
 }
 
 fn wait_for_stream_event(
@@ -557,13 +583,10 @@ fn wait_for_stream_event(
             return false;
         }
         let hdr = slot.backing.header();
-        if want_rx {
-            hdr.rx_wait_armed.store(1, Ordering::Release);
-        }
-        if want_tx {
-            hdr.tx_wait_armed.store(1, Ordering::Release);
-        }
-        fence(Ordering::SeqCst);
+        stream_wait::arm([
+            want_rx.then_some(&hdr.rx_wait_armed),
+            want_tx.then_some(&hdr.tx_wait_armed),
+        ]);
         let ready = if want_rx {
             let rx_head = hdr.rx_head.load(Ordering::Acquire);
             let rx_flags = hdr.rx_flags.load(Ordering::Acquire);
@@ -716,8 +739,8 @@ pub(super) fn try_recv(
                             slot.rx_tail_shadow = new_tail;
                             let hdr = slot.backing.header();
                             hdr.rx_tail.store(new_tail, Ordering::Release);
-                            fence(Ordering::SeqCst);
-                            wake_netd = take_shared_arm(&hdr.rx_space_armed);
+                            stream_wait::publication_barrier();
+                            wake_netd = stream_wait::take(&hdr.rx_space_armed);
                         }
                     }
                 });
@@ -833,10 +856,10 @@ pub(super) fn try_send(
                             slot.tx_head_shadow = new_head;
                             let hdr = slot.backing.header();
                             hdr.tx_head.store(new_head, Ordering::Release);
-                            fence(Ordering::SeqCst);
+                            stream_wait::publication_barrier();
                             let cur_tail = hdr.tx_tail.load(Ordering::Acquire);
                             wake_netd =
-                                cur_tail == head || take_shared_arm(&hdr.tx_work_armed);
+                                cur_tail == head || stream_wait::take(&hdr.tx_work_armed);
                         }
                     }
                 });

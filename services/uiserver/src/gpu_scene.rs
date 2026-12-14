@@ -16,7 +16,7 @@ use driver_domain_protocol::{
     DVM_GPU_FIXED_ONE, DVM_GPU_NO_SOURCE, DVM_GPU_PIXEL_FORMAT_BGRA8888,
     DVM_GPU_RENDER_FLAG_PRESENT_ON_COMPLETE, DVM_GPU_RENDER_MAX_BUDGET_US,
     DVM_GPU_RENDER_MAX_COMMANDS, DVM_GPU_RENDER_MAX_IN_FLIGHT, DVM_GPU_RENDER_MAX_SOURCES,
-    DVM_GPU_SOURCE_REQUIRED_FLAGS,
+    DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL, DVM_GPU_SOURCE_REQUIRED_FLAGS,
 };
 
 use crate::canvas::Rect;
@@ -66,9 +66,21 @@ pub(crate) struct GpuTextureRegion {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GpuExternalVirglRegion {
+    pub(crate) token: u64,
+    pub(crate) generation: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride_bytes: u32,
+    pub(crate) pixel_format: u32,
+    pub(crate) source_rect: Rect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GpuLayerKind {
     Solid { rgba: u32 },
     Texture { region: GpuTextureRegion },
+    ExternalVirgl { region: GpuExternalVirglRegion },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -697,6 +709,22 @@ impl GpuSceneCompiler {
                         Some(source_rect),
                     )?
                 }
+                GpuLayerKind::ExternalVirgl { region } => {
+                    let source_index = bind_external_virgl_source(sources, region)?;
+                    let source_rect = normalized_rect_in_bounds(
+                        region.source_rect,
+                        region.width,
+                        region.height,
+                    )?;
+                    layer_command(
+                        *layer,
+                        DvmGpuRenderCommandKind::TexturedQuad,
+                        source_index,
+                        opacity_color(layer.opacity),
+                        layer.source_over,
+                        Some(source_rect),
+                    )?
+                }
             };
             if !command.is_valid_for(output_width, output_height, sources.len() as u32) {
                 return Err(GpuSceneError::InvalidLayer);
@@ -799,7 +827,7 @@ fn bind_source(
     if let Some((index, existing)) = sources
         .iter()
         .enumerate()
-        .find(|(_, existing)| existing.token == source.token)
+        .find(|(_, existing)| !existing.is_external_virgl() && existing.token == source.token)
     {
         let same_capability = existing.generation == source.generation
             && existing.content_epoch == source.content_epoch
@@ -831,6 +859,53 @@ fn bind_source(
         flags: DVM_GPU_SOURCE_REQUIRED_FLAGS,
         binding_slot: source.binding_slot,
         content_epoch: source.content_epoch,
+    };
+    if !bound.is_valid() {
+        return Err(GpuSceneError::InvalidLayer);
+    }
+    sources.push(bound);
+    Ok(source_index)
+}
+
+fn bind_external_virgl_source(
+    sources: &mut Vec<DvmGpuRenderSource>,
+    source: GpuExternalVirglRegion,
+) -> Result<u32, GpuSceneError> {
+    if sources.is_empty() {
+        // Source 0 must always be the primary compositor atlas.
+        return Err(GpuSceneError::InvalidContract);
+    }
+    if let Some((index, existing)) = sources
+        .iter()
+        .enumerate()
+        .find(|(_, existing)| existing.is_external_virgl() && existing.token == source.token)
+    {
+        let same_capability = existing.generation == source.generation
+            && existing.width == source.width
+            && existing.height == source.height
+            && existing.stride_bytes == source.stride_bytes
+            && existing.pixel_format == source.pixel_format;
+        return if same_capability {
+            u32::try_from(index).map_err(|_| GpuSceneError::SourceLimit)
+        } else {
+            Err(GpuSceneError::TokenRebound)
+        };
+    }
+    if sources.len() >= DVM_GPU_RENDER_MAX_SOURCES as usize {
+        return Err(GpuSceneError::SourceLimit);
+    }
+    let source_index = u32::try_from(sources.len()).map_err(|_| GpuSceneError::SourceLimit)?;
+    let bound = DvmGpuRenderSource {
+        token: source.token,
+        generation: source.generation,
+        acquire_value: 0,
+        width: source.width,
+        height: source.height,
+        stride_bytes: source.stride_bytes,
+        pixel_format: source.pixel_format,
+        flags: DVM_GPU_SOURCE_REQUIRED_FLAGS | DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL,
+        binding_slot: 0,
+        content_epoch: 0,
     };
     if !bound.is_valid() {
         return Err(GpuSceneError::InvalidLayer);
@@ -911,14 +986,29 @@ fn clip_layer_to_output(
     );
     let mut clipped = layer;
     clipped.destination = visible;
-    if let GpuLayerKind::Texture { region } = &mut clipped.kind {
-        if region.source_rect.width != layer.destination.width
-            || region.source_rect.height != layer.destination.height
-        {
-            return Some(layer);
+    match &mut clipped.kind {
+        GpuLayerKind::Solid { .. } => {}
+        GpuLayerKind::Texture { region } => {
+            if region.source_rect.width != layer.destination.width
+                || region.source_rect.height != layer.destination.height
+            {
+                return Some(layer);
+            }
+            region.source_rect.width = visible.width;
+            region.source_rect.height = visible.height;
         }
-        region.source_rect.width = visible.width;
-        region.source_rect.height = visible.height;
+        GpuLayerKind::ExternalVirgl { region } => {
+            if layer.destination.width != 0 && layer.destination.height != 0 {
+                region.source_rect.width = ((region.source_rect.width as u64
+                    * visible.width as u64)
+                    / layer.destination.width as u64)
+                    .max(1) as usize;
+                region.source_rect.height = ((region.source_rect.height as u64
+                    * visible.height as u64)
+                    / layer.destination.height as u64)
+                    .max(1) as usize;
+            }
+        }
     }
     Some(clipped)
 }
@@ -972,11 +1062,17 @@ fn layer_command(
 }
 
 fn normalized_source_rect(region: GpuTextureRegion) -> Result<(u16, u16, u16, u16), GpuSceneError> {
-    let atlas_width =
-        usize::try_from(region.atlas.width).map_err(|_| GpuSceneError::InvalidLayer)?;
+    normalized_rect_in_bounds(region.source_rect, region.atlas.width, region.atlas.height)
+}
+
+fn normalized_rect_in_bounds(
+    rect: Rect,
+    source_width_px: u32,
+    source_height_px: u32,
+) -> Result<(u16, u16, u16, u16), GpuSceneError> {
+    let atlas_width = usize::try_from(source_width_px).map_err(|_| GpuSceneError::InvalidLayer)?;
     let atlas_height =
-        usize::try_from(region.atlas.height).map_err(|_| GpuSceneError::InvalidLayer)?;
-    let rect = region.source_rect;
+        usize::try_from(source_height_px).map_err(|_| GpuSceneError::InvalidLayer)?;
     let end_x = rect
         .x
         .checked_add(rect.width)
@@ -1187,6 +1283,32 @@ mod tests {
             batch.encode().unwrap().len(),
             batch.header.encoded_batch_len().unwrap()
         );
+
+        let ext_layer = GpuSceneLayer {
+            destination: Rect { x: 0, y: 0, width: 1280, height: 720 },
+            opacity: u8::MAX,
+            source_over: false,
+            transform: GpuLayerTransform::flat(),
+            kind: GpuLayerKind::ExternalVirgl {
+                region: GpuExternalVirglRegion {
+                    token: 9,
+                    generation: 1,
+                    width: 1280,
+                    height: 720,
+                    stride_bytes: 1280 * 4,
+                    pixel_format: driver_domain_protocol::DVM_GPU_PIXEL_FORMAT_BGRX8888,
+                    source_rect: Rect { x: 0, y: 0, width: 1280, height: 720 },
+                },
+            },
+        };
+        let mut ext_compiler = ready_compiler();
+        let ext_batch = ext_compiler
+            .compile(1280, 720, 1, 0xff00_0000, &[layer(source, 0), ext_layer])
+            .unwrap();
+        assert_eq!(ext_batch.sources.len(), 2);
+        assert!(ext_batch.sources[1].is_external_virgl());
+        assert_eq!(ext_batch.commands[2].source_index, 1);
+        assert!(ext_batch.encode().is_ok());
     }
 
     #[test]

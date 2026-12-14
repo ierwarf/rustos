@@ -1,0 +1,15 @@
+C ProcessStateWait
+"Unlock cannot miss a waiter whose post-registration acquire still fails"
+{ state=1; waiting=0; expected=0; }
+
+P0(atomic_int *state, atomic_int *waiting, int *expected) {
+    atomic_fetch_add_explicit(waiting, 1, memory_order_seq_cst);
+    int acquired = atomic_compare_exchange_strong_explicit(state, expected, 1, memory_order_seq_cst, memory_order_seq_cst);
+}
+
+P1(atomic_int *state, atomic_int *waiting) {
+    atomic_exchange_explicit(state, 0, memory_order_seq_cst);
+    int n = atomic_load_explicit(waiting, memory_order_seq_cst);
+}
+
+exists (0:acquired=0 /\ 1:n=0)

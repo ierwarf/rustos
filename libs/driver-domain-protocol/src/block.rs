@@ -35,6 +35,23 @@ pub const DVM_BLOCK_USED_BYTES: u64 =
 /// remaining tail is reserved and never acquires request/data authority.
 pub const DVM_BLOCK_APERTURE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Disk 0 is described by the aperture header itself; disks `1..=extra_disks`
+/// by signed records in a table at `DVM_BLOCK_DISK_TABLE_OFFSET` of the header
+/// page. All disks share one generation, one ring pair, one doorbell and one
+/// readiness lifecycle: a request names its disk, and a change to any disk
+/// record revokes the whole aperture like a change to the header.
+pub const DVM_BLOCK_MAX_EXTRA_DISKS: u32 = 7;
+pub const DVM_BLOCK_DISK_TABLE_OFFSET: usize = 256;
+pub const DVM_BLOCK_DISK_RECORD_BYTES: usize = 128;
+pub const DVM_BLOCK_DISK_SIGNING_BYTES: usize = 72;
+pub const DVM_BLOCK_DISK_MAGIC: [u8; 8] = *b"RSDVMDSK";
+const _: () = assert!(
+    DVM_BLOCK_DISK_TABLE_OFFSET >= DVM_BLOCK_HEADER_RECORD_BYTES
+        && DVM_BLOCK_DISK_TABLE_OFFSET
+            + DVM_BLOCK_MAX_EXTRA_DISKS as usize * DVM_BLOCK_DISK_RECORD_BYTES
+            <= DVM_BLOCK_HEADER_BYTES as usize
+);
+
 pub const DVM_BLOCK_FEATURE_FLUSH: u64 = 1 << 0;
 pub const DVM_BLOCK_FEATURE_DISCARD: u64 = 1 << 1;
 pub const DVM_BLOCK_FEATURE_WRITE_ZEROES: u64 = 1 << 2;
@@ -69,6 +86,10 @@ pub struct DvmBlockHeader {
     pub logical_block_size: u32,
     pub physical_block_size: u32,
     pub flags: u32,
+    /// Number of additional disks (`DvmBlockDisk` table records) behind this
+    /// aperture. Signed with the epoch: the table cannot grow or shrink under
+    /// a live generation.
+    pub extra_disks: u32,
     pub request_producer: u64,
     pub request_consumer: u64,
     pub completion_producer: u64,
@@ -98,6 +119,7 @@ impl DvmBlockHeader {
             logical_block_size,
             physical_block_size,
             flags: 0,
+            extra_disks: 0,
             request_producer: 0,
             request_consumer: 0,
             completion_producer: 0,
@@ -109,6 +131,38 @@ impl DvmBlockHeader {
     pub const fn with_epoch_signature(mut self, epoch_signature: [u8; 64]) -> Self {
         self.epoch_signature = epoch_signature;
         self
+    }
+
+    pub const fn with_extra_disks(mut self, extra_disks: u32) -> Self {
+        self.extra_disks = extra_disks;
+        self
+    }
+
+    /// Number of disks behind the aperture, disk 0 included.
+    pub const fn disk_count(self) -> u32 {
+        1 + self.extra_disks
+    }
+
+    /// The header as seen by requests for `disk`: aperture-wide state
+    /// (generation, rings, readiness, signature) unchanged, geometry, features
+    /// and read-only flag taken from the disk. `disks` are the table records
+    /// for disks `1..`; disk 0 is the header itself.
+    pub fn disk_view(self, disks: &[DvmBlockDisk], disk: u32) -> Option<Self> {
+        if disk >= self.disk_count() || disks.len() != self.extra_disks as usize {
+            return None;
+        }
+        if disk == 0 {
+            return Some(self);
+        }
+        let record = disks.get(disk as usize - 1)?;
+        let mut view = self;
+        view.capacity_sectors = record.capacity_sectors;
+        view.logical_block_size = record.logical_block_size;
+        view.physical_block_size = record.physical_block_size;
+        view.features = record.features;
+        view.flags = (self.flags & !DVM_BLOCK_FLAG_READ_ONLY)
+            | (record.flags & DVM_BLOCK_FLAG_READ_ONLY);
+        view.is_valid().then_some(view)
     }
 
     pub fn epoch_signing_bytes(self) -> [u8; DVM_BLOCK_EPOCH_SIGNING_BYTES] {
@@ -125,6 +179,7 @@ impl DvmBlockHeader {
         bytes[56..60].copy_from_slice(&self.logical_block_size.to_le_bytes());
         bytes[60..64].copy_from_slice(&self.physical_block_size.to_le_bytes());
         bytes[64..68].copy_from_slice(&(self.flags & DVM_BLOCK_FLAG_READ_ONLY).to_le_bytes());
+        bytes[68..72].copy_from_slice(&self.extra_disks.to_le_bytes());
         bytes
     }
 
@@ -147,6 +202,7 @@ impl DvmBlockHeader {
                 .physical_block_size
                 .is_multiple_of(self.logical_block_size)
             && self.flags & !DVM_BLOCK_KNOWN_FLAGS == 0
+            && self.extra_disks <= DVM_BLOCK_MAX_EXTRA_DISKS
             && (self.flags & DVM_BLOCK_FLAG_DVM_READY == 0
                 || self.flags & DVM_BLOCK_FLAG_RUSTOS_READY != 0)
             && bounded_block_cursor_pair(self.request_producer, self.request_consumer)
@@ -168,6 +224,7 @@ impl DvmBlockHeader {
         bytes[56..60].copy_from_slice(&self.logical_block_size.to_le_bytes());
         bytes[60..64].copy_from_slice(&self.physical_block_size.to_le_bytes());
         bytes[64..68].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[68..72].copy_from_slice(&self.extra_disks.to_le_bytes());
         bytes[72..80].copy_from_slice(&self.request_producer.to_le_bytes());
         bytes[80..88].copy_from_slice(&self.request_consumer.to_le_bytes());
         bytes[88..96].copy_from_slice(&self.completion_producer.to_le_bytes());
@@ -180,7 +237,6 @@ impl DvmBlockHeader {
         if bytes[0..8] != DVM_BLOCK_MAGIC
             || block_read_u32(bytes, 8)? != DVM_BLOCK_VERSION
             || block_read_u32(bytes, 12)? != DVM_BLOCK_HEADER_BYTES
-            || bytes[68..72].iter().any(|byte| *byte != 0)
             || bytes[168..].iter().any(|byte| *byte != 0)
         {
             return None;
@@ -195,6 +251,7 @@ impl DvmBlockHeader {
             logical_block_size: block_read_u32(bytes, 56)?,
             physical_block_size: block_read_u32(bytes, 60)?,
             flags: block_read_u32(bytes, 64)?,
+            extra_disks: block_read_u32(bytes, 68)?,
             request_producer: block_read_u64(bytes, 72)?,
             request_consumer: block_read_u64(bytes, 80)?,
             completion_producer: block_read_u64(bytes, 88)?,
@@ -202,6 +259,110 @@ impl DvmBlockHeader {
             epoch_signature: bytes[104..168].try_into().ok()?,
         };
         header.is_valid().then_some(header)
+    }
+}
+
+/// Immutable, L0-signed geometry of one additional disk (disk index `>= 1`).
+/// The signature binds the aperture generation and the disk index, so a
+/// record cannot be replayed into another epoch or another slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DvmBlockDisk {
+    pub capacity_sectors: u64,
+    pub logical_block_size: u32,
+    pub physical_block_size: u32,
+    pub features: u64,
+    /// Only `DVM_BLOCK_FLAG_READ_ONLY` is meaningful.
+    pub flags: u32,
+    pub signature: [u8; 64],
+}
+
+impl DvmBlockDisk {
+    /// Placeholder for an unpopulated table slot; never valid, never matched.
+    pub const EMPTY: Self = Self {
+        capacity_sectors: 0,
+        logical_block_size: 0,
+        physical_block_size: 0,
+        features: 0,
+        flags: 0,
+        signature: [0; 64],
+    };
+
+    pub const fn new(
+        capacity_sectors: u64,
+        logical_block_size: u32,
+        physical_block_size: u32,
+        features: u64,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            capacity_sectors,
+            logical_block_size,
+            physical_block_size,
+            features,
+            flags: if read_only { DVM_BLOCK_FLAG_READ_ONLY } else { 0 },
+            signature: [0; 64],
+        }
+    }
+
+    pub const fn with_signature(mut self, signature: [u8; 64]) -> Self {
+        self.signature = signature;
+        self
+    }
+
+    pub fn signing_bytes(self, generation: u64, disk: u32) -> [u8; DVM_BLOCK_DISK_SIGNING_BYTES] {
+        let mut bytes = [0_u8; DVM_BLOCK_DISK_SIGNING_BYTES];
+        bytes[0..8].copy_from_slice(&DVM_BLOCK_DISK_MAGIC);
+        bytes[8..12].copy_from_slice(&DVM_BLOCK_VERSION.to_le_bytes());
+        bytes[12..16].copy_from_slice(&disk.to_le_bytes());
+        bytes[16..24].copy_from_slice(&generation.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.capacity_sectors.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.logical_block_size.to_le_bytes());
+        bytes[36..40].copy_from_slice(&self.physical_block_size.to_le_bytes());
+        bytes[40..48].copy_from_slice(&self.features.to_le_bytes());
+        bytes[48..52].copy_from_slice(&self.flags.to_le_bytes());
+        bytes
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.features & !DVM_BLOCK_KNOWN_FEATURES == 0
+            && self.features & DVM_BLOCK_REQUIRED_FEATURES == DVM_BLOCK_REQUIRED_FEATURES
+            && self.capacity_sectors != 0
+            && self.capacity_sectors.checked_mul(512).is_some()
+            && valid_block_size(self.logical_block_size)
+            && valid_block_size(self.physical_block_size)
+            && self.physical_block_size >= self.logical_block_size
+            && self
+                .physical_block_size
+                .is_multiple_of(self.logical_block_size)
+            && self.flags & !DVM_BLOCK_FLAG_READ_ONLY == 0
+            && self.signature.iter().any(|byte| *byte != 0)
+    }
+
+    pub fn encode(self) -> [u8; DVM_BLOCK_DISK_RECORD_BYTES] {
+        let mut bytes = [0_u8; DVM_BLOCK_DISK_RECORD_BYTES];
+        bytes[0..8].copy_from_slice(&self.capacity_sectors.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.logical_block_size.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.physical_block_size.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.features.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[32..96].copy_from_slice(&self.signature);
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; DVM_BLOCK_DISK_RECORD_BYTES]) -> Option<Self> {
+        if bytes[28..32].iter().any(|byte| *byte != 0) || bytes[96..].iter().any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        let disk = Self {
+            capacity_sectors: block_read_u64(bytes, 0)?,
+            logical_block_size: block_read_u32(bytes, 8)?,
+            physical_block_size: block_read_u32(bytes, 12)?,
+            features: block_read_u64(bytes, 16)?,
+            flags: block_read_u32(bytes, 24)?,
+            signature: bytes[32..96].try_into().ok()?,
+        };
+        disk.is_valid().then_some(disk)
     }
 }
 
@@ -240,6 +401,10 @@ pub struct DvmBlockRequest {
     pub operation: DvmBlockOperation,
     pub flags: u32,
     pub data_slot: u32,
+    /// Index of the target disk. `is_valid_for` receives the header as seen
+    /// by that disk (`DvmBlockHeader::disk_view`), so geometry checks apply to
+    /// the disk the request names.
+    pub disk: u32,
     pub sector: u64,
     pub data_len: u32,
 }
@@ -250,6 +415,7 @@ impl DvmBlockRequest {
             || header.flags & DVM_BLOCK_FLAG_DVM_READY == 0
             || self.generation != header.generation
             || self.request_id == 0
+            || self.disk >= header.disk_count()
             || self.flags & !DVM_BLOCK_REQUEST_KNOWN_FLAGS != 0
         {
             return false;
@@ -315,14 +481,14 @@ impl DvmBlockRequest {
         bytes[24..28].copy_from_slice(&self.operation.wire().to_le_bytes());
         bytes[28..32].copy_from_slice(&self.flags.to_le_bytes());
         bytes[32..36].copy_from_slice(&self.data_slot.to_le_bytes());
+        bytes[36..40].copy_from_slice(&self.disk.to_le_bytes());
         bytes[40..48].copy_from_slice(&self.sector.to_le_bytes());
         bytes[48..52].copy_from_slice(&self.data_len.to_le_bytes());
         bytes
     }
 
     pub fn decode(bytes: &[u8; DVM_BLOCK_RECORD_BYTES]) -> Option<Self> {
-        if bytes[36..40].iter().any(|byte| *byte != 0) || bytes[52..].iter().any(|byte| *byte != 0)
-        {
+        if bytes[52..].iter().any(|byte| *byte != 0) {
             return None;
         }
         Some(Self {
@@ -332,6 +498,7 @@ impl DvmBlockRequest {
             operation: DvmBlockOperation::decode(block_read_u32(bytes, 24)?)?,
             flags: block_read_u32(bytes, 28)?,
             data_slot: block_read_u32(bytes, 32)?,
+            disk: block_read_u32(bytes, 36)?,
             sector: block_read_u64(bytes, 40)?,
             data_len: block_read_u32(bytes, 48)?,
         })

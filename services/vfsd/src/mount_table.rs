@@ -10,9 +10,18 @@ use alloc::vec::Vec;
 
 use storage_core::file_io::{FileReadMap, RangeError, ReadAt};
 use storage_core::fs::{CasePolicy, FsCreateAttrs, FsError, FsTimestamp, FsVolume};
-use storage_core::{detect_partitions, BlockDevice, BlockSlice, BlockWrite, IoResult, WriteBatchError};
+use storage_core::fs::{dos_attrs, FsOpenOptions};
+use storage_core::{
+    detect_partitions, fat_volume_id_from_boot_sector, BlockDevice, BlockSlice, BlockWrite, IoResult,
+    PartitionInfo, WriteBatchError,
+};
 use storage_fat::{FatError, FatVolume, FnPark, MappedReadOutcome, ParkMutex};
 
+use crate::drive_letters::{
+    drive_mount_point, is_drive_c_path, LetterBook, VolumeKey, DRIVES_ROOT, DRIVE_C_MOUNT,
+    DRIVE_C_RAM_MAX_INODES, DRIVE_C_RAM_QUOTA_BYTES, LETTER_BOOK_DIR, LETTER_BOOK_MAX_BYTES,
+    LETTER_BOOK_PATH, LETTER_BOOK_TEMP_PATH,
+};
 use crate::tmpfs::{
     SharedFramesFactory, TmpFs, TmpFsConfig, DEV_SHM_MAX_INODES, DEV_SHM_QUOTA_BYTES, RUN_MAX_INODES,
     RUN_QUOTA_BYTES,
@@ -34,7 +43,7 @@ pub struct TmpfsMountSpec {
 
 /// `/tmp` and `/dev/shm` are world-writable with the sticky bit; `/run` is
 /// root-owned and only populated by named services.
-pub const TMPFS_MOUNTS: [TmpfsMountSpec; 3] = [
+pub const TMPFS_MOUNTS: [TmpfsMountSpec; 4] = [
     TmpfsMountSpec {
         mount_point: TEMP_DIR,
         quota_bytes: TMP_QUOTA_BYTES,
@@ -51,6 +60,15 @@ pub const TMPFS_MOUNTS: [TmpfsMountSpec; 3] = [
         mount_point: "/run",
         quota_bytes: RUN_QUOTA_BYTES,
         max_inodes: RUN_MAX_INODES,
+        root_mode: 0o755,
+    },
+    // Carries the drive letters as mount points (`crate::drive_letters`); it
+    // holds no files of its own, so the quota only has to fit the mount-point
+    // directories a tmpfs root needs.
+    TmpfsMountSpec {
+        mount_point: DRIVES_ROOT,
+        quota_bytes: 64 * 1024,
+        max_inodes: 32,
         root_mode: 0o755,
     },
 ];
@@ -291,6 +309,17 @@ pub struct MountTable {
     entries: Vec<MountEntry>,
     next_id: u64,
     data_mount: DataMountStatus,
+    /// `/drives/c` is the `/data` volume itself (one mount, one cache), not a
+    /// second mount of it.
+    drive_c_alias: bool,
+    /// Letters whose partition was present but did not mount, with the errno.
+    drive_failures: Vec<(char, i32)>,
+    /// Which partition owns which letter after `C:`; persisted on `C:`.
+    letters: LetterBook,
+    /// Whether the book on `C:` was read (or found absent), so that writing it
+    /// back cannot clobber a book that exists but could not be read.
+    letters_storable: bool,
+    letter_notice: Option<(i32, usize)>,
 }
 
 impl MountTable {
@@ -299,12 +328,19 @@ impl MountTable {
             entries: Vec::new(),
             next_id: 1,
             data_mount: DataMountStatus::NotConfigured,
+            drive_c_alias: false,
+            drive_failures: Vec::new(),
+            letters: LetterBook::new(),
+            letters_storable: false,
+            letter_notice: None,
         }
     }
 
     /// Preserve the optional mount's failure without denying access to `/`.
     pub fn data_mount_error(&self, path: &str) -> Option<i32> {
-        if path == "/data" || path.starts_with("/data/") {
+        // `C:` is the data volume when there is one: its failure is `C:`'s
+        // failure, never a reason to answer from some other volume.
+        if path == "/data" || path.starts_with("/data/") || is_drive_c_path(path) {
             if let DataMountStatus::Unavailable(errno) = self.data_mount {
                 return Some(errno);
             }
@@ -317,6 +353,7 @@ impl MountTable {
     /// to the boot volume for this path.
     pub fn quarantine_data(&mut self, errno: i32) {
         self.entries.retain(|entry| entry.mount_point != "/data");
+        self.drive_c_alias = false;
         self.data_mount = DataMountStatus::Unavailable(errno);
     }
 
@@ -398,6 +435,11 @@ impl MountTable {
             .collect();
         self.entries.retain(|entry| entry.storage_epoch == 0);
         self.data_mount = DataMountStatus::NotConfigured;
+        self.drive_c_alias = false;
+        self.drive_failures.clear();
+        self.letters = LetterBook::new();
+        self.letters_storable = false;
+        self.letter_notice = None;
         removed
     }
 
@@ -434,6 +476,10 @@ impl MountTable {
     pub fn resolve<'a>(&'a self, abs_path: &'a str) -> Option<(&'a MountEntry, &'a str)> {
         if self.data_mount_error(abs_path).is_some() {
             return None;
+        }
+        if self.drive_c_alias && is_drive_c_path(abs_path) {
+            let entry = self.entries.iter().find(|entry| entry.mount_point == "/data")?;
+            return Some((entry, abs_path[DRIVE_C_MOUNT.len()..].trim_start_matches('/')));
         }
         let mut best: Option<(&MountEntry, &str)> = None;
         for entry in &self.entries {
@@ -480,8 +526,52 @@ impl MountTable {
                 }
             }
         }
+        if self.drive_c_alias && abs_dir == DRIVES_ROOT {
+            if let Some(data) = self.entries.iter().find(|entry| entry.mount_point == "/data") {
+                names.push((data.id, "c"));
+            }
+        }
         names.sort_unstable_by_key(|(id, _)| *id);
         names
+    }
+
+    /// Partitions that were present but did not mount, as `(letter, errno)`.
+    pub fn drive_failures(&self) -> &[(char, i32)] {
+        &self.drive_failures
+    }
+
+    /// Whether `C:` still has nothing behind it: no data volume mounted, none
+    /// that failed (that failure is `C:`'s answer), and no RAM drive yet.
+    pub fn drive_c_needs_ram(&self) -> bool {
+        !self.drive_c_alias
+            && self.data_mount == DataMountStatus::NotConfigured
+            && !self.entries.iter().any(|entry| entry.mount_point == DRIVE_C_MOUNT)
+    }
+
+    /// Mounts the RAM drive that stands in for `C:` when the boot disk has no
+    /// writable data volume. Idempotent.
+    pub fn mount_drive_c_ram(
+        &mut self,
+        clock: fn() -> FsTimestamp,
+        shared_frames: Option<SharedFramesFactory>,
+    ) {
+        if !self.drive_c_needs_ram() {
+            return;
+        }
+        let mut fs = TmpFs::new(TmpFsConfig {
+            quota_bytes: DRIVE_C_RAM_QUOTA_BYTES,
+            max_inodes: DRIVE_C_RAM_MAX_INODES,
+            // The drive root is where every Windows user creates `users\\`,
+            // `ProgramData\\` and the rest, so it is world-writable like `/tmp`.
+            root_mode: 0o1777,
+            root_uid: 0,
+            root_gid: 0,
+            clock,
+        });
+        if let Some(factory) = shared_frames {
+            fs = fs.with_shared_frames(factory);
+        }
+        self.mount(DRIVE_C_MOUNT, Arc::new(fs), None, 0);
     }
 
     #[cfg(test)]
@@ -504,6 +594,209 @@ impl MountTable {
             None,
             true,
         )
+    }
+
+    /// Mounts every volume of a disk behind the OS disk, each at the letter its
+    /// partition owns in the letter book (the whole disk when it has no
+    /// partition table). A volume that does not mount keeps its letter
+    /// unassigned and reported (`drive_failures`); an unreadable partition
+    /// table is the disk's error and assigns nothing.
+    pub fn mount_extra_disk<D: BlockDevice + Send + 'static>(
+        &mut self,
+        mut shared_dev: SharedBlockDevice<D>,
+        device_read_only: bool,
+        storage_epoch: u64,
+        clean_cache_retire: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+    ) -> Result<(), i32> {
+        let total_blocks = shared_dev.block_count();
+        let partitions = detect_partitions(&mut shared_dev).map_err(map_storage_error)?;
+        if partitions.is_empty() {
+            self.mount_lettered(
+                shared_dev,
+                PartitionInfo::unidentified(0, total_blocks),
+                device_read_only,
+                storage_epoch,
+                clean_cache_retire,
+                use_local_file_pages,
+            );
+            return Ok(());
+        }
+        for part in partitions {
+            if !self.mount_lettered(
+                shared_dev.clone(),
+                part,
+                device_read_only,
+                storage_epoch,
+                clean_cache_retire,
+                use_local_file_pages,
+            ) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// What `part` is known by across boots: its GPT GUID, else the serial of
+    /// the FAT volume it holds.
+    fn volume_key<D: BlockDevice>(
+        dev: &SharedBlockDevice<D>,
+        part: &PartitionInfo,
+    ) -> Option<VolumeKey> {
+        if let Some(guid) = part.guid.filter(|guid| *guid != [0; 16]) {
+            return Some(VolumeKey::Gpt(guid));
+        }
+        let mut slice = BlockSlice::new(dev.clone(), part.start_lba, part.block_count).ok()?;
+        let mut sector = vec![0_u8; slice.logical_block_size()];
+        slice.read_blocks(0, &mut sector).ok()?;
+        fat_volume_id_from_boot_sector(&sector).map(VolumeKey::Serial)
+    }
+
+    /// Mounts one FAT volume at the letter its partition owns. `false` once
+    /// every letter up to `Y:` is taken.
+    #[allow(clippy::too_many_arguments)]
+    fn mount_lettered<D: BlockDevice + Send + 'static>(
+        &mut self,
+        dev: SharedBlockDevice<D>,
+        part: PartitionInfo,
+        device_read_only: bool,
+        storage_epoch: u64,
+        clean_cache_retire: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+    ) -> bool {
+        let key = Self::volume_key(&dev, &part);
+        let Some(letter) = self.letters.letter_for(key) else {
+            return false;
+        };
+        let park = dev.park();
+        let mounted = BlockSlice::new(dev, part.start_lba, part.block_count)
+            .map_err(map_storage_error)
+            .and_then(|slice| {
+                FatVolume::new_with_park_and_mode(slice, park, device_read_only)
+                    .map_err(map_fat_err_to_errno)
+            });
+        match mounted {
+            Ok(volume) => {
+                volume.configure_clean_cache(clean_cache_retire, use_local_file_pages);
+                let volume = Arc::new(volume);
+                self.mount(&drive_mount_point(letter), volume.clone(), Some(volume), storage_epoch);
+            }
+            Err(errno) => self.drive_failures.push((letter, errno)),
+        }
+        true
+    }
+
+    /// Reads the letter book from `C:`. An absent book is an empty one; a book
+    /// that exists but cannot be read leaves persistence off for this boot so
+    /// the stored assignments are not overwritten. The error is the reason
+    /// (`errno`, or `0` for a book that parsed with dropped lines).
+    fn load_letter_book(&mut self) -> Option<(i32, usize)> {
+        self.letters = LetterBook::new();
+        self.letters_storable = false;
+        let Some(volume) = self.entries.iter().find(|e| e.mount_point == "/data").map(|e| e.volume.clone())
+        else {
+            return None;
+        };
+        let meta = match volume.metadata(LETTER_BOOK_PATH) {
+            Ok(meta) => meta,
+            Err(FsError::NotFound) | Err(FsError::NotADirectory) => {
+                self.letters_storable = true;
+                return None;
+            }
+            Err(err) => return Some((crate::map_fs_error(err), 0)),
+        };
+        let Ok(len) = usize::try_from(meta.len) else {
+            return Some((crate::EIO, 0));
+        };
+        if len > LETTER_BOOK_MAX_BYTES {
+            return Some((crate::EIO, 0));
+        }
+        let mut bytes = vec![0_u8; len];
+        let mut read = 0;
+        while read < len {
+            match volume.read_at(LETTER_BOOK_PATH, read as u64, &mut bytes[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(err) => return Some((crate::map_fs_error(err), 0)),
+            }
+        }
+        bytes.truncate(read);
+        let Ok(text) = core::str::from_utf8(&bytes) else {
+            // Our own writer never emits it: not a book, so not ours to replace
+            // silently. Persistence stays off.
+            return Some((crate::EIO, 0));
+        };
+        let (book, rejected) = LetterBook::parse(text);
+        self.letters = book;
+        self.letters_storable = true;
+        (rejected > 0).then_some((0, rejected))
+    }
+
+    /// Writes the letter book back to `C:` when it gained entries. `Ok(false)`:
+    /// nothing to store, or storing is off (no writable `C:`, or the stored
+    /// book was unreadable). The previous book stays until the new one is
+    /// complete.
+    pub fn persist_drive_letters(&mut self) -> Result<bool, i32> {
+        if !self.letters.is_dirty() || !self.letters_storable || self.data_mount != DataMountStatus::Mounted {
+            return Ok(false);
+        }
+        let Some(volume) = self.entries.iter().find(|e| e.mount_point == "/data").map(|e| e.volume.clone())
+        else {
+            return Ok(false);
+        };
+        if volume.capabilities().read_only {
+            return Ok(false);
+        }
+        let text = self.letters.render();
+        let store = || -> Result<(), FsError> {
+            match volume.mkdir(LETTER_BOOK_DIR) {
+                Ok(()) => {
+                    // Best effort: keep the state directory out of Explorer's way.
+                    let _ = volume.set_dos_attrs(LETTER_BOOK_DIR, dos_attrs::HIDDEN | dos_attrs::SYSTEM);
+                }
+                Err(FsError::AlreadyExists) => {}
+                Err(err) => return Err(err),
+            }
+            volume.open_prepare(
+                LETTER_BOOK_TEMP_PATH,
+                FsOpenOptions { create: true, truncate: true, write: true, ..Default::default() },
+            )?;
+            let mut written = 0;
+            while written < text.len() {
+                let (n, _) = volume.write_at(LETTER_BOOK_TEMP_PATH, written as u64, &text.as_bytes()[written..])?;
+                if n == 0 {
+                    return Err(FsError::NoSpace);
+                }
+                written += n;
+            }
+            volume.flush()?;
+            volume.rename(LETTER_BOOK_TEMP_PATH, LETTER_BOOK_PATH, true, false)?;
+            volume.flush()
+        };
+        match store() {
+            Ok(()) => {
+                self.letters.mark_stored();
+                Ok(true)
+            }
+            Err(err) => {
+                let _ = volume.unlink(LETTER_BOOK_TEMP_PATH);
+                Err(crate::map_fs_error(err))
+            }
+        }
+    }
+
+    /// The letters recorded for partitions found this boot, as `<letter> <key>`
+    /// lines joined by `; ` (boot log evidence of what is persisted).
+    pub fn drive_letter_report(&self) -> String {
+        self.letters.render().lines().skip(1).collect::<Vec<_>>().join("; ")
+    }
+
+    /// What was wrong with the stored letter book at the last boot-disk mount:
+    /// `(errno, dropped_lines)`. `errno != 0` means it could not be read and
+    /// will not be overwritten; `errno == 0` means it was read but had
+    /// `dropped_lines` unusable lines.
+    pub fn letter_book_notice(&self) -> Option<(i32, usize)> {
+        self.letter_notice
     }
 
     pub fn mount_fat_disk_with_clean_cache<D: BlockDevice + Send + 'static>(
@@ -548,6 +841,7 @@ impl MountTable {
             table.mount("/", vol0.clone(), Some(vol0), storage_epoch);
 
             let p1 = partitions[1];
+            let extra_dev = shared_dev.clone();
             let volume = BlockSlice::new(shared_dev, p1.start_lba, p1.block_count)
                 .map_err(map_storage_error)
                 .and_then(|slice| FatVolume::new_with_park_and_mode(slice, park, device_read_only)
@@ -564,6 +858,30 @@ impl MountTable {
                 }
                 Err(errno) => DataMountStatus::Unavailable(errno),
             };
+            // `D:` and later: the remaining partitions of this disk, at the
+            // letters their identities own. `C:` is the data volume above and
+            // never enters the letter book.
+            table.letter_notice = if data == DataMountStatus::Mounted {
+                table.load_letter_book()
+            } else {
+                None
+            };
+            for part in &partitions[2..] {
+                if !table.mount_lettered(
+                    extra_dev.clone(),
+                    *part,
+                    device_read_only,
+                    storage_epoch,
+                    clean_cache_retire,
+                    use_local_file_pages,
+                ) {
+                    break;
+                }
+            }
+        }
+        if data == DataMountStatus::Mounted {
+            table.drive_c_alias = true;
+            table.entries.retain(|entry| entry.mount_point != DRIVE_C_MOUNT);
         }
         table.data_mount = data;
         Ok(data)
@@ -666,33 +984,32 @@ mod tests {
     }
 
     fn build_mbr_two_partition_disk(p0_blocks: u64, p1_blocks: u64) -> MemBlockDevice {
-        let p0_start = 2048_u64;
-        let p1_start = p0_start + p0_blocks;
-        let total = p1_start + p1_blocks + 64;
-        let mut disk = MemBlockDevice::new_zeroed(512, total);
+        build_mbr_disk(&[p0_blocks, p1_blocks])
+    }
 
-        // Format partition 0 and partition 1 as FAT and copy them into the MBR disk.
-        let p0_img = format_fat_mem_disk(p0_blocks);
-        let p1_img = format_fat_mem_disk(p1_blocks);
-        {
-            let bytes = disk.as_bytes_mut();
-            let p0_off = (p0_start as usize) * 512;
-            bytes[p0_off..p0_off + p0_img.as_bytes().len()].copy_from_slice(p0_img.as_bytes());
-            let p1_off = (p1_start as usize) * 512;
-            bytes[p1_off..p1_off + p1_img.as_bytes().len()].copy_from_slice(p1_img.as_bytes());
-
-            // Write MBR partition table entries (type 0x0c = FAT32 LBA)
-            let write_mbr_entry = |buf: &mut [u8], idx: usize, start: u32, count: u32| {
-                let off = 446 + idx * 16;
-                buf[off + 4] = 0x0c;
-                buf[off + 8..off + 12].copy_from_slice(&start.to_le_bytes());
-                buf[off + 12..off + 16].copy_from_slice(&count.to_le_bytes());
-            };
-            write_mbr_entry(bytes, 0, p0_start as u32, p0_blocks as u32);
-            write_mbr_entry(bytes, 1, p1_start as u32, p1_blocks as u32);
-            bytes[510] = 0x55;
-            bytes[511] = 0xaa;
+    /// An MBR disk with one FAT volume per entry of `blocks` (at most four).
+    fn build_mbr_disk(blocks: &[u64]) -> MemBlockDevice {
+        assert!(blocks.len() <= 4);
+        let mut starts = Vec::new();
+        let mut next = 2048_u64;
+        for count in blocks {
+            starts.push(next);
+            next += count;
         }
+        let mut disk = MemBlockDevice::new_zeroed(512, next + 64);
+        let bytes = disk.as_bytes_mut();
+        for (idx, (start, count)) in starts.iter().zip(blocks).enumerate() {
+            let image = format_fat_mem_disk(*count);
+            let off = (*start as usize) * 512;
+            bytes[off..off + image.as_bytes().len()].copy_from_slice(image.as_bytes());
+            // MBR partition entry (type 0x0c = FAT32 LBA).
+            let entry = 446 + idx * 16;
+            bytes[entry + 4] = 0x0c;
+            bytes[entry + 8..entry + 12].copy_from_slice(&(*start as u32).to_le_bytes());
+            bytes[entry + 12..entry + 16].copy_from_slice(&(*count as u32).to_le_bytes());
+        }
+        bytes[510] = 0x55;
+        bytes[511] = 0xaa;
         disk
     }
 
@@ -704,6 +1021,7 @@ mod tests {
             logical_block_size: 512,
             physical_block_size: 512,
             flags: 0,
+            disk_count: 1,
             ..DvmBlockInfoWire::default()
         };
         assert_eq!(
@@ -730,6 +1048,21 @@ mod tests {
             ),
             Ok((512, 4096))
         );
+        for disk_count in [0, crate::MAX_DISKS + 1] {
+            let info_disks = DvmBlockInfoWire { disk_count, ..info_rw };
+            assert_eq!(
+                crate::admit_dvm_block_geometry_with_allowed_flags(
+                    info_disks,
+                    3,
+                    4096,
+                    64 * 1024,
+                    BLOCK_BROKER_INFO_FLAG_READ_ONLY
+                ),
+                Err(crate::EIO),
+                "a transport reports between 1 and {} disks",
+                crate::MAX_DISKS
+            );
+        }
         let info_bad = DvmBlockInfoWire { flags: 3, ..info_rw };
         assert!(crate::admit_dvm_block_geometry_with_allowed_flags(
             info_bad,
@@ -821,6 +1154,149 @@ mod tests {
         assert_eq!(table.data_status(), DataMountStatus::NotConfigured);
         assert_eq!(table.mount_infos().len(), memory_mounts, "tmpfs mounts survive a provider replacement");
         assert!(table.remove_volume_backed().is_empty(), "idempotent");
+    }
+
+    #[test]
+    fn c_drive_is_the_data_volume_itself_and_later_partitions_take_d_and_e() {
+        let disk = build_mbr_disk(&[4096, 4096, 4096, 4096]);
+        let mut table = tmpfs_table();
+        let status = table
+            .mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9)
+            .unwrap();
+        assert_eq!(status, DataMountStatus::Mounted);
+
+        // `C:` and `/data` are one mount: one id, one cache, one write path.
+        let (data, _) = table.resolve("/data/a").unwrap();
+        let data_id = data.id;
+        data.volume.mkdir("shared").unwrap();
+        let (c, rel) = table.resolve("/drives/c/shared/x").unwrap();
+        assert_eq!((c.id, rel), (data_id, "shared/x"));
+        assert_eq!(table.resolve("/drives/c").map(|(e, r)| (e.id, r)), Some((data_id, "")));
+        assert!(table.resolve("/drives/cd").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        assert!(!table.drive_c_needs_ram());
+
+        // The remaining partitions follow in disk order, each its own volume.
+        let (d, drel) = table.resolve("/drives/d/f").unwrap();
+        let (e, _) = table.resolve("/drives/e/f").unwrap();
+        assert_eq!((d.mount_point.as_str(), drel, e.mount_point.as_str()), ("/drives/d", "f", "/drives/e"));
+        assert_ne!(d.id, e.id);
+        assert!(table.drive_failures().is_empty());
+
+        // The directory listing of `/drives` names every assigned letter.
+        assert_eq!(table.submount_names_at("/drives"), ["c", "d", "e"]);
+    }
+
+    #[test]
+    fn disks_behind_the_boot_disk_continue_the_letters_in_disk_order() {
+        let mut table = tmpfs_table();
+        // Boot disk: boot, data, and one more partition -> C: (data) and D:.
+        let boot = build_mbr_disk(&[4096, 4096, 4096]);
+        table
+            .mount_fat_disk_into(SharedBlockDevice::new(boot, FnPark::SPIN), false, 9)
+            .unwrap();
+        // Second disk: two volumes -> E:, F:. Third disk: no partition table -> G:.
+        let second = build_mbr_disk(&[4096, 4096]);
+        table
+            .mount_extra_disk(SharedBlockDevice::new(second, FnPark::SPIN), false, 9, None, true)
+            .unwrap();
+        let third = format_fat_mem_disk(4096);
+        table
+            .mount_extra_disk(SharedBlockDevice::new(third, FnPark::SPIN), false, 9, None, true)
+            .unwrap();
+
+        let mount_ids: Vec<u64> = ["d", "e", "f", "g"]
+            .iter()
+            .map(|letter| {
+                let path = format!("/drives/{letter}/x");
+                let (entry, rel) = table.resolve(&path).unwrap();
+                assert_eq!(entry.mount_point, format!("/drives/{letter}"));
+                assert_eq!(rel, "x");
+                entry.id
+            })
+            .collect();
+        let mut unique = mount_ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "every letter is its own volume");
+        assert!(table.resolve("/drives/h/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        assert_eq!(table.submount_names_at("/drives"), ["c", "d", "e", "f", "g"]);
+        assert!(table.drive_failures().is_empty());
+
+        // Writes land on the disk behind the letter.
+        let (e, _) = table.resolve("/drives/e/f").unwrap();
+        e.volume.mkdir("only-on-e").unwrap();
+        let (f, _) = table.resolve("/drives/f/f").unwrap();
+        assert!(f.volume.metadata("only-on-e").is_err());
+        assert!(e.volume.metadata("only-on-e").is_ok());
+    }
+
+    #[test]
+    fn extra_disk_letters_stop_at_y_and_a_dropped_volume_set_restarts_at_d() {
+        let mut table = tmpfs_table();
+        for _ in 0..22 {
+            let disk = format_fat_mem_disk(4096);
+            table
+                .mount_extra_disk(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9, None, true)
+                .unwrap();
+        }
+        assert!(table.resolve("/drives/d/x").is_some());
+        assert!(table.resolve("/drives/y/x").is_some_and(|(e, _)| e.mount_point == "/drives/y"));
+        // The 23rd volume finds no letter left and is not mounted anywhere.
+        let extra = format_fat_mem_disk(4096);
+        table
+            .mount_extra_disk(SharedBlockDevice::new(extra, FnPark::SPIN), false, 9, None, true)
+            .unwrap();
+        assert!(table.resolve("/drives/z/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        table.remove_volume_backed();
+        let again = format_fat_mem_disk(4096);
+        table
+            .mount_extra_disk(SharedBlockDevice::new(again, FnPark::SPIN), false, 9, None, true)
+            .unwrap();
+        assert!(table.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"));
+    }
+
+    #[test]
+    fn without_a_data_volume_c_is_a_ram_drive_with_room_for_a_windows_install() {
+        let mut table = tmpfs_table();
+        let disk = build_mbr_disk(&[4096]);
+        let status = table
+            .mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), true, 9)
+            .unwrap();
+        assert_eq!(status, DataMountStatus::NotConfigured);
+        assert!(table.drive_c_needs_ram());
+        table.mount_drive_c_ram(zero_clock, None);
+        assert!(!table.drive_c_needs_ram());
+        let (c, rel) = table.resolve("/drives/c/users").unwrap();
+        assert_eq!((c.mount_point.as_str(), rel), ("/drives/c", "users"));
+        let free = c.volume.statfs().unwrap().free_blocks * 4096;
+        assert!(free > 200 * 1024 * 1024, "KakaoTalk refuses to start below 200 MB free");
+        assert_eq!(c.volume.metadata("").unwrap().mode, 0o1777, "any session user creates the tree");
+        // Idempotent: a second call keeps the same mount.
+        let id = c.id;
+        table.mount_drive_c_ram(zero_clock, None);
+        assert_eq!(table.resolve("/drives/c").map(|(e, _)| e.id), Some(id));
+    }
+
+    #[test]
+    fn a_failed_data_volume_is_c_failing_never_a_ram_drive() {
+        let mut table = tmpfs_table();
+        table.quarantine_data(5);
+        assert!(!table.drive_c_needs_ram());
+        assert_eq!(table.data_mount_error("/drives/c/x"), Some(5));
+        assert!(table.resolve("/drives/c/x").is_none());
+        // Other letters are unaffected by the data volume's verdict.
+        assert_eq!(table.data_mount_error("/drives/d/x"), None);
+    }
+
+    #[test]
+    fn dropping_volume_mounts_forgets_the_c_alias_and_failures() {
+        let disk = build_mbr_disk(&[4096, 4096]);
+        let mut table = tmpfs_table();
+        table.mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9).unwrap();
+        assert!(table.resolve("/drives/c").is_some());
+        table.remove_volume_backed();
+        assert!(table.resolve("/drives/c").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        assert!(table.drive_c_needs_ram());
     }
 
     #[test]
@@ -967,7 +1443,7 @@ mod tests {
         let table = tmpfs_table();
         assert!(!table.has_root());
         let points: Vec<&str> = table.mount_infos().iter().map(|i| i.mount_point).collect();
-        assert_eq!(points, ["/dev/shm", "/run", "/tmp"]);
+        assert_eq!(points, ["/dev/shm", "/drives", "/run", "/tmp"]);
         assert!(table.mount_infos().iter().all(|i| i.fs_type == "tmpfs" && !i.read_only));
         // Idempotent: a second call mounts nothing new and keeps contents.
         let (entry, _) = table.resolve("/tmp/x").unwrap();
@@ -998,11 +1474,11 @@ mod tests {
         );
         let user = entry.volume.metadata("user").unwrap();
         assert_eq!((user.mode, user.uid), (0o755, 0));
-        // /dev/shm is a submount of /dev; /tmp and /run are listed at the root.
+        // /dev/shm is a submount of /dev; /drives, /tmp and /run are listed at the root.
         assert_eq!(table.submount_names_at("/dev"), ["shm"]);
         let mut root = table.submount_names_at("/");
         root.sort();
-        assert_eq!(root, ["run", "tmp"]);
+        assert_eq!(root, ["drives", "run", "tmp"]);
     }
 
     #[test]
@@ -1039,7 +1515,7 @@ mod tests {
 
     #[test]
     fn volatile_mount_path_requires_component_boundary() {
-        for path in ["/tmp", "/tmp/a", "/run/user/1000", "/dev/shm/a"] {
+        for path in ["/tmp", "/tmp/a", "/run/user/1000", "/dev/shm/a", "/drives/c/x"] {
             assert!(is_volatile_mount_path(path));
         }
         for path in ["/", "/tmpfile", "/runtime", "/dev/shmem"] {
@@ -1058,9 +1534,279 @@ mod tests {
         let infos = table.mount_infos();
         assert_eq!(infos[0].mount_point, "/");
         assert_eq!((infos[0].fs_type, infos[0].read_only), ("vfat", true));
-        assert_eq!(infos.len(), 4);
+        let memory_mounts = TMPFS_MOUNTS.len();
+        assert_eq!(infos.len(), memory_mounts + 1);
         // Mount ids stay stable: tmpfs first, the disk after.
-        assert_eq!(table.resolve("/").unwrap().0.id, 4);
-        assert!(table.resolve("/tmp/x").unwrap().0.id < 4);
+        assert_eq!(table.resolve("/").unwrap().0.id, memory_mounts as u64 + 1);
+        assert!(table.resolve("/tmp/x").unwrap().0.id <= memory_mounts as u64);
+    }
+}
+
+/// Drive letters keyed by partition identity, persisted on `C:`.
+#[cfg(test)]
+mod letter_book_tests {
+    use super::*;
+    use storage_core::fs::FsTimestamp;
+    use storage_core::MemBlockDevice;
+    use storage_fat::FatDisk;
+
+    type Shared = SharedBlockDevice<MemBlockDevice>;
+
+    fn zero_clock() -> FsTimestamp {
+        FsTimestamp::default()
+    }
+
+    fn format_fat_mem_disk(block_count: u64) -> MemBlockDevice {
+        let dev = MemBlockDevice::new_zeroed(512, block_count);
+        let mut disk = FatDisk::new(dev).expect("fat disk");
+        fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).expect("format fat");
+        disk.into_inner()
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        !crc
+    }
+
+    /// A GPT disk with one FAT volume per `(blocks, guid_seed)` entry; the
+    /// partition GUID is `guid_seed` repeated.
+    fn gpt_disk(parts: &[(u64, u8)]) -> MemBlockDevice {
+        const FIRST: u64 = 2048;
+        let mut starts = Vec::new();
+        let mut next = FIRST;
+        for (count, _) in parts {
+            starts.push(next);
+            next += count;
+        }
+        let last = next - 1;
+        let total = last + 1 + 32 + 1;
+        let mut disk = MemBlockDevice::new_zeroed(512, total);
+        let bytes = disk.as_bytes_mut();
+        let mut entries = vec![0_u8; 128 * 128];
+        for (idx, ((count, seed), start)) in parts.iter().zip(&starts).enumerate() {
+            let image = format_fat_mem_disk(*count);
+            let off = (*start as usize) * 512;
+            bytes[off..off + image.as_bytes().len()].copy_from_slice(image.as_bytes());
+            let entry = &mut entries[idx * 128..(idx + 1) * 128];
+            entry[..16].fill(0xEB); // basic data type GUID, any non-zero value
+            entry[16..32].fill(*seed);
+            entry[32..40].copy_from_slice(&start.to_le_bytes());
+            entry[40..48].copy_from_slice(&(start + count - 1).to_le_bytes());
+        }
+        bytes[450] = 0xee;
+        bytes[510] = 0x55;
+        bytes[511] = 0xaa;
+        let entries_crc = crc32(&entries);
+        for (header_lba, alternate, array_lba) in [(1_u64, total - 1, 2_u64), (total - 1, 1, total - 33)] {
+            let mut header = [0_u8; 512];
+            header[..8].copy_from_slice(b"EFI PART");
+            header[8..12].copy_from_slice(&0x0001_0000_u32.to_le_bytes());
+            header[12..16].copy_from_slice(&92_u32.to_le_bytes());
+            header[24..32].copy_from_slice(&header_lba.to_le_bytes());
+            header[32..40].copy_from_slice(&alternate.to_le_bytes());
+            header[40..48].copy_from_slice(&34_u64.to_le_bytes());
+            header[48..56].copy_from_slice(&last.to_le_bytes());
+            header[72..80].copy_from_slice(&array_lba.to_le_bytes());
+            header[80..84].copy_from_slice(&128_u32.to_le_bytes());
+            header[84..88].copy_from_slice(&128_u32.to_le_bytes());
+            header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+            let crc = crc32(&header[..92]);
+            header[16..20].copy_from_slice(&crc.to_le_bytes());
+            let at = header_lba as usize * 512;
+            bytes[at..at + 512].copy_from_slice(&header);
+            let at = array_lba as usize * 512;
+            bytes[at..at + entries.len()].copy_from_slice(&entries);
+        }
+        disk
+    }
+
+    /// OS disk: system, `C:`, and one more partition owning a letter.
+    fn os_disk() -> Shared {
+        SharedBlockDevice::new(gpt_disk(&[(4096, 0x01), (4096, 0x02), (4096, 0x03)]), FnPark::SPIN)
+    }
+
+    fn extra(seed: u8) -> Shared {
+        SharedBlockDevice::new(gpt_disk(&[(4096, seed)]), FnPark::SPIN)
+    }
+
+    /// One boot: the OS disk, then the extra disks in the given order.
+    fn boot(os: &Shared, extras: &[&Shared], read_only: bool) -> MountTable {
+        let mut table = MountTable::new();
+        table.mount_tmpfs_defaults(zero_clock, None).unwrap();
+        table.mount_fat_disk_into(os.clone(), read_only, 9).unwrap();
+        for disk in extras {
+            table.mount_extra_disk((*disk).clone(), read_only, 9, None, true).unwrap();
+        }
+        table
+    }
+
+    fn marker(table: &MountTable, letter: char, name: &str) -> bool {
+        let path = format!("/drives/{letter}/{name}");
+        table.resolve(&path).is_some_and(|(entry, rel)| {
+            entry.mount_point == format!("/drives/{letter}") && entry.volume.metadata(&rel).is_ok()
+        })
+    }
+
+    fn put_book(table: &MountTable, bytes: &[u8]) {
+        let (data, _) = table.resolve("/data/x").unwrap();
+        let _ = data.volume.mkdir(".rustos");
+        data.volume
+            .open_prepare(
+                LETTER_BOOK_PATH,
+                FsOpenOptions { create: true, truncate: true, write: true, ..Default::default() },
+            )
+            .unwrap();
+        data.volume.write_at(LETTER_BOOK_PATH, 0, bytes).unwrap();
+        data.volume.flush().unwrap();
+    }
+
+    fn book_bytes(table: &MountTable) -> Option<Vec<u8>> {
+        let (data, _) = table.resolve("/data/x").unwrap();
+        let len = data.volume.metadata(LETTER_BOOK_PATH).ok()?.len as usize;
+        let mut out = vec![0_u8; len];
+        let n = data.volume.read_at(LETTER_BOOK_PATH, 0, &mut out).ok()?;
+        out.truncate(n);
+        Some(out)
+    }
+
+    #[test]
+    fn a_letter_follows_its_partition_across_boots_and_disk_order() {
+        let (os, a, b) = (os_disk(), extra(0xA0), extra(0xB0));
+        let mut first = boot(&os, &[&a, &b], false);
+        // OS disk's third partition, then disk a, then disk b.
+        assert!(first.drive_failures().is_empty());
+        assert_eq!(first.persist_drive_letters(), Ok(true));
+        first.resolve("/drives/e/x").unwrap().0.volume.mkdir("on-a").unwrap();
+        first.resolve("/drives/f/x").unwrap().0.volume.mkdir("on-b").unwrap();
+        first.resolve("/drives/d/x").unwrap().0.volume.mkdir("on-os3").unwrap();
+        for letter in ["d", "e", "f"] {
+            first.resolve(&format!("/drives/{letter}/x")).unwrap().0.volume.flush().unwrap();
+        }
+        drop(first);
+
+        // The disks swap places and a new disk is attached before both.
+        let c = extra(0xC0);
+        let mut second = boot(&os, &[&c, &b, &a], false);
+        assert!(marker(&second, 'd', "on-os3"));
+        assert!(marker(&second, 'e', "on-a"), "a stays E: wherever it is attached");
+        assert!(marker(&second, 'f', "on-b"));
+        assert_eq!(second.resolve("/drives/g/x").unwrap().0.mount_point, "/drives/g", "newcomer takes the next letter");
+        assert_eq!(second.persist_drive_letters(), Ok(true));
+        let stored = String::from_utf8(book_bytes(&second).unwrap()).unwrap();
+        assert!(stored.contains("d gpt:03030303"), "{stored}");
+        assert!(stored.contains("g gpt:c0c0c0c0"), "{stored}");
+        drop(second);
+
+        // A disk that is absent keeps its letter reserved for a later return.
+        let third = boot(&os, &[&b], false);
+        assert!(marker(&third, 'f', "on-b"));
+        assert!(third.resolve("/drives/e/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        let d = extra(0xD0);
+        let fourth = boot(&os, &[&d, &a], false);
+        assert!(marker(&fourth, 'e', "on-a"));
+        assert_eq!(fourth.resolve("/drives/h/x").unwrap().0.mount_point, "/drives/h");
+    }
+
+    #[test]
+    fn a_partition_that_fails_to_mount_keeps_its_letter_and_shifts_nothing() {
+        let os = os_disk();
+        let bad = SharedBlockDevice::new(gpt_disk(&[(4096, 0x40), (4096, 0x41)]), FnPark::SPIN);
+        // Break the first volume's boot sector.
+        {
+            let mut dev = bad.clone();
+            dev.write_blocks(2048, &[0_u8; 512]).unwrap();
+        }
+        let mut first = boot(&os, &[&bad], false);
+        // D: is the OS disk's third partition; the broken volume is E:.
+        assert_eq!(first.drive_failures().len(), 1);
+        assert_eq!(first.drive_failures()[0].0, 'e');
+        assert!(first.resolve("/drives/e/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        first.resolve("/drives/f/x").unwrap().0.volume.mkdir("second").unwrap();
+        first.resolve("/drives/f/x").unwrap().0.volume.flush().unwrap();
+        assert_eq!(first.persist_drive_letters(), Ok(true));
+        drop(first);
+
+        // Again, with another disk in front: nothing shifts, the newcomer is G:.
+        let fresh = extra(0x50);
+        let second = boot(&os, &[&fresh, &bad], false);
+        assert_eq!(second.drive_failures().iter().map(|f| f.0).collect::<Vec<_>>(), ['e']);
+        assert!(marker(&second, 'f', "second"));
+        assert_eq!(second.resolve("/drives/g/x").unwrap().0.mount_point, "/drives/g");
+    }
+
+    #[test]
+    fn a_missing_book_is_created_and_a_complete_one_is_not_rewritten() {
+        let os = os_disk();
+        let mut first = boot(&os, &[], false);
+        assert!(book_bytes(&first).is_none());
+        assert_eq!(first.persist_drive_letters(), Ok(true));
+        assert_eq!(first.persist_drive_letters(), Ok(false), "nothing new to store");
+        let stored = book_bytes(&first).unwrap();
+        assert!(String::from_utf8(stored.clone()).unwrap().starts_with("# rustos drive letters v1\nd gpt:"));
+        let (data, _) = first.resolve("/data/x").unwrap();
+        assert!(data.volume.metadata(LETTER_BOOK_TEMP_PATH).is_err(), "the temp file is renamed away");
+        drop(first);
+        let mut second = boot(&os, &[], false);
+        assert_eq!(second.letter_book_notice(), None);
+        assert_eq!(second.persist_drive_letters(), Ok(false));
+        assert_eq!(book_bytes(&second).unwrap(), stored);
+    }
+
+    #[test]
+    fn an_unreadable_book_is_never_overwritten_and_letters_still_work() {
+        let os = os_disk();
+        let first = boot(&os, &[], false);
+        put_book(&first, b"\xff\xfe not a book \x00");
+        drop(first);
+        let mut second = boot(&os, &[&extra(0x70)], false);
+        assert_eq!(second.letter_book_notice(), Some((crate::EIO, 0)));
+        assert!(second.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"));
+        assert!(second.resolve("/drives/e/x").is_some_and(|(e, _)| e.mount_point == "/drives/e"));
+        assert_eq!(second.persist_drive_letters(), Ok(false));
+        assert_eq!(book_bytes(&second).unwrap(), b"\xff\xfe not a book \x00");
+    }
+
+    #[test]
+    fn unusable_lines_are_dropped_but_good_entries_keep_their_letters() {
+        let os = os_disk();
+        let first = boot(&os, &[], false);
+        // The OS disk's third partition (GUID 03..) was recorded as H:.
+        put_book(&first, b"# rustos drive letters v1\nh gpt:03030303030303030303030303030303\nnonsense\n");
+        drop(first);
+        let mut second = boot(&os, &[&extra(0x71)], false);
+        assert_eq!(second.letter_book_notice(), Some((0, 1)));
+        assert!(second.resolve("/drives/h/x").is_some_and(|(e, _)| e.mount_point == "/drives/h"));
+        assert!(second.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"), "newcomer takes the lowest free");
+        assert_eq!(second.persist_drive_letters(), Ok(true));
+        let stored = String::from_utf8(book_bytes(&second).unwrap()).unwrap();
+        assert!(stored.contains("h gpt:03030303") && stored.contains("d gpt:71717171"), "{stored}");
+        assert!(!stored.contains("nonsense"));
+    }
+
+    #[test]
+    fn a_read_only_c_drive_assigns_letters_without_storing_them() {
+        let os = os_disk();
+        let mut table = boot(&os, &[&extra(0x72)], true);
+        assert!(table.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"));
+        assert!(table.resolve("/drives/e/x").is_some_and(|(e, _)| e.mount_point == "/drives/e"));
+        assert_eq!(table.persist_drive_letters(), Ok(false));
+        let (data, _) = table.resolve("/data/x").unwrap();
+        assert!(data.volume.metadata(".rustos").is_err());
+    }
+
+    #[test]
+    fn dropping_volume_mounts_forgets_the_book_state() {
+        let os = os_disk();
+        let mut table = boot(&os, &[], false);
+        assert_eq!(table.persist_drive_letters(), Ok(true));
+        table.remove_volume_backed();
+        assert_eq!(table.persist_drive_letters(), Ok(false));
+        assert_eq!(table.letter_book_notice(), None);
     }
 }

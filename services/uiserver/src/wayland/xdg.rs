@@ -124,7 +124,7 @@ impl Dispatch<xdg_surface::XdgSurface, SurfaceData> for WaylandState {
                 state.get_popup(resource, data, id, parent, &positioner, data_init);
             }
             xdg_surface::Request::AckConfigure { serial } => {
-                let ack_result: Result<(), String> = {
+                let ack_result: Result<Option<u32>, String> = {
                     if let Ok(mut surface) = data.shared.lock() {
                         match surface
                             .outstanding_configures
@@ -132,6 +132,8 @@ impl Dispatch<xdg_surface::XdgSurface, SurfaceData> for WaylandState {
                             .position(|sent| *sent == serial)
                         {
                             Some(index) if serial != 0 => {
+                                let first = (surface.acknowledged_serial == 0 && surface.toplevel.is_some())
+                                    .then_some(surface.surface_id);
                                 surface.acknowledged_serial = serial;
                                 if let Some(pending) = surface.pending_configure_geometry_serial {
                                     if surface.outstanding_configures[..=index].contains(&pending) {
@@ -149,7 +151,7 @@ impl Dispatch<xdg_surface::XdgSurface, SurfaceData> for WaylandState {
                                 }
                                 // Older configures are superseded by this ack.
                                 surface.outstanding_configures.drain(..=index);
-                                Ok(())
+                                Ok(first)
                             }
                             _ => Err("xdg_surface.ack_configure: unknown configure serial".into()),
                         }
@@ -157,8 +159,10 @@ impl Dispatch<xdg_surface::XdgSurface, SurfaceData> for WaylandState {
                         Err("xdg_surface.ack_configure: surface unavailable".into())
                     }
                 };
-                if let Err(message) = ack_result {
-                    resource.post_error(xdg_surface::Error::InvalidSerial, message);
+                match ack_result {
+                    Ok(Some(surface_id)) => super::note_first_configure(surface_id, serial, true),
+                    Ok(None) => {}
+                    Err(message) => resource.post_error(xdg_surface::Error::InvalidSerial, message),
                 }
             }
             xdg_surface::Request::Destroy => {

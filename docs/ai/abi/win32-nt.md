@@ -40,6 +40,12 @@ GDI has no per-glyph fallback otherwise. Add a value to the table, never to
   the `WIN32_SYNC_WAITERS` lock, then registers the waiter in the same critical
   section. `WaiterTable` keeps an occupancy bitmap; the table is bounded
   (256 waiters, 64 handles plus one slot for the APC target).
+- IO completion ports (`sync/iocp.rs`): the packet queue belongs to the exact
+  shared port object, not a global ID registry. Duplicate handles share it;
+  the last reference frees pending packets without a registry sweep. Post,
+  pop, and depth hold only that port's queue lock. It is released before the
+  compat wait-table lock or any user copy. A failed dequeue copyout restores
+  the packet prefix before waking a replacement waiter.
 - User APCs (`sync/apc.rs`): one lock-free pool of 256 slots. `NtQueueApcThread`,
   `NtQueueApcThreadEx` and `Ex2` queue for a thread of the caller's own process
   and wake it if it sits in an alertable wait. A slot of an exited thread is

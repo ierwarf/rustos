@@ -350,6 +350,11 @@ pub mod layout {
         ("Path", "C:\\windows\\system32;C:\\windows"),
     ];
 
+    /// Host directory that carries the drive letters: `X:\\path` is
+    /// `/drives/x/path`. `vfsd` decides which volume each letter names; Ring0
+    /// only rewrites the syntax.
+    pub const DRIVES_ROOT: &str = "/drives";
+
     /// Directories that exist under the host root of `C:` before the first
     /// process runs (lower-case: DOS paths are folded when mapped to the host).
     /// Parents come before children.
@@ -393,7 +398,7 @@ mod tests {
             zone: "Korea Standard Time",
             user: "rustos",
             computer: "RUSTOS",
-            drive_c: "/tmp/win-c",
+            drive_c: "/drives/c",
         }
     }
 
@@ -412,7 +417,7 @@ mod tests {
         let platform = korea();
         assert_eq!(WindowsPlatform::decode(&platform.encode()), Ok(platform));
         assert_eq!(platform.zone(), "Korea Standard Time");
-        assert_eq!((platform.user(), platform.computer(), platform.drive_c()), ("rustos", "RUSTOS", "/tmp/win-c"));
+        assert_eq!((platform.user(), platform.computer(), platform.drive_c()), ("rustos", "RUSTOS", "/drives/c"));
     }
 
     #[test]
@@ -432,11 +437,11 @@ mod tests {
         bad(|s| s.user = "a-user-name-over-twenty");
         bad(|s| s.computer = "SIXTEEN-CHARS-XX");
         bad(|s| s.computer = "bad_name");
-        bad(|s| s.drive_c = "tmp/win-c");
+        bad(|s| s.drive_c = "drives/c");
         bad(|s| s.drive_c = "/");
         bad(|s| s.drive_c = "/tmp/../x");
         bad(|s| s.drive_c = "/tmp//x");
-        bad(|s| s.drive_c = "/tmp/win-c/");
+        bad(|s| s.drive_c = "/drives/c/");
         bad(|s| s.drive_c = "/tmp/a b");
         let mut bytes = korea().encode();
         bytes[WINDOWS_PLATFORM_BYTES - 1] = 1;
@@ -455,7 +460,7 @@ mod tests {
     fn placeholders_expand_and_unknown_ones_stay_visible() {
         assert_eq!(expanded("C:\\users\\{user}\\x"), "C:\\users\\rustos\\x");
         assert_eq!(expanded("{computer}/{hostname}/{user_lower}"), "RUSTOS/rustos/rustos");
-        assert_eq!(expanded("{drive_c}/users"), "/tmp/win-c/users");
+        assert_eq!(expanded("{drive_c}/users"), "/drives/c/users");
         assert_eq!(expanded("{nope} {user"), "{nope} {user");
     }
 

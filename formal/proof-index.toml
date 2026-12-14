@@ -9,6 +9,20 @@ max_verus_files = 10
 max_dependency_depth = 8
 
 [[proof]]
+id = "abi-revision-note-walk"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/abi_revision.rs"
+symbol = "parse_native_abi_note_aligned"
+formal_model = "validator:image-admission"
+scope = "untrusted PT_NOTE walk over every 24-byte segment and both alignments (no panic or overflow for any framing; a Valid stamp names a real exact RustOS note), plus the runtime note round-trip for every revision, a 48-byte duplicate stamp and every truncated stamp being Malformed; longer segments and foreign-note interleavings are not modelled"
+harnesses = [
+  "untrusted_note_segment_is_walked_totally_and_valid_names_a_real_stamp",
+  "runtime_stamp_round_trips_and_duplicates_and_truncations_are_malformed",
+]
+depends_on = []
+
+[[proof]]
 id = "driver-domain-input-frame"
 kind = "kani"
 package = "driver-domain-protocol"
@@ -88,6 +102,33 @@ harnesses = [
 depends_on = []
 
 [[proof]]
+id = "job-policy-ceiling-bitmap"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/syscall/job_policy.rs"
+symbol = "RustosJobPolicy::intersection"
+formal_model = "job-policy-lifecycle/JobPolicyLifecycle"
+scope = "exhaustive 256-bit qualitative job ceiling bitmap: u16 operation index selects exactly one bit and out-of-range never permits, the effective ceiling is the bitwise meet so a descendant cannot restore an ancestor denial, subset/empty agree with allows; ancestry walk and subject grants are separate"
+harnesses = [
+  "operation_index_selects_exactly_its_bit_and_out_of_range_never_permits",
+  "ceiling_algebra_is_the_bitwise_meet_for_every_operation",
+]
+depends_on = []
+
+[[proof]]
+id = "job-policy-request-envelope"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/syscall/job_policy.rs"
+symbol = "request_shape_valid"
+formal_model = "job-policy-lifecycle/JobPolicyLifecycle"
+scope = "exhaustive closed request envelope ring0 admits before any job authority lookup: version, flags, job, effective, and the per-operation subject_pid/own shape; handle rights and the job table are separate"
+harnesses = [
+  "request_envelope_admits_exactly_the_three_closed_shapes",
+]
+depends_on = []
+
+[[proof]]
 id = "netd-prepared-socket-publication-wire"
 kind = "kani"
 package = "rustos-user-abi"
@@ -98,6 +139,21 @@ scope = "exhaustive intrinsic version, reserved, nonzero authority, AF_INET stre
 harnesses = [
   "accepted_socket_publication_has_every_exact_intrinsic_property",
   "malformed_socket_publication_intrinsic_field_is_rejected",
+]
+depends_on = []
+
+[[proof]]
+id = "pager-region-edit"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/pager/region_edit.rs"
+symbol = "apply_region_edit"
+formal_model = "pager-region-agreement/PagerRegionAgreement"
+scope = "fully symbolic 64-bit region and page-aligned edit: unmap keeps exactly the uncovered bytes at their own backing offsets, protect tiles the region exactly with only the covered span re-protected and never widens a delegated object, malformed or denied edits yield no fragment or table growth, growth is bounded by the published constants; the live table, object custody and MM policy are separate"
+harnesses = [
+  "unmap_keeps_exactly_the_uncovered_bytes_at_their_own_offsets",
+  "protect_partitions_the_region_and_never_widens_a_delegated_object",
+  "rejected_edits_and_regions_never_yield_fragments_or_growth",
 ]
 depends_on = []
 
@@ -256,6 +312,17 @@ harnesses = ["valid_block_io_never_exceeds_device"]
 depends_on = []
 
 [[proof]]
+id = "storage-write-group-shape"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/syscall/storage_write_batch.rs"
+symbol = "parse"
+formal_model = "dvm-volume-io/DvmVolumeIo"
+scope = "write-group parse refuses every run count outside 2..=MAX_RUNS and every block size that is not a power of two in 512..=4096 before reading any run header, over an 8-byte symbolic payload; accepted-group ordering is covered by unit tests only (the symbolic walk exceeds the runner's 180 s timeout)"
+harnesses = ["malformed_group_shape_is_refused_before_any_run_is_read"]
+depends_on = []
+
+[[proof]]
 id = "task-retirement-cleanup-ack"
 kind = "kani"
 package = "rustos-scheduler-frame-gate"
@@ -278,6 +345,34 @@ scope = "unbounded target-index partition for exact-generation acknowledgement a
 lemmas = [
   "complete_requires_an_exact_acknowledgement_for_each_target",
   "mismatched_acknowledgement_shape_cannot_admit_reclaim",
+]
+depends_on = []
+
+[[proof]]
+id = "vfs-exact-reply-frame"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/syscall.rs"
+symbol = "vfs_exact_control_reply_len"
+formal_model = "vfs-delegated-description/VfsDelegatedDescription"
+scope = "exhaustive per-operation exact control-reply length partition that always fits the response payload buffer, and a bounded 44-byte small-read reply that is borrowed only from an exact version/op/reserved/length/value frame; the vfsd handler and descriptor authority are separate"
+harnesses = [
+  "exact_control_reply_length_is_per_operation_and_fits_the_response_buffer",
+  "small_read_reply_is_borrowed_only_from_an_exact_frame",
+]
+depends_on = []
+
+[[proof]]
+id = "vfs-two-path-payload"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/syscall.rs"
+symbol = "decode_two_path_payload"
+formal_model = "vfs-delegated-description/VfsDelegatedDescription"
+scope = "two-path request payload over every length up to 520 bytes (bounded 512-byte capacity and 512-byte path limits) plus a 3-byte-path encode/decode round trip that never writes past the reported length; descriptor and path resolution are separate"
+harnesses = [
+  "two_path_payload_decodes_only_an_exact_bounded_tiling",
+  "two_path_payload_round_trips_and_never_writes_past_the_reported_length",
 ]
 depends_on = []
 
@@ -306,5 +401,18 @@ scope = "bounded public ABI shape before provider/object authority lookup"
 harnesses = [
   "accepted_waitset_signal_has_exact_bounded_shape",
   "malformed_waitset_signal_is_never_accepted",
+]
+depends_on = []
+
+[[proof]]
+id = "windows-basic-information"
+kind = "kani"
+package = "rustos-user-abi"
+source = "libs/rustos-user-abi/src/windows.rs"
+symbol = "WindowsSystemBasicInformation::from_online_count"
+formal_model = "cpu-affinity-observation/CpuAffinityObservation"
+scope = "exhaustive u8 online count: the reported CCHAR processor count is never negative and equals the population of the 64-bit affinity mask; the count/mask stamp admission is a separate policy"
+harnesses = [
+  "basic_information_count_and_mask_agree_for_every_online_count",
 ]
 depends_on = []

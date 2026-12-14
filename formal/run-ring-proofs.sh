@@ -19,7 +19,17 @@ crate=formal/ring-proof-kernel
 # is one thread and the longest serial part of this lane, so it runs beside the
 # Kani pool below (separate target directories, separate processes) and is
 # judged when the pool is done.
-cargo test -q --manifest-path "$crate/Cargo.toml" -- --test-threads=1 >"$artifact_dir/loom-shuttle.log" 2>&1 &
+(
+    cargo test -q --manifest-path "$crate/Cargo.toml" --lib -- --list \
+        >"$artifact_dir/compiled-tests.txt"
+    python3 formal/check-ring-proofs.py --compiled "$artifact_dir/compiled-tests.txt"
+    cargo test -q --manifest-path "$crate/Cargo.toml" --lib -- --test-threads=1
+    # The list includes ignored tests; the execution must not skip any.
+    if ! tail -n 3 "$artifact_dir/loom-shuttle.log" | rg -q '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'; then
+        echo 'ring-proofs: runtime suite did not execute every compiled test' >&2
+        exit 1
+    fi
+) >"$artifact_dir/loom-shuttle.log" 2>&1 &
 loom_shuttle_pid=$!
 loom_shuttle_status=0
 finish_loom_shuttle() {

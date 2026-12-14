@@ -1003,7 +1003,7 @@ fn shared_alias_run_mid_batch_failure_rolls_back_all_prior_frames_and_charge() {
     charge::set_limit(26, 1);
     assert_eq!(
         ledger.prepare_shared_alias_run(parent, child, &bad_requests[..2], &mut tickets[..2]),
-        Err(SharedAliasRunError::OutOfFrames)
+        Err(SharedAliasRunError::RootQuota)
     );
     assert_eq!(charge::usage(26), 0);
     assert_eq!(ledger.record(f0).unwrap().role.load(DESCRIPTOR_ACQUIRE), ROLE_EXCLUSIVE_DATA_LIVE);
@@ -1032,18 +1032,25 @@ fn shared_alias_run_mid_batch_failure_rolls_back_all_prior_frames_and_charge() {
     }
     assert_eq!(
         small.prepare_shared_alias_run(parent, child, &bad_requests, &mut tickets),
-        Err(SharedAliasRunError::OutOfFrames)
+        Err(SharedAliasRunError::MappingPoolExhausted)
     );
     assert_eq!(charge::usage(28), 0);
     for frame in [f0, f1, f2_unowned] {
         assert_eq!(small.record(frame).unwrap().role.load(DESCRIPTOR_ACQUIRE), ROLE_EXCLUSIVE_DATA_LIVE);
     }
-    // Both mapping records must have been returned to the free pool so a 2-page run succeeds.
+    // Both mapping records must have been returned to the free pool.
     assert_eq!(
         small.prepare_shared_alias_run(parent, child, &bad_requests[..2], &mut tickets[..2]),
         Ok(())
     );
     small.cancel_shared_alias_run(&tickets[..2]);
+    assert_eq!(charge::usage(28), 0);
+    // Replenishment admits the previously refused request, with the same
+    // exact keys and charges, and cancellation returns the enlarged run.
+    assert_eq!(small.grow_mapping_pool(), MappingGrowth::Added);
+    assert_eq!(small.prepare_shared_alias_run(parent, child, &bad_requests, &mut tickets), Ok(()));
+    assert_eq!(charge::usage(28), 3);
+    small.cancel_shared_alias_run(&tickets);
     assert_eq!(charge::usage(28), 0);
     for (idx, frame) in [f0, f1, f2_unowned].iter().enumerate() {
         let leaf_va = va + (idx as u64) * PAGE_SIZE;

@@ -171,6 +171,19 @@ pub fn validate_write_batch(block_size: usize, blocks: u64, group: &[BlockWrite<
 pub struct PartitionInfo {
     pub start_lba: u64,
     pub block_count: u64,
+    /// GPT unique partition GUID, in the on-disk (mixed-endian) byte order.
+    /// `None` for an MBR partition or a whole-disk volume, which have no
+    /// stable identity of their own.
+    pub guid: Option<[u8; 16]>,
+    /// GPT partition type GUID in the same byte order (`None` as above).
+    pub type_guid: Option<[u8; 16]>,
+}
+
+impl PartitionInfo {
+    /// A partition without a GPT identity (MBR entry or a bare volume).
+    pub const fn unidentified(start_lba: u64, block_count: u64) -> Self {
+        Self { start_lba, block_count, guid: None, type_guid: None }
+    }
 }
 
 pub struct BlockSlice<D: BlockDevice> {
@@ -344,10 +357,7 @@ pub fn detect_partitions<D: BlockDevice>(dev: &mut D) -> IoResult<Vec<PartitionI
         if end > total_blocks {
             continue;
         }
-        partitions.push(PartitionInfo {
-            start_lba,
-            block_count,
-        });
+        partitions.push(PartitionInfo::unidentified(start_lba, block_count));
     }
 
     Ok(partitions)
@@ -366,10 +376,7 @@ pub fn detect_fat_boot_partition<D: BlockDevice>(dev: &mut D) -> IoResult<Option
     let mut block0 = zeroed_buffer(block_size)?;
     dev.read_blocks(0, &mut block0)?;
     if parse_fat_volume_metadata(&block0, u128::from(total_blocks) * block_size as u128).is_some() {
-        return Ok(Some(PartitionInfo {
-            start_lba: 0,
-            block_count: total_blocks,
-        }));
+        return Ok(Some(PartitionInfo::unidentified(0, total_blocks)));
     }
 
     for partition in detect_partitions(dev)? {
@@ -483,7 +490,12 @@ fn read_gpt_copy<D: BlockDevice>(
         let start = le_u64(entry, 32);
         let end = le_u64(entry, 40);
         if start < first || end > last || start > end { return Err(invalid); }
-        let part = PartitionInfo { start_lba: start, block_count: end - start + 1 };
+        let part = PartitionInfo {
+            start_lba: start,
+            block_count: end - start + 1,
+            guid: Some(entry[16..32].try_into().map_err(|_| invalid)?),
+            type_guid: Some(entry[..16].try_into().map_err(|_| invalid)?),
+        };
         if partitions.iter().any(|existing: &PartitionInfo| {
             start < existing.start_lba + existing.block_count && existing.start_lba <= end
         }) { return Err(invalid); }
@@ -699,10 +711,7 @@ mod tests {
 
         assert_eq!(
             detect_fat_boot_partition(&mut disk).expect("detect FAT partition"),
-            Some(PartitionInfo {
-                start_lba: 0,
-                block_count: 8
-            })
+            Some(PartitionInfo::unidentified(0, 8))
         );
     }
 
@@ -723,10 +732,7 @@ mod tests {
 
         assert_eq!(
             detect_fat_boot_partition(&mut disk).expect("detect FAT partition"),
-            Some(PartitionInfo {
-                start_lba: 32,
-                block_count: 64
-            })
+            Some(PartitionInfo::unidentified(32, 64))
         );
     }
 
@@ -749,10 +755,7 @@ mod tests {
         let mut block = vec![0; 4096];
         block[..512].copy_from_slice(&fat_boot_sector(64, 512));
         large.write_blocks(0, &block).unwrap();
-        assert_eq!(detect_fat_boot_partition(&mut large), Ok(Some(PartitionInfo {
-            start_lba: 0,
-            block_count: 8,
-        })));
+        assert_eq!(detect_fat_boot_partition(&mut large), Ok(Some(PartitionInfo::unidentified(0, 8))));
     }
 
     #[test]
@@ -774,6 +777,7 @@ mod tests {
         // Legacy-permitted 136-byte entries: the fourth crosses a block.
         let mut entries = vec![0; 1024];
         entries[3 * 136] = 1;
+        entries[3 * 136 + 16] = 0xab;
         entries[3 * 136 + 32..3 * 136 + 40].copy_from_slice(&10_u64.to_le_bytes());
         entries[3 * 136 + 40..3 * 136 + 48].copy_from_slice(&12_u64.to_le_bytes());
         disk.write_blocks(2, &entries).unwrap();
@@ -801,7 +805,16 @@ mod tests {
     #[test]
     fn gpt_cross_block_entries_and_backup_recovery() {
         let mut disk = gpt_disk();
-        let expected = vec![PartitionInfo { start_lba: 10, block_count: 3 }];
+        let mut guid = [0; 16];
+        guid[0] = 0xab;
+        let mut type_guid = [0; 16];
+        type_guid[0] = 1;
+        let expected = vec![PartitionInfo {
+            start_lba: 10,
+            block_count: 3,
+            guid: Some(guid),
+            type_guid: Some(type_guid),
+        }];
         assert_eq!(detect_partitions(&mut disk), Ok(expected.clone()));
         disk.as_bytes_mut()[512 + 16] ^= 1;
         assert_eq!(detect_partitions(&mut disk), Ok(expected));

@@ -24,7 +24,7 @@ mod tests {
         dvm_shmem_backing_dir,
         dvm_block_header_matches_ready_generation, dvm_display_failure, dvm_display_provider_ready,
         dvm_display_relay_meets_fps, dvm_display_relay_ready, dvm_gpu_compositor_ready,
-        dvm_gpu_device, dvm_machine, dvm_physical_frames_ready, dvm_pointer_device,
+        dvm_gpu_device, dvm_physical_frames_ready, dvm_pointer_device,
         dvm_read_only_block_header, guest_cid_for_process, is_sha256, mesa_dri_prime_for_pci_bdf,
         milestone_frame_checksum, parse_dvm_control_contract_text, parse_manifest_text,
         parse_smoke_options, parse_verified_milestone_frame,
@@ -1006,7 +1006,6 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         .unwrap();
         assert!(!headless_gpu.contains(",socket="));
         assert!(dvm_gpu_device(GuestDisplay::Physical, geometry, None, None, None).is_none());
-        assert_eq!(dvm_machine(), "cloud-hypervisor,kvm,i8042=off,sata=off");
         assert_eq!(
             dvm_keyboard_device(Some(Path::new("/tmp/kbd.sock"))),
             "kind=keyboard,socket=/tmp/kbd.sock"
@@ -1217,7 +1216,7 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         assert_eq!(detected.width, 2880);
         assert_eq!(detected.height, 1800);
         assert_eq!(detected.atlas_width, 3008);
-        assert_eq!(detected.atlas_height, 2944);
+        assert_eq!(detected.atlas_height, 4160);
 
         // Connected >4K display halves dimensions while preserving aspect ratio.
         std::fs::write(edp.join("modes"), "5120x2880\n").unwrap();
@@ -1244,13 +1243,13 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
     }
 
     #[test]
-    fn dvm_writable_storage_uses_the_same_virtio_frontend() {
-        dvm_block::dvm_writable_storage_uses_the_same_virtio_frontend();
+    fn dvm_extra_disks_follow_the_boot_disk_in_disk_order() {
+        dvm_block::dvm_extra_disks_follow_the_boot_disk_in_disk_order();
     }
 
     #[test]
-    fn dvm_machine_has_no_implicit_storage_controller() {
-        dvm_block::dvm_machine_has_no_implicit_storage_controller();
+    fn dvm_writable_storage_uses_the_same_virtio_frontend() {
+        dvm_block::dvm_writable_storage_uses_the_same_virtio_frontend();
     }
 
     #[test]

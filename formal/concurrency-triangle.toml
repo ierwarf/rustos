@@ -225,7 +225,7 @@ id = "pager-fault-install-permit"
 severity = "critical"
 flow = "pager-vma-publication"
 model = "pager-vma-publication/PagerVmaPublication"
-source = "kernel/ps/src/multitask/pager_vma.rs"
+source = "kernel/ps/src/multitask/pager_vma/slot.rs"
 source_symbol = "publish"
 source_anchors = [
   "self.sequence.store(before + 1, Ordering::Release);",
@@ -563,7 +563,8 @@ source = "kernel/ps/src/multitask/scheduler/wake_publication.rs"
 source_symbol = "retained_wake_admitted"
 source_anchors = [
   "TaskExecutionOwner::Transition(target)",
-  "publish(slot, target, cpu)",
+  "match clear_wait_if_custody(slot, typed.as_ref())",
+  "publish_clearing(slot, target, cpu, typed.as_ref())",
   "runqueue::wait::set_ready_since_ticks(slot, crate::arch::rtc::ticks().max(1));",
 ]
 invariant = "an original physical binding spans transition wake mailbox publication and wait clear; the durable target owner precedes return ACK, duplicate wake cannot renew it, and actual drain precedes the once-only original frame/funding claim; earlier Transition and RSP arrival remain native inputs"
@@ -682,14 +683,17 @@ source = "kernel/hal/src/arch/tlb_shootdown.rs"
 source_symbol = "activate_tagged"
 source_anchors = [
   "ACTIVE_ROOT[logical_index].store(root_raw, Ordering::SeqCst)",
+  "core::sync::atomic::fence(Ordering::SeqCst);\n    // ORDERING: SeqCst; read after the root publication above.",
   "let generation = SPACE_GEN[stripe(root_raw)].load(Ordering::SeqCst)",
-  "SPACE_GEN[stripe(root)]",
-  ".fetch_add(1, Ordering::SeqCst)",
+  "SPACE_GEN[stripe(root)]\n                .fetch_add(1, Ordering::SeqCst)",
+  "let active_root = ACTIVE_ROOT[target].load(Ordering::SeqCst);",
 ]
 invariant = "a mutation either sees the activating CPU as running the space or the activation reads the mutation's generation and flushes its tagged translations"
 loom_test = "tlb_activation_and_generation_bump_cannot_both_miss"
 shuttle_test = "tlb_activation_and_generation_bump_cannot_both_miss_pct"
-herd_not_applicable = "the decisive edge is a sequentially consistent store-buffering pair (publish then fence then read on both sides), which the pinned x86tso-mixed cat model forbids only through the fence this scenario asserts"
+herd_test = "formal/litmus/x86_64/tlb_activation_generation.litmus"
+herd_mutant = "formal/litmus/x86_64/tlb_activation_generation.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
 
 [[scenario]]
 id = "tlb-gate-exclusion"
@@ -768,3 +772,344 @@ invariant = "a readiness generation crossing the check-register-recheck window c
 loom_test = "readiness_change_cannot_be_lost_across_arm"
 shuttle_test = "waitset_generation_crossing_arm_is_not_lost"
 herd_not_applicable = "the property requires provider registration and generation identity; reducing it to raw loads/stores would create a misleading ISA-only claim"
+
+# Local memory edges complement source-bound ring proofs without claiming a
+# whole TLA+ system flow. RC11 cases use herd's C syntax as a projection of
+# Rust atomics; x86 cases project only the stated WB-memory instruction edge.
+[[atomic_edge]]
+id = "a-pager-slot-seqlock-reader"
+invariant = "a fault reader accepts a published VMA slot only if no payload field it read came from a publication that began after its first sequence sample"
+herd_test = "formal/litmus/rc11/a_pager_slot_seqlock_reader.litmus"
+herd_mutant = "formal/litmus/rc11/a_pager_slot_seqlock_reader.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/ps/src/multitask/pager_vma/slot.rs", text = ["self.sequence.store(before + 1, Ordering::Release);", "core::sync::atomic::fence(Ordering::SeqCst);", "core::sync::atomic::fence(Ordering::Acquire);\n        let after = self.sequence.load(Ordering::Relaxed);", "core::sync::atomic::fence(Ordering::Acquire);\n            let after = self.sequence.load(Ordering::Relaxed);"] },
+]
+
+[[atomic_edge]]
+id = "app-backing-cpu-complete"
+invariant = "the CPU-copy reference acquires completion before reading destination pixels"
+herd_test = "formal/litmus/rc11/app_backing_cpu_complete.litmus"
+herd_mutant = "formal/litmus/rc11/app_backing_cpu_complete.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "apps/wayclick/src/app_backing_probe/control.rs", text = ["destination.load(Ordering::Acquire)"] },
+  { source = "apps/wayclick/src/app_backing_probe.rs", text = ["match observe_destination(dst_control)", "dst.ptr.add(index).read_volatile()"] },
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-app-backing.c", text = ["memcpy(dest, src, APP_BACKING_PAGE);", "atomic_store_explicit(dest_control, APP_BACKING_COMPLETE, memory_order_release);"] },
+]
+
+[[atomic_edge]]
+id = "app-backing-ready"
+invariant = "the worker acquires the final destination role before requiring the source role and reading CPU-written pixels"
+herd_test = "formal/litmus/rc11/app_backing_ready.litmus"
+herd_mutant = "formal/litmus/rc11/app_backing_ready.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "apps/wayclick/src/app_backing_probe/control.rs", text = ["source.store(SOURCE_READY, Ordering::Release);\n    destination.store(DESTINATION_READY, Ordering::Release);"] },
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-app-backing.c", text = ["uint32_t state = atomic_load_explicit(dest_control, memory_order_acquire);", "atomic_load_explicit(src_control, memory_order_acquire) != APP_BACKING_SOURCE_READY", "wait_for_backing_ready(src_control, dest_control);"] },
+]
+
+[[atomic_edge]]
+id = "block-irq-waiter"
+invariant = "a waiter using a newly published chunk cannot miss the IRQ hint while the IRQ sweep still observes the old chunk bound"
+herd_test = "formal/litmus/rc11/block_irq_waiter.litmus"
+herd_mutant = "formal/litmus/rc11/block_irq_waiter.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["IRQ_PENDING.store(true, Ordering::Release);\n    if WAITERS.wake_all(", "if IRQ_PENDING.load(Ordering::Acquire) {", "WAITERS.arm(task_id, crate::multitask::is_user_task_alive)"] },
+  { source = "kernel/io-manager/src/io/dvm_block/waiters.rs", text = ["self.chunk_count.fetch_max(chunks + 1, Ordering::AcqRel);", "self.chunk_count.load(Ordering::Acquire).min(MAX_WAITER_CHUNKS)", "// must precede the caller's readiness recheck.\n            fence(Ordering::SeqCst);", "// ORDERING: Pair with arm: publish the event before looking up registrations.\n        fence(Ordering::SeqCst);"] },
+]
+
+[[atomic_edge]]
+id = "cow-mapping-growth-publish"
+invariant = "acquiring a new COW free-list ID observes both its permanent record directory and the graft's initialized tail link"
+herd_test = "formal/litmus/rc11/cow_mapping_growth_publish.litmus"
+herd_mutant = "formal/litmus/rc11/cow_mapping_growth_publish.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/mapping_growth.rs", text = ["self.chunks[slot].store(ptr, Ordering::Release);", "tail_next.store(u64::from(head_id(observed)), Ordering::Relaxed);", "head.compare_exchange_weak(observed, advance_head(observed, first), Ordering::AcqRel, Ordering::Acquire)"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["self.growth.publish(slot, nodes.as_ptr().cast_mut());", "let mut head = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);"] },
+]
+
+[[atomic_edge]]
+id = "dvm-block-completion-consumer"
+invariant = "RustOS finishes the completion-record read before the relay can reuse that record slot; data-slot custody is separate"
+herd_test = "formal/litmus/rc11/dvm_block_completion_consumer.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_block_completion_consumer.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["completion_record(self, self.completion_consumer).ok_or(DvmBlockError::Protocol)?;\n            let record = read_record(source);", "COMPLETION_CONSUMER_OFFSET,\n                self.completion_consumer,", "it stays reserved by `pending` until finish).\n                Ordering::Release,"] },
+  { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["COMPLETION_CONSUMER_OFFSET,\n                            __ATOMIC_ACQUIRE);", "completion_producer - completion_consumer >=\n                    DVM_BLOCK_QUEUE_DEPTH"] },
+]
+
+[[atomic_edge]]
+id = "dvm-block-completion-producer"
+invariant = "RustOS only observes a committed completion after the relay has published its record, in the coherent shared-memory projection"
+herd_test = "formal/litmus/rc11/dvm_block_completion_producer.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_block_completion_producer.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["let producer = load_u64(self.base, COMPLETION_PRODUCER_OFFSET, Ordering::Acquire);", "while self.completion_consumer < producer {", "let record = read_record(source);"] },
+  { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["write_record(record, event->completion);\n    wc_store_fence();", "store_cursor(state->transport.base, COMPLETION_PRODUCER_OFFSET, event->completion_producer + 1U, __ATOMIC_RELEASE);"] },
+]
+
+[[atomic_edge]]
+id = "dvm-block-request-consumer"
+invariant = "when the supervisor publishes request credit after the model worker read, RustOS cannot reuse the request record early"
+herd_test = "formal/litmus/rc11/dvm_block_request_consumer.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_block_request_consumer.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["load_u64(self.base, REQUEST_CONSUMER_OFFSET, Ordering::Acquire);", "self.request_producer.saturating_sub(consumer) >= u64::from(DVM_BLOCK_QUEUE_DEPTH)"] },
+  { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["decode_request(request_record, &request)", "store_cursor(state->transport.base, REQUEST_CONSUMER_OFFSET, event->request_consumer + 1U, __ATOMIC_RELEASE);"] },
+]
+
+[[atomic_edge]]
+id = "dvm-block-request-producer"
+invariant = "the relay cannot acquire a committed request cursor and still observe an old record in the coherent shared-memory projection"
+herd_test = "formal/litmus/rc11/dvm_block_request_producer.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_block_request_producer.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["write_record(request_destination, &record);\n        self.request_producer += 1;", "REQUEST_PRODUCER_OFFSET,\n            self.request_producer,", "the single producer (this STATE holder) writes it.\n            Ordering::Release,"] },
+  { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["load_cursor(state->transport.base, REQUEST_PRODUCER_OFFSET,\n                        __ATOMIC_ACQUIRE);", "while (request_consumer < request_producer) {", "decode_request(request_record, &request)"] },
+]
+
+[[atomic_edge]]
+id = "dvm-input-ring-arm"
+invariant = "one new record on a coherent WB aperture cannot be missed by both the RustOS waiter and the L0 publisher"
+herd_test = "formal/litmus/x86_64/dvm_input_ring_arm.litmus"
+herd_mutant = "formal/litmus/x86_64/dvm_input_ring_arm.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/input/wake_generation.rs", text = ["match word.compare_exchange_weak(", "raise_max(word, value);", "fence(Ordering::SeqCst);"] },
+  { source = "kernel/io-manager/src/input/dvm_ring.rs", text = ["super::wake_generation::publish_armed_generation(word, next);", "let producer = load_shared_u64(mapped, DVM_INPUT_RING_PRODUCER_OFFSET);"] },
+  { source = "kernel/compat/src/user/syscall/linux/input_broker_ops.rs", text = ["policy_ready && kernel_io_manager::api::input::transport::arm_consumer_wake();", ") || kernel_io_manager::api::input::transport::has_pending_records()"] },
+  { source = "libs/driver-domain-host/src/lib.rs", text = ["store_shared_u64(self.mapped, DVM_INPUT_RING_PRODUCER_OFFSET, next);", "// ORDERING: SeqCst fence between the cursor store and generation load.\n        std::sync::atomic::fence(Ordering::SeqCst);", "load_shared_u64(self.mapped, DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET);"] },
+]
+
+[[atomic_edge]]
+id = "dvm-network-doorbell"
+invariant = "a waiter observes cursor progress or the producer observes the arm, for Linux TX work and RustOS RX/TX-space waits; WB aperture only"
+herd_test = "formal/litmus/x86_64/dvm_network_doorbell.litmus"
+herd_mutant = "formal/litmus/x86_64/dvm_network_doorbell.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/doorbell_arm.rs", text = ["arm.store(1, Ordering::Release);\n    fence(Ordering::SeqCst);", "fence(Ordering::SeqCst);\n    // ORDERING: Acquire pre-check", "arm.load(Ordering::Acquire) == 1 && arm.swap(0, Ordering::AcqRel) == 1"] },
+  { source = "kernel/io-manager/src/io/network_tx_ring.rs", text = ["producer.store(cursor.to_le(), Ordering::Release);"] },
+  { source = "kernel/io-manager/src/io/dvm_network.rs", text = ["super::doorbell_arm::publish_wait_arm(self.armed);\n        self.ready()", "self.peer_cursor.load(Ordering::Acquire)", "doorbell.after_transmit(wait_arm(state.base, DVM_NET_TX_WAIT_ARMED_OFFSET));"] },
+  { source = "driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c", text = ["__ATOMIC_RELEASE); }", "__ATOMIC_ACQUIRE); }", "__atomic_thread_fence(__ATOMIC_SEQ_CST);\n    int wake = rx && take_rustos_arm", "__atomic_load_n(arm, __ATOMIC_ACQUIRE) == 1U", "put32(net->base + TX_WAIT_ARMED, 1U);", "__atomic_thread_fence(__ATOMIC_SEQ_CST);\n    uint32_t pending = le32(net->base + TX_HEAD)", "put32(net->base + RX_HEAD, net->rx_head);", "put32(net->base + TX_TAIL, net->tx_tail);"] },
+]
+
+[[atomic_edge]]
+id = "frame-cache-handback"
+invariant = "when a duplicate release acquires the cleared cache claim the central used bit is already clear; excludes allocation of a successor"
+herd_test = "formal/litmus/rc11/frame_cache_handback.litmus"
+herd_mutant = "formal/litmus/rc11/frame_cache_handback.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/phys/cache_custody.rs", text = ["commit_central_free(frame);\n    clear_claim(frame);", "if already_claimed() {", "if !is_used() {"] },
+  { source = "kernel/mm/src/memory/phys.rs", text = ["self.set_free(frame);\n                self.free_frames", ".fetch_and(!(1_u64 << (frame % BITS_PER_WORD)), Ordering::Release);", ".fetch_or(bit, Ordering::AcqRel)", "self.word(index).store(value, Ordering::Relaxed);"] },
+]
+
+[[atomic_edge]]
+id = "gpu-revoke-reset"
+invariant = "a permanent revoke cannot observe the old retired state while a successful replacement activation rechecks the old revoke flag"
+herd_test = "formal/litmus/rc11/gpu_revoke_reset.litmus"
+herd_mutant = "formal/litmus/rc11/gpu_revoke_reset.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_display/peer.rs", text = ["TRANSPORT_REVOKED.store(true, Ordering::SeqCst);\n    publish_gpu_wake();\n    app_buffer_event::publish();\n    GPU_LIFECYCLE.request_drain();", "if !GPU_LIFECYCLE.activate(u64::from(next_epoch)) {", "// ORDERING: SeqCst, second half of the revoke/activate pair.\n        if TRANSPORT_REVOKED.load(Ordering::SeqCst) {"] },
+  { source = "kernel/io-manager/src/transport_lifecycle.rs", text = ["let current = self.state_epoch.load(Ordering::SeqCst);", "match self.state_epoch.compare_exchange_weak(", "pack(epoch, TransportState::Active),\n                Ordering::SeqCst,\n                Ordering::SeqCst,"] },
+]
+
+[[atomic_edge]]
+id = "gpu-rpc-completion-credit"
+invariant = "a peer that acquires returned GPU RPC completion credit cannot rewrite the ring record before RustOS copies it"
+herd_test = "formal/litmus/rc11/gpu_rpc_completion_credit.litmus"
+herd_mutant = "formal/litmus/rc11/gpu_rpc_completion_credit.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.completion_entry(self.completion_consumer),\n                    record.as_mut_ptr(),", "self.completion_consumer += 1;\n            publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);"] },
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t consumer = load64(OFF_CMP_CONSUMER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "store64(OFF_CMP_PRODUCER, producer + 1U);"] },
+]
+
+[[atomic_edge]]
+id = "gpu-rpc-fence-irq-arm"
+invariant = "the GPU RPC IRQ sweep cannot miss a published fence waiter while the post-arm recheck misses the IRQ epoch"
+herd_test = "formal/litmus/rc11/gpu_rpc_fence_irq_arm.litmus"
+herd_mutant = "formal/litmus/rc11/gpu_rpc_fence_irq_arm.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc/wait.rs", text = ["epoch.fetch_add(1, Ordering::Release);", "fence(Ordering::SeqCst);\n    epoch.load(Ordering::Acquire) != seen", "self.active.fetch_or(1 << slot, Ordering::Release);", "let mut active = self.active.load(Ordering::Acquire);", "&|| epoch.load(Ordering::Acquire) != seen || ready()", "&|| irq_after_arm(epoch, seen)"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["publish_irq(&IRQ_COUNT);\n    for index", "FENCE_WAITERS.wake(|task|", "with_irq_recheck(&IRQ_COUNT, ready, |abort, post_arm_abort|"] },
+]
+
+[[atomic_edge]]
+id = "gpu-rpc-request-publish"
+invariant = "an acquired GPU RPC request cursor publishes the slot bytes and request record to the worker"
+herd_test = "formal/litmus/rc11/gpu_rpc_request_publish.litmus"
+herd_mutant = "formal/litmus/rc11/gpu_rpc_request_publish.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["core::ptr::copy_nonoverlapping(payload.as_ptr(), inner.aperture.slot_ptr(slot), payload.len())", "inner.publish_request(&record);", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);"] },
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t producer = load64(OFF_REQ_PRODUCER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "enqueue(&request);"] },
+]
+
+[[atomic_edge]]
+id = "msi-dispatch-drain"
+invariant = "successful exact handler revocation cannot miss an in-flight dispatch that observed the old handler"
+herd_test = "formal/litmus/rc11/msi_dispatch_drain.litmus"
+herd_mutant = "formal/litmus/rc11/msi_dispatch_drain.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/hal/src/arch/msi_vector_pool.rs", text = ["self.in_flight[index].fetch_add(1, Ordering::SeqCst);", "let raw = self.handlers[index].load(Ordering::SeqCst);", ".compare_exchange(handler, 0, Ordering::SeqCst, Ordering::SeqCst)", "if self.in_flight[index].load(Ordering::SeqCst) == 0"] },
+]
+
+[[atomic_edge]]
+id = "netd-local-poll-empty-gate"
+invariant = "a readiness commit cannot skip the zero-reservation fast path while a just-enrolled local poll also misses that commit"
+herd_test = "formal/litmus/rc11/netd_local_poll_empty_gate.litmus"
+herd_mutant = "formal/litmus/rc11/netd_local_poll_empty_gate.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/netd/src/work_signal.rs", text = ["self.0.fetch_add(0, Ordering::AcqRel)", "self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| old.checked_add(1))"] },
+  { source = "services/netd/src/receive_turn.rs", text = ["if READINESS_GENERATION.after_local_poll_enrolment() != generation_before {"] },
+  { source = "services/netd/src/local_poll.rs", text = ["if !has_pending_slots(&PENDING_LOCAL_POLLS) {", "PASS.run(service_local_poll_waiters_pass);"] },
+  { source = "services/netd/src/serialized_pass.rs", text = ["counter.load(Ordering::Acquire) != 0", ".fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {"] },
+]
+
+[[atomic_edge]]
+id = "netd-work-epoch"
+invariant = "the netd owner that acquires a published work sequence must observe the earlier work before it considers that generation serviced"
+herd_test = "formal/litmus/rc11/netd_work_epoch.litmus"
+herd_mutant = "formal/litmus/rc11/netd_work_epoch.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/netd/src/work_signal.rs", text = ["self.sequence.fetch_add(1, Ordering::AcqRel);", "self.sequence.load(Ordering::Acquire)"] },
+  { source = "services/netd/src/service_loop.rs", text = ["self.seq = inet_work_seq();\n        self.due = false;\n        let (outcome, timer, consumer_ready, now) = run_readiness_turn();"] },
+]
+
+[[atomic_edge]]
+id = "pager-fault-waiter"
+invariant = "a fault ingress scan cannot miss a newly registered exact waiter while the pager's dispatch recheck misses the Blocked transition"
+herd_test = "formal/litmus/x86_64/pager_fault_waiter.litmus"
+herd_mutant = "formal/litmus/x86_64/pager_fault_waiter.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
+source_anchors = [
+  { source = "kernel/ps/src/multitask/pager_fault.rs", text = ["slot_word(generation, SLOT_FAULT_PENDING),\n                slot_word(generation, SLOT_BLOCKED_ON_PAGER),", "slot.store(task_id, Ordering::Release);", "// ORDERING: SeqCst full barrier pairs with the SeqCst fence in `take_one_for_endpoint`.\n            fence(Ordering::SeqCst);", "// that precedes this lookup must be ordered before the waiter loads.\n        fence(Ordering::SeqCst);", "let observed = task_id.load(Ordering::Acquire);", "let observed = slot.state.load(Ordering::Acquire);\n            if word_state(observed) != SLOT_BLOCKED_ON_PAGER"] },
+]
+
+[[atomic_edge]]
+id = "process-state-wait"
+invariant = "unlock cannot miss the registration of a blocker whose post-registration state CAS fails"
+herd_test = "formal/litmus/rc11/process_state_wait.litmus"
+herd_mutant = "formal/litmus/rc11/process_state_wait.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/ps/src/multitask/process_state_word.rs", text = ["self.waiting.fetch_add(1, Ordering::SeqCst);", ".compare_exchange(UNLOCKED, LOCKED, Ordering::SeqCst, Ordering::SeqCst)", "self.state.swap(UNLOCKED, Ordering::SeqCst);\n        self.waiting.load(Ordering::SeqCst) != 0"] },
+]
+
+[[atomic_edge]]
+id = "rootd-pressure-snapshot"
+invariant = "the governor cannot accept an unchanged even revision with a realm field from the next pressure snapshot"
+herd_test = "formal/litmus/rc11/rootd_pressure_snapshot.litmus"
+herd_mutant = "formal/litmus/rc11/rootd_pressure_snapshot.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/rootd/src/pressure_gate.rs", text = ["self.seq.store(start, Ordering::Release);\n        core::sync::atomic::fence(Ordering::Release);", "self.realm_job.store(job, Ordering::Relaxed);\n        self.seq.store(start.wrapping_add(1), Ordering::Release);", "let before = self.seq.load(Ordering::Acquire);", "let realm_job = self.realm_job.load(Ordering::Relaxed);", "core::sync::atomic::fence(Ordering::Acquire);\n            if self.seq.load(Ordering::Relaxed) == before {"] },
+]
+
+[[atomic_edge]]
+id = "storaged-proof-generation"
+invariant = "a new proved block-provider generation cannot validate an old cache sequence"
+herd_test = "formal/litmus/rc11/storaged_proof_generation.litmus"
+herd_mutant = "formal/litmus/rc11/storaged_proof_generation.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/storaged/src/proven_block.rs", text = ["self.seq.fetch_add(1, Ordering::Release);\n        self.ready.store(generation, Ordering::Release);", "&& self.ready.load(Ordering::Acquire) == generation\n            && self.seq.load(Ordering::Acquire) == seq"] },
+]
+
+[[atomic_edge]]
+id = "stream-ring-arm-recheck"
+invariant = "a stream-ring cursor publisher and a waiter that armed after reading the old cursor cannot both miss each other, for the TX work, TX space, RX data and RX space arms between netd and the kernel"
+herd_test = "formal/litmus/rc11/c_stream_ring_arm.litmus"
+herd_mutant = "formal/litmus/rc11/c_stream_ring_arm.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "libs/rustos-user-abi/src/stream_wait.rs", text = ["arm.store(1, Ordering::Release);", "publication_barrier();", "fence(Ordering::SeqCst);", "arm.load(Ordering::Acquire) == 1 && arm.swap(0, Ordering::AcqRel) == 1"] },
+  { source = "services/netd/src/stream_tx.rs", text = ["stream_wait::arm([Some(&hdr.tx_work_armed)]);\n            if hdr.tx_head.load(Ordering::Acquire) != tx_tail && socket.can_send() {", "stream_wait::arm([Some(&hdr.rx_space_armed)]);\n            rx_tail = hdr.rx_tail.load(Ordering::Acquire);", "hdr.tx_tail.store(tx_tail, Ordering::Release);", "if stream_wait::notify_tx_space(&hdr.tx_wait_armed, moved, !socket.may_send()) {", "hdr.rx_head.store(rx_head, Ordering::Release);", "if stream_wait::take(&hdr.rx_wait_armed) {"] },
+  { source = "kernel/compat/src/user/syscall/linux/stream_tx.rs", text = ["hdr.tx_head.store(new_head, Ordering::Release);\n                            stream_wait::publication_barrier();\n                            let cur_tail = hdr.tx_tail.load(Ordering::Acquire);", "hdr.rx_tail.store(new_tail, Ordering::Release);\n                            stream_wait::publication_barrier();\n                            wake_netd = stream_wait::take(&hdr.rx_space_armed);", "want_rx.then_some(&hdr.rx_wait_armed),\n            want_tx.then_some(&hdr.tx_wait_armed),"] },
+]
+
+[[atomic_edge]]
+id = "teardown-epoch-wait"
+invariant = "a successfully registered waiter that rechecks the old epoch is visible to the publisher before it decides whether to wake"
+herd_test = "formal/litmus/rc11/teardown_epoch_wait.litmus"
+herd_mutant = "formal/litmus/rc11/teardown_epoch_wait.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/ps/src/user/handles/teardown_gate.rs", text = [".compare_exchange(current, task, Ordering::SeqCst, Ordering::SeqCst)", "self.epoch.load(Ordering::SeqCst)", "self.epoch.fetch_add(1, Ordering::SeqCst);\n        if self.waiter.load(Ordering::SeqCst) != 0"] },
+]
+
+[[atomic_edge]]
+id = "transport-claim-drain"
+invariant = "the drainer cannot observe zero in-flight while the claimant rechecks the old Active phase"
+herd_test = "formal/litmus/rc11/transport_claim_drain.litmus"
+herd_mutant = "formal/litmus/rc11/transport_claim_drain.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/transport_lifecycle.rs", text = [".fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {", "if self.state_epoch.load(Ordering::SeqCst) != expected", ".compare_exchange_weak(current, draining, Ordering::SeqCst, Ordering::SeqCst)", "if self.in_flight.load(Ordering::SeqCst) != 0"] },
+]
+
+[[atomic_edge]]
+id = "ui-wayland-readiness-publish"
+invariant = "a callback-only UI turn acquiring a new wake epoch before claiming an edge cannot miss its readiness publication"
+herd_test = "formal/litmus/rc11/ui_wayland_readiness_publish.litmus"
+herd_mutant = "formal/litmus/rc11/ui_wayland_readiness_publish.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/uiserver/src/ui_wake.rs", text = ["self.0.store(true, Ordering::Release);", "self.0.fetch_add(1, Ordering::Release);", "self.0.load(Ordering::Acquire)"] },
+  { source = "services/uiserver/src/wayland.rs", text = ["let count = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };", "worker_edge.publish();\n                ui_wake_sender.signal();"] },
+  { source = "services/uiserver/src/input_loop.rs", text = ["self.generation.signal(|| self.thread.unpark());"] },
+]
+
+[[atomic_edge]]
+id = "vfs-snapshot-ready-epoch"
+invariant = "a VFS worker that samples a new wake epoch before checking admission cannot sleep without observing the READY publication for its still-unclaimed job"
+herd_test = "formal/litmus/rc11/vfs_snapshot_ready_epoch.litmus"
+herd_mutant = "formal/litmus/rc11/vfs_snapshot_ready_epoch.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/vfsd/src/snapshot_signal.rs", text = ["SNAPSHOT_ADMISSION_WRITING,\n                SNAPSHOT_ADMISSION_READY,\n                Ordering::Release,", "SNAPSHOT_ADMISSION_READY,\n                SNAPSHOT_ADMISSION_BUSY,\n                Ordering::AcqRel,", "self.0.fetch_add(1, Ordering::Release);", "let observed = self.0.load(Ordering::Acquire);\n        let job = claim();"] },
+  { source = "services/vfsd/src/snapshot_handoff.rs", text = ["write();\n    admission.publish_ready();"] },
+  { source = "services/vfsd/src/snapshot_worker.rs", text = ["snapshot_handoff::publish(admission, || {", "wake_snapshot_workers(SNAPSHOT_WORK_SIGNAL.publish());\n    let response =", "SNAPSHOT_WORK_SIGNAL.claim_or_wait(claim_any_ready_job, wait_snapshot_work)"] },
+]
+
+[[atomic_edge]]
+id = "winsrv-entry-snapshot"
+invariant = "a Wine reader cannot accept replacement id/offset under the old exact uniq, or old payload under the new one; one nonwrapping generation change on WB memory"
+herd_test = "formal/litmus/x86_64/winsrv_entry_snapshot.litmus"
+herd_mutant = "formal/litmus/x86_64/winsrv_entry_snapshot.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
+source_anchors = [
+  { source = "services/winsrvd/src/publication.rs", text = ["uniq.store(0, Ordering::Release);", "entry_invalidate(uniq);\n    write();\n    fence(Ordering::SeqCst);\n    uniq.store(value, Ordering::Release);"] },
+  { source = "services/winsrvd/src/session.rs", text = ["publication::entry_publish(word, uniq, || {", "write_volatile(entry.offset)", "write_volatile(entry.id)"] },
+  { source = "vendor/wine/dlls/win32u/window.c", text = ["UINT64 uniq = ReadAcquire64( (LONG64 *)&src->uniq );", "dst->offset = src->offset;", "dst->id = src->id;\n    __SHARED_READ_FENCE;\n    dst->uniq = ReadNoFence64( &src->uniq );\n    return dst->uniq == uniq;"] },
+  { source = "vendor/wine/dlls/win32u/win32u_private.h", text = ['#define __SHARED_READ_FENCE do { __asm__ __volatile__( "" ::: "memory" ); } while (0)'] },
+]
+
+[[atomic_edge]]
+id = "winsrv-object-snapshot"
+invariant = "an accepted pair of equal even sequence reads brackets the same object's id and payload, for one nonwrapping replacement on WB memory"
+herd_test = "formal/litmus/x86_64/winsrv_object_snapshot.litmus"
+herd_mutant = "formal/litmus/x86_64/winsrv_object_snapshot.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
+source_anchors = [
+  { source = "services/winsrvd/src/publication.rs", text = ["seq.fetch_add(1, Ordering::Release);\n    fence(Ordering::SeqCst);\n    write();\n    fence(Ordering::SeqCst);\n    seq.fetch_add(1, Ordering::Release);"] },
+  { source = "services/winsrvd/src/session.rs", text = ["publication::object_write(self.word(offset), || {", "store(id, Ordering::Relaxed);", "store(0, Ordering::Relaxed);"] },
+  { source = "vendor/wine/dlls/win32u/winstation.c", text = ["while ((*seq = ReadNoFence64( &object->seq )) & 1) YieldProcessor();\n    __SHARED_READ_FENCE;", "__SHARED_READ_FENCE;\n    return ReadNoFence64( &object->seq ) == seq;"] },
+  { source = "vendor/wine/dlls/win32u/win32u_private.h", text = ['#define __SHARED_READ_FENCE do { __asm__ __volatile__( "" ::: "memory" ); } while (0)'] },
+]

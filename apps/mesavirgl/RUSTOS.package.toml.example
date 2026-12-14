@@ -1,0 +1,19 @@
+id = "mesavirgl"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "prebuilt-app"
+source = "bundle"
+
+[install]
+path = "apps/mesavirgl"
+layout = "directory"
+
+# Private, LLVM-free, virgl-only Mesa (EGL, GBM, libgallium) for applications
+# that render through the compat virtio-gpu render node `/dev/dri/renderD128`.
+# Built by `python3 tools/agent/build-mesa-virgl.py`; applications opt in with
+# LD_LIBRARY_PATH=/apps/mesavirgl/lib and
+# __EGL_VENDOR_LIBRARY_DIRS=/apps/mesavirgl/share/glvnd/egl_vendor.d.
+# It has no desktop entry: it is a library bundle, never launched.

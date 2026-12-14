@@ -353,6 +353,15 @@ fn chromium_sockopts_and_ioctl_fionread_and_netlink_ipv6() {
     assert_eq!(set_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_TOS, 0x10), 0);
     assert_eq!(set_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_TTL, 32), 0);
     assert_eq!(get_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_TTL), 32);
+    // Chromium's QUIC sockets request DF through the path-MTU-discovery option.
+    assert_eq!(get_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_MTU_DISCOVER), IP_PMTUDISC_WANT);
+    assert_eq!(set_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_MTU_DISCOVER, IP_PMTUDISC_DO), 0);
+    assert_eq!(get_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_MTU_DISCOVER), IP_PMTUDISC_DO);
+    assert_eq!(set_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_MTU_DISCOVER, 6), libc::EINVAL);
+    assert_eq!(set_i32(&mut state, sock_v6_udp, linux_abi::SOL_IP, linux_abi::IP_MTU_DISCOVER, -1), libc::EINVAL);
+    assert_eq!(set_i32(&mut state, sock_v6_udp, linux_abi::IPPROTO_IPV6, linux_abi::IPV6_MTU_DISCOVER, IP_PMTUDISC_DO), 0);
+    assert_eq!(get_i32(&mut state, sock_v6_udp, linux_abi::IPPROTO_IPV6, linux_abi::IPV6_MTU_DISCOVER), IP_PMTUDISC_DO);
+    assert_eq!(set_i32(&mut state, sock_v6_udp, linux_abi::IPPROTO_IPV6, linux_abi::IPV6_MTU_DISCOVER, 9), libc::EINVAL);
 
     // Test FIONREAD returns 0 on empty UDP socket.
     let mut ioctl_resp = NetdIpcResponse::default();

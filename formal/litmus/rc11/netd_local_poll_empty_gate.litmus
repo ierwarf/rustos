@@ -1,0 +1,17 @@
+C NetdLocalPollEmptyGate
+"A publisher skipping an empty reservation count cannot race an enroller that missed the new readiness revision"
+{ revision=1; slots=0; }
+
+P0(atomic_int *revision, atomic_int *slots)
+{
+  atomic_fetch_add_explicit(slots, 1, memory_order_acq_rel);
+  int after = atomic_fetch_add_explicit(revision, 0, memory_order_acq_rel);
+}
+
+P1(atomic_int *revision, atomic_int *slots)
+{
+  atomic_fetch_add_explicit(revision, 1, memory_order_acq_rel);
+  int pending = atomic_load_explicit(slots, memory_order_acquire);
+}
+
+exists (0:after=1 /\ 1:pending=0)

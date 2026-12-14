@@ -3023,6 +3023,8 @@ fn complete_and_publish_queued_reply(
         // cannot erase the scheduler's overdue-task fairness turn.
         multitask::request_deferred_reschedule();
     }
+    #[cfg(rustos_ipc_phase_profile)]
+    kernel_ipc_runtime::api::endpoint::note_queued_reply_wake_returned(KernelReplyHandle::from_raw(reply));
     let _ = charge_server_phase(IpcServerPhase::ReplyWake, wake_mark);
     log_slow_ipc_reply(kind, reply, start_ticks, copy_ticks, reply_ticks, response_len);
     Ok(())
@@ -3646,6 +3648,8 @@ fn call_bound_service_endpoint_with_timeout(
         &[],
         reply_deadline,
     )?;
+    #[cfg(rustos_ipc_phase_profile)]
+    diagnostics::tag_queued_service_call(reply, service_id, request);
     let send_ticks = log_slow.then(crate::arch::rtc::ticks);
     let response = wait_for_service_reply_with_deadline_at(reply, reply_deadline, timeout_ms)?;
     if let (Some(start), Some(send)) = (start_ticks, send_ticks) {
@@ -3854,6 +3858,8 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
         &[],
         reply_deadline,
     )?;
+    #[cfg(rustos_ipc_phase_profile)]
+    diagnostics::tag_queued_service_call(reply, service_id, request);
     let (response, descriptors) =
         wait_for_reply_with_deadline(reply, handle_capacity, reply_deadline)?;
     let response = response.into_vec();

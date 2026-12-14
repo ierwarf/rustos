@@ -1,0 +1,2567 @@
+{
+  "version": 1,
+  "scopes": {
+    "block-read-admission": {
+      "path": "services/storaged/src/block.rs",
+      "symbol": "read_into_with_info",
+      "costs": {
+        "effect:block_read": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:Err": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:checked_byte_len": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:clear_read_cache": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:read_geometry": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:require_generation": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:require_unquarantined_for": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:macro:eprintln#3c6f30b9169484d9f5ec91cc9070e65e8db7b4fe804aa51847fa782b2d8367a4": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:eprintln#b2f419e0dc23c45609f72d306ea805aad905b24521fa1f5f8934f85463913697": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:eprintln#caa8715eda08d4fc9097c06e382cb22d2d156fb271b7c6106537d21ef6a8544c": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:inspect_err": [
+          3,
+          0,
+          3,
+          0
+        ],
+        "opaque:method:ok_or": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:out.len": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "dispatch-local-pick": {
+      "path": "kernel/ps/src/multitask/scheduler/local_dispatch.rs",
+      "symbol": "choose_local_next_with",
+      "costs": {
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:runnable_scan": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Ok": [
+          3,
+          1,
+          2,
+          1
+        ],
+        "opaque:fn:ScanTimer::start": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Some": [
+          4,
+          2,
+          2,
+          2
+        ],
+        "opaque:fn:candidate_is_admitted": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:fn:current_can_keep_running": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:donation_ledger::class_publication_sequence": [
+          3,
+          0,
+          3,
+          0
+        ],
+        "opaque:fn:fallback": [
+          13,
+          0,
+          13,
+          0
+        ],
+        "opaque:fn:observed_class": [
+          5,
+          2,
+          3,
+          2
+        ],
+        "opaque:fn:ordinary_voluntary_pick": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:prefer": [
+          10,
+          10,
+          0,
+          10
+        ],
+        "opaque:fn:prefer_local": [
+          5,
+          0,
+          5,
+          0
+        ],
+        "opaque:fn:qualify": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:runqueue::affinity_payload::last_cpu": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:runqueue::is_idle_slot": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:runqueue::local_runnable_sequence": [
+          3,
+          0,
+          3,
+          0
+        ],
+        "opaque:fn:runqueue::owner": [
+          3,
+          1,
+          2,
+          1
+        ],
+        "opaque:fn:runqueue::published_runnable_count": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:runqueue::vruntime": [
+          4,
+          1,
+          3,
+          1
+        ],
+        "opaque:fn:select_class_candidate": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:super::runtime_profile::owner::local": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:user_reservation_due": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:usize::from": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:current_is_live#e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855": [
+          4,
+          1,
+          3,
+          1
+        ],
+        "opaque:method:SHADOW_DISPATCHES.fetch_add": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:best_system.is_none": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:best_system.is_some": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:best_user.is_none": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:first_revalidation_failure.get_or_insert": [
+          3,
+          2,
+          1,
+          2
+        ],
+        "opaque:method:map": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:qualification.and_then": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:reserved_user.is_some": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:sampled.saturating_add": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:saturating_add": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:method:saturating_sub": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:unresolved.excludes": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:method:unresolved.record": [
+          4,
+          2,
+          2,
+          2
+        ],
+        "opaque:method:vruntime.saturating_add": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    "gpu-explicit-transfer": {
+      "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
+      "symbol": "RenderFile::transfer",
+      "costs": {
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:shadow_chunk": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Err": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:ShadowScratch::default": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:errno": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:read_current_struct": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:shadow_transfer_index": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:transfer_extent": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:u64::from": [
+          10,
+          0,
+          10,
+          0
+        ],
+        "opaque:method:bytes.div_ceil": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:cloned": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:get": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:min": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:ok_or": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:self.ensure_shadow": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "gpu-shadow-chunk": {
+      "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
+      "symbol": "RenderFile::transfer_shadow_chunk",
+      "costs": {
+        "effect:scratch_prefix": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:service_roundtrip": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "effect:shadow_publish": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:shadow_read": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Err": [
+          4,
+          0,
+          4,
+          0
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:errno": [
+          7,
+          3,
+          4,
+          3
+        ],
+        "opaque:fn:publish": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:shadow_delta::try_for_each_changed_run": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:usize::try_from": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:is_none_or": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:map_err": [
+          3,
+          1,
+          2,
+          1
+        ],
+        "opaque:method:offset.checked_add": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:self.lose": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:uploaded.len": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "gpu-shadow-delta": {
+      "path": "kernel/compat/src/user/sysops/virtgpu_render/shadow_delta.rs",
+      "symbol": "try_for_each_changed_run",
+      "costs": {
+        "effect:loop": [
+          3,
+          2,
+          1,
+          2
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:publish": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:debug_assert_eq#fefe7fcf8b41898a628a616b7552e881f45f4d412c19a8b95a45dce8d908c43d": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:after.chunks": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:before.chunks": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:enumerate": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:new.len": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:zip": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "gpu-shadow-scratch": {
+      "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
+      "symbol": "ShadowScratch::prefix",
+      "costs": {
+        "opaque:fn:Err": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:errno": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:method:len": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:map_err": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:resize": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:try_reserve_exact": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "gpu-shadow-stage": {
+      "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
+      "symbol": "RenderFile::stage_exec_shadow",
+      "costs": {
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:service_roundtrip": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:shadow_read": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Err": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Ok": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:Vec::new": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:errno": [
+          3,
+          3,
+          0,
+          3
+        ],
+        "opaque:fn:shadow_chunks": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:shadow_copy_args": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:and_then": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:clone": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:div_ceil": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:get": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:map_err": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:method:shadow.clone": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:staged.push": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:staged.try_reserve_exact": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:uploaded.resize": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:uploaded.try_reserve_exact": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    "gpu-shadow-sync": {
+      "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
+      "symbol": "RenderFile::sync_shadow",
+      "costs": {
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:shadow_chunk": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:ShadowScratch::default": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:shadow_chunks": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:shadow_copy_args": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    "gpu-virtio-exec": {
+      "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
+      "symbol": "RenderFile::execbuffer",
+      "costs": {
+        "effect:copy": [
+          3,
+          0,
+          3,
+          0
+        ],
+        "effect:lock": [
+          3,
+          0,
+          3,
+          0
+        ],
+        "effect:loop": [
+          3,
+          0,
+          3,
+          0
+        ],
+        "effect:scratch_prefix": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:service_roundtrip": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:shadow_chunk": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:shadow_transfer": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Err": [
+          8,
+          2,
+          6,
+          2
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:ShadowScratch::default": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Some": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Vec::new": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:crate::arch::rtc::monotonic_nanos": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:crate::user::syscall::linux::export_completed_virtgpu_fence": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:crate::user::syscall::linux::is_completed_sync_file": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:errno": [
+          6,
+          1,
+          5,
+          1
+        ],
+        "opaque:fn:gpu_rpc::fence_release": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:gpu_rpc::fence_wait_for_generation": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:i64::from": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:nucleus_core::debug::write_debugcon_only_line": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:read_current_struct": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:rpc_error": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:u32::from_ne_bytes": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:u64::from": [
+          7,
+          0,
+          7,
+          0
+        ],
+        "opaque:fn:write_current_struct": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:alloc::format#e343a82e1a2b41b53cfbe728d57c52724fe0ed67153ee17e608728a2822a5a2c": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:macro:alloc::format#e3d8fbb7fc5d1f3b6bbb966fb6bec8bf04b123a67a8951a1b35d81a034d84d5b": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:macro:matches#33ea70159de756f464a94902ebf34427b7a7eb0a412f4235056282d722fb1ace": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:RENDER_EXEC_FENCE_LOGS.fetch_add": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:RENDER_EXEC_IN_FENCE_LOGS.fetch_add": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:admit_submit": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:as_bytes": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:contains_key": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:handles.chunks_exact": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:is_multiple_of": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:len": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:listed.contains": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:listed.push": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:map": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:map_err": [
+          4,
+          1,
+          3,
+          1
+        ],
+        "opaque:method:max": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:saturating_abs": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:self.lose": [
+          4,
+          1,
+          3,
+          1
+        ],
+        "opaque:method:staged.iter": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:unwrap_or": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "input-ring-drain": {
+      "path": "services/inputd/src/main.rs",
+      "symbol": "drain_transport",
+      "costs": {
+        "effect:syscall": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Err": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:debug_line": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:last_errno": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:macro:format#3bece1f97c71483b0d6524caef8d1502a05b000c254312d8ef9ac49fe8b776f5": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:macro:format#4e4b7f475dd181d3847e8e8b522ba86570d668348e6be322fcea7855963e9095": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:min": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:records.as_mut_ptr": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:records.len": [
+          3,
+          0,
+          3,
+          0
+        ]
+      }
+    },
+    "ipc-user-payload": {
+      "path": "kernel/compat/src/user/syscall/linux/ipc_ops.rs",
+      "symbol": "copy_payload_from_user",
+      "costs": {
+        "effect:copy": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:Err": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:charge_phase": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:kernel_ipc_runtime::api::EndpointPayload::from_inline": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:kernel_ipc_runtime::api::EndpointPayload::from_vec": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:phase_mark": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:usize::try_from": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:expect": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:map_err": [
+          2,
+          0,
+          2,
+          0
+        ]
+      }
+    },
+    "mm-immutable-private": {
+      "path": "kernel/mm/src/memory/address_space/immutable.rs",
+      "symbol": "ProcessAddressSpace::privatize_immutable_pages",
+      "costs": {
+        "effect:collection_scan": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:copy": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:local_frame_take": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:loop": [
+          3,
+          1,
+          2,
+          1
+        ],
+        "effect:mm_flush": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:Err": [
+          3,
+          2,
+          1,
+          2
+        ],
+        "opaque:fn:Ok": [
+          3,
+          1,
+          2,
+          1
+        ],
+        "opaque:fn:PrivateFrameBatch::new": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Vec::new": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:VirtAddr::new": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:data_claim_result": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:drop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:higher_half_ptr": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:fn:page_addr": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:pager_fault_mapping::with_prepared_user_leaf_mut": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:phys::claim_data_leaf": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:phys::data_leaf_is_owned": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:phys::free_frame": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:phys::publish_data_leaf": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:phys::root_admits": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:without_range": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:as_u64": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:clear": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:entry.set_addr": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:expect": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:flags.intersects": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:frame.as_u64": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:iter": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:len": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:map": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:map_err": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:max": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:min": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:ok_or": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:push": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:saturating_sub": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:self.root_phys": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:method:self.translate_user_with_flags": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:source.as_u64": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:start.as_u64": [
+          4,
+          3,
+          1,
+          3
+        ],
+        "opaque:method:sum": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:try_reserve_exact": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:virt.as_u64": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "quantity:elements:fn:ptr::copy_nonoverlapping#10b3163fee91f42cf06d569cadb42dd373bbfc2e3de655c241675f677a2aa489": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    "mm-private-frame-refill": {
+      "path": "kernel/mm/src/memory/address_space/immutable.rs",
+      "symbol": "PrivateFrameBatch::take",
+      "costs": {
+        "effect:batch_frame_draw": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Err": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:remaining.min": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "mm-shootdown": {
+      "path": "kernel/hal/src/arch/tlb_shootdown.rs",
+      "symbol": "finish_shootdown",
+      "costs": {
+        "effect:ipi": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "effect:loop": [
+          5,
+          1,
+          4,
+          1
+        ],
+        "effect:mm_flush": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:core::sync::atomic::fence": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:crate::debug::record_milestone": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:current_cpu_index": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:interrupts::disable": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:interrupts::enable": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:invalidate_local": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:note_wait_under_lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:nucleus_core::util::lockdep::first_held_spin_class_except": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:paravirtual_flush_claimed": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:paravirtual_skip_admissible": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:scope_root": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:service_requests": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:shootdown_target_is_required": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:spin_loop": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:fn:stripe": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:super::clock::SpinDeadline::start": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:super::smp::cpu_count": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:super::smp::snapshot": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:u64::from": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:assert#5db3ffd1819f6687f07407e3d552707bf96b7a74c2d7db980dc272335337a952": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:macro:assert_ne#7bbbd4bba20a8ab15627fe9a1e620c101179aa56794321a1196ff1e09442f9e4": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:panic#4860174fe6e60628f2f90e8090437168c29a3a3b778d8acf6eae649dfd032c11": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:panic#7b7eac55e9f7a5442cacc4c8899e1cc6c8b5a6ebf6f58100801cb48309c2f53f": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:panic#bc8169c2fae037fb2e5445f1da95e53e2c1047c6f82e5cec4f2f0a3f1c9a488c": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:acknowledgements.iter_mut": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:checked_add": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:deadline.elapsed_nanos": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:elapsed.saturating_add": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:enumerate": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:expect": [
+          3,
+          1,
+          2,
+          1
+        ],
+        "opaque:method:fetch_add": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:fetch_or": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:load": [
+          6,
+          5,
+          1,
+          5
+        ],
+        "opaque:method:store": [
+          4,
+          3,
+          1,
+          3
+        ],
+        "opaque:method:unwrap_or_else": [
+          2,
+          2,
+          0,
+          2
+        ]
+      }
+    },
+    "net-ring-receive": {
+      "path": "kernel/io-manager/src/io/dvm_network.rs",
+      "symbol": "receive_batch_into",
+      "costs": {
+        "effect:copy": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Err": [
+          4,
+          0,
+          4,
+          0
+        ],
+        "opaque:fn:Ok": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:authorized_lease": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:fence": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:net_broker_batch_record_len": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:read_u32": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:fn:rx_slot": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:validate_dvm_ethernet_frame_prefix": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:wait_arm": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:write_u32": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:doorbell.after_transmit": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:is_ok": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:lease.is_active": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:len.min": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:ok_or": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:method:prefix.as_mut_ptr": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:producer.wrapping_sub": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:sink.len": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:sink.write_bytes": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:slot.add": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:state.as_mut": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:to_le_bytes": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:wrapping_add": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "quantity:bytes:fn:rep_movsb#e6ef37241e25aeed4df2e336bd7dee178f741712c9df32e34c2fe8758784b627": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    "net-stream-send": {
+      "path": "kernel/compat/src/user/syscall/linux/stream_tx.rs",
+      "symbol": "try_send",
+      "costs": {
+        "effect:collection_scan": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:copy": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Arc::ptr_eq": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Err": [
+          5,
+          5,
+          0,
+          5
+        ],
+        "opaque:fn:Ok": [
+          7,
+          7,
+          0,
+          7
+        ],
+        "opaque:fn:Some": [
+          5,
+          5,
+          0,
+          5
+        ],
+        "opaque:fn:current_wait_interrupted": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:ipc_ops::notify_owned_endpoint": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:multitask::cond_resched": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:stream_wait::publication_barrier": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:stream_wait::take": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:wait_for_stream_event": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:with_binding": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:fn:with_publication": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:as_mut": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:clone": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:copied.is_ok": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:copied.map": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:free.min": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:head.wrapping_add": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:header": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:load": [
+          3,
+          3,
+          0,
+          3
+        ],
+        "opaque:method:p.filter": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:store": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:unwrap": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:wrapping_sub": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    "vfs-job-control": {
+      "path": "services/vfsd/src/open_billing.rs",
+      "symbol": "OpenDescriptionBilling::control_retry",
+      "costs": {
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:service_roundtrip": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:Err": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:fn:Ok": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:matches#01c0591b9e70bd1ec628b52499dc92eecd1c16435a3044934f7110a7d62672c3": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    "vfs-positioned-dir": {
+      "path": "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta.rs",
+      "symbol": "getdents_pinned",
+      "costs": {
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:service_roundtrip": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:Err": [
+          5,
+          0,
+          5,
+          0
+        ],
+        "opaque:fn:Ok": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:copy_out": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:ensure_vfs_status": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:install_positioned_dir_page": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:ipc_ops::service_endpoint_epoch": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:fn:new_vfs_request": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:settle_vfs_cursor_mutation": [
+          4,
+          0,
+          4,
+          0
+        ],
+        "opaque:fn:super::vfs_socket::RemoteVfsRefGuard::acquire": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:vfs_getdents_status": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:len": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:remote.cursor": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:remote.remote_id": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:remote.uses_positioned_directory": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "win32-iocp-depth": {
+      "path": "kernel/ps/src/user/win32_sync.rs",
+      "symbol": "Win32IoCompletionQueue::depth",
+      "costs": {
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:len": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:min": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "win32-iocp-post": {
+      "path": "kernel/ps/src/user/win32_sync.rs",
+      "symbol": "Win32IoCompletionQueue::push",
+      "costs": {
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:queue_mutation": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "win32-iocp-post-and-wake": {
+      "path": "kernel/compat/src/user/syscall/windows/sync/iocp.rs",
+      "symbol": "post_completion",
+      "costs": {
+        "opaque:fn:port_queue": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:wake_iocp_waiter": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:object.id": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:push": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "win32-iocp-remove": {
+      "path": "kernel/ps/src/user/win32_sync.rs",
+      "symbol": "Win32IoCompletionQueue::pop_batch",
+      "costs": {
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:queue_mutation": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:Vec::new": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:collect": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:min": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:packets.len": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "win32-iocp-requeue": {
+      "path": "kernel/ps/src/user/win32_sync.rs",
+      "symbol": "Win32IoCompletionQueue::requeue_front",
+      "costs": {
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:loop": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "effect:queue_mutation": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:prefix.iter": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:rev": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "win32-iocp-wait": {
+      "path": "kernel/compat/src/user/syscall/windows/sync/iocp.rs",
+      "symbol": "dequeue_blocking",
+      "costs": {
+        "effect:blocking_wait": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:loop": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "effect:port_queue": [
+          3,
+          3,
+          0,
+          3
+        ],
+        "opaque:fn:Err": [
+          4,
+          3,
+          1,
+          3
+        ],
+        "opaque:fn:Ok": [
+          7,
+          7,
+          0,
+          7
+        ],
+        "opaque:fn:Some": [
+          3,
+          3,
+          0,
+          3
+        ],
+        "opaque:fn:clear_sync_waiter": [
+          4,
+          4,
+          0,
+          4
+        ],
+        "opaque:fn:crate::arch::rtc::arm_sleep_waiter_until": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:crate::arch::rtc::disarm_sleep_waiter": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:deadline_from_nt_timeout": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:multitask::arm_block_current_task": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:multitask::cancel_block_current_task": [
+          4,
+          4,
+          0,
+          4
+        ],
+        "opaque:fn:multitask::cond_resched": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:multitask::current_user_thread_id": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:port_queue": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:register_sync_waiter": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:macro:matches#a5609b5edecd57b694bc63b070d80f1993d4c9bd47d450311dda89c31da3caef": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:committed.is_none": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:deadline.is_some": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:final_pop.is_empty": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:object.id": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:popped.is_empty": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:recheck.is_empty": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:tick.reached": [
+          3,
+          3,
+          0,
+          3
+        ],
+        "opaque:method:unwrap_or": [
+          1,
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    "win32-iocp-wake": {
+      "path": "kernel/compat/src/user/syscall/windows/sync/iocp.rs",
+      "symbol": "wake_iocp_waiter",
+      "costs": {
+        "effect:collection_scan": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:lock": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:collect_locked": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:fn:wake_tasks": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:iter": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    }
+  }
+}

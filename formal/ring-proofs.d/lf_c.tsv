@@ -1,10 +1,8 @@
 # lane_lf registry rows for agent c (source/rule/mirror/proof); same format as lf.tsv
-# The frame descriptor ledger is one production file with three children
-# (`api`, `encoding`, `anon_run`). Each child is its own source copied under
-# OUT_DIR, and the parent's `mod` declaration is retargeted with `#[path]` to that
-# copy, so the children keep their retargeting. The children use group
-# `lfc_child`: they are reached only through the parent's `#[path]` rule and are
-# never lane modules (a lane_lf child would not see `super::*` items).
+# The ledger's `api`, `encoding` and `anon_run` children use group lfc_child
+# because they need the parent's super::* scope; only the parent's #[path]
+# rules include them. The stand-alone mapping_growth child also has a root
+# entry for its own Loom/Shuttle witnesses (cow_mapping_growth.tsv).
 # Loom only: the ledger consumes `charge` and `kmem_charge`, which are loom-only
 # (shuttle 0.9.1's `fetch_update` is not atomic when its closure performs another
 # atomic operation; see lane_lf_concurrency.rs).
@@ -19,6 +17,7 @@ rule	lfc_fdl	use crate::memory::{charge, kmem_charge};	use super::lf_charge as c
 rule	lfc_fdl	mod api;	#[path = "lfc_fdl_api.rs"] mod api;
 rule	lfc_fdl	mod anon_run;	#[path = "lfc_fdl_anon_run.rs"] mod anon_run;
 rule	lfc_fdl	mod encoding;	#[path = "lfc_fdl_encoding.rs"] mod encoding;
+rule	lfc_fdl	mod mapping_growth;	#[path = "cow_mapping_growth.rs"] mod mapping_growth;
 rule	lfc_fdl	    const fn empty() -> Self {	    pub fn empty() -> Self {
 rule	lfc_fdl	pub static FRAME_DESCRIPTORS: FrameDescriptorLedger = FrameDescriptorLedger::empty();	pub static FRAME_DESCRIPTORS: crate::ProofTable<FrameDescriptorLedger> = crate::ProofTable::new();
 rule	lfc_fdl_api	FRAME_DESCRIPTORS.	FRAME_DESCRIPTORS.table().

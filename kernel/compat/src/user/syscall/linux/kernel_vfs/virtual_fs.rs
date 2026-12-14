@@ -28,15 +28,17 @@ pub enum VirtualDevKind {
 }
 
 impl VirtualDevKind {
+    /// Nodes the kernel serves itself; every other device node is vfsd's.
+    const NODES: [(&'static str, Self); 5] = [
+        ("/dev/null", Self::Null),
+        ("/dev/zero", Self::Zero),
+        ("/dev/full", Self::Full),
+        ("/dev/random", Self::Random),
+        ("/dev/urandom", Self::Urandom),
+    ];
+
     pub fn from_path(abs: &str) -> Option<Self> {
-        match abs {
-            "/dev/null" => Some(Self::Null),
-            "/dev/zero" => Some(Self::Zero),
-            "/dev/full" => Some(Self::Full),
-            "/dev/random" => Some(Self::Random),
-            "/dev/urandom" => Some(Self::Urandom),
-            _ => None,
-        }
+        Self::NODES.iter().find(|(path, _)| *path == abs).map(|(_, kind)| *kind)
     }
 
     pub const fn minor(self) -> u32 {
@@ -159,7 +161,9 @@ pub fn sys_meta(abs: &str, node: VirtualSysNode) -> VfsMeta {
 pub fn sys_dir_entries(node: VirtualSysNode) -> Option<Vec<VfsDirEntry>> {
     let children: &[(&str, &str, bool)] = match node {
         VirtualSysNode::RootDir => &[
+            ("bus", "/sys/bus", true),
             ("class", "/sys/class", true),
+            ("dev", "/sys/dev", true),
             ("devices", "/sys/devices", true),
             ("fs", "/sys/fs", true),
             ("kernel", "/sys/kernel", true),

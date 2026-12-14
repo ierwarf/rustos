@@ -93,6 +93,11 @@ pub enum AddressSpaceError {
     HugePageConflict,
     OutOfFrames,
     InvalidFrameOwnership,
+    // Appended: linux-fork-stage has historically packed the discriminant.
+    ForkMetadataAllocation,
+    CowMappingPoolExhausted,
+    ForkRootQuota,
+    CowAliasCountOverflow,
 }
 
 pub(crate) fn data_claim_result(claim: phys::DataClaim) -> Result<(), AddressSpaceError> {
@@ -116,6 +121,44 @@ struct ClonedLeaf {
     shared_alias: Option<phys::SharedAliasTicket>,
     /// The parent's PTE flags before the fork downgrade (restored on failure).
     parent_flags: PageTableFlags,
+}
+
+/// Blocks keep rollback storage proportional to resident leaves without a
+/// single large contiguous heap allocation just to clone a sparse space.
+struct ForkJournal<T> {
+    blocks: Vec<Vec<T>>,
+    len: usize,
+}
+
+impl<T> ForkJournal<T> {
+    const BLOCK: usize = 256;
+
+    fn reserve_next(&mut self, count: usize) -> Result<(), AddressSpaceError> {
+        let end = self.len.checked_add(count).ok_or(AddressSpaceError::ForkMetadataAllocation)?;
+        let missing = end.div_ceil(Self::BLOCK).saturating_sub(self.blocks.len());
+        self.blocks.try_reserve(missing).map_err(|_| AddressSpaceError::ForkMetadataAllocation)?;
+        for _ in 0..missing {
+            let mut block = Vec::new();
+            block.try_reserve_exact(Self::BLOCK).map_err(|_| AddressSpaceError::ForkMetadataAllocation)?;
+            self.blocks.push(block);
+        }
+        Ok(())
+    }
+
+    fn push_reserved(&mut self, value: T) {
+        let block = &mut self.blocks[self.len / Self::BLOCK];
+        assert!(block.len() < Self::BLOCK && block.len() < block.capacity());
+        block.push(value);
+        self.len += 1;
+    }
+
+    fn get(&self, index: usize) -> &T {
+        &self.blocks[index / Self::BLOCK][index % Self::BLOCK]
+    }
+
+    fn get_mut(&mut self, index: usize) -> &mut T {
+        &mut self.blocks[index / Self::BLOCK][index % Self::BLOCK]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -325,11 +368,8 @@ impl ProcessAddressSpace {
         // Only page-table pages are recorded here; the leaves themselves are
         // read straight from each 512-entry page below, so the walk neither
         // allocates per leaf nor re-translates an address it already holds.
-        let (leaf_pages, leaf_count) = self.owned_leaf_table_pages()?;
-        let mut cloned_leaves = Vec::new();
-        cloned_leaves
-            .try_reserve_exact(leaf_count)
-            .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        let leaf_pages = self.owned_leaf_table_pages()?;
+        let mut cloned_leaves = ForkJournal { blocks: Vec::new(), len: 0 };
         // The child mapper acquires its own mutation stripe. Clone immutable
         // aliases before taking the parent stripe to avoid nested class-38
         // locks; the caller's fork hold still excludes parent VMA mutation.
@@ -367,11 +407,8 @@ impl ProcessAddressSpace {
                 if pending_len != 0 {
                     let count = pending_len;
                     pending_len = 0;
-                    let needed = cloned_leaves.len().saturating_add(count);
-                    if needed > cloned_leaves.capacity()
-                        && cloned_leaves.try_reserve(count).is_err()
-                    {
-                        fail!(AddressSpaceError::OutOfFrames);
+                    if let Err(error) = cloned_leaves.reserve_next(count) {
+                        fail!(error);
                     }
                     if let Err(error) = phys::prepare_shared_alias_run(
                         parent_root,
@@ -380,9 +417,9 @@ impl ProcessAddressSpace {
                         &mut pending_tickets[..count],
                     ) {
                         let mapped = match error {
-                            phys::SharedAliasRunError::OutOfFrames => {
-                                AddressSpaceError::OutOfFrames
-                            }
+                            phys::SharedAliasRunError::RootQuota => AddressSpaceError::ForkRootQuota,
+                            phys::SharedAliasRunError::MappingPoolExhausted => AddressSpaceError::CowMappingPoolExhausted,
+                            phys::SharedAliasRunError::AliasCountOverflow => AddressSpaceError::CowAliasCountOverflow,
                             phys::SharedAliasRunError::InvalidFrameOwnership => {
                                 AddressSpaceError::InvalidFrameOwnership
                             }
@@ -419,7 +456,7 @@ impl ProcessAddressSpace {
                     }
                     phys::publish_shared_alias_run(&pending_tickets[..count]);
                     for i in 0..count {
-                        cloned_leaves.push(ClonedLeaf {
+                        cloned_leaves.push_reserved(ClonedLeaf {
                             virtual_address: VirtAddr::new(pending_requests[i].new_va),
                             child_frame_phys: pending_requests[i].frame_phys,
                             shared_alias: Some(pending_tickets[i]),
@@ -505,10 +542,8 @@ impl ProcessAddressSpace {
                 }
 
                 flush_shared_run!(child_table);
-                if cloned_leaves.len() == cloned_leaves.capacity()
-                    && cloned_leaves.try_reserve(1).is_err()
-                {
-                    fail!(AddressSpaceError::OutOfFrames);
+                if let Err(error) = cloned_leaves.reserve_next(1) {
+                    fail!(error);
                 }
                 if flags.contains(COW_USER_LEAF)
                     && phys::data_leaf_cow_identity(parent_root, virt_address, src_phys.as_u64())
@@ -523,13 +558,14 @@ impl ProcessAddressSpace {
                 let Some(dst_phys) = phys::alloc_frame_user() else {
                     fail!(AddressSpaceError::OutOfFrames);
                 };
-                if let Err(error) = data_claim_result(phys::claim_data_leaf(
-                    child_root,
-                    virt_address,
-                    dst_phys.as_u64(),
-                )) {
+                let claim = phys::claim_data_leaf(child_root, virt_address, dst_phys.as_u64());
+                if claim != phys::DataClaim::Claimed {
                     phys::free_frame(dst_phys);
-                    fail!(error);
+                    fail!(if claim == phys::DataClaim::Quota {
+                        AddressSpaceError::ForkRootQuota
+                    } else {
+                        AddressSpaceError::InvalidFrameOwnership
+                    });
                 }
                 // SAFETY: `src_phys` is the parent's leaf, read from its PTE
                 // under the mutation stripe and ownership-checked above;
@@ -565,7 +601,7 @@ impl ProcessAddressSpace {
                     fail!(error);
                 }
                 phys::publish_data_leaf(child_root, virt_address, dst_phys.as_u64());
-                cloned_leaves.push(ClonedLeaf {
+                cloned_leaves.push_reserved(ClonedLeaf {
                     virtual_address: virt,
                     child_frame_phys: dst_phys.as_u64(),
                     shared_alias: None,
@@ -580,20 +616,21 @@ impl ProcessAddressSpace {
         // directory walk. The flag word is re-read from the live PTE (not the
         // pass-1 snapshot) so hardware accessed/dirty updates are preserved.
         let mut done = 0_usize;
-        while done < cloned_leaves.len() {
-            let table_key = cloned_leaves[done].virtual_address.as_u64() >> 21;
-            let run_end = done
-                + cloned_leaves[done..]
-                    .iter()
-                    .take_while(|leaf| leaf.virtual_address.as_u64() >> 21 == table_key)
-                    .count();
-            let first = cloned_leaves[done].virtual_address;
+        while done < cloned_leaves.len {
+            let first = cloned_leaves.get(done).virtual_address;
+            let table_key = first.as_u64() >> 21;
+            let mut run_end = done + 1;
+            while run_end < cloned_leaves.len
+                && cloned_leaves.get(run_end).virtual_address.as_u64() >> 21 == table_key
+            {
+                run_end += 1;
+            }
             let mut failure = None;
             match self.leaf_pt_mut(first) {
                 Err(error) => failure = Some(error),
                 Ok(table) => {
                     for index in done..run_end {
-                        let leaf = &mut cloned_leaves[index];
+                        let leaf = cloned_leaves.get_mut(index);
                         if leaf.shared_alias.is_none() {
                             continue;
                         }
@@ -618,7 +655,7 @@ impl ProcessAddressSpace {
                 }
             }
             if let Some(error) = failure {
-                restore_parent_flags(self, &cloned_leaves[..done]);
+                restore_parent_flags(self, &cloned_leaves, done);
                 rollback_cloned_leaves(&mut cloned, &cloned_leaves);
                 drop(mutation);
                 return Err(error);
@@ -1287,20 +1324,16 @@ impl<'a> RegionCursor<'a> {
 
 /// Re-installs the pre-fork flags of every parent leaf that pass 2 already
 /// downgraded (`leaves` is exactly that prefix).
-fn restore_parent_flags(space: &mut ProcessAddressSpace, leaves: &[ClonedLeaf]) {
-    for leaf in leaves
-        .iter()
-        .rev()
-        .filter(|leaf| leaf.shared_alias.is_some())
-    {
+fn restore_parent_flags(space: &mut ProcessAddressSpace, leaves: &ForkJournal<ClonedLeaf>, done: usize) {
+    for leaf in (0..done).rev().map(|index| leaves.get(index)).filter(|leaf| leaf.shared_alias.is_some()) {
         space
             .set_user_page_flags_exact_without_flush(leaf.virtual_address, leaf.parent_flags)
             .expect("fork COW rollback lost a parent leaf");
     }
 }
 
-fn rollback_cloned_leaves(space: &mut ProcessAddressSpace, leaves: &[ClonedLeaf]) {
-    for leaf in leaves.iter().rev().copied() {
+fn rollback_cloned_leaves(space: &mut ProcessAddressSpace, leaves: &ForkJournal<ClonedLeaf>) {
+    for leaf in (0..leaves.len).rev().map(|index| *leaves.get(index)) {
         let unmapped = space
             .unmap_user_page(leaf.virtual_address)
             .expect("fork COW rollback lost a child leaf");

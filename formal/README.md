@@ -62,9 +62,10 @@ mutant failures, and unbounded execution. See
 SPEC_MUTATION_CONTRACT.md for the one-mutant, named-invariant,
 counterexample-trace protocol.
 `CONCURRENCY_TRIANGLE_CONTRACT.md` defines the complementary bounded Loom,
-Shuttle PCT, and x86_64 herd7 lanes. It requires a source/model/flow binding
-and rejects both TLA+ and litmus survivors, so a green checker cannot be
-credited for an empty property or a non-sensitive order assertion.
+Shuttle PCT, and herd7 lanes. Triangle claims require a source/model/flow
+binding; the same herd7 gate checks separately registered local x86_64 and
+RC11 atomic edges. Litmus mutants must reach the same bad outcome the
+baseline forbids.
 The scheduler local-frame entry runs Kani on the production custody predicate
 in `rustos-scheduler-frame-gate`, and source-anchored Loom/Shuttle tests on a
 single reader racing a generation change and owner claim. The separately

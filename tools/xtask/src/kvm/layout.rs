@@ -20,11 +20,17 @@ mod input_completion_bench_tests {
 }
 
 fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> {
-    if !config.boot_disk_image.is_file() {
-        bail!(
-            "missing RustOS boot disk {}; run `cargo xtask build` first",
-            config.boot_disk_image.display()
-        );
+    let dvm_ram_mib = dvm_guest_memory_mib(options)?;
+    for (what, image) in [
+        ("ESP disk", &config.esp_disk_image),
+        ("system disk", &config.system_disk_image),
+    ] {
+        if !image.is_file() {
+            bail!(
+                "missing RustOS {what} {}; run `cargo xtask build` first",
+                image.display()
+            );
+        }
     }
     if !config.cloud_hypervisor_firmware.is_file() {
         bail!(
@@ -38,7 +44,8 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
     // option delimiters would split the option value and inject properties.
     for path in [
         &run_dir,
-        &config.boot_disk_image,
+        &config.esp_disk_image,
+        &config.system_disk_image,
         &config.cloud_hypervisor_firmware,
         &config.cloud_hypervisor_bin,
     ] {
@@ -53,10 +60,11 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
             run_dir.display()
         )
     })?;
-    // Normal interactive KVM sessions do not alter the boot image. QEMU's
-    // snapshot mode below protects it from guest writes, avoiding a full disk
-    // copy on every F5. Only proof options that patch private boot content
-    // receive a per-run image.
+    // The RustOS VM boots the ESP disk and the system disk read-only and never
+    // changes either. Everything a run may change lives on the OS disk, which
+    // only the storage DVM attaches: a private per-run image, or the user's
+    // `--os-disk`. Proof options that patch private contracts write them into
+    // the OS disk's system partition, which the next run rewrites.
     let needs_private_contracts = options.min_ui_fps.is_some()
         || options.exercise_network
         || options.smp_ring3_qualification
@@ -64,6 +72,8 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
         || options.oom_hog
         || options.proc_stress
         || options.local_fd_probe
+        || options.virtgpu_render_probe
+        || options.gpu_pool_probe
         || options.chrome_compat_probe
         || options.fault_probe
         || options.library_map_probe
@@ -75,50 +85,8 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
         // Refuse an unknown id before spending a boot on it.
         validate_launch_desktop_registered(&config.image_dir.join("usr/share/applications"), id)?;
     }
-    let runtime_disk = if needs_private_contracts {
-        let runtime_disk = run_dir.join("rustos-kvm.img");
-        copy_sparse_file(&config.boot_disk_image, &runtime_disk).with_context(|| {
-            format!(
-                "failed to create KVM runtime disk from {}",
-                config.boot_disk_image.display()
-            )
-        })?;
-        runtime_disk
-    } else {
-        config.boot_disk_image.clone()
-    };
-    if needs_private_contracts {
-        write_private_kvm_contracts(
-            &runtime_disk,
-            // `--exercise-network` alone must still publish the contract:
-            // runtimed arms netprobe's QEMU-gateway mode only from it, and
-            // without the file netprobe silently probes a public address.
-            (private_ui_profile_requested(options)
-                || options.exercise_network
-                || options.chrome_web_probe)
-                .then_some((
-                    private_ui_profile_requested(options),
-                    options.exercise_network,
-                    options.exercise_google_ping,
-                    // Only the Chrome web probe reads client pixels; its
-                    // `--screendump` has no surface to capture under virgl.
-                    options.chrome_web_probe,
-                )),
-            options
-                .smp_ring3_qualification
-                .then_some(options.rustos_vcpus),
-            options.ipcbench_probe.as_deref(),
-            options.oom_hog,
-            options.proc_stress,
-            options.local_fd_probe,
-            options.chrome_compat_probe.then_some(options.chrome_probe_persist.as_deref()),
-            options.fault_probe,
-            options.library_map_probe.then(|| library_probe_contract(options.library_reclaim_probe)),
-            options.release_stage_probe,
-            options.app_dmabuf_probe,
-            options.mmap_cost_probe.then_some(options.mmap_cost_sizes_mib.as_slice()),
-            options.launch_desktop.as_deref(),
-        )?;
+    if needs_private_contracts && !options.dvm_block_shmem {
+        bail!("private KVM contracts live on the OS disk and need --dvm-block-shmem");
     }
     // Any physical VFIO device makes QEMU map every file-backed guest memory
     // region into its IOMMUFD IOAS, which write-pins it, so those backings must
@@ -163,6 +131,19 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
     } else {
         None
     };
+    // The A0v GPU pool: one tmpfs file mapped by RustOS as a virtio-pmem window
+    // and by the DVM as its NUMA node 1 memory zone (docs/ai/chrome-gpu-a0v-pool-window.md).
+    let gpu_pool = if options.gpu_pool_probe {
+        let directory = display_backing_dir
+            .as_ref()
+            .context("--gpu-pool-probe lost its tmpfs backing directory")?;
+        let bytes = options.gpu_pool_mib.context("--gpu-pool-probe has no resolved pool size")? * GPU_POOL_MIB_BYTES;
+        let file = directory.path().join("gpu-pool.pmem");
+        create_gpu_pool_backing(&file, bytes)?;
+        Some(GpuPoolLayout { file, bytes })
+    } else {
+        None
+    };
     let dvm_display_doorbell = gui_dvm_surfaces
         .as_ref()
         .map(|_| run_dir.join("dvm-display-doorbell.sock"));
@@ -189,63 +170,72 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
     } else {
         (None, None)
     };
+    let (dvm_gpu_rpc_shmem, dvm_gpu_rpc_doorbell) = if options.dvm_gpu_rpc {
+        let path = shmem_dir.join("dvm-gpu-rpc.ivshmem");
+        create_dvm_gpu_rpc_shmem(&path)?;
+        (Some(path), Some(run_dir.join("dvm-gpu-rpc-doorbell.sock")))
+    } else {
+        (None, None)
+    };
     let (dvm_block_aperture, dvm_block_doorbell, dvm_block_disk) = if options.dvm_block_shmem {
-        let disk = run_dir.join("dvm-block-disk.img");
-        if !options.writable_storage {
-            // The storage DVM becomes the authoritative VFS backing store as soon
-            // as the block relay is admitted. Copy the already-private runtime
-            // image so KVM-only registry overrides are visible through both the
-            // bootstrap disk and the post-handoff DVM path. Copying the pristine
-            // build image here silently discarded profiling/network overrides and
-            // made their acceptance gates observe a different filesystem view.
-            copy_sparse_file(&runtime_disk, &disk).with_context(|| {
-                format!(
-                    "create private storage-DVM disk from {}",
-                    runtime_disk.display()
-                )
-            })?;
-            fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))?;
-            sync_private_dvm_block_snapshot(&disk, &run_dir)?;
-            let aperture = shmem_dir.join("dvm-block.ivshmem");
-            create_dvm_block_aperture(&aperture, &disk, &config.storage_epoch_signing_key)?;
-            (
-                Some(aperture),
-                Some(run_dir.join("dvm-block-doorbell.sock")),
-                Some(disk),
-            )
-        } else {
-            const WRITABLE_DATA_PART_BYTES: u64 = 36 * 1024 * 1024;
-            // A persistent data disk keeps partition 2 (user data) across
-            // runs; partition 1 is always rewritten from the fresh boot image.
-            // An existing file is only ever replaced by a validated carry-over
-            // built beside it, never reformatted.
-            let (disk, previous) = match options.data_disk.as_deref() {
-                Some(path) => (path.to_path_buf(), path.exists().then_some(path)),
-                None => (disk, None),
-            };
-            crate::stage::write_gpt_boot_plus_data_image(
-                &runtime_disk,
+        let disk = prepare_os_disk(config, options, &run_dir)?;
+        if needs_private_contracts {
+            write_private_kvm_contracts(
                 &disk,
-                WRITABLE_DATA_PART_BYTES,
-                previous,
-            )
-            .with_context(|| {
-                format!(
-                    "create writable GPT storage-DVM disk {} from {}",
-                    disk.display(),
-                    runtime_disk.display()
-                )
-            })?;
-            fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))?;
-            sync_private_dvm_block_snapshot(&disk, &run_dir)?;
-            let aperture = shmem_dir.join("dvm-block.ivshmem");
-            create_writable_dvm_block_aperture(&aperture, &disk, &config.storage_epoch_signing_key)?;
-            (
-                Some(aperture),
-                Some(run_dir.join("dvm-block-doorbell.sock")),
-                Some(disk),
-            )
+                // `--exercise-network` alone must still publish the contract:
+                // runtimed arms netprobe's QEMU-gateway mode only from it, and
+                // without the file netprobe silently probes a public address.
+                (private_ui_profile_requested(options)
+                    || options.exercise_network
+                    || options.chrome_web_probe || options.chrome_gpu_launch_probe)
+                    .then_some((
+                        private_ui_profile_requested(options),
+                        options.exercise_network,
+                        options.exercise_google_ping,
+                        // The SHM web probe reads client pixels; the PRIME
+                        // diagnostic checks DVM scanout instead.
+                        options.chrome_web_probe,
+                    )),
+                options
+                    .smp_ring3_qualification
+                    .then_some(options.rustos_vcpus),
+                options.ipcbench_probe.as_deref(),
+                options.oom_hog,
+                options.proc_stress,
+                options.local_fd_probe,
+                options.virtgpu_render_probe.then(|| virtgpu_probe_contract(options.mesa_virgl_probe)),
+                gpu_pool.as_ref().map(|pool| gpu_pool_probe_contract(pool.bytes)),
+                options.chrome_compat_probe.then_some(options.chrome_probe_persist.as_deref()),
+                options.fault_probe,
+                options.library_map_probe.then(|| library_probe_contract(options.library_reclaim_probe)),
+                options.release_stage_probe,
+                options.app_dmabuf_probe,
+                options.mmap_cost_probe.then_some(options.mmap_cost_sizes_mib.as_slice()),
+                options.launch_desktop.as_deref(),
+                options.chrome_gpu_launch_probe,
+            )?;
         }
+        fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))?;
+        sync_private_dvm_block_snapshot(&disk, &run_dir)?;
+        let aperture = shmem_dir.join("dvm-block.ivshmem");
+        if options.writable_storage {
+            for extra in &options.disks {
+                ensure_data_disk(extra)?;
+            }
+            create_writable_dvm_block_aperture(
+                &aperture,
+                &disk,
+                &options.disks,
+                &config.storage_epoch_signing_key,
+            )?;
+        } else {
+            create_dvm_block_aperture(&aperture, &disk, &config.storage_epoch_signing_key)?;
+        }
+        (
+            Some(aperture),
+            Some(run_dir.join("dvm-block-doorbell.sock")),
+            Some(disk),
+        )
     } else {
         for stale in [run_dir.join("dvm-block-disk.img"), shmem_dir.join("dvm-block.ivshmem")] {
             if stale.exists() {
@@ -315,7 +305,9 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
     Ok(KvmLayout {
         run_dir,
         guest_cid: guest_cid_for_process(std::process::id()),
-        runtime_disk,
+        dvm_ram_mib,
+        esp_disk: config.esp_disk_image.clone(),
+        system_disk: config.system_disk_image.clone(),
         debugcon_log,
         rustos_serial_log,
         dvm_serial_log,
@@ -338,13 +330,22 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
         gui_dvm_surfaces,
         gui_dvm_pixels,
         gui_dvm_app_buffers,
+        gpu_pool,
         display_geometry,
         dvm_display_doorbell,
         dvm_network_shmem,
         dvm_network_doorbell,
+        dvm_gpu_rpc_shmem,
+        dvm_gpu_rpc_doorbell,
+        dvm_gpu_rpc_server: GpuRpcDoorbellSlot::default(),
         dvm_block_aperture,
         dvm_block_doorbell,
         dvm_block_disk,
+        dvm_block_extra_disks: if options.writable_storage {
+            options.disks.clone()
+        } else {
+            Vec::new()
+        },
         writable_storage: options.writable_storage,
     })
 }
@@ -413,6 +414,28 @@ fn create_dvm_input_ring(path: &Path) -> Result<()> {
         .with_context(|| format!("write DVM input-ring header {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("sync DVM input-ring backing {}", path.display()))?;
+    fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Initial `RSDVMGR1` aperture: generation 1, no flags, empty rings, zeroed
+/// heap. Only the L0 owner may (re)create it, with every guest stopped.
+fn create_dvm_gpu_rpc_shmem(path: &Path) -> Result<()> {
+    if path.to_string_lossy().contains(',') {
+        bail!("KVM gpu-rpc path contains an unsupported ivshmem option separator: {}", path.display());
+    }
+    let header = DvmGpuRpcTransportHeader::new(1)
+        .encode()
+        .context("refusing to create invalid DVM gpu-rpc header")?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.set_len(DVM_GPU_RPC_REGION_BYTES)?;
+    file.write_all(&header)?;
+    file.sync_all()?;
     fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
@@ -691,7 +714,7 @@ fn verify_dvm_block_ready_generation(layout: &KvmLayout, expected_generation: u6
     let disk = layout
         .dvm_block_disk
         .as_deref()
-        .context("storage-DVM proof lost its private backing disk")?;
+        .context("storage-DVM proof lost its OS disk")?;
     let mut file = std::fs::File::open(aperture)
         .with_context(|| format!("open live DVM block aperture {}", aperture.display()))?;
     let mut bytes = [0_u8; DVM_BLOCK_HEADER_RECORD_BYTES];
@@ -717,6 +740,13 @@ fn verify_dvm_block_ready_generation(layout: &KvmLayout, expected_generation: u6
             .len();
         if !dvm_storage_header_geometry_matches(&header, disk_bytes) {
             bail!("live writable DVM block geometry diverged from the private backing disk");
+        }
+        if header.extra_disks as usize != layout.dvm_block_extra_disks.len() {
+            bail!(
+                "live writable DVM block transport announces {} extra disks, the run attached {}",
+                header.extra_disks,
+                layout.dvm_block_extra_disks.len()
+            );
         }
         return Ok(());
     }
@@ -768,16 +798,18 @@ fn render_ipcbench_probe_contract(probe: &str) -> String {
     format!("contract=rustos-ipcbench-probe-v1\nprobe={probe}\n")
 }
 
-/// Write every per-run KVM contract through one mounted private FAT image.
-/// Ring3 qualification uses a disjoint path and proof mode.
+/// Write every per-run KVM contract through the mounted system partition of the
+/// OS disk. Ring3 qualification uses a disjoint path and proof mode.
 fn write_private_kvm_contracts(
-    runtime_disk: &Path,
+    os_disk: &Path,
     acceptance: Option<(bool, bool, bool, bool)>,
     smp_ring3_workers: Option<u8>,
     ipcbench_probe: Option<&str>,
     oom_hog: bool,
     proc_stress: bool,
     local_fd_probe: bool,
+    virtgpu_render_probe: Option<Vec<u8>>,
+    gpu_pool_probe: Option<Vec<u8>>,
     chrome_compat_probe: Option<Option<&str>>,
     fault_probe: bool,
     library_map_probe: Option<&[u8]>,
@@ -785,13 +817,11 @@ fn write_private_kvm_contracts(
     app_dmabuf_probe: bool,
     mmap_cost_sizes_mib: Option<&[u64]>,
     launch_desktop: Option<&str>,
+    chrome_gpu_launch_probe: bool,
 ) -> Result<()> {
-    let disk = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(runtime_disk)
-        .with_context(|| format!("open private KVM disk {}", runtime_disk.display()))?;
-    let mut image = fatfs::StdIoWrapper::new(disk);
+    let partition = crate::disk_image::open_system_partition(os_disk, true)
+        .with_context(|| format!("open the system partition of {}", os_disk.display()))?;
+    let mut image = fatfs::StdIoWrapper::new(partition);
     image.seek(fatfs::SeekFrom::Start(0))?;
     let fs = fatfs::FileSystem::new(image, fatfs::FsOptions::new())?;
     {
@@ -841,6 +871,22 @@ fn write_private_kvm_contracts(
                 .context("create private KVM local fd probe contract file")?;
             contract.truncate()?;
             FatWrite::write_all(&mut contract, LOCAL_FD_PROBE_CONTRACT_BODY)?;
+            FatWrite::flush(&mut contract)?;
+        }
+        if let Some(body) = virtgpu_render_probe {
+            let mut contract = root
+                .create_file(PRIVATE_VIRTGPU_PROBE_CONTRACT_PATH)
+                .context("create private KVM virtgpu render probe contract file")?;
+            contract.truncate()?;
+            FatWrite::write_all(&mut contract, &body)?;
+            FatWrite::flush(&mut contract)?;
+        }
+        if let Some(body) = gpu_pool_probe {
+            let mut contract = root
+                .create_file(PRIVATE_GPU_POOL_PROBE_CONTRACT_PATH)
+                .context("create private KVM GPU pool probe contract file")?;
+            contract.truncate()?;
+            FatWrite::write_all(&mut contract, &body)?;
             FatWrite::flush(&mut contract)?;
         }
         if let Some(phase) = chrome_compat_probe {
@@ -898,7 +944,17 @@ fn write_private_kvm_contracts(
                 .create_file(PRIVATE_LAUNCH_DESKTOP_CONTRACT_PATH)
                 .context("create private KVM launch-desktop contract file")?;
             contract.truncate()?;
-            FatWrite::write_all(&mut contract, render_launch_desktop_contract(id).as_bytes())?;
+            let mut contents = render_launch_desktop_contract(id);
+            if chrome_gpu_launch_probe {
+                let mut page = root.create_file(CHROME_GPU_PROBE_PAGE)
+                    .context("create the private offline Chrome WebGL workload")?;
+                page.truncate()?;
+                FatWrite::write_all(&mut page, include_bytes!("../../../../apps/chrome/gpu-probe.html"))?;
+                FatWrite::flush(&mut page)?;
+                contents.push_str(CHROME_GPU_LAUNCH_PROFILE);
+                contents.push('\n');
+            }
+            FatWrite::write_all(&mut contract, contents.as_bytes())?;
             FatWrite::flush(&mut contract)?;
         }
         if oom_hog {
@@ -1044,20 +1100,18 @@ fn copy_sparse_data(src: &mut impl std::io::Read, dst: &mut (impl std::io::Write
     Ok(())
 }
 
-fn read_private_smp_ring3_qualification_contract(runtime_disk: &Path) -> Result<Vec<u8>> {
-    read_private_kvm_file(runtime_disk, PRIVATE_SMP_QUALIFICATION_CONTRACT_PATH)
+fn read_private_smp_ring3_qualification_contract(os_disk: &Path) -> Result<Vec<u8>> {
+    read_private_kvm_file(os_disk, PRIVATE_SMP_QUALIFICATION_CONTRACT_PATH)
 }
 
-fn read_private_early_system_image(runtime_disk: &Path) -> Result<Vec<u8>> {
-    read_private_kvm_file(runtime_disk, "system/boot/early-system.img")
+fn read_private_early_system_image(os_disk: &Path) -> Result<Vec<u8>> {
+    read_private_kvm_file(os_disk, "system/boot/early-system.img")
 }
 
-fn read_private_kvm_file(runtime_disk: &Path, path: &str) -> Result<Vec<u8>> {
-    let disk = std::fs::OpenOptions::new()
-        .read(true)
-        .open(runtime_disk)
-        .with_context(|| format!("open private KVM disk {}", runtime_disk.display()))?;
-    let mut image = fatfs::StdIoWrapper::new(disk);
+fn read_private_kvm_file(os_disk: &Path, path: &str) -> Result<Vec<u8>> {
+    let partition = crate::disk_image::open_system_partition(os_disk, false)
+        .with_context(|| format!("open the system partition of {}", os_disk.display()))?;
+    let mut image = fatfs::StdIoWrapper::new(partition);
     image.seek(fatfs::SeekFrom::Start(0))?;
     let fs = fatfs::FileSystem::new(image, fatfs::FsOptions::new())?;
     let mut contents = Vec::new();
@@ -1779,6 +1833,34 @@ fn start_dvm_network_doorbell(layout: &KvmLayout) -> Result<Option<IvshmemDoorbe
     Ok(Some(IvshmemDoorbellServer::start_single_vector(socket, &file)?))
 }
 
+fn start_dvm_gpu_rpc_doorbell(layout: &KvmLayout) -> Result<()> {
+    let (Some(aperture), Some(socket)) = (
+        layout.dvm_gpu_rpc_shmem.as_deref(),
+        layout.dvm_gpu_rpc_doorbell.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(aperture)
+        .with_context(|| format!("open DVM gpu-rpc aperture {}", aperture.display()))?;
+    let server = IvshmemDoorbellServer::start_single_vector(socket, &file)?;
+    if layout.dvm_gpu_rpc_server.0.set(server).is_err() {
+        bail!("DVM gpu-rpc doorbell was started twice");
+    }
+    Ok(())
+}
+
+fn wait_for_gpu_rpc_peers(layout: &KvmLayout, peers: usize) -> Result<()> {
+    if let Some(server) = layout.dvm_gpu_rpc_server.0.get() {
+        server
+            .wait_for_exact_peer_count(peers, DVM_BLOCK_FIRST_PEER_TIMEOUT)
+            .with_context(|| format!("gpu-rpc doorbell did not reach {peers} fixed peers"))?;
+    }
+    Ok(())
+}
+
 fn start_dvm_block_doorbell(layout: &KvmLayout) -> Result<Option<IvshmemDoorbellServer>> {
     let (Some(aperture), Some(doorbell)) = (
         layout.dvm_block_aperture.as_deref(),
@@ -1841,15 +1923,16 @@ pub(crate) fn archive_run_log(log_path: &Path) -> Result<()> {
     let destination = history_dir.join(format!("{stamp}-{}.log", std::process::id()));
     fs::copy(log_path, &destination)
         .with_context(|| format!("archive debugcon log to {}", destination.display()))?;
-    // The Linux DVM's serial log is truncated by the next boot just like the
-    // debugcon log, and the DVM-side failures (GPU probe timing, relay
-    // markers) cannot be diagnosed without it. Same stamp, `.dvm.txt`.
-    let dvm_serial = log_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("linux-dvm-serial.log");
-    if dvm_serial.exists() {
-        let _ = fs::copy(&dvm_serial, destination.with_extension("dvm.txt"));
+    // Keep the guest kernel error and the host renderer's explanation
+    // together; both canonical files are truncated by the next boot.
+    let companions = [("linux-dvm-serial.log", "dvm.txt"), ("linux-dvm-vmm.stderr.log", "dvm-vmm.txt")];
+    let run_dir = log_path.parent().unwrap_or(Path::new("."));
+    for (source, extension) in companions {
+        let source = run_dir.join(source);
+        if source.exists() {
+            fs::copy(&source, destination.with_extension(extension))
+                .with_context(|| format!("archive {} for {}", source.display(), destination.display()))?;
+        }
     }
 
     // Prune oldest-first by name, which sorts by the millisecond stamp it
@@ -1866,7 +1949,9 @@ pub(crate) fn archive_run_log(log_path: &Path) -> Result<()> {
         .take(existing.len().saturating_sub(DEBUGCON_HISTORY_LIMIT))
     {
         let _ = fs::remove_file(stale);
-        let _ = fs::remove_file(stale.with_extension("dvm.txt"));
+        for (_, extension) in companions {
+            let _ = fs::remove_file(stale.with_extension(extension));
+        }
     }
     Ok(())
 }
@@ -1967,11 +2052,12 @@ mod run_archive_tests {
     use std::fs;
 
     #[test]
-    fn a_run_archives_the_dvm_serial_log_beside_the_debugcon_log() {
+    fn a_run_archives_dvm_serial_and_vmm_stderr_beside_debugcon() {
         let root = tempfile::tempdir().unwrap();
         let log = root.path().join("rustos-debugcon.log");
         fs::write(&log, "rustos").unwrap();
         fs::write(root.path().join("linux-dvm-serial.log"), "dvm").unwrap();
+        fs::write(root.path().join("linux-dvm-vmm.stderr.log"), "renderer").unwrap();
         archive_run_log(&log).unwrap();
         let history = root.path().join("debugcon-history");
         let mut names: Vec<_> = fs::read_dir(&history)
@@ -1979,10 +2065,10 @@ mod run_archive_tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names.len(), 2, "{names:?}");
-        let serial = names.iter().find(|name| name.ends_with(".dvm.txt")).unwrap();
-        assert_eq!(fs::read_to_string(history.join(serial)).unwrap(), "dvm");
-        assert!(names.iter().any(|name| name.ends_with(".log")));
+        assert_eq!(names.len(), 3, "{names:?}");
+        let archived = history.join(names.iter().find(|name| name.ends_with(".log")).unwrap());
+        assert_eq!(fs::read_to_string(archived.with_extension("dvm.txt")).unwrap(), "dvm");
+        assert_eq!(fs::read_to_string(archived.with_extension("dvm-vmm.txt")).unwrap(), "renderer");
     }
 
     #[test]
@@ -2024,4 +2110,48 @@ mod run_archive_tests {
         );
         assert_eq!(fs::read(&dst).unwrap(), fs::read(&src).unwrap());
     }
+}
+
+/// Size of a data disk the harness creates on first use. The file is sparse,
+/// so only the FAT metadata costs host space.
+const DATA_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// A missing `--disk` is created as a blank FAT32 GPT disk with its own
+/// partition GUID; an existing file is a user's disk and is never reformatted
+/// or resized here.
+fn ensure_data_disk(path: &Path) -> Result<()> {
+    if !path.exists() {
+        crate::disk_image::write_data_disk(path, DATA_DISK_BYTES, *b"DATADISK   ")
+            .with_context(|| format!("create data disk {}", path.display()))?;
+    }
+    fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// The OS disk the storage DVM attaches as disk 0, refreshed for this run.
+///
+/// With `--os-disk` it is that file: created when missing, otherwise its
+/// system partition is rewritten in place and `C:` is left alone. Without it,
+/// a private image in the run directory, so every boot has the same shape. A
+/// read-only run has no `C:` partition (the guest then uses a RAM drive).
+fn prepare_os_disk(config: &Config, options: &SmokeOptions, run_dir: &Path) -> Result<PathBuf> {
+    use crate::disk_image::{CDrive, DiskSizes, create_os_disk, refresh_os_disk};
+    let sizes = DiskSizes::PRODUCT;
+    let disk = match options.os_disk.as_deref() {
+        Some(path) => {
+            if path.exists() {
+                refresh_os_disk(path, &config.system_disk_image, &sizes)?;
+            } else {
+                create_os_disk(path, &config.system_disk_image, CDrive::Writable, &sizes)?;
+            }
+            path.to_path_buf()
+        }
+        None => {
+            let path = run_dir.join("rustos-os.img");
+            let c_drive = if options.writable_storage { CDrive::Writable } else { CDrive::Absent };
+            create_os_disk(&path, &config.system_disk_image, c_drive, &sizes)?;
+            path
+        }
+    };
+    Ok(disk)
 }

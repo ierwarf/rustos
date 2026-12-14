@@ -5,10 +5,12 @@ macro_rules! netd_concurrency {
         mod $module {
             use crate::lane_p3::$variant::{
                 p3_epoch_wake::EpochWake, p3_stack_work::{ReadinessRevision, StackWorkSignal},
-                p3_tx_staging::TxStaging, p3_worker_queue::WorkerQueue,
+                p3_stream_wait, p3_tx_staging::TxStaging, p3_worker_queue::WorkerQueue,
             };
-            use crate::lane_r3::$variant::r3_serialized_pass::SerializedPass;
-            use $tool::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
+            use crate::lane_r3::$variant::r3_serialized_pass::{
+                SerializedPass, has_pending_slots, release_pending_slot, reserve_pending_slot,
+            };
+            use $tool::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering}};
             use $tool::thread;
             use rustos_user_abi::syscall::net_broker_batch_frame;
 
@@ -117,6 +119,39 @@ macro_rules! netd_concurrency {
             }
 
             #[test]
+            fn stream_cursor_advance_cannot_miss_an_armed_waiter() {
+                $run(|| {
+                    let pair = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+                    let publisher = pair.clone();
+                    let woke = thread::spawn(move || {
+                        publisher.0.store(1, Ordering::Release);
+                        p3_stream_wait::publication_barrier();
+                        p3_stream_wait::notify_tx_space(&publisher.1, 1, false)
+                    });
+                    p3_stream_wait::arm([Some(&pair.1)]);
+                    let observed_progress = pair.0.load(Ordering::Acquire) == 1;
+                    assert!(woke.join().unwrap() || observed_progress,
+                        "both ends missed the other side's publication");
+                });
+            }
+
+            #[test]
+            fn stream_one_byte_makes_an_armed_writer_runnable_exactly_once() {
+                $run(|| {
+                    let arm = Arc::new(AtomicU32::new(0));
+                    p3_stream_wait::arm([None, Some(&arm)]);
+                    assert!(!p3_stream_wait::notify_tx_space(&arm, 0, false));
+                    let second = arm.clone();
+                    let other = thread::spawn(move || p3_stream_wait::notify_tx_space(&second, 1, false));
+                    let ours = p3_stream_wait::notify_tx_space(&arm, 1, false);
+                    assert_ne!(ours, other.join().unwrap());
+                    p3_stream_wait::arm([Some(&arm)]);
+                    assert!(p3_stream_wait::notify_tx_space(&arm, 0, true));
+                    assert!(!p3_stream_wait::notify_tx_space(&arm, 0, true));
+                });
+            }
+
+            #[test]
             fn two_worker_replies_have_exactly_one_custodian_each() {
                 $run(|| {
                     let q = Arc::new(WorkerQueue::new());
@@ -139,15 +174,18 @@ macro_rules! netd_concurrency {
                         latch: SerializedPass,
                         ready: Mutex<bool>,
                         deferred: Mutex<Option<u64>>,
+                        reservations: AtomicUsize,
                         replies: AtomicUsize,
                     }
                     fn pass(s: &State) {
+                        if !has_pending_slots(&s.reservations) { return; }
                         s.latch.run(|| {
                             let job = s.deferred.lock().unwrap().take();
                             if let Some(cap) = job {
                                 assert_eq!(cap, 47);
                                 if *s.ready.lock().unwrap() {
                                     s.replies.fetch_add(1, Ordering::Relaxed);
+                                    release_pending_slot(&s.reservations);
                                 } else {
                                     *s.deferred.lock().unwrap() = Some(cap);
                                 }
@@ -157,7 +195,7 @@ macro_rules! netd_concurrency {
                     let s = Arc::new(State {
                         revision: ReadinessRevision::new(), latch: SerializedPass::new(),
                         ready: Mutex::new(false), deferred: Mutex::new(None),
-                        replies: AtomicUsize::new(0),
+                        reservations: AtomicUsize::new(0), replies: AtomicUsize::new(0),
                     });
                     let receiver = {
                         let s = s.clone();
@@ -167,8 +205,9 @@ macro_rules! netd_concurrency {
                             if ready {
                                 s.replies.fetch_add(1, Ordering::Relaxed);
                             } else {
+                                assert!(reserve_pending_slot(&s.reservations, 1));
                                 *s.deferred.lock().unwrap() = Some(47);
-                                if s.revision.snapshot() != before { pass(&s); }
+                                if s.revision.after_local_poll_enrolment() != before { pass(&s); }
                             }
                         })
                     };
@@ -181,6 +220,7 @@ macro_rules! netd_concurrency {
                     receiver.join().unwrap();
                     assert_eq!(s.replies.load(Ordering::Relaxed), 1);
                     assert!(s.deferred.lock().unwrap().is_none());
+                    assert!(!has_pending_slots(&s.reservations));
                 });
             }
 

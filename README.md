@@ -52,14 +52,15 @@ the desktop surface for native and compatibility clients.
 ```text
 cargo xtask build
         │
-        └──> build/rustos-boot.img
+        ├──> build/rustos-esp.img     (ESP: EFI/BOOT/BOOTX64.EFI)
+        └──> build/rustos-system.img  (system partition content)
                  │
                  └──> GRUB EFI -> RustOS
 ```
 
 The staged boot volume lives at `build/image`, the generated disk image is
-`build/rustos-boot.img`, and the default UEFI entry is
-`build/image/EFI/BOOT/BOOTX64.EFI`.
+`build/rustos-system.img`, the ESP disk is `build/rustos-esp.img`, and the default
+UEFI entry is `build/image/EFI/BOOT/BOOTX64.EFI`.
 
 ### Quick start
 
@@ -176,13 +177,14 @@ compatibility를 목표로 합니다. `uiserver`에는 native/compatibility clie
 ```text
 cargo xtask build
         │
-        └──> build/rustos-boot.img
+        ├──> build/rustos-esp.img     (ESP: EFI/BOOT/BOOTX64.EFI)
+        └──> build/rustos-system.img  (system partition content)
                  │
                  └──> GRUB EFI -> RustOS
 ```
 
 staged boot volume은 `build/image`, 생성되는 disk image는
-`build/rustos-boot.img`, 기본 UEFI entry는
+`build/rustos-system.img`, ESP disk는 `build/rustos-esp.img`, 기본 UEFI entry는
 `build/image/EFI/BOOT/BOOTX64.EFI`입니다.
 
 ### 빠른 시작

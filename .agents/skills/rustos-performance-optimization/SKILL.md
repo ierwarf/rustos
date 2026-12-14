@@ -22,7 +22,6 @@ Measure first. Prefer existing benchmarks and counters over adding tools.
 
 For KVM/DVM, guest counters and bounded RustOS benchmark/KVM evidence are the
 product evidence; host profiling explains host/QEMU transport only unless guest
-symbols are explicitly available. Keep raw profiles/logs outside model context
-and return bounded summaries. Do not install extra profilers or change host
+symbols are explicitly available. Do not install extra profilers or change host
 security policy merely because a tool might be useful; report the missing
 capability when it blocks the next measurement.

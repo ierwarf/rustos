@@ -74,3 +74,27 @@ mod tests {
         assert!(parse(&frame, 2, 512, 11).is_none());
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Group shape is closed before any run is read: fewer than two or more
+    /// than `MAX_RUNS` runs, or a block size that is not a power of two in
+    /// 512..=4096, is refused for every payload.
+    #[kani::proof]
+    fn malformed_group_shape_is_refused_before_any_run_is_read() {
+        let bytes: [u8; 8] = kani::any();
+        let count: u64 = kani::any();
+        let block_bytes: usize = kani::any();
+        let total_blocks: u64 = kani::any();
+        let bad_shape = !(2..=MAX_RUNS as u64).contains(&count)
+            || !(512..=4096).contains(&block_bytes)
+            || !block_bytes.is_power_of_two();
+        kani::assume(bad_shape);
+        kani::cover!(count < 2);
+        kani::cover!(count > MAX_RUNS as u64);
+        kani::cover!(block_bytes == 1000);
+        assert!(parse(&bytes, count, block_bytes, total_blocks).is_none());
+    }
+}

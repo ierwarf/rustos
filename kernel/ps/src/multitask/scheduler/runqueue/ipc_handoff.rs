@@ -44,6 +44,15 @@ pub(in crate::multitask::scheduler) fn publish_local_wake(
     super::return_publication::publish_blocked_wake(slot, cpu, weight)
 }
 
+pub(in crate::multitask::scheduler) fn publish_local_wake_clearing(
+    slot: usize,
+    cpu: usize,
+    weight: u32,
+    on_claimed: impl FnOnce(usize),
+) -> RemoteWakeOutcome {
+    super::return_publication::publish_blocked_wake_clearing(slot, cpu, weight, on_claimed)
+}
+
 /// Exact scalar handoff CAS returning the enqueue duty it creates (I1). The
 /// caller owns the ORIGINAL receiver binding, reader and typed wait phase; this
 /// never retries a newer observation. FIFO56 -> Wait58 encloses the CAS, and
@@ -188,6 +197,15 @@ pub(in crate::multitask::scheduler) fn publish_remote_wake(
     target_cpu: usize,
     weight: u32,
 ) -> RemoteWakeOutcome {
+    publish_remote_wake_clearing(slot, target_cpu, weight, |_| {})
+}
+
+pub(in crate::multitask::scheduler) fn publish_remote_wake_clearing(
+    slot: usize,
+    target_cpu: usize,
+    weight: u32,
+    on_claimed: impl FnOnce(usize),
+) -> RemoteWakeOutcome {
     validate_cpu(target_cpu);
     loop {
         let owner = owner(slot);
@@ -211,7 +229,9 @@ pub(in crate::multitask::scheduler) fn publish_remote_wake(
         let Ok(committed) = transition(slot, owner, OwnerEvent::WakeRemote, Some(target_cpu)) else {
             continue;
         };
-        let notify = committed.into_duty().publish_mailbox(weight);
+        let duty = committed.into_duty();
+        on_claimed(slot);
+        let notify = duty.publish_mailbox(weight);
         return RemoteWakeOutcome::Published {
             cpu: target_cpu,
             notify,
@@ -245,26 +265,17 @@ pub(in crate::multitask::scheduler) fn drain_remote_wakes(cpu: usize) -> usize {
     let mut count = 0;
     loop {
         let mut batch = [EMPTY_TRANSFER; MAILBOX_DRAIN_BATCH];
-        let mut batch_len = 0_usize;
-        let emptied = {
-            let mut mailbox = REMOTE_WAKE_MAILBOXES[cpu].lock();
-            while batch_len < MAILBOX_DRAIN_BATCH {
-                let Some(record) = mailbox.pop() else {
-                    break;
-                };
-                batch[batch_len] = record;
-                batch_len += 1;
-            }
-            MAILBOX_COUNTS[cpu].store(mailbox.len(), Ordering::Release);
-            let is_empty = mailbox.is_empty();
-            if is_empty {
-                // ORDERING: clearing under the mailbox owner closes the race with
-                // a producer that publishes the next 0-to-1 notification edge.
-                MAILBOX_PENDING[cpu].store(0, Ordering::Release);
-                update_cpu_mask_bit(&MAILBOX_PENDING_CPU_MASK, cpu, false);
-            }
-            is_empty
-        };
+        let (batch_len, emptied) = REMOTE_WAKE_MAILBOXES[cpu].lock().drain_batch(
+            &MAILBOX_POOL,
+            &MAILBOX_PENDING[cpu],
+            &mut batch,
+            |left| {
+                MAILBOX_COUNTS[cpu].store(left, Ordering::Release);
+                if left == 0 {
+                    update_cpu_mask_bit(&MAILBOX_PENDING_CPU_MASK, cpu, false);
+                }
+            },
+        );
         if batch_len == 0 {
             break;
         }

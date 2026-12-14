@@ -78,7 +78,9 @@ use super::dispatch::{
     affinity_error_to_ntstatus, current_processor_number, policy_status_to_ntstatus,
     stamp_windows_topology,
 };
-use super::{dir_notify, fs_object, job, net_socket, platform, process_thread, registry, sync};
+use super::{
+    dir_notify, drive_map, fs_object, job, net_socket, platform, process_thread, registry, sync,
+};
 use crate::memory::paging;
 use crate::multitask;
 use crate::user::process_state::{Win32MappedView, Win32SectionObject, Win32VmaMap};
@@ -3286,7 +3288,16 @@ fn ensure_win_c_tree() {
     for dir in &dirs {
         match vfs_meta::kernel_vfs_mkdir_path(dir, 0o755) {
             Ok(()) | Err(LINUX_EEXIST) => {}
-            Err(_) => {
+            // The drive root is a mount point vfsd owns (`/drives/c`); a
+            // filesystem refuses to create its own root, so its existence is
+            // what counts.
+            Err(_) if *dir == root && vfs_meta::kernel_vfs_statx_path(dir).is_ok() => {}
+            Err(errno) => {
+                // One line per failed attempt: a `C:` that never becomes
+                // usable otherwise shows only as unrelated "not found" errors.
+                nucleus_core::debug::println_serialized(format_args!(
+                    "WIN_C_TREE_FAIL errno={errno} dir={dir}"
+                ));
                 ready = false;
                 break;
             }
@@ -3339,8 +3350,32 @@ pub(super) fn translate_dos_path(dos_path: &str) -> (String, Option<String>) {
         let orig_rest = &dos_path[2..];
         return (String::from(orig_rest), None);
     }
+    // `D:` and later: the partitions vfsd mounts under `/drives/<x>`. Which
+    // volume a letter names is vfsd's decision; the kernel only rewrites the
+    // syntax. FAT folds case itself, so the tail keeps the caller's spelling.
+    if let Some((letter, tail)) = drive_letter_split(dos_path) {
+        let root = layout::DRIVES_ROOT;
+        let tail = tail.trim_start_matches('/');
+        return (
+            if tail.is_empty() { format!("{root}/{letter}") } else { format!("{root}/{letter}/{tail}") },
+            None,
+        );
+    }
     let prefixed = format!("/{}", dos_path.trim_start_matches('/'));
     (prefixed, None)
+}
+
+/// `(lower-case letter, rest)` of a DOS path that starts with `X:` followed by
+/// the end of the path or a `/`.
+fn drive_letter_split(dos_path: &str) -> Option<(char, &str)> {
+    let bytes = dos_path.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    if bytes.len() > 2 && bytes[2] != b'/' {
+        return None;
+    }
+    Some((char::from(bytes[0].to_ascii_lowercase()), &dos_path[2..]))
 }
 
 fn translate_systemroot_subpath(tail: &str) -> (String, Option<String>) {
@@ -3426,6 +3461,11 @@ fn nt_read_or_write_file(
         }
         Err(errno) => {
             let status = linux_errno_to_ntstatus(errno);
+            // Unknown errnos all become STATUS_OBJECT_PATH_NOT_FOUND; the log
+            // line is the only place the real cause survives.
+            nucleus_core::debug::println_serialized(format_args!(
+                "WIN_RW_FAIL write={is_write} errno={errno} status={status:#x} len={length}"
+            ));
             write_io_status(io_status_ptr, status, 0);
             status
         }
@@ -4509,7 +4549,7 @@ fn nt_query_volume_information_file(frame: &SyscallFrame) -> u64 {
         let (device_type, characteristics) = if is_console_or_char {
             (0x0000_0050_u32 /* FILE_DEVICE_CONSOLE */, 0_u32)
         } else {
-            (0x0000_0007_u32 /* FILE_DEVICE_DISK */, 0x20_u32)
+            (0x0000_0008_u32 /* FILE_DEVICE_DISK_FILE_SYSTEM: what GetDriveType maps to DRIVE_FIXED */, 0x20_u32 /* FILE_DEVICE_IS_MOUNTED */)
         };
         let dev_info = [device_type, characteristics];
         let bytes: [u8; 8] = unsafe { core::mem::transmute(dev_info) };
@@ -5415,6 +5455,15 @@ fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
     if win32_protect & PAGE_GUARD != 0 {
         let _ = multitask::update_guard_pages_for_process(pid, base, base + mapped_len, true);
     }
+    // Remember which file this view shows: a volume-backed view is a private
+    // copy, so the address alone cannot say two views are of one file.
+    if let Some(fd) = section.fd
+        && let Ok(stat) = vfs_meta::kernel_vfs_fstat(fd)
+    {
+        let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+            st.win32_objects_mut().view_backing.insert(base, (stat.st_dev, stat.st_ino));
+        });
+    }
 
     let _ = write_user_u64(base_ptr, base);
     let _ = write_user_u64(view_size_ptr, mapped_len);
@@ -5978,6 +6027,7 @@ fn nt_unmap_view_of_section(proc_handle: u64, base_addr: u64) -> u64 {
         },
         |state| {
             let _ = state.win32_objects_mut().vmas.remove_allocation(aligned);
+            state.win32_objects_mut().view_backing.remove(&aligned);
             let _ = multitask::update_guard_pages_for_process(pid, aligned, end, false);
         },
     );
@@ -6008,7 +6058,15 @@ fn nt_are_mapped_files_the_same(addr1: u64, addr2: u64) -> u64 {
         }
         let m1 = st.shared_memfd_object_ids_in_range(a1, a1.saturating_add(PAGE_SIZE));
         let m2 = st.shared_memfd_object_ids_in_range(a2, a2.saturating_add(PAGE_SIZE));
-        m1.iter().any(|id| m2.contains(id))
+        if m1.iter().any(|id| m2.contains(id)) {
+            return true;
+        }
+        // Two views of one volume-backed file: same file identity recorded at map time.
+        let backing = |addr: u64| {
+            let base = st.win32_objects().vmas.containing(addr)?.allocation_base;
+            st.win32_objects().view_backing.get(&base).copied()
+        };
+        matches!((backing(a1), backing(a2)), (Some(x), Some(y)) if x == y)
     })
     .unwrap_or(false);
     if same_vma_or_memfd {
@@ -6730,6 +6788,19 @@ fn nt_query_information_process(frame: &SyscallFrame) -> u64 {
                 inherited_from_unique_process_id: 1,
             };
             if usermem::write_current_user_struct(info_ptr, &pbi).is_err() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        23 /* ProcessDeviceMap: PROCESS_DEVICEMAP_INFORMATION.Query */ => {
+            let bytes = drive_map::encode_device_map(drive_map::mounted_drive_map());
+            if ret_len_ptr != 0 {
+                let _ = write_user_u32_checked(ret_len_ptr, bytes.len() as u32);
+            }
+            if (length as usize) < bytes.len() {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if usermem::write_current_user_bytes(info_ptr, &bytes).is_err() {
                 return STATUS_INVALID_PARAMETER;
             }
             STATUS_SUCCESS
@@ -7604,6 +7675,19 @@ mod tests {
         assert!(platform::is_drive_c_path(root));
         assert!(platform::is_drive_c_path(&format!("{root}/x")));
         assert!(!platform::is_drive_c_path(&format!("{root}x")));
+    }
+
+    #[test]
+    fn later_drive_letters_map_to_the_vfsd_drive_namespace() {
+        assert_eq!(translate_dos_path("d:/Games/save.dat"), (String::from("/drives/d/Games/save.dat"), None));
+        assert_eq!(translate_dos_path("E:"), (String::from("/drives/e"), None));
+        assert_eq!(translate_dos_path("e:/"), (String::from("/drives/e"), None));
+        // `Z:` stays the POSIX root; a relative name that merely starts like a
+        // drive ("d:file") is not a drive-rooted path.
+        assert_eq!(translate_dos_path("z:/etc/passwd"), (String::from("/etc/passwd"), None));
+        assert_eq!(translate_dos_path("d:file"), (String::from("/d:file"), None));
+        assert_eq!(drive_letter_split("9:/x"), None);
+        assert_eq!(drive_letter_split("dd:/x"), None);
     }
 
     #[test]

@@ -514,6 +514,277 @@ const _: () = assert!(
     "every reservable fault slot must have a grant slot behind it"
 );
 
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::pager::{PagerEndpointCapabilityWire, PagerObjectIdentityWire};
+
+    /// A region with every wire field symbolic: the harnesses must hold for
+    /// malformed shapes too, because the rule is what rejects them.
+    fn any_region() -> PagerVmRegionWire {
+        PagerVmRegionWire {
+            start: kani::any(),
+            end: kani::any(),
+            object: PagerObjectIdentityWire {
+                object_type: kani::any(),
+                reserved0: kani::any(),
+                rights: kani::any(),
+                backing_service: kani::any(),
+                slot: kani::any(),
+                generation: kani::any(),
+                pager_epoch: kani::any(),
+                backing_generation: kani::any(),
+            },
+            object_offset: kani::any(),
+            prot: kani::any(),
+            sharing: kani::any(),
+            commit_state: kani::any(),
+            vma_generation: kani::any(),
+            process_handle: kani::any(),
+            process_generation: kani::any(),
+            mm_generation: kani::any(),
+            fault_endpoint: PagerEndpointCapabilityWire {
+                slot: kani::any(),
+                generation: kani::any(),
+                rights: kani::any(),
+            },
+            reserved1: [kani::any(), kani::any()],
+        }
+    }
+
+    fn any_edit(protect: bool) -> PagerRangeEdit {
+        PagerRangeEdit {
+            start: kani::any(),
+            end: kani::any(),
+            replacement_prot: if protect { Some(kani::any()) } else { None },
+        }
+    }
+
+    /// Everything a fragment must inherit unchanged from its region.
+    fn same_identity(fragment: &PagerVmRegionWire, region: &PagerVmRegionWire) -> bool {
+        fragment.sharing == region.sharing
+            && fragment.commit_state == region.commit_state
+            && fragment.vma_generation == region.vma_generation
+            && fragment.process_handle == region.process_handle
+            && fragment.process_generation == region.process_generation
+            && fragment.mm_generation == region.mm_generation
+            && fragment.fault_endpoint == region.fault_endpoint
+            && fragment.object.object_type == region.object.object_type
+            && fragment.object.backing_service == region.object.backing_service
+            && fragment.object.slot == region.object.slot
+            && fragment.object.generation == region.object.generation
+            && fragment.object.pager_epoch == region.object.pager_epoch
+            && fragment.object.backing_generation == region.object.backing_generation
+    }
+
+    /// A fragment lies inside its region and carries the backing offset of its
+    /// own first byte, without wrapping.
+    fn is_exact_sub_range(fragment: &PagerVmRegionWire, region: &PagerVmRegionWire) -> bool {
+        region.start <= fragment.start
+            && fragment.start < fragment.end
+            && fragment.end <= region.end
+            && u128::from(fragment.object_offset)
+                == u128::from(region.object_offset) + u128::from(fragment.start - region.start)
+            && same_identity(fragment, region)
+    }
+
+    fn len(region: &PagerVmRegionWire) -> u128 {
+        u128::from(region.end - region.start)
+    }
+
+    #[kani::proof]
+    fn unmap_keeps_exactly_the_uncovered_bytes_at_their_own_offsets() {
+        let region = any_region();
+        let edit = any_edit(false);
+        let outcome = apply_region_edit(region, edit);
+        let (fragments, count) = outcome.fragments();
+        let accepted = !outcome.is_rejection();
+        kani::cover!(matches!(outcome, PagerRegionEdit::Untouched(_)));
+        kani::cover!(matches!(outcome, PagerRegionEdit::Removed));
+        kani::cover!(matches!(outcome, PagerRegionEdit::Replaced(_)));
+        kani::cover!(matches!(outcome, PagerRegionEdit::Split { .. }));
+        kani::cover!(!accepted);
+        if !accepted {
+            assert!(count == 0);
+            return;
+        }
+        // An accepted outcome starts from an editable region and a canonical edit.
+        assert!(edit.is_canonical());
+        assert!(region.start != 0 && region.start < region.end);
+        assert!(region.start & (PAGER_PAGE_BYTES - 1) == 0);
+        assert!(region.end & (PAGER_PAGE_BYTES - 1) == 0);
+        // The outcome shape is the one table row, never a fifth state.
+        assert!(!matches!(outcome, PagerRegionEdit::ProtectedSplit { .. }));
+        assert!(count <= 2);
+        let covered_lo = if edit.start > region.start { edit.start } else { region.start };
+        let covered_hi = if edit.end < region.end { edit.end } else { region.end };
+        let overlap = if covered_lo < covered_hi {
+            u128::from(covered_hi - covered_lo)
+        } else {
+            0
+        };
+        let mut kept = 0u128;
+        let mut index = 0;
+        while index < count {
+            let fragment = fragments[index];
+            assert!(is_exact_sub_range(&fragment, &region));
+            assert!(fragment.prot == region.prot);
+            assert!(fragment.object.rights == region.object.rights);
+            // No surviving byte is inside the unmapped interval.
+            if matches!(outcome, PagerRegionEdit::Untouched(_)) {
+                assert!(fragment.start == region.start && fragment.end == region.end);
+            } else {
+                assert!(fragment.end <= edit.start || fragment.start >= edit.end);
+            }
+            if index > 0 {
+                assert!(fragments[index - 1].end <= fragment.start);
+            }
+            kept += len(&fragment);
+            index += 1;
+        }
+        assert!(kept + overlap == len(&region));
+        match outcome {
+            PagerRegionEdit::Untouched(_) => assert_eq!(overlap, 0),
+            PagerRegionEdit::Removed => assert_eq!(overlap, len(&region)),
+            _ => assert!(overlap > 0 && kept > 0),
+        }
+    }
+
+    #[kani::proof]
+    fn protect_partitions_the_region_and_never_widens_a_delegated_object() {
+        let region = any_region();
+        let edit = any_edit(true);
+        let Some(prot) = edit.replacement_prot else {
+            return;
+        };
+        let outcome = apply_region_edit(region, edit);
+        let (fragments, count) = outcome.fragments();
+        kani::cover!(matches!(outcome, PagerRegionEdit::Replaced(_)));
+        kani::cover!(matches!(outcome, PagerRegionEdit::Split { .. }));
+        kani::cover!(matches!(outcome, PagerRegionEdit::ProtectedSplit { .. }));
+        kani::cover!(matches!(outcome, PagerRegionEdit::Denied));
+        kani::cover!(matches!(outcome, PagerRegionEdit::Untouched(_)));
+        if outcome.is_rejection() {
+            assert!(count == 0);
+            return;
+        }
+        assert!(edit.is_canonical());
+        // A protect edit never removes address space.
+        assert!(!matches!(outcome, PagerRegionEdit::Removed));
+        if matches!(outcome, PagerRegionEdit::Untouched(_)) {
+            assert!(count == 1);
+            assert!(!edit.overlaps(region));
+            assert!(fragments[0] == region);
+            return;
+        }
+        assert!(edit.overlaps(region));
+        let covered_lo = if edit.start > region.start { edit.start } else { region.start };
+        let covered_hi = if edit.end < region.end { edit.end } else { region.end };
+        assert!(count >= 1 && count <= 3);
+        // The fragments tile the whole region with no gap and no overlap.
+        assert!(fragments[0].start == region.start);
+        assert!(fragments[count - 1].end == region.end);
+        let mut tiled = 0u128;
+        let mut index = 0;
+        while index < count {
+            let fragment = fragments[index];
+            assert!(is_exact_sub_range(&fragment, &region));
+            if index > 0 {
+                assert!(fragments[index - 1].end == fragment.start);
+            }
+            tiled += len(&fragment);
+            // Exactly the covered span takes the new protection; head and tail keep theirs.
+            let inside = fragment.start >= covered_lo && fragment.end <= covered_hi;
+            if inside {
+                assert!(fragment.start == covered_lo);
+                assert!(fragment.end == covered_hi);
+                assert!(fragment.prot == prot);
+            } else {
+                assert!(fragment.end <= covered_lo || fragment.start >= covered_hi);
+                assert!(fragment.prot == region.prot);
+                assert!(fragment.object.rights == region.object.rights);
+            }
+            index += 1;
+        }
+        assert!(tiled == len(&region));
+        // Rights never grow for a delegated object; only an owned private
+        // anonymous object (no provider ceiling) may widen or hold W+X.
+        let owned = region.is_owned_private_anonymous();
+        let widened = prot & !region.prot != 0 || prot & VM_PROT_WRITE != 0 && prot & VM_PROT_EXECUTE != 0;
+        kani::cover!(owned && widened);
+        kani::cover!(!owned && !widened);
+        if !owned {
+            assert!(!widened);
+            assert!(prot & !region.prot == 0);
+        }
+        // The object ceiling still covers the new protection. An owned
+        // anonymous object lifts its own ceiling to the request; a delegated
+        // one is unchanged, and ring0 publishes regions with `prot` inside
+        // `object.rights` (`pager_vma::template_is_canonical`), so a
+        // narrowing edit stays inside the delegated ceiling.
+        let ceiling_holds = region.prot & !region.object.rights == 0;
+        kani::cover!(!owned && ceiling_holds);
+        let mut index = 0;
+        while index < count {
+            let fragment = fragments[index];
+            if fragment.start == covered_lo && fragment.end == covered_hi {
+                if owned || ceiling_holds {
+                    assert!(fragment.prot & !fragment.object.rights == 0);
+                }
+            }
+            index += 1;
+        }
+    }
+
+    #[kani::proof]
+    fn rejected_edits_and_regions_never_yield_fragments_or_growth() {
+        let region = any_region();
+        let protect: bool = kani::any();
+        let edit = any_edit(protect);
+        let outcome = apply_region_edit(region, edit);
+        if !edit.is_canonical() {
+            kani::cover!(true);
+            assert!(outcome == PagerRegionEdit::Malformed);
+        }
+        if !editable(region) {
+            kani::cover!(true);
+            assert!(outcome == PagerRegionEdit::Malformed);
+        }
+        if outcome.is_rejection() {
+            kani::cover!(true);
+            assert!(outcome.fragment_count() == 0);
+            assert!(outcome.additional_slots() == 0);
+            assert!(outcome.pager_fragments().1 == 0);
+        }
+        // Table growth is bounded by the published constants, so a replica can
+        // reserve slots before it withdraws the original region.
+        let growth = outcome.additional_slots();
+        if protect {
+            assert!(growth <= PAGER_MAX_REGION_GROWTH_PER_PROTECT);
+        } else {
+            assert!(growth <= PAGER_MAX_REGION_GROWTH_PER_UNMAP);
+        }
+        kani::cover!(growth == 1);
+        kani::cover!(growth == 2);
+        // The pager replica keeps exactly the ring0 fragments that hold a right.
+        let (ring0, ring0_count) = outcome.fragments();
+        let (pager, pager_count) = outcome.pager_fragments();
+        assert!(pager_count <= ring0_count);
+        assert!(outcome.additional_pager_slots() <= growth);
+        let mut kept = 0;
+        let mut index = 0;
+        while index < ring0_count {
+            if ring0[index].prot != 0 {
+                assert!(pager[kept] == ring0[index]);
+                kept += 1;
+            }
+            index += 1;
+        }
+        assert!(kept == pager_count);
+        kani::cover!(pager_count < ring0_count);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,6 +19,8 @@
 //! - **Evidence:** `cpu-online-lifecycle`, `scheduler-lifecycle`, and
 //!   `scheduler-cpu-ownership`.
 
+mod resident_ack;
+
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nucleus_core::util::{cache_padded::CachePadded, lockdep::MAX_TRACKED_CPUS};
@@ -523,12 +525,19 @@ pub(super) fn commit_context_switch_at_rsp(logical_index: usize, observed_rsp: O
     commit.assert_arrived(logical_index, rsp);
     // ORDERING: Acquire reads the slot this CPU published with its Transition.
     let outgoing = TRANSITION_FROM_SLOTS[logical_index].load(Ordering::Acquire);
-    // ORDERING: Release makes the completed architectural stack switch happen
-    // before remote scheduler/lifetime readers may observe transition clear.
-    TRANSITION_ACTIVE[logical_index].store(false, Ordering::Release);
-    // A blocking IPC return parks its loans for the lane; every other outgoing
-    // task releases them exactly as before.
-    super::scheduler::resident::commit_outgoing(logical_index, outgoing, commit.physical_banks());
+    // The parking ticket belongs to the outgoing turn, not a later Blocked
+    // generation that can run and reblock after the transition clears.
+    resident_ack::capture_clear_commit(
+        || super::scheduler::resident::parking_generation(outgoing),
+        || {
+            // ORDERING: Release publishes the completed architectural stack switch
+            // before remote scheduler/lifetime readers observe transition clear.
+            TRANSITION_ACTIVE[logical_index].store(false, Ordering::Release);
+        },
+        |ticket| {
+            super::scheduler::resident::commit_outgoing(logical_index, outgoing, commit.physical_banks(), ticket);
+        },
+    );
     // Keep local reentry closed until the outgoing allocation has also been
     // released on the incoming RSP. A duplicate cannot spend a producer turn.
     commit.finish();

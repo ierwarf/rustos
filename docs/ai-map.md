@@ -1,16 +1,14 @@
 # AI Map
 
-**Role:** on-demand repository index. It is not part of the stable prompt
-prefix; use it only when exact search and, when needed, `docs/ai/task-router.md`
-still do not identify the owner.
+**Role:** repository index. Use it when exact search and, when needed,
+`docs/ai/task-router.md` do not identify the owner.
 
 ## Stable prefix
 
-`AGENTS.md` only. Everything below is progressive disclosure.
+`AGENTS.md`.
 
 ## Focused AI docs
 
-- `docs/ai/token-policy.md` — detailed context/tool/output budgets.
 - `docs/ai/session-handoff.md` — dated repository snapshot; verify live checkout state before resuming.
 - `docs/ai/repo-map.md` — deeper source ownership and entrypoints.
 - `docs/ai/commands.md` — quiet build/check/debug commands.
@@ -43,5 +41,3 @@ still do not identify the owner.
 `driver-domains/linux/` isolated Linux DVMs; `drivers/libs/` keyboard/evdev helpers;
 `libs/` shared crates (including `driver-domain-protocol`); `compat/` Windows
 userspace system DLLs; `boot/` boot protocol; `assets/image/` static image overlay.
-
-Search before opening any deeper map or source file.

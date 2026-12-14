@@ -77,6 +77,12 @@ require_builtin CONFIG_VIRTIO_PCI
 require_builtin CONFIG_VIRTIO_BLK
 require_enabled CONFIG_VIRTIO_CONSOLE
 require_enabled CONFIG_VIRTIO_INPUT
+# GPU pool NUMA steering (A0v pool window): resolved, not just requested.
+require_builtin CONFIG_NUMA
+require_builtin CONFIG_X86_64_ACPI_NUMA
+require_builtin CONFIG_ACPI_NUMA
+require_builtin CONFIG_NUMA_MEMBLKS
+require_builtin CONFIG_MIGRATION
 require_enabled CONFIG_MEMORY_HOTPLUG
 require_enabled CONFIG_MEMORY_HOTREMOVE
 require_enabled CONFIG_ZONE_DEVICE

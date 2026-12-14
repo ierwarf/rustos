@@ -14,6 +14,7 @@
 //!   widening, guessed owner identity, or unbounded policy worker creation.
 //! - **Evidence:** `commercial-envelope`, `service-call-authority`.
 mod app_buffer;
+mod render_policy;
 use std::collections::HashMap;
 use std::io::Write;
 use std::mem::size_of;
@@ -45,7 +46,8 @@ use rustos_user_abi::syscall::{
     DEVMGRD_IPC_OP_OPEN, DEVMGRD_IPC_OP_READDIR, DEVMGRD_MAX_DIR_ENTRIES, DEVMGRD_NAME_CAPACITY,
     DEVMGRD_NODE_KIND_DEVICE, DEVMGRD_NODE_KIND_DIR, DevmgrdDeviceIoctlRequest,
     DevmgrdDeviceIoctlResponse, DevmgrdDeviceOpenRequest, DevmgrdDeviceOpenResponse,
-    DevmgrdIpcRequest, DevmgrdIpcResponse, DevmgrdNodeEntry, IPC_ABI_VERSION, IPC_MAX_INLINE_BYTES,
+    DevmgrdIpcRequest, DevmgrdIpcResponse, DevmgrdNodeEntry, DevmgrdRenderPolicyRequest,
+    DevmgrdRenderPolicyResponse, IPC_ABI_VERSION, IPC_MAX_INLINE_BYTES,
     IPC_SERVICE_DEVMGRD, IPC_SERVICE_SESSIOND, IPC_SERVICE_UISERVER, IpcReplyWithHandlesArgs,
     RustosDeviceIoctlBrokerArgs, RustosDeviceOpenBrokerArgs, RustosIpcValidateServiceOwnerArgs,
     SYS_RUSTOS_DEVICE_IOCTL_BROKER, SYS_RUSTOS_DEVICE_OPEN_BROKER, SYS_RUSTOS_IPC_CALL_BOUNDED,
@@ -174,6 +176,7 @@ fn main() {
             return;
         }
     };
+    let render_policy = render_policy::RenderPolicyManager::new();
     let register =
         rustos_svc_runtime::ipc::register_service_endpoint(IPC_SERVICE_DEVMGRD, endpoint as u64);
     if register < 0 {
@@ -195,6 +198,7 @@ fn main() {
         &sessiond_workers,
         &uiserver_workers,
         &app_buffers,
+        &render_policy,
     );
 }
 
@@ -247,11 +251,21 @@ fn ioctl_worker(owner: &'static str, receiver: Receiver<IoctlWork>) {
     }
 }
 
+const _: () = {
+    let r = size_of::<DevmgrdRenderPolicyRequest>();
+    assert!(r != size_of::<DevmgrdIpcRequest>());
+    assert!(r != size_of::<DevmgrdDeviceOpenRequest>());
+    assert!(r != size_of::<DevmgrdDeviceIoctlRequest>());
+    assert!(r != size_of::<rustos_user_abi::syscall::DevmgrdAppBufferRequest>());
+    assert!(r != size_of::<CommercialMaxProtocolRequest>());
+};
+
 fn serve(
     endpoint: u64,
     sessiond_workers: &IoctlWorkers,
     uiserver_workers: &IoctlWorkers,
     app_buffers: &app_buffer::Worker,
+    render_policy: &render_policy::RenderPolicyManager,
 ) {
     // Every accepted request shape is checked against the exact received size
     // before decoding. Reuse the initialized receive area; bytes outside that
@@ -346,6 +360,21 @@ fn serve(
                         Err(reply_cap) => reply_app_buffer_status(reply_cap, libc::EAGAIN),
                     }
                 }
+            }
+            size if size == size_of::<DevmgrdRenderPolicyRequest>() => {
+                let request = read_unaligned::<DevmgrdRenderPolicyRequest>(&request);
+                let response = render_policy.handle(
+                    &request,
+                    sender_pid,
+                    sender_tid,
+                    render_node_rights(),
+                );
+                syscall3(
+                    SYS_RUSTOS_IPC_REPLY,
+                    reply_cap,
+                    (&response as *const DevmgrdRenderPolicyResponse) as u64,
+                    size_of::<DevmgrdRenderPolicyResponse>() as u64,
+                )
             }
             size if size == size_of::<CommercialMaxProtocolRequest>() => {
                 let request = read_unaligned::<CommercialMaxProtocolRequest>(&request);
@@ -666,6 +695,11 @@ fn device_open_policy(path: &str, open_flags: u64) -> Result<DeviceOpenPolicy, i
             access: DEVMGRD_DEVICE_ACCESS_NATIVE,
             rights: native_device_rights(),
         }),
+        "/dev/dri/renderD128" => Ok(DeviceOpenPolicy {
+            device_id: DEVMGRD_DEVICE_ID_DISPLAY,
+            access: DEVMGRD_DEVICE_ACCESS_NATIVE,
+            rights: render_node_rights(),
+        }),
         "/dev/input0" if !writable => Ok(DeviceOpenPolicy {
             device_id: DEVMGRD_DEVICE_ID_INPUT,
             access: DEVMGRD_DEVICE_ACCESS_NATIVE,
@@ -696,6 +730,13 @@ fn native_device_rights() -> u64 {
         | DEVMGRD_DEVICE_RIGHT_ADMIN
         | DEVMGRD_DEVICE_RIGHT_MAP
         | DEVMGRD_DEVICE_RIGHT_TRANSFER
+}
+
+fn render_node_rights() -> u64 {
+    DEVMGRD_DEVICE_RIGHT_READ
+        | DEVMGRD_DEVICE_RIGHT_WRITE
+        | DEVMGRD_DEVICE_RIGHT_IOCTL
+        | DEVMGRD_DEVICE_RIGHT_MAP
 }
 
 fn input_read_rights() -> u64 {
@@ -870,10 +911,7 @@ fn ioctl_policy_owner(request_number: u64) -> Option<IoctlPolicyOwner> {
         rustos_user_abi::device::DISPLAY_IOCTL_CREATE_SURFACE => Some(IoctlPolicyOwner::Uiserver(
             COMMERCIAL_MAX_UISERVER_OP_SURFACE_POLICY,
         )),
-        rustos_user_abi::device::DISPLAY_IOCTL_PRESENT
-        | rustos_user_abi::device::DISPLAY_IOCTL_PRESENT_RECT
-        | rustos_user_abi::device::DISPLAY_IOCTL_GPU_SUBMIT
-        | rustos_user_abi::device::DISPLAY_IOCTL_GPU_QUERY_COMPLETION => Some(
+        request if ioctl_is_direct_hot_path(request) => Some(
             IoctlPolicyOwner::Uiserver(COMMERCIAL_MAX_UISERVER_OP_PRESENT_POLICY),
         ),
         rustos_user_abi::console::CONSOLE_IOCTL_GET_STATE
@@ -951,13 +989,7 @@ fn ioctl_requires_sessiond_tty_policy(request_number: u64) -> bool {
 }
 
 fn ioctl_is_direct_hot_path(request_number: u64) -> bool {
-    matches!(
-        request_number,
-        rustos_user_abi::device::DISPLAY_IOCTL_PRESENT
-            | rustos_user_abi::device::DISPLAY_IOCTL_PRESENT_RECT
-            | rustos_user_abi::device::DISPLAY_IOCTL_GPU_SUBMIT
-            | rustos_user_abi::device::DISPLAY_IOCTL_GPU_QUERY_COMPLETION
-    )
+    rustos_user_abi::device::display_ioctl_is_present_path(request_number)
 }
 
 fn authorize_uiserver_ioctl(
@@ -1200,6 +1232,17 @@ const DEVICE_DESCRIPTORS: &[(&str, DeviceOpenPolicy)] = &[
         },
     ),
     (
+        "/dev/dri/renderD128",
+        DeviceOpenPolicy {
+            device_id: DEVMGRD_DEVICE_ID_DISPLAY,
+            access: DEVMGRD_DEVICE_ACCESS_NATIVE,
+            rights: DEVMGRD_DEVICE_RIGHT_READ
+                | DEVMGRD_DEVICE_RIGHT_WRITE
+                | DEVMGRD_DEVICE_RIGHT_IOCTL
+                | DEVMGRD_DEVICE_RIGHT_MAP,
+        },
+    ),
+    (
         "/dev/input0",
         DeviceOpenPolicy {
             device_id: DEVMGRD_DEVICE_ID_INPUT,
@@ -1218,9 +1261,9 @@ const DEVICE_DESCRIPTORS: &[(&str, DeviceOpenPolicy)] = &[
 ];
 
 const DISPLAY_DEVICE_DESCRIPTORS: &[(&str, DeviceOpenPolicy)] =
-    &[DEVICE_DESCRIPTORS[1], DEVICE_DESCRIPTORS[2]];
+    &[DEVICE_DESCRIPTORS[1], DEVICE_DESCRIPTORS[2], DEVICE_DESCRIPTORS[3]];
 const INPUT_DEVICE_DESCRIPTORS: &[(&str, DeviceOpenPolicy)] =
-    &[DEVICE_DESCRIPTORS[3], DEVICE_DESCRIPTORS[4]];
+    &[DEVICE_DESCRIPTORS[4], DEVICE_DESCRIPTORS[5]];
 
 fn fill_device_descriptors(
     response: &mut CommercialMaxProtocolResponse,
@@ -1282,6 +1325,7 @@ fn lookup_device_node(path: &str, response: &mut DevmgrdIpcResponse) -> i32 {
         | "/dev/input0"
         | "/dev/input/event0"
         | "/dev/dri/card0"
+        | "/dev/dri/renderD128"
         | "/dev/null"
         | "/dev/zero"
         | "/dev/full"
@@ -1307,7 +1351,10 @@ fn read_device_dir(path: &str, response: &mut DevmgrdIpcResponse) -> i32 {
             ("dri", DEVMGRD_NODE_KIND_DIR),
         ],
         "/dev/input" => &[("event0", DEVMGRD_NODE_KIND_DEVICE)],
-        "/dev/dri" => &[("card0", DEVMGRD_NODE_KIND_DEVICE)],
+        "/dev/dri" => &[
+            ("card0", DEVMGRD_NODE_KIND_DEVICE),
+            ("renderD128", DEVMGRD_NODE_KIND_DEVICE),
+        ],
         _ => return libc::ENOENT,
     };
     if entries.len() > DEVMGRD_MAX_DIR_ENTRIES {
@@ -1446,6 +1493,21 @@ mod tests {
         assert!(empty_receive_without_reply(0, 0));
         assert!(!empty_receive_without_reply(0, 7));
         assert!(!empty_receive_without_reply(8, 0));
+    }
+
+    #[test]
+    fn render_node_and_descriptor_tables_enforce_least_privilege() {
+        let render = device_open_policy("/dev/dri/renderD128", libc::O_RDWR as u64).unwrap();
+        assert_eq!(render.rights, render_node_rights());
+        assert_eq!(render.rights & (DEVMGRD_DEVICE_RIGHT_ADMIN | DEVMGRD_DEVICE_RIGHT_TRANSFER), 0);
+        assert_eq!(
+            DISPLAY_DEVICE_DESCRIPTORS.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+            ["/dev/display0", "/dev/dri/card0", "/dev/dri/renderD128"]
+        );
+        assert_eq!(
+            INPUT_DEVICE_DESCRIPTORS.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+            ["/dev/input0", "/dev/input/event0"]
+        );
     }
 }
 

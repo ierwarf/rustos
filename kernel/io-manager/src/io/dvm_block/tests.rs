@@ -168,7 +168,7 @@ fn revoke_reason_codes_are_nonzero_and_unique() {
 fn revoke_reports_once_before_clearing_and_is_terminal() {
     let (_aperture, _registers, mut state) = test_state();
     let ticket = state
-        .submit(7, DvmBlockOperation::Read, 8, &[], 4096, false)
+        .submit(0, 7, DvmBlockOperation::Read, 8, &[], 4096, false)
         .expect("valid request must occupy a slot before revoke");
     let expected_flags = state.geometry.flags & !DVM_BLOCK_FLAG_DVM_READY;
     let observed_flags = state.geometry.flags;
@@ -199,7 +199,7 @@ fn revoke_reports_once_before_clearing_and_is_terminal() {
     );
     assert_eq!(reports, 1);
     assert_eq!(
-        state.submit(7, DvmBlockOperation::Read, 8, &[], 4096, false),
+        state.submit(0, 7, DvmBlockOperation::Read, 8, &[], 4096, false),
         Err(DvmBlockError::Revoked)
     );
 }
@@ -240,7 +240,7 @@ fn stale_submission_never_spends_the_replacement_transport() {
             let bytes = [0x5a; 4096];
             let data = if matches!(operation, DvmBlockOperation::Write) { &bytes[..] } else { &[][..] };
             let (sector, len) = if matches!(operation, DvmBlockOperation::Flush) { (0, 0) } else { (8, 4096) };
-            assert_eq!(state.submit(expected, operation, sector, data, len, false), Err(DvmBlockError::Revoked));
+            assert_eq!(state.submit(0, expected, operation, sector, data, len, false), Err(DvmBlockError::Revoked));
         }
     }
     assert_eq!(state.next_request_id, request_id);
@@ -257,7 +257,7 @@ fn request_and_completion_bind_exact_slot_epoch_and_durability() {
     let (mut aperture, registers, mut state) = test_state();
     let data = vec![0x5a_u8; 4096];
     let ticket = state
-        .submit(7, DvmBlockOperation::Write, 8, &data, 4096, true)
+        .submit(0, 7, DvmBlockOperation::Write, 8, &data, 4096, true)
         .unwrap();
     let request_offset = DVM_BLOCK_REQUEST_RING_OFFSET as usize;
     let request: [u8; DVM_BLOCK_RECORD_BYTES] = aperture_bytes(&mut aperture)
@@ -301,7 +301,7 @@ fn request_and_completion_bind_exact_slot_epoch_and_durability() {
 fn valid_flush_completion_keeps_transport_live_for_first_64kib_read() {
     let (mut aperture, _registers, mut state) = test_state();
     let flush = state
-        .submit(7, DvmBlockOperation::Flush, 0, &[], 0, false)
+        .submit(0, 7, DvmBlockOperation::Flush, 0, &[], 0, false)
         .expect("valid flush must submit");
     let request_offset = DVM_BLOCK_REQUEST_RING_OFFSET as usize;
     let request = DvmBlockRequest::decode(
@@ -333,7 +333,7 @@ fn valid_flush_completion_keeps_transport_live_for_first_64kib_read() {
         .expect("completed flush must release its slot");
 
     let read = state
-        .submit(
+        .submit(0,
             7,
             DvmBlockOperation::Read,
             8,
@@ -412,7 +412,7 @@ fn valid_flush_completion_keeps_transport_live_for_first_64kib_read() {
 fn stale_completion_revokes_the_transport() {
     let (mut aperture, _registers, mut state) = test_state();
     let ticket = state
-        .submit(7, DvmBlockOperation::Read, 8, &[], 4096, false)
+        .submit(0, 7, DvmBlockOperation::Read, 8, &[], 4096, false)
         .unwrap();
     let completion = DvmBlockCompletion {
         generation: ticket.generation - 1,
@@ -467,7 +467,7 @@ fn fault_points_cover_reads_mutations_and_durability() {
         let request_id = state.next_request_id;
         let operation_id = state.next_operation_id;
         assert_eq!(
-            state.submit_with_fault_decision(7, operation, 8, data, data_len, false, |_| true),
+            state.submit_with_fault_decision(0, 7, operation, 8, data, data_len, false, |_| true),
             Err(DvmBlockError::DeviceFault)
         );
         assert_eq!(state.next_request_id, request_id);
@@ -489,7 +489,7 @@ fn fault_points_cover_reads_mutations_and_durability() {
 
     let (mut aperture, registers, mut state) = test_state();
     let ticket = state
-        .submit_with_fault_decision(7, DvmBlockOperation::Flush, 0, &[], 0, false, |_| true)
+        .submit_with_fault_decision(0, 7, DvmBlockOperation::Flush, 0, &[], 0, false, |_| true)
         .expect("fault injection must preserve a real DVM request/completion round trip");
     assert_eq!(state.request_producer, 1);
     assert_eq!(
@@ -528,7 +528,7 @@ fn fault_points_cover_reads_mutations_and_durability() {
 fn cancellation_keeps_the_slot_owned_until_the_exact_completion() {
     let (mut aperture, _registers, mut state) = test_state();
     let ticket = state
-        .submit(7, DvmBlockOperation::Read, 8, &[], 4096, false)
+        .submit(0, 7, DvmBlockOperation::Read, 8, &[], 4096, false)
         .unwrap();
     state.cancel(ticket).unwrap();
     assert!(state.pending[ticket.data_slot as usize].is_some());
@@ -566,7 +566,7 @@ fn invalid_submission_does_not_consume_request_or_operation_identity() {
     let request_id = state.next_request_id;
     let operation_id = state.next_operation_id;
     assert_eq!(
-        state.submit_with_fault_decision(
+        state.submit_with_fault_decision(0,
             7,
             DvmBlockOperation::Write,
             u64::MAX,
@@ -669,10 +669,10 @@ fn startup_not_ready_is_sleepable_not_a_fault_event() {
 fn drained_uncollected_completion_keeps_wait_ready_until_finished() {
     let (mut aperture, _registers, mut state) = test_state();
     let t0 = state
-        .submit(7, DvmBlockOperation::Read, 0, &[], 4096, false)
+        .submit(0, 7, DvmBlockOperation::Read, 0, &[], 4096, false)
         .expect("submit first read");
     let t1 = state
-        .submit(7, DvmBlockOperation::Read, 8, &[], 4096, false)
+        .submit(0, 7, DvmBlockOperation::Read, 8, &[], 4096, false)
         .expect("submit second read");
     assert!(!state.completion_or_fault_pending());
 
@@ -720,4 +720,100 @@ fn drained_uncollected_completion_keeps_wait_ready_until_finished() {
     assert!(!state.completion_or_fault_pending());
     state.cancel(t1).expect("cancel second read");
     assert_eq!(state.ticket_pending(t1), Err(DvmBlockError::Cancelled));
+}
+
+fn two_disk_state() -> (alloc::vec::Vec<u64>, alloc::vec::Vec<u32>, DvmBlockState, [u8; 32]) {
+    let key = SigningKey::from_bytes(&[0x42; 32]);
+    let generation = 7;
+    let mut aperture = vec![0_u64; DVM_BLOCK_APERTURE_BYTES as usize / 8];
+    let mut registers = vec![0_u32; (IVSHMEM_DOORBELL_OFFSET + core::mem::size_of::<u32>()) / 4];
+    let mut header = DvmBlockHeader::new(
+        generation,
+        1024 * 1024,
+        4096,
+        4096,
+        DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA,
+    )
+    .with_extra_disks(1)
+    .with_epoch_signature([0x5a; 64]);
+    header.flags |= DVM_BLOCK_FLAG_RUSTOS_READY | DVM_BLOCK_FLAG_DVM_READY;
+    let mut disk = DvmBlockDisk::new(64, 512, 512, DVM_BLOCK_FEATURE_FLUSH, true);
+    disk = disk.with_signature(key.sign(&disk.signing_bytes(generation, 1)).to_bytes());
+    {
+        let bytes = aperture_bytes(&mut aperture);
+        bytes[..DVM_BLOCK_HEADER_RECORD_BYTES].copy_from_slice(&header.encode());
+        bytes[DVM_BLOCK_DISK_TABLE_OFFSET..DVM_BLOCK_DISK_TABLE_OFFSET + DVM_BLOCK_DISK_RECORD_BYTES]
+            .copy_from_slice(&disk.encode());
+    }
+    let mut state = DvmBlockState::new(
+        aperture.as_mut_ptr().cast::<u8>(),
+        registers.as_mut_ptr().cast::<u8>(),
+        header,
+    );
+    let verifying = key.verifying_key().to_bytes();
+    state.disks = read_signed_disks(state.base, header, Some(verifying)).expect("signed table");
+    (aperture, registers, state, verifying)
+}
+
+#[test]
+fn requests_name_their_disk_and_are_bounded_by_that_disks_geometry() {
+    let (_aperture, _registers, mut state, _key) = two_disk_state();
+    // Disk 1 has 64 sectors of 512 bytes and is read-only; disk 0 has 4 KiB blocks.
+    assert!(state.submit(1, 7, DvmBlockOperation::Read, 63, &[], 512, false).is_ok());
+    assert_eq!(
+        state.submit(1, 7, DvmBlockOperation::Read, 64, &[], 512, false),
+        Err(DvmBlockError::Invalid),
+        "past the end of disk 1"
+    );
+    assert_eq!(
+        state.submit(1, 7, DvmBlockOperation::Write, 0, &[0; 512], 512, false),
+        Err(DvmBlockError::Invalid),
+        "disk 1 is read-only"
+    );
+    assert!(state.submit(0, 7, DvmBlockOperation::Read, 64, &[], 4096, false).is_ok());
+    assert_eq!(
+        state.submit(2, 7, DvmBlockOperation::Read, 0, &[], 512, false),
+        Err(DvmBlockError::Invalid),
+        "no disk 2"
+    );
+}
+
+#[test]
+fn completions_are_judged_against_the_requested_disk() {
+    let (_aperture, _registers, mut state, _key) = two_disk_state();
+    let ticket = state.submit(1, 7, DvmBlockOperation::Read, 0, &[], 512, false).unwrap();
+    let request = state.pending[ticket.data_slot as usize].unwrap().request;
+    assert_eq!(request.disk, 1);
+    let record = request_record(&state, 0).unwrap();
+    let echoed = DvmBlockRequest::decode(&read_record(record)).unwrap();
+    assert_eq!(echoed.disk, 1, "the disk index reaches the shared ring");
+}
+
+#[test]
+fn a_tampered_disk_record_revokes_the_whole_transport() {
+    let (mut aperture, _registers, mut state, _key) = two_disk_state();
+    assert!(state.submit(1, 7, DvmBlockOperation::Read, 0, &[], 512, false).is_ok());
+    aperture_bytes(&mut aperture)[DVM_BLOCK_DISK_TABLE_OFFSET] ^= 1;
+    assert_eq!(
+        state.submit(0, 7, DvmBlockOperation::Read, 0, &[], 4096, false),
+        Err(DvmBlockError::Revoked)
+    );
+    assert!(state.revoked);
+}
+
+#[test]
+fn a_disk_table_must_be_signed_for_this_epoch_slot_and_key() {
+    let (mut aperture, _registers, state, key) = two_disk_state();
+    let header = state.geometry;
+    assert!(read_signed_disks(state.base, header, Some(key)).is_some());
+    assert!(read_signed_disks(state.base, header, None).is_none(), "no key, no disks");
+    let wrong_key = SigningKey::from_bytes(&[0x43; 32]).verifying_key().to_bytes();
+    assert!(read_signed_disks(state.base, header, Some(wrong_key)).is_none());
+
+    let other_epoch = DvmBlockHeader { generation: 8, ..header };
+    assert!(read_signed_disks(state.base, other_epoch, Some(key)).is_none(), "replay into a newer epoch");
+
+    // A record past the signed count must stay empty.
+    aperture_bytes(&mut aperture)[DVM_BLOCK_DISK_TABLE_OFFSET + DVM_BLOCK_DISK_RECORD_BYTES] = 1;
+    assert!(read_signed_disks(state.base, header, Some(key)).is_none());
 }

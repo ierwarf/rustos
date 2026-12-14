@@ -16,7 +16,8 @@ macro_rules! block_ticket {
 mod $module {
 use super::$payload as Payload;
 use driver_domain_protocol::{DvmBlockRequest, DvmBlockCompletion, DvmBlockOperation,
-    DvmBlockCompletionStatus, DvmBlockHeader, DVM_BLOCK_QUEUE_DEPTH};
+    DvmBlockCompletionStatus, DvmBlockDisk, DvmBlockHeader, DVM_BLOCK_FEATURE_WRITEBACK,
+    DVM_BLOCK_QUEUE_DEPTH};
 use $tool::{sync::{Arc, Mutex}, thread};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +38,7 @@ mod ticket {
 }
 fn request(id: u64) -> PendingRequest {
     PendingRequest { request: DvmBlockRequest { generation: 1, request_id: id, operation_id: 0,
-        operation: DvmBlockOperation::Read, flags: 0, data_slot: 0, sector: 0, data_len: 1 },
+        operation: DvmBlockOperation::Read, flags: 0, data_slot: 0, disk: 0, sector: 0, data_len: 1 },
         completion: None, cancelled: false }
 }
 fn completion(id: u64) -> DvmBlockCompletion {
@@ -69,7 +70,29 @@ fn dvm_block_ticket_cancel_completion_reuse() {
         assert_eq!(cancel.join().unwrap(), Ok(()));
         let mut s = state.lock().unwrap();
         assert!(s.pending[0].is_none());
-        s.pending[0] = Some(request(2));
+        // Reuse the physical slot for disk 1 within the same aperture epoch.
+        let mut second = request(2);
+        second.request.disk = 1;
+        s.geometry.extra_disks = 1;
+        let extra = DvmBlockDisk {
+            capacity_sectors: s.geometry.capacity_sectors,
+            logical_block_size: s.geometry.logical_block_size,
+            physical_block_size: s.geometry.physical_block_size,
+            features: s.geometry.features | DVM_BLOCK_FEATURE_WRITEBACK,
+            flags: 0,
+            signature: [2; 64],
+        };
+        let view = s.geometry.disk_view(&[extra], second.request.disk).unwrap();
+        assert!(!ticket::completion_matches(view, second.request, completion(1)));
+        assert!(ticket::completion_matches(view, second.request, completion(2)));
+        // An unflushed WRITE can complete on disk 1 (writeback enabled),
+        // but not on the boot disk. Identical geometry must not hide a
+        // wrong-disk policy lookup.
+        let write = DvmBlockRequest { operation: DvmBlockOperation::Write, operation_id: 7, ..second.request };
+        let write_done = DvmBlockCompletion { operation_id: 7, ..completion(2) };
+        assert!(ticket::completion_matches(view, write, write_done));
+        assert!(!ticket::completion_matches(s.geometry, write, write_done));
+        s.pending[0] = Some(second);
         payload.store(42);
         assert_eq!(s.cancel(DvmBlockTicket { data_slot: DVM_BLOCK_QUEUE_DEPTH, ..new }), Err(DvmBlockError::Revoked));
         assert_eq!(s.cancel(old), Err(DvmBlockError::Revoked));

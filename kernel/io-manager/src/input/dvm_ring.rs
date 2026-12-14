@@ -1008,9 +1008,10 @@ fn finish_pending_lifecycle_locked() {
     if REVOKE_PENDING.load(Ordering::Acquire) {
         INPUT_LIFECYCLE.request_drain();
     }
-    let Some(retired_generation) = INPUT_LIFECYCLE.finish_drain() else {
-        return;
-    };
+    mapping::finish_retirement(&INPUT_LIFECYCLE, settle_retired_mapping);
+}
+
+fn settle_retired_mapping(retired_generation: u64) {
     if !REVOKE_PENDING.load(Ordering::Acquire) && WITHDRAW_PENDING.load(Ordering::Acquire) {
         // ORDERING: Acquire observes the mapping and cursor state published by
         // the final claim before retirement.
@@ -1061,10 +1062,15 @@ fn finish_pending_lifecycle_locked() {
     if !REVOKE_PENDING.load(Ordering::Acquire) {
         return;
     }
-    // ORDERING: AcqRel swap takes the mapping address exactly once for unmap
-    // before INSTALLED becomes false so a concurrent installer cannot observe
-    // INSTALLED == false while SHARED_ADDR still points at the retired mapping.
-    let mapped = SHARED_ADDR.swap(0, Ordering::AcqRel) as *mut u8;
+    mapping::unpublish_mapping(&SHARED_ADDR, &INSTALLED, |mapped| {
+        retire_aperture(mapped as *mut u8, retired_generation);
+    });
+    REVOKE_PENDING.store(false, Ordering::Release);
+    publish_admission_change();
+    crate::debug::warn!(input, "dvm-input-ring: transport revoked after quiescence");
+}
+
+fn retire_aperture(mapped: *mut u8, retired_generation: u64) {
     if !mapped.is_null() {
         let _ = update_shared_flags(mapped, |flags| {
             Some(
@@ -1092,10 +1098,6 @@ fn finish_pending_lifecycle_locked() {
     // before their waiter wake can observe transport absence.
     RESET_PENDING_GENERATION.store(retired_generation.max(1), Ordering::Release);
     REVOKE_COUNT.fetch_add(1, Ordering::Relaxed);
-    INSTALLED.store(false, Ordering::Release);
-    REVOKE_PENDING.store(false, Ordering::Release);
-    publish_admission_change();
-    crate::debug::warn!(input, "dvm-input-ring: transport revoked after quiescence");
 }
 
 fn wait_for_lifecycle_quiescence(reason: &str) {

@@ -1,0 +1,17 @@
+# storaged generation quarantine word: latch (fetch_max) versus lift (exact-value CAS)
+source	storaged_quarantine	lane_c_storaged	3	loom,shuttle	services/storaged/src/quarantine.rs	DVM block provider generation quarantine latch, lift and admission
+rule	storaged_quarantine	//!	//
+proof	storaged-quarantine-same-generation	loom+shuttle	storaged_quarantine	storaged_quarantine_same_generation_is_never_readmitted	a lift for the quarantined generation itself never admits it while admissions race the lift
+proof	storaged-quarantine-newer-latch	loom+shuttle	storaged_quarantine	storaged_quarantine_lift_cannot_erase_a_racing_newer_latch	a lift that read an older latch cannot clear a newer quarantine latched during the race
+proof	storaged-quarantine-late-timeout	loom+shuttle	storaged_quarantine	storaged_quarantine_late_older_timeout_cannot_lower_a_newer_latch	a late timeout of an older generation cannot lower or readmit a newer latched generation
+# storaged published DVM readiness proof (generation word, write sequence, geometry lock)
+source	storaged_proven_block	lane_c_storaged	3	loom,shuttle	services/storaged/src/proven_block.rs	DVM block readiness publication, revoke, refresh and cache-proof validation
+rule	storaged_proven_block	//!	//
+rule	storaged_proven_block	use std::sync::RwLock;	use super::RwLock;
+proof	storaged-proven-no-revoked-generation	loom+shuttle	storaged_proven_block	storaged_proven_reader_never_sees_a_revoked_generation	a reader starting after revoke completes never returns the revoked generation and cached copies do not outlive it
+proof	storaged-proven-publish-order	loom+shuttle	storaged_proven_block	storaged_proven_observed_generation_has_its_geometry	a reader that observes the published generation word finds that generation's geometry
+proof	storaged-proven-refresh-after-revoke	loom+shuttle	storaged_proven_block	storaged_proven_refresh_cannot_resurrect_a_revoked_proof	a request-side geometry refresh racing revoke leaves no admissible proof
+proof	storaged-proven-stale-slot	loom+shuttle	storaged_proven_block	storaged_proven_stale_refresh_is_ignored_after_successor_publish	a stale refresh written after the successor generation is never served as the successor
+proof	storaged-proven-cache-proof	loom+shuttle	storaged_proven_block	storaged_proven_cache_proof_does_not_survive_revoke	a clean-cache proof begun before a revoke completed no longer validates after it
+proof	storaged-proven-reproof-geometry	loom+shuttle	storaged_proven_block	storaged_proven_same_generation_reproof_replaces_cached_geometry	a same-generation reproof replaces geometry cached by a receive thread
+proof	storaged-proven-late-observation	loom+shuttle	storaged_proven_block	storaged_proven_late_observation_cannot_overwrite_a_reproof	a geometry observation taken before a same-generation reproof is not stored over the reproof

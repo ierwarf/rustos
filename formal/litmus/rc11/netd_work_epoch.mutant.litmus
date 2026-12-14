@@ -1,0 +1,15 @@
+C NetdWorkEpochMutant
+"Acquire-only work publication can let the owner count a generation without seeing its payload"
+{ work=0; epoch=0; }
+
+P0(atomic_int *work, atomic_int *epoch) {
+    atomic_store_explicit(work, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(epoch, 1, memory_order_acquire);
+}
+
+P1(atomic_int *work, atomic_int *epoch) {
+    int seen = atomic_load_explicit(epoch, memory_order_acquire);
+    int pending = atomic_load_explicit(work, memory_order_relaxed);
+}
+
+exists (1:seen=1 /\ 1:pending=0)

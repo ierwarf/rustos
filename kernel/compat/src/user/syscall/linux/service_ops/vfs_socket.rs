@@ -22,7 +22,7 @@ use nucleus_core::util::{
     lockdep::{LockClass, TrackedSpinLock},
 };
 use rustos_user_abi::syscall::{
-    VFS_DEVICE_ACCESS_DRM_COMPAT, VFS_IPC_HANDLE_KIND_INOTIFY, VFS_IPC_OP_CHMOD,
+    VFS_DEVICE_ACCESS_DRM_COMPAT, VFS_DEVICE_ACCESS_DRM_RENDER, VFS_IPC_HANDLE_KIND_INOTIFY, VFS_IPC_OP_CHMOD,
     VFS_IPC_OP_CHOWN, VFS_IPC_OP_FSYNC, VFS_IPC_OP_INOTIFY_ADD_WATCH, VFS_IPC_OP_INOTIFY_INIT,
     VFS_IPC_OP_INOTIFY_RM_WATCH, VFS_IPC_OP_LINKAT, VFS_IPC_OP_MKNOD, VFS_IPC_OP_PWRITE64,
     VFS_IPC_OP_RENAMEAT2, VFS_IPC_OP_SET_ATTRS, VFS_IPC_OP_SYMLINKAT,
@@ -321,6 +321,7 @@ fn install_remote_vfs_response(
         && !matches!(
             response.aux as u16,
             VFS_DEVICE_ACCESS_DRM_COMPAT
+                | VFS_DEVICE_ACCESS_DRM_RENDER
                 | VFS_DEVICE_ACCESS_NULL
                 | VFS_DEVICE_ACCESS_URANDOM
                 | VFS_DEVICE_ACCESS_ZERO
@@ -333,6 +334,11 @@ fn install_remote_vfs_response(
         } else {
             Err(LINUX_EOPNOTSUPP)
         };
+    }
+    let is_render = crate::user::sysops::render_node::is_render_route(kind, response.aux as u16);
+    if is_render && !allow_device_handoff {
+        let _ = call_vfs_remote_close_bounded(remote_id);
+        return Err(LINUX_EOPNOTSUPP);
     }
     if let Err(errno) = register_remote_vfs_open_description(remote_id) {
         // EEXIST is a capability collision and must not close the already
@@ -376,6 +382,9 @@ fn install_remote_vfs_response(
     } else {
         remote_handle
     };
+    if is_render {
+        crate::user::sysops::render_node::admit(&remote_handle, flags)?;
+    }
     let handle = multitask::KernelHandle::RemoteVfs(remote_handle);
     let installed = multitask::with_current_user_process_state_mut(|_, _, process_state| {
         process_state
@@ -387,8 +396,13 @@ fn install_remote_vfs_response(
             registered.commit();
             Ok(fd)
         }
-        Some(None) => Err(LINUX_EMFILE),
-        None => Err(LINUX_EINVAL),
+        failed => {
+            drop(registered);
+            if is_render {
+                crate::user::sysops::render_node::reap_closed();
+            }
+            Err(if failed.is_none() { LINUX_EINVAL } else { LINUX_EMFILE })
+        }
     }
 }
 
@@ -422,6 +436,7 @@ pub fn syscall_linux_vfs_close(fd: u64) -> u64 {
         }
         if let multitask::KernelHandle::RemoteVfs(remote) = &closed_handle {
             let id = remote.remote_id();
+            let is_render = crate::user::sysops::render_node::is_render_handle(remote);
             if release_remote_vfs_descriptor_ref(id)? {
                 // Path-backed files can be renamed only after vfsd retires
                 // the old description. Unlike background exit cleanup, the
@@ -430,6 +445,10 @@ pub fn syscall_linux_vfs_close(fd: u64) -> u64 {
                 request.remote_id = id;
                 let result = call_vfs_ipc_request(&request).and_then(|r| ensure_vfs_status(&r));
                 purge_kernel_epoll_object(WAITSET_PROVIDER_VFSD, id);
+                drop(closed_handle);
+                if is_render {
+                    crate::user::sysops::render_node::reap_closed();
+                }
                 vfs_outer_timing_finish(VFS_IPC_OP_CLOSE, id, timing);
                 return result;
             }
@@ -1645,6 +1664,7 @@ fn validate_handle_entry_for_io(
             Ok(())
         }
         multitask::KernelHandle::EventFd(_)
+        | multitask::KernelHandle::SyncFile(_)
         | multitask::KernelHandle::TimerFd(_)
         | multitask::KernelHandle::UnixSocket(_)
         | multitask::KernelHandle::InetSocket(_) => {
@@ -1831,6 +1851,7 @@ pub fn syscall_linux_vfs_fsync_mode(fd: u64, datasync: bool) -> u64 {
         let remote = match handle {
             multitask::KernelHandle::Pipe(_)
             | multitask::KernelHandle::EventFd(_)
+            | multitask::KernelHandle::SyncFile(_)
             | multitask::KernelHandle::TimerFd(_)
             | multitask::KernelHandle::Epoll(_)
             | multitask::KernelHandle::UnixSocket(_)
@@ -1890,6 +1911,7 @@ pub fn syscall_linux_vfs_fadvise64(fd: u64, _offset: u64, len: u64, advice: u64)
             handle,
             multitask::KernelHandle::Pipe(_)
                 | multitask::KernelHandle::EventFd(_)
+                | multitask::KernelHandle::SyncFile(_)
                 | multitask::KernelHandle::TimerFd(_)
                 | multitask::KernelHandle::Epoll(_)
                 | multitask::KernelHandle::UnixSocket(_)
@@ -2053,7 +2075,9 @@ pub fn syscall_linux_vfs_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> u64 {
                         syscall_linux_vfs_write(f, p, l)
                     });
                 }
-                super::local_fd::LocalFd::EventFd(_) | super::local_fd::LocalFd::TimerFd(_) => {}
+                super::local_fd::LocalFd::EventFd(_)
+                | super::local_fd::LocalFd::SyncFile(_)
+                | super::local_fd::LocalFd::TimerFd(_) => {}
             }
         }
         vectored_io_at(fd, iov_ptr, iovcnt, None, |f, p, l, _| {
@@ -2091,6 +2115,7 @@ pub(super) fn proc_fd_link_text(target_fd: u64) -> Result<alloc::string::String,
             multitask::KernelHandle::EventFd(_) => {
                 alloc::string::String::from("anon_inode:[eventfd]")
             }
+            multitask::KernelHandle::SyncFile(_) => alloc::string::String::from("anon_inode:[sync_file]"),
             multitask::KernelHandle::TimerFd(_) => {
                 alloc::string::String::from("anon_inode:[timerfd]")
             }
@@ -2109,6 +2134,9 @@ pub(super) fn proc_fd_link_text(target_fd: u64) -> Result<alloc::string::String,
             multitask::KernelHandle::Console(_) => alloc::string::String::from("/dev/console0"),
             multitask::KernelHandle::DeviceBuffer(_) => {
                 alloc::string::String::from("/dev/dri/card0")
+            }
+            multitask::KernelHandle::VirtgpuPrime(_) => {
+                alloc::string::String::from("/dev/dri/renderD128")
             }
             _ => alloc::string::String::from("anon_inode:[handle]"),
         })
@@ -2856,6 +2884,7 @@ pub enum ServiceHandleRef {
     Input(u64),
     Pipe(multitask::PipeHandle),
     EventFd(multitask::EventFdHandle),
+    SyncFile(kernel_ps::api::SyncFileHandle),
     TimerFd(multitask::TimerFdHandle),
     UnixSocket(multitask::UnixSocketHandle),
 }
@@ -2983,6 +3012,7 @@ fn release_service_handle_refs_inner(refs: &[ServiceHandleRef], bounded: bool) {
             ServiceHandleRef::EventFd(eventfd) => {
                 super::local_fd::release_eventfd(&eventfd, bounded)
             }
+            ServiceHandleRef::SyncFile(fence) => super::local_fd::release_sync_file(&fence, bounded),
             ServiceHandleRef::TimerFd(timerfd) => {
                 super::local_fd::release_timerfd(&timerfd, bounded)
             }
@@ -3025,6 +3055,7 @@ pub fn service_handle_ref_for_handle(handle: &multitask::KernelHandle) -> Option
         multitask::KernelHandle::EventFd(eventfd) => {
             Some(ServiceHandleRef::EventFd(eventfd.clone()))
         }
+        multitask::KernelHandle::SyncFile(fence) => Some(ServiceHandleRef::SyncFile(fence.clone())),
         multitask::KernelHandle::TimerFd(timerfd) => {
             Some(ServiceHandleRef::TimerFd(timerfd.clone()))
         }
@@ -3058,6 +3089,10 @@ pub fn acquire_service_handle_ref(handle_ref: &ServiceHandleRef) -> Result<(), i
             .then_some(())
             .ok_or(LINUX_EBADF),
         ServiceHandleRef::EventFd(eventfd) => eventfd
+            .try_acquire_descriptor_reference()
+            .then_some(())
+            .ok_or(LINUX_EBADF),
+        ServiceHandleRef::SyncFile(fence) => fence
             .try_acquire_descriptor_reference()
             .then_some(())
             .ok_or(LINUX_EBADF),

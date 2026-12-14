@@ -372,3 +372,41 @@ fn actual_typed_refused_running_arm_preserves_original_blocked_payload_and_curre
         sync_handoff::remove_slot_all_cpus(slot);
     });
 }
+
+#[test]
+fn actual_refused_blocked_wake_preserves_wait_reason_for_later_retry() {
+    root(true, |slot| {
+        let scope = scope();
+        runqueue::test_running_claim(slot, 0, runqueue::weight::value(slot));
+        assert!(runqueue::wait::try_publish_arm(
+            slot,
+            runqueue::wait::REASON_ENDPOINT_REPLY,
+            TOKEN
+        ));
+        assert_eq!(
+            runqueue::wait::commit(slot),
+            runqueue::WaitCommitOutcome::Committed
+        );
+        let running = runqueue::owner(slot);
+        let paired = runqueue::transition(slot, running, runqueue::OwnerEvent::PairPark, Some(0))
+            .unwrap()
+            .settled();
+        let before_instance = runqueue::wait::wait_instance(slot);
+        // Attempting to wake while Paired must fail WITHOUT clearing wait identity.
+        assert!(!reply_switching(&scope, TOKEN, ID, &|_| 1, None));
+        assert_eq!(runqueue::wait::reason(slot), (runqueue::wait::REASON_ENDPOINT_REPLY, TOKEN));
+        assert_eq!(runqueue::wait::wait_instance(slot), before_instance);
+
+        let _restored = runqueue::wait::dissolve_paired_to_blocked(
+            slot,
+            runqueue::wait::REASON_ENDPOINT_REPLY,
+            TOKEN,
+            || runqueue::pair_break_blocked(slot, paired).unwrap(),
+        );
+        // Now that the pair broke back to Blocked, the preserved wait wakes cleanly.
+        assert!(reply_switching(&scope, TOKEN, ID, &|_| 1, None));
+        assert_eq!(runqueue::owner(slot).state, runqueue::RunOwnerState::Local);
+        assert_eq!(runqueue::wait::reason(slot), (0, 0));
+        sync_handoff::remove_slot_all_cpus(slot);
+    });
+}

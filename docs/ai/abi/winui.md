@@ -52,11 +52,23 @@ Shipped default: Korean (LCID `0412`, ACP/OEMCP 949), KST, 200% display.
   a new process's default environment (`windows_platform.rs`) from the same tables, and a
   variable in the spawn request wins by name. Windows and Linux programs go through the same
   `runtimed` -> `loaderd` path; a PE only gains the personality-specific record above.
-- **Drive C:** the host directory behind `C:\` is the published `drive_c` (`[windows]`,
-  default `/tmp/win-c`); `nt_dispatch.rs` DOS-path translation, the tree creation and the
-  rename resolver use it, and map `C:` to a non-existent path (not found) before publication.
-  The read-only system image root is `layout::SYSTEM_IMAGE_ROOT` (`/compat/windows`). The root
-  is a profile value, not yet a vfsd-registered mount; its parent directory must exist.
+- **Drive letters:** `X:\path` becomes `/drives/x/path` (`nt_dispatch.rs`
+  `translate_dos_path`); `Z:` is the POSIX root and `A:`/`B:` are unassigned. vfsd owns the
+  letters (`services/vfsd/src/drive_letters.rs`, mount table): `C:` is the writable data
+  partition of the boot disk when one mounted (`/drives/c` aliases `/data`: one mount, one
+  cache, no size cap besides the partition), otherwise a 512 MiB vfsd RAM drive mounted after
+  disk admission. A data partition that exists but failed to mount makes `C:` fail, never
+  fall back to RAM. Later partitions are `D:`..`Y:`, then the volumes of each further
+  disk of the DVM block transport in disk order (`kvm-smoke/kvm-run --disk`).
+  The kernel answers drive enumeration from what vfsd has mounted
+  (`windows/drive_map.rs`: a letter exists while `/drives/<x>` answers; `C:` always):
+  `NtQueryInformationProcess(ProcessDeviceMap)` (`GetLogicalDrives`/`GetDriveType`),
+  the `\??` and `\Device` object directories, and `NtOpenSymbolicLinkObject` of
+  `\??\X:` -> `\Device\HarddiskVolumeN` (`C:` = 1, `D:` = 2, ...). The volume serial of
+  `FileFsVolumeInformation` is the vfsd mount id of the drive; the volume label is
+  empty (the label is not carried by `VfsStatFsWire`). The published `drive_c` (`[windows]`,
+  default `/drives/c`) is the C: root the kernel creates the `layout::DRIVE_C_DIRS` tree in.
+  The read-only system image root is `layout::SYSTEM_IMAGE_ROOT` (`/compat/windows`).
 - **DPI and scale are one factor:** `system_dpi = 96 x output_scale` and
   `output_scale = ceil(scale_percent / 100)` (`platform_profile::output_scale`),
   so uiserver's `wl_output.scale` / `wp_fractional_scale` factor and win32u's

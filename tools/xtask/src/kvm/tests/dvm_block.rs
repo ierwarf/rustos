@@ -32,7 +32,7 @@ pub(super) fn dvm_writable_storage_uses_the_same_virtio_frontend() {
     let mut read_only = Command::new("cloud-hypervisor");
     append_dvm_virtual_storage(&mut read_only, Path::new("/tmp/rustos-dvm-block.img"));
     let mut writable = Command::new("cloud-hypervisor");
-    append_dvm_writable_virtual_storage(&mut writable, Path::new("/tmp/rustos-dvm-block.img"));
+    append_dvm_writable_virtual_storage(&mut writable, Path::new("/tmp/rustos-dvm-block.img"), &[]);
     let collect = |command: &Command| {
         command
             .get_args()
@@ -42,12 +42,6 @@ pub(super) fn dvm_writable_storage_uses_the_same_virtio_frontend() {
     let (read_only, writable) = (collect(&read_only), collect(&writable));
     assert_eq!(read_only, ["--disk", "path=/tmp/rustos-dvm-block.img,readonly=on,image_type=raw,sparse=off,id=dvm-storage-disk"]);
     assert_eq!(writable, ["--disk", "path=/tmp/rustos-dvm-block.img,readonly=off,image_type=raw,sparse=off,id=dvm-storage-disk"]);
-}
-
-/// The DVM machine must not carry q35's implicit ICH9 AHCI function: the
-/// storage DVM admits exactly one controller and that is the virtio-blk disk.
-pub(super) fn dvm_machine_has_no_implicit_storage_controller() {
-    assert!(dvm_machine().split(',').any(|property| property == "sata=off"));
 }
 
 pub(super) fn dvm_block_transport_header_matches_read_only_qemu_backing() {
@@ -292,13 +286,14 @@ pub(super) fn create_writable_dvm_block_aperture_signs_512_writable_header() {
     assert!(super::super::create_writable_dvm_block_aperture(
         &aperture,
         &unaligned,
+        &[],
         &key_path
     )
     .is_err());
 
     let disk = temp.path().join("rw-disk.img");
     fs::write(&disk, vec![0_u8; 4096]).unwrap();
-    super::super::create_writable_dvm_block_aperture(&aperture, &disk, &key_path).unwrap();
+    super::super::create_writable_dvm_block_aperture(&aperture, &disk, &[], &key_path).unwrap();
 
     let bytes = fs::read(&aperture).unwrap();
     let header_bytes: &[u8; DVM_BLOCK_HEADER_RECORD_BYTES] =
@@ -314,4 +309,95 @@ pub(super) fn create_writable_dvm_block_aperture_signs_512_writable_header() {
         header.features & (DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA | DVM_BLOCK_FEATURE_WRITEBACK),
         DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA | DVM_BLOCK_FEATURE_WRITEBACK
     );
+}
+
+/// The extra disks are attached after disk 0, in one `--disk` list and in
+/// disk order, each under its own id: PCI order is the Linux relay's only
+/// mapping from controller to signed disk record.
+pub(super) fn dvm_extra_disks_follow_the_boot_disk_in_disk_order() {
+    let mut command = Command::new("cloud-hypervisor");
+    append_dvm_writable_virtual_storage(
+        &mut command,
+        Path::new("/tmp/boot.img"),
+        &[std::path::PathBuf::from("/tmp/d.img"), std::path::PathBuf::from("/tmp/e.img")],
+    );
+    let args = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        args,
+        [
+            "--disk",
+            "path=/tmp/boot.img,readonly=off,image_type=raw,sparse=off,id=dvm-storage-disk",
+            "path=/tmp/d.img,readonly=off,image_type=raw,sparse=off,id=dvm-storage-disk-1",
+            "path=/tmp/e.img,readonly=off,image_type=raw,sparse=off,id=dvm-storage-disk-2",
+        ]
+    );
+}
+
+#[test]
+pub(super) fn create_writable_dvm_block_aperture_signs_the_extra_disk_table() {
+    use driver_domain_protocol::{
+        DVM_BLOCK_DISK_RECORD_BYTES, DVM_BLOCK_DISK_TABLE_OFFSET, DVM_BLOCK_HEADER_RECORD_BYTES,
+        DvmBlockDisk, DvmBlockHeader,
+    };
+    use ed25519_dalek::Verifier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let key_path = temp.path().join("epoch.key");
+    let key = crate::storage_epoch::load_or_create_signing_key(&key_path).unwrap();
+    let boot = temp.path().join("boot.img");
+    fs::write(&boot, vec![0_u8; 4096]).unwrap();
+    let second = temp.path().join("second.img");
+    fs::write(&second, vec![0_u8; 8192]).unwrap();
+    let third = temp.path().join("third.img");
+    fs::write(&third, vec![0_u8; 16384]).unwrap();
+    let aperture = temp.path().join("aperture.bin");
+    super::super::create_writable_dvm_block_aperture(
+        &aperture,
+        &boot,
+        &[second.clone(), third.clone()],
+        &key_path,
+    )
+    .unwrap();
+
+    let bytes = fs::read(&aperture).unwrap();
+    let header = DvmBlockHeader::decode(bytes[..DVM_BLOCK_HEADER_RECORD_BYTES].try_into().unwrap()).unwrap();
+    assert_eq!(header.extra_disks, 2);
+    assert_eq!(header.disk_count(), 3);
+    // The count is part of the signed epoch: dropping or adding a record
+    // invalidates the header signature.
+    let verifying = key.verifying_key();
+    let signature = ed25519_dalek::Signature::from_bytes(&header.epoch_signature);
+    assert!(verifying.verify(&header.epoch_signing_bytes(), &signature).is_ok());
+    let mut forged = header;
+    forged.extra_disks = 1;
+    assert!(verifying.verify(&forged.epoch_signing_bytes(), &signature).is_err());
+
+    for (slot, sectors) in [(0_usize, 16_u64), (1, 32)] {
+        let at = DVM_BLOCK_DISK_TABLE_OFFSET + slot * DVM_BLOCK_DISK_RECORD_BYTES;
+        let record =
+            DvmBlockDisk::decode(bytes[at..at + DVM_BLOCK_DISK_RECORD_BYTES].try_into().unwrap()).unwrap();
+        assert!(record.is_valid());
+        assert_eq!(record.capacity_sectors, sectors);
+        assert_eq!(record.flags & DVM_BLOCK_FLAG_READ_ONLY, 0);
+        let index = u32::try_from(slot + 1).unwrap();
+        let signature = ed25519_dalek::Signature::from_bytes(&record.signature);
+        assert!(verifying.verify(&record.signing_bytes(1, index), &signature).is_ok());
+        // A record is bound to its slot and to its epoch.
+        assert!(verifying.verify(&record.signing_bytes(1, index + 1), &signature).is_err());
+        assert!(verifying.verify(&record.signing_bytes(2, index), &signature).is_err());
+    }
+    // Slots past the count stay zero.
+    let tail = DVM_BLOCK_DISK_TABLE_OFFSET + 2 * DVM_BLOCK_DISK_RECORD_BYTES;
+    assert!(bytes[tail..tail + 5 * DVM_BLOCK_DISK_RECORD_BYTES].iter().all(|byte| *byte == 0));
+
+    // An extra disk is held to the same whole-block geometry as disk 0, and
+    // the table has seven slots.
+    let ragged = temp.path().join("ragged.img");
+    fs::write(&ragged, [0_u8; 513]).unwrap();
+    assert!(super::super::create_writable_dvm_block_aperture(&aperture, &boot, &[ragged], &key_path).is_err());
+    let eight = vec![second; 8];
+    assert!(super::super::create_writable_dvm_block_aperture(&aperture, &boot, &eight, &key_path).is_err());
 }

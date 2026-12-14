@@ -28,8 +28,6 @@ use driver_domain_protocol::{
 use kernel_ps::api::handles::{BufferCapability, app_buffer_pool};
 use spin::Mutex;
 
-const VIRTIO_PMEM_VENDOR_ID: u16 = 0x1af4;
-const VIRTIO_PMEM_DEVICE_ID: u16 = 0x105b;
 static APERTURE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
 /// The app aperture begins exactly where the atlas pixel pool ends; both bases
@@ -38,22 +36,12 @@ fn app_buffer_phys_addr() -> Option<u64> {
     driver_domain_protocol::dvm_app_buffer_phys_addr(gui_dvm_pixel_region_phys_addr()?)
 }
 
-/// Authenticate the fixed app aperture before any physical address derived from
-/// it can reach a user page table. Both conditions are required: the physical
-/// allocator must not own any frame of the range (so a user mapping can never
-/// alias RAM), and the KVM topology's virtio-pmem function must be present.
-/// The result is cached only on success; the constants are never taken from a
-/// provider or a client. Reading the pmem function's own start/size registers
-/// is not implemented, so a mismatched host layout is not detected beyond RAM
-/// aliasing and is unverified until a boot run.
-pub fn verify_aperture() -> bool {
-    // ORDERING: Acquire pairs with the Release store below; the verdict is a pure function of constants and the
-    // PCI topology, so the cache only skips repeating the probe.
-    if APERTURE_VERIFIED.load(Ordering::Acquire) {
-        return true;
-    }
+/// Called only under the display installation claim. The fixed window must
+/// not alias allocatable RAM and must exactly match one virtio-pmem function's
+/// configuration. The function may map registers; user mapping never does.
+pub(super) fn verify_aperture() {
     let Some(aperture_base) = app_buffer_phys_addr() else {
-        return false;
+        return;
     };
     if aperture_base % DVM_APP_BUFFER_PAGE_BYTES != 0
         || kernel_mm::api::phys::range_overlaps_boot_usable(
@@ -61,24 +49,20 @@ pub fn verify_aperture() -> bool {
             DVM_APP_BUFFER_APERTURE_BYTES,
         )
     {
-        return false;
+        return;
     }
-    let mut present = false;
-    crate::arch::pci::visit_devices(|device| {
-        present = device.vendor_id() == VIRTIO_PMEM_VENDOR_ID
-            && device.device_id() == VIRTIO_PMEM_DEVICE_ID;
-        present
-    });
-    if present {
-        // ORDERING: Release publishes the successful verification; cached only on success, never refreshed from provider data.
+    if super::pmem_config::has_exact_range(aperture_base, DVM_APP_BUFFER_APERTURE_BYTES) {
+        // ORDERING: Release publishes the one-way verified latch after the overlap and exact-range checks above;
+        // it is stored once under the display installation claim and never cleared, so an Acquire reader
+        // (aperture_phys, begin) that sees `true` may compute the physical base.
         APERTURE_VERIFIED.store(true, Ordering::Release);
     }
-    present
 }
 
 /// Physical base for a verified aperture offset range, or `None`.
 pub fn aperture_phys(offset: u64, len: u64) -> Option<u64> {
-    if !verify_aperture() || len == 0 {
+    // ORDERING: Acquire pairs with the Release store in verify_aperture; an unverified aperture yields no address.
+    if !APERTURE_VERIFIED.load(Ordering::Acquire) || len == 0 {
         return None;
     }
     let end = offset.checked_add(len)?;
@@ -153,6 +137,8 @@ static MAILBOX: Mutex<Mailbox> = Mutex::new(Mailbox {
 });
 
 fn clear_stale_pending(mailbox: &mut Mailbox) {
+    // ORDERING: Acquire loads pair with the Release/SeqCst stores of TRANSPORT_REVOKED (revoke_transport, install) and the
+    // Release store of GPU_CONTEXT_EPOCH (epoch reset); the pending slot is dropped only under the MAILBOX lock.
     if let Some(pending) = mailbox.pending.as_ref()
         && (TRANSPORT_REVOKED.load(Ordering::Acquire)
             || GPU_CONTEXT_EPOCH.load(Ordering::Acquire) != pending.context_epoch)
@@ -170,6 +156,7 @@ pub fn begin(
     revoke: bool,
 ) -> Result<u64, AppBufferTransportError> {
     service_gpu_epoch_reset();
+    // ORDERING: Acquire pairs with the Release store of INSTALLED in install; a drainer that sees it also sees the mapping.
     if INSTALLED.load(Ordering::Acquire) {
         drain_dvm_control();
     }
@@ -186,8 +173,10 @@ pub fn begin(
     {
         return Err(AppBufferTransportError::Unavailable);
     }
+    // ORDERING: Acquire pairs with the Release epoch store in the reset service; the epoch is recorded under the MAILBOX
+    // lock so take/pending can detect a reset that happened after publication. APERTURE_VERIFIED pairs with verify_aperture.
     let context_epoch = GPU_CONTEXT_EPOCH.load(Ordering::Acquire);
-    if !verify_aperture() {
+    if !APERTURE_VERIFIED.load(Ordering::Acquire) {
         return Err(AppBufferTransportError::Unavailable);
     }
     let id = capability.identity();
@@ -245,13 +234,18 @@ pub fn begin(
 /// Observe the exact mailbox transaction without consuming its response.
 pub fn pending(sequence: u64) -> Result<bool, AppBufferTransportError> {
     service_gpu_epoch_reset();
+    // ORDERING: Acquire pairs with the Release store of INSTALLED in install (see begin).
     if INSTALLED.load(Ordering::Acquire) { drain_dvm_control(); }
     let mailbox = MAILBOX.lock();
     let pending = mailbox.pending.as_ref().ok_or(AppBufferTransportError::Stale)?;
     if pending.sequence != sequence { return Err(AppBufferTransportError::Stale); }
+    // ORDERING: Acquire loads pair with the stores in revoke_transport/drain_dvm_control/the epoch reset (see take); this
+    // read-only observation consumes nothing, so a stale answer is retried by the caller's wait loop.
     if TRANSPORT_REVOKED.load(Ordering::Acquire) || !GUI_DVM_PEER_READY.load(Ordering::Acquire) {
         return Err(AppBufferTransportError::Unavailable);
     }
+    // ORDERING: Acquire pairs with the Release epoch store in the reset service; a response read after an epoch change
+    // belongs to a retired provider session, so the caller sees Stale rather than a mixed-epoch answer.
     if GPU_CONTEXT_EPOCH.load(Ordering::Acquire) != pending.context_epoch {
         return Err(AppBufferTransportError::Stale);
     }
@@ -262,6 +256,7 @@ pub fn pending(sequence: u64) -> Result<bool, AppBufferTransportError> {
 /// The retained capability cannot disappear while a response is outstanding.
 pub fn take(sequence: u64) -> Result<Option<BufferCapability>, AppBufferTransportError> {
     service_gpu_epoch_reset();
+    // ORDERING: Acquire pairs with the Release store of INSTALLED in install (see begin).
     if INSTALLED.load(Ordering::Acquire) {
         drain_dvm_control();
     }
@@ -279,10 +274,14 @@ pub fn take(sequence: u64) -> Result<Option<BufferCapability>, AppBufferTranspor
         let _ = mailbox.pending.take();
         return Err(AppBufferTransportError::Unavailable);
     }
+    // ORDERING: Acquire pairs with the Release epoch store in the reset service (see above); the epoch recorded at
+    // publication must still be current, otherwise the mailbox slot is dropped and the caller sees Stale.
     if GPU_CONTEXT_EPOCH.load(Ordering::Acquire) != pending.context_epoch {
         let _ = mailbox.pending.take();
         return Err(AppBufferTransportError::Stale);
     }
+    // ORDERING: Acquire pairs with the Release PEER_READY stores in drain_dvm_control/revoke_transport; an unready peer's
+    // response region is not read, and the request stays pending for the caller's timeout path.
     if !GUI_DVM_PEER_READY.load(Ordering::Acquire) {
         return Err(AppBufferTransportError::Unavailable);
     }

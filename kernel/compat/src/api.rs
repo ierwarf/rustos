@@ -37,6 +37,12 @@ pub mod syscall {
         )
     }
 
+    /// Non-blocking GPU pool housekeeping: revoke leases of an ended provider
+    /// generation, open the window barrier and hand finished shares back.
+    pub fn service_gpu_pool() {
+        crate::user::sysops::amdgpu_render::pump();
+    }
+
     pub fn service_deferred_transfer_releases() -> usize {
         crate::user::syscall::linux::service_deferred_transfer_releases()
     }

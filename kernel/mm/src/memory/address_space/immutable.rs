@@ -198,37 +198,42 @@ impl ProcessAddressSpace {
         &self,
         child: &mut Self,
     ) -> Result<(), AddressSpaceError> {
+        if child.execution.as_ref().expect("unpublished fork MM owner").backings_bound()
+            || !child.immutable.is_empty()
+        {
+            return Err(AddressSpaceError::InvalidFrameOwnership);
+        }
+        child.immutable.try_reserve_exact(self.immutable.len())
+            .map_err(|_| AddressSpaceError::ForkMetadataAllocation)?;
+        let mut leaf_table = None;
         for mapping in &self.immutable {
-            let mut addr = mapping.start;
-            while addr < mapping.end {
-                let (_, flags) = self
-                    .translate_user_with_flags(VirtAddr::new(addr))
-                    .ok_or(AddressSpaceError::NotMapped)?;
-                let flags = flags.difference(PageTableFlags::ACCESSED | PageTableFlags::DIRTY);
-                let run_start = addr;
-                let mut frames = Vec::new();
-                while addr < mapping.end {
-                    let (phys, next_flags) = self
-                        .translate_user_with_flags(VirtAddr::new(addr))
-                        .ok_or(AddressSpaceError::NotMapped)?;
-                    if next_flags.difference(PageTableFlags::ACCESSED | PageTableFlags::DIRTY)
-                        != flags
-                    {
-                        break;
-                    }
-                    frames
-                        .try_reserve(1)
-                        .map_err(|_| AddressSpaceError::OutOfFrames)?;
-                    frames.push(phys.as_u64());
-                    addr += PAGE_4KIB_U64;
+            // Retain backing before the first child PTE. On any failure the
+            // unpublished child drops as a unit; its root still owns every
+            // partial alias and lease until page-table retirement completes.
+            child.execution.as_mut().expect("unpublished fork MM owner")
+                .retain_backing(mapping.backing.clone()).map_err(|error| match error {
+                AddressSpaceError::OutOfFrames => AddressSpaceError::ForkMetadataAllocation,
+                other => other,
+            })?;
+            for addr in (mapping.start..mapping.end).step_by(PAGE_4KIB) {
+                let virt = VirtAddr::new(addr);
+                let (phys, flags) = self.translate_user_with_flags(virt).ok_or(AddressSpaceError::NotMapped)?;
+                if flags.intersects(PageTableFlags::WRITABLE | ROOT_OWNED_USER_LEAF | COW_USER_LEAF) {
+                    return Err(AddressSpaceError::InvalidFrameOwnership);
                 }
-                child.map_immutable_user_pages_at(
-                    VirtAddr::new(run_start),
-                    &frames,
-                    flags,
-                    mapping.backing.clone(),
-                )?;
+                let flags = normalize_user_page_flags(flags.difference(PageTableFlags::ACCESSED | PageTableFlags::DIRTY))?;
+                let block = addr / ANON_HUGE_BYTES;
+                let table = match leaf_table {
+                    Some((previous, table)) if previous == block => table,
+                    _ => {
+                        let table = child.ensure_leaf_table(addr)?;
+                        leaf_table = Some((block, table));
+                        table
+                    }
+                };
+                map_user_leaf_in_table(table, virt, phys, flags)?;
             }
+            child.immutable.push(mapping.clone());
         }
         Ok(())
     }
@@ -270,6 +275,7 @@ impl ProcessAddressSpace {
             .frames
             .try_reserve_exact(count)
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        let mut batch = PrivateFrameBatch::new();
         for mapping in &self.immutable {
             let mut addr = mapping.start.max(start.as_u64());
             let limit = mapping.end.min(end);
@@ -283,7 +289,7 @@ impl ProcessAddressSpace {
                 {
                     return Err(AddressSpaceError::InvalidFrameOwnership);
                 }
-                let frame = phys::alloc_frame_user().ok_or(AddressSpaceError::OutOfFrames)?;
+                let frame = batch.take(count - staged.frames.len())?;
                 if let Err(error) = data_claim_result(phys::claim_data_leaf(self.pml4_frame_phys, addr, frame.as_u64())) {
                     phys::free_frame(frame);
                     return Err(error);
@@ -316,6 +322,42 @@ impl ProcessAddressSpace {
         self.immutable = remaining;
         drop(mutation.flush_for_reclaim());
         Ok(())
+    }
+}
+
+/// Owned but not yet charged or published. A failure while inspecting a later
+/// source leaf returns the unused tail independently of the claimed copies.
+struct PrivateFrameBatch {
+    frames: [PhysAddr; FRAME_BATCH_CHUNK],
+    available: usize,
+}
+
+impl PrivateFrameBatch {
+    const fn new() -> Self {
+        Self {
+            frames: [PhysAddr::new(0); FRAME_BATCH_CHUNK],
+            available: 0,
+        }
+    }
+
+    fn take(&mut self, remaining: usize) -> Result<PhysAddr, AddressSpaceError> {
+        if self.available == 0 {
+            let want = remaining.min(FRAME_BATCH_CHUNK);
+            self.available = phys::alloc_frames_batch_user(&mut self.frames[..want]);
+            if self.available == 0 {
+                return Err(AddressSpaceError::OutOfFrames);
+            }
+        }
+        self.available -= 1;
+        Ok(self.frames[self.available])
+    }
+}
+
+impl Drop for PrivateFrameBatch {
+    fn drop(&mut self) {
+        if self.available != 0 {
+            free_frame_buffer_tail(&self.frames[..self.available]);
+        }
     }
 }
 
@@ -390,6 +432,7 @@ pub(super) fn smoke_test() {
         .clone_user_space_cow(&[], &[])
         .expect("immutable fork");
     assert_eq!(child.translate_user(start).unwrap().as_u64(), frames[0]);
+    assert_eq!(child.immutable.len(), 1, "different PTE protections do not duplicate backing custody records");
     assert!(child.copy_from_user(middle, &mut hidden_bytes).is_err());
     child.protect_user_pages_at(middle, 1, PageTableFlags::NO_EXECUTE)
         .expect("restore child access");
@@ -444,12 +487,39 @@ pub(super) fn smoke_test() {
     child
         .copy_into_user(start, b"childcopy")
         .expect("child private write");
+    smoke_private_copy_batches();
     nucleus_core::debug::record_milestone(
         nucleus_core::debug::LogCategory::Memory,
         "immutable-private-mapping-smoke",
         3,
         4,
     );
+}
+
+/// Exercise refill and a short final batch across a real range write upgrade.
+fn smoke_private_copy_batches() {
+    const PAGES: usize = FRAME_BATCH_CHUNK + 1;
+    let start = VirtAddr::new(USER_SPACE_BASE);
+    let last = page_addr(start, PAGES - 1).expect("valid final page");
+    let mut src = ProcessAddressSpace::new().expect("batch source root");
+    src.map_zeroed_user_pages_at(start, PAGES, PageTableFlags::NO_EXECUTE)
+        .expect("batch source pages");
+    src.initialize_user_bytes(last, b"last").expect("batch source bytes");
+    let frames = (0..PAGES).map(|i| {
+        src.translate_user(page_addr(start, i).unwrap()).unwrap().as_u64()
+    }).collect::<Vec<_>>();
+    let mut dst = ProcessAddressSpace::new().expect("batch destination root");
+    dst.map_immutable_user_pages_at(start, &frames, PageTableFlags::NO_EXECUTE,
+        ImmutableBacking::new(2, PAGES as u64, Arc::new(src)))
+        .expect("batch immutable mapping");
+    dst.protect_user_pages_at(start, PAGES, PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
+        .expect("batch private write upgrade");
+    for (i, source) in frames.iter().enumerate() {
+        assert_ne!(dst.translate_user(page_addr(start, i).unwrap()).unwrap().as_u64(), *source);
+    }
+    let mut observed = [0; 4];
+    dst.copy_from_user(last, &mut observed).expect("batch copy bytes");
+    assert_eq!(&observed, b"last");
 }
 
 #[cfg(test)]

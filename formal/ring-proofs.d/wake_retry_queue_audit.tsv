@@ -3,10 +3,12 @@ source	wake_retry_wait_protocol	lane_wake_retry_audit	0	loom,shuttle	kernel/ps/s
 rule	wake_retry_queue_audit	use crate::multitask::irq_pool::{SlabPool, SlabQueue};	use super::{SlabPool, SlabQueue};
 rule	wake_retry_queue_audit	pub(super)	pub(crate)
 rule	wake_retry_wait_protocol	use super::super::ownership::RunOwnerWord;	use super::RunOwnerWord;
+rule	wake_retry_wait_protocol	use super::super::ownership::{RunOwnerState, WakeWaitCustody};	use super::{RunOwnerState, WakeWaitCustody};
 rule	wake_retry_wait_protocol	use crate::multitask::irq_leaf::IrqLeaf;	/* host adapter imports the model leaf */
 rule	wake_retry_wait_protocol	use nucleus_core::util::lockdep::LockClass;	/* host adapter does not use kernel lockdep */
 rule	wake_retry_wait_protocol	IrqLeaf<State, { LockClass::TaskWaitEpoch as u8 }>;	super::Leaf<State>;
 rule	wake_retry_wait_protocol	    IrqLeaf::new(State::new())	    super::Leaf::new(State::new())
+rule	wake_retry_wait_protocol	pub(in crate::multitask::scheduler)	pub(crate)
 rule	wake_retry_wait_protocol	pub(in crate::multitask) const fn new_wait_epoch_leaf()	pub(crate) fn new_wait_epoch_leaf()
 rule	wake_retry_wait_protocol	pub(in crate::multitask)	pub(crate)
 rule	wake_retry_wait_protocol	pub(super)	pub(crate)
@@ -15,3 +17,4 @@ proof	wake-retry-queue-wait-epoch	loom+shuttle	wake_retry_wait_protocol	retry_wa
 proof	paired-wait-retry-identity	loom+shuttle	wake_retry_wait_protocol	paired_wait_survives_dissolution_without_changing_retry_identity	Production restore and owner transitions preserve the retry key for the same wait and invalidate it when the object changes
 proof	paired-wait-refused-arm	loom+shuttle	wake_retry_wait_protocol	refused_arm_preserves_existing_paired_wait	Refused arm before or after pair dissolution cannot change the live wait epoch
 proof	paired-wait-refused-wake	loom+shuttle	wake_retry_wait_protocol	refused_wake_preserves_existing_paired_wait	A refused legacy wake of a Paired owner leaves the wait epoch and reason intact for exact retry
+proof	wake-retry-pending-fallback	loom+shuttle	wake_retry_queue_audit	wake_pending_fallback_enqueues_exact_token_into_retry_queue	Fallback observation of WakePending inserts the exact (serial, kind, id) token into the real retry Queue and rescues the waiter after pending release

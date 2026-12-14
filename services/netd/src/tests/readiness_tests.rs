@@ -272,6 +272,19 @@ fn bench_state(inet: usize, netlink_sockets: u64) -> NetState {
     state
 }
 
+#[test]
+fn poll_batch_with_datagram_staging_preserves_stack_owner_notification() {
+    let lock = Mutex::new(bench_state(1, 0));
+    let mut state = NetStateGuard::new(lock.lock().unwrap());
+    let mut query = [0; size_of::<NetdPollQueryWire>()];
+    let mut result = [0; size_of::<NetdPollResultWire>()];
+    query[..8].copy_from_slice(&1000_u64.to_le_bytes());
+    query[8..12].copy_from_slice(&(linux_abi::POLLIN as u32).to_le_bytes());
+    crate::poll::evaluate_poll_batch(&mut state, &query, &mut result);
+    assert_eq!(result[12..], [0; 4]);
+    assert!(state.will_publish_local_work());
+}
+
 /// Manual: `cargo test -p netd --release readiness_bench -- --ignored --nocapture`.
 #[test]
 #[ignore]

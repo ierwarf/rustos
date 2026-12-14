@@ -112,12 +112,12 @@ const FRAME_SAMPLE_INTERVAL: u64 = 240;
 /// acceptance proof reads the same transport, so a per-frame record at 130 Hz
 /// crowds out the per-second window records the proof counts.
 pub(crate) fn frame_seq_is_sampled(frame_seq: u64) -> bool {
-    frame_seq != 0 && frame_seq.is_multiple_of(FRAME_SAMPLE_INTERVAL)
+    crate::profile::enabled() && frame_seq != 0 && frame_seq.is_multiple_of(FRAME_SAMPLE_INTERVAL)
 }
 
 /// Emits one attribution record per sample interval.
 pub(crate) fn log_frame_sample(timings: &LoopPhaseTimings, iteration_elapsed: Duration) {
-    if timings.frame_seq == 0 || !timings.frame_seq.is_multiple_of(FRAME_SAMPLE_INTERVAL) {
+    if !frame_seq_is_sampled(timings.frame_seq) {
         return;
     }
     let attributed = timings.total_excluding_sleep() + timings.sleep;

@@ -14,11 +14,11 @@
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError, TrySendError};
 use std::sync::Arc;
 
 use crate::input_loop::UiWakeSender;
+use crate::wayland_accept_tokens::AcceptTokens;
 use crate::sys::{diag_line, spawn_ui_thread, UiThreadRole};
 
 const WAYLAND_ACCEPT_QUEUE_CAPACITY: usize = 16;
@@ -51,26 +51,28 @@ fn transient_accept_error(err: &std::io::Error) -> bool {
 
 pub(crate) struct WaylandAcceptor {
     receiver: Receiver<UnixStream>,
-    pending: Arc<AtomicUsize>,
+    tokens: Arc<AcceptTokens>,
 }
 
 impl WaylandAcceptor {
     pub(crate) fn has_pending(&self) -> bool {
-        // ORDERING: Acquire pairs with the worker's Release publication; a
-        // positive token makes the preceding channel send visible to UI.
-        self.pending.load(Ordering::Acquire) != 0
+        self.tokens.has_pending()
     }
 
     pub(crate) fn try_recv(&self) -> Result<UnixStream, TryRecvError> {
         let stream = self.receiver.try_recv()?;
-        // ORDERING: AcqRel consumes exactly one Release-published ownership
-        // token after the channel has transferred the corresponding stream.
-        let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
-        if previous == 0 {
+        if !self.tokens.consume() {
             diag_line("uiserver: Wayland accept readiness accounting underflow");
             std::process::exit(134);
         }
         Ok(stream)
+    }
+}
+
+fn retract_or_exit(tokens: &AcceptTokens) {
+    if !tokens.retract() {
+        diag_line("uiserver: Wayland accept readiness accounting underflow");
+        std::process::exit(134);
     }
 }
 
@@ -144,8 +146,8 @@ pub(crate) fn start_wayland_acceptor(
 ) -> std::io::Result<WaylandAcceptor> {
     let accept_epoll = create_wayland_accept_epoll(&listener)?;
     let (sender, receiver) = sync_channel(WAYLAND_ACCEPT_QUEUE_CAPACITY);
-    let pending = Arc::new(AtomicUsize::new(0));
-    let worker_pending = Arc::clone(&pending);
+    let tokens = Arc::new(AcceptTokens::new());
+    let worker_tokens = Arc::clone(&tokens);
     spawn_ui_thread(UiThreadRole::Protocol, "wayland-accept", move || {
         // Uiserver owns this listener for its process lifetime. Service
         // retirement terminates all threads together; there is no
@@ -189,15 +191,11 @@ pub(crate) fn start_wayland_acceptor(
                             ));
                             continue;
                         }
-                        // ORDERING: Release publishes the ownership token
-                        // before the channel send and coalesced UI wake.
-                        worker_pending.fetch_add(1, Ordering::Release);
+                        worker_tokens.publish();
                         match sender.try_send(stream) {
                             Ok(()) => ui_wake_sender.signal(),
                             Err(TrySendError::Full(_)) => {
-                                // ORDERING: AcqRel retracts only this
-                                // unpublished stream's Release token.
-                                worker_pending.fetch_sub(1, Ordering::AcqRel);
+                                retract_or_exit(&worker_tokens);
                                 diag_line("uiserver: Wayland accept queue full; client rejected");
                                 // The listener is level-triggered: without a
                                 // pause a connection flood spins this worker.
@@ -205,9 +203,9 @@ pub(crate) fn start_wayland_acceptor(
                                 break;
                             }
                             Err(TrySendError::Disconnected(_)) => {
-                                // ORDERING: No consumer can observe the
-                                // failed send, so retract its exact token.
-                                worker_pending.fetch_sub(1, Ordering::AcqRel);
+                                // No consumer can observe the failed send, so
+                                // retract its exact token.
+                                retract_or_exit(&worker_tokens);
                                 return;
                             }
                         }
@@ -232,7 +230,7 @@ pub(crate) fn start_wayland_acceptor(
             }
         }
     })?;
-    Ok(WaylandAcceptor { receiver, pending })
+    Ok(WaylandAcceptor { receiver, tokens })
 }
 
 #[cfg(test)]

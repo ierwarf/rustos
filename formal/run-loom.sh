@@ -9,7 +9,7 @@ branches="${LOOM_MAX_BRANCHES:-200}"
 [[ "$branches" =~ ^[1-9][0-9]*$ ]] || { echo "LOOM_MAX_BRANCHES must be positive" >&2; exit 2; }
 proof_source_root="formal/loom-proof-kernel/src"
 loom_test_list="$(
-    cargo test -q --manifest-path formal/loom-proof-kernel/Cargo.toml -- --list
+    cargo test -q --lib --manifest-path formal/loom-proof-kernel/Cargo.toml -- --list
 )"
 declare -a production_inputs=()
 while IFS=$'\t' read -r proof_test production_source production_symbol invariant; do
@@ -36,7 +36,7 @@ while IFS=$'\t' read -r proof_test production_source production_symbol invariant
     production_inputs+=("$production_source")
 done <formal/concurrency-witnesses.tsv
 if ! LOOM_MAX_BRANCHES="$branches" \
-    cargo test -q --manifest-path formal/loom-proof-kernel/Cargo.toml \
+    cargo test -q --lib --manifest-path formal/loom-proof-kernel/Cargo.toml \
     >"$artifact_dir/loom.log" 2>&1; then
     tail -n 80 "$artifact_dir/loom.log" >&2
     exit 1

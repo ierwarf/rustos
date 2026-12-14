@@ -30,6 +30,42 @@ pub(super) fn take_socket_error(state: &mut NetState, token: u64) -> i32 {
 
 const PACKET_SLOTS: usize = 16;
 const PACKET_BYTES: usize = 16 * 1024;
+/// UDP receive queue default, Linux's `rmem_default`. A QUIC download is a
+/// stream of ~1.25 KiB datagrams, and a netd turn (or a reader that costs one
+/// IPC round trip per datagram) lets a burst pile up: the old 16-slot/16 KiB
+/// queue held 13 of them and dropped the rest, which loss-based congestion
+/// control reads as a congested path.
+const UDP_DEFAULT_RX_BYTES: usize = 208 * 1024;
+
+fn udp_rx_buffer(bytes: usize) -> udp::PacketBuffer<'static> {
+    // One metadata slot per KiB: a full-size datagram never needs more than
+    // one slot per KiB of payload space, and small ones (DNS) fill slots first.
+    let slots = (bytes / 1024).clamp(PACKET_SLOTS, 1024);
+    udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; slots], vec![0; bytes])
+}
+
+/// Applies `SO_RCVBUF` to a UDP socket by swapping in a larger receive queue.
+/// smoltcp cannot resize a queue in place, so an unread datagram would be
+/// lost by the swap; a socket with queued data keeps its current queue.
+pub(super) fn resize_udp_receive_buffer(stack: &mut InetStack, handle: SocketHandle, bytes: usize) -> bool {
+    let socket = stack.sockets.get_mut::<udp::Socket>(handle);
+    if socket.recv_queue() != 0 || socket.send_queue() != 0 {
+        return false;
+    }
+    let endpoint = socket.endpoint();
+    let hop_limit = socket.hop_limit();
+    let tx = udp::PacketBuffer::new(
+        vec![udp::PacketMetadata::EMPTY; PACKET_SLOTS],
+        vec![0; PACKET_BYTES],
+    );
+    let mut fresh = udp::Socket::new(udp_rx_buffer(bytes), tx);
+    if socket.is_open() && fresh.bind(endpoint).is_err() {
+        return false;
+    }
+    fresh.set_hop_limit(hop_limit);
+    *socket = fresh;
+    true
+}
 // No IP fragmentation is advertised by this stack.
 const MAX_UDP_PAYLOAD_IPV4: usize = NET_BROKER_PACKET_MTU - 14 - 20 - 8;
 const MAX_UDP_PAYLOAD_IPV6: usize = NET_BROKER_PACKET_MTU - 14 - 40 - 8;
@@ -50,10 +86,7 @@ pub(super) fn add_socket(stack: &mut InetStack, type_: u64, protocol: u64) -> In
         );
         InetTransport::Icmp(stack.sockets.add(icmp::Socket::new(rx, tx)))
     } else {
-        let rx = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; PACKET_SLOTS],
-            vec![0; PACKET_BYTES],
-        );
+        let rx = udp_rx_buffer(UDP_DEFAULT_RX_BYTES);
         let tx = udp::PacketBuffer::new(
             vec![udp::PacketMetadata::EMPTY; PACKET_SLOTS],
             vec![0; PACKET_BYTES],
@@ -1077,6 +1110,55 @@ mod connect_tests {
         );
         state.inet = Some(stack);
         state
+    }
+
+    fn udp_handle(state: &NetState) -> SocketHandle {
+        match state.inet_sockets[&7].transport {
+            InetTransport::Udp(handle) => handle,
+            _ => unreachable!("state_with_udp creates a UDP socket"),
+        }
+    }
+
+    #[test]
+    fn udp_receive_queue_holds_a_quic_sized_burst() {
+        let mut state = state_with_udp();
+        let handle = udp_handle(&state);
+        let socket = state.inet.as_mut().unwrap().sockets.get_mut::<udp::Socket>(handle);
+        socket.bind(5000).unwrap();
+        // The old 16 KiB queue held 13 of these datagrams.
+        assert!(socket.payload_recv_capacity() >= 160 * 1252, "default queue must absorb a burst");
+        assert!(socket.packet_recv_capacity() >= 160);
+    }
+
+    #[test]
+    fn udp_so_rcvbuf_resizes_an_idle_socket_and_keeps_its_binding() {
+        let mut state = state_with_udp();
+        let handle = udp_handle(&state);
+        let stack = state.inet.as_mut().unwrap();
+        stack.sockets.get_mut::<udp::Socket>(handle).bind(5001).unwrap();
+        stack.sockets.get_mut::<udp::Socket>(handle).set_hop_limit(Some(17));
+        assert!(resize_udp_receive_buffer(stack, handle, 1024 * 1024));
+        let socket = stack.sockets.get::<udp::Socket>(handle);
+        assert!(socket.payload_recv_capacity() >= 1024 * 1024);
+        assert_eq!(socket.packet_recv_capacity(), 1024);
+        assert_eq!(socket.endpoint().port, 5001, "the bound port survives the swap");
+        assert_eq!(socket.hop_limit(), Some(17));
+    }
+
+    #[test]
+    fn udp_so_rcvbuf_never_discards_a_queued_datagram() {
+        let mut state = state_with_udp();
+        let handle = udp_handle(&state);
+        let stack = state.inet.as_mut().unwrap();
+        let socket = stack.sockets.get_mut::<udp::Socket>(handle);
+        socket.bind(5002).unwrap();
+        // A queued send datagram stands in for any unread data: the swap
+        // would drop it, so the old queue is kept.
+        socket
+            .send_slice(b"queued", smoltcp::wire::IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 9))
+            .unwrap();
+        assert!(!resize_udp_receive_buffer(stack, handle, 1024 * 1024));
+        assert_eq!(stack.sockets.get::<udp::Socket>(handle).send_queue(), 6);
     }
 
     #[test]

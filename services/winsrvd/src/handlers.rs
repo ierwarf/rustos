@@ -146,7 +146,7 @@ pub fn dispatch(ctx: &mut Ctx, pid: u32, tid: u32, request: &Request<'_>) -> Rep
         g::REQ_update_rawinput_devices => req_input::update_rawinput_devices(ctx, caller, request),
         g::REQ_get_rawinput_buffer => req_input::get_rawinput_buffer(ctx, caller, request),
         g::REQ_alloc_user_handle => req_window::alloc_user_handle(ctx, caller, request),
-        g::REQ_free_user_handle => req_window::free_user_handle(ctx, request),
+        g::REQ_free_user_handle => req_window::free_user_handle(ctx, caller, request),
         _ => Reply::status(wire::STATUS_NOT_IMPLEMENTED),
     };
     if reply.error == wire::STATUS_NOT_IMPLEMENTED && ctx.first_use(id) {

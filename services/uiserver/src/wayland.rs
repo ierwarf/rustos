@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io::ErrorKind;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -165,6 +165,33 @@ static WAYLAND_CALLBACK_ID_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_SLOW_TICK_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_READINESS_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// Observe the backend epoll descriptor without removing a client event.
+/// The dispatch owner is the only consumer of the backend ready list.
+fn observe_backend_readiness(fd: BorrowedFd<'_>, timeout_ms: i32) -> std::io::Result<bool> {
+    let mut pollfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: the descriptor is borrowed and pollfd is one live entry.
+    let count = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+    if count < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pollfd.revents & libc::POLLNVAL != 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    if pollfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(pollfd.revents & libc::POLLIN != 0)
+}
+
+fn note_first_configure(surface: u32, serial: u32, ack: bool) {
+    static SENT_LOGS: AtomicUsize = AtomicUsize::new(0);
+    static ACK_LOGS: AtomicUsize = AtomicUsize::new(0);
+    let (count, stage) = if ack { (&ACK_LOGS, "acked") } else { (&SENT_LOGS, "sent") };
+    if count.fetch_add(1, Ordering::Relaxed) < 12 {
+        crate::sys::debug_line(&format!("uiserver: xdg first configure {stage} surface={surface} serial={serial}"));
+    }
+}
+
 fn transient_wayland_readiness_error(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::BrokenPipe | ErrorKind::TimedOut)
 }
@@ -236,6 +263,59 @@ fn post_pool_resize_error(resource: &wl_shm_pool::WlShmPool, message: String) {
     resource.post_error(wl_shm::Error::InvalidFd, message);
 }
 
+#[derive(Debug)]
+pub(crate) struct VirglDmabufSpec {
+    pub(crate) fd: std::os::fd::OwnedFd,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride_bytes: u32,
+    pub(crate) pixel_format: u32,
+    lease: Mutex<std::sync::Weak<VirglBufferLease>>,
+}
+
+impl VirglDmabufSpec {
+    fn acquire_lease(&self, buffer: wl_buffer::WlBuffer) -> Arc<VirglBufferLease> {
+        // Attachments are created by the Wayland owner. Reuse an existing lease
+        // even when the same wl_buffer is attached to another surface.
+        let mut active = self.lease.lock().unwrap();
+        if let Some(lease) = active.upgrade() {
+            return lease;
+        }
+        let lease = Arc::new(VirglBufferLease(buffer));
+        *active = Arc::downgrade(&lease);
+        lease
+    }
+}
+
+#[derive(Debug)]
+struct VirglBufferLease(wl_buffer::WlBuffer);
+
+impl Drop for VirglBufferLease {
+    fn drop(&mut self) {
+        if self.0.is_alive() {
+            self.0.release();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VirglSurfaceSnapshot {
+    pub(crate) spec: Arc<VirglDmabufSpec>,
+    pub(crate) source_rect: Rect,
+    /// The final attachment, scene or in-flight slot sends `wl_buffer.release`.
+    lease: Arc<VirglBufferLease>,
+}
+
+impl PartialEq for VirglSurfaceSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.spec, &other.spec)
+            && self.source_rect == other.source_rect
+            && Arc::ptr_eq(&self.lease, &other.lease)
+    }
+}
+
+impl Eq for VirglSurfaceSnapshot {}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WaylandWindowSnapshot {
     pub(crate) surface_id: u32,
@@ -253,6 +333,8 @@ pub(crate) struct WaylandWindowSnapshot {
     pub(crate) content_version: u64,
     pub(crate) damage: Rect,
     pub(crate) pixels: Arc<Vec<u32>>,
+    pub(crate) virgl_dmabuf: Option<VirglSurfaceSnapshot>,
+    pub(crate) has_alpha: bool,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) stride_pixels: usize,
@@ -269,6 +351,8 @@ impl PartialEq for WaylandWindowSnapshot {
             && self.popup == other.popup
             && self.parent_surface_id == other.parent_surface_id
             && self.content_version == other.content_version
+            && self.virgl_dmabuf == other.virgl_dmabuf
+            && self.has_alpha == other.has_alpha
             && self.width == other.width
             && self.height == other.height
             && self.stride_pixels == other.stride_pixels
@@ -481,41 +565,33 @@ impl WaylandCompositor {
         let edge = Arc::new(WaylandReadinessEdge::new());
         let worker_edge = Arc::clone(&edge);
         spawn_ui_thread(UiThreadRole::Protocol, "wayland-readiness", move || {
-            let mut event = libc::epoll_event { events: 0, u64: 0 };
             let mut consecutive_transient_failures = 0_usize;
             loop {
-                // SAFETY: `owned_fd` is the epoll descriptor owned by this thread's closure, and
-                // `event` is a live local `epoll_event` with room for the single event
-                // requested (maxevents = 1).
-                let ready = unsafe { libc::epoll_wait(owned_fd.as_raw_fd(), &mut event, 1, -1) };
-                if ready < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if transient_wayland_readiness_error(err.kind())
-                        && consecutive_transient_failures
-                            < WAYLAND_READINESS_TRANSIENT_FAILURE_LIMIT
-                    {
-                        consecutive_transient_failures =
-                            consecutive_transient_failures.saturating_add(1);
-                        if consecutive_transient_failures == 1 {
-                            diag_line(format!(
-                                "uiserver: Wayland readiness transient wait failure: {err}"
-                            ));
+                match observe_backend_readiness(owned_fd.as_fd(), -1) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        if transient_wayland_readiness_error(err.kind())
+                            && consecutive_transient_failures
+                                < WAYLAND_READINESS_TRANSIENT_FAILURE_LIMIT
+                        {
+                            consecutive_transient_failures =
+                                consecutive_transient_failures.saturating_add(1);
+                            if consecutive_transient_failures == 1 {
+                                diag_line(format!(
+                                    "uiserver: Wayland readiness transient wait failure: {err}"
+                                ));
+                            }
+                            // timing(backoff): bounded transient poll failures, then exit.
+                            thread::sleep(WAYLAND_READINESS_RETRY_DELAY);
+                            continue;
                         }
-                        // timing(backoff): transient epoll_wait failure; bounded by
-                        // WAYLAND_READINESS_TRANSIENT_FAILURE_LIMIT, then the service exits.
-                        thread::sleep(WAYLAND_READINESS_RETRY_DELAY);
-                        continue;
+                        diag_line(format!("uiserver: Wayland readiness wait failed: {err}"));
+                        std::process::exit(134);
                     }
-                    diag_line(format!("uiserver: Wayland readiness wait failed: {err}"));
-                    std::process::exit(134);
                 }
                 consecutive_transient_failures = 0;
-                if ready == 0 {
-                    continue;
-                }
                 // ORDERING: one-shot log latch; nothing depends on it, so the swap order is
                 // irrelevant to correctness and AcqRel is simply the conservative form.
                 if !WAYLAND_READINESS_WAKE_LOGGED.swap(true, Ordering::AcqRel) {
@@ -700,8 +776,8 @@ impl WaylandCompositor {
         }
     }
 
-    pub(crate) fn pending_frame_callback_rect(&self) -> Rect {
-        self.state.pending_frame_callback_rect()
+    pub(crate) fn pending_frame_callback_work(&self) -> Option<Rect> {
+        self.state.pending_frame_callback_work()
     }
 
     /// Earliest compositor-side input timer: the batched pointer motion flush
@@ -1569,6 +1645,8 @@ struct WaylandSurfaceState {
     width: usize,
     height: usize,
     stride_pixels: usize,
+    buffer_opaque: bool,
+    virgl_dmabuf: Option<VirglSurfaceSnapshot>,
     content_version: u64,
     role_assigned: bool,
     /// The surface was once a `wl_subsurface`. Destroying the role object keeps
@@ -1599,6 +1677,18 @@ struct WaylandSurfaceState {
     content_type_constructed: bool,
     content_type: u32,
     fractional_scale_constructed: bool,
+}
+
+impl WaylandSurfaceState {
+    fn has_serviceable_frame_callbacks(&self) -> bool {
+        self.alive && !self.minimized && !self.pending_callbacks.is_empty()
+    }
+
+    fn has_committed_content(&self) -> bool {
+        self.width != 0
+            && self.height != 0
+            && (!self.pixels.is_empty() || self.virgl_dmabuf.is_some())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1637,6 +1727,8 @@ struct WaylandBufferState {
     has_alpha: bool,
     /// Imported from an app DMA-BUF capability (proof markers only).
     app_dmabuf: bool,
+    /// Zero-copy DVM virtio-gpu PRIME DMA-BUF exported on `renderD128`.
+    virgl_dmabuf: Option<Arc<VirglDmabufSpec>>,
     /// Released when the last reference to this buffer goes away.
     _ticket: LiveObjectTicket,
 }

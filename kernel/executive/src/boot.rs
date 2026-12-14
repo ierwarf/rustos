@@ -429,6 +429,16 @@ pub(crate) unsafe fn initialize_kernel(boot_info_ptr: *const BootInfo) {
         );
     }
 
+    // Optional: only the paired KVM profile with a render worker attaches it.
+    if io_services::init_dvm_gpu_rpc_provider() {
+        boot_log!(
+            debug::LogLevel::Info,
+            108,
+            0,
+            "DVM shared GPU render transport initialized"
+        );
+    }
+
     io_services::init_input();
     announce_ready("DVM input", b"DVM input transport initialized.\r\n");
 
@@ -907,10 +917,12 @@ pub(crate) fn housekeeping_once() -> usize {
 
     trace_service_phase("reap");
     work += ps_api::service_deferred_work();
+    work += ps_api::alarm::service();
     if ps_api::take_capacity_release_pending() {
         compat_api::syscall::notify_application_capacity_release();
     }
     work += compat_api::pager::service_deferred_work();
+    compat_api::syscall::service_gpu_pool();
     // Shared display mappings may own large contiguous frame sets. Reclaim a
     // bounded page quantum outside process/handle locks so close, exec, and
     // exit cannot turn into a multi-megabyte allocator critical section.

@@ -308,8 +308,10 @@ fn reset_gpu_slots() {
         // ORDERING: remaining capability words cleared with Release; see the group above.
         GPU_SLOT_CONTEXT_EPOCH[slot].store(0, Ordering::Release);
         GPU_SLOT_SUBMIT_VALUE[slot].store(0, Ordering::Release);
+        let reset_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
         // ORDERING: Release FREE last, pairs with the AcqRel claim CAS in try_submit_gpu_atlas.
         GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        drop(reset_primes);
         if let Some(offset) = dvm_gpu_atlas_invitation_offset(slot as u32) {
             write_u64(offset, 0);
         }

@@ -339,6 +339,27 @@ impl MemfdHandle {
         read_at_locked(state.frames.as_slice(), state.len, offset, dest) == dest.len()
     }
 
+    /// Replace an exact resident range from a private kernel buffer, without
+    /// growing the object or changing its cursor. A short range writes nothing.
+    pub fn write_exact_at(&self, offset: usize, src: &[u8]) -> Result<(), MemfdError> {
+        let object = self.object();
+        if object.proc_snapshot.is_some() {
+            return Err(MemfdError::InvalidArgument);
+        }
+        let state = object.state.lock();
+        let end = offset.checked_add(src.len()).ok_or(MemfdError::InvalidArgument)?;
+        if end > state.len {
+            return Err(MemfdError::InvalidArgument);
+        }
+        check_write_seals(&state, end)?;
+        // SAFETY: the locked backing covers the full checked range. The source
+        // is a private kernel slice, independent of the mapped frames.
+        unsafe {
+            copy_frame_span(&state.frames, offset, src.as_ptr().cast_mut(), src.len(), SpanDirection::ToFrames);
+        }
+        Ok(())
+    }
+
     pub fn write_from(&mut self, src: &[u8]) -> Result<usize, MemfdError> {
         let mut scratch = Vec::new();
         self.write_from_with(src.len(), &mut scratch, &mut |at, dst| {
@@ -1477,6 +1498,26 @@ mod tests {
         let free = MemfdHandle::new(String::from("free"), true, None);
         assert_eq!(free.truncate(2 * PAGE_SIZE), Ok(()));
         assert_eq!(charge::usage(53), 0);
+    }
+
+    #[test]
+    fn exact_kernel_write_crosses_pages_without_growing_or_touching_neighbors() {
+        fake_reset(usize::MAX);
+        let handle = MemfdHandle::new(String::from("resident"), true, None);
+        handle.truncate(2 * PAGE_SIZE).unwrap();
+        let offset = PAGE_SIZE - 1;
+        assert_eq!(handle.write_exact_at(offset, &[7, 8, 9]), Ok(()));
+        let mut bytes = [1; 5];
+        assert!(handle.read_exact_at(offset - 1, &mut bytes));
+        assert_eq!(bytes, [0, 7, 8, 9, 0]);
+        let end = 2 * PAGE_SIZE - 1;
+        assert_eq!(handle.write_exact_at(end, &[1, 2]), Err(MemfdError::InvalidArgument));
+        assert!(handle.read_exact_at(end, &mut bytes[..1]));
+        assert_eq!(bytes[0], 0);
+        handle.add_seals(linux_abi::F_SEAL_WRITE as u32).unwrap();
+        assert_eq!(handle.write_exact_at(offset, &[5]), Err(MemfdError::PermissionDenied));
+        assert!(handle.read_exact_at(offset, &mut bytes[..1]));
+        assert_eq!(bytes[0], 7);
     }
 
     #[test]

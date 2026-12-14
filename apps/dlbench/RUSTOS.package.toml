@@ -1,0 +1,22 @@
+id = "dlbench"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "c-demo"
+source = "dlbench.c"
+extra_args = ["-O2", "-Wall", "-Wextra", "-Werror", "-pthread"]
+
+[install]
+path = "apps/dlbench/dlbench.elf"
+
+# Download-path probe for `cargo xtask kvm-smoke --launch-desktop dlbench.desktop`
+# with `tools/bench/dl-server.py` running on the host: network receive alone,
+# file write alone, and receive+write, per directory and chunk size.
+[[desktop.entries]]
+display_name = "Download throughput probe"
+weight_micros = 100
+logical_admin = false
+console_hosted = false
+launch = "new-session"

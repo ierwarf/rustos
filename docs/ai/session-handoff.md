@@ -6,6 +6,1053 @@ stable repository prefix; use [task router](task-router.md) for owner contracts.
 Historical entries prior to 2026-11-25 live in `git log` (e.g.
 `git show HEAD:docs/ai/session-handoff.md`).
 
+## Netd receive turns and exact timeout opcode (2026-12-14)
+
+- Scope reviewed: Linux poll/epoll stream cache and wait generation, queued
+  IPC admission/receive/reply/cancellation, netd loop/packet owner, deferred
+  netlink polls and blocking executors, shared TCP RX/TX state, interface
+  snapshots, and scheduler wake hints. Separately read the UI GPU waiter,
+  DVM display doorbell/rescan and pagerd warm worker; neither caused a proven
+  netd deadline miss and those paths were not changed.
+- Fixed deferred local poll deadline loss: a blocking executor may detach
+  the whole batch while all receivers decide whether to block. The queue
+  owner now keeps its earliest detached deadline visible under the mutex
+  through reattachment. Idle (zero reservations) passes avoid both the
+  atomic pass latch and queue mutex. The enroller's post-queue zero-delta
+  AcqRel revision RMW closes the new fast path's publication race.
+- `POLL_BATCH` settles dirty socket generations once under the socket lock
+  and refreshes a route-subscribed interface snapshot at most once. Pure TCP
+  or unicast netlink readiness queries no longer post packet work; actual
+  stack-mutating paths still do, independently of reply and readiness wakes.
+  Native release measurements in `build/service-turns`: 84.6 → 1.23 ns per
+  empty receive-turn bookkeeping (four-worker aggregate throughput); TCP
+  batch 2.12 → 0.86 µs at 16 entries, 8.61 → 3.00 µs at 64, 145 → 149 ns for
+  one entry (duplicated-descriptor synthetic workload, not guest latency).
+- Exact optional `ipc-expired-netd-op` in `build/service-turns/kvm-traced-16*`:
+  all eight sampled Chrome network-thread 1 ms expiries were `POLL_BATCH`
+  (`0x8006`). Calibrated guest TSC ~3.992 GHz: four samples dequeued within
+  19–59 µs and still had no published reply after another ~1.0 ms; one took
+  630 µs to dequeue, then no reply at observation; one lacked a dequeue
+  timestamp. Two replies were present at expiry observation: one took 1.20 ms
+  before dequeue and ~4 µs to publish, the other took 212 µs to dequeue and
+  1.79 ms to publish. Both wake returns preceded observation by <46 µs.
+  This separates some queue and post-dequeue delays; the post-dequeue interval
+  still includes receive-tail scheduling, the owner turn, lock wait and
+  handler work. Live `NETD_REQUEST_WORKERS` is 1, not 4 as older docs said;
+  the owner can run a bounded packet turn after dequeue and before dispatch.
+  Time that boundary and the state lock before changing worker topology.
+  The logged cases do not demonstrate a lost caller wake or account for a
+  multi-second desktop stall.
+- Signed 16-vCPU offline boot at 50% configured host CPU pressure, 12 s hold:
+  WebGL/PRIME passed; DOM/WebGL 54.07/66.02 callbacks/s, p95 22.3/23.8 ms.
+  This boot preceded the final pure-query stack-work suppression and is not
+  a matched GUI benchmark. No timeout changes and no formal PR seal.
+- Final profiled 16-vCPU repeat (`kvm-final-traced-16*`, same 50%/12 s
+  profile) also passed WebGL/PRIME; DOM/WebGL 56.09/58.12 callbacks/s, p95
+  20.9/24.0 ms. All seven tagged Chrome expiries were again `POLL_BATCH`:
+  five dequeued in 17–68 µs and still lacked replies ~0.99–1.09 ms later;
+  one dequeued in 52 µs, published after 1.97 ms, and was observed 28 µs
+  after wake-publisher return; one has no dequeue stamp. The DVM display
+  timeout rescan found one pending submission (sequence 302), not a causal
+  join to those IPC calls. The two runs do not establish better rAF cadence
+  or that tail delays are fixed.
+- Final stock 1-vCPU boot (`kvm-final-1*`) passed DVM network/gateway
+  reachability and all 505 Chrome compatibility checks, including both
+  rtnetlink dumps. This exercised actual DVM network setup, not sustained TCP
+  backpressure or a matched end-to-end latency test.
+- Final native: 147 netd passed (three ignored, including two microbenchmarks
+  run separately), 20 profiled queued IPC tests, workspace/diff/static-cost
+  and formal-contract consistency checks passed. P3 plus detached custody:
+  24 Loom/Shuttle tests. All 39 herd7 pairs
+  passed; new empty-gate baseline `Never`, acquire-only mutant `Sometimes`.
+
+## Readiness and pathname-socket round trips (2026-12-14)
+
+- Eligible level-triggered TCP `epoll` interests consume a fully ready
+  ordinary data mask from the exact live stream ring, without a netd query.
+  Partial/empty ring results, urgent/half-close events and edge/one-shot
+  accounting stay in netd. Ordinary poll preserves its ring-empty arm/recheck
+  for ordinary data but no longer derives hangup from the two half-close
+  flags. The netd fallback now observes an empty ring under its state lock
+  before returning the RX generation; the next byte must publish progress
+  even if the client consumed the previous byte through the shared cursor.
+- Poll/select/epoll share a successful console snapshot within one scan,
+  keyed to session and provider publication. A scan following wait-set arm
+  takes a fresh sample. This removes duplicate stdin/stdout/stderr RPCs.
+- On vfsd mounts, pathname AF_UNIX bind uses the returned create identity;
+  connect/addressed send uses one lookup with type and write permission on
+  the same inode metadata. Failed bind cleanup checks mount/inode identity at
+  the original publication; local tmpfs does not call vfsd. Short paths use
+  compact request frames; replies have no stat payload. The umask was already
+  a kernel snapshot, not a syscall-policy RPC.
+- Evidence under `build/ipc-roundtrip/`: workspace/diff/static-cost checks
+  passed; 696 kernel-compat, 176 ABI, 316 vfsd and 146 netd tests passed (one
+  netd test ignored); 18 P3 Loom/Shuttle checks passed. A final wire-only
+  guard preserves padded legacy delegated MKNOD replies (arg3 is their cwd
+  identity); standalone ABI suite passed after that guard.
+- Signed 1-vCPU Chrome compatibility smoke passed (505 checks, including
+  kernel-tmpfs pathname AF_UNIX and relative umask), and the same binaries
+  passed the offline 16-vCPU Chrome WebGL2/PRIME smoke at 50% configured host
+  pressure with an 8 s hold. These boots preceded only the legacy MKNOD wire
+  guard. This 16-vCPU run logged a DOM sample at 54.69 callbacks/s (p95 22 ms),
+  no complete WebGL cadence sample, and four sampled Chrome network-thread
+  netd expiries. Not a matched benchmark, not a TCP backpressure test or a
+  guest test of the remote socket opcodes, and not a PR seal. No timeout
+  lengths changed; remaining stalls still need exact opcode/phase attribution.
+
+## Chrome IPC phase attribution and Ring 3 wake coverage (2026-12-14)
+
+- Fixed the TCP stream-ring readiness contract: netd now claims an armed
+  writer notification on any positive drain/close, matching compat's
+  positive-space `POLLOUT`. The 64 KiB batching threshold previously let a
+  ready writer sleep waiting for unrelated future progress. `stream_wait.rs`
+  is shared by the actual peers. The former threshold is killed by the
+  one-byte implementation regression. The signed 1-vCPU DVM network/ICMP
+  gateway smoke passed; it is not a TCP backpressure or throughput benchmark.
+- Source-based Loom/Shuttle closes the stream-ring arm/recheck and small
+  TX-progress gaps, and now directly exercises inputd's reader/ingress
+  handoff and devmgrd's work/teardown/close queue. Four new RC11 pairs cover
+  netd stack work, VFS snapshot readiness, rootd pressure snapshots and
+  storaged cache-proof generation. All 38 herd pairs passed; each new
+  baseline Never and its weakened mutant Sometimes. The model suites ran
+  40 relevant netd/rootd/VFS/storaged cases plus 6 inputd/devmgrd cases;
+  workspace check, 693 compat tests, 145 netd tests (one pre-existing ignored),
+  175 ABI tests, and 65 inputd/devmgrd tests passed. Coverage and exclusions:
+  `docs/ai/ring-proofs.md` (no artificial herd rows for std mutex predicates).
+- `RUSTOS_IPC_PHASE_PROFILE=true` samples exact queued-message stage stamps
+  before expiry cancellation: enqueue, receive, reply, wake-publisher
+  return, and caller expiry observation. Stock builds have no additional
+  fields or clock reads. A separate page rAF watchdog logs when JavaScript
+  timers progress without any animation callback; neither a wake return
+  nor a timer proves hardware presentation.
+- `build/serv-wake/kvm-chrome-trace-16*.log`: signed 16-vCPU Chrome/GPU
+  acceptance at 50% host pressure passed; DOM/WebGL 55.3/54.8 callbacks/s,
+  p95 20.2/23.3 ms, no severe jank reproduced. Chrome PID 160/TID 186's
+  eight sampled queued netd expiries had been received but had not published
+  a reply. Seven enqueue-to-receive intervals were below 419k TSC cycles
+  (~105 us); one was ~3.68M (~922 us), at ~3.99 GHz measured by ipcbench.
+  The first seven implicate work/scheduling after dequeue for those samples,
+  not the caller's post-reply wake. This offline run does not identify the
+  exact operation or cause of the prior long WebGL stall, and the TCP wake
+  fix is not claimed to fix those IPC calls. DVM display recovered one
+  submission at a backup scan (`sequence=292`); the exact lost/coalesced
+  notification stage remains unproven.
+- On the final service-owner build, signed 1-vCPU `--app-dmabuf-probe
+  --exercise-input` proved forged-fd refusal, presentation, release and
+  4096-byte app backing; input-ring counters drained 4235/4235. The overall
+  smoke still timed out because `uiserver: gpu-compositor active contract=3`
+  was absent. The CPU snapshot was partial (no guest monitor socket). This
+  is partial integration evidence, not a positive smoke or PR seal.
+
+## Chrome steady-state cadence and wait-path triage (2026-12-14)
+
+- `apps/chrome/gpu-probe.html` now also runs short animated DOM and WebGL
+  callback windows after the fenced pixel check. The same page accepts
+  `?cadence` for a native control; `--expect 'rustos-chrome-cadence: complete'`
+  gates the KVM measurement without changing normal desktop launches.
+- Host Wayland (120 Hz, Chrome 156, Radeon 780M) measured 119.4/119.9 DOM/WebGL
+  callbacks/s, p95 8.4 ms for both. Signed 16-vCPU offline RustOS measured
+  53.7/69.0 callbacks/s, p95 21.6/21.6 ms; the DVM counted roughly 53–55
+  desktop flips/s during sustained DOM motion and 62–64 during much of the
+  WebGL phase. JavaScript submission p95 was 0.10 ms on both. These are
+  different display cadences/browser builds and different graphics paths;
+  callback cadence is not input-to-photon. This light probe did not
+  reproduce the interactive severe stalls.
+- Fixed the GPU RPC sleep's inconsistent IRQ predicates: a changed epoch
+  used to cancel the inner scheduler arm repeatedly while the unchanged
+  outer predicate spun to its 20 ms fallback. It now ends that slice and
+  revalidates the exact ticket/generation on a fresh epoch; no ordering or
+  timeout was weakened. Native 15 tests, Loom/Shuttle 16 tests, herd7 34
+  pairs, and another signed 16-vCPU WebGL/PRIME boot passed. Callback
+  cadence after the fix was 53.8/62.2 FPS, not a demonstrated improvement.
+- Wayland socket readiness already blocks on the backend epoll descriptor;
+  UI pointer/frame pacing is separate. GPU render-fd contention still has
+  a 1 ms poll; RustOS GPU completion and DVM app-GPU UIO intake retain
+  20/50 ms recovery timers. The **separate** DVM display relay's 20 ms
+  rescan actually recovered pending frames without an observed doorbell
+  in the baseline (3), IRQ-fix (1), and diagnostic retry (1) boots. That
+  proves use of the fallback, not how long each frame waited or where the
+  notification was lost/coalesced. Fenced `EXECBUFFER` still serializes
+  shadow upload, GPU completion and readback for data custody.
+- The old TETR.IO log shows repeated Chrome-cohort reply deadlines, netd
+  receiver-wake refusal and procd round trips of 12–17 ms in interactive
+  windows; it does not establish a lost wake for a particular frame. New
+  rate-bounded `ipc-reply-expiry-{endpoint,state}` samples observe exact
+  reply custody before cancel and can be joined to the existing timeout
+  marker by reply token. Chrome PID 160/TID 186 hit two 1 ms `netd`
+  deadlines at ~5.4 s in `kvm-ipc-diag-16-debugcon.log`: `0xb01cb` already
+  had a response (`0x7`) at observation; `0xb01d2` had none (`0x1`) and the
+  service's late reply was rejected against that exact token. This identifies
+  different failure phases, not a proven wake loss. The diagnostic boot
+  subsequently hit UI GPU-completion timeouts, a VMA fault on the UI restart,
+  and TLB ACK watchdog/nested panic. Its DVM relay reported SIGXCPU before
+  its first normal frame while independent GPU health continued. On retry
+  the display was ready and DOM completed (53.1 callbacks/s), but WebGL
+  stopped reporting progress and the 72 s run failed. DVM display counted
+  only 17 flips over one 33.326 s window; sampled `netd` replies after the
+  phase change still missed deadlines. No causal join has been made and
+  the failure CPU snapshot was partial (missing monitor socket). The next
+  live test should link exact request publication / receive / reply / wake
+  to frame sequence, Wayland commit and present completion. See
+  `build/chrome-cadence/` and `docs/ai/performance/ring3-ipc-audit.md`.
+
+## Chrome zygote fork ENOMEM and debugcon noise (2026-12-14)
+
+- `build/chrome-zygote-exit/rustos-debugcon.log:3163` records stage-1 fork
+  ENOMEM and 578,381 free pages (~2.2 GiB). Zygote PID 185 subsequently died
+  with SIGTRAP and its socket stopped responding; Chrome's main process exited
+  0 about two minutes later. The old error did not preserve the failing
+  allocation class. No DVM OOM preceded the browser exit.
+- The COW ledger now replenishes its formerly boot-only record pool outside
+  fork locks with stable, bounded blocks; quota, COW capacity, heap metadata
+  and physical frames are distinguished. The fork journal reserves small
+  blocks and immutable alias cloning no longer allocates full-run vectors.
+  See `fork-cow-contract.md` for the lifetime and failure contract and web
+  references. This does not infer the original failing allocation class.
+- Suppress routine allocator and anonymous-fault progress on ordinary
+  debugcon (kept in history and opt-in boot trace); remove normal surface
+  teardown traces and gate periodic detailed UI samples on its profile.
+  Preserve terminal errors, `linux-fork-stage`, and acceptance heartbeats.
+- `build/fork-memory/`: 1,423 host tests passed; all 4 new Loom/Shuttle
+  and 7 existing ledger Loom tests passed, plus all 34 herd pairs. New
+  baseline Never, weakened CAS Sometimes. No swap, fork-advice inheritance
+  or new VM overcommit policy implemented. Kernel heap OOM can still panic
+  on existing infallible allocations, including `execution_lifetime::Owner::new`;
+  the new journal and refill use only fallible reservations.
+- The pre-retry 16-vCPU combined run reproduced two different transient
+  failures (`kvm-stress-chrome-16-debugcon.log`): stage 9 parent VMA hold
+  (`Unstable`) and stage 2 child VMA publication (`Unstable`, low byte 5).
+  Chrome main received fork ENOMEM during Crashpad startup and trapped. Both
+  stages now retry contention outside their locks; child staging has one
+  deadline and reuses the same ticket/template. A second combined boot
+  failed loading `libdl.so.2` after Chrome's own VMA publications timed out
+  waiting for a stale slot (`kvm-retry-stress-16-debugcon.log`). That exposed
+  the lifetime defect: the post-registration `snapshot()?` could return
+  without decrementing the installer count. The guard now owns the count
+  before that fallible read; native and modeled witnesses force the error
+  and require old-slot withdrawal and reuse. No memory order was relaxed.
+- After the guard fix, signed 16-vCPU combined Chrome + procstress passed:
+  50,407 map iterations, 1,991 successful forks, zero fork refusals, no
+  pager-admission failure or fork-stage record, exact WebGL readback and
+  occlusion queries, PRIME scanout, and a 15 s hold without guest failure
+  (`build/fork-memory/kvm-guard-stress-16*.log`). Chrome launched after the
+  stress summary in that boot: this checks post-stress reuse, not sustained
+  simultaneous browser/stress load. The native pager suite (35 tests), all
+  10 pager-slot Loom/Shuttle cases, and all 34 herd pairs passed. The
+  implementation mutant that reintroduces the installer leak fails at
+  withdrawal with `Unstable`; all six selected mutants were killed. To
+  exercise the runner, stale GPU/job-policy/MMIO witness anchors were
+  repaired and ignored Linux `out-sim` artifacts excluded from its mirror
+  after rsync hit quota. Default debugcon retained 31 UI heartbeats without
+  the sampled allocator or anonymous-fault progress records.
+- The 1-vCPU Chrome-only control passed WebGL/PRIME and the 15 s hold. The
+  combined rerun had 111,787 map iterations, 1,404 forks, zero refusals and
+  no VMA admission failure, but Chrome never launched (`ETIMEDOUT`). The
+  1-vCPU stress-only run (base profile) had 118,506 map iterations and
+  1,316 forks without refusals, but also missed UI acceptance. Both
+  stress boots left published IPC requests pending at rootd endpoint
+  `0x10001` (registered to PID 6) with no parked receiver for seconds after
+  stress ended. No such prolonged waits were reported in either passing
+  Chrome boot. The CPU snapshot was partial (no guest monitor socket), so
+  rootd's stalled phase is unknown. See the `kvm-guard-*-1*.log` artifacts.
+  Not a live TETR.IO crash replay, capacity soak, or PR seal.
+
+## App GPU DVM black screen: Linux OOM (2026-12-14)
+
+- In `build/dvm-display-oom/linux-dvm-serial.log` the 1 GiB Linux DVM had
+  934,512 KiB of shmem and ~6.4 MiB free at 307 s. While the app GPU RPC worker
+  was allocating, Linux killed `rustos-dvm-disp` (PID 253). Its independent
+  GPU health loop still responded; that was not evidence of desktop scanout.
+  Chrome's preceding render `ENOMEM` and restarts are in the saved debugcon.
+- Normal KVM app GPU RPC now defaults to 2 GiB of DVM RAM (base remains
+  1 GiB); `KVM_DVM_MEMORY_MIB` explicitly overrides the normal profile. A
+  4096 MiB trial found the signed DVM's fixed 4 GiB display aperture could
+  not bind above the PCI gap; the display profile now refuses RAM above
+  3072 MiB before boot. The selected size is reused on DVM restart. The
+  simulator retains its modeled node-0 geometry. Interactive and smoke
+  display health no longer accept a stale
+  `ready` after Linux logs a definitive OOM kill.
+- Host tests (499 passed, two pre-existing ignored) and signed-image 1-vCPU
+  Chrome smoke (2 GiB default and explicit 3 GiB) passed; a 4 GiB display
+  override is rejected in a dry run. The 16-vCPU local 4K loop reached 7,962 presented
+  video frames at 320 s with no Linux OOM (past the baseline 307 s), and its
+  final scanout check exited 0. This is a resource/scanout control, not a
+  YouTube replay or formal seal.
+  No DVM package or Linux source was changed. The OOM dump identifies the
+  victim and pressure, but does not attribute all retained GEM/PRIME bytes to
+  particular clients. A byte budget across live DVM objects and a protected
+  display reserve remain separate from this sizing fix.
+
+## Chrome GPU A2: DVM-owned memory pool window, S1-S5 (2026-12-13)
+
+Design: `docs/ai/chrome-gpu-amdgpu-tunnel-design.md`, `chrome-gpu-a0v-pool-window.md`
+(section 8 has the Genode/ChromeOS findings that changed the design).
+
+- **Done (host-tested only):** S1 protocol + pure extent validator
+  (`libs/driver-domain-protocol/src/gpu_pool.rs`, `gpu_rpc.rs`); S2 Ring0 lease
+  state machine (`kernel/ps/src/user/pool_lease.rs`, process-state hold,
+  `dvm_gpu_rpc.rs` quiescent/unshare queue, `unmap_user_range` shared with
+  munmap, forced revoke `unmap_pool_holder`, pump in housekeeping and render
+  ioctl); S4 `amdgpu_render.rs` (`GEM_CREATE/MMAP/CLOSE`, sim ioctl forwarding
+  under `POOL_SIM`) and `RenderNode::Amdgpu`.
+- **Delegated:** S3 (DVM share module, sim driver, worker ops, kernel fragment,
+  `driver-domains/linux/**`), S5 (probe app + xtask lane), Loom/Shuttle proof of
+  the lease CAS protocol. Read their results from the files; do not trust a
+  claim without the diff.
+- **Disconnected / unverified:** no RustOS lane has booted (only the S0 CH+DVM-kernel boot). S0 is DONE (CH v55 boots the DVM kernel with a NUMA node-1 file zone; the same
+  file opened as `--pmem` by a second CH booted too) but data coherence between
+  the two VMs and RustOS's `has_exact_range` on it are unverified. No real amdgpu, no S6 KVM run, no
+  4-vCPU TLB-synchronous revoke evidence. `GEM_CREATE` is billed against the
+  render grant, not yet the Job. WB mappings only; no WC/USWC. CS/submission is
+  not designed (needs per-argument deep copy). A provider generation change is
+  detected only by `pump()`, so a pool revoke waits for the next housekeeping or
+  render ioctl tick.
+- **Validation run 2026-12-13 (host only):** `cargo xtask check` ok; `cargo test`
+  kernel-ps 1343, kernel-io-manager 114, kernel-compat 686, driver-domain-protocol
+  64, xtask 497 all ok; `formal/check-ring-proofs.py` ok; new Loom+Shuttle
+  `gpu_pool` proofs 4/4 ok (mutation controls: reclaim condition, admit-after-revoke,
+  barrier all fail the proof; Relaxed `fetch_or` is not distinguishable because
+  revoke runs under the pool lock); `cargo xtask formal-contracts check/test` ok
+  after regenerating `docs/ai/formal-contracts.generated.md`; bash -n on DVM scripts.
+- **PRE-EXISTING failure, not fixed:** `bash formal/selftest.sh` fails in
+  `formal/check-zero-trust-subsystems.sh`: `kernel/io-manager/src/io/dvm_gpu_rpc.rs`
+  (untracked file from earlier work, no row) has no zero-trust registry row, and there
+  is no TLC model/flow for the gpu-rpc ingress. Fixing needs a real
+  model + `system-flows.tsv` flow + source-conformance witness, so `verify-all.sh
+  --profile pr` will not pass until that exists.
+- **Not run:** `formal/verify-all.sh --profile pr`, `build-dvm`/`verify-dvm` (DVM
+  image rebuild incl. share/sim modules), any kvm-smoke. Cmdline contract is
+  `rustos_gpu_pool_window=0x<RustOS gpa>,0x<bytes>` (worker derives node and dvm_gpa).
+- **Known risk to check first:** `pump()` runs in `housekeeping_once`
+  (documented as non-blocking); it takes the pool leaf lock, process-state
+  locks via `unmap_user_range`, and may map PCI MMIO once per generation.
+
+## Native DRM prerequisites: GPU fence credit and app aperture (2026-12-13)
+
+- This batch does not advertise native DRM. The common render node remains
+  virtio-only. Virtual KVM keeps both app virgl and separate display virtio;
+  never remove either on the strength of the physical-only cutover plan.
+- RustOS reserves scoreboard credit and DVM reserves watcher credit before
+  submit. A late abandoned reply cannot grant a reused slot; the request heap
+  stays owned until its exact reply. The DVM worker no longer blocks on an
+  already-issued ioctl when its watcher is full. Concurrent waiters no
+  longer overwrite one global task ID. Exact generation/ticket validation
+  rejects an old success after provider withdrawal. App-facing virtio still
+  waits for real completion and shadow copy before delivering a sync_file.
+- App aperture installation now requires exact modern virtio-pmem config
+  start/length plus the no-allocator-alias check. The atlas device alone is
+  insufficient. The G0 worker waits for destination-ready before checking
+  source-ready; receipt of two DMA-BUF fds alone does not order the pixel
+  writes. No PCI access is added to the broker/mmap hot path.
+- Evidence in `build/native-drm-boundary/`: 795 compat/io-manager host tests,
+  five WayClick tests, 14 focused Loom/Shuttle tests, 14 previous UI, device
+  buffer and local close witnesses rerun, 31 herd7 baseline/mutant pairs,
+  C retirement witness, source contracts and 23 cost-check scopes passed.
+  Signed DVM `verify-dvm` and two signed 1-vCPU boots passed: G0 CPU exact
+  4 KiB cross-VM copy with both exports retired, and offline Chrome eight
+  fenced WebGL2 readbacks plus exact PRIME scanout (virtgpu 11/11).
+  Physical `--check` refused a host-owned `amdgpu` at `65:00.0`; no host
+  mutation. Ordinary G0 CPU/virtio evidence is not physical DMA qualification.
+- Unimplemented: typed `amdgpu` GEM/VA/CS/syncobj translation and Mesa
+  discovery; general native shared BO/PRIME lifetime (also needs physical
+  writable DMA and correct caching); app-facing asynchronous fences and
+  compositor import/present on the physical provider. Next hardware gate:
+  cold-boot `--physical-gpu` + `--app-dmabuf-probe`, then native rendering
+  and scanout under distinct acceptance. Transport epoch replacement and
+  compositor restart are separate unresolved lifecycle contracts.
+
+## Application render-node entry unification (2026-12-13)
+
+- Operator clarified the deletion boundary: keep Cloud Hypervisor's virtio/
+  virgl application backend for virtual KVM, as well as separate KVM display
+  virtio. Remove redundant Ring0 entry paths, not either working backend.
+- `kernel/compat/src/user/sysops/render_node.rs` now owns app node admission,
+  lease binding to a VFS description, fd selection, and backend dispatch. The
+  `VFS_DEVICE_ACCESS_DRM_RENDER` wire value remains `0x0105`. Virtio no longer
+  classifies/re-looks up fds or attaches grants itself. `ioctl` pins the exact
+  description before the sleepable call; mmap uses the same typed resolution
+  in the mapping transaction instead of a separate virtgpu lookup and broker.
+  Duplicate device-state install is refused even for the same Rust type.
+- Host tests for kernel-compat, kernel-ps and vfsd passed (2,329). Tests cover
+  unadmitted and path-only fds, exclusion of the KMS route, duplicate admission,
+  and exact description retention across fd replacement. The 23-scope cost
+  check, performance source contracts, and final signed 1-vCPU KVM passed:
+  11 virtgpu checks, 8 fenced Chrome WebGL2 frames and exact PRIME scanout.
+  No new atomic protocol or native DRM advertisement was added. Logs:
+  `build/render-node-unification/`.
+
+## Native GPU backing: revoke replay (2026-12-13)
+
+- GPT-6.1 Terra High independently confirmed that the fixed DVM app exporter
+  could acknowledge a newer exact revoke while its old DMA-BUF still had live
+  CPU/GPU references. A RustOS transport-epoch retry could turn that premature
+  ACK into permission to scrub and reuse the range.
+- The Linux exporter now closes the relay FD once, retargets only the deferred
+  ACK on a replay, and replies on final `dma_buf` release only if the sequence
+  still belongs to the mailbox. A nonmatching but overlapping revoke fails
+  closed. The host C witness (also wired into CI) exercises both replay before
+  last put and old release after a newer ACK. A mutant removing the sequence
+  comparison failed. Signed display rebuild, `verify-dvm`, and 1-vCPU
+  `--app-dmabuf-probe` passed (CPU copy, both exports retired); the KVM run
+  does not inject the replay interleaving. Logs: `build/native-gpu-cutover/`.
+  This live fixed-aperture correction does not implement native GEM mapping
+  or native app submissions.
+- The current host still owns the AMD device (`amdgpu`), lacks `/dev/iommu`
+  and `/dev/vfio/devices`, and was not modified. The physical-DVM native
+  backing/submit/scanout gate remains blocked. Do not represent the still-live
+  app virgl path as retired or the display-only virtio path as its replacement.
+
+## Native GPU cutover preparation (2026-12-13)
+
+- Operator requested native DRM rendering with the GPU owned by Linux DVM,
+  followed by deletion of the virtio application path. GPT-6.1 Terra High
+  review separated general native BO custody from the existing physical
+  scanout and fixed app aperture. The researcher tool allowlist reported a
+  launch error, but its retained local-source route/ABI report was recovered.
+  The implementation agent confirmed AMD Buildroot Mesa ingredients; Mesa
+  Iris 26.1.2 lacked libclc/mesa_clc and SPIR-V build prerequisites. It left no
+  speculative native bundle or launcher change.
+- Found a real flaw before running VFIO: host AMD BAR-independent GTT
+  DMA-BUFs with 32×32/pitch 128 LINEAR failed EGL import (`0x3003`). With
+  64×16/pitch 256, the physical worker's native EGL sync_file path copied
+  both ways and verified all 8192 bytes in a same-kernel reference. Changed
+  the paired Rust/DVM probe geometry and required positive sync_file status
+  before physical copy and independently matched retirement; do not count
+  virtual or same-kernel evidence as a physical DVM result. Signed DVM
+  verification and both 1-vCPU controls (CPU, virtio-staged) passed, along
+  with 10 xtask and 5 WayClick host tests. A previous CPU run lost the
+  redundant per-allocation client log despite exact byte/retirement evidence;
+  the gate now requires the kernel grant and final independent Wayland proof
+  rather than the extra diagnostic. Evidence is in `build/native-gpu-cutover/`;
+  see [G0](chrome-gpu-g0-evidence.md).
+- Current `0000:65:00.0` is owned by the host amdgpu. `/dev/iommu` was absent
+  and no Intel GPU was present. No binding, reset, or host reboot was done.
+  Next run the existing physical G0 mode in the approved cold-boot topology.
+  Native app DRM marshalling, general cross-VM shared BOs, app-facing pending
+  fences, and native Chrome scanout are still disconnected. Keep working
+  virtio app rendering until native cutover has this evidence.
+
+## OS-wide static cost check (2026-12-13)
+
+- Added `cargo xtask cost-check`, Rust AST inventories and reviewed ceilings
+  for 23 scheduler/IPC/MM/VFS/storage/network/input/virtgpu/NT boundaries.
+  JSON includes source SHA-256, call sites, opaque/unknown calls, and copy
+  size expressions. CI and `dev-plan` route the check; it measures no timing.
+  See [owner contract](performance/static-cost.md) and
+  `build/cost-check.5SpsCa/` for before/after inventories and logs.
+- NT IOCP packet queues now live in their exact port object. The prior enqueue,
+  dequeue, and depth source each had two collection-scan sites under the global
+  queue lock; the corresponding port-local methods have zero and one local
+  acquisition. The existing waiter scan remains independent; FIFO restoration
+  also handles IO_STATUS_BLOCK copyout failure.
+- Immutable write upgrades retain per-page claims, copies, and a single
+  publication/shootdown, but draw fresh frames in up-to-64-page batches. A
+  full-refill 65-page case is 65 → 2 allocator calls; no throughput claim.
+- Virtgpu EXECBUFFER now reuses a bounded scratch high-water mark across all
+  mapped BOs and both directions. No clearing/zeroing every transport chunk;
+  only new scratch bytes are initialized. Exact RPC length checks, fencing,
+  and shadow copyback are unchanged. Explicit transfers now share the
+  checked chunk path and no longer allocate a chunk-order vector. The probe
+  requires an exact upload/download round trip spanning a full slot plus a
+  short tail; order differs by direction as before. Baseline diffs in both
+  follow-up rounds are limited to the changed/new GPU scopes.
+- Cost-check passed against the reviewed candidate. Isolated copies with a
+  reintroduced IOCP scan, scalar MM frame draw, or GPU scratch reset failed
+  the real gate. Workspace check, 2,721 host tests (2 ignored), and the signed
+  1-vCPU MM witness passed. The transfer follow-up passed 11 focused virtgpu
+  host tests and 5 `xtask` probe tests; the signed guest emitted `virtgpu:
+  PASS (11 checks, 0 failures)` and the Chrome fenced WebGL2/PRIME evidence.
+- The existing scheduler performance source check still named the deleted
+  `publish` call. It now checks that the Blocked owner claim precedes exact
+  wait retirement along both live `publish_clearing` paths. Source checks
+  pass; initiating the matching mutation run exposed eight stale registry
+  anchors from the same previous refactor. They are updated to the active
+  wait protocol. Complete registry preflight passed (1,895 rows), and the
+  focused run killed all eight updated mutants. No scheduler implementation
+  modified in this batch.
+- Cross-process timing, Linux comparison and unreviewed paths are outside
+  this evidence.
+
+## Accelerated Chrome first frame — follow-up (2026-12-13)
+
+- Fence facade replaced by a real completed `sync_file` handle; the native
+  guest probe passed all 10 checks (including SCM_RIGHTS, query/merge and GPU
+  input-fence reuse). Chrome then acked configure, attached and committed a
+  `1648×1164` PRIME buffer, unlike the pre-fix trace. No software compositing
+  flag remains.
+- Two independent presentation defects: `GPU_SUBMIT_EXT` was absent from
+  several ioctl routing tables (shared ABI classification now owns that list),
+  and `DvmGpuAtlasSubmit::matches_batch` rejected every multi-source envelope
+  even after the kernel had validated each PRIME hold. Admission now checks
+  the atlas binding and length without requiring the atlas to be the only source.
+- Crash/restart is a separate failure: `uiserver` exited with EINVAL on the
+  extended submit; its replacement began at submit/acquire/content 1 in the
+  same epoch while the DVM expected 5 (`/tmp/rustos-chrome-route-smp-{debugcon,dvm}.log`).
+  Do not weaken the DVM timeline check. A real restart handshake must drain
+  old slots/holds and coordinate a new context epoch and first full snapshot.
+- 1-vCPU `kvm-smoke --chrome-gpu-launch-probe` exited 0: eight fenced virgl
+  draws with exact WebGL2 readback, external PRIME draw and matching final
+  canvas pixels at DVM scanout (`/tmp/rustos-chrome-atlas-kvm.log`,
+  `/tmp/rustos-chrome-offline-scanout.png`). A final run against the rebuilt,
+  signed DVM and the post-capture relay check also exited 0
+  (`/tmp/rustos-chrome-final-offline.log`). Workspace check and 1,224 host
+  tests passed (2 ignored); the existing fence/UI concurrency evidence is
+  recorded below. The final routing and envelope changes add no atomics.
+- F5-equivalent `kvm-run`, 16 vCPUs, 6 GiB, stock Chrome launcher, DVM GPU RPC
+  and networking, private disk: Chrome opened YouTube with PRIME submission
+  and external DVM draw sequence 24. Captured actual Chrome scanout and
+  fullscreen playback (YouTube `LXb3EKWsInQ`) in
+  `/tmp/rustos-f5-{chrome,youtube-full}.png`. Harness printed interactive
+  acceptance; the outer deadline ended the session (124). Fullscreen relay
+  samples 26–32 gave 76 flips over 7.486 s (10.15/s) with 2.58 ms mean GPU
+  render time. A second run of the same clip completed 232 flips over
+  4.021 s (57.7/s), then the relay stopped at `gpu-frame-present-fences`,
+  `ETIMEDOUT`; see `/tmp/rustos-chrome-f5-fence-timeout-dvm.log`.
+  The relay now logs which of render fence, KMS out-fence, and flip event
+  were pending, without relaxing its deadline. A third run reproduced
+  `sequence=612 errno=110 render_fence=0 out_fence=0 flip_event=0`
+  (`/tmp/rustos-chrome-f5-present-timeout-detail-dvm.log`): the relay had not
+  observed render completion, not merely a late flip notification. These
+  trials captured live scanout. `handle_screendump()` reads GPU pixels in
+  the Cloud Hypervisor virtio-gpu device loop, so do not sample scanout
+  during a throughput measurement. With capture deferred until playback was
+  paused, a subsequent 16-vCPU F5-equivalent run exited 0 and completed 710
+  flips over 15.140 s (46.9/s, 1.96 ms mean GPU render time) without a relay
+  timeout. YouTube selected **854×480 at 60 Hz** and reported 2 dropped of
+  465 (`/tmp/rustos-f5-480p60-stats-detail.png`, `/tmp/rustos-f5-480p60-dvm.log`).
+- Forced **2560×1440 at 60 Hz** on the same clip, with 2× HiDPI and no
+  scanout capture during playback. This F5-equivalent run exited 0, with
+  527 flips over 15.349 s (**34.3/s**, 2.47 ms mean GPU render time). YouTube
+  reported **415 dropped of 925** (44.9%, about 33 displayed video frames/s
+  over 15.36 s of playback), VP9, and 13.27 s buffered when paused. Evidence:
+  `/tmp/rustos-f5-1440p60-{stats-detail.png,dvm.log,debugcon.log}`. The first
+  window is fixed, but stable 60 FPS and a like-for-like improvement over
+  the reported 20–24 FPS are not established. Next distinguish Chrome's
+  video-decode/frame production from render RPC wait and shadow copy time;
+  the final DVM draw averaged only 2.47 ms in this sample.
+- A separate 16-vCPU offline boot failed before display readiness on a TLB
+  acknowledgement watchdog, distinct from the GPU refusal
+  (`/tmp/rustos-chrome-atlas-16-debugcon.log`, `tlb-ack-liveness-timeout`).
+  Neither interactive SMP nor that offline attempt had a current formal seal.
+
+## Chrome starts but is not visible in F5 (2026-12-13)
+
+- User's 16-vCPU run: `build/kvm/rustos-debugcon.log` shows successful
+  `/apps/chrome/chrome` launch (PID 162) and YouTube JS executing. The second
+  launch (PID 373) forwards to the existing instance and exits 0. The first
+  Wayland PRIME import was admitted (`1648x1164`, pitch `6592`), but
+  `build/kvm/linux-dvm-serial.log` has no `virgl-dmabuf draw submitted` marker;
+  the compositor still presents other frames. This is not an executable
+  snapshot/read timeout, and the precise first-frame blocker is not proven.
+- Fixed a confirmed CPU-pixel-only Wayland gate: committed PRIME buffers
+  without a CPU snapshot now count for frame-callback scheduling, output
+  entry, and activation. A host Wayland-wire test imports and commits PRIME
+  and checks callback delivery. No KVM restart; verify the fix and whether
+  the external draw appears on the next user F5 run.
+- Retest at 02:04 KST still displayed only the desktop (live DVM screendump).
+  `rustos-debugcon.log:1207` admitted the first PRIME import; line 1295 is
+  Chrome renderer PID 261's `TransferBuffer::Initialize() failed`. Chromium's
+  client path allocates/maps/duplicates a shared memory region before it can
+  register a transfer buffer, not a DRM VRAM allocation. The specific syscall
+  or first-window blocker is still unproven. No DVM external draw or DRM error
+  was present. Added bounded PRIME attach, commit/refusal and display ioctl
+  accepted/rejected diagnostics for the next F5; no boot default changed.
+- Retest at 02:09 KST: the built `uiserver.elf` contains those diagnostics.
+  `rustos-debugcon.log:1187` records import, but no PRIME attach, commit or
+  submit follows; no external draw or repeat of `TransferBuffer::Initialize`
+  is visible in this boot. The first missing stage is before attach, not a
+  demonstrated DVM render failure. Added bounded initial xdg configure/ack
+  markers for the next boot.
+- Fixed two adjacent, confirmed Wayland defects: callback work no longer
+  requires drawable geometry before the first buffer, and the readiness
+  thread now uses `poll` to observe the backend epoll fd rather than consuming
+  a backend event with `epoll_wait`. Native wire callback and one-shot epoll
+  regressions passed (417 uiserver tests); 10 UI Loom/Shuttle witnesses and
+  all 28 herd7 baseline/mutant pairs passed, including the new RC11 readiness
+  edge → wake epoch publication check. `cargo xtask check` passed. The old
+  scheduler transition wake anchor was updated to the existing typed
+  `publish_clearing` path so the herd preflight checks the live call.
+  No new KVM run; whether these changes unblock Chrome remains unverified.
+- User retest at 02:25 KST: WayClick sent/acked serial 1. Chrome's toplevel
+  surface 3 was sent serial 18 (`rustos-debugcon.log:1183`) but never acked;
+  its first PRIME import follows at line 1199, again with no attach, commit
+  or external draw. Chromium can defer the ack until its frame sequence
+  advances, so no ack alone does not prove the configure was lost. Enabled
+  `WAYLAND_DEBUG=client` only in the ignored local Chrome package for the
+  next launch; check receipt of `xdg_surface.configure(18)` (or the current
+  serial), then whether the client emits `ack_configure`/`wl_surface.attach`.
+  Remove the client trace flag once captured; no RustOS or DVM code changed.
+- Client-wire retest at 02:28 KST: Chrome *received* configures 12, 13 and 14
+  at 792×540 (`rustos-debugcon.log:1297–1306`); `create_immed(wl_buffer#36,
+  1648, 1164, …)` was sent and admitted at lines 1335–1337. No `ack_configure`
+  or `wl_surface.attach` followed, while Chrome was still processing YouTube
+  and sent `set_title` at line 1354. This rules out lost initial configure
+  and server-side import rejection for this run. Chromium 157 creates the
+  Wayland buffer from `CreateDmabufBasedBuffer` independently of the frame's
+  `CommitOverlays`; import is not evidence of a first submitted frame.
+  No repeated `TransferBuffer` failure or DVM DRM error. Removed the local
+  wire trace flag; added bounded kernel render ioctl failure and EXECBUFFER
+  fence diagnostics. The specific pre-attach stall remains unproven. Do not
+  change F5 defaults just to hide a missing GPU frame.
+- User retest at 02:34: Chrome GPU PID 211 returned two EXECBUFFER fences
+  after genuine successful DVM completion (tickets 168 and 222); no traced
+  render ioctl failure or in-fence rejection. Wayland accepted the first
+  PRIME import between them, but no attach followed. This confirms fence
+  publication, not that Chromium observed/used the fd correctly. For one
+  controlled A/B, added `--disable-gpu-compositing` only to the ignored
+  local Chrome manifest; Chromium 157's software Wayland canvas uses SHM.
+  F5, DVM GPU RPC, networking, and other apps remain unchanged. Verify
+  whether the next Chrome launch maps a window, then remove the temporary
+  flag before claiming accelerated presentation. No KVM run by the agent.
+- A/B confirmed at 02:37: the user saw Chrome open with only its GPU
+  compositor disabled. `rustos-debugcon.log:1069` still shows RPC enabled,
+  and surface 3 now acknowledges configure (`:1191`). Keep the ignored
+  local workaround for usability; this isolates the accelerated first-frame
+  path but does not locate the stall within it. A host Linux probe confirmed
+  a completed eventfd is poll-readable but returns `ENOTTY` for
+  `SYNC_IOC_FILE_INFO`. The compat out-fence ABI is therefore incomplete;
+  the Chrome trace has not yet shown that a sync-file ioctl or fence wait
+  caused this specific stall. No production code or boot default changed.
+
+## Chrome fullscreen: HiDPI atlas and virgl PRIME composition (2026-12-13)
+
+- Resumed agy session `c49f919e-1d69-4d86-a877-3f809dd9e92d`, which ended
+  on quota exhaustion. Its active task was the fullscreen playback path,
+  not the earlier opt-in F5 setup. The single F5 profile rebuilds with GPU RPC
+  and DVM networking enabled; Chrome's existing `--no-sandbox` is unchanged.
+- HiDPI atlas geometry accommodates the desktop and a maximized client, and
+  XRGB opacity no longer scans pixels. PRIME frames now pass through the
+  generation-bound `VirtgpuPrime` fd, Wayland, `DISPLAY_IOCTL_GPU_SUBMIT_EXT`,
+  and the DVM EGL image path without copying their pixels into the atlas.
+  A decorated window can reuse unchanged geometry between video frames.
+- Fixed same-file GEM import identity/close and failed-copyout rollback, late
+  abandoned-export release, kernel validation of the imported image layout,
+  and shared `wl_buffer` custody across attachments and in-flight slots, even
+  after surface destruction. A PRIME scene that exceeds batch or atlas capacity
+  keeps the previous frame rather than silently omitting the GPU-only layers.
+- Host suites: 3,236 tests passed (3 ignored); the focused GPU-RPC/scheduler
+  Loom/Shuttle suites, `cargo xtask check`, formal contract/registry checks,
+  and the signed DVM display rebuild and verification passed. F5/KVM was
+  intentionally not run per the user's instruction. Real Chrome PRIME
+  presentation and fullscreen frame-rate improvement still need the interactive
+  acceptance steps in [GPU RPC](abi/gpu-rpc.md#not-built-disconnected).
+
+## Chrome GPU: Ring3 admission/quotas, provider-generation custody & offline F5 (2026-12-11)
+
+- Closed the `vfs_socket.rs` `/dev/dri/renderD128` bypass and wired Ring3
+  `devmgrd` + `gpu-policy` enforcement:
+  - `libs/rustos-user-abi/src/syscall.rs`: added 64-byte `DevmgrdRenderPolicyRequest`
+    (`DEVMGRD_RENDER_OP_OPEN_ADMIT` / `DEVMGRD_RENDER_OP_CLOSE_RELEASE`) and
+    `DevmgrdRenderPolicyResponse`.
+  - `services/devmgrd/src/render_policy.rs` + `main.rs` + `Cargo.toml`:
+    wired `gpu_policy::{Owner, JobGrant, StrikePolicy, Tier}` into `devmgrd`
+    with exact-sender checks on open, unforgeable `lease_token` release/fault
+    custody, per-owner context cap (`16`, total `64`), GPU/visible byte and
+    submit-rate budgets, and 3-strike quarantine per `(pid, owner_generation)`.
+  - `kernel/compat/src/user/syscall/linux/service_ops/{vfs_socket,ipc_helpers}.rs`
+    & `kernel/compat/src/user/sysops/virtgpu_render.rs`: required `devmgrd`
+    admission on every render-node open (closing `vfsd` handle cleanly on
+    refusal or rollback, rejecting lazy unauthorized `RenderFile`), enforced
+    per-file buffer-object, GPU-byte, visible-byte, and submit-rate bounds in
+    Ring0, and drained `CONTEXT_DESTROY` + `DEVMGRD_RENDER_OP_CLOSE_RELEASE`
+    on final `close()` / `ioctl()`.
+  - `driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c`
+    & `kernel/io-manager/src/io/dvm_gpu_rpc.rs`: bumped shared header
+    `OFF_GENERATION` atomically on worker ready and bound `call_for_generation`
+    / `fence_wait_for_generation` + `RenderFile` RPCs to the observed DVM
+    provider generation (transport drop/restart marks lost without faulting a
+    client strike).
+  - `tools/xtask/src/{cli.rs,kvm/options.rs,kvm/tests/smoke_options.rs}` &
+    `.vscode/launch.json`: added `--dvm-gpu-rpc` offline GPU desktop mode to
+    `kvm-run` (`dvm_network_shmem = false`) plus `"RustOS: offline KVM desktop (virgl GPU)"`,
+    keeping networked default F5 protected while `--no-sandbox` stays.
+- Still open: async out-fence `fence_fd` / PRIME export/import / `uiserver`
+  dmabuf compositor import, Chrome `--no-sandbox` removal & GPU child
+  separation, `Venus` / `amdgpu` native-context DVM worker + resetless physical
+  hang proof, seamless live recovery across DVM restart, and 16-vCPU SMP IPC
+  lost-wakeup fix.
+
+## Chrome GPU: context-switch & hardening completion (2026-12-11)
+
+- Root-caused and fixed the virgl `0x1205 / CLEAR 1286` (`GL_INVALID_FRAMEBUFFER_OPERATION`)
+  failure in Cloud Hypervisor (`tools/cloud-hypervisor/v55.0-rustos.patch`):
+  `virglrenderer`'s `vrend_create_context` calls `make_current(new_ctx->sub->gl_context)`
+  without updating `vrend_state.current_ctx`, so the next `submit_cmd` on an
+  existing context skipped `make_current` and executed `CLEAR` against the new
+  context's empty FBO (`0x8cd7`). Calling `virgl_renderer_force_ctx_0()` after
+  initial capset capture and after `VIRTIO_GPU_CMD_CTX_CREATE` eliminated
+  `CLEAR 1286 / 0x1205` across all post-fix KVM runs (1-vCPU 6/6 Chrome WebGL2
+  draws and 4-vCPU 3/3 Chrome runs had zero DRM/virgl errors).
+- Fixed remaining GPU RPC & compat hardening gaps:
+  - `rustos-dvm-gpu-rpc.c`: shared `sync_file_completion_status` /
+    `post_fence_completion` across `fence_thread` and the full-table fallback,
+    reporting `-ETIMEDOUT`/`-errno`/`info.status` instead of faking status `0`;
+    rejected 0-byte `TRANSFER_COPY`.
+  - `kernel/compat/src/user/sysops/virtgpu_render.rs`: used `u128` intermediate
+    math in `transfer_extent` (new overflow test), marked `self.lose()` on
+    `TRANSFER_FROM_HOST` short reads, and `mm_broker_ops.rs` checks
+    `entry.rights().allows_write()` for writable render-node `mmap`.
+  - `services/devmgrd/src/main.rs`: narrowed `/dev/dri/renderD128` open policy
+    rights to `render_node_rights()` (`READ | WRITE | IOCTL | MAP`, no
+    `ADMIN | TRANSFER`) matching `DEVICE_DESCRIPTORS[3]`, and fixed
+    `DISPLAY_DEVICE_DESCRIPTORS` / `INPUT_DEVICE_DESCRIPTORS` indices.
+  - `tools/xtask/src/kvm/{gpu_render_selftest.rs,guest.rs}`: allowed only the
+    single expected `0x1205 (command 0x207)` error emitted after `clear fenced`
+    during `--gpu-render-selftest`, keeping non-selftest runs strict.
+- Verification (post-edit, no `MESA_DEBUG`/`VREND_DEBUG`/`LD_PRELOAD`):
+  `cargo test -p kernel-compat virtgpu_render::tests` (8/8), `cargo test -p devmgrd`
+  (18/18), `cargo test -p xtask kvm::` (234/234), `cargo test -p driver-domain-protocol -p gpu-policy`
+  (54 + 18), `virgl` CH `gpu::tests` (4/4), `cargo xtask check`,
+  `cargo xtask formal-contracts check`, `make -C driver-domains/linux rebuild-display`,
+  and `cargo xtask verify-dvm` passed.
+  KVM: `--gpu-render-selftest` (1-vCPU, `sync_file=-5` + 4096px) passed;
+  `--mesa-virgl-probe` (1-vCPU) passed; `--dvm-gpu-rpc --launch-desktop chrome.desktop`
+  (1-vCPU) passed; `--chrome-gpu-launch-probe` 1-vCPU had Chrome WebGL2 pass 6/6
+  with 5/6 overall passes (run 4/6 failed readiness solely due to `ttyS0` line
+  interleave splitting `rustos-dvm-gpu: ready` across `rustos-dvm-block: ready`),
+  and 4-vCPU passed 2/3 (run 3/3 failed with `WaitForGetOffsetInRange` /
+  `pixel-32-32-0-0-0-0` after 5s `storaged` IPC timeout).
+- Open/disconnected:
+  - Observed intermittent 4-vCPU SMP IPC lost-wakeup stalls unrelated to GPU RPC:
+    `endpoint 0x10004` (`vfsd`: `pending=3, parked=0` while `slot 23 task 12`
+    remained blocked in `REASON_ENDPOINT_RECEIVE`, causing `dri_gbm.so` read
+    timeout `errno=110`), and `endpoint 0x10046` (`storaged`: reply `bits=0x7`
+    already present while caller `pid=12 tid=94` remained blocked in
+    `REASON_ENDPOINT_REPLY`, `send_ms=5001`).
+  - Default interactive `cargo xtask kvm-run` keeps `dvm_gpu_rpc=false` and
+    `dvm_network_shmem=true` (`--dvm-gpu-rpc` stays an offline lab topology).
+  - PRIME dma-buf/compositor import, Chrome `--no-sandbox` / `devmgrd` per-process
+    render quotas, DVM/RustOS restart recovery, and `--profile pr` formal seal
+    remain open.
+
+## Chrome GPU: WebGL draw and transport custody audit (2026-12-11)
+
+- Resumed Claude session `bbf4e3ae-2b8b-4b06-90c5-59a73b9042a3`. Kept the
+  `--disable-gpu` removal and virtio-only policy. GPU RPC is restricted to
+  an offline lab topology until client isolation is qualified.
+- `--chrome-gpu-launch-probe` now visits a fixed local page and requires eight
+  virgl WebGL2 VBO draws, fence completion, exact samples from inside/outside
+  the triangle, and committed Wayland pixels. No software renderer qualifies.
+  1-vCPU KVM passed and a debug-enabled 4-vCPU cohort passed 4/4. The final
+  worker also passed one 4-vCPU run in a 1/3 diagnostic cohort. These are not
+  hardware browser compositing/raster or sandbox acceptance.
+- Reproduced `0x1205 / SUBMIT_3D` with a 1-vCPU and 4-vCPU run. Host
+  virglrenderer identified display-side contexts, not Chrome's bridge:
+  `rustos-dvm-disp` `DRAW_VBO` with GL 1282, and `rustos-dvm-gpu-` `CLEAR`
+  with GL 1286. No reliable root-cause fix yet. Another run timed out before
+  a Chrome verdict after browser launch; the partial CPU snapshots lacked a
+  guest monitor. xtask refuses GPU errors at readiness, hold, and final
+  validation, and now archives VMM stderr with each run's other logs.
+- Fixed request credit reservation/publication under one lock; a timed-out
+  slot is returned only for its matching op/context/ticket. Wrong-context
+  fence signals no longer complete a ticket. Closed contexts drop pending
+  scoreboard entries without recycling tickets. DVM fence completion checks
+  a terminal `sync_file` status, and close logs only after the last worker
+  releases its context ref. The boot-only render probe tolerates ENODEV until
+  the provider is ready (bounded five seconds).
+- Verification: 578 serial runtime ring-proof tests, including 3 new dual
+  Loom/Shuttle witnesses; all 27 herd7 baseline/mutant pairs (2 new RPC
+  pairs); exact native reply/fence mutants killed 2/2; 10 native RPC tests;
+  formal contract registry, `cargo xtask check` and signed DVM verify passed.
+  The full PR seal, sandbox, PRIME/compositor import and recovery are open.
+  Evidence in `target/chrome-gpu-resume/` and `/tmp/rustos-gpu-rpc-*.log`.
+
+## Chrome GPU: render node, Mesa, `--disable-gpu` removed (2026-12-11, later)
+
+Supersedes the "NOT reached" lines of the entry below.
+
+- Done and verified in 1-vCPU KVM (`kvm-smoke --mesa-virgl-probe`, 12 checks):
+  compat `/dev/dri/renderD128` through the RSDVMGR1 channel to the DVM virtio-gpu;
+  EGL (GBM platform) + GLES2 from the private LLVM-free Mesa 26.1.2
+  (`tools/agent/build-mesa-virgl.py`, `apps/mesavirgl`, ABI-checked against
+  noble); a shader triangle through a client array and through a VBO, read back
+  byte-exact; `GL_RENDERER` names `virgl (AMD Radeon 780M ...)`.
+- Findings that cost time (keep): (1) the EXECBUFFER out-fence is the
+  EXECBUFFER call's own ticket (`results[0]==1` is only a flag). (2) libdrm needs
+  `/sys/dev/char/226:128/device/*`; the pinned worker now publishes the real PCI
+  ids (header identity block, `DvmGpuRpcIdentity`), Ring0 hands them to vfsd via
+  `PROC_FACTS_OP_RENDER_IDENTITY`, vfsd serves `sys_render.rs`. The kernel VFS
+  serves `/sys` itself, so `/sys/dev` and `/sys/bus` are routed to vfsd in
+  `is_remote_namespace_path`. (3) The host reads and writes guest pages
+  without transfer ioctls (staging upload/readback), but the compat node keeps a
+  shadow, so `EXECBUFFER` pushes every listed shadowed object to the DVM and
+  `WAIT` / out-fence / first `MAP` pull it back (`sync_shadow`). Cost: a full
+  copy per object per submission (a 1 MiB staging BO each way); optimize with
+  dirty tracking later. Bytes written and not yet submitted are overwritten by
+  a pull (documented in the source). (4) `kvm-smoke` does NOT rebuild the DVM:
+  after editing `driver-domains/linux/package/*/src/*.c` run
+  `make -C driver-domains/linux rebuild-display`. (5) Waiting with
+  `pgrep -f "xtask kvm-smoke"` self-matches; use `pgrep -x cargo`.
+- `--disable-gpu` is removed from `apps/chrome/RUSTOS.package.toml.example` and
+  from the ignored local `RUSTOS.package.toml`; both set `LD_LIBRARY_PATH`,
+  `__EGL_VENDOR_LIBRARY_DIRS`, `GBM_BACKENDS_PATH` for the Mesa bundle. The
+  KVM-only Chrome diagnostic profile has the same env. Evidence:
+  `--chrome-gpu-launch-probe --dvm-gpu-rpc`: GPU process initializes EGL (no
+  "Failed to get system egl display"), `WebGL2 available`, and the DVM worker
+  logs Chrome's context submitting work (`context 5 execbuffers=4 resources=9`,
+  counters per context in the DVM serial log). Without `--dvm-gpu-rpc` the
+  channel and the identity do not exist and Chrome finds no render node, so the
+  GPU path needs that topology.
+- 4-vCPU `--dvm-gpu-rpc --launch-desktop chrome.desktop --hold-seconds 60-90`
+  passed twice (offline, `about:blank`/unreachable URL, so little GPU work).
+- NOT verified / open: (a) one run failed its hold with the DVM kernel line
+  `virtio_gpu_dequeue_ctrl_func *ERROR* response 0x1205 (command 0x207)`, i.e.
+  the host rejected a SUBMIT_3D as INVALID_PARAMETER during Chrome's GPU
+  process startup; it did not repeat in two later runs, cause unknown (a
+  worker-side virgl command-id dump showed `END_TRANSFERS len 1023` first);
+  find it before relying on this. (b) `--no-sandbox` is still required, which
+  the rollout plan's G4 ("normal sandbox only") forbids; this is not the
+  sandboxed product profile. (c) No PRIME export / uiserver import: Chrome
+  presents through its Wayland shm path, so hardware compositing and hardware
+  raster are NOT claimed; only GPU-process init, WebGL2 context creation and
+  submitted work are. (d) No real page workload (WebGL draw, video) was run.
+  (e) Multi-vCPU PR gate / `formal/verify-all.sh --profile pr` not run; the new
+  header identity word and shadow sync have no Loom/Shuttle model. (f) The
+  gpu-rpc channel still has no recovery contract. (g) `virgl_format_bytes` and
+  the transfer extent logic are untested against real Chrome transfers.
+
+## Chrome GPU: virgl render-node groundwork (2026-12-11, agy continuation)
+
+- agy (antigravity) only investigated ~10 min after pi and changed nothing; the
+  goal is the pi instruction: virtio-gpu-only validation, then remove Chrome's
+  `--disable-gpu`. **That goal is NOT reached**; `--disable-gpu` is still set.
+- Verified (1-vCPU KVM): `kvm-smoke --gpu-render-selftest` PASS in the DVM:
+  virtio_gpu 0.1.0, 3d=1, capset 2, context_init, 64x64 B8G8R8A8 resource,
+  fenced virgl clear (sync_file signaled), TRANSFER_FROM_HOST readback 4096 px.
+  Kernel rule found: non-blob transfers must pass `stride=layer_stride=0`
+  (EINVAL otherwise), so the RPC must carry offset-only transfers.
+- Added, unconnected to Ring0: `libs/driver-domain-protocol/src/gpu_rpc.rs`
+  (RSDVMGR1 transport: 64 MiB aperture, ring depth 64, 128 B records, 48x1 MiB
+  data slots; ops GETPARAM..FENCE_SIGNAL; validated encode/decode; 10 tests,
+  crate 52 pass). xtask flag + validator (3 tests).
+- Not built: ivshmem provisioning for the 5th channel, DVM UIO module/worker,
+  Ring0 transport, compat `/dev/dri/renderD128` (shadow objects, mmap,
+  sync_file, PRIME), devmgrd admission policy (service ids are capped at 16,
+  so policy goes in devmgrd), virgl format table for transfer ranges, uiserver
+  import, Chrome flag removal.
+- Mesa blocker: Ubuntu `mesa-libgallium` needs `libLLVM.so.20.1` (143.5 MB) >
+  the 128 MiB noble runtime cap (and eager file-map copy cost). Lock was
+  reverted. Need a custom LLVM-free virgl-only Mesa (`-Dllvm=disabled
+  -Dgallium-drivers=virgl`, EGL+GBM, glibc symbols <= 2.39) imported like the
+  Chrome importer. Separate known issue: Chrome GPU-process SwiftShader
+  "Stale VMA" crash.
+- Unverified: multi-vCPU run, formal gates for new files.
+- Channel built after the above (same day): `kvm-smoke --dvm-gpu-rpc` passes
+  1-vCPU with the new RustOS kernel. The DVM binds `rustos_dvm_gpu_rpc_uio`, the
+  worker advertises capsets 0x6 and logs `peer ready`, i.e. RustOS Ring0
+  (`kernel/io-manager/src/io/dvm_gpu_rpc.rs`) mapped the 64 MiB aperture and set
+  `RUSTOS_READY`. Contract: [abi/gpu-rpc.md](abi/gpu-rpc.md). No render call has
+  crossed the channel yet (only unit tests with a scripted peer); the first end
+  to end call needs the compat render node. RustOS install logs do not reach the
+  debugcon log (no DVM install line does), so readiness is proven DVM-side.
+- Next: vfsd route + devmgrd admission for `/dev/dri/renderD128`; compat ioctl
+  emulation with shadow BOs, mmap, sync_file, PRIME (new handle kinds touch
+  `kernel/ps/src/user/handles*`, `mm_broker_ops.rs`); a C probe app running the
+  selftest's virgl clear through it; then the LLVM-free Mesa, uiserver import,
+  and only then drop `--disable-gpu`. `--dvm-gpu-rpc` has no recovery contract.
+
+## Chrome GPU: virtual-only follow-up (2026-12-11)
+
+- User selected virtio-gpu only. `--app-dmabuf-virtio-gpu` (incompatible with
+  VFIO) passed 1-vCPU KVM: both actual foreign PRIME fds refused with
+  `ENODEV` on DVM Linux 6.12.94, both RGBA textures initialized from the
+  aperture, virgl blit fenced, CPU readback verified byte-for-byte by RustOS,
+  and both ranges revoked/ACKed/scrubbed. This is a staged copy, not a browser
+  render submission. Log: `/tmp/rustos-virtio-back-kvm.log`.
+- Added `--chrome-gpu-launch-probe` to observe the real browser without the
+  disable flag on an offline throwaway volume. The first two attempts patched
+  display/launch registry copies on the data volume; runtimed correctly kept
+  using the signed boot catalog, so both timed out and CPU snapshots were
+  partial (missing monitor). No NIC or DVM passt sidecar was exposed. Replaced
+  those attempts with the exact private Chrome-only launch profile in
+  `runtimed`; fixed its local data URL to fit both loader argv bounds. The
+  final offline KVM painted the real local page without `--disable-gpu` and
+  held for 15 s, but WebGL2 was unavailable and Chrome reported no DRM render
+  node and two GPU initialization exits. No product flag or catalog change.
+  Logs: `/tmp/rustos-chrome-gpu-short-kvm.log` and `build/kvm/rustos-debugcon.log`.
+- Chrome's app render-node bridge is still disconnected. The pinned virtgpu
+  driver and upstream virgl also reject treating an arbitrary foreign DVM fd
+  as a renderer resource. Use a separate render-only virtio frontend and GPU
+  owned resources with explicit display staging; keep policy in Ring3. See
+  [rollout](chrome-gpu-rollout-plan.md) and [evidence](chrome-gpu-g0-evidence.md).
+
+## Chrome GPU G0: crossed the actual app backing (2026-12-11)
+
+- `--app-dmabuf-probe` now runs a second test after the Wayland path: RustOS
+  seeds two non-overlapping 8 KiB exports, a DVM worker receives real
+  exporter-local fds, and RustOS compares all 4 KiB of the destination pixel
+  page. xtask requires two exact export/revoke/ACK/scrub chains and the DVM
+  must refuse a new mmap on each revoked fd.
+- The signed DVM rebuild, artifact verification and initial 1-vCPU KVM
+  passed with the CPU control mode (not GPU evidence). After tightening
+  the worker's mappings, the round trip still passed but the same boot
+  timed out on two redundant Wayland debug lines. Its failure CPU snapshot
+  was partial (guest monitor unavailable). The validator now uses the real
+  snapshot/release and negative protocol result rather than duplicate debug
+  lines; WayClick paces retry of the private proof lines. Final 1-vCPU KVM
+  passed (exit 0), as did `cargo xtask check`, 9 focused xtask tests and 5
+  WayClick tests. Evidence: `/tmp/rustos-g0-kvm-confirm.log`.
+- The AMD `1002:1900` physical mode is compiled, not booted: EGL imports to
+  a RadeonSI render node, blits, waits for the exact fence and has no CPU
+  fallback. Next: authorized resetless physical run, then qualify the
+  selected backend's CPU-visible blobs/control pages and reuse. Chrome
+  configuration, GPU binding, public ABI and DVM RAM/kernel config unchanged.
+  See [G0 evidence](chrome-gpu-g0-evidence.md).
+
+## Chrome GPU G0: first backing evidence (2026-12-11)
+
+- `tools/agent/gpu-backing-probe.c`: bounded one-page Vulkan DMA-BUF copy on
+  the host `1002:1900` RADV device. Two seeds, exact fence and all bytes
+  matched; an isolated missing-copy control failed with a content mismatch.
+- First `--app-dmabuf-probe` boot failed `ENODEV` before display admission.
+  The signed test-only WayClick profile now waits within a five-second
+  startup budget. xtask requires exact post-use revoke sequence and scrub,
+  rejecting startup or wrong-range/ACK evidence. 1-vCPU KVM passed with
+  validation of `0x0+0x197000` and forged-fd refusal.
+- No Chrome activation or physical host state change. The host AMD and
+  virtual cross-VM CPU buffer evidence are separate. The open gate is a
+  physical-DVM worker using actual aperture fd imports and verifying the
+  bytes from RustOS across a matching fence/revoke, before choosing a
+  production backing. See [G0 evidence](chrome-gpu-g0-evidence.md).
+
+## High-risk concurrent custody follow-up (2026-12-11)
+
+- **Scheduler:** old remote-wake duty publication could replace the live
+  mailbox entry on slot reuse. The slab mailbox now retains the highest
+  generation and serializes record/notification edge changes in its leaf.
+  A native test drives the real slot reuse and drain; both model backends
+  check the actual owner transitions, slab publication and partial drain.
+- **MM:** cache release and central return share claim helpers for ordinary
+  release, bulk, drain and spill. Loom/Shuttle check duplicate release vs
+  hand-back and simultaneous cache releases; RC11 checks the release edge.
+- **DVM input:** actual last-claim retirement and unpublish sequence bound to
+  a tracked copy/reinstall witness. A second schedule checks that an
+  installer observing absence cannot overtake the modeled unmap.
+- **Verified:** all 572 ring runtime tests and the compiled registry, the
+  concurrency triangle (25 herd7 baseline/mutant pairs), native MM/PS/I/O
+  manager and new mailbox regressions, `cargo xtask check`, SMP/dispatch
+  source checks, and all 311 impacted native contract witnesses. Three
+  focused implementation mutants were killed. Isolated source copies also rejected
+  early frame claim clear and early input unpublication in both backends.
+- **KVM:** 4-vCPU `--proc-stress` smoke passed and the process exited zero
+  (`maps=653`, `forks=33`, `fork_failures=4`). xtask warned that the PR profile
+  was unsealed. Regenerated the stale contract digest and passed
+  `cargo xtask formal-contracts check`; no PR seal claimed. IRQ, MMIO and
+  remaining allocator/scheduler composition
+  limits are in `ring-proofs.md`.
+
+## Loom / Shuttle / herd7 transition audit (2026-12-11)
+
+- Four GPT‑6.1 Terra High audit lanes covered scheduler/IPC, MM/DVM, services,
+  and memory ordering. Three implementation-draft lanes followed. Integrated
+  source-bound resident ACK, endpoint notification and winsrvd publication
+  witnesses; extended the DVM ticket witness to alternate disk WRITEBACK.
+- `formal/concurrency-triangle.toml` now includes local x86/RC11 edges; 24
+  paired herd7 tests, up from 8, including the TLB activation triangle row.
+  Closure rejects orphan litmus, changed mutant predicates and missing compiled
+  Loom/Shuttle instances; the cached triangle includes `system-flows.tsv`.
+- Ring 3 Win32 handle generations retire before wrap and generic free matches
+  the allocating process and kind. One session writer uses the same object
+  publication for create, update and retirement. No ABI layout change.
+- Verified: all 560 registered ring runtime tests, `cargo xtask check`,
+  native `kernel-ipc-runtime` (118), `kernel-ps` (1326), `winsrvd` (63),
+  source-conformance static and SMP source assumptions. The cached triangle
+  runner passed all 45 scenarios plus 15 local atomic edges; pinned herd7
+  rejects all 24 bad outcomes and reaches all 24 weakened controls.
+- KVM 1-vCPU smoke passed with both `win-ui-test.desktop` launch and
+  `winsrvd: thread attached` markers. The first run used the obsolete
+  `rustosdrv: first buffer committed` marker and timed out; its failure
+  snapshot was partial (guest monitor socket unavailable). The second run
+  checks the session connection, not first buffer/visual correctness.
+- Open composition paths and hardware limits are in [ring-proofs.md](ring-proofs.md#follow-up-transition-audit).
+  In particular, a coherent-memory litmus is not evidence of DMA order,
+  real scheduler/ISR delivery, or cross-process Wine mapping correctness.
+
+## ESP disk + OS disk + persistent per-partition letters (2026-12-11)
+
+- **Done:** `docs/ai/disk-layout-redesign.md` implemented. xtask `disk_image.rs` writes the ESP
+  disk (`build/rustos-esp.img`), the system disk (`build/rustos-system.img`, no `EFI/`) and the
+  OS disk (GPT: P0 `RUSTOSSYSTEM` 4 GiB read-only/hidden = `/`, P1 `RUSTOSC` 4 GiB = `C:`);
+  `--os-disk`/`--disk` replace `--data-disk`/`--extra-disk` (cli, smoke_args, options, help,
+  chrome_probe, launch.json, bench script, docs); existing `--os-disk` refreshes only P0 in
+  place. storage-core `PartitionInfo` has `guid`/`type_guid`; vfsd `LetterBook`
+  (`/data/.rustos/drive-letters`, GUID or FAT serial keys) with tests; boot log line
+  `vfsd: drive letters stored=<bool> book=[...]`.
+- **Verified:** `cargo xtask check`; `cargo test -p xtask -p storage-core -p vfsd`; 1-vCPU
+  `kvm-smoke` default and with `--os-disk`/`--disk`; two boots of `--chrome-compat-probe
+  --chrome-probe-persist first/second` (505 checks, persist marker survives, letter `D` for
+  the same GUID); a third boot with the two disks in swapped attach order kept `D` for the
+  old disk and gave `E` to the new one.
+- **Deviation / risks:** the RustOS VM boots the read-only `build/rustos-system.img` rather
+  than the OS disk (Cloud Hypervisor's advisory image lock rejects RW+RO on one file), so the
+  formal boot-image hash no longer covers `BOOTX64.EFI`. A default run without `--os-disk`
+  has a per-run OS disk with a RAM `C:` unless `--writable-storage`. System tree must fit the
+  4 GiB P0 slot (now ~1.1 GiB). FAT32 4 GiB file cap on `C:`. `formal/verify-all.sh --profile
+  pr` and multi-vCPU smoke were not run. User's `c.img`/`d.img` are old format (recreate;
+  `d.img` would still attach as a data disk with a constant GUID).
+
+## Windows drive letters as vfsd volumes, 4 GiB disks (2026-12-10)
+
+- **Done:** `X:` -> `/drives/x` in `translate_dos_path`; vfsd `drive_letters.rs`
+  + mount table (`/drives` carrier, `/drives/c` = `/data` alias or 512 MiB RAM drive,
+  `D:`.. for extra partitions); `drive_c` default `/drives/c`; boot disk 4 GiB and
+  writable data partition 4 GiB (sparse, streamed carry-over). Fixes found on the way:
+  vfsd Win32 directory notify never emitted IN_CREATE for Win32 watches and the poll
+  `response.value` was clobbered by the payload length (kernel read it as overflow);
+  `NtAreMappedFilesTheSame` for vfsd-backed views via `Win32ProcessObjects.view_backing`.
+- **Verified:** vfsd/kernel-compat/user-abi/platform-profile/xtask unit tests,
+  `cargo xtask check`, 4-vCPU nt-probe KVM smoke PASS (0x7b) in default and
+  `--writable-storage` modes; with the probe's `FlushFileBuffers`, the C: tree
+  (USERS, WINDOWS, PROGRAM FILES...) is on the data partition of the host image.
+- **Not verified:** KakaoTalk end to end on the new C:; C: performance via vfsd IPC
+  instead of kernel tmpfs; PR gate (`formal/verify-all.sh --profile pr`).
+  `formal/check-kernel-policy-boundary.sh` already fails on `/dev` literals in
+  `kernel_vfs/mod.rs`, so `formal/selftest.sh` and the gate cannot seal; not touched.
+  Data is only durable after fsync/FlushFileBuffers (vfsd flushes the device on
+  fsync only); that is pre-existing.
+- **Disconnected / next:** old 36 MiB `--data-disk` files must be recreated.
+
+## Multi-disk drive letters through the DVM block transport (2026-12-10)
+
+- **Done:** one aperture carries up to 8 disks. Disk 0 is the header record; disks
+  1..=7 are 128-byte L0-signed `DvmBlockDisk` records in the header page, the signed
+  `extra_disks` count sits at header bytes 68..72, and each request names its `disk`
+  (bytes 36..40). Kernel (`io-manager` `disk_view`, table re-compared on every live
+  check, broker ABI v5 with `disk`/`disk_count`), storaged (disk selector in
+  `CommercialMaxProtocolHeader.flags`), vfsd (`BootBlockDevice::open_disk`,
+  `MountTable::mount_extra_disk`: next free letters after the boot disk's partitions),
+  Linux bridge (disk N = Nth admitted controller in PCI-path order; exact count must
+  equal the signed count), UIO header check, init script (<= 8 controllers), xtask
+  (`--extra-disk`, repeatable, <= 7, implies writable storage; 1 GiB sparse GPT+FAT32
+  created if missing and kept across runs; signed table; Cloud Hypervisor `--disk`
+  list in disk order). Windows side: `drive_map.rs`, dynamic `\??`/`\Device`,
+  `GetLogicalDrives`, ProcessDeviceMap, `\Device\HarddiskVolumeN`, FILE_DEVICE_DISK_FILE_SYSTEM
+  so `GetDriveType` is DRIVE_FIXED. nt-probe `check_drives()` writes and reads back a
+  file on every drive in the map.
+- **Verified:** 4-vCPU `--writable-storage --extra-disk two.img --launch-desktop
+  nt-probe.desktop` KVM smoke PASS (0x83): `drive C: writable`, `drive D: writable`.
+  On the host, `two.img` holds FAT32 `EXTRADISK` with `ntprobe-drive.txt` (LFN + 8.3
+  entry, 2 bytes `D:`). Single-disk smokes at 4 vCPU and 16 vCPU/6144 MiB still pass.
+  `formal/run-implementation-mutations.sh --check` passes (1892 rows; one anchor in
+  `dvm-stale-completion` moved with the per-disk completion check), source-conformance
+  passes (1604 checks), formal preflight 22/24: the two failures are the pre-existing
+  `kernel-policy-boundary` (`/dev` literals in `kernel_vfs/mod.rs`) and `selftest`,
+  which fails only on that same check.
+- **Bugs found on the way:** vfsd required a clean-cache proof for every disk and
+  returned EAGAIN (`WouldBlock`) on disks other than 0, shown as ERROR_PATH_NOT_FOUND;
+  `BootBlockDevice::read_cache_proof` is now `None` for `disk != 0`. UIO rejected any
+  non-zero header bytes 68..72. `GetDriveType` saw device type 7 instead of 8.
+- **Not verified / disconnected:** the mutation rows were only anchor-checked, not
+  killed (PR gate `formal/verify-all.sh --profile pr` not run); the TLA
+  `DvmBlockTransport` model and the ring proofs have no per-disk dimension (the new
+  table-compare and `disk_view` are not model-checked); second-run persistence on the
+  same `two.img` was not re-booted (the file is kept by construction); `block-evidence-v1`
+  still describes disk 0 only; extra disks use `read_direct` (no read-ahead or page
+  cache); a same-size disk swap is not detected (identity is geometry + generation);
+  per-drive volume label/serial is not implemented (FileFsVolumeInformation is
+  generic); data is durable only after fsync/FlushFileBuffers; `WIN_RW_FAIL` log in
+  `nt_read_or_write_file` is kept on purpose; KakaoTalk end to end on D: untested.
+
 ## agy session completion: Win32 features, PR-gate speed (2026-12-09)
 
 - **Done:** agy's four Win32 features (PAGE_GUARD/lazy commit, PE/NLS cache,
@@ -2407,10 +3454,13 @@ ms, WAN 1 KiB up 23.7 -> ~18 ms, WAN 25 MB down 229 -> 241-247 Mbps, WAN 25 MB u
   resumes; exact holder/interleaving not separated). Upload: owner is idle ~75% of
   the time in `recvw` (waiting for the client's 32 KiB sends), so the upload
   limit is on the client->netd request side, not in netd's turn.
-  Candidate fixes (not done): remove the relay-thread handshake from the hot path
-  (atomic `pending`/`mode`, or have the kernel notify the netd endpoint from the RX
-  doorbell so the owner needs no relay thread), read the clock once per
-  `poll_budget`, flush ACKs per turn.
+  Status (2026-12-10 review): the relay-thread handshake and the per-`poll_one`
+  clock reads are already gone in HEAD - there is no `netd-packet-wait` thread,
+  DVM RX arrives as an endpoint event (`NET_RECV_EVENT_PENDING`) on the owner's
+  receive, and `run_readiness_turn` samples the clock once per turn. Nobody
+  re-measured throughput afterwards (a 16-vCPU kvm-smoke was running, so no bench
+  was started). Still open from the list: ACKs flushed per `poll_one`, refill
+  batching (~2.7 frames/call), and the upload-side client->netd request path.
 - Not measured: 2 vCPU, `--host-cpu-pressure`, `verify-all --profile pr`;
   formal strings naming the old netd threads/`PACKET_POLLING_ONLY_CADENCE` not
   re-checked.
@@ -3674,3 +4724,112 @@ and push. Base: `1d489bbd848044ef30f188202c6f2dbe8245b32a` (`master`).
 - **Independent pixels:** `avl-pixels-4`, `avl-confirm-4` and `avl-pixels-16` showed the updater in about 10–11 s after automatic launch. `avl-click-gtk-16b` drove the desktop icon via the DVM tablet socket and showed the updater about 11–12 s after click, with no `ipc-service-reply-timeout` in that run. The host harness temporarily used the GTK backend to make the tablet available; the signed guest image was unchanged and the host override was removed. All four passed the 50 s hold. See `docs/ai/performance/file-read-path.md` for scanout intervals and `logs/kakao-read/` for the captures. The screen shows the updater, not the main/login window. `netd` logged `DVM network transport unavailable` when KakaoTalk tried to create a TCP socket; these offline runs do not establish whether a connected update/login reaches the main window.
 - **Unresolved tail:** `avl-1` reached the compositor's advisory marker at +10.341 s; `avl-2` took +20.236 s just to create updater controls. The latter passed smoke; its old wrapper exited 1 for a missing slow-present timing line, not a guest failure. Both slow bulk IPC calls spent 5 s in the queued send/handoff/wait path. Scheduler snapshots for the vfsd→storaged leg (`0x1000a`) report requests taken and response present while the exact caller waited for the reply, so track wake/dispatch separately from storage service time. The nested KakaoTalk→vfsd waits (`0x10004`) were still pending. No scheduler change was in this image. The speculative early clean-cache bind on read-only reopen was removed; it was not in these images.
 - **Static optimization pass (8 independent GPT-6.1 Terra xhigh reviews):** NT read/write now uses the admitted buffer/length snapshot, and NT open decodes the name once for both device and filesystem routing. vfsd metadata borrows the relative path and volume, avoiding creation of a parent cache key and extra references. Positioned kernel bulk reads stage straight from validated memfd chunks (user reads keep bounded bounce/copyout). The pass also keeps an unchanged paired wait epoch across queue-custody return, consumes queued handoff replies through the normal deadline/retirement path, checks proof-bound FAT range reads even on cache bypass, and scans ambiguous directory keys instead of returning another slot. Added focused regressions for retry identity, short bulk payloads, and FAT proof/alias behavior. Static inspection does not attribute either `avl-2` stall to the paired race. The ~2 s NT wait still lacks a correlated handle/timeout/presentation trace. No build, tests, or KVM run for this batch; next validation is a coherent signed build, focused host tests and the same 4/16-vCPU pixel workload. Keep inline VFS reply retention and compact STATX framing separate until there is post-AVL phase evidence and a wire/lifetime design.
+
+## App GPU acceleration platform: first layer (2026-12-11)
+
+Design: `chrome-gpu-acceleration-design.md` (revision 3, real-hardware basis,
+`shared` tier default recommended, not yet user-confirmed for DVM kernel/RAM).
+
+- Done, host-tested: `driver-domain-protocol::gpu_context` (128-byte canonical
+  control records; 42 crate tests) and `libs/gpu-policy` (policy state machine;
+  18 tests incl. randomized invariant mix). `cargo xtask check`,
+  `formal-contracts check` and doc-layout/context checks pass; clippy clean for
+  the new code (one pre-existing `type_complexity` warning in
+  `abi_registry_tests.rs`).
+- Disconnected / not done: `gpud` service, multi-slot DVM ring + VMM config,
+  kernel render-node/ioctl/sync_file/blob mapping, DVM worker + image
+  (virglrenderer, Vulkan driver, possible kernel bump), uiserver dmabuf v4 +
+  explicit sync, DeviceBuffer write-fence, Wine Vulkan + ELF library loading,
+  Mesa/runtime staging, loaderd GPU Job class, formal models, all S0 spikes.
+- Do not enable `shared` by default on the physical lane before the S0
+  hang-injection result (resetless lab lane).
+
+### S0 results (2026-12-11, same task)
+
+- Native-context winsys needs 64 rings and HOST3D mappable blobs; our aperture
+  model requires DVM-allocated, aperture-backed blobs imported via the dma-buf
+  exporter (renderer blob path must be patched). Do not bump the DVM kernel on
+  current evidence; raise the physical DVM profile to 4 GiB.
+- Chrome + `--use-angle=swiftshader` (KVM smoke, manifest restored
+  byte-identical afterwards): GPU process dead-on-arrival (exit_code=4) with a
+  user fault + `Stale` VMA at 0xc408600000 in pid 194 tid 202. Not root-caused;
+  evidence in `build/kvm/rustos-debugcon.log` of that run (overwritten by the
+  next KVM run). Fix before hardware GPU work.
+- Hang injection (S0b) not run; needs the user at the physical machine.
+- `DVM_GPU_CTX_MAX_RINGS` raised 8 -> 64 (found by reading Mesa); tests pass.
+
+## 2026-12-13 cleanup
+
+- Removed `docs/ai/token-policy.md` and AI read/context tuning wording from `AGENTS.md`, `docs/ai/*`, skills; dropped size-budget and preload guards from `tools/agent/check-ai-context-contract.sh` (hook wiring, MCP surface and doc-layout checks stay).
+- Unreferenced docs kept on purpose (live work, not dead): `docs/ai/ibt-hardening.md`, `docs/ai/kernel-ibt.md`, `docs/ai/performance/core-paths.md`, `docs/ai/performance/network-turn-plan.md`, `docs/validation/ring3-provider-custody-acceptance.md`.
+- Hook loosening (`.claude/hooks/pre_bash_destructive.sh` generated-path rules, `pre_read_large_file.sh`) is for the user to apply; patch script is in the session scratchpad.
+- pool_lease: added a seeded random-operation model test (claimed bitmap == live lease pages, mapping counts == live holds, quiescent => no stale lease, stale holders fully reported); removed the unread `RECLAIM_EPOCH`. loom/shuttle gpu_pool proofs pass and kill 3 hand mutants (fetch_sub Relaxed, reclaim ignores count, barrier ignores stale). No new herd7 litmus: the quiescent word is a Release store / Acquire load pair and `tlb_ack_reclaim_publication`/`gpu_revoke_reset` litmus already cover the neighbouring orders. Not run: multi-vCPU boot of forced revoke.
+- S6 boot (1 vCPU, sim DVM image in `driver-domains/linux/out-sim`, `RUSTOS_DVM_OUT=out-sim cargo xtask kvm-smoke --rustos-vcpus 1 --gpu-pool-probe`): P1-P7 ok after two fixes: RustOS `gem_close` reserved response space for the write-only GEM_CLOSE so the worker refused every close with EINVAL (BOs only died with the fd); probe P4 zero check was inverted. Open: 4-vCPU forced-revoke run, formal pr gate, RustOS has no `alarm` (syscall 37) so probe child timeouts rely on the parent.
+- alarm(2) implemented (ring0 `kernel/ps/src/user/alarm.rs`, housekeeping-serviced SIGALRM; `setitimer`/`getitimer` still absent); `kvm-smoke --local-fd-probe` passes 228 checks incl. alarm. 4-vCPU `--gpu-pool-probe` passed 4 of 5 boots with P1-P7 ok every time; the one failure was uiserver being refused `application-thread-budget` (default 983-thread grants shared by all session programs) for the whole boot, a launch-order race in loaderd admission, not the pool path.
+
+## 2026-12-13 formal gate status (end of session)
+
+- `formal/selftest.sh` passes entirely. The kernel policy-boundary failure (compat classified
+  `/dev` by path) was fixed by making routing data: `TMP_MOUNTS` and `VFSD_ROOTS` in
+  `kernel_vfs/mod.rs`, `VirtualDevKind::NODES` in `virtual_fs.rs`, one generic `below_root`.
+  Kernel mounts/nodes are claimed first; everything else under a vfsd root is remote. Behaviour
+  is unchanged (tests `routing_tests`, kernel-compat 688 pass, 1-vCPU `--local-fd-probe` boot
+  passes). The kernel still names `/dev` as a vfsd root; moving that ownership out of ring0
+  entirely would need the kernel's virtual nodes to be registered by vfsd.
+  `formal/verify-all.sh --profile pr` was started after this; see its result in the report.
+- Fixed in this batch: `dvm-gpu-rpc` zero-trust row + `dvm-gpu-rpc-ingress` flow
+  (6 transitions, bound to `DvmTransportLifecycle` witnesses; the model does not yet
+  cover GPU RPC's full restart lifecycle), module contracts + debt rows for
+  `phys/cache_custody.rs` and `runqueue/remote_mailbox.rs`, stale SMP token sequences
+  for the typed-wake protocol move (`wait/protocol.rs`, `wake_publication.rs`),
+  `help.rs` binding-exempt mention.
+- Warning left: `dvm_display/app_buffer.rs` undocumented ordering debt grew 10 -> 13
+  (13 Acquire loads need `// ORDERING:` comments, ledger row says 10).
+- Not started: generic device-file proxy replacing `amdgpu_render.rs` (needs a DVM
+  worker `mmap`-and-report-extents op plus a layout-descriptor table for nested ioctls;
+  cannot be validated without real amdgpu hardware, so it was not reshaped blind).
+
+## Chrome/YouTube scanout corruption triage (2026-12-14, unresolved)
+
+- User screenshot: YouTube watch page with a large blue/black diagonal polygon over the player area and one right-column tile showing sheared glyph debris instead of a thumbnail and title.
+- The live `dvm-gpu-screendump.sock` dump shows the same corruption, so the bad pixels are in the guest scanout (Chrome buffer or uiserver composition), not the host viewer.
+- Live debugcon, `rustos-vmm.stderr.log` and DVM serial showed no GPU error; fences completed (`health completion_us` 0.4-2.8 ms) and relay frames ran with `zero-copy=0` (staged-copy).
+- No cause confirmed. Prime suspect to check first: `kernel/compat/src/user/sysops/virtgpu_render.rs` shadow-BO sync. `execbuffer` pushes the whole shadow before submit and pulls it back after the fence (`sync_shadow`). A pull can overwrite bytes another thread wrote into the same BO and not yet submitted (lost update), which would explain both garbled texture tiles and bad vertex data. Not reproduced.
+- The mmio/interval, pager_vma and app_buffer edits from this session were reviewed as moves or comments and are unlikely causes; not bisected.
+
+### Pi continuation: two shadow regressions isolated
+
+- **Before:** In `build/virtgpu-corruption/before-wait.log`, normal `WAIT`
+  overwrote two unsubmitted bytes (one per transport chunk). The second
+  baseline (`before-shadow-quota-debugcon.log`) passed the WAIT control but
+  failed `MAP` with `ENOMEM` at zero-based index 64, using only 4 KiB per BO.
+  The old IPC backing also required physically contiguous pages. CPU snapshots
+  from those intentional failures are partial (no guest monitor socket), not
+  evidence about the graphics defects.
+- **Fix:** WAIT is completion-only, and EXECBUFFER publishes only fenced
+  provider changes compared with the exact staged bytes. Fixed-size private
+  memfd shadows use noncontiguous, Job-charged pages while retaining the render
+  grant. A mapped BO survives GEM close and cannot be reopened by its stale
+  render token. The offline Chrome lane additionally checks occlusion results
+  to guard against losing mapped query writeback when WAIT stops copying.
+- **Evidence:** `cargo xtask check`; host tests (691 compat, 1,352 PS, 497
+  xtask; two pre-existing ignored); 25 static-cost boundaries, performance
+  source contracts and `formal-contracts check` passed. Final 1- and 16-vCPU
+  offline Chrome runs both exited 0 after all 13 virtgpu cases, eight alternating
+  occlusion queries, eight fenced pixel readbacks, a 20 s hold and the independent
+  PRIME scanout check. Runtime logs and PPMs are under
+  `build/virtgpu-corruption/`. The 16-vCPU run is not PR-sealed evidence.
+- **Separate startup failure:** `kvm-1vcpu-dvm.log` reaches relay RR admission,
+  then `SIGXCPU RLIMIT_RTTIME` without a first presented frame. The guest UI
+  times out before Chrome can paint, even though the virtgpu probe passes.
+  `kvm-query-diag-dvm.log` demonstrates the same soft warning before a first
+  staged-copy frame that does finish (59.730 ms frame vs 5.086 ms render).
+  The checkpoint for a DVM follow-up is the cold first frame: keep the hard
+  guard, run cold staging under normal scheduling, and require the existing
+  RT admission before publishing live readiness. The DVM build planner reports
+  an unsafe cached config transition; a DVM change needs a signed full rebuild
+  and separate cold/load qualification. No DVM scheduling policy was changed.
+- **Unverified:** The live streamed YouTube symptom has not been replayed.
+  The two isolated regressions can corrupt or starve rendering; the original
+  screenshot alone does not establish which path produced it. No physical GPU,
+  full PR gate, or long-duration video result.

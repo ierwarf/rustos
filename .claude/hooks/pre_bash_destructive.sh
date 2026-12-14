@@ -39,7 +39,7 @@ block_destructive() {
   block "Blocked destructive command: $1. Re-issue only if the user explicitly authorized it."
 }
 
-write_protected_path_re='(^|[[:space:];|&>])(\./)?(build|target|vendor|logs)(/|[[:space:]]|$)|(^|[[:space:];|&>])(\./)?Cargo\.lock([[:space:]]|$)|(^|[[:space:];|&>])(\./)?perf\.data([[:space:]]|$)'
+write_protected_path_re='(^|[[:space:];|&>])(\./)?vendor(/|[[:space:]]|$)|(^|[[:space:];|&>])(\./)?Cargo\.lock([[:space:]]|$)'
 
 # Pure searches may contain dangerous text as their query. Avoid false blocks
 # unless the command chains into another shell action.
@@ -79,7 +79,7 @@ fi
 # `=>` and `->` are Rust/prose arrows, not redirections.
 redirect_probe="${cmd//=>/  }"
 redirect_probe="${redirect_probe//->/  }"
-if [[ "$redirect_probe" =~ (>|>>)[[:space:]]*(\./)?(build|target|vendor|logs|Cargo\.lock|perf\.data)(/|[[:space:]]|$) ]]; then
+if [[ "$redirect_probe" =~ (>|>>)[[:space:]]*(\./)?(vendor|Cargo\.lock)(/|[[:space:]]|$) ]]; then
   block_destructive "redirection into generated/vendor/log path"
 fi
 

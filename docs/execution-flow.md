@@ -29,8 +29,8 @@ shared-memory relay paths. Virtual smoke is not physical-device qualification.
 
 ```text
 build/artifacts/* + assets/image/* + vendor/*
-  -> build/image/EFI/BOOT/BOOTX64.EFI
-  -> build/image/nucleus.elf
+  -> build/image/EFI/BOOT/BOOTX64.EFI   (-> build/rustos-esp.img)
+  -> build/image/nucleus.elf         (-> build/rustos-system.img, without EFI/)
   -> build/image/nucleus.elf.sig
   -> build/image/services/*
   -> build/image/apps/*
@@ -44,11 +44,29 @@ and `check_signatures=enforce`; GRUB loads `/nucleus.elf` only when
 `/nucleus.elf.sig` verifies. Microsoft/OEM Secure Boot signing of the generated
 GRUB EFI binary is a release pipeline step outside the repository build.
 
+### Disk Topology
+
+```text
+ESP disk   (build/rustos-esp.img, never lettered)
+  GPT: FAT32 ESP -> EFI/BOOT/BOOTX64.EFI
+OS disk    (--os-disk, or a per-run private image; served by the storage DVM)
+  GPT P0 RUSTOSSYSTEM  hidden, read-only -> POSIX `/`  (nucleus.elf, services/, apps/, ...)
+  GPT P1 RUSTOSC       writable          -> `C:` = `/data`  (+ /.rustos/drive-letters)
+extra disks (--disk, repeatable)
+  every partition -> a letter remembered by partition GUID
+```
+
+The RustOS VM boots from the ESP disk and the read-only system disk
+(`build/rustos-system.img`, the same content as P0). GRUB's `search --file
+/nucleus.elf` finds the kernel on the system disk, so BOOTX64.EFI and the kernel
+need not share a disk. xtask rewrites P0 of the OS disk from the staged image every
+run and never touches `C:`.
+
 ### Boot Flow
 
 ```text
-KVM QEMU firmware (repository-pinned OVMF)
-  -> emulated IDE disk (single raw FAT bootstrap disk)
+Cloud Hypervisor UEFI firmware (CLOUDHV.fd)
+  -> ESP disk + read-only system disk (RustOS VM)
   -> EFI/BOOT/BOOTX64.EFI
   -> GRUB signature policy
   -> nucleus.elf
@@ -116,8 +134,8 @@ exercise 플래그로 일부 인증된 RustOS↔DVM shared-memory relay를 검�
 
 ```text
 build/artifacts/* + assets/image/* + vendor/*
-  -> build/image/EFI/BOOT/BOOTX64.EFI
-  -> build/image/nucleus.elf
+  -> build/image/EFI/BOOT/BOOTX64.EFI   (-> build/rustos-esp.img)
+  -> build/image/nucleus.elf         (-> build/rustos-system.img, without EFI/)
   -> build/image/nucleus.elf.sig
   -> build/image/services/*
   -> build/image/apps/*
@@ -132,11 +150,28 @@ stage는 `RUSTOS.package.toml` manifest를 deployment source of truth로 사용�
 Microsoft/OEM Secure Boot signing은 repository build 밖의 release pipeline
 단계입니다.
 
+### 디스크 구성
+
+```text
+ESP disk   (build/rustos-esp.img, 드라이브 문자 없음)
+  GPT: FAT32 ESP -> EFI/BOOT/BOOTX64.EFI
+OS disk    (--os-disk 또는 run별 private image, storage DVM이 제공)
+  GPT P0 RUSTOSSYSTEM  숨김, 읽기 전용 -> POSIX `/`  (nucleus.elf, services/, apps/ ...)
+  GPT P1 RUSTOSC       쓰기 가능      -> `C:` = `/data`  (+ /.rustos/drive-letters)
+추가 disk (--disk, 반복 가능)
+  모든 partition -> partition GUID로 기억되는 드라이브 문자
+```
+
+RustOS VM은 ESP disk와 읽기 전용 system disk(`build/rustos-system.img`, P0와 같은
+내용)로 부팅합니다. GRUB의 `search --file /nucleus.elf`가 system disk에서 커널을
+찾으므로 BOOTX64.EFI와 커널이 같은 disk에 있을 필요가 없습니다. xtask는 매 실행마다
+OS disk의 P0를 staged image로 다시 쓰고 `C:`는 건드리지 않습니다.
+
 ### Boot Flow
 
 ```text
-KVM QEMU firmware (repository-pinned OVMF)
-  -> emulated IDE disk (single raw FAT bootstrap disk)
+Cloud Hypervisor UEFI firmware (CLOUDHV.fd)
+  -> ESP disk + 읽기 전용 system disk (RustOS VM)
   -> EFI/BOOT/BOOTX64.EFI
   -> GRUB signature policy
   -> nucleus.elf

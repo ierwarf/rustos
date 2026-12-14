@@ -402,7 +402,7 @@ impl PhysPool {
 
     /// Moves a whole slot's cache back to the central bitmap.
     pub(super) fn drain_slot(&self, slot_index: usize) {
-        let Some(geo) = self.geometry() else { return };
+        if self.geometry().is_none() { return; }
         let slot = self.slot(slot_index);
         // ORDERING: Relaxed; a miss only skips frames pushed concurrently.
         if slot.count.load(Ordering::Relaxed) == 0 {
@@ -415,7 +415,6 @@ impl PhysPool {
         let mut state = self.state.lock();
         while let Some(frame) = cache.pop() {
             state.return_to_central_locked(frame);
-            geo.cached.clear(frame);
         }
         // cache -> central: raise the central mirror first.
         // ORDERING: Relaxed; advisory mirror.
@@ -476,11 +475,11 @@ impl PhysPool {
         let frame = geo.validate_release(phys)?;
         // The `cached` bit is the single arbiter between concurrent releases
         // of one frame: only the CPU that sets it proceeds.
-        if geo.cached.test_and_set(frame) {
-            return Err(FreeFrameError::AlreadyFree);
-        }
-        if !geo.used.get(frame) {
-            geo.cached.clear(frame);
+        if !super::cache_custody::claim_release(
+            || geo.cached.test_and_set(frame),
+            || geo.used.get(frame),
+            || geo.cached.clear(frame),
+        ) {
             return Err(FreeFrameError::AlreadyFree);
         }
         if cache.len >= geo.cache_high {
@@ -496,7 +495,6 @@ impl PhysPool {
         for _ in 0..geo.cache_batch {
             let Some(frame) = cache.pop() else { break };
             state.return_to_central_locked(frame);
-            geo.cached.clear(frame);
         }
         // ORDERING: Relaxed; advisory mirror (cache -> central: central first).
         self.central_free

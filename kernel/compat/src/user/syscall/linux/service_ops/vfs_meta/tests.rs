@@ -1,6 +1,6 @@
 use super::{
-    NETD_NANOS_PER_MILLI, ioctl_is_display_policy_request, is_console_handle,
-    netd_deadline_after_ms, netd_deadline_remaining_ms_at,
+    NETD_NANOS_PER_MILLI, ioctl_is_direct_display_present, ioctl_is_display_policy_request,
+    is_console_handle, netd_deadline_after_ms, netd_deadline_remaining_ms_at,
 };
 use crate::multitask;
 use rustos_user_abi::syscall::NetdIpcRequest;
@@ -102,9 +102,13 @@ fn ui_policy_direct_set_is_limited_to_display_contracts() {
     assert!(ioctl_is_display_policy_request(
         rustos_user_abi::device::DISPLAY_IOCTL_GPU_GET_INFO
     ));
-    assert!(ioctl_is_display_policy_request(
-        rustos_user_abi::device::DISPLAY_IOCTL_GPU_SUBMIT
-    ));
+    for request in [
+        rustos_user_abi::device::DISPLAY_IOCTL_GPU_SUBMIT,
+        rustos_user_abi::device::DISPLAY_IOCTL_GPU_SUBMIT_EXT,
+    ] {
+        assert!(ioctl_is_display_policy_request(request));
+        assert!(ioctl_is_direct_display_present(request));
+    }
     assert!(ioctl_is_display_policy_request(
         rustos_user_abi::device::DISPLAY_IOCTL_GPU_QUERY_COMPLETION
     ));

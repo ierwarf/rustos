@@ -603,6 +603,12 @@ flows = ["physical-frame-lifecycle", "process-lifecycle-transaction"]
 reason = "Per-CPU frame caches hold free frames outside the central bitmap; a lost, duplicated, or uncounted cached frame mints or hides physical memory and skews the watermark and OOM reads."
 
 [[risk_surfaces]]
+path = "kernel/mm/src/memory/phys/cache_custody.rs"
+severity = "critical"
+flows = ["physical-frame-lifecycle"]
+reason = "Release claim acquisition and publication of central free state must account for a frame exactly once while a duplicate release races hand-back."
+
+[[risk_surfaces]]
 path = "kernel/mm/src/memory/heap.rs"
 severity = "critical"
 flows = ["kernel-resource-lifecycle", "physical-frame-lifecycle"]
@@ -1016,11 +1022,15 @@ models = ["app-buffer-custody/AppBufferCustody"]
 path = "kernel/io-manager/src/io/dvm_display/app_buffer.rs"
 severity = "critical"
 flows = ["app-buffer-custody"]
-reason = "The host-authorized app-buffer mailbox derives identity and range from the retained kernel capability, never the payload, and verifies the fixed aperture is not RAM before any physical address reaches a user page table. Aperture identity is not covered by the custody model."
+reason = "The host-authorized app-buffer mailbox derives identity and range from the retained kernel capability, never the payload. Display installation verifies the exact fixed pmem window is not RAM before any physical address reaches a user page table. PCI configuration and physical DMA are not covered by the custody model."
 
 [[source_mappings]]
 path = "kernel/io-manager/src/io/dvm_display/app_buffer.rs"
 models = ["app-buffer-custody/AppBufferCustody"]
+
+[[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_display/pmem_config.rs"
+models = ["app-buffer-custody/AppBufferCustody", "dvm-display-readiness/DvmDisplayReadiness"]
 
 [[source_mappings]]
 path = "kernel/io-manager/src/io/dvm_display/app_buffer_event.rs"
@@ -1437,6 +1447,10 @@ models = [
 [[source_mappings]]
 path = "kernel/mm/src/memory/phys/frame_cache.rs"
 models = ["physical-frame-lifecycle/PhysicalFrameLifecycle", "process-lifecycle-transaction/ProcessLifecycleTransaction"]
+
+[[source_mappings]]
+path = "kernel/mm/src/memory/phys/cache_custody.rs"
+models = ["physical-frame-lifecycle/PhysicalFrameLifecycle"]
 
 [[source_mappings]]
 path = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs"
@@ -2413,6 +2427,16 @@ models = ["ipc-fast-handoff/IpcFastHandoff", "scheduler-owner-word/SchedulerOwne
 path = "kernel/ps/src/multitask/scheduler/runqueue/ipc_handoff.rs"
 models = ["scheduler-owner-word/SchedulerOwnerWord"]
 
+[[risk_surfaces]]
+path = "kernel/ps/src/multitask/scheduler/runqueue/remote_mailbox.rs"
+severity = "critical"
+flows = ["scheduler-owner-word", "scheduler-dispatch"]
+reason = "A late enqueue must not erase the exact live generation's only runnable record, and a partial drain must retain the pending notification edge."
+
+[[source_mappings]]
+path = "kernel/ps/src/multitask/scheduler/runqueue/remote_mailbox.rs"
+models = ["scheduler-owner-word/SchedulerOwnerWord", "ipc-fast-handoff/IpcFastHandoff"]
+
 [[source_mappings]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/claim.rs"
 models = ["scheduler-local-authority/SchedulerLocalAuthority", "frame-reader-claim/FrameReaderClaim", "mm-activation-close/MmActivationClose"]
@@ -2620,6 +2644,21 @@ models = [
     "dvm-display-readiness/DvmDisplayReadiness",
     "dvm-transport-lifecycle/DvmTransportLifecycle",
 ]
+
+# Shared transport custody impact routing. GPU RPC does not yet implement
+# the transport restart/revoke model's complete lifecycle; its exact-key
+# and publication witnesses live in the ring-proof and herd registries.
+[[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_gpu_rpc.rs"
+models = ["dvm-transport-lifecycle/DvmTransportLifecycle"]
+
+[[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs"
+models = ["dvm-transport-lifecycle/DvmTransportLifecycle"]
+
+[[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_gpu_rpc/wait.rs"
+models = ["dvm-transport-lifecycle/DvmTransportLifecycle", "scheduler-wakeup/SchedulerWakeup"]
 
 [[source_mappings]]
 path = "kernel/io-manager/src/io/dvm_display/installation.rs"
@@ -3168,7 +3207,7 @@ required_runtime_models = [
     "ui-frame-budget/UiFrameBudget",
 ]
 required_artifacts = [
-    "build/rustos-boot.img",
+    "build/rustos-system.img",
     "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.bzImage",
     "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.rootfs.cpio.zst",
 ]
@@ -3181,7 +3220,7 @@ required_runtime_models = [
     "dvm-block-startup/DvmBlockStartup",
 ]
 required_artifacts = [
-    "build/rustos-boot.img",
+    "build/rustos-system.img",
     "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.bzImage",
     "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.rootfs.cpio.zst",
 ]
@@ -3193,7 +3232,7 @@ required_runtime_models = [
     "rootd-bootstrap/RootdBootstrap",
 ]
 required_artifacts = [
-    "build/rustos-boot.img",
+    "build/rustos-system.img",
     "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.bzImage",
     "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.rootfs.cpio.zst",
 ]

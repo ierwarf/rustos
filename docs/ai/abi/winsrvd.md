@@ -1,11 +1,8 @@
-# winsrvd: Windows window/message service (design, not implemented)
+# winsrvd: Windows window/message service
 
-Status 2026-12-07: **design only. No code, no syscall number, no service id
-exists.** Wine 11.22's `user32`/`gdi32`/`imm32`/`win32u` load but cannot create
-a window because `wine_server_call` is stubbed in `ntdll`
-(`vendor/wine/dlls/ntdll/loader.c`, `STATUS_NOT_IMPLEMENTED`). This document
-fixes what `winsrvd` owns, how clients reach it, and the pieces of kernel
-mechanism it needs. State of the Windows GUI today: `winui.md`.
+The service and Wine session mapping are implemented; see [winui.md](winui.md)
+for current integration status. The older design and bring-up notes below are
+historical. Section 9 records the current shared-publication contract.
 
 Numbers that do not exist yet are written as "assigned at implementation"; ABI
 docs may quote only registered numbers (`docs/architecture/evolution-rules.md`
@@ -207,8 +204,12 @@ table covers exactly that set, with the refused ones answering
   use: they close desktops with `CloseDesktop`/`CloseWindowStation`). Known
   consequence: a program that calls `CloseHandle` on a desktop handle gets an
   error. Revisit only if a real program needs it.
-- Ids are never reused within a generation; a stale handle fails with
-  `STATUS_INVALID_WINDOW_HANDLE` rather than aliasing a new window.
+- User-handle slots are assigned each exact generation `1..=0xfffe` at most
+  once. Freeing the last generation retires the slot. Wine's `0` and `0xffff`
+  remain lookup wildcards, not generations that `winsrvd` issues or accepts
+  for free. Exact stale frees cannot invalidate a newer entry. The generic
+  free request additionally matches the allocating process and object kind;
+  it cannot free a service-managed window or hook.
 
 ## 8. Queue wake-up (option A, chosen by the user 2026-12-07)
 
@@ -263,27 +264,21 @@ Properties:
 
 ## 9. Session shared memory
 
-- `winsrvd` creates the session section and registers it under the name
-  `\KernelObjects\__wine_session` so `NtOpenSection` in `win32u` finds it. The
-  existing named-section registry is populated only by NT create and hands out
-  read-write protection, so two kernel changes are required:
-  (a) a way for the service to register a memfd under that name (authorised
-  by connection, like SIGNAL: not yet designed in detail, see the handoff), and (b) `nt_open_section` must
-  honour read-only: a client must not be able to map the section writable,
-  because it holds the user-handle table and seqlock words every process
-  trusts. (b) is a change to
-  `nt_open_section`/`NtMapViewOfSection` so that a section registered
-  read-only maps only `PAGE_READONLY`, independent of the requested access.
+- The sealed `winsrvd` executable uses `SYS_RUSTOS_WINSRV_SESSION_PUBLISH`
+  to register its memfd as `\KernelObjects\__wine_session`. Wine opens the
+  section with `NtOpenSection` and maps it `PAGE_READONLY`; clients are not
+  writers of the shared handle table or object payloads.
 - Layout is `session_shm_t` and `shared_object_t` from `server_protocol.h`.
-  The writer follows Wine's seqlock protocol exactly (odd `seq` while writing,
-  even when stable; object `id` published last), and objects are allocated by
-  the service only. Sizing is fixed at service start: the handle table is
-  `MAX_USER_HANDLES = (0xffef - 0x20 + 1) >> 1 = 32744` entries of 32 bytes
-  (`struct user_entry`: 8 + 4 + 4 + 8 + 8) = 1,047,808 bytes, followed by an
-  object pool of 16 MiB of 4 KiB-aligned-page allocations, backed by a sparse
-  memfd so untouched pages cost nothing. Pool exhaustion makes the creating
-  request fail with `STATUS_NO_MEMORY`. These are starting values; the
-  implementation asserts `sizeof(struct user_entry) == 32` against the header.
+  `session.rs` reserves the first MiB for the 32-byte user-entry table and
+  uses a 4 MiB, 16-byte-aligned object pool. Exhaustion fails allocation.
+- One writer encloses object creation, field writes, and retirement in the
+  same odd/even sequence transition. It updates the object ID inside the
+  transition (zero on retirement); IDs never wrap. An entry invalidates
+  `uniq`, fills fields, then release-publishes the new exact generation.
+- `formal/ring-proofs.d/winsrv_publication.tsv` checks writer order with
+  modeled atomic payloads. The two `winsrv-*` x86 litmus tests independently
+  cover Wine's read order under WB memory. Neither verifies mapping, WC/MMIO,
+  compiler output, cached locators or an object sequence counter wrapping.
 - Clients map blocks lazily at offsets returned in request replies
   (`obj_locator`); the section is therefore sized once and never moved.
 

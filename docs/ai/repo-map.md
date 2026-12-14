@@ -4,8 +4,6 @@
 one-screen entry index isn't enough — typically when an area needs an
 annotated entrypoint or a pre-edit checklist.
 
-Do not preload token policy or the task router before this map; open them only for a missing budget or routing detail.
-
 ## Core entrypoints (annotated)
 
 - Workspace: `Cargo.toml`
@@ -69,6 +67,6 @@ Do not preload token policy or the task router before this map; open them only f
 - `perf.data` — binary profiling output; never inspect as text.
 - Full `docs/logging.md` or `docs/api/kernel.md` — use AI contracts first.
 
-The generated-path rule is in `token-policy.md` (“Shell, logs, and diffs”);
-bounded task-specific exceptions are listed in `commands.md` (“Generated path
+Generated/vendor output is never patched as a shortcut; task-specific
+exceptions for reading it are listed in `commands.md` (“Generated path
 exceptions”).

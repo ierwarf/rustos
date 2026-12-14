@@ -1,7 +1,8 @@
 //! Delegated, boot-lifetime custody for single-record VFS descriptions.
 use super::{
     CommercialMaxProtocolRequest, LinuxSyscallOffloadRequest, ServiceCheckpointRecordWire,
-    VFS_IPC_ABI_VERSION, VFS_IPC_OP_CLOSE, VFS_IPC_OP_OPENAT, VFS_IPC_PATH_CAPACITY,
+    VFS_IPC_ABI_VERSION, VFS_IPC_OP_CLOSE, VFS_IPC_OP_MKNOD, VFS_IPC_OP_OPENAT,
+    VFS_IPC_OP_UNIX_SOCKET_LOOKUP, VFS_IPC_OP_UNIX_SOCKET_ROLLBACK, VFS_IPC_PATH_CAPACITY,
     VfsExecutableSnapshotRequest, VfsIpcRequest,
 };
 use core::mem::{offset_of, size_of};
@@ -22,7 +23,10 @@ fn short_shape(version: u16, op: u16, path: u32, payload: u32) -> Option<usize> 
     }
     let len = match (op, path) {
         (VFS_IPC_OP_CLOSE, 0) => SHORT_HEADER,
-        (VFS_IPC_OP_OPENAT, path) if path != 0 => SHORT_HEADER.checked_add(path as usize)?,
+        (VFS_IPC_OP_OPENAT | VFS_IPC_OP_MKNOD | VFS_IPC_OP_UNIX_SOCKET_LOOKUP
+            | VFS_IPC_OP_UNIX_SOCKET_ROLLBACK, path) if path != 0 => {
+            SHORT_HEADER.checked_add(path as usize)?
+        }
         _ => return None,
     };
     (len <= VFS_SHORT_REQUEST_LIMIT).then_some(len)
@@ -110,6 +114,18 @@ crate::user_wire!(RustosVfsDescriptionArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_socket_path_requires_an_exact_path_and_no_payload() {
+        for op in [VFS_IPC_OP_MKNOD, VFS_IPC_OP_UNIX_SOCKET_LOOKUP, VFS_IPC_OP_UNIX_SOCKET_ROLLBACK] {
+            assert_eq!(short_shape(VFS_IPC_ABI_VERSION, op, 0, 0), None);
+            assert_eq!(short_shape(VFS_IPC_ABI_VERSION, op, 2, 0), Some(SHORT_HEADER + 2));
+            assert_eq!(short_shape(VFS_IPC_ABI_VERSION, op, 2, 1), None);
+            let max = (VFS_SHORT_REQUEST_LIMIT - SHORT_HEADER) as u32;
+            assert_eq!(short_shape(VFS_IPC_ABI_VERSION, op, max, 0), Some(VFS_SHORT_REQUEST_LIMIT));
+            assert_eq!(short_shape(VFS_IPC_ABI_VERSION, op, max + 1, 0), None);
+        }
+    }
 
     #[test]
     fn compact_control_shape_requires_exact_open_path_or_empty_close() {

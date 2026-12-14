@@ -147,8 +147,10 @@ unsafe fn record_on(cpu: usize, task_id: u64, expected: Option<(u8, u64)>) -> bo
     let Some(slot) = live_slot(task_id) else {
         return false;
     };
-    let WaitInstance::Waiting { serial, kind, id } = wait_instance(slot) else {
-        return false;
+    let (serial, kind, id) = match wait_instance(slot) {
+        WaitInstance::Waiting { serial, kind, id }
+        | WaitInstance::WakePending { serial, kind, id } => (serial, kind, id),
+        WaitInstance::Idle => return false,
     };
     if expected.is_some_and(|expected| expected != (kind, id)) {
         return false;
@@ -178,7 +180,11 @@ unsafe fn record_on(cpu: usize, task_id: u64, expected: Option<(u8, u64)>) -> bo
 pub(in crate::multitask) fn record_refused(task_id: u64, expected: Option<(u8, u64)>) -> bool {
     let mut scope = DispatchPreemption::enter();
     scope.mask_irqs();
-    record_in(&scope, task_id, expected)
+    let recorded = record_in(&scope, task_id, expected);
+    if recorded {
+        crate::multitask::irq::request_local_reschedule_on(scope.cpu());
+    }
+    recorded
 }
 
 /// A refused exact reply wake for `task_id`'s wait on `reply`.
@@ -218,7 +224,7 @@ fn retry_after_observing(
     }
     match wait_instance(token.slot) {
         WaitInstance::Idle => return Retry::Done,
-        WaitInstance::WakePending => return Retry::Keep,
+        WaitInstance::WakePending { .. } => return Retry::Keep,
         WaitInstance::Waiting { serial, kind, id } => {
             if (serial, kind, id) != (token.serial, token.kind, token.id) {
                 return Retry::Done;

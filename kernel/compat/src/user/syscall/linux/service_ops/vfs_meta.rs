@@ -21,12 +21,36 @@ pub fn syscall_linux_vfs_lseek(fd: u64, offset: i64, whence: u64) -> u64 {
                 };
                 return memfd.seek(offset, whence).map_err(|_| LINUX_EINVAL);
             }
-            KernelHandle::Pipe(_) | KernelHandle::EventFd(_) | KernelHandle::TimerFd(_)
+            KernelHandle::Pipe(_) | KernelHandle::EventFd(_) | KernelHandle::TimerFd(_) | KernelHandle::SyncFile(_)
             | KernelHandle::UnixSocket(_) | KernelHandle::InetSocket(_) => return Err(LINUX_ESPIPE),
             KernelHandle::KernelVfs(kv) => {
                 let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
                     .ok_or(LINUX_EBADF)?;
                 return desc.lseek(offset, whence);
+            }
+            KernelHandle::DeviceBuffer(buffer) => {
+                let target = match whence {
+                    linux_abi::SEEK_SET => offset,
+                    linux_abi::SEEK_END => (buffer.len() as i64).checked_add(offset).ok_or(LINUX_EINVAL)?,
+                    _ => return Err(LINUX_EINVAL),
+                };
+                if target < 0 {
+                    return Err(LINUX_EINVAL);
+                }
+                return Ok(target as u64);
+            }
+            KernelHandle::VirtgpuPrime(prime) => {
+                let target = match whence {
+                    linux_abi::SEEK_SET => offset,
+                    linux_abi::SEEK_END => (prime.size_bytes() as i64)
+                        .checked_add(offset)
+                        .ok_or(LINUX_EINVAL)?,
+                    _ => return Err(LINUX_EINVAL),
+                };
+                if target < 0 {
+                    return Err(LINUX_EINVAL);
+                }
+                return Ok(target as u64);
             }
             KernelHandle::RemoteVfs(remote) => remote,
             _ => return Err(LINUX_EBADF),
@@ -168,6 +192,9 @@ pub fn syscall_linux_vfs_fstat(fd: u64, stat_ptr: u64) -> u64 {
     }
     if let Some(multitask::KernelHandle::DeviceBuffer(buffer)) = current_kernel_handle(fd) {
         return write_device_buffer_stat(stat_ptr, &buffer);
+    }
+    if let Some(multitask::KernelHandle::VirtgpuPrime(prime)) = current_kernel_handle(fd) {
+        return write_virtgpu_prime_stat(stat_ptr, &prime);
     }
     if let Some(multitask::KernelHandle::KernelVfs(kv)) = current_kernel_handle(fd) {
         return linux_unit_result((|| {
@@ -452,6 +479,10 @@ pub fn syscall_linux_vfs_statx_str(
                     let stat = device_buffer_linux_stat(&buffer);
                     write_user_bytes_as(statx_ptr, &encode_linux_statx_from_stat(&stat))
                 }
+                Some(multitask::KernelHandle::VirtgpuPrime(prime)) => {
+                    let stat = virtgpu_prime_linux_stat(&prime);
+                    write_user_bytes_as(statx_ptr, &encode_linux_statx_from_stat(&stat))
+                }
                 Some(multitask::KernelHandle::KernelVfs(kv)) => {
                     let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
                         .ok_or(LINUX_EBADF)?;
@@ -550,6 +581,7 @@ pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, fl
             Some(
                 multitask::KernelHandle::Console(_)
                     | multitask::KernelHandle::DeviceBuffer(_)
+                    | multitask::KernelHandle::VirtgpuPrime(_)
                     | multitask::KernelHandle::KernelVfs(_)
                     | multitask::KernelHandle::RemoteVfs(_)
                     | multitask::KernelHandle::VfsDirectory(_)
@@ -886,8 +918,31 @@ fn bootstrap_linux_stat(inode: u64, len: u64) -> linux_abi::LinuxStat {
     }
 }
 
+fn virtgpu_prime_linux_stat(
+    prime: &kernel_ps::api::handles::VirtgpuPrimeCapability,
+) -> linux_abi::LinuxStat {
+    linux_abi::LinuxStat {
+        st_dev: prime.provider_generation(),
+        st_ino: prime.export_id(),
+        st_nlink: 1,
+        st_mode: 0o020000 | 0o600,
+        st_rdev: rustos_user_abi::syscall::VIRTGPU_PRIME_STAT_RDEV,
+        st_size: prime.size_bytes() as i64,
+        st_blksize: 4096,
+        ..linux_abi::LinuxStat::default()
+    }
+}
+
 fn write_device_buffer_stat(user_ptr: u64, buffer: &kernel_ps::api::handles::BufferCapability) -> u64 {
     let stat = device_buffer_linux_stat(buffer);
+    write_stat_bytes_checked(user_ptr, &encode_linux_stat_bytes(&stat))
+}
+
+fn write_virtgpu_prime_stat(
+    user_ptr: u64,
+    prime: &kernel_ps::api::handles::VirtgpuPrimeCapability,
+) -> u64 {
+    let stat = virtgpu_prime_linux_stat(prime);
     write_stat_bytes_checked(user_ptr, &encode_linux_stat_bytes(&stat))
 }
 
@@ -1386,8 +1441,10 @@ fn kernel_handle_kind_code(handle: &multitask::KernelHandle) -> u64 {
         multitask::KernelHandle::VfsDirectory(_) => rustos_user_abi::handle_kind::HANDLE_KIND_VFS_DIRECTORY,
         multitask::KernelHandle::DisplaySurface(_) => rustos_user_abi::handle_kind::HANDLE_KIND_DISPLAY_SURFACE,
         multitask::KernelHandle::DeviceBuffer(_) => rustos_user_abi::handle_kind::HANDLE_KIND_DEVICE_BUFFER,
+        multitask::KernelHandle::VirtgpuPrime(_) => rustos_user_abi::handle_kind::HANDLE_KIND_VIRTGPU_PRIME,
         multitask::KernelHandle::Pipe(_) => rustos_user_abi::handle_kind::HANDLE_KIND_PIPE,
         multitask::KernelHandle::EventFd(_) => rustos_user_abi::handle_kind::HANDLE_KIND_EVENTFD,
+        multitask::KernelHandle::SyncFile(_) => rustos_user_abi::handle_kind::HANDLE_KIND_SYNC_FILE,
         multitask::KernelHandle::TimerFd(_) => rustos_user_abi::handle_kind::HANDLE_KIND_TIMERFD,
         multitask::KernelHandle::Job(_) => rustos_user_abi::handle_kind::HANDLE_KIND_JOB,
     }
@@ -1455,26 +1512,11 @@ fn report_console_graph_wait_refusal(reason: u64, handle_kind: u64) {
 }
 
 fn ioctl_is_direct_display_present(request_number: u64) -> bool {
-    matches!(
-        request_number,
-        rustos_user_abi::device::DISPLAY_IOCTL_PRESENT
-            | rustos_user_abi::device::DISPLAY_IOCTL_PRESENT_RECT
-            | rustos_user_abi::device::DISPLAY_IOCTL_GPU_SUBMIT
-            | rustos_user_abi::device::DISPLAY_IOCTL_GPU_QUERY_COMPLETION
-    )
+    rustos_user_abi::device::display_ioctl_is_present_path(request_number)
 }
 
 fn ioctl_is_display_policy_request(request_number: u64) -> bool {
-    matches!(
-        request_number,
-        rustos_user_abi::device::DISPLAY_IOCTL_GET_INFO
-            | rustos_user_abi::device::DISPLAY_IOCTL_CREATE_SURFACE
-            | rustos_user_abi::device::DISPLAY_IOCTL_PRESENT
-            | rustos_user_abi::device::DISPLAY_IOCTL_PRESENT_RECT
-            | rustos_user_abi::device::DISPLAY_IOCTL_GPU_GET_INFO
-            | rustos_user_abi::device::DISPLAY_IOCTL_GPU_SUBMIT
-            | rustos_user_abi::device::DISPLAY_IOCTL_GPU_QUERY_COMPLETION
-    )
+    rustos_user_abi::device::display_ioctl_is_known(request_number)
 }
 
 /// Linux `UIO_MAXIOV`. The payload copy below is bounded by the offload

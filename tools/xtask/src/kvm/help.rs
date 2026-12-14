@@ -47,7 +47,7 @@ options:
                        fails fast on `localfd: FAIL`, requires `localfd: PASS`
                        (implies --gui-dvm-surfaces)
   --chrome-probe-persist first|second require that persistence phase (also requires
-                        --chrome-compat-probe and --data-disk)
+                        --chrome-compat-probe and --os-disk)
   --chrome-compat-probe arm the `chromeprobe` session program: Chromium-class Linux
                        surface (tmpfs /tmp,/dev/shm,/run semantics, /data persistence,
                        POSIX/OFD/flock locks, AF_UNIX seqpacket/SCM_RIGHTS/abstract
@@ -55,7 +55,7 @@ options:
                        fd identity, sendfile); per-case `chromeprobe: <case> ok|FAIL`,
                        fails fast on `chromeprobe: FAIL`, requires `chromeprobe: PASS`
                        (implies --gui-dvm-surfaces and --writable-storage; with
-                       --data-disk and explicit first/second phases prove persistence)
+                       --os-disk and explicit first/second phases prove persistence)
   --fault-probe        arm the `faultprobe` session program: process-group fault
                        semantics (a fault in any thread kills the group once with
                        SIGSEGV and every sibling is gone, a leader-retired group
@@ -85,8 +85,15 @@ options:
   --app-dmabuf-probe   boot with the app DMA-BUF aperture and arm `apps/wayclick` to
                        allocate an app DMA-BUF through devmgrd and the DVM exporter,
                        present it through zwp_linux_dmabuf_v1, prove a forged fd is
-                       refused, and require export/import/release/revoke/scrub
-                       markers in order (implies --gui-dvm-surfaces)
+                       refused, and require export/import/release/revoke/scrub.
+                       Also verify a two-export cross-VM copy: CPU control for
+                       virtual DVM or fenced physical AMD GPU for VFIO
+                       (implies --gui-dvm-surfaces).
+  --app-dmabuf-virtio-gpu
+                       implies --app-dmabuf-probe; instead of the CPU control,
+                       stage through virgl textures on virtio-gpu, require the
+                       GPU fence and readback, and check foreign PRIME support.
+                       Never uses PCI passthrough or qualifies Chrome GPU use.
   --release-stage-probe
                        put a signed release bundle on the volume and require
                        initd -> loaderd -> rootd to verify and stage it; build
@@ -144,6 +151,48 @@ options:
                        real committed Chrome pixels and no browser exit through
                        the hold (30 s by default). No host screendump: virgl
                        scanouts leave QEMU no surface
+  --gpu-render-selftest
+                       run the DVM's raw virtio-gpu 3D self-test (virgl clear,
+                       exact fence, host readback) over the render-node ioctl
+                       surface a Mesa virgl winsys uses; virtual DVM only
+  --dvm-gpu-rpc
+                       attach the fifth fixed ivshmem channel (RSDVMGR1, 64 MiB)
+                       between RustOS and the DVM virgl render worker and
+                       require the worker to bind it and advertise virgl
+                       capsets, and a RustOS session program to render a fenced
+                       virgl clear through /dev/dri/renderD128 and read the
+                       host pixels back; offline virtual DVM only, no recovery
+  --mesa-virgl-probe
+                       with --dvm-gpu-rpc, also load the private LLVM-free virgl
+                       Mesa bundle (apps/mesavirgl, built by
+                       tools/agent/build-mesa-virgl.py) in the probe and render
+                       a shader-drawn triangle through EGL/GLES2 on the render
+                       node; GL_RENDERER must name virgl
+  --gpu-pool-probe
+                       A0v GPU pool-window lifecycle test (contract: chrome-gpu-a0v-pool-window in docs/ai):
+                       a host tmpfs file is mapped by RustOS as a virtio-pmem
+                       window and by the DVM as its NUMA node 1 memory zone
+                       (kernel arguments rustos_gpu_pool_window/_bytes), and
+                       `apps/gpupoolprobe` drives GEM_CREATE/GEM_MMAP/GEM_CLOSE
+                       through phases P1..P7 (bidirectional content and
+                       ping-pong, allocation steering, close while mapped,
+                       exit with a live mapping, fork non-inheritance, forced
+                       revoke on a worker restart, forged extent reports). Needs
+                       the pool-simulator DVM image (build the DVM with
+                       RUSTOS_DVM_GPU_POOL_SIM=1); the run requires the DVM's
+                       header to attest that image and the exact window. Implies
+                       --dvm-gpu-rpc without the virgl probes; not combinable
+                       with the other GPU probes, --launch-desktop, physical
+                       hardware or --recovery-probe. Virtual lane: proves
+                       neither GPU coherence nor IOMMU isolation
+  --gpu-pool-mib <n>   pool size for --gpu-pool-probe: an even number in
+                       16..=1024 (default 256)
+  --chrome-gpu-launch-probe
+                       test Chrome without --disable-gpu on an offline, private
+                       volume. Implies --dvm-gpu-rpc; require fenced WebGL2 draw
+                       and exact virgl readback, an external GPU draw, and
+                       the WebGL canvas on DVM scanout. Never edits Chrome's
+                       installed entry.
   --smp-iteration      require framed, checksummed per-CPU scheduler lifecycle
                        evidence; restricted to a bounded 30-second KVM smoke
   --smp-ring3-qualification
@@ -162,22 +211,32 @@ options:
                        standalone legacy surface or native-GPU path is accepted
   --dvm-network-shmem  attach the bounded RustOS↔DVM Ethernet ring; RustOS keeps
                        no native virtio-net device in this topology
-  --dvm-block-shmem    attach a private read-only virtio-blk disk (512-byte
-                       blocks, queued, readonly=on) to Linux DVM as its only
-                       storage controller, and the fixed RustOS↔DVM block ring;
-                       the DVM machine carries no implicit AHCI controller and
-                       RustOS receives no native storage controller
+  --dvm-block-shmem    attach the OS disk (a private per-run GPT image, readonly=on,
+                       512-byte blocks, queued) to Linux DVM as its only storage
+                       controller, and the fixed RustOS↔DVM block ring; the DVM
+                       machine carries no implicit AHCI controller and RustOS
+                       receives no native storage controller. The RustOS VM boots
+                       a separate read-only ESP disk (only EFI/BOOT/BOOTX64.EFI)
+                       and system disk; the OS disk's hidden system partition is
+                       mounted as / and there is no C: partition (RAM drive)
   --storage-dvm-only   run the independent storage-DVM acceptance gate: enable
                        --dvm-block-shmem and require boot, both block peers,
                        first completion, and a read-only media barrier without
                        depending on UI, input, network, or GPU readiness markers
-  --writable-storage   attach a GPT image (partition 1 boot RO + partition 2
-                       writable FAT32) as the same virtio-blk device with a
-                       writable backing instead of the read-only disk
-  --data-disk <path>   keep the writable /data partition in this image across
-                       boots (implies --writable-storage; a missing file is
-                       created, an existing image's data partition is carried
-                       over, anything else is refused)
+  --writable-storage   give the OS disk a writable FAT32 C: partition (/data), as
+                       the same virtio-blk device with a writable backing; the
+                       disk is recreated every run unless --os-disk is used
+  --os-disk <path>     keep the OS disk in this image across boots (implies
+                       --writable-storage): its hidden system partition is
+                       rewritten from the fresh build, C: and the disk's
+                       partition identities are kept. A missing file is created;
+                       an older single-disk image or any other file is refused
+  --disk <path>        attach one more whole disk after the OS disk, repeatable up
+                       to seven times (implies --writable-storage). Each
+                       partition on it gets a drive letter that stays with the
+                       partition (GPT partition GUID) across boots. A missing
+                       file is created as a sparse 1 GiB GPT disk with one
+                       FAT32 partition
   --storage-dvm-expect-flush-fault
                        with --storage-dvm-only and exactly block.flush=fail,
                        require a pre-publication DeviceFault and reject any
@@ -210,6 +269,10 @@ options:
   -h, --help           show this help
 
 Option values cannot start with --; prefix such paths with ./.
+KVM_DVM_MEMORY_MIB sets Linux DVM RAM in both kvm-smoke and kvm-run.
+Defaults: 1024 MiB for the base DVM, 2048 MiB with app GPU RPC. Bounds are
+1024..=3072 MiB with display (fixed pixel aperture) or 1024..=32768 without.
+The GPU-pool simulator keeps 1024 MiB node-0 RAM; --gpu-pool-mib sizes its pool.
 
 The default proof requires RustOS to reach init handoff and the L0-style host
 broker to complete an authenticated Linux-DVM health/inventory/input-stream

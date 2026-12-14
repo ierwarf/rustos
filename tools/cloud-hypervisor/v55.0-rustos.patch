@@ -2430,7 +2430,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/gpu.rs cloud-hypervisor-v55.0/virtio-devices/src/gpu.rs
 --- cloud-hypervisor-55.0/virtio-devices/src/gpu.rs	1970-01-01 09:00:00.000000000 +0900
 +++ cloud-hypervisor-v55.0/virtio-devices/src/gpu.rs	2026-12-04 03:54:04.954974665 +0900
-@@ -0,0 +1,2317 @@
+@@ -0,0 +1,2399 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -2704,6 +2704,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        name: *const c_char,
 +    ) -> c_int;
 +    fn virgl_renderer_context_destroy(handle: u32);
++    fn virgl_renderer_force_ctx_0();
 +    fn virgl_renderer_ctx_attach_resource(ctx_id: c_int, res_handle: c_int);
 +    fn virgl_renderer_ctx_detach_resource(ctx_id: c_int, res_handle: c_int);
 +    fn virgl_renderer_submit_cmd(buffer: *mut c_void, ctx_id: c_int, ndw: c_int) -> c_int;
@@ -3057,6 +3058,46 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +enum Error {
 +    #[error("Failed adding used index")]
 +    QueueAddUsed(#[source] virtio_queue::Error),
++    #[error("virgl cannot retire context {context} fence {fence}: {status}")]
++    FenceCreation { context: u32, fence: u64, status: c_int },
++    #[error("Missing virtio-gpu response header")]
++    InvalidResponseHeader,
++}
++
++struct VirglCapset {
++    id: u32,
++    max_version: u32,
++    max_size: u32,
++    payloads: Vec<Vec<u8>>,
++}
++
++impl VirglCapset {
++    fn capture(
++        id: u32,
++        max_version: u32,
++        max_size: u32,
++        mut fill: impl FnMut(u32, &mut [u64]),
++    ) -> Option<Self> {
++        // Bound initialization, including every supported version; the
++        // guest cannot pick an unbounded version or cause another GL probe.
++        if max_size == 0 || max_size > 64 * 1024 || max_version > 16 {
++            return None;
++        }
++        let size = max_size as usize;
++        let mut payloads = Vec::new();
++        for version in 0..=max_version {
++            let mut aligned = vec![0u64; size.div_ceil(8)];
++            fill(version, &mut aligned);
++            // SAFETY: an aligned initialized allocation covers size bytes.
++            let bytes = unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), size) };
++            payloads.push(bytes.to_vec());
++        }
++        Some(Self { id, max_version, max_size, payloads })
++    }
++
++    fn version(&self, version: u32) -> Option<&[u8]> {
++        self.payloads.get(version as usize).map(Vec::as_slice)
++    }
 +}
 +
 +struct FenceShared {
@@ -3237,6 +3278,13 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +    hdr.as_slice().to_vec()
 +}
 +
++fn echo_response_fence(req: &VirtioGpuCtrlHdr, mut reply: Vec<u8>) -> result::Result<Vec<u8>, Error> {
++    let hdr = header_from_bytes(&reply).ok_or(Error::InvalidResponseHeader)?;
++    let fenced = nodata_reply(req, u32::from_le(hdr.type_));
++    reply[..fenced.len()].copy_from_slice(&fenced);
++    Ok(reply)
++}
++
 +fn map_2d_format(format: u32) -> Option<u32> {
 +    match format {
 +        VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM => Some(VIRGL_FORMAT_B8G8R8A8_UNORM),
@@ -3312,6 +3360,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +    xres: u32,
 +    yres: u32,
 +    virgl_callbacks: Option<Box<VirglRendererCallbacks>>,
++    capsets: Vec<VirglCapset>,
 +    fence_shared: Box<FenceShared>,
 +    display_listener: Option<UnixListener>,
 +    display_client: Option<UnixStream>,
@@ -3372,6 +3421,20 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            )));
 +        }
 +        self.virgl_initialized = true;
++        // Virgl's capability probe binds temporary framebuffers. Do it only
++        // on its initialization context, before any guest owns GL state.
++        for id in [VIRTIO_GPU_CAPSET_VIRGL, VIRTIO_GPU_CAPSET_VIRGL2] {
++            let (mut version, mut size) = (0, 0);
++            unsafe { virgl_renderer_get_cap_set(id, &mut version, &mut size) };
++            let caps = VirglCapset::capture(id, version, size, |version, buffer| {
++                // SAFETY: capture supplies max_size bytes at u64 alignment.
++                unsafe { virgl_renderer_fill_caps(id, version, buffer.as_mut_ptr().cast()) };
++            }).ok_or_else(|| EpollHelperError::HandleEvent(anyhow!(
++                "invalid virgl capset {id}: max_version={version} max_size={size}"
++            )))?;
++            self.capsets.push(caps);
++        }
++        unsafe { virgl_renderer_force_ctx_0() };
 +        Ok(())
 +    }
 +
@@ -3637,42 +3700,27 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                let Some(req) = read_struct::<VirtioGpuGetCapsetInfo>(req_bytes) else {
 +                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
 +                };
-+                let idx = u32::from_le(req.capset_index);
-+                let capset_id = match idx {
-+                    0 => VIRTIO_GPU_CAPSET_VIRGL,
-+                    1 => VIRTIO_GPU_CAPSET_VIRGL2,
-+                    _ => return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER),
++                let Some(caps) = self.capsets.get(u32::from_le(req.capset_index) as usize) else {
++                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
 +                };
-+                let mut max_ver = 0_u32;
-+                let mut max_size = 0_u32;
-+                // SAFETY: out pointers are valid stack locals.
-+                unsafe { virgl_renderer_get_cap_set(capset_id, &mut max_ver, &mut max_size) };
 +                let mut resp = VirtioGpuRespCapsetInfo::default();
 +                resp.hdr.type_ = VIRTIO_GPU_RESP_OK_CAPSET_INFO.to_le();
-+                resp.capset_id = capset_id.to_le();
-+                resp.capset_max_version = max_ver.to_le();
-+                resp.capset_max_size = max_size.to_le();
++                resp.capset_id = caps.id.to_le();
++                resp.capset_max_version = caps.max_version.to_le();
++                resp.capset_max_size = caps.max_size.to_le();
 +                resp.as_slice().to_vec()
 +            }
 +            VIRTIO_GPU_CMD_GET_CAPSET => {
 +                let Some(req) = read_struct::<VirtioGpuGetCapset>(req_bytes) else {
 +                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
 +                };
-+                let capset_id = u32::from_le(req.capset_id);
-+                let capset_version = u32::from_le(req.capset_version);
-+                let mut max_ver = 0_u32;
-+                let mut max_size = 0_u32;
-+                unsafe { virgl_renderer_get_cap_set(capset_id, &mut max_ver, &mut max_size) };
-+                if max_size == 0 {
++                let Some(bytes) = self.capsets.iter()
++                    .find(|caps| caps.id == u32::from_le(req.capset_id))
++                    .and_then(|caps| caps.version(u32::from_le(req.capset_version))) else {
 +                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
-+                }
-+                let mut resp_hdr = VirtioGpuCtrlHdr::default();
-+                resp_hdr.type_ = VIRTIO_GPU_RESP_OK_CAPSET.to_le();
-+                let mut out = vec![0_u8; mem::size_of::<VirtioGpuCtrlHdr>() + max_size as usize];
-+                out[..mem::size_of::<VirtioGpuCtrlHdr>()].copy_from_slice(resp_hdr.as_slice());
-+                let caps_ptr = out[mem::size_of::<VirtioGpuCtrlHdr>()..].as_mut_ptr().cast();
-+                // SAFETY: caps_ptr has `max_size` writable bytes.
-+                unsafe { virgl_renderer_fill_caps(capset_id, capset_version, caps_ptr) };
++                };
++                let mut out = nodata_reply(&hdr, VIRTIO_GPU_RESP_OK_CAPSET);
++                out.extend_from_slice(bytes);
 +                out
 +            }
 +            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D => {
@@ -4004,6 +4052,10 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                        virgl_renderer_context_create(ctx_id, nlen as u32, name_ptr)
 +                    }
 +                };
++                // vrend_create_context calls make_current on the new context's
++                // GL context without updating vrend_state.current_ctx, so the
++                // previous context would skip make_current on its next submit.
++                unsafe { virgl_renderer_force_ctx_0() };
 +                if rc != 0 {
 +                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID);
 +                }
@@ -4093,15 +4145,14 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        while let Some(mut desc_chain) = self.control_queue.pop_descriptor_chain(self.mem.memory())
 +        {
 +            let head_index = desc_chain.head_index();
-+            let (req_bytes, write_segs, req_hdr, resp_bytes) = {
++            let (write_segs, req_hdr, resp_bytes) = {
 +                let access = self.access_platform.as_deref();
 +                let (req_bytes, write_segs) = read_and_split_chain(&mut desc_chain, access);
 +                let req_hdr = header_from_bytes(&req_bytes);
 +                let mem = desc_chain.memory().clone();
 +                let resp_bytes = self.process_command(&req_bytes, &mem);
-+                (req_bytes, write_segs, req_hdr, resp_bytes)
++                (write_segs, req_hdr, resp_bytes)
 +            };
-+            let _ = &req_bytes;
 +            let fenced = req_hdr.as_ref().is_some_and(|h| {
 +                (u32::from_le(h.flags) & VIRTIO_GPU_FLAG_FENCE) != 0
 +            });
@@ -4110,25 +4161,12 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                let flags = u32::from_le(h.flags);
 +                let ctx_id = u32::from_le(h.ctx_id);
 +                let fence_id = u64::from_le(h.fence_id);
-+                if flags & VIRTIO_GPU_FLAG_INFO_RING_IDX != 0 {
++                let (wait, status) = if flags & VIRTIO_GPU_FLAG_INFO_RING_IDX != 0 {
 +                    let ring_idx = u32::from(h.ring_idx);
 +                    let rc = unsafe {
 +                        virgl_renderer_context_create_fence(ctx_id, 0, ring_idx, fence_id)
 +                    };
-+                    if rc == 0 {
-+                        self.pending_replies.push_back(PendingReply {
-+                            wait: FenceWait::Context {
-+                                ctx_id,
-+                                ring_idx,
-+                                fence_id,
-+                            },
-+                            mem: desc_chain.memory().clone(),
-+                            head_index,
-+                            write_segs,
-+                            response: resp_bytes,
-+                        });
-+                        continue;
-+                    }
++                    (FenceWait::Context { ctx_id, ring_idx, fence_id }, rc)
 +                } else {
 +                    self.next_fence_seq = if self.next_fence_seq >= i32::MAX as u32 || self.next_fence_seq == 0 {
 +                        1
@@ -4137,17 +4175,22 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                    };
 +                    let seq = self.next_fence_seq;
 +                    let rc = unsafe { virgl_renderer_create_fence(seq as c_int, ctx_id) };
-+                    if rc == 0 {
-+                        self.pending_replies.push_back(PendingReply {
-+                            wait: FenceWait::Global(seq),
-+                            mem: desc_chain.memory().clone(),
-+                            head_index,
-+                            write_segs,
-+                            response: resp_bytes,
-+                        });
-+                        continue;
-+                    }
++                    (FenceWait::Global(seq), rc)
++                };
++                if status != 0 {
++                    // Submission may already have touched host resources.
++                    // Neither a used descriptor nor a successful fence is
++                    // valid until that work has actually retired.
++                    return Err(Error::FenceCreation { context: ctx_id, fence: fence_id, status });
 +                }
++                self.pending_replies.push_back(PendingReply {
++                    wait,
++                    mem: desc_chain.memory().clone(),
++                    head_index,
++                    write_segs,
++                    response: echo_response_fence(&h, resp_bytes)?,
++                });
++                continue;
 +            }
 +            let written = write_segs_bytes(desc_chain.memory(), &write_segs, &resp_bytes);
 +            self.control_queue
@@ -4652,6 +4695,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            xres: self.xres,
 +            yres: self.yres,
 +            virgl_callbacks: None,
++            capsets: Vec::new(),
 +            fence_shared: Box::new(FenceShared {
 +                rendernode,
 +                fence_evt,
@@ -4736,6 +4780,44 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        gpu.read_config(0, &mut cfg);
 +        assert_eq!(u32::from_le_bytes(cfg[8..12].try_into().unwrap()), 1);
 +        assert_eq!(u32::from_le_bytes(cfg[12..16].try_into().unwrap()), 2);
++    }
++
++    #[test]
++    fn capsets_capture_every_supported_version_once() {
++        let mut calls = Vec::new();
++        let caps = VirglCapset::capture(2, 1, 13, |version, aligned| {
++            calls.push(version);
++            aligned[0] = (u64::from(version) + 11).to_le();
++        }).unwrap();
++        assert_eq!(calls, [0, 1]);
++        assert_eq!(caps.version(0).unwrap()[0], 11);
++        assert_eq!(caps.version(1).unwrap()[0], 12);
++        assert_eq!(caps.version(1).unwrap().len(), 13);
++        assert!(caps.version(2).is_none());
++        assert!(caps.version(u32::MAX).is_none());
++        assert!(VirglCapset::capture(2, 0, 0, |_, _| panic!("empty capset")).is_none());
++        assert!(VirglCapset::capture(2, u32::MAX, 32, |_, _| panic!("unbounded version")).is_none());
++    }
++
++    #[test]
++    fn fenced_payload_reply_keeps_error_type_payload_and_exact_fence() {
++        let request = VirtioGpuCtrlHdr {
++            flags: (VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX | 0x8000).to_le(),
++            fence_id: 17u64.to_le(), ctx_id: 9u32.to_le(), ring_idx: 3,
++            ..Default::default()
++        };
++        for reply_type in [VIRTIO_GPU_RESP_OK_CAPSET, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER] {
++            let mut reply = nodata_reply(&VirtioGpuCtrlHdr::default(), reply_type);
++            reply.extend_from_slice(&[5, 9]);
++            let reply = echo_response_fence(&request, reply).unwrap();
++            let hdr = header_from_bytes(&reply).unwrap();
++            assert_eq!(u32::from_le(hdr.type_), reply_type);
++            assert_eq!(u32::from_le(hdr.flags), VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX);
++            assert_eq!(u64::from_le(hdr.fence_id), 17);
++            assert_eq!(u32::from_le(hdr.ctx_id), 9);
++            assert_eq!(hdr.ring_idx, 3);
++            assert_eq!(&reply[mem::size_of::<VirtioGpuCtrlHdr>()..], &[5, 9]);
++        }
 +    }
 +
 +    #[test]

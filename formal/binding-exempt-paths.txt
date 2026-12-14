@@ -28,7 +28,6 @@
 !AGENTS.md
 !docs/ai-map.md
 !docs/ai/README.md
-!docs/ai/token-policy.md
 !docs/ai/system-flows.md
 !docs/ai/formal-scope-policy.md
 !docs/ai/formal-contracts.generated.md

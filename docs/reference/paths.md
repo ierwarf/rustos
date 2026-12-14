@@ -22,7 +22,8 @@
 | `vendor/` | Vendored upstream inputs and source dependencies, including locally patched Rust crates. |
 | `build/artifacts/` | Build artifacts copied by stage. |
 | `build/image/` | Staged boot volume root. |
-| `build/rustos-boot.img` | Immutable source disk for a KVM RustOS guest. |
+| `build/rustos-system.img` | Immutable system disk (kernel, services, apps) the RustOS guest boots from and the source of the OS disk's system partition. |
+| `build/rustos-esp.img` | Immutable ESP disk holding only `EFI/BOOT/BOOTX64.EFI`. |
 | `build/kvm/` | Private KVM disk plus RustOS and Linux DVM logs. |
 | `build/image/EFI/BOOT/BOOTX64.EFI` | GRUB-generated default UEFI entry. |
 | `build/image/nucleus.elf.sig` | Detached GPG signature for `nucleus.elf`. |
@@ -57,7 +58,8 @@
 | `vendor/` | 로컬 패치된 Rust crate를 포함한 upstream input 및 vendored source dependency |
 | `build/artifacts/` | stage가 복사하는 build artifact |
 | `build/image/` | staged boot volume root |
-| `build/rustos-boot.img` | KVM RustOS guest 실행의 immutable source disk |
+| `build/rustos-system.img` | KVM RustOS guest가 부팅하는 immutable system disk (OS disk system partition의 원본) |
+| `build/rustos-esp.img` | `EFI/BOOT/BOOTX64.EFI`만 담은 immutable ESP disk |
 | `build/kvm/` | private KVM disk, RustOS/Linux DVM log |
 | `build/image/EFI/BOOT/BOOTX64.EFI` | GRUB이 생성한 기본 UEFI entry |
 | `build/image/nucleus.elf.sig` | `nucleus.elf` detached GPG signature |

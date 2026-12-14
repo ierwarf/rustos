@@ -8,7 +8,7 @@ rule	resident_audit_cell	unsafe { (*self.arch.get()).take() }	self.arch.with_mut
 rule	resident_audit_cell	unsafe { *cell.arch.get() = Some(arch) };	cell.arch.with_mut(|p| unsafe { *p = Some(arch) });
 rule	resident_audit_cell	pub(crate) fn commit_outgoing(	#[cfg(any())] pub(crate) fn commit_outgoing(
 rule	resident_audit_cell	pub(crate) fn commit_outgoing_lane(	#[cfg(any())] pub(crate) fn commit_outgoing_lane(
-rule	resident_audit_cell	fn parkable(	#[cfg(any())] fn parkable(
+rule	resident_audit_cell	pub(crate) fn parking_generation(	#[cfg(any())] pub(crate) fn parking_generation(
 rule	resident_audit_cell	fn kernel_frame_rsp(	#[cfg(any())] fn kernel_frame_rsp(
 proof	resident-audit-completed-park	loom	resident_audit_owner	resident_completed_park_take_races_eviction	actual resident Cell with tracked architecture and retained take custody versus the owner hook
 
@@ -30,7 +30,7 @@ rule	resident_shuttle_cell	use core::{cell::UnsafeCell, sync::atomic::{AtomicU64
 rule	resident_shuttle_cell	pub(in crate::multitask)	pub(crate)
 rule	resident_shuttle_cell	pub(crate) fn commit_outgoing(	#[cfg(any())] pub(crate) fn commit_outgoing(
 rule	resident_shuttle_cell	pub(crate) fn commit_outgoing_lane(	#[cfg(any())] pub(crate) fn commit_outgoing_lane(
-rule	resident_shuttle_cell	fn parkable(	#[cfg(any())] fn parkable(
+rule	resident_shuttle_cell	pub(crate) fn parking_generation(	#[cfg(any())] pub(crate) fn parking_generation(
 rule	resident_shuttle_cell	fn kernel_frame_rsp(	#[cfg(any())] fn kernel_frame_rsp(
 source	resident_shuttle_owner	lane_resident_shuttle	0	shuttle	kernel/ps/src/multitask/scheduler/runqueue/ownership.rs	owner CAS and resident row settlement
 rule	resident_shuttle_owner	const fn row(	const  fn row(

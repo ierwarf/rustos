@@ -79,13 +79,18 @@ fn high_frequency_ipc_timeout_milestones_stay_off_debugcon() {
 #[test]
 fn bulky_success_diagnostics_do_not_reach_default_debugcon() {
     for name in ["ipc-fast-reply-wake-deferred", "ipc-terminal-wake-not-waiting",
-        "pager-anon-census-supply", "pager-fault-around-pages", "library-bind-mismatch"]
+        "pager-anon-census-supply", "pager-fault-around-pages", "library-bind-mismatch",
+        "pager-anon-fault-progress", "pager-anon-folio-installed", "phys-contig-scan",
+        "phys-scan-word-work", "phys-frame-scan-total", "phys-frame-scan-work",
+        "phys-cache-scan-total", "phys-cache-scan-work", "phys-run-scan-total", "phys-run-scan-work"]
     {
         let class = milestone_output_class(name);
         assert!(!class.admits_debugcon(true, false), "{name}");
         assert!(class.admits_debugcon(true, true), "{name}");
     }
-    assert!(milestone_output_class("pager-user-anon-fault-refused").admits_debugcon(false, false));
+    for name in ["pager-user-anon-fault-refused", "linux-fork-stage", "linux-user-fault"] {
+        assert!(milestone_output_class(name).admits_debugcon(false, false), "{name}");
+    }
 }
 
 #[test]

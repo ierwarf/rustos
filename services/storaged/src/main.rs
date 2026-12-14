@@ -6,6 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod block;
+mod proven_block;
+mod quarantine;
 mod read_engine;
 mod read_pump_wake;
 mod readiness_book;
@@ -50,14 +52,19 @@ const RECEIVE_THREADS: usize = 4;
 // Endpoint registration proves the service identity only. The generation is
 // published after its own read-only media-barrier completion, and every request
 // rebinds that liveness proof to current DVM geometry before touching storage.
-static DVM_E2E_READY_GENERATION: AtomicU64 = AtomicU64::new(0);
-// Read by every request, written only on a readiness transition: a reader lock
-// keeps the receive threads from serializing on it, and a monotonic sequence
-// counter lets each receive thread reuse its local copy without atomic RMW
-// contention on the shared RwLock cache line.
-static PROVEN_BLOCK_INFO: std::sync::RwLock<Option<block::BlockInfo>> =
-    std::sync::RwLock::new(None);
-static PROVEN_BLOCK_INFO_SEQ: AtomicU64 = AtomicU64::new(0);
+// The cell (generation, geometry, sequence) lives in `proven_block`.
+static PROVEN: proven_block::ProvenCell<block::BlockInfo> = proven_block::ProvenCell::new();
+
+impl proven_block::Generation for block::BlockInfo {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+// Geometry of the disks behind the boot disk, keyed by the generation that
+// signed it. A signed table is immutable within an epoch, so a slot is filled
+// once per generation and dropped when the generation moves.
+static EXTRA_DISK_INFO: std::sync::RwLock<(u64, [Option<block::BlockInfo>; block::MAX_DISKS as usize])> =
+    std::sync::RwLock::new((0, [None; block::MAX_DISKS as usize]));
 // A readiness transition may cause many normal loader probes. Keep the first
 // one observable, but never let expected `EAGAIN` diagnostics become a DVM
 // boot-time work source themselves.
@@ -165,7 +172,7 @@ fn supervise_dvm_block_readiness() {
             if info.generation == proven_generation {
                 return Ok(info);
             }
-            invalidate_dvm_readiness(&DVM_E2E_READY_GENERATION, &mut proven_generation);
+            invalidate_dvm_readiness(&PROVEN, &mut proven_generation);
             block::clear_quarantine_for_new_generation(info.generation);
             block::flush_before(info.generation, deadline)?;
             let confirmed = block::info()?;
@@ -181,11 +188,7 @@ fn supervise_dvm_block_readiness() {
                         back_off_readiness_error(errno, &mut retry);
                         continue;
                     }
-                    if let Ok(mut slot) = PROVEN_BLOCK_INFO.write() {
-                        *slot = Some(info);
-                    }
-                    PROVEN_BLOCK_INFO_SEQ.fetch_add(1, Ordering::Release);
-                    DVM_E2E_READY_GENERATION.store(generation, Ordering::Release);
+                    PROVEN.publish(info);
                     // The proof is fully visible; only now tell the subscriber.
                     readiness_subscription::publish_proven_generation(generation);
                     note_dvm_request_ready();
@@ -200,7 +203,7 @@ fn supervise_dvm_block_readiness() {
                 }
             }
             Err(errno) => {
-                invalidate_dvm_readiness(&DVM_E2E_READY_GENERATION, &mut proven_generation);
+                invalidate_dvm_readiness(&PROVEN, &mut proven_generation);
                 back_off_readiness_error(errno, &mut retry);
                 continue;
             }
@@ -219,78 +222,56 @@ fn back_off_readiness_error(errno: i32, retry: &mut rustos_svc_runtime::retry_ba
     thread::sleep(Duration::from_millis(retry.next_delay_ms()));
 }
 
-fn invalidate_dvm_readiness(published: &AtomicU64, proven_generation: &mut u64) {
+fn invalidate_dvm_readiness(
+    proven: &proven_block::ProvenCell<block::BlockInfo>,
+    proven_generation: &mut u64,
+) {
     #[cfg(not(test))]
     if block::cache_proof(*proven_generation, false, false).is_err() {
         std::process::exit(125);
     }
-    published.store(0, Ordering::Release);
-    PROVEN_BLOCK_INFO_SEQ.fetch_add(1, Ordering::Release);
-    if let Ok(mut slot) = PROVEN_BLOCK_INFO.write() {
-        *slot = None;
-    }
+    proven.revoke();
     // Recovery of the same generation must run the barrier and republish it.
     *proven_generation = 0;
     // The old proof is gone before the subscriber is told.
     readiness_subscription::revoke_proven_generation();
 }
 
-fn dvm_e2e_ready_for_current_generation() -> Result<block::BlockInfo, i32> {
-    let proven = DVM_E2E_READY_GENERATION.load(Ordering::Acquire);
-    if proven != 0 {
-        if let Ok(slot) = PROVEN_BLOCK_INFO.read() {
-            if let Some(info) = *slot {
-                if info.generation == proven {
-                    return Ok(info);
-                }
-            }
-        }
+/// Geometry of the disk a storaged block request names. `boot` is the proven
+/// geometry of disk 0, which also carries the epoch every disk shares; a disk
+/// outside that epoch's table is `ENODEV`, never another disk.
+fn select_disk(disk: u32, boot: block::BlockInfo) -> Result<block::BlockInfo, i32> {
+    if disk == 0 {
+        return Ok(boot);
     }
-    let info = block::info()?;
-    if e2e_generation_matches(
-        DVM_E2E_READY_GENERATION.load(Ordering::Acquire),
-        info.generation,
-    ) {
-        if let Ok(mut slot) = PROVEN_BLOCK_INFO.write() {
-            *slot = Some(info);
-        }
-        PROVEN_BLOCK_INFO_SEQ.fetch_add(1, Ordering::Release);
-        Ok(info)
-    } else {
-        Err(libc::EAGAIN)
+    if disk >= boot.disk_count {
+        return Err(libc::ENODEV);
     }
-}
-
-/// Lock-free read-side cache for the receive threads: validates both the
-/// published readiness generation and the monotonic write sequence so hot bulk
-/// reads never bounce the shared `PROVEN_BLOCK_INFO` RwLock cache line.
-fn dvm_e2e_ready_cached(
-    cache: &mut Option<(u64, block::BlockInfo)>,
-) -> Result<block::BlockInfo, i32> {
-    let seq1 = PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire);
-    let proven = DVM_E2E_READY_GENERATION.load(Ordering::Acquire);
-    let seq2 = PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire);
-    if proven != 0 && seq1 == seq2 {
-        if let Some((cached_seq, info)) = *cache {
-            if cached_seq == seq1 && info.generation == proven {
+    if let Ok(cache) = EXTRA_DISK_INFO.read() {
+        if cache.0 == boot.generation {
+            if let Some(info) = cache.1[disk as usize] {
                 return Ok(info);
             }
         }
     }
-    let info = dvm_e2e_ready_for_current_generation()?;
-    let seq_after = PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire);
-    let proven_after = DVM_E2E_READY_GENERATION.load(Ordering::Acquire);
-    if proven_after == info.generation && PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire) == seq_after
-    {
-        *cache = Some((seq_after, info));
-    } else {
-        *cache = None;
+    let info = block::info_for_disk(disk)?;
+    if info.generation != boot.generation || info.disk != disk {
+        return Err(libc::ESTALE);
+    }
+    if let Ok(mut cache) = EXTRA_DISK_INFO.write() {
+        if cache.0 != boot.generation {
+            *cache = (boot.generation, [None; block::MAX_DISKS as usize]);
+        }
+        cache.1[disk as usize] = Some(info);
     }
     Ok(info)
 }
 
-const fn e2e_generation_matches(proven_generation: u64, live_generation: u64) -> bool {
-    proven_generation != 0 && proven_generation == live_generation
+/// Lock-free read-side cache for the receive threads; see `proven_block`.
+fn dvm_e2e_ready_cached(
+    cache: &mut Option<(u64, block::BlockInfo)>,
+) -> Result<block::BlockInfo, i32> {
+    PROVEN.cached(cache, block::info)
 }
 
 fn transient_dvm_not_ready(errno: i32) -> bool {
@@ -498,7 +479,8 @@ fn reply_bulk_write_request(
     response.status = if received < STORAGED_BULK_WRITE_REQUEST_HEADER_BYTES || !request.has_valid_shape() {
         libc::EINVAL
     } else {
-        match dvm_e2e_ready_cached(cached_info).and_then(|info| {
+        match dvm_e2e_ready_cached(cached_info).and_then(|boot| {
+            let info = select_disk(request.header.storaged_disk(), boot)?;
             if request.generation != info.generation {
                 return Err(libc::EAGAIN);
             }
@@ -768,7 +750,8 @@ fn reply_bulk_read(
             );
             errno
         }
-        Ok(()) => match dvm_e2e_ready_cached(cached_info).and_then(|info| {
+        Ok(()) => match dvm_e2e_ready_cached(cached_info).and_then(|boot| {
+            let info = select_disk(request.header.storaged_disk(), boot)?;
             require_request_generation(request, info)?;
             // The requester stops waiting at `arg3`; work for nobody is not
             // started, and a started read is bounded by that end.
@@ -829,8 +812,17 @@ fn reply_bulk_read(
 fn dispatch_commercial(
     request: &CommercialMaxProtocolRequest,
     response: &mut CommercialMaxProtocolResponse,
-    info: block::BlockInfo,
+    boot: block::BlockInfo,
 ) -> Result<(), i32> {
+    let disk = request.header.storaged_disk();
+    let info = if rustos_user_abi::syscall::storaged_op_selects_disk(
+        request.header.protocol,
+        request.header.op,
+    ) {
+        select_disk(disk, boot)?
+    } else {
+        boot
+    };
     match request.header.op {
         COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY | COMMERCIAL_MAX_STORAGED_OP_PARTITION_SCAN => {
             let descriptors = list_descriptors(info)?;
@@ -851,15 +843,16 @@ fn dispatch_commercial(
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO => {
             reject_if_late(request.arg3)?;
             if request.arg0 != 0 {
+                if disk != 0 {
+                    // Only the boot disk has a clean-cache proof.
+                    return Err(libc::EINVAL);
+                }
                 // Cache revalidation is not a mount lookup. A proof cached
                 // by a receive thread cannot authorize a hit after transport
                 // withdrawal or quarantine, even before the watcher reacts.
-                let proof_seq = PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire);
+                let proof_seq = PROVEN.proof_sequence();
                 check_cache_read_proof(request, info, block::info)?;
-                if proof_seq == 0
-                    || DVM_E2E_READY_GENERATION.load(Ordering::Acquire) != info.generation
-                    || PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire) != proof_seq
-                {
+                if !PROVEN.proof_holds(proof_seq, info.generation) {
                     return Err(libc::EAGAIN);
                 }
                 reject_if_late(request.arg3)?;
@@ -876,7 +869,7 @@ fn dispatch_commercial(
                 logical_block_size: info.logical_block_size,
                 physical_block_size: info.physical_block_size,
                 flags: info.flags,
-                reserved0: 0,
+                disk_count: info.disk_count,
             };
             response.payload_len = write_payload_struct(&wire, &mut response.payload);
             Ok(())
@@ -1121,6 +1114,7 @@ fn debug_line(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proven_block::e2e_generation_matches;
 
     fn request(op: u16) -> CommercialMaxProtocolRequest {
         let mut request = CommercialMaxProtocolRequest::default();
@@ -1157,6 +1151,8 @@ mod tests {
         let mut guard = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO);
         guard.arg0 = 7;
         let info = block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
             generation: 7, capacity_sectors: 1024, logical_block_size: 512,
             physical_block_size: 512, features: 0, flags: 0,
         };
@@ -1183,6 +1179,8 @@ mod tests {
         request.payload_len = data.len() as u32;
         assert!(request.has_valid_shape());
         let info = block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
             generation: 8, capacity_sectors: 8, logical_block_size: 512,
             physical_block_size: 512, features: 0, flags: 0,
         };
@@ -1290,12 +1288,27 @@ mod tests {
         assert!(!e2e_generation_matches(7, 8));
     }
 
+    fn block_info_sample() -> block::BlockInfo {
+        block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
+            generation: 11,
+            capacity_sectors: 4096,
+            logical_block_size: 512,
+            physical_block_size: 512,
+            features: 0,
+            flags: 0,
+        }
+    }
+
     #[test]
     fn readiness_failure_invalidates_local_and_published_proof() {
-        let published = AtomicU64::new(7);
+        let published = proven_block::ProvenCell::<block::BlockInfo>::new();
+        published.publish(block::BlockInfo { generation: 7, ..block_info_sample() });
+        assert_eq!(published.ready_generation(), 7);
         let mut proven = 7;
         invalidate_dvm_readiness(&published, &mut proven);
-        assert_eq!(published.load(Ordering::Acquire), 0);
+        assert_eq!(published.ready_generation(), 0);
         // The next observation of generation 7 must take the barrier branch.
         assert_ne!(proven, 7);
     }
@@ -1305,6 +1318,8 @@ mod tests {
         let mut read = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ);
         read.arg0 = 7;
         let live = block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
             generation: 8,
             capacity_sectors: 1024,
             logical_block_size: 512,
@@ -1338,6 +1353,8 @@ mod tests {
     #[test]
     fn read_only_device_rejects_write_dispatch_with_erofs_and_marks_descriptor_readonly() {
         let ro_info = block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
             generation: 7,
             capacity_sectors: 1024,
             logical_block_size: 512,
@@ -1380,6 +1397,8 @@ mod tests {
     #[test]
     fn proven_block_info_cache_tracks_sequence_and_invalidates_cleanly() {
         let sample = block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
             generation: 11,
             capacity_sectors: 4096,
             logical_block_size: 512,
@@ -1387,11 +1406,7 @@ mod tests {
             features: 0,
             flags: 0,
         };
-        if let Ok(mut slot) = PROVEN_BLOCK_INFO.write() {
-            *slot = Some(sample);
-        }
-        PROVEN_BLOCK_INFO_SEQ.fetch_add(1, Ordering::Release);
-        DVM_E2E_READY_GENERATION.store(sample.generation, Ordering::Release);
+        PROVEN.publish(sample);
 
         let mut cache = None;
         assert_eq!(dvm_e2e_ready_cached(&mut cache), Ok(sample));
@@ -1400,17 +1415,19 @@ mod tests {
         assert_eq!(dvm_e2e_ready_cached(&mut cache), Ok(sample));
 
         let mut proven = sample.generation;
-        invalidate_dvm_readiness(&DVM_E2E_READY_GENERATION, &mut proven);
+        invalidate_dvm_readiness(&PROVEN, &mut proven);
         assert_eq!(proven, 0);
         // After invalidation the stale local cache entry must never be returned.
-        let seq1 = PROVEN_BLOCK_INFO_SEQ.load(Ordering::Acquire);
+        let seq1 = PROVEN.proof_sequence();
         assert_ne!(cache.unwrap().0, seq1);
-        assert_eq!(DVM_E2E_READY_GENERATION.load(Ordering::Acquire), 0);
+        assert_eq!(PROVEN.ready_generation(), 0);
     }
 
     #[test]
     fn writable_device_omits_readonly_flag_and_permits_write_validation() {
         let rw_info = block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
             generation: 7,
             capacity_sectors: 1024,
             logical_block_size: 512,

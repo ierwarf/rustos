@@ -163,6 +163,9 @@ pub(super) fn try_install_serialized() -> bool {
         GPU_LIFECYCLE.activate(u64::from(GPU_INITIAL_CONTEXT_EPOCH)),
         "gui-dvm lifecycle activation failed during install"
     );
+    // The optional writable app pool is not implied by the display pool.
+    // Read its PCI config here, never under a later mmap/broker transaction.
+    app_buffer::verify_aperture();
     // Prime is control-only: mandatory GPU UI cannot publish a CPU frame to
     // obtain the very provider proof it needs before its first submission.
     // Advertise under the exclusive install transaction BEFORE publication;

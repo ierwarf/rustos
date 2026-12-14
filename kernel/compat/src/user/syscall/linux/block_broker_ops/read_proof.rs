@@ -54,7 +54,7 @@ pub(super) fn check(generation: u64) -> LinuxResult<u64> {
     let (owner, epoch) = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_STORAGED).ok_or(LINUX_EAGAIN)?;
     if epoch != proof.epoch { return Err(LINUX_EAGAIN); }
     // Never hold the proof or service registry lock while inspecting the DVM.
-    if block_api::dvm_info().map_err(dvm_error_to_linux_errno)?.generation != generation {
+    if block_api::dvm_info(0).map_err(dvm_error_to_linux_errno)?.generation != generation {
         return Err(LINUX_ESTALE);
     }
     ipc_ops::with_owned_service_lease(owner, IPC_SERVICE_STORAGED, |_, live_epoch| {
@@ -114,7 +114,7 @@ pub(super) fn change(generation: u64, publish: bool, quarantine: bool) -> LinuxR
         return Err(LINUX_EPERM);
     }
     let pid = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
-    if publish && block_api::dvm_info().map_err(dvm_error_to_linux_errno)?.generation != generation {
+    if publish && block_api::dvm_info(0).map_err(dvm_error_to_linux_errno)?.generation != generation {
         return Err(LINUX_ESTALE);
     }
     ipc_ops::with_owned_service_lease(pid, IPC_SERVICE_STORAGED, |_, epoch| {

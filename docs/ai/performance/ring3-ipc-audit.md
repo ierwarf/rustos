@@ -51,7 +51,65 @@ For service identity and routing policy see [core ABI](../abi/core.md).
   call uses one budget from admission through queueing and nested RPC. The
   verified uiserver self path stays on the receiver to avoid a worker cycle.
 - Queued Linux syscall slow logs report measured round-trip time and caller
-  PID/TID, not invented send time.
+  PID/TID, not invented send time. Sampled `ipc-reply-expiry-endpoint` and
+  `ipc-reply-expiry-state` share the exact reply token with
+  `ipc-service-reply-timeout`. They observe endpoint and state before
+  cancellation erases the call, on the first eight and then power-of-two
+  cancellations. State bit `0x4` means a terminal response was already
+  observable at the sample; its absence does not distinguish receiver queue
+  delay from handler delay. A concurrent peer can advance before cancellation,
+  and a response already observed at expiry does not by itself prove a lost wake.
+  With `RUSTOS_IPC_PHASE_PROFILE=true`, queued calls add
+  `ipc-expired-{enqueue,receive,reply,wake-return,observe}-tsc` for the same
+  reply token. The runtime stores enqueue/receive/reply stamps in the exact
+  live message under its existing lock, with no field or clock reads in a
+  normal build. On queued netd calls from the typed kernel clients,
+  `ipc-expired-netd-op` joins the request opcode to that same reply token
+  (including descriptor-bearing calls). It does not log the socket token or
+  request body, nor prove that the netd handler ran. The wake-return stamp
+  is the return from compat's publisher,
+  not proof that the caller ran. Missing stages can mean an unpublished stage,
+  already-consumed message, fast/virtual layout, or a different reply route.
+  Compare TSC deltas only on a guest with admitted comparable CPU clocks.
+
+## Ready-path round trips removed
+
+- Level-triggered TCP epoll skips a netd batch if every queried interest
+  can already be satisfied by its live stream ring. In mixed sets it sends
+  only unresolved interests. Empty/partial observations, urgent/half-close
+  state and edge/one-shot reporting still use the provider. This does not
+  eliminate idle readiness queries or change their deadlines.
+- Pathname AF_UNIX bind on vfsd mounts uses one create reply instead of
+  create + stat. Connect and addressed sends use one lookup instead of
+  stat + access; vfsd decides permissions and returns the matching identity.
+  Kernel tmpfs uses one local observation for the same decisions.
+- `poll`, `select` and `epoll` share one successful console-readiness reply
+  across matching descriptors in a scan (same session and provider epoch).
+  No reply is reused across the wait-set arm/recheck or a service restart.
+
+These are request-count reductions on the stated paths, not elapsed-time
+measurements or proof that the sampled Chrome stalls used those paths.
+
+## Netd receive-turn bookkeeping
+
+The empty local-poll path no longer enters the serialized pass or locks the
+queue. The detached batch's oldest deadline remains visible when a blocking
+executor runs the pass. `POLL_BATCH` settles one labelling of dirty readiness
+under the socket lock after evaluating the batch, not one per credit query;
+a route-subscriber batch refreshes the interface view at most once. Pure
+TCP and unicast netlink snapshots no longer notify the packet owner. A
+listener, datagram staging, route refresh, or lazy stack installation keeps
+that notification, independently of readiness publication.
+
+Native release microbenchmarks (seven samples per case, median, same host,
+no injected host pressure) in `build/service-turns/`: empty local poll
+bookkeeping 59.7 → 4.0 ns/turn with one worker and 84.6 → 1.23 ns/turn
+with four workers (aggregate throughput). Synthetic attached-socket poll
+batches with duplicated descriptors: 145 → 149 ns at 1 entry (no win),
+2.12 → 0.86 µs at 16, and 8.61 → 3.00 µs at 64. The empty case contains two pass calls plus
+one budget lookup; the TCP test includes the native handler and validates
+all `POLLOUT` results. Neither workload includes guest IPC or a NIC, and
+neither is evidence of lower desktop latency.
 
 ## Integrated follow-up
 
@@ -78,7 +136,11 @@ boundary decisions. See below for what still needs work.
    around one pinned inode, and return the exact created identity from bind.
    Batch sessiond graph + changed console output and initd lease snapshots;
    maintain per-target generations and partial outcomes. Make netlink refresh
-   generation-driven and preserve subscription/revoke semantics.
+   generation-driven and preserve subscription/revoke semantics. The shared
+   TCP stream ring now consumes an armed TX-space notification on any positive
+   drain or close, matching the compatibility layer's positive-space
+   `POLLOUT` predicate. No extra wake syscall occurs without an arm; do not
+   gate edge notification on a separate bulk-throughput threshold.
 4. **Wayland work budget (implemented, unverified under load).** The pinned
    backend's `dispatch_single_client` drains until `WouldBlock`, so the backend
    is patched (`vendor/wayland-backend`) with a limited

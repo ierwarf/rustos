@@ -1,0 +1,15 @@
+C GpuRpcRequestPublish
+"A worker acquiring the request cursor must see the request's slot bytes"
+{ producer=0; payload=0; }
+
+P0(atomic_int *producer, atomic_int *payload) {
+    atomic_store_explicit(payload, 1, memory_order_relaxed);
+    atomic_store_explicit(producer, 1, memory_order_release);
+}
+
+P1(atomic_int *producer, atomic_int *payload) {
+    int seen = atomic_load_explicit(producer, memory_order_acquire);
+    int data = atomic_load_explicit(payload, memory_order_relaxed);
+}
+
+exists (1:seen=1 /\ 1:data=0)

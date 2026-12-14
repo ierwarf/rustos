@@ -24,7 +24,7 @@ fn cancelled_ticket_cannot_collect_or_cancel_reused_slot() {
         let mut old = None;
         for sequence in 0..u64::from(DVM_BLOCK_QUEUE_DEPTH) {
             let ticket = state
-                .submit(7, DvmBlockOperation::Read, 8, &[], 4096, false)
+                .submit(0, 7, DvmBlockOperation::Read, 8, &[], 4096, false)
                 .unwrap();
             if sequence == 0 {
                 old = Some(ticket);
@@ -77,7 +77,7 @@ fn cancelled_ticket_cannot_collect_or_cancel_reused_slot() {
         }
         let old = old.unwrap();
         let next = state
-            .submit(7, DvmBlockOperation::Read, 8, &[], 4096, false)
+            .submit(0, 7, DvmBlockOperation::Read, 8, &[], 4096, false)
             .unwrap();
         assert_eq!(old.data_slot, next.data_slot);
         assert_ne!(old.request_id, next.request_id);

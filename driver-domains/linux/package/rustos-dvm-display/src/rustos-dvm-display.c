@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -27,7 +28,9 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,6 +39,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "rustos-dvm-app-backing.h"
 #include "rustos-dvm-gpu-runtime.h"
 #include "rustos-dvm-gpu-deadline.h"
 #include "rustos-dvm-gpu-backends.h"
@@ -136,7 +140,10 @@ struct app_export {
     struct app_export *next;
     uint8_t record[64];
     int fd;
+    uint32_t backing_role;
 };
+
+static void relay_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 /* The kernel selects the record from the host-only mailbox. Userspace never
  * supplies an aperture offset. Keep each real dma-buf fd until exact revoke. */
@@ -158,6 +165,7 @@ static void service_app_export(int exporter, struct app_export **exports)
                 return;
             }
             entry->fd = fd;
+            entry->backing_role = 0;
             memcpy(entry->record, event.record, sizeof(entry->record));
             entry->next = *exports;
             *exports = entry;
@@ -169,6 +177,19 @@ static void service_app_export(int exporter, struct app_export **exports)
             if (memcmp((*cursor)->record, event.record, sizeof(event.record)) == 0) {
                 entry = *cursor;
                 *cursor = entry->next;
+                if (entry->backing_role) {
+                    /* The fd is still live but its exact record has been
+                     * revoked: no new CPU mapping may be admitted. */
+                    void *stale = mmap(NULL, APP_BACKING_PAGE, PROT_READ, MAP_SHARED, entry->fd, 0);
+                    if (stale == MAP_FAILED && errno == ESTALE) {
+                        relay_log("rustos-dvm-app-backing: stale mmap refused role=%s\n",
+                                  entry->backing_role == APP_BACKING_SOURCE_READY ? "source" : "destination");
+                    } else {
+                        if (stale != MAP_FAILED)
+                            munmap(stale, APP_BACKING_PAGE);
+                        relay_log("rustos-dvm-app-backing: FAIL stage=stale-mmap\n");
+                    }
+                }
                 close(entry->fd);
                 free(entry);
                 break;
@@ -194,7 +215,6 @@ static void close_app_exports(struct app_export *exports)
  * machine-checked readiness or timing record. Emit every relay record through
  * one bounded write so log corruption cannot create a false failure/success.
  */
-static void relay_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static int write_complete(int fd, const void *buffer, size_t length);
 
 /* Diagnostics go to the guest serial console. A console whose host reader
@@ -524,6 +544,162 @@ static uint64_t read_le64(const volatile uint8_t *bytes) {
         value |= (uint64_t)bytes[index] << (index * 8U);
     }
     return value;
+}
+
+/* No application can request worker execution. Only the private paired
+ * KVM boot config selects it; ordinary boots don't even inspect the payload. */
+static const char *app_backing_mode(void) {
+    char line[8192], *save;
+    FILE *file = fopen("/proc/cmdline", "re");
+    if (!file)
+        return NULL;
+    const bool read = fgets(line, sizeof(line), file) != NULL;
+    fclose(file);
+    if (!read)
+        return NULL;
+    const char *mode = NULL;
+    for (char *word = strtok_r(line, " \t\n", &save); word; word = strtok_r(NULL, " \t\n", &save)) {
+        const char *found = strcmp(word, "rustos.dvm.app-backing=cpu") == 0 ? "cpu" :
+                            strcmp(word, "rustos.dvm.app-backing=gpu") == 0 ? "gpu" :
+                            strcmp(word, "rustos.dvm.app-backing=virtio-staged") == 0 ? "virtio-staged" : NULL;
+        if (found) {
+            if (mode)
+                return NULL;
+            mode = found;
+        }
+    }
+    return mode;
+}
+
+/* Private paired-KVM diagnostic: exercise the virtio-gpu render node surface a
+ * Mesa virgl winsys uses. Nothing in an ordinary boot's command line or any
+ * application can select it. */
+#define GPU_RENDER_SELFTEST_WORKER "/usr/libexec/rustos-dvm-virtgpu-selftest"
+
+static bool gpu_render_selftest_requested(void) {
+    char line[8192], *save;
+    FILE *file = fopen("/proc/cmdline", "re");
+    if (!file)
+        return false;
+    const bool read = fgets(line, sizeof(line), file) != NULL;
+    fclose(file);
+    if (!read)
+        return false;
+    for (char *word = strtok_r(line, " \t\n", &save); word; word = strtok_r(NULL, " \t\n", &save)) {
+        if (strcmp(word, "rustos.dvm.gpu-render=selftest") == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Detached by a double fork so the relay never owns a zombie it would have to
+ * reap beside the app-backing worker's waitpid; init adopts the worker. */
+static void start_gpu_render_selftest(void) {
+    pid_t child = fork();
+    if (child < 0) {
+        relay_log("rustos-dvm-virtgpu-selftest: FAIL stage=fork errno=%d\n", errno);
+        return;
+    }
+    if (child == 0) {
+        pid_t worker = fork();
+        if (worker != 0)
+            _exit(worker < 0 ? 125 : 0);
+        char *const args[] = { GPU_RENDER_SELFTEST_WORKER, NULL };
+        char *const env[] = { NULL };
+        if (syscall(SYS_close_range, 3U, ~0U, 0U) < 0)
+            _exit(126);
+        execve(GPU_RENDER_SELFTEST_WORKER, args, env);
+        _exit(127);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        relay_log("rustos-dvm-virtgpu-selftest: FAIL stage=spawn status=%d\n", status);
+}
+
+static uint32_t app_backing_role(const struct app_export *entry) {
+    const uint8_t *record = entry->record;
+    if (read_le64(record + 40) != APP_BACKING_BYTES ||
+        read_le32(record + 48) != APP_BACKING_WIDTH ||
+        read_le32(record + 52) != 2U * APP_BACKING_HEIGHT ||
+        read_le32(record + 56) != APP_BACKING_STRIDE ||
+        read_le32(record + 60) != DRM_FORMAT_ARGB8888)
+        return 0;
+    _Atomic uint32_t *control = mmap(NULL, APP_BACKING_PAGE, PROT_READ, MAP_SHARED,
+                                     entry->fd, APP_BACKING_PAGE);
+    if (control == MAP_FAILED)
+        return 0;
+    uint32_t role = atomic_load_explicit(control, memory_order_acquire);
+    munmap(control, APP_BACKING_PAGE);
+    return role;
+}
+
+static pid_t start_app_backing_worker(const char *mode, int src, int dest) {
+    // Child inherits exactly these two fds, never the DRM master, UIO
+    // mapping/doorbell or supervisor control fd. Prepare dup sources before
+    // fork so neither target can overwrite the other's input descriptor.
+    int a = fcntl(src, F_DUPFD_CLOEXEC, 16);
+    if (a < 0)
+        return -1;
+    int b = fcntl(dest, F_DUPFD_CLOEXEC, 16);
+    if (b < 0) {
+        int saved = errno;
+        close(a);
+        errno = saved;
+        return -1;
+    }
+    char *const args[] = { APP_BACKING_WORKER, (char *)mode, NULL };
+    char *const env[] = { NULL };
+    pid_t child = fork();
+    if (child == 0) {
+        if (dup2(a, APP_BACKING_SOURCE_FD) < 0 || dup2(b, APP_BACKING_DEST_FD) < 0 ||
+            syscall(SYS_close_range, 5U, ~0U, 0U) < 0)
+            _exit(126);
+        close(STDIN_FILENO);
+        execve(APP_BACKING_WORKER, args, env);
+        _exit(127);
+    }
+    int saved = errno;
+    close(a);
+    close(b);
+    errno = saved;
+    return child;
+}
+
+static void service_app_backing(const char *mode, struct app_export *entries, pid_t *worker) {
+    if (!mode || *worker < 0)
+        return;
+    if (*worker > 0) {
+        int status;
+        pid_t exited = waitpid(*worker, &status, WNOHANG);
+        if (exited == *worker) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                relay_log("rustos-dvm-app-backing: FAIL stage=worker-exit status=%d\n", status);
+            *worker = -1;
+        }
+        return;
+    }
+    struct app_export *src = NULL, *dest = NULL;
+    for (struct app_export *entry = entries; entry; entry = entry->next) {
+        uint32_t role = app_backing_role(entry);
+        struct app_export **slot = role == APP_BACKING_SOURCE_READY ? &src : role == APP_BACKING_DEST_READY ? &dest : NULL;
+        if (!slot)
+            continue;
+        if (*slot) {
+            relay_log("rustos-dvm-app-backing: FAIL stage=ambiguous-role\n");
+            *worker = -1;
+            return;
+        }
+        *slot = entry;
+    }
+    if (!src || !dest)
+        return;
+    *worker = start_app_backing_worker(mode, src->fd, dest->fd);
+    if (*worker < 0) {
+        relay_log("rustos-dvm-app-backing: FAIL stage=start-worker errno=%d\n", errno);
+        return;
+    }
+    src->backing_role = APP_BACKING_SOURCE_READY;
+    dest->backing_role = APP_BACKING_DEST_READY;
 }
 
 static void write_le32(uint8_t *bytes, uint32_t value) {
@@ -2033,15 +2209,18 @@ static int atomic_gpu_page_flip(struct kms_display *display,
     display->setup_stage = "gpu-ready";
     return 0;
 
-fail_fences:
+fail_fences: {
+    int saved = result == 0 ? ETIMEDOUT : (errno == 0 ? EIO : errno);
     close(out_fence_fd);
     close(frame->in_fence_fd);
     frame->in_fence_fd = -1;
-    if (result == 0)
-        errno = ETIMEDOUT;
-    else if (errno == 0)
-        errno = EIO;
+    relay_log("rustos-dvm-display: present wait failed sequence=%llu errno=%d "
+              "render_fence=%d out_fence=%d flip_event=%d\n",
+              (unsigned long long)frame->sequence, saved, render_complete,
+              out_complete, wait.page_flip_complete);
+    errno = saved;
     return -1;
+}
 }
 
 static void terminal_gpu_quarantine(const struct shared_display *shared,
@@ -2604,6 +2783,8 @@ static int serve_gpu_display(struct shared_display *shared) {
     uint64_t startup_now, startup_deadline;
     struct app_export *app_exports = NULL;
     int app_exporter = -1;
+    const char *backing_mode = app_backing_mode();
+    pid_t backing_worker = 0;
     struct gpu_watchdog watchdog = {.shared = shared};
     int thread_error = pthread_create(&watchdog.thread, NULL, gpu_watchdog_main, &watchdog);
     if (thread_error != 0) {
@@ -2721,8 +2902,10 @@ static int serve_gpu_display(struct shared_display *shared) {
                 DISPLAY_RELAY_RR_PRIORITY, DISPLAY_RELAY_RTTIME_SOFT_US,
                 DISPLAY_RELAY_RTTIME_HARD_US);
         }
-        if (peer_ready_confirmed)
+        if (peer_ready_confirmed) {
             service_app_export(app_exporter, &app_exports);
+            service_app_backing(backing_mode, app_exports, &backing_worker);
+        }
         for (;;) {
             struct gpu_submission submission;
             struct rustos_gpu_frame frame;
@@ -2940,6 +3123,8 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     recovery_started_ms = relay_log_now_ms();
+    if (gpu_render_selftest_requested())
+        start_gpu_render_selftest();
     for (;;) {
         int result;
         int saved_errno;

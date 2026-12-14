@@ -79,6 +79,18 @@ pub(crate) fn load_signing_key(path: &Path) -> Result<SigningKey> {
     Ok(key)
 }
 
+/// Sign disk `index` (1..=7) of epoch `generation`. The signature binds the
+/// disk's own geometry, its index and the epoch, so a record cannot be moved
+/// to another slot or replayed into a later epoch.
+pub(crate) fn sign_disk(
+    key: &SigningKey,
+    generation: u64,
+    index: u32,
+    disk: driver_domain_protocol::DvmBlockDisk,
+) -> driver_domain_protocol::DvmBlockDisk {
+    disk.with_signature(key.sign(&disk.signing_bytes(generation, index)).to_bytes())
+}
+
 pub(crate) fn sign_epoch(
     key: &SigningKey,
     header: driver_domain_protocol::DvmBlockHeader,

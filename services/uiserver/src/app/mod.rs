@@ -895,6 +895,8 @@ mod visual_update_tests {
             height: 100,
             stride_pixels: 100,
             pixels: Arc::new(Vec::new()),
+            virgl_dmabuf: None,
+            has_alpha: true,
             content_version: 1,
             damage: Rect::empty(),
             minimized,

@@ -1,0 +1,14 @@
+X86_64 WinsrvEntrySnapshotMutant
+"Writing the new offset before invalidation permits it to be accepted under the old uniq"
+{
+uint64_t uniq=1; uint64_t id=1; uint64_t offset=1;
+uint64_t 1:rax; uint64_t 1:rbx; uint64_t 1:rcx; uint64_t 1:rdx;
+}
+P0                     | P1                   ;
+movq $2,(offset)       | movq (uniq),%rax     ;
+movq $0,(uniq)         | movq (offset),%rcx   ;
+mfence                 | movq (id),%rbx       ;
+movq $2,(id)           | movq (uniq),%rdx     ;
+mfence                 |                      ;
+movq $2,(uniq)         |                      ;
+exists ((1:rax=1 /\ 1:rdx=1 /\ (1:rbx=2 \/ 1:rcx=2)) \/ (1:rax=2 /\ 1:rdx=2 /\ (1:rbx=1 \/ 1:rcx=1)))

@@ -70,6 +70,15 @@ enum XtaskCommand {
     },
     #[command(name = "dev-plan")]
     DevPlan,
+    /// Check source-level operation costs on reviewed OS hot paths; no guest runs.
+    CostCheck {
+        /// Write the full inventory and any regressions as JSON, even if the check fails.
+        #[arg(long, value_name = "JSON")]
+        report: Option<PathBuf>,
+        /// Write a new baseline candidate for review; never updates the active baseline.
+        #[arg(long, value_name = "NEW_JSON")]
+        candidate: Option<PathBuf>,
+    },
     /// Check the ratchet on code that branches on the process ABI
     /// (`UserAbi::Linux` / `UserAbi::Windows`).
     ///
@@ -135,17 +144,33 @@ enum XtaskCommand {
         /// a host screen smaller than the guest's display.
         #[arg(long = "actual-size")]
         actual_size: bool,
-        /// Attach the writable `/data` partition (GPT image: boot RO + FAT32
-        /// data). The disk is recreated every run unless --data-disk is used.
+        /// Give the OS disk a writable `C:` partition. The disk is recreated
+        /// every run unless --os-disk is used.
         #[arg(long = "writable-storage")]
         writable_storage: bool,
-        /// Keep the writable `/data` partition in this image across runs.
-        /// Implies --writable-storage. A missing file is created; an existing
-        /// file's data partition is carried over unchanged (the boot partition
-        /// is refreshed) and a file that is not such an image is refused,
-        /// never overwritten.
-        #[arg(long = "data-disk", value_name = "PATH")]
-        data_disk: Option<PathBuf>,
+        /// Keep the OS disk in this image across runs: the hidden system
+        /// partition is refreshed from the fresh build, `C:` and its drive
+        /// identity are kept. Implies --writable-storage. A missing file is
+        /// created; a file that is not an OS disk of this layout (for example
+        /// an older single-disk image) is refused, never overwritten.
+        #[arg(long = "os-disk", value_name = "PATH")]
+        os_disk: Option<PathBuf>,
+        /// Attach the virtual virtio-gpu render RPC channel (`RSDVMGR1`)
+        /// (enabled by default in `kvm-run`; retained for CLI compatibility).
+        #[arg(long = "dvm-gpu-rpc", hide = true, conflicts_with = "no_dvm_gpu_rpc")]
+        dvm_gpu_rpc: bool,
+        /// Disable the virtual virtio-gpu render RPC channel (`RSDVMGR1`) so
+        /// desktop apps run without `/dev/dri/renderD128`.
+        #[arg(long = "no-dvm-gpu-rpc")]
+        no_dvm_gpu_rpc: bool,
+        /// Attach one more whole disk (the ESP disk and the OS disk are always
+        /// attached), repeatable up to seven times. Every partition on it
+        /// gets a drive letter that stays with the partition (GPT partition
+        /// GUID) across runs. A missing file is created as a sparse 1 GiB GPT
+        /// disk with one FAT32 partition; an existing file is attached as is
+        /// and keeps its contents. Implies --writable-storage.
+        #[arg(long = "disk", value_name = "PATH")]
+        disks: Vec<PathBuf>,
     },
     /// Measure ring3 syscall, scheduler, and IPC round-trip cost.
     ///
@@ -319,6 +344,10 @@ pub(crate) fn run() -> Result<()> {
         let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
         return crate::dev::print_plan(&root);
     }
+    if let Some(XtaskCommand::CostCheck { report, candidate }) = &cli.command {
+        let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
+        return crate::static_cost::run(&root, report.as_deref(), candidate.as_deref());
+    }
     if let Some(XtaskCommand::AbiBranches { write }) = &cli.command {
         let root = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
         return crate::abi_branch_audit::run(&root, *write);
@@ -358,6 +387,9 @@ pub(crate) fn run() -> Result<()> {
             dry_run,
         }) => build::clean(&config, stale, scratch, auto, dry_run),
         Some(XtaskCommand::DevPlan) => unreachable!("dev-plan returned before loading config"),
+        Some(XtaskCommand::CostCheck { .. }) => {
+            unreachable!("cost-check returned before loading config")
+        }
         Some(XtaskCommand::AbiBranches { .. }) => {
             unreachable!("abi-branches returned before loading config")
         }
@@ -378,17 +410,25 @@ pub(crate) fn run() -> Result<()> {
             physical_usb,
             actual_size,
             writable_storage,
-            data_disk,
-        }) => kvm::kvm_run_command(
-            &config,
-            build_image,
-            rustos_vcpus,
-            !no_auto_verify,
-            physical_usb,
-            !actual_size,
-            writable_storage || data_disk.is_some(),
-            data_disk,
-        ),
+            os_disk,
+            dvm_gpu_rpc,
+            no_dvm_gpu_rpc,
+            disks,
+        }) => {
+            let _ = dvm_gpu_rpc;
+            kvm::kvm_run_command(
+                &config,
+                build_image,
+                rustos_vcpus,
+                !no_auto_verify,
+                physical_usb,
+                !actual_size,
+                writable_storage || os_disk.is_some() || !disks.is_empty(),
+                os_disk,
+                disks,
+                !no_dvm_gpu_rpc,
+            )
+        }
         Some(XtaskCommand::Bench {
             baseline,
             compare,

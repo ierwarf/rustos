@@ -31,3 +31,24 @@ pub(super) fn claim_mapping<'a>(
     }
     Some((claim, epoch, mapped))
 }
+
+/// Only the serialized finisher may reuse or remove the aperture. A claimed
+/// drain is not sufficient: the last payload access precedes the final claim
+/// release, which `finish_drain` acquires.
+pub(super) fn finish_retirement(lifecycle: &TransportLifecycle, retire: impl FnOnce(u64)) {
+    if let Some(epoch) = lifecycle.finish_drain() {
+        retire(epoch);
+    }
+}
+
+/// Only called by the current retirement owner. Keep admission closed until
+/// the old mapping is removed and the retirement barrier is published.
+pub(super) fn unpublish_mapping(
+    address: &AtomicUsize,
+    installed: &AtomicBool,
+    retire: impl FnOnce(usize),
+) {
+    let mapped = address.swap(0, Ordering::AcqRel);
+    retire(mapped);
+    installed.store(false, Ordering::Release);
+}

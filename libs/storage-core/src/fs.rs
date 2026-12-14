@@ -262,8 +262,9 @@ pub trait FsVolume: Send + Sync {
         self.symlink(target, linkpath)
     }
     /// Creates an `S_IFSOCK` inode at `path` (the `bind(2)` name of an
-    /// `AF_UNIX` socket). Fails with `AlreadyExists` when the name is taken.
-    fn mknod_socket(&self, _path: &str, _attrs: FsCreateAttrs) -> Result<(), FsError> {
+    /// `AF_UNIX` socket) and returns the node id from that transaction.
+    /// Fails with `AlreadyExists` when the name is taken.
+    fn mknod_socket(&self, _path: &str, _attrs: FsCreateAttrs) -> Result<u64, FsError> {
         Err(FsError::Unsupported)
     }
     /// Creates an `S_IFIFO` inode at `path`. Fails with `AlreadyExists` when

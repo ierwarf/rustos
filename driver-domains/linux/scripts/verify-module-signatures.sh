@@ -79,6 +79,7 @@ for required in \
     nvidia-drm \
     rustos_dvm_block_uio \
     rustos_dvm_ivshmem_uio \
+    rustos_dvm_gpu_share \
     rustos_dvm_net_uio \
     i915 \
     xe \
@@ -94,6 +95,24 @@ for required in \
         exit 1
     }
 done
+
+# The GPU pool simulator is a test-image module. Its presence in a release
+# image would give the DVM a second, fake DRM provider.
+if test "${RUSTOS_DVM_GPU_POOL_SIM:-0}" = 1; then
+    find "$modules" -type f -name 'rustos_gpu_pool_sim.ko*' -print -quit | grep -q . || {
+        echo "rustos-linux-dvm: test profile requires rustos_gpu_pool_sim" >&2
+        exit 1
+    }
+elif find "$modules" -type f -name 'rustos_gpu_pool_sim.ko*' -print -quit | grep -q .; then
+    echo "rustos-linux-dvm: GPU pool simulator module present in a release image" >&2
+    exit 1
+fi
+if test "${RUSTOS_DVM_GPU_POOL_SIM:-0}" != 1 \
+    && test -e "$target_dir/usr/libexec/rustos-dvm-gpu-rpc" \
+    && grep -aq 'RESTART_WORKER requested' "$target_dir/usr/libexec/rustos-dvm-gpu-rpc"; then
+    echo "rustos-linux-dvm: simulator ioctls compiled into the release render worker" >&2
+    exit 1
+fi
 
 # A supervised physical DVM must consume QEMU's ACPI power-button request and
 # reach an ordinary guest poweroff before hostd falls back to TERM/KILL. Check

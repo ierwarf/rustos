@@ -19,8 +19,9 @@ use driver_domain_protocol::{
     DVM_BLOCK_FLAG_READ_ONLY, DVM_BLOCK_FLAG_RUSTOS_READY, DVM_BLOCK_HEADER_RECORD_BYTES,
     DVM_GPU_ATLAS_POOL_HEADER_OFFSET, DVM_GPU_RENDER_MAX_DIMENSION,
     DVM_GUI_SURFACE_POOL_HOST_RECORD_OFFSET,
-    DVM_GUI_SURFACE_SLOT_COUNT, DVM_INPUT_RING_APERTURE_BYTES, DVM_NET_APERTURE_BYTES,
-    DvmBlockHeader, DvmGpuAtlasPoolHeader, DvmGuiSurfaceMessage, DvmGuiSurfacePoolHeader,
+    DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES, DVM_GUI_SURFACE_SLOT_COUNT, DVM_INPUT_RING_APERTURE_BYTES,
+    DVM_NET_APERTURE_BYTES,
+    DvmBlockHeader, DvmGpuAtlasPoolHeader, DvmGpuRpcTransportHeader, DvmGuiSurfaceMessage, DvmGuiSurfacePoolHeader,
     DvmInputRingHeader, DvmNetHeader,
 };
 use fatfs::Seek as FatSeek;
@@ -68,7 +69,7 @@ const DVM_KERNEL_CONFIG: &str = "rustos-linux-dvm-x86_64.kernel.config";
 const DVM_MODULE_SIGNING_CERT: &str = "rustos-linux-dvm-x86_64.module-signing.x509";
 const DVM_SOURCES_LOCK: &str = "rustos-linux-dvm-x86_64.sources.lock";
 const DVM_CONTROL_ARTIFACT: &str = "rustos-linux-dvm-x86_64.control.env";
-const DVM_DEV_OUTPUT_MARKER: &str = "out/buildroot-output/.rustos-dvm-dev-output-v1";
+const DVM_DEV_OUTPUT_MARKER: &str = "buildroot-output/.rustos-dvm-dev-output-v1";
 const DVM_MANIFEST: &str = "rustos-linux-dvm-x86_64.manifest";
 const DVM_MANIFEST_SCHEMA: &str = "9";
 const DVM_CONTROL_CONTRACT: &str = "board/overlay/usr/share/rustos-dvm/control-plane-v1.env";
@@ -173,7 +174,11 @@ impl DisplayGeometry {
         height &= !1;
         let align64 = |v: u32| v.saturating_add(63) & !63;
         let atlas_width = align64(width.saturating_add(128)).min(DVM_GPU_RENDER_MAX_DIMENSION);
-        let atlas_height = align64(height.saturating_add(1120)).min(DVM_GPU_RENDER_MAX_DIMENSION);
+        // Reserve enough vertical packing space for the desktop layer plus at
+        // least one full-height maximized/fullscreen window and chrome/dock
+        // overlays without overflowing into the CPU composited fallback.
+        let atlas_height = align64(height.saturating_mul(2).saturating_add(512))
+            .min(DVM_GPU_RENDER_MAX_DIMENSION);
         Self {
             width,
             height,
@@ -256,6 +261,7 @@ const DVM_INPUT_FIRST_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 // when the host runner collects a longer sequence of performance samples.
 const DVM_INPUT_POLICY_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const DVM_NET_REGION_BYTES: u64 = DVM_NET_APERTURE_BYTES;
+const DVM_GPU_RPC_REGION_BYTES: u64 = DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES;
 const PRIVATE_ACCEPTANCE_CONTRACT_PATH: &str = "system/registry/system/kvm-acceptance-v1.env";
 // This private, per-run file deliberately complements rather than mutates the
 // existing KVM acceptance contract.  `runtimed` admits it only in the KVM
@@ -925,8 +931,12 @@ include!("kvm/evidence.rs");
 include!("kvm/user_debug_records.rs");
 include!("kvm/oom_hog.rs");
 include!("kvm/app_dmabuf_probe.rs");
+include!("kvm/gpu_render_selftest.rs");
 include!("kvm/local_fd_probe.rs");
+include!("kvm/virtgpu_render_probe.rs");
+include!("kvm/gpu_pool_probe.rs");
 include!("kvm/chrome_probe.rs");
+include!("kvm/chrome_gpu_launch.rs");
 include!("kvm/fault_probe.rs");
 include!("kvm/launch_desktop.rs");
 include!("kvm/mmap_cost_probe.rs");

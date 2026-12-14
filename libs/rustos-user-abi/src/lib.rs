@@ -21,6 +21,7 @@ pub mod performance;
 pub mod platform;
 pub mod registry_seed;
 pub mod procfs;
+pub mod stream_wait;
 pub mod syscall;
 pub mod timeouts;
 pub mod ui;
@@ -73,6 +74,8 @@ mod tests {
         assert_eq!(size_of::<device::DisplayGpuInfo>(), 64);
         assert_eq!(size_of::<device::DisplayGpuDamage>(), 16);
         assert_eq!(size_of::<device::DisplayGpuSubmitRequest>(), 40);
+        assert_eq!(size_of::<device::DisplayGpuExternalSource>(), 32);
+        assert_eq!(size_of::<device::DisplayGpuSubmitExtRequest>(), 56);
         assert_eq!(size_of::<device::DisplayGpuCompletionQuery>(), 264);
     }
 
@@ -214,6 +217,17 @@ mod tests {
         assert_eq!(syscall::DEVMGRD_IPC_OP_OPEN, 3);
         assert_eq!(syscall::DEVMGRD_IPC_OP_IOCTL_AUTHORIZE, 4);
         assert_eq!(syscall::DEVMGRD_IPC_OP_IOCTL_ROUTE, 5);
+        assert_eq!(syscall::DEVMGRD_RENDER_POLICY_ABI_VERSION, 1);
+        assert_eq!(syscall::DEVMGRD_RENDER_OP_OPEN_ADMIT, 1);
+        assert_eq!(syscall::DEVMGRD_RENDER_OP_CLOSE_RELEASE, 2);
+        assert_eq!(
+            core::mem::size_of::<syscall::DevmgrdRenderPolicyRequest>(),
+            64
+        );
+        assert_eq!(
+            core::mem::size_of::<syscall::DevmgrdRenderPolicyResponse>(),
+            56
+        );
         assert_eq!(syscall::DEVMGRD_IOCTL_ROUTE_DIRECT, 0);
         assert_eq!(syscall::DEVMGRD_IOCTL_ROUTE_DEVMGRD, 1);
         assert_eq!(syscall::DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY, 2);
@@ -251,11 +265,11 @@ mod tests {
         assert_eq!(syscall::WAITSET_PROVIDER_MAX, 5);
         assert_eq!(size_of::<syscall::WaitSetSignalBrokerArgs>(), 32);
         assert_eq!(size_of::<syscall::WaitSetInterestWire>(), 48);
-        assert_eq!(syscall::BLOCK_BROKER_ABI_VERSION, 4);
+        assert_eq!(syscall::BLOCK_BROKER_ABI_VERSION, 5);
         assert_eq!(syscall::BLOCK_BROKER_OP_DVM_INFO, 1);
         assert_eq!(syscall::BLOCK_BROKER_OP_DVM_WAIT, 7);
         assert_eq!(syscall::BLOCK_BROKER_OP_DVM_WAIT_TICKET, 8);
-        assert_eq!(size_of::<syscall::RustosBlockBrokerArgs>(), 96);
+        assert_eq!(size_of::<syscall::RustosBlockBrokerArgs>(), 104);
         assert_eq!(size_of::<syscall::EarlySystemBrokerArgs>(), 144);
         assert_eq!(syscall::INPUTD_IPC_OP_DRAIN_INGEST, 4);
         assert_eq!(syscall::INPUTD_IPC_OP_READ, 5);

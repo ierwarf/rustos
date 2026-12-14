@@ -42,7 +42,11 @@ pub(crate) struct Config {
     pub(crate) artifact_dir: PathBuf,
     pub(crate) logs_dir: PathBuf,
     pub(crate) image_dir: PathBuf,
-    pub(crate) boot_disk_image: PathBuf,
+    /// GPT disk holding only the hidden system partition (the OS disk's P0
+    /// content). The RustOS VM boots it second, behind the ESP disk.
+    pub(crate) system_disk_image: PathBuf,
+    /// GPT disk holding only the EFI system partition (`EFI/BOOT/BOOTX64.EFI`).
+    pub(crate) esp_disk_image: PathBuf,
     pub(crate) image_asset_overlay_dir: PathBuf,
     pub(crate) amdgpu_firmware_dir: PathBuf,
     pub(crate) amdgpu_required_firmware_basenames: Vec<String>,
@@ -80,8 +84,10 @@ impl Config {
         let logs_dir = env_path("LOGS_DIR").unwrap_or_else(|| root_dir.join("logs"));
         let artifact_dir = env_path("ARTIFACT_DIR").unwrap_or_else(|| build_dir.join("artifacts"));
         let image_dir = env_path("IMAGE_DIR").unwrap_or_else(|| build_dir.join("image"));
-        let boot_disk_image =
-            env_path("BOOT_DISK_IMAGE").unwrap_or_else(|| build_dir.join("rustos-boot.img"));
+        let system_disk_image =
+            env_path("SYSTEM_DISK_IMAGE").unwrap_or_else(|| build_dir.join("rustos-system.img"));
+        let esp_disk_image =
+            env_path("ESP_DISK_IMAGE").unwrap_or_else(|| build_dir.join("rustos-esp.img"));
         let ch_artifact_dir = artifact_dir.join("cloud-hypervisor/55.0");
         let cloud_hypervisor_bin = env_path("KVM_CLOUD_HYPERVISOR_BIN")
             .unwrap_or_else(|| ch_artifact_dir.join("cloud-hypervisor"));
@@ -167,7 +173,8 @@ impl Config {
             artifact_dir,
             logs_dir,
             image_dir,
-            boot_disk_image,
+            system_disk_image,
+            esp_disk_image,
         })
     }
 

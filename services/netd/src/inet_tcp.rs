@@ -540,8 +540,9 @@ pub(super) fn tcp_receive_closed(socket: &tcp::Socket) -> bool {
     )
 }
 
-/// Readiness of one AF_INET socket. The caller has already advanced the
-/// stack, so a batch pays for one `poll_budget` instead of one per socket.
+/// Readiness of one AF_INET socket with the stack held stable. Records any
+/// affected source for the caller's single readiness-generation settlement;
+/// IPC poll replies settle before exposing that generation.
 pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u32) -> Result<u32, i32> {
     let inet = state.inet_sockets.get(&token).ok_or(libc::EBADF)?;
     let transport = inet.transport;
@@ -570,10 +571,14 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
     state.inet_stack()?;
     let rx_stream_ready =
         requested & linux_abi::POLLIN as u32 != 0 && state.stream_tx.rx_has_data_or_eof(token);
-    let credited = (requested & linux_abi::POLLOUT as u32 != 0 && state.stream_tx.contains(token))
-        .then(|| state.tcp_stream_writable(token));
+    let attached = state.stream_tx.contains(token);
     let stack = state.inet.as_mut().unwrap();
-    let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
+    let socket = stack.sockets.get::<tcp::Socket>(tcp_handle);
+    let writable = requested & linux_abi::POLLOUT as u32 != 0 && if attached {
+        socket.may_send() && state.stream_tx.tx_has_space(token, socket)
+    } else {
+        socket.can_send()
+    };
     let rx_closed = tcp_receive_closed(socket);
     let mut revents = 0_u32;
     if requested & linux_abi::POLLIN as u32 != 0
@@ -581,7 +586,7 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
     {
         revents |= linux_abi::POLLIN as u32;
     }
-    if requested & linux_abi::POLLOUT as u32 != 0 && credited.unwrap_or_else(|| socket.can_send()) {
+    if writable {
         revents |= linux_abi::POLLOUT as u32;
     }
     if requested & linux_abi::POLLRDHUP as u32 != 0 && rx_closed {
@@ -592,6 +597,16 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
     }
     if !socket.is_open() {
         revents |= linux_abi::POLLHUP as u32;
+    }
+    if attached && (requested & linux_abi::POLLOUT as u32 != 0
+        || requested & linux_abi::POLLIN as u32 != 0 && revents & linux_abi::POLLIN as u32 == 0)
+    {
+        // Kernel RX consumption and TX production can remove readiness
+        // without a stack mutation. Record that observation before exposing
+        // a wait generation so renewed progress advances it. While this
+        // lock is held only the kernel can move ring cursors, and it cannot
+        // turn either of these false data levels into a true level.
+        state.inet_sockets.mark_dirty(token);
     }
     Ok(revents)
 }

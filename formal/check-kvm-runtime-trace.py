@@ -58,7 +58,7 @@ def main() -> int:
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument(
         "--boot-image", type=Path,
-        help="exact image launched by this private run (default: root/build/rustos-boot.img)",
+        help="exact image launched by this private run (default: root/build/rustos-system.img)",
     )
     parser.add_argument("--registry", type=Path, required=True)
     parser.add_argument("--topology", required=True)
@@ -250,7 +250,7 @@ def main() -> int:
     trace_sha256 = hashlib.sha256(args.trace.read_bytes()).hexdigest()
     registry_sha256 = hashlib.sha256(args.registry.read_bytes()).hexdigest()
     current_source_sha256 = source_tree_sha256(args.root.resolve())
-    boot_image = args.boot_image or args.root / "build/rustos-boot.img"
+    boot_image = args.boot_image or args.root / "build/rustos-system.img"
     rustos_boot_image_sha256 = hashlib.sha256(boot_image.read_bytes()).hexdigest()
     dvm_manifest_sha256 = hashlib.sha256(
         (

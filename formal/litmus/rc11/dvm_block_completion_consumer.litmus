@@ -1,0 +1,15 @@
+C DvmBlockCompletionConsumer
+"Kernel finishes completion record reads before relay reuses completion ring; abstract coherent WB atomic record, not the C watchdog handoff"
+{ cursor=0; record=1; }
+
+P0(atomic_int *cursor, atomic_int *record) {
+    int before = atomic_load_explicit(record, memory_order_relaxed);
+    atomic_store_explicit(cursor, 1, memory_order_release);
+}
+
+P1(atomic_int *cursor, atomic_int *record) {
+    int seen = atomic_load_explicit(cursor, memory_order_acquire);
+    atomic_store_explicit(record, 2, memory_order_relaxed);
+}
+
+exists (0:before=2 /\ 1:seen=1)

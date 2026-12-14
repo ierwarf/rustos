@@ -1,0 +1,16 @@
+C GpuRevokeResetMutant
+"With only Acquire/Release the revoker can see retired state while the resetter sees no revoke"
+{ retired=0; activating=1; revoked=0; state=0; }
+
+P0(atomic_int *revoked, atomic_int *state) {
+    atomic_store_explicit(revoked, 1, memory_order_release);
+    int phase = atomic_load_explicit(state, memory_order_acquire);
+}
+
+P1(atomic_int *revoked, atomic_int *state, int *retired, int *activating) {
+    int began = atomic_compare_exchange_strong_explicit(state, retired, 1, memory_order_acq_rel, memory_order_acquire);
+    int activated = atomic_compare_exchange_strong_explicit(state, activating, 2, memory_order_acq_rel, memory_order_acquire);
+    int cancelled = atomic_load_explicit(revoked, memory_order_acquire);
+}
+
+exists (0:phase=0 /\ 1:began=1 /\ 1:activated=1 /\ 1:cancelled=0)

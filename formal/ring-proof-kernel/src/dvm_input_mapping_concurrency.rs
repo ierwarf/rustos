@@ -37,6 +37,96 @@ macro_rules! cases {
             }
 
             #[test]
+            fn dvm_input_installer_cannot_overtake_retirement_publication() {
+                $run(|| {
+                    let s = Arc::new((AtomicUsize::new(1), AtomicBool::new(true), Payload(($new)(42))));
+                    let unmap = s.clone();
+                    let retire = thread::spawn(move || unpublish_mapping(&unmap.0, &unmap.1, |address| {
+                        assert_eq!(address, 1);
+                        // Model a preemption during unmap, before publishing
+                        // absence. This point also makes early publication
+                        // observable under Shuttle's cooperative scheduler.
+                        thread::yield_now();
+                        ($write)(&unmap.2.0, 0);
+                    }));
+                    // An installer may miss the retirement on this pass; if
+                    // it admits a replacement it must see the completed unmap.
+                    let installed_now = !s.1.load(Ordering::Acquire);
+                    if installed_now {
+                        assert_eq!(s.0.load(Ordering::Acquire), 0);
+                        assert_eq!(($read)(&s.2.0), 0, "admission overtook the retired aperture");
+                        ($write)(&s.2.0, 84);
+                    }
+                    retire.join().unwrap();
+                    assert_eq!(($read)(&s.2.0), if installed_now { 84 } else { 0 });
+                });
+            }
+
+            #[test]
+            fn dvm_input_revoke_waits_for_copy_before_reinstalling() {
+                $run(|| {
+                    struct Aperture {
+                        lifecycle: TransportLifecycle,
+                        installed: AtomicBool,
+                        generation: AtomicU64,
+                        address: AtomicUsize,
+                        payload: Payload,
+                    }
+                    impl Aperture {
+                        fn finish_revoke(&self) -> bool {
+                            let mut retired = false;
+                            finish_retirement(&self.lifecycle, |epoch| {
+                                assert_eq!(epoch, 1);
+                                unpublish_mapping(&self.address, &self.installed, |address| {
+                                    assert_eq!(address, 1);
+                                    // Accesses are tracked by Loom. Neither the
+                                    // revoke nor reuse can overlap the old copy.
+                                    ($write)(&self.payload.0, 0);
+                                });
+                                retired = true;
+                            });
+                            retired
+                        }
+                    }
+                    let s = Arc::new(Aperture {
+                        lifecycle: TransportLifecycle::detached(), installed: AtomicBool::new(true),
+                        generation: AtomicU64::new(1), address: AtomicUsize::new(1), payload: Payload(($new)(42)),
+                    });
+                    assert!(s.lifecycle.activate(1));
+                    let (claim, epoch, address) = claim_mapping(&s.installed, &s.generation, &s.address, &s.lifecycle).unwrap();
+                    assert_eq!((epoch, address), (1, 1));
+                    let revoke = s.clone();
+                    let finisher = thread::spawn(move || {
+                        revoke.lifecycle.request_drain();
+                        revoke.finish_revoke()
+                    });
+                    // The old copy retains the claim even if the lifecycle
+                    // becomes Draining before its last byte is accessed.
+                    assert_eq!(($read)(&s.payload.0), 42);
+                    drop(claim);
+                    if !finisher.join().unwrap() {
+                        assert!(s.finish_revoke());
+                    }
+                    assert!(!s.finish_revoke(), "only the drain owner may unmap");
+                    assert!(!s.installed.load(Ordering::Acquire));
+                    assert_eq!(s.address.load(Ordering::Acquire), 0);
+                    assert_eq!(($read)(&s.payload.0), 0);
+                    assert!(s.lifecycle.try_claim(1).is_none());
+                    // These are the release-order installation edges; the
+                    // address is an identity, not a real BAR mapping.
+                    ($write)(&s.payload.0, 84);
+                    s.address.store(2, Ordering::Release);
+                    s.generation.store(2, Ordering::Release);
+                    assert!(s.lifecycle.activate(2));
+                    s.installed.store(true, Ordering::Release);
+                    let (claim, epoch, address) = claim_mapping(&s.installed, &s.generation, &s.address, &s.lifecycle).unwrap();
+                    assert_eq!((epoch, address), (2, 2));
+                    assert_eq!(($read)(&s.payload.0), 84);
+                    assert!(claim.validate_current());
+                });
+            }
+
+            #[test]
             fn dvm_input_mapping_claim_pins_aperture_through_drain() {
                 $run(|| {
                     struct State {
@@ -79,7 +169,7 @@ cases!(loom_case, loom, loom_src, loom::model, loom::cell::UnsafeCell<usize>,
     |v| loom::cell::UnsafeCell::new(v),
     |c: &loom::cell::UnsafeCell<usize>| c.with(|p| unsafe { *p }),
     |c: &loom::cell::UnsafeCell<usize>, v| c.with_mut(|p| unsafe { *p = v }));
-cases!(shuttle_case, shuttle, shuttle_src, |f| shuttle::check_random(f, 100), core::cell::UnsafeCell<usize>,
-    |v| core::cell::UnsafeCell::new(v),
-    |c: &core::cell::UnsafeCell<usize>| unsafe { *c.get() },
-    |c: &core::cell::UnsafeCell<usize>, v| unsafe { *c.get() = v });
+cases!(shuttle_case, shuttle, shuttle_src, |f| shuttle::check_random(f, 100), shuttle::sync::atomic::AtomicUsize,
+    |v| shuttle::sync::atomic::AtomicUsize::new(v),
+    |c: &shuttle::sync::atomic::AtomicUsize| c.load(shuttle::sync::atomic::Ordering::Relaxed),
+    |c: &shuttle::sync::atomic::AtomicUsize, v| c.store(v, shuttle::sync::atomic::Ordering::Relaxed));

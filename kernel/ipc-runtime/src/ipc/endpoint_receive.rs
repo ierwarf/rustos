@@ -9,6 +9,7 @@
 //! - **Forbidden:** no allocation, blocking, or policy decisions under the guard.
 //! - **Evidence:** endpoint-receiver-wakeup and the receive transaction tests.
 
+use super::endpoint_priority::ReceiverEnrollment;
 use super::*;
 
 /// `Waiting` is endpoint publication, not a scheduler block commit. The caller
@@ -225,31 +226,13 @@ fn receive_or_wait_payload_with<const N: usize>(
                 object.history.record(b'T', object.pending_len().min(255) as u8, receiver_task_id);
                 return Ok(EndpointReceivePayload::Queued(received));
             }
-            // Cleared even when the wait has already expired: the receiver is
-            // returning to its sources now, which is what the notification asked.
-            let notified = consume_notification && core::mem::take(&mut object.notified);
-            if !may_wait || notified {
-                return Ok(EndpointReceivePayload::Empty);
+            match object.enroll_receiver(receiver_task_id, request_capacity, may_wait, consume_notification) {
+                ReceiverEnrollment::Empty => Ok(EndpointReceivePayload::Empty),
+                ReceiverEnrollment::Waiting => Ok(EndpointReceivePayload::Waiting),
+                ReceiverEnrollment::Full => Err(IpcError::NoMemory),
             }
-            register_receiver(object, receiver_task_id, request_capacity)?;
-            Ok(EndpointReceivePayload::Waiting)
         })
         .ok_or(IpcError::InvalidHandle)?
-}
-
-/// Receivers parked on an endpoint when it was notified, to be woken by the
-/// caller. A receiver stays published until it withdraws itself, exactly as it
-/// does after a timer wake, so a request that arrives first still finds it.
-#[derive(Clone, Copy, Debug)]
-pub struct EndpointNotifyWake {
-    receivers: [u64; super::MAX_ENDPOINT_WAITERS],
-    len: usize,
-}
-
-impl EndpointNotifyWake {
-    pub fn receivers(&self) -> &[u64] {
-        &self.receivers[..self.len]
-    }
 }
 
 /// Latch one coalescing notification on `endpoint` and name the receivers to
@@ -271,19 +254,9 @@ pub fn notify_endpoint(
             if !owner && (object.notify_services & caller_services) == 0 {
                 return Err(IpcError::PermissionDenied);
             }
-            Ok(latch_notification(object))
+            Ok(object.latch_notification())
         })
         .ok_or(IpcError::InvalidHandle)?
-}
-
-fn latch_notification(object: &mut EndpointObject) -> EndpointNotifyWake {
-    object.notified = true;
-    let mut wake = EndpointNotifyWake { receivers: [0; super::MAX_ENDPOINT_WAITERS], len: 0 };
-    for waiter in object.waiting_receivers.iter().take(super::MAX_ENDPOINT_WAITERS) {
-        wake.receivers[wake.len] = waiter.task_id;
-        wake.len += 1;
-    }
-    wake
 }
 
 /// Publication and withdrawal of an opted-in service are also wake hints.
@@ -294,7 +267,7 @@ pub fn notify_service_lifecycle(service_id: u64, wake: impl FnMut(EndpointNotify
     if service_id >= 64 { return; }
     let bit = 1_u64 << service_id;
     ENDPOINTS.visit_mut_then(
-        |_, object| (object.notify_services & bit != 0).then(|| latch_notification(object)),
+        |_, object| (object.notify_services & bit != 0).then(|| object.latch_notification()),
         wake,
     );
 }
@@ -450,6 +423,10 @@ pub(super) fn take_queued_request_payload(
                 return (Err(IpcError::BufferTooSmall), true);
             }
             let request = core::mem::take(&mut message.request);
+            #[cfg(rustos_ipc_phase_profile)]
+            {
+                message.timing.received_tsc = nucleus_core::debug::phase_profile::phase_now();
+            }
             let attached_handles = core::mem::take(&mut message.attached_handles);
             (
                 Ok((
@@ -471,36 +448,5 @@ pub(super) fn take_queued_request_payload(
         object.consume_pending(lane, message_id);
         return outcome.map(Some);
     }
-}
-
-pub(super) fn register_receiver(
-    object: &mut EndpointObject,
-    task_id: u64,
-    request_capacity: usize,
-) -> Result<(), IpcError> {
-    if let Some(waiter) = object
-        .waiting_receivers
-        .iter_mut()
-        .find(|w| w.task_id == task_id)
-    {
-        waiter.request_capacity = request_capacity;
-        // The receiver is polling again; any sender's claim on this entry is
-        // moot because its request is already queued where this receive looks.
-        waiter.reservation = 0;
-        object.history.record(b'r', 0, task_id);
-    } else {
-        if !object.waiter_capacity_available() {
-            return Err(IpcError::NoMemory);
-        }
-        object
-            .waiting_receivers
-            .push_back(endpoint_priority::EndpointReceiverWaiter {
-                task_id,
-                request_capacity,
-                reservation: 0,
-            });
-        object.history.record(b'R', object.waiting_receivers.len().min(255) as u8, task_id);
-    }
-    Ok(())
 }
 

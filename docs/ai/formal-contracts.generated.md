@@ -2,20 +2,20 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `2533f69481ac5768b19720289c29f25e69456ee317058246f9a83b3a62ecf088`
+- Registry SHA-256: `dc4f90033c525ac7e2026ca8f920c25c1e9bb4114695f8008437f767e7a51c61`
 - Models: `162`
-- Whole flows: `85`
-- Transitions: `1045`
+- Whole flows: `86`
+- Transitions: `1051`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1604`
+- Exact source witnesses: `1610`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`
 - Intentional-terminal exceptions: `87` (ceiling `87`)
 - Cyclic strongly connected components: `60`
 - Supporting model bindings: `139`
-- Explicit critical/high risk surfaces: `282`
-- Additional source mappings: `436`
+- Explicit critical/high risk surfaces: `284`
+- Additional source mappings: `442`
 
 | Flow | Severity | Owners | Models | Requirements | Hazards | Sinks |
 | --- | --- | --- | --- | ---: | ---: | --- |
@@ -43,6 +43,7 @@
 | `dvm-block-startup` | `critical` | kernel-compat, kernel-io-manager, linux-dvm, storage-dvm, storaged, xtask-kvm | dvm-block-startup/DvmBlockStartup, dvm-block-transport/DvmBlockTransport | 18 | 18 | timed-out, using |
 | `dvm-control-ingress` | `critical` | hostd | dvm-control-endpoint/DvmControlEndpoint | 3 | 3 | authenticated, revoked |
 | `dvm-display-ingress` | `critical` | kernel-io-manager, uiserver | dvm-display-readiness/DvmDisplayReadiness | 7 | 7 | ready, rejected, revoked, unavailable |
+| `dvm-gpu-rpc-ingress` | `critical` | kernel-io-manager | dvm-transport-lifecycle/DvmTransportLifecycle | 6 | 6 | completed, rejected, revoked |
 | `dvm-input-ingress` | `critical` | inputd, kernel-io-manager | dvm-input-ring/DvmInputRing, dvm-transport-lifecycle/DvmTransportLifecycle | 9 | 9 | delivered, rejected, revoked |
 | `dvm-network-ingress` | `critical` | kernel-io-manager, netd | dvm-network-ring/DvmNetworkRing | 8 | 8 | delivered, rejected, revoked |
 | `dvm-read-cache` | `critical` | storaged | dvm-read-cache/DvmReadCache | 8 | 8 | cache-served, fill-failed, fresh-served, mutated, restarted, stale |

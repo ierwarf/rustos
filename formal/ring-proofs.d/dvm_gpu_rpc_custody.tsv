@@ -1,0 +1,12 @@
+source	dvm_gpu_rpc_custody	lane_dvm_gpu_rpc	0	loom,shuttle	kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs	exact GPU RPC reply and fence keys plus acquire/release cursor publication
+proof	dvm-gpu-rpc-publication	loom+shuttle	dvm_gpu_rpc_custody	gpu_rpc_payload_and_credit_publish_in_order	observe both payload directions and release the read credit only after copying
+proof	dvm-gpu-rpc-exact-abandon	loom+shuttle	dvm_gpu_rpc_custody	gpu_rpc_abandon_holds_slot_until_exact_reply	wrong ticket, context or op cannot release a timed-out request slot
+proof	dvm-gpu-rpc-fence-retirement	loom+shuttle	dvm_gpu_rpc_custody	gpu_rpc_close_and_signal_do_not_leak_or_rebind_a_fence	exact late signal races close and slot reuse without leaking or signaling the next fence
+proof	dvm-gpu-rpc-fence-grant	loom+shuttle	dvm_gpu_rpc_custody	gpu_rpc_abandoned_submit_cannot_grant_reused_credit	a signal before grant or a late grant cannot claim another submit's credit
+source	dvm_gpu_rpc_wait	lane_dvm_gpu_rpc	0	loom,shuttle	kernel/io-manager/src/io/dvm_gpu_rpc/wait.rs	bounded waiter ownership and IRQ arm recheck
+rule	dvm_gpu_rpc_wait	[const { AtomicU64::new(0) }; N]	core::array::from_fn(|_| AtomicU64::new(0))
+proof	dvm-gpu-rpc-irq-arm	loom+shuttle	dvm_gpu_rpc_wait	gpu_rpc_waiter_publication_cannot_miss_irq	IRQ sees published waiter or post-arm recheck sees its epoch
+proof	dvm-gpu-rpc-irq-ends-slice	loom+shuttle	dvm_gpu_rpc_wait	gpu_rpc_unrelated_irq_ends_slice_instead_of_retrying_arm	an IRQ which cancels the scheduler arm also exits the timer slice even before the exact reply arrives
+proof	dvm-gpu-rpc-irq-custody	loom+shuttle	dvm_gpu_rpc_wait	gpu_rpc_fence_waiters_do_not_displace_each_other	full table refuses registration and racing reuse cannot clear another registration
+source	app_backing_control	lane_dvm_gpu_rpc	0	loom,shuttle	apps/wayclick/src/app_backing_probe/control.rs	exact G0 test payload publication and completion observation
+proof	app-backing-cpu-publication	loom+shuttle	app_backing_control	app_backing_probe_cpu_publication_and_completion	final destination publication is seen before checking the source; completion publishes copied CPU pixels

@@ -1,0 +1,5 @@
+source	cow_mapping_growth	root	0	loom,shuttle	kernel/mm/src/memory/phys/frame_descriptor_ledger/mapping_growth.rs	bounded append-only COW directory and free-list publication
+rule	cow_mapping_growth	[const { AtomicPtr::new(ptr::null_mut()) }; N]	core::array::from_fn(|_| AtomicPtr::new(ptr::null_mut()))
+rule	cow_mapping_growth	pub(super)	pub(crate)
+proof	cow-growth-list-race	loom+shuttle	cow_mapping_growth	cow_growth_racing_pop_preserves_the_whole_chain	publishing a new block racing a pop never lets the consumer see an uninitialized directory or resurrect the old head
+proof	cow-growth-unique-writer	loom+shuttle	cow_mapping_growth	cow_growth_has_one_writer_for_each_slot	concurrent grow requests cannot both publish the last vacant slot

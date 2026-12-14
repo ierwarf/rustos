@@ -965,7 +965,7 @@ pub(super) fn apply_interface_snapshot(state: &mut NetState, current: InterfaceS
 
 /// Poll/receive hook: only a `NETLINK_ROUTE` socket that is itself a group
 /// member can be waiting for an interface event, so only it pays for the comparison.
-pub(super) fn refresh_for_member(state: &mut NetState, token: u64) {
+pub(super) fn refresh_for_member(state: &mut NetState, token: u64) -> bool {
     let member = state
         .netlink_sockets
         .get(&token)
@@ -973,6 +973,7 @@ pub(super) fn refresh_for_member(state: &mut NetState, token: u64) {
     if member {
         publish_interface_changes(state);
     }
+    member
 }
 
 /// `setsockopt(SOL_NETLINK, ...)`: membership options and `NETLINK_NO_ENOBUFS`.

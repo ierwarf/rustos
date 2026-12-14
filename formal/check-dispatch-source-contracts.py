@@ -482,12 +482,13 @@ ordered(body(cpu_source, 'commit_context_switch'), ['asm!("mov {}, rsp"',
     'hardware callback observes actual machine RSP before shared ACK algorithm')
 ordered(body(cpu_source, 'commit_context_switch_at_rsp'), ['dispatch_turn::begin_commit(',
     'commit.assert_arrived(logical_index, rsp)',
+    'resident::parking_generation(outgoing)',
     'TRANSITION_ACTIVE[logical_index].store(false',
-    'resident::commit_outgoing(logical_index, outgoing, commit.physical_banks())',
-    'commit.finish()'], 'checked actual RSP precedes both original bank ACKs and reopening')
+    'resident::commit_outgoing(',
+    'commit.finish()'], 'checked actual RSP precedes both original bank ACKs and reopening; the parking ticket is read before the transition clears')
 resident_source = (base / 'resident.rs').read_text()
 ordered(body(resident_source, 'commit_outgoing'), ['cpu_leases::take_outgoing(cpu)',
-    'banks::take_outgoing(cpu)', 'parkable(from, &pin, &permit)', 'kernel_frame_rsp(cpu, from, generation)',
+    'banks::take_outgoing(cpu)', 'let Some(generation) = generation else { return }', 'kernel_frame_rsp(cpu, from, generation)',
     'outgoing_arch(cpu, from)', 'park(from, generation'],
     'the RSP ACK parks both outgoing loans together or releases both')
 rsp_handoff = (base / 'rsp_handoff.rs').read_text()
@@ -683,9 +684,29 @@ ordered(body(wake, 'receive_call'), ['retained_wake_admitted(binding,',
 ordered(body(wake, 'retained_wake_admitted'), ['TypedWake::capture(&binding, kind, id)',
     '!before_wake(&binding)', 'TaskExecutionOwner::Current(', 'frame_readers::acquire(&pin, cpu)',
     '!defer_terminal &&', 'terminal_quarantine::publish(stop)',
-    'clear_wait(slot, typed.as_ref())', 'let outcome = publish(slot, target, cpu)',
+    'if !runnable', 'clear_wait(slot, typed.as_ref())',
+    'match clear_wait_if_custody(slot, typed.as_ref())',
+    'WakeWaitCustody::Refused => return Err(false)', 'WakeWaitCustody::NeedsBlockedPublish',
+    'if publish_clearing(slot, target, cpu, typed.as_ref()).is_err()',
     'on_wake(&binding)', 'drop(reader)', 'drop(pin)', 'drop(typed)', 'Ok(binding)'],
     'original receive pending phase encloses billing before wake and original reader through FIFO')
+ordered(body(wake, 'publish_clearing'), [
+    'let clear = |claimed_slot: usize|', 'typed.clear_after_blocked_publish()',
+    'clear_wake(claimed_slot)', 'cleared_on_publish.set(ok)',
+    'publish_local_wake_clearing(slot, target, weight, clear)',
+    'publish_remote_wake_clearing(slot, target, weight, clear)',
+    'RemoteWakeOutcome::Rejected => Err(())', 'typed.is_some() && !cleared_on_publish.get()',
+    'typed.try_clear_if_custody()'],
+    'failed blocked publication must not retire the original wait; already-owned clears only exact custody')
+ordered(body((base / 'runqueue/return_publication.rs').read_text(),
+    'publish_blocked_wake_inner_clearing'), ['claim_blocked_wake(',
+    'BlockedWake::Claimed(committed) =>', 'run_queue_inserted(&rq)',
+    'on_claimed(slot)', 'RemoteWakeOutcome::Published'],
+    'local wait retirement follows a successful owner claim under the queue guard')
+ordered(body((base / 'runqueue/ipc_handoff.rs').read_text(), 'publish_remote_wake_clearing'), [
+    'transition(slot, owner, OwnerEvent::WakeRemote, Some(target_cpu))',
+    'committed.into_duty()', 'on_claimed(slot)', 'duty.publish_mailbox(weight)'],
+    'remote wait retirement follows the owner claim and precedes mailbox publication')
 ipc_ops_text = Path('kernel/compat/src/user/syscall/linux/ipc_ops.rs').read_text()
 enqueue_wake = body(ipc_ops_text, 'enqueue_wake_after_published')
 enqueue = body(ipc_ops_text, 'enqueue_call_and_wake_with_handles_for_task')

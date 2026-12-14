@@ -1,0 +1,18 @@
+C RootdPressureSnapshotMutant
+"Removing the writer fence permits accepting a mixed pressure snapshot"
+{ seq=2; realm_job=0; }
+
+P0(atomic_int *seq, atomic_int *realm_job) {
+    atomic_store_explicit(seq, 3, memory_order_release);
+    atomic_store_explicit(realm_job, 1, memory_order_relaxed);
+    atomic_store_explicit(seq, 4, memory_order_release);
+}
+
+P1(atomic_int *seq, atomic_int *realm_job) {
+    int before = atomic_load_explicit(seq, memory_order_acquire);
+    int job = atomic_load_explicit(realm_job, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    int after = atomic_load_explicit(seq, memory_order_relaxed);
+}
+
+exists (1:before=2 /\ 1:job=1 /\ 1:after=2)

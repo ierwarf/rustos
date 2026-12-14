@@ -1,0 +1,6 @@
+source	winsrv_publication	root	3	loom,shuttle	services/winsrvd/src/publication.rs	one-writer session publication shared with Wine readers
+rule	winsrv_publication	pub(super) fn	pub(crate) fn
+mirror	winsrv_publication	services/winsrvd/src/session.rs	publication::object_write(self.word(offset), || {
+mirror	winsrv_publication	services/winsrvd/src/session.rs	publication::entry_publish(word, uniq, || {
+proof	winsrv-object-snapshot	loom+shuttle	winsrv_publication	object_snapshot_rejects_mixed_update	observing equal even words accepts only the corresponding payload and object identity in the atomic projection
+proof	winsrv-entry-snapshot	loom+shuttle	winsrv_publication	entry_snapshot_rejects_mixed_reuse	observing the same exact nonzero uniq around a read cannot admit a mixed old and replacement entry in the atomic projection

@@ -150,6 +150,8 @@ pub const APP_BUFFER_BROKER_TEARDOWN_EPOCH: u32 = 7;
 pub const APP_BUFFER_BROKER_WAIT_TEARDOWN: u32 = 8;
 /// `st_rdev` of a genuine app DMA-BUF handle (major 0x5250, minor 0x44).
 pub const APP_BUFFER_STAT_RDEV: u64 = (0x5250 << 8) | 0x44;
+/// `st_rdev` of a genuine DVM virtio-gpu PRIME DMA-BUF handle (major 0x5250, minor 0x45).
+pub const VIRTGPU_PRIME_STAT_RDEV: u64 = (0x5250 << 8) | 0x45;
 pub const APP_BUFFER_IPC_VERSION: u32 = 1;
 pub const APP_BUFFER_IPC_ALLOCATE: u32 = 1;
 
@@ -190,6 +192,44 @@ pub struct DevmgrdAppBufferRequest {
 pub struct DevmgrdAppBufferResponse {
     pub version: u32,
     pub status: i32,
+}
+
+pub const DEVMGRD_RENDER_POLICY_ABI_VERSION: u32 = 1;
+pub const DEVMGRD_RENDER_OP_OPEN_ADMIT: u32 = 1;
+pub const DEVMGRD_RENDER_OP_CLOSE_RELEASE: u32 = 2;
+
+/// Ring3 policy request sent to `devmgrd` for `/dev/dri/renderD128` open
+/// admission and context release / fault strike accounting.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DevmgrdRenderPolicyRequest {
+    pub version: u32,
+    pub op: u32,
+    pub pid: u64,
+    pub tid: u64,
+    pub owner_generation: u64,
+    pub open_flags: u64,
+    pub lease_token: u64,
+    pub context_id: u32,
+    pub had_fault: u32,
+    pub reserved0: u64,
+}
+
+/// Ring3 policy grant / release reply from `devmgrd`. `status` is 0 on
+/// success or a positive Linux errno on refusal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DevmgrdRenderPolicyResponse {
+    pub version: u32,
+    pub status: i32,
+    pub rights: u64,
+    pub lease_token: u64,
+    pub max_buffer_objects: u32,
+    pub max_inflight: u32,
+    pub max_submits_per_sec: u32,
+    pub reserved0: u32,
+    pub max_gpu_bytes: u64,
+    pub max_visible_bytes: u64,
 }
 
 /// Linux-ABI client syscall: allocate one app DMA-BUF. The fd is the return
@@ -399,6 +439,12 @@ pub const PROC_FACTS_OP_THREAD: u16 = 2;
 /// Hardware CPUs the kernel admitted (not the caller's affinity mask): an
 /// 8-byte little-endian bitmask. `pid` and `tid` must be zero.
 pub const PROC_FACTS_OP_ONLINE_CPUS: u16 = 3;
+/// PCI identity of the DVM's virtio-gpu render device, as the 16 bytes of
+/// `DvmGpuRpcIdentity::encode` (vendor, device, subsystem vendor/device,
+/// domain as little-endian u16, then bus, dev, func, revision, two zero
+/// bytes). Fails with `ENODEV` until the render worker is ready. `pid` and
+/// `tid` must be zero.
+pub const PROC_FACTS_OP_RENDER_IDENTITY: u16 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1085,6 +1131,8 @@ pub const VFS_ATTR_MTIME_NOW: u64 = 32;
 /// Only `VFS_MKNOD_S_IFSOCK` (the `bind(2)` name of an `AF_UNIX` socket) and
 /// `VFS_MKNOD_S_IFREG` create a node; `S_IFIFO` is `EOPNOTSUPP`, `S_IFCHR` and
 /// `S_IFBLK` are `EPERM`. An existing name is `EEXIST`. No handle is returned.
+/// On socket creation, `value`/`aux` carry the exact mount id and node id
+/// from the create transaction, not from a subsequent pathname lookup.
 pub const VFS_IPC_OP_MKNOD: u16 = 34;
 /// `fchmodat(dirfd, path, mode)`: `dirfd`/`path` as `OPENAT`, `arg0` the new
 /// permission bits (only `07777` is kept). Follows a trailing symlink.
@@ -1185,6 +1233,12 @@ pub const VFS_IPC_OP_BULK_READ: u16 = 46;
 pub const VFS_IPC_OP_CHECKPOINT_ACK_BATCH: u16 = 47;
 /// Poll/arm Windows `NtNotifyChangeDirectoryFile` watch events on an open directory.
 pub const VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL: u16 = 48;
+/// Follow the path, require a socket writable by the effective caller and
+/// return its mount and node identity (`value`/`aux`). No descriptor or payload.
+pub const VFS_IPC_OP_UNIX_SOCKET_LOOKUP: u16 = 49;
+/// Unlink a name only if it still names the supplied socket (mount in `arg1`,
+/// node in `arg2`) and the ordinary parent and sticky-directory checks pass.
+pub const VFS_IPC_OP_UNIX_SOCKET_ROLLBACK: u16 = 50;
 pub const VFS_CLOSE_ACK_BATCH_MAX: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1575,6 +1629,11 @@ pub const VFS_IPC_HANDLE_KIND_INOTIFY: u16 = 4;
 /// a remote VFS device description only for this explicit service decision;
 /// it must not classify the path in ring0.
 pub const VFS_DEVICE_ACCESS_DRM_COMPAT: u16 = 0x0100;
+/// vfsd-selected route for `/dev/dri/renderD128`: the virtio-gpu render-node
+/// ioctl surface forwarded to the DVM render worker. Slots 0x0101..=0x0104 are
+/// the null/urandom/zero/full pseudo devices.
+/// Application DRM render node; distinct from the DRM display/KMS route.
+pub const VFS_DEVICE_ACCESS_DRM_RENDER: u16 = 0x0105;
 pub const DEVMGRD_IPC_ABI_VERSION: u16 = 1;
 pub const DEVMGRD_IPC_OP_LOOKUP: u16 = 1;
 pub const DEVMGRD_IPC_OP_READDIR: u16 = 2;
@@ -1819,7 +1878,7 @@ pub const VFS_LIFECYCLE_EXEC_CLOEXEC: u16 = 2;
 pub const VFS_LIFECYCLE_EXIT: u16 = 3;
 pub const VFS_LIFECYCLE_DUP: u16 = 4;
 pub const VFS_LIFECYCLE_CLOSE: u16 = 5;
-pub const BLOCK_BROKER_ABI_VERSION: u16 = 4;
+pub const BLOCK_BROKER_ABI_VERSION: u16 = 5;
 pub const BLOCK_BROKER_OP_DVM_INFO: u16 = 1;
 pub const BLOCK_BROKER_OP_DVM_SUBMIT_READ: u16 = 2;
 pub const BLOCK_BROKER_OP_DVM_SUBMIT_WRITE: u16 = 3;
@@ -2699,12 +2758,50 @@ impl Default for CommercialMaxProtocolRequest {
     }
 }
 
+/// `CommercialMaxProtocolHeader::flags` of a storaged DVM block operation
+/// selects the target disk (0 is the boot disk). No other operation or
+/// protocol has header flags.
+pub const COMMERCIAL_MAX_STORAGED_DISK_MASK: u16 = 0x7;
+const _: () = assert!(COMMERCIAL_MAX_STORAGED_DISK_MASK as u32 + 1 >= 8);
+
+pub const fn storaged_op_selects_disk(protocol: u16, op: u16) -> bool {
+    protocol == COMMERCIAL_MAX_PROTOCOL_STORAGED
+        && matches!(
+            op,
+            COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO
+                | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ
+                | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE
+                | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH
+                | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK
+                | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK
+        )
+}
+
+impl CommercialMaxProtocolHeader {
+    /// Target disk of a storaged block operation.
+    pub const fn storaged_disk(&self) -> u32 {
+        (self.flags & COMMERCIAL_MAX_STORAGED_DISK_MASK) as u32
+    }
+
+    /// Select `disk` (at most 7) on a storaged block operation header.
+    pub fn set_storaged_disk(&mut self, disk: u32) {
+        debug_assert!(disk <= COMMERCIAL_MAX_STORAGED_DISK_MASK as u32);
+        self.flags = (self.flags & !COMMERCIAL_MAX_STORAGED_DISK_MASK)
+            | (disk as u16 & COMMERCIAL_MAX_STORAGED_DISK_MASK);
+    }
+}
+
 impl CommercialMaxProtocolRequest {
     /// Validates the transport envelope shared by every commercial protocol.
     /// Protocol and operation-specific fields remain the service's responsibility.
     pub fn has_valid_envelope(&self) -> bool {
+        let allowed_flags = if storaged_op_selects_disk(self.header.protocol, self.header.op) {
+            COMMERCIAL_MAX_STORAGED_DISK_MASK
+        } else {
+            0
+        };
         self.header.version == COMMERCIAL_MAX_PROTOCOL_ABI_VERSION
-            && self.header.flags == 0
+            && self.header.flags & !allowed_flags == 0
             && self.path_len as usize <= self.path.len()
             && self.payload_len as usize <= self.payload.len()
     }
@@ -3043,6 +3140,7 @@ impl StoragedBulkWriteRequest {
         self.header.version == COMMERCIAL_MAX_PROTOCOL_ABI_VERSION
             && self.header.protocol == COMMERCIAL_MAX_PROTOCOL_STORAGED
             && self.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK
+            && self.header.flags & !COMMERCIAL_MAX_STORAGED_DISK_MASK == 0
             && (if self.flags == storage_write_batch::FLAG {
                 self.lba == 0 && (2..=storage_write_batch::MAX_RUNS as u64).contains(&self.block_count)
             } else {
@@ -3375,6 +3473,10 @@ pub struct RustosBlockBrokerArgs {
     pub ticket: DvmBlockTicketWire,
     pub out_ticket_ptr: u64,
     pub out_info_ptr: u64,
+    /// Target disk of INFO and submissions (`0` is the boot disk); zero for
+    /// every other operation, which names its disk through its ticket.
+    pub disk: u32,
+    pub reserved0: u32,
 }
 
 #[repr(C)]
@@ -3425,7 +3527,9 @@ pub struct DvmBlockInfoWire {
     pub logical_block_size: u32,
     pub physical_block_size: u32,
     pub flags: u32,
-    pub reserved0: u32,
+    /// Disks behind the transport, disk 0 included; the other fields describe
+    /// the disk the query named.
+    pub disk_count: u32,
 }
 
 #[repr(C)]
@@ -3460,6 +3564,11 @@ pub struct VfsIpcRequest {
 
 impl VfsIpcRequest {
     pub const fn wants_exact_control_reply(&self) -> bool {
+        // Legacy netd-delegated MKNOD uses arg3 for the caller's cwd
+        // identity, not as a framing selector.
+        if self.op == VFS_IPC_OP_MKNOD && self.flags & VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0 {
+            return false;
+        }
         if vfs_metadata_allows_exact_reply(self.op) {
             self.arg3 == VFS_METADATA_REPLY_EXACT
         } else {
@@ -3534,7 +3643,8 @@ pub struct VfsIpcResponse {
 /// Only these metadata requests assign `arg3` to reply format negotiation.
 pub const fn vfs_metadata_allows_exact_reply(op: u16) -> bool {
     matches!(op, VFS_IPC_OP_FSTAT | VFS_IPC_OP_NEWFSTATAT | VFS_IPC_OP_STATX
-        | VFS_IPC_OP_STATFS | VFS_IPC_OP_READLINKAT | VFS_IPC_OP_ACCESS | VFS_IPC_OP_FILE_LOCK)
+        | VFS_IPC_OP_STATFS | VFS_IPC_OP_READLINKAT | VFS_IPC_OP_ACCESS | VFS_IPC_OP_FILE_LOCK
+        | VFS_IPC_OP_MKNOD | VFS_IPC_OP_UNIX_SOCKET_LOOKUP | VFS_IPC_OP_UNIX_SOCKET_ROLLBACK)
 }
 
 /// Exact frames carry only the ordinary header and declared payload. Errors
@@ -3553,7 +3663,8 @@ pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<us
         VFS_IPC_OP_FILE_LOCK => len == 0 || len == VfsFileLockWire::WIRE_BYTES,
         VFS_IPC_OP_CLOSE | VFS_IPC_OP_CHECKPOINT_ACK | VFS_IPC_OP_CHECKPOINT_ACK_BATCH
         | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64
-        | VFS_IPC_OP_FSYNC | VFS_IPC_OP_LSEEK | VFS_IPC_OP_ACCESS => len == 0,
+        | VFS_IPC_OP_FSYNC | VFS_IPC_OP_LSEEK | VFS_IPC_OP_ACCESS | VFS_IPC_OP_MKNOD
+        | VFS_IPC_OP_UNIX_SOCKET_LOOKUP | VFS_IPC_OP_UNIX_SOCKET_ROLLBACK => len == 0,
         _ => false,
     };
     if valid { Some(VFS_IPC_RESPONSE_HEADER_BYTES + len) } else { None }
@@ -3770,6 +3881,136 @@ pub fn decode_two_path_payload(payload: &[u8]) -> Option<(&[u8], &[u8])> {
     }
     let mid = 4 + first_len;
     Some((&payload[4..mid], &payload[mid..]))
+}
+
+#[cfg(kani)]
+mod vfs_payload_verification {
+    use super::*;
+
+    /// A two-path payload is admitted only when its two declared lengths are
+    /// bounded and tile the buffer exactly, and the returned slices are the
+    /// bytes the lengths name: no declared length can read past the payload.
+    #[kani::proof]
+    fn two_path_payload_decodes_only_an_exact_bounded_tiling() {
+        let bytes: [u8; VFS_IPC_REQUEST_PAYLOAD_CAPACITY + 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let payload = &bytes[..len];
+        let decoded = decode_two_path_payload(payload);
+        kani::cover!(decoded.is_some());
+        kani::cover!(decoded.is_none() && len >= 4 && len <= VFS_IPC_REQUEST_PAYLOAD_CAPACITY);
+        kani::cover!(len > VFS_IPC_REQUEST_PAYLOAD_CAPACITY);
+        if len > VFS_IPC_REQUEST_PAYLOAD_CAPACITY || len < 4 {
+            assert!(decoded.is_none());
+        }
+        if let Some((first, second)) = decoded {
+            let first_len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+            let second_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+            assert!(len >= 4 && len <= VFS_IPC_REQUEST_PAYLOAD_CAPACITY);
+            assert!(first.len() == first_len && second.len() == second_len);
+            assert!(first_len <= VFS_IPC_PATH_CAPACITY && second_len <= VFS_IPC_PATH_CAPACITY);
+            assert!(4 + first_len + second_len == len);
+            assert!(first.as_ptr() == payload[4..].as_ptr());
+        }
+    }
+
+    /// Encode then decode returns the same two paths, and an encode that
+    /// succeeded wrote exactly the length it reported inside `out`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn two_path_payload_round_trips_and_never_writes_past_the_reported_length() {
+        let first_bytes: [u8; 3] = kani::any();
+        let second_bytes: [u8; 3] = kani::any();
+        let first_len: usize = kani::any();
+        let second_len: usize = kani::any();
+        kani::assume(first_len <= 3 && second_len <= 3);
+        let first = &first_bytes[..first_len];
+        let second = &second_bytes[..second_len];
+        let mut out = [0xA5_u8; 10];
+        let out_len: usize = kani::any();
+        kani::assume(out_len <= out.len());
+        let encoded = encode_two_path_payload(first, second, &mut out[..out_len]);
+        kani::cover!(encoded.is_some());
+        kani::cover!(encoded.is_none());
+        match encoded {
+            Some(total) => {
+                assert!(total == 4 + first_len + second_len && total <= out_len);
+                let Some((a, b)) = decode_two_path_payload(&out[..total]) else {
+                    panic!("an encoded payload must decode");
+                };
+                assert!(a.len() == first_len && b.len() == second_len);
+                let mut index = 0;
+                while index < first_len {
+                    assert!(a[index] == first[index]);
+                    index += 1;
+                }
+                let mut index = 0;
+                while index < second_len {
+                    assert!(b[index] == second[index]);
+                    index += 1;
+                }
+                // Bytes beyond the reported length are untouched.
+                let mut index = total;
+                while index < out.len() {
+                    assert!(out[index] == 0xA5);
+                    index += 1;
+                }
+            }
+            None => assert!(4 + first_len + second_len > out_len),
+        }
+    }
+
+    /// An exact control reply is admitted only for an operation whose payload
+    /// the table bounds, and the admitted frame always fits the response
+    /// payload buffer it will be copied into.
+    #[kani::proof]
+    fn exact_control_reply_length_is_per_operation_and_fits_the_response_buffer() {
+        let op: u16 = kani::any();
+        let payload_len: u32 = kani::any();
+        let frame = vfs_exact_control_reply_len(op, payload_len);
+        kani::cover!(frame.is_some());
+        kani::cover!(frame.is_none());
+        if let Some(total) = frame {
+            assert!(total == VFS_IPC_RESPONSE_HEADER_BYTES + payload_len as usize);
+            assert!(payload_len as usize <= VFS_IPC_PAYLOAD_CAPACITY);
+            if matches!(op, VFS_IPC_OP_CLOSE | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64 | VFS_IPC_OP_FSYNC | VFS_IPC_OP_LSEEK | VFS_IPC_OP_ACCESS) {
+                assert!(payload_len == 0);
+            }
+            if op == VFS_IPC_OP_OPENAT {
+                assert!(payload_len as usize <= VFS_IPC_PATH_CAPACITY);
+            }
+            if op == VFS_IPC_OP_FSTAT || op == VFS_IPC_OP_NEWFSTATAT {
+                assert!(payload_len == 0 || payload_len as usize == LINUX_STAT_SIZE);
+            }
+        }
+        if payload_len as usize > VFS_IPC_PAYLOAD_CAPACITY {
+            assert!(frame.is_none());
+        }
+    }
+
+    /// A small read reply borrows its bytes only from an exact, well-framed
+    /// response: version, operation, zero reserved, declared length equal to
+    /// the bytes present and no more than was requested, and a success value
+    /// that equals the length.
+    #[kani::proof]
+    fn small_read_reply_is_borrowed_only_from_an_exact_frame() {
+        let bytes: [u8; VFS_IPC_RESPONSE_HEADER_BYTES + 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let wanted: u64 = kani::any();
+        let reply = decode_vfs_small_read(&bytes[..len], wanted);
+        kani::cover!(reply.is_some());
+        kani::cover!(reply.is_none() && len >= VFS_IPC_RESPONSE_HEADER_BYTES);
+        if let Some((status, data)) = reply {
+            assert!(len >= VFS_IPC_RESPONSE_HEADER_BYTES);
+            assert!(data.len() == len - VFS_IPC_RESPONSE_HEADER_BYTES);
+            assert!(data.len() as u64 <= wanted && data.len() <= VFS_SMALL_READ_MAX_BYTES);
+            assert!(status != 0 || data.len() < 5);
+            if status != 0 {
+                assert!(data.is_empty());
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -5368,7 +5609,7 @@ pub use product_snapshot_evidence::{
 };
 
 // Copy-out safety: no padding bytes (see `wire`).
-crate::user_wire!(DvmBlockInfoWire { generation: u64, capacity_sectors: u64, features: u64, logical_block_size: u32, physical_block_size: u32, flags: u32, reserved0: u32 });
+crate::user_wire!(DvmBlockInfoWire { generation: u64, capacity_sectors: u64, features: u64, logical_block_size: u32, physical_block_size: u32, flags: u32, disk_count: u32 });
 crate::user_wire!(DvmBlockTicketWire { generation: u64, request_id: u64, data_slot: u32, reserved0: u32 });
 crate::user_wire!(InputStatsWire { pointer_packet_submits: u64, read_calls: u64, read_events: u64, lock_active: u64, lock_last_seq: u64, queued: u64, dropped_discrete: u64, dropped_lossy: u64, flags: u32, reserved0: u32, readiness_generation: u64 });
 crate::user_wire!(RustosJobArgs { abi_version: u16, op: u16, flags: u32, job_handle: u64, pid: u64, result_handle: u64, job: u64, parent_job: u64, state: u32, depth: u32, processes: u64, subtree_processes: u64, children: u64, kills: u64, remaining: u64, rights: u32, reserved0: u32, limit_mask: u32, reserved1: u32, limit_processes: u64, limit_threads: u64, effective_processes: u64, effective_threads: u64, usage_processes: u64, usage_threads: u64, limit_memory_pages: u64, effective_memory_pages: u64, usage_memory_pages: u64 });

@@ -351,8 +351,7 @@ the state mutation, the violated invariant, and the terminal impact.
 
 Before changing core code:
 
-1. Follow the already-loaded `AGENTS.md`; do not preload `docs/ai-map.md`,
-   `token-policy.md`, or `task-router.md`.
+1. Follow `AGENTS.md`.
 2. Read only the relevant headings here plus the exact owner contract; consult
    the task router only if that owner is unclear.
 3. For critical/high or cross-owner changes, locate the relevant owner/evidence row in

@@ -1,9 +1,9 @@
 # Application DMA-BUF import (Wayland `zwp_linux_dmabuf_v1`)
 
-Status: source-complete across Ring0/Ring3 and the DVM C exporter for linear
-single-plane ARGB8888/XRGB8888. The DVM C sources were type-checked on the host
-(see "Verification status") but **nothing here has been booted or run under KVM**.
-See "Not done / unverified" before relying on any part of this.
+Status: the verified virtual KVM lane exercises Ring0/Ring3 and the DVM C
+exporter for linear single-plane ARGB8888/XRGB8888, including Wayland import
+and exact range retirement. This is the CPU-produced application-buffer
+path, not evidence of app GPU rendering. See [G0 backing evidence](../chrome-gpu-g0-evidence.md).
 
 ## Architecture (approved; preserves single-atlas composition)
 
@@ -17,8 +17,9 @@ See "Not done / unverified" before relying on any part of this.
   lease, the BAR2 mailbox, user mapping with TLB-synchronous teardown, `pread`,
   `fstat` identity and scrub. Policy (who may allocate, size limits, timeout
   and retirement driving) is `services/devmgrd/src/app_buffer.rs`.
-* Composition is unchanged: `uiserver` copies each committed buffer into
-  compositor-owned pixels through the existing bounded snapshot workers.
+* Composition splits cleanly by backing capability:
+  * `APP_BUFFER_STAT_RDEV` (`KernelHandle::DeviceBuffer`): CPU-produced buffers copied into compositor-owned pixels by the bounded snapshot workers.
+  * `VIRTGPU_PRIME_STAT_RDEV` (`KernelHandle::VirtgpuPrime`): DVM virgl GPU DMA-BUFs imported into `uiserver` without `pread`/pixel copies, bound as `DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL` sources in `RSGPU001` batches (`DISPLAY_IOCTL_GPU_SUBMIT_EXT`, Ring0 stamps `export_id`/`provider_generation` and holds custody until slot retirement, deferring `wl_buffer.release` until all slot leases drop), and sampled in `rustos-dvm-display` via cached `EGLImage` textures fetched over `/run/rustos-dvm/gpu-rpc-prime.sock`.
 
 ## Aperture
 
@@ -30,12 +31,15 @@ RustOS guest that is the historical `0x1_0000_0000` pixel pool and
 `0x1_2000_0000` app aperture; a larger guest (`KVM_RUSTOS_MEMORY_MIB`, 2048..=32768,
 `cargo xtask kvm-run`/`kvm-smoke` only) moves both up. The kernel derives the base
 from `phys::boot_ram_top()`, xtask from the q35 RAM split (RAM >= 2816 MiB keeps
-2 GiB below 4 GiB). The DVM (Linux) guest and the physical supervisor keep 2 GiB. `verify_aperture()`
-(`kernel/io-manager/src/io/dvm_display/app_buffer.rs`) requires the physical
-allocator to own no frame of the range (`phys::range_overlaps_boot_usable`) and
-a virtio-pmem PCI function (1af4:105b) to be present. It does not read the
-pmem function's start/size registers. No user PTE can be built before it
-succeeds (`aperture_phys`).
+2 GiB below 4 GiB). The DVM (Linux) guest and the physical supervisor keep 2 GiB. Display installation runs `verify_aperture()` before exposing the app pool.
+The physical allocator must own no frame of the range
+(`phys::range_overlaps_boot_usable`) and a modern virtio-pmem PCI function
+(1af4:105b) must report that **exact base and size** through its device-specific
+config capability. The separate atlas pmem function is not evidence. A
+missing or mismatched config disables app-buffer exports/mappings but not
+desktop output. Broker and mmap paths only read the successful verdict; they
+do not map PCI registers or probe BARs. This is a guest address check, not
+proof that a physical GPU IOMMU can map the same pages.
 
 ## Allocation (client -> devmgrd -> broker -> DVM)
 
@@ -131,7 +135,12 @@ registry and devmgrd's 64 MiB per-buffer bound still hold.
   decision, not an omission): it closes new admission and keeps the range
   unreusable until every mapping, capability reference and the DVM export are
   gone, then the kernel scrubs (zeros) the range outside the registry lock and
-  only then frees it for reuse. A revoked-while-mapped client therefore keeps
+  only then frees it for reuse. In the DVM, replaying an exact revoke with a
+  newer mailbox sequence retargets the final-release ACK without closing the
+  relay FD twice or acknowledging a live export. A late release may not
+  replace a newer mailbox response. A nonmatching revoke overlapping a live
+  export fails with `ESTALE`, rather than certifying the range as unused.
+  A revoked-while-mapped client therefore keeps
   access only to its own quarantined range, never to another client's data;
   the cost is availability (a client that never unmaps holds the range until it
   exits or execs). Synchronous revoke would reuse the munmap shootdown path
@@ -184,10 +193,13 @@ topology). xtask writes the private contract
 `system/registry/system/appdmabuf-probe-v1.env` (`contract=rustos-appdmabuf-probe-v1`)
 on the per-run boot disk; `apps/wayclick` reads it and, only then, presents
 through app DMA-BUFs, sends a forged descriptor (a pipe) with the non-immediate
-`create`, and exits after a frame is presented and a buffer released. The
-production image has no such file. Required markers, in this order
-(`tools/xtask/src/kvm/app_dmabuf_probe.rs` validates order, success status,
-sequence equality and that the revoked/scrubbed range equals the exported one):
+`create`, and closes the Wayland connection after a frame is presented and a
+buffer released, then runs the backing round trip described below. The
+production image has no such file. Only the armed probe retries startup
+`ENODEV` for up to five seconds while the display provider reaches readiness.
+Required markers, in this order (`tools/xtask/src/kvm/app_dmabuf_probe.rs`
+validates matching export and revoke acknowledgements and requires the
+exported range to be scrubbed **after** its post-use revoke ACK):
 
 Kernel markers are debug milestones (the only kernel channel that reaches
 debugcon): `name=... arg0= arg1=`; ranges are packed as
@@ -197,28 +209,47 @@ debugcon): `name=... arg0= arg1=`; ranges are packed as
 2. `name=app-dmabuf-export-ack arg0=seq arg1=0` (DVM response read by the kernel)
 3. `name=app-dmabuf-allocation-granted arg0=fd arg1=length` (kernel installs the fd)
 4. `wayclick: app-dmabuf allocated index=` (client mapped it)
-5. `uiserver: app-dmabuf import accepted width=`
-6. `uiserver: app-dmabuf snapshot ok bytes=`
-7. `uiserver: app-dmabuf buffer released`
-8. negative: `uiserver: app-dmabuf import refused reason=NotAppBuffer` and
-   `wayclick: app-dmabuf probe forged-fd refused`; `wayclick: app-dmabuf probe passed`
-9. after the client exits: `name=app-dmabuf-revoke-published`,
+5. `uiserver: app-dmabuf snapshot ok bytes=` (requires a successful import)
+6. `uiserver: app-dmabuf buffer released`
+7. negative: `uiserver: app-dmabuf import refused reason=NotAppBuffer`, then
+   `wayclick: app-dmabuf probe passed proof=forged-refused,frame-presented,buffer-released`
+   (only after the client receives all three actual Wayland results)
+8. after the client releases its Wayland resources: `name=app-dmabuf-revoke-published`,
    `name=app-dmabuf-revoke-ack arg1=0`,
    `name=app-dmabuf-range-reclaimed arg1=packed range` (emitted only after the scrub succeeded)
 
 Any line containing `app-dmabuf-probe: FAIL` ends the boot at once. uiserver
-logs at most the first 3 lines of each import/snapshot/release kind. A stale
-(revoked) descriptor is not exercised end to end: a client cannot revoke its own
-buffer, so that path stays covered by the host tests only.
+logs at most the first 3 lines of each import/snapshot/release kind. Stale
+Wayland-fd import remains covered by host tests, not this boot path.
+
+The separate backing round trip uses two disjoint 8 KiB exports, each with
+4 KiB of pixels and a private CPU-only handoff page. Only the paired DVM boot
+option activates this worker. It receives two real exporter fds from the
+relay and copies the first page. Normal virtual mode uses CPU copy;
+`--app-dmabuf-virtio-gpu` explicitly selects a virgl GPU blit with CPU
+upload/readback and requires foreign PRIME to be refused on the pinned DVM.
+Physical mode requires a fenced RadeonSI EGL blit with no CPU fallback.
+RustOS checks every
+byte, then both exports must produce an exact revoke ACK and scrub. For each
+revoked export the relay also verifies that its still-open DVM fd rejects a
+new `mmap` with `ESTALE`. No new production ABI is introduced. See
+[Chrome GPU G0 evidence](../chrome-gpu-g0-evidence.md) for the validation split.
 
 ## Not done / unverified
 
-* Nothing here has been booted (the probe above is armed but has not run); the
-  virtio-pmem start/size registers are not read.
-* No real GPU producer imports these dma-bufs yet; sync is CPU-barrier only.
-* No libgbm/DRM shim: Chrome does not reach `SYS_RUSTOS_APP_BUFFER_ALLOC`; only
-  the wayclick opt-in path does, and it has not run under KVM.
-* Quota is per descriptor-table holder, not a Job charge (see Allocation).
+* The virtual KVM probe passed. The virtio-pmem start/size registers are still
+  not read, and physical-DVM GPU access to this aperture is not verified.
+* No production app GPU producer imports these dma-bufs yet. The physical
+  probe's explicit GPU fence has not been exercised.
+* `APP_BUFFER_STAT_RDEV` remains the CPU-produced application-buffer probe path.
+  Virgl GPU composition connects Mesa's `DRM_IOCTL_PRIME_HANDLE_TO_FD`
+  (`VIRTGPU_PRIME_STAT_RDEV`) → `zwp_linux_dmabuf_v1` →
+  `DISPLAY_IOCTL_GPU_SUBMIT_EXT` → `rustos-dvm-display` (`EGLImage`, with fds
+  fetched from `/run/rustos-dvm/gpu-rpc-prime.sock`). The batch allows eight
+  distinct external sources. If a visible PRIME scene exceeds capacity, the
+  compositor keeps the last frame and retries; a CPU snapshot cannot stand in
+  for pixels it never owned. End-to-end KVM Chrome playback and frame rate
+  remain unverified.
 * `formal/app-buffer-custody` models allocation, export, timeout, provider
   restart and scrub with one range; it does not model mappings, per-page TLB
   acknowledgement, multiple ranges or the quota.
@@ -228,7 +259,8 @@ buffer, so that path stays covered by the host tests only.
 Host-run: `rustos-app-dmabuf` (geometry, forged fd, mapping), uiserver
 object-level import over the real Wayland wire with the kernel observations
 substituted (forged fd, revoked/stale probe, out-of-bounds geometry, double
-use of a params object, params and imported-buffer exhaustion), kernel-ps
+use of a params object, params and imported-buffer exhaustion, and PRIME
+release only after the last attachment or in-flight snapshot), kernel-ps
 registry and handle-table tests (stale/reused reservation, revoke with
 mappings, exhaustion, held-byte accounting), generation-bound process access
 including a reused PID, devmgrd request validation, and the broker's quota and

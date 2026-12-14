@@ -258,6 +258,19 @@ mod display_recovery_tests {
     }
 
     #[test]
+    fn linux_oom_kill_invalidates_an_earlier_display_ready_record() {
+        let ready = "rustos-dvm-display: recovery v=1 generation=2 attempt=1 state=ready cause=frame-presented errno=0 frames=1 sequence=1";
+        let health = "rustos-dvm-gpu: health sequence=308 completion_us=3143 acquire-fence=1";
+        let warning = "[306.60] rustos-dvm-gpu- invoked oom-killer";
+        assert_eq!(dvm_display_failure(&format!("{ready}\n{warning}\n{health}"), false), None);
+        let killed = "[306.70] Out of memory: Killed process 253 (rustos-dvm-disp)";
+        assert_eq!(
+            dvm_display_failure(&format!("{ready}\n{warning}\n{killed}\n{health}"), false),
+            Some(format!("Linux DVM exhausted memory: {killed}")),
+        );
+    }
+
+    #[test]
     fn bootstrap_failure_and_bound_session_order_are_distinct() {
         let pre_failed = "rustos-dvm-display: recovery v=1 generation=0 attempt=3 state=failed cause=invitation errno=5";
         assert!(dvm_display_failure(pre_failed, false).is_some());
@@ -302,6 +315,15 @@ fn gpu_compositor_offline_is_transient(line: &str) -> bool {
 }
 
 fn dvm_display_failure(log: &str, physical_gpu: bool) -> Option<String> {
+    // A Linux OOM kill can remove the relay without its normal offline or
+    // recovery record. A stale ready record and the separate health-probe
+    // process continuing to render are not proof of live desktop scanout.
+    if let Some(line) = log.lines().rev().find(|line| {
+        line.contains("Out of memory: Killed process ")
+            || line.contains("Memory cgroup out of memory: Killed process ")
+    }) {
+        return Some(format!("Linux DVM exhausted memory: {}", line.trim()));
+    }
     if let Some(record) = latest_display_recovery(log) {
         return (record.state == DisplayRecoveryState::Failed).then(|| format!(
             "Linux DVM display failed generation={} attempt={} cause={} errno={}",

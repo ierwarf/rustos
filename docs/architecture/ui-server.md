@@ -320,8 +320,9 @@ Set `RUSTOS_UI_PROFILE=1` when profiling is needed to enable
 observability channel to debugcon. A slow observability path can make the
 KVM gate fail conservatively, but cannot block the render loop. Use these
 samples before adding new diag prints.
-Per-frame cursor/render pipeline samples are also profile-gated; normal KVM
-runs keep only coarse `uiserver: update tick` liveness lines.
+Per-frame cursor/render pipeline and joined Wayland timing samples are also
+profile-gated. Ordinary KVM keeps the coarse `uiserver: update tick` liveness
+lines and slow/error diagnostics; successful surface teardown does not print.
 
 <a id="korean"></a>
 

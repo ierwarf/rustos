@@ -62,7 +62,8 @@ const BUILD_EVIDENCE: &[&str] = &["formal", "ring3-evidence", "verify"];
 const BUILD_PRODUCT: &[&str] = &[
     "artifacts",
     "image",
-    "rustos-boot.img",
+    "rustos-system.img",
+    "rustos-esp.img",
     "runtime-libs",
     "external-apps",
     "wine",
@@ -904,7 +905,7 @@ mod tests {
             old,
         );
         write_sized(&root.path().join("build/image/kernel.elf"), 8192, old);
-        write_sized(&root.path().join("build/rustos-boot.img"), 8192, old);
+        write_sized(&root.path().join("build/rustos-system.img"), 8192, old);
         write_sized(
             &root.path().join("build/chrome-gp.AbCdEf/stage/a"),
             8192,
@@ -963,7 +964,7 @@ mod tests {
             8192,
             10 * DAY,
         );
-        write_sized(&root.path().join("build/rustos-boot.img"), 8192, 10 * DAY);
+        write_sized(&root.path().join("build/rustos-system.img"), 8192, 10 * DAY);
         write_sized(
             &root.path().join("target/agent-new/debug/a"),
             8192,
@@ -977,7 +978,7 @@ mod tests {
 
         assert!(pass(&config, &tiny, "test", false).unwrap() > 0);
         assert!(!root.path().join("build/chrome-gp.AbCdEf").exists());
-        assert!(root.path().join("build/rustos-boot.img").exists());
+        assert!(root.path().join("build/rustos-system.img").exists());
         assert!(root.path().join("target/agent-new").exists());
     }
 

@@ -18,3 +18,15 @@ config BR2_PACKAGE_RUSTOS_DVM_DISPLAY
 	  The package ships the dedicated ivshmem adapter because generic
 	  UIO accepts only INTx and cannot service the doorbell. It never polls the
 	  shared framebuffer or accepts a guest-selected control address.
+	  It also ships rustos_dvm_gpu_share, the static dma-buf importer that
+	  owns GPU-pool leases for the application GPU tunnel.
+
+config BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM
+	bool "GPU pool simulator (TEST IMAGES ONLY)"
+	depends on BR2_PACKAGE_RUSTOS_DVM_DISPLAY
+	help
+	  Builds rustos_gpu_pool_sim, a minimal DRM render-node driver that
+	  stands in for amdgpu while the GPU-pool window lifecycle is qualified
+	  without a GPU, and compiles the simulator ioctls into the render
+	  worker. A production image must never enable this: verify-config.sh
+	  rejects it unless RUSTOS_DVM_GPU_POOL_SIM=1 selects the test profile.

@@ -1,0 +1,4 @@
+# uiserver Wayland accept queue ownership tokens (worker publish/retract versus UI consume)
+source	uiserver_accept_tokens	lane_c_uiserver	3	loom,shuttle	services/uiserver/src/wayland_accept_tokens.rs	Wayland accept worker token publication, retraction and UI consumption
+rule	uiserver_accept_tokens	//!	//
+proof	uiserver-accept-tokens	loom+shuttle	uiserver_accept_tokens	uiserver_accept_tokens_never_underflow_and_match_the_queue	tokens are published before the send, retracted on a failed send and consumed after a receive without underflow, and equal the queue length at quiescence

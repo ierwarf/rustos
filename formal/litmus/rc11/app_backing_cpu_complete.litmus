@@ -1,0 +1,15 @@
+C AppBackingCpuComplete
+"A consumer seeing COMPLETE also sees CPU-published destination content"
+{ pixel=0; destination=0; }
+
+P0(atomic_int *pixel, atomic_int *destination) {
+    atomic_store_explicit(pixel, 1, memory_order_relaxed);
+    atomic_store_explicit(destination, 2, memory_order_release);
+}
+
+P1(atomic_int *pixel, atomic_int *destination) {
+    int complete = atomic_load_explicit(destination, memory_order_acquire);
+    int value = atomic_load_explicit(pixel, memory_order_relaxed);
+}
+
+exists (1:complete=2 /\ 1:value=0)

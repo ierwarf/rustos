@@ -143,9 +143,9 @@ pub(super) fn dispatch_admitted_request(
             if status == 0 && response.value == 0 {
                 match defer_local_poll_request(*request, reply_cap) {
                     Ok(()) => {
-                        // ORDERING: acquire pairs with the state commit's release.
-                        // Recheck only after transferring reply ownership to the queue.
-                        if READINESS_GENERATION.snapshot() != generation_before {
+                        // Transfer reply custody first. Use the revision RMW
+                        // handshake with the commit's zero-reservation check.
+                        if READINESS_GENERATION.after_local_poll_enrolment() != generation_before {
                             // Re-evaluate now: the waiter is queued and its
                             // reply authority is owned by the queue.
                             service_local_poll_waiters();

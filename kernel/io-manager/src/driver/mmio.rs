@@ -21,8 +21,14 @@ use core::ffi::c_void;
 use crate::sync::KernelWaitLock;
 use x86_64::structures::paging::PageTableFlags;
 
-const PAGE_4KIB: u64 = 4096;
-const WINDOW_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+mod interval;
+
+use interval::{
+    DirectMapOverrideInterval as DirectMapOverrideIntervalOf, PAGE_4KIB,
+    direct_map_override_insert_index, direct_map_page_span, find_direct_map_override,
+    physical_pages_overlap, physical_range_straddles_direct_map_limit, physical_ranges_overlap,
+};
+
 const DIRECT_MAP_CACHE_FLAG_MASK: PageTableFlags = PageTableFlags::from_bits_retain(
     PageTableFlags::NO_CACHE.bits()
         | PageTableFlags::WRITE_THROUGH.bits()
@@ -53,12 +59,7 @@ struct MmioMapping {
     refcount: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DirectMapOverrideInterval {
-    phys_page_base: u64,
-    page_count: usize,
-    original_cache_flags: PageTableFlags,
-}
+type DirectMapOverrideInterval = DirectMapOverrideIntervalOf<PageTableFlags>;
 
 struct MmioRegistry {
     mappings: Vec<MmioMapping>,
@@ -219,52 +220,12 @@ pub(crate) fn unmap(addr: *mut c_void) {
 }
 
 fn direct_map_mapping(phys_start: u64, size: usize) -> Option<(u64, u64, usize)> {
-    let last = phys_start.checked_add(size.saturating_sub(1) as u64)?;
-    if last >= crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT {
-        return None;
-    }
-
-    let page_base = align_down(phys_start, PAGE_4KIB);
-    let page_end = align_up(last.checked_add(1)?, PAGE_4KIB)?;
-    let page_count = ((page_end - page_base) / PAGE_4KIB) as usize;
+    let (page_base, page_count) = direct_map_page_span(phys_start, size)?;
     Some((
         crate::memory::paging::higher_half_addr(phys_start),
         page_base,
         page_count,
     ))
-}
-
-fn direct_map_interval_end(phys_page_base: u64, page_count: usize) -> Option<u64> {
-    let byte_len = u64::try_from(page_count).ok()?.checked_mul(PAGE_4KIB)?;
-    phys_page_base.checked_add(byte_len)
-}
-
-fn direct_map_override_insert_index(
-    overrides: &[DirectMapOverrideInterval],
-    page_base: u64,
-    page_count: usize,
-) -> Option<usize> {
-    let page_end = direct_map_interval_end(page_base, page_count)?;
-    let insert_index = match overrides.binary_search_by_key(&page_base, |entry| entry.phys_page_base)
-    {
-        Ok(_) => return None,
-        Err(index) => index,
-    };
-    if let Some(prev) = insert_index
-        .checked_sub(1)
-        .and_then(|index| overrides.get(index))
-    {
-        let prev_end = direct_map_interval_end(prev.phys_page_base, prev.page_count)?;
-        if prev_end > page_base {
-            return None;
-        }
-    }
-    if let Some(next) = overrides.get(insert_index)
-        && page_end > next.phys_page_base
-    {
-        return None;
-    }
-    Some(insert_index)
 }
 
 fn insert_direct_map_override(
@@ -277,21 +238,6 @@ fn insert_direct_map_override(
         Some(insert_index)
     );
     overrides.insert(insert_index, interval);
-}
-
-fn find_direct_map_override(
-    overrides: &[DirectMapOverrideInterval],
-    page_base: u64,
-    page_count: usize,
-) -> Option<(usize, DirectMapOverrideInterval)> {
-    if page_count == 0 {
-        return None;
-    }
-    let index = overrides
-        .binary_search_by_key(&page_base, |entry| entry.phys_page_base)
-        .ok()?;
-    let entry = overrides[index];
-    (entry.page_count == page_count).then_some((index, entry))
 }
 
 fn apply_direct_map_cache_mode(
@@ -415,71 +361,9 @@ fn cache_mode_from_flags(flags: PageTableFlags) -> Option<MmioCacheMode> {
     }
 }
 
-fn physical_ranges_overlap(
-    left_start: u64,
-    left_size: usize,
-    right_start: u64,
-    right_size: usize,
-) -> bool {
-    if left_size == 0 || right_size == 0 {
-        return false;
-    }
-    let Some(left_end) = left_start.checked_add(left_size as u64) else {
-        return true;
-    };
-    let Some(right_end) = right_start.checked_add(right_size as u64) else {
-        return true;
-    };
-    left_start < right_end && right_start < left_end
-}
-
-fn physical_pages_overlap(
-    left_start: u64,
-    left_size: usize,
-    right_start: u64,
-    right_size: usize,
-) -> bool {
-    if left_size == 0 || right_size == 0 {
-        return false;
-    }
-    let Some(left_last) = left_start.checked_add((left_size - 1) as u64) else {
-        return true;
-    };
-    let Some(right_last) = right_start.checked_add((right_size - 1) as u64) else {
-        return true;
-    };
-    // The high MMIO window maps 2 MiB leaves, unlike the direct map's
-    // potentially split 4 KiB leaves. Enforce the wider actual alias span.
-    let granularity = if left_start >= crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT
-        || right_start >= crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT
-    {
-        WINDOW_PAGE_BYTES
-    } else {
-        PAGE_4KIB
-    };
-    align_down(left_start, granularity) <= align_down(right_last, granularity)
-        && align_down(right_start, granularity) <= align_down(left_last, granularity)
-}
-
-const fn physical_range_straddles_direct_map_limit(start: u64, end_exclusive: u64) -> bool {
-    start < crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT
-        && end_exclusive > crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT
-}
-
-fn align_down(value: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
-    value & !(align - 1)
-}
-
-fn align_up(value: u64, align: u64) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
-    value
-        .checked_add(align - 1)
-        .map(|aligned| aligned & !(align - 1))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::interval::WINDOW_PAGE_BYTES;
     use super::*;
 
     #[test]

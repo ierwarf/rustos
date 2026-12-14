@@ -75,6 +75,48 @@ macro_rules! ui_concurrency {
             }
 
             #[test]
+            fn ui_wayland_callback_turn_cannot_strand_backend_readiness() {
+                $run(|| {
+                    let state = Arc::new((
+                        WaylandReadinessEdge::new(), UiWakeEpoch::new(),
+                        Token::default(), Token::default(),
+                    ));
+                    let producer = {
+                        let state = state.clone();
+                        thread::spawn(move || {
+                            for _ in 0..2 {
+                                state.0.publish();
+                                state.1.signal(|| state.2.signal());
+                                state.3.wait();
+                            }
+                        })
+                    };
+                    let mut observed = 0;
+                    for expected in 1..=2 {
+                        let permit = loop {
+                            // A callback-only turn may run before publication,
+                            // but cannot acknowledge without the exact claim.
+                            if let Some(permit) = state.0.claim() {
+                                break permit;
+                            }
+                            if state.1.changed(&mut observed) {
+                                if observed >= expected {
+                                    assert!(state.0.pending());
+                                }
+                            } else {
+                                state.2.wait();
+                            }
+                        };
+                        assert!(!state.0.pending());
+                        permit.acknowledge(|| state.3.signal());
+                    }
+                    producer.join().unwrap();
+                    assert_eq!(state.1.snapshot(), 2);
+                    assert!(state.0.claim().is_none());
+                });
+            }
+
+            #[test]
             fn ui_input_restart_does_not_strand_the_first_ready_event() {
                 $run(|| {
                     let mut levels = InputReadiness::new();

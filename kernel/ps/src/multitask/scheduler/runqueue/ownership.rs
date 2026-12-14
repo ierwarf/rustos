@@ -912,6 +912,32 @@ impl RunOwnerWord {
         matches!(outcome, InPlace::Applied | InPlace::Unchanged)
     }
 
+    /// Clears wait metadata ONLY while the task already holds run custody
+    /// (`holds_run_custody()`). Never clears `wait_reason_kind` on a `Blocked`,
+    /// `Paired`, `Dormant`, or terminal owner word so a failed `Blocked` claim
+    /// cannot strand a waiter without wait identity.
+    pub(in crate::multitask::scheduler) fn wake_wait_if_run_custody(&self) -> WakeWaitCustody {
+        let mut result = WakeWaitCustody::Refused;
+        let outcome = self.edit_in_place(|observed| {
+            if observed.state.is_terminal()
+                || matches!(observed.state, RunOwnerState::Dormant | RunOwnerState::Paired)
+            {
+                result = WakeWaitCustody::Refused;
+                return None;
+            }
+            if observed.state == RunOwnerState::Blocked {
+                result = WakeWaitCustody::NeedsBlockedPublish;
+                return None;
+            }
+            result = WakeWaitCustody::Cleared;
+            Some(observed.with_runnable(true).with_wait(false, 0))
+        });
+        if outcome == InPlace::Settled {
+            return WakeWaitCustody::Refused;
+        }
+        result
+    }
+
     fn record(&self, old: RunOwnerSnapshot, next: RunOwnerSnapshot, event: OwnerEvent, actor: u8) {
         // ORDERING: Relaxed diagnostics. The CAS winner of `next.generation`
         // is the only writer of this entry until the ring wraps, and the line
@@ -1094,6 +1120,18 @@ pub(in crate::multitask::scheduler) fn set_runnable(slot: usize, runnable: bool)
         "scheduler I1: run intent {runnable} refused for slot={slot} owner={:?}",
         refused
     );
+}
+
+/// Result of attempting to clear wait metadata strictly while the task holds run custody.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::multitask::scheduler) enum WakeWaitCustody {
+    /// Task held run custody (`Running`, `Local`, `RemoteQueued`, `DirectHandoff`,
+    /// or `Migrating`); run intent was raised and wait metadata was cleared atomically.
+    Cleared,
+    /// Task is currently `Blocked` and requires a `Blocked -> Local/RemoteQueued` wake transition.
+    NeedsBlockedPublish,
+    /// Task is `Paired`, `Dormant`, or terminal; wait metadata was left untouched.
+    Refused,
 }
 
 /// Result of atomically converting the current running task's wait arm into a

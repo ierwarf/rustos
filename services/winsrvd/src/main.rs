@@ -28,6 +28,7 @@ mod handlers;
 mod hook;
 mod input;
 mod listener;
+mod publication;
 mod queue;
 mod region;
 mod req_class;

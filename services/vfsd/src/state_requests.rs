@@ -247,6 +247,12 @@ impl VfsState {
             VFS_IPC_OP_SYMLINKAT => self.vfs_symlinkat(request, response),
             VFS_IPC_OP_SET_ATTRS => self.vfs_set_attrs(request, response),
             VFS_IPC_OP_MKNOD => self.vfs_mknod(request, response),
+            rustos_user_abi::syscall::VFS_IPC_OP_UNIX_SOCKET_LOOKUP => {
+                self.vfs_lookup_unix_socket(request, response)
+            }
+            rustos_user_abi::syscall::VFS_IPC_OP_UNIX_SOCKET_ROLLBACK => {
+                self.vfs_unlinkat(request, response)
+            }
             VFS_IPC_OP_CHMOD => self.vfs_chmod(request, response),
             VFS_IPC_OP_FCHMOD => self.vfs_fchmod(request, response),
             VFS_IPC_OP_FALLOCATE => self.vfs_fallocate(request, response),

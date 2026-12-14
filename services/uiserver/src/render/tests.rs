@@ -104,10 +104,52 @@ fn snapshot(pixels: Vec<u32>, damage: Rect) -> WaylandWindowSnapshot {
         content_version: 2,
         damage,
         pixels: Arc::new(pixels),
+        virgl_dmabuf: None,
+        has_alpha: true,
         width: 4,
         height: 3,
         stride_pixels: 4,
     }
+}
+
+#[test]
+fn decorated_virgl_frame_reuses_geometry_until_the_window_moves() {
+    let window = snapshot(Vec::new(), Rect::empty());
+    let outer = wayland_window_outer_rect(&window);
+    let client = super::wayland_window_client_rect_for(&window, outer);
+    assert_ne!(client, outer);
+    let binding = super::WaylandAtlasBinding {
+        surface_id: window.surface_id,
+        content_version: window.content_version,
+        source_rect: Rect::empty(),
+        outer_size: (outer.width, outer.height),
+        client_size: (window.width, window.height),
+        layer_index: 0,
+        focused: true,
+        external_virgl: true,
+        server_decoration: true,
+    };
+    let mut layer = GpuSceneLayer {
+        destination: client,
+        opacity: u8::MAX,
+        source_over: true,
+        transform: GpuLayerTransform::flat(),
+        kind: GpuLayerKind::ExternalVirgl {
+            region: super::GpuExternalVirglRegion {
+                token: 1,
+                generation: 1,
+                width: 4,
+                height: 3,
+                stride_bytes: 16,
+                pixel_format: driver_domain_protocol::DVM_GPU_PIXEL_FORMAT_BGRA8888,
+                source_rect: Rect { x: 0, y: 0, width: 4, height: 3 },
+            },
+        },
+    };
+    assert!(super::update_virgl_layer_destination(&window, &binding, &mut layer, outer));
+    let moved = Rect { x: outer.x + 1, ..outer };
+    assert!(!super::update_virgl_layer_destination(&window, &binding, &mut layer, moved));
+    assert_eq!(layer.destination, client);
 }
 
 #[test]

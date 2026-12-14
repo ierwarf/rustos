@@ -1,8 +1,6 @@
 # AI Task Router
 
-On-demand route table. Do not load it when `AGENTS.md` plus exact search already
-identifies the owner, contract, and validation path. Do not preload token policy,
-the AI map, or all AI docs.
+Route table from task to owner doc.
 
 ## Source-work routing
 
@@ -12,9 +10,6 @@ scope of a task is set by the requested goal and its real dependencies: read
 and change every producer, consumer and call site that the goal touches, across
 as many subsystems as that takes.
 
-A route into a very large document means: search the owning heading first and
-read the sections you need, rather than paging from line 1 by habit.
-
 ## Task routes
 
 | User task | Read first | Then only if unresolved |
@@ -23,9 +18,10 @@ read the sections you need, rather than paging from line 1 by habit.
 | Linux `pipe`/`eventfd` semantics, local fd kinds, `WAITSET_PROVIDER_KERNEL` | `abi/local-fd.md` | `kernel/ps/src/user/{pipe,eventfd,local_wait}.rs`, `service_ops/local_fd.rs`; probe `kvm-smoke --local-fd-probe` |
 | VFS sequential read cursor ownership & checkpoint ABI redesign (Item 2.3) | `abi/vfs-cursor-checkpoint.md` | `abi/vfs-storage.md`, `services/vfsd/src/{state_storage.rs,state_checkpoint.rs,state_files.rs}`, `formal/vfs-open-description-recovery/VfsOpenDescriptionRecovery.tla` |
 | Build/check issue | `.agents/skills/rustos-build/SKILL.md` or the failing diagnostic | search `commands.md` only if exact invocation remains unclear |
-| Development-speed/tooling change | relevant `token-policy.md` section + exact active hook/config | search `commands.md` only if a build invocation is part of the issue |
+| Development-speed/tooling change | exact active hook/config | `commands.md` if a build invocation is part of the issue |
 | Run/KVM/debug issue | `.agents/skills/rustos-kvm/SKILL.md` | exact KVM owner; bounded `build/kvm/` evidence after symptom is known |
 | Physical GPU/VFIO continuation | `physical-gpu-status.md` | search the owning `contracts-abi.md` heading, then exact hostd/xtask/DVM owner |
+| App GPU acceleration on real hardware: Chrome first, Linux GL/Vulkan, later Wine D3D | `chrome-gpu-amdgpu-tunnel-design.md` (physical), `chrome-gpu-rollout-plan.md`, `chrome-gpu-g0-evidence.md` | `chrome-gpu-acceleration-design.md`, `abi/app-dmabuf.md`, `abi/driver-domain.md`, `physical-gpu-status.md`, `abi/gpu-rpc.md` (render RPC channel to the DVM virgl worker) |
 | Large-file I/O / future ext4 or NTFS support | `large-file-io-plan.md` (proposal, not implemented support) | owning sections of `abi/vfs-storage.md`, `abi/loader-scheduling.md`, and pager contract |
 | Package/stage/registry | search the owning heading in `contracts-infra.md` | affected manifest and exact parser/stage range |
 | Kernel API/change | `kernel-api-map.md` | relevant `kernel/*/src/api.rs`, then backing symbol |
@@ -45,7 +41,7 @@ read the sections you need, rather than paging from line 1 by habit.
 | Ring0/ring3 ownership | search the owning heading in `contracts-abi.md` | exact broker/service/API owner |
 | Add service/app/driver | `workflows.md` | closest manifest/source and target files |
 | Docs update | target doc | `docs/SUMMARY.md` only when navigation changes |
-| Agent/token policy | `token-policy.md` | exact active skill/hook/config only |
+| Agent policy | `AGENTS.md` | exact active skill/hook/config |
 
 ## Working rules
 

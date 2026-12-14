@@ -242,8 +242,13 @@ pub fn get_desktop_window(ctx: &mut Ctx, caller: Caller, _request: &Request<'_>)
 
 pub fn alloc_user_handle(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Reply {
     use g::alloc_user_handle as f;
-    let kind = request.u32_at(f::req::r#type) as u16;
-    let Some((_, handle)) = ctx.alloc_user_handle() else {
+    let Ok(kind) = u16::try_from(request.u32_at(f::req::r#type)) else {
+        return Reply::status(win32_error(ERROR_INVALID_PARAMETER));
+    };
+    if kind == 0 {
+        return Reply::status(win32_error(ERROR_INVALID_PARAMETER));
+    }
+    let Some(handle) = ctx.alloc_client_user_handle(caller.pid, kind) else {
         return Reply::status(win32_error(ERROR_NOT_ENOUGH_MEMORY));
     };
     ctx.publish_entry(
@@ -262,13 +267,15 @@ pub fn alloc_user_handle(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -
     reply
 }
 
-pub fn free_user_handle(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
+pub fn free_user_handle(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Reply {
     use g::free_user_handle as f;
     let handle = request.u32_at(f::req::handle);
-    if ctx.windows.contains_key(&handle) {
+    let Ok(kind) = u16::try_from(request.u32_at(f::req::r#type)) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
+    if !ctx.free_client_user_handle(caller.pid, kind, handle) {
         return Reply::status(wire::STATUS_INVALID_HANDLE);
     }
-    ctx.free_user_handle_slot(handle);
     Reply::status(wire::STATUS_SUCCESS)
 }
 

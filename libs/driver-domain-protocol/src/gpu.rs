@@ -23,12 +23,11 @@ pub const DVM_GPU_RENDER_COMPLETION_BYTES: usize = 64;
 pub const DVM_GPU_PRIME_COMPLETION_BYTES: usize = 64;
 pub const DVM_GPU_PRESENT_COMPLETION_BYTES: usize = 64;
 pub const DVM_GPU_RENDER_MAX_BATCH_BYTES: usize = DVM_GPU_RENDER_HEADER_BYTES
-    + DVM_GPU_RENDER_SOURCE_BYTES
+    + DVM_GPU_RENDER_MAX_SOURCES as usize * DVM_GPU_RENDER_SOURCE_BYTES
     + DVM_GPU_RENDER_MAX_COMMANDS as usize * DVM_GPU_RENDER_COMMAND_BYTES;
-/// The private compositor binds one immutable per-frame atlas. Individual
-/// windows and glyphs are normalized subrectangles, not separately delegated
-/// device resources. This keeps the pre-public ABI narrow and fixed.
-pub const DVM_GPU_RENDER_MAX_SOURCES: u32 = 1;
+/// The private compositor binds one immutable per-frame atlas (`source 0`) plus
+/// up to 8 kernel-authenticated external virgl DMA-BUF sources (`1..=8`).
+pub const DVM_GPU_RENDER_MAX_SOURCES: u32 = 9;
 pub const DVM_GPU_RENDER_MAX_COMMANDS: u32 = 512;
 pub const DVM_GPU_RENDER_MAX_IN_FLIGHT: u32 = 3;
 /// A 60 Hz frame must still meet this target to satisfy the commercial
@@ -59,10 +58,17 @@ pub const DVM_GPU_SOURCE_FLAG_DEVICE_READ_ONLY: u32 = 1;
 /// Textured UI sources use the Wayland-compatible premultiplied-alpha rule.
 /// Opaque XRGB caches set alpha to 255 and are therefore premultiplied too.
 pub const DVM_GPU_SOURCE_FLAG_PREMULTIPLIED_ALPHA: u32 = 1 << 1;
+/// External virtio-gpu virgl DMA-BUF exported by `rustos-dvm-gpu-rpc` and
+/// authenticated by a Ring0 `VirtgpuPrimeCapability` (never raw fds or ids).
+pub const DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL: u32 = 1 << 2;
 pub const DVM_GPU_SOURCE_REQUIRED_FLAGS: u32 =
     DVM_GPU_SOURCE_FLAG_DEVICE_READ_ONLY | DVM_GPU_SOURCE_FLAG_PREMULTIPLIED_ALPHA;
-pub const DVM_GPU_SOURCE_KNOWN_FLAGS: u32 = DVM_GPU_SOURCE_REQUIRED_FLAGS;
+pub const DVM_GPU_SOURCE_KNOWN_FLAGS: u32 =
+    DVM_GPU_SOURCE_REQUIRED_FLAGS | DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL;
 pub const DVM_GPU_PIXEL_FORMAT_BGRA8888: u32 = 1;
+pub const DVM_GPU_PIXEL_FORMAT_BGRX8888: u32 = 2;
+pub const DVM_GPU_PIXEL_FORMAT_RGBA8888: u32 = 3;
+pub const DVM_GPU_PIXEL_FORMAT_RGBX8888: u32 = 4;
 pub const DVM_GPU_NO_SOURCE: u32 = u32::MAX;
 pub const DVM_GPU_NO_OUTPUT: u32 = u32::MAX;
 pub const DVM_GPU_COMMAND_KIND_CLEAR: u32 = 1;
@@ -288,11 +294,14 @@ impl DvmGpuRenderSource {
         source.is_valid().then_some(source)
     }
 
+    pub fn is_external_virgl(self) -> bool {
+        (self.flags & DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL) != 0
+    }
+
     pub fn is_valid(self) -> bool {
         let source_bytes = u64::from(self.stride_bytes).checked_mul(u64::from(self.height));
-        self.token != 0
+        let common = self.token != 0
             && self.generation != 0
-            && self.acquire_value != 0
             && self.width != 0
             && self.height != 0
             && self.width <= DVM_GPU_RENDER_MAX_DIMENSION
@@ -300,10 +309,25 @@ impl DvmGpuRenderSource {
             && self.stride_bytes >= self.width.saturating_mul(4)
             && self.stride_bytes.is_multiple_of(4)
             && source_bytes.is_some_and(|bytes| bytes <= DVM_GPU_RENDER_MAX_SOURCE_BYTES)
-            && self.pixel_format == DVM_GPU_PIXEL_FORMAT_BGRA8888
-            && self.flags == DVM_GPU_SOURCE_REQUIRED_FLAGS
-            && self.binding_slot < DVM_GPU_RENDER_MAX_IN_FLIGHT
-            && self.content_epoch != 0
+            && (self.flags & DVM_GPU_SOURCE_REQUIRED_FLAGS) == DVM_GPU_SOURCE_REQUIRED_FLAGS
+            && (self.flags & !DVM_GPU_SOURCE_KNOWN_FLAGS) == 0;
+        if !common {
+            return false;
+        }
+        if self.is_external_virgl() {
+            matches!(
+                self.pixel_format,
+                DVM_GPU_PIXEL_FORMAT_BGRA8888
+                    | DVM_GPU_PIXEL_FORMAT_BGRX8888
+                    | DVM_GPU_PIXEL_FORMAT_RGBA8888
+                    | DVM_GPU_PIXEL_FORMAT_RGBX8888
+            ) && self.binding_slot == 0
+        } else {
+            self.acquire_value != 0
+                && self.pixel_format == DVM_GPU_PIXEL_FORMAT_BGRA8888
+                && self.binding_slot < DVM_GPU_RENDER_MAX_IN_FLIGHT
+                && self.content_epoch != 0
+        }
     }
 }
 
@@ -524,11 +548,14 @@ pub fn dvm_gpu_render_batch_is_valid(
             return false;
         };
         if !source.is_valid()
-            || source.acquire_value > header.acquire_value
+            || (index == 0 && source.is_external_virgl())
+            || (index > 0 && !source.is_external_virgl())
+            || (!source.is_external_virgl() && source.acquire_value > header.acquire_value)
             || next_aggregate > DVM_GPU_RENDER_MAX_BATCH_SOURCE_BYTES
-            || sources[..index]
-                .iter()
-                .any(|existing| existing.token == source.token)
+            || sources[..index].iter().any(|existing| {
+                existing.is_external_virgl() == source.is_external_virgl()
+                    && existing.token == source.token
+            })
         {
             return false;
         }
@@ -1141,16 +1168,19 @@ impl DvmGpuAtlasSubmit {
             && self.damage_count <= DVM_GPU_ATLAS_MAX_DAMAGE_RECTS
     }
 
-    pub fn matches_batch(
+    /// Match the envelope against source zero, the atlas. The caller must
+    /// separately validate the custody and layout of every additional source.
+    pub fn matches_atlas_source(
         self,
         header: DvmGpuRenderBatchHeader,
         source: DvmGpuRenderSource,
     ) -> bool {
         self.is_valid()
-            && header.source_count == 1
+            && (1..=DVM_GPU_RENDER_MAX_SOURCES).contains(&header.source_count)
             && header.context_epoch == self.context_epoch
             && header.encoded_batch_len() == Some(self.batch_bytes as usize)
             && source.is_valid()
+            && !source.is_external_virgl()
             && source.binding_slot == self.slot
             && source.generation == self.generation
             && source.content_epoch == self.content_epoch

@@ -114,11 +114,31 @@ pub(in crate::multitask::scheduler) fn publish_blocked_wake(
 ) -> RemoteWakeOutcome {
     publish_blocked_wake_inner(slot, cpu, weight, |_| {})
 }
+
+pub(in crate::multitask::scheduler) fn publish_blocked_wake_clearing(
+    slot: usize,
+    cpu: usize,
+    weight: u32,
+    on_claimed: impl FnOnce(usize),
+) -> RemoteWakeOutcome {
+    publish_blocked_wake_inner_clearing(slot, cpu, weight, |_| {}, on_claimed)
+}
+
 fn publish_blocked_wake_inner(
     slot: usize,
     cpu: usize,
     weight: u32,
+    before_cas: impl FnMut(usize),
+) -> RemoteWakeOutcome {
+    publish_blocked_wake_inner_clearing(slot, cpu, weight, before_cas, |_| {})
+}
+
+fn publish_blocked_wake_inner_clearing(
+    slot: usize,
+    cpu: usize,
+    weight: u32,
     mut before_cas: impl FnMut(usize),
+    on_claimed: impl FnOnce(usize),
 ) -> RemoteWakeOutcome {
     validate_cpu(cpu);
     let mut rq = RUN_QUEUES[cpu].inner.lock();
@@ -149,6 +169,7 @@ fn publish_blocked_wake_inner(
             committed.into_duty().run_queue_inserted(&rq);
             frame_publication::bind_local_owner_generation(slot, next.generation);
             RUN_QUEUES[cpu].publish_load(&mut rq);
+            on_claimed(slot);
             RemoteWakeOutcome::Published { cpu, notify: false }
         }
     }

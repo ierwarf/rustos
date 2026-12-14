@@ -274,17 +274,23 @@ impl WaylandState {
             ..Outcome::default()
         };
         let mut copy_source = None::<BufferData>;
+        let mut attach_resource = None::<wl_buffer::WlBuffer>;
 
         match attach {
             Some(Some(BufferAttachment {
                 resource: buffer,
                 data,
             })) => {
+                if data.shared.virgl_dmabuf.is_some() {
+                    attach_resource = Some(buffer);
+                } else {
+                    outcome.release = Some(buffer);
+                }
                 copy_source = Some(data);
-                outcome.release = Some(buffer);
             }
             Some(None) => {
                 if let Ok(mut surface) = shared.lock() {
+                    surface.virgl_dmabuf = None;
                     surface.current_buffer = None;
                     surface.pixels = Arc::default();
                     surface.original_pixels = Arc::default();
@@ -293,6 +299,7 @@ impl WaylandState {
                     surface.width = 0;
                     surface.height = 0;
                     surface.stride_pixels = 0;
+                    surface.buffer_opaque = false;
                     surface.last_damage = Rect::empty();
                     surface.content_version = next_content_version(surface.content_version);
                     surface.configured_serial = 0;
@@ -309,17 +316,38 @@ impl WaylandState {
             }
             None if viewport_changed && !has_damage => {
                 let retained = shared.lock().ok().and_then(|surface| {
-                    surface.current_buffer.as_ref().map(|_| {
+                    surface.current_buffer.as_ref().map(|buf| {
                         (
+                            buf.clone(),
+                            buf.shared.has_alpha,
                             surface.original_pixels.clone(),
                             surface.original_width,
                             surface.original_height,
                         )
                     })
                 });
-                if let Some((pixels, width, height)) = retained {
-                    if !self.present_original(resource, shared, pixels, width, height, None, &mut outcome)
-                    {
+                if let Some((buf, has_alpha, pixels, width, height)) = retained {
+                    if let Some(virgl) = buf.shared.virgl_dmabuf.clone() {
+                        if !self.present_virgl(
+                            resource,
+                            shared,
+                            &buf,
+                            &virgl,
+                            None,
+                            &mut outcome,
+                        ) {
+                            return;
+                        }
+                    } else if !self.present_original(
+                        resource,
+                        shared,
+                        pixels,
+                        width,
+                        height,
+                        has_alpha,
+                        None,
+                        &mut outcome,
+                    ) {
                         return;
                     }
                 }
@@ -332,8 +360,7 @@ impl WaylandState {
             }
             None => {
                 if let Ok(surface) = shared.lock() {
-                    outcome.mapped =
-                        !surface.pixels.is_empty() && surface.width != 0 && surface.height != 0;
+                    outcome.mapped = surface.has_committed_content();
                     outcome.trigger_initial_configure = surface.needs_initial_configure
                         && !outcome.mapped
                         && surface.toplevel.is_some();
@@ -342,44 +369,57 @@ impl WaylandState {
         }
 
         if let Some(source) = copy_source {
-            // Attaching a same-layout buffer with no declared damage changes
-            // buffer ownership, not visible pixels. Preserve the compositor
-            // snapshot and skip the read. The first buffer or a layout change
-            // still needs a complete copy so no undefined pixels become visible.
-            let retained = !has_damage
-                && !viewport_changed
-                && shared.lock().is_ok_and(|mut surface| {
-                    let can_retain = can_retain_undamaged_buffer(
-                        !surface.original_pixels.is_empty(),
-                        surface.original_width,
-                        surface.original_height,
-                        surface.original_width,
-                        source.shared.width,
-                        source.shared.height,
-                        source.shared.width,
-                    );
-                    if can_retain {
-                        surface.current_buffer = Some(source.clone());
-                        outcome.mapped = true;
-                    }
-                    can_retain
-                });
-            if !retained {
-                match self.plan_pixels(
+            if let Some(virgl) = source.shared.virgl_dmabuf.clone() {
+                if !self.present_virgl(
                     resource,
                     shared,
                     &source,
-                    damage,
-                    has_damage && !viewport_changed,
+                    &virgl,
+                    attach_resource,
                     &mut outcome,
                 ) {
-                    Planned::Done => {}
-                    Planned::InFlight(mut spec) => {
-                        spec.premap = self.premap_spec(shared, &spec);
-                        self.submit_commit(resource, shared, source, spec, outcome);
-                        return;
+                    return;
+                }
+            } else {
+                // Attaching a same-layout buffer with no declared damage changes
+                // buffer ownership, not visible pixels. Preserve the compositor
+                // snapshot and skip the read. The first buffer or a layout change
+                // still needs a complete copy so no undefined pixels become visible.
+                let retained = !has_damage
+                    && !viewport_changed
+                    && shared.lock().is_ok_and(|mut surface| {
+                        let can_retain = can_retain_undamaged_buffer(
+                            !surface.original_pixels.is_empty(),
+                            surface.original_width,
+                            surface.original_height,
+                            surface.original_width,
+                            source.shared.width,
+                            source.shared.height,
+                            source.shared.width,
+                        );
+                        if can_retain {
+                            surface.current_buffer = Some(source.clone());
+                            outcome.mapped = true;
+                        }
+                        can_retain
+                    });
+                if !retained {
+                    match self.plan_pixels(
+                        resource,
+                        shared,
+                        &source,
+                        damage,
+                        has_damage && !viewport_changed,
+                        &mut outcome,
+                    ) {
+                        Planned::Done => {}
+                        Planned::InFlight(mut spec) => {
+                            spec.premap = self.premap_spec(shared, &spec);
+                            self.submit_commit(resource, shared, source, spec, outcome);
+                            return;
+                        }
+                        Planned::Abort => return,
                     }
-                    Planned::Abort => return,
                 }
             }
         }
@@ -431,6 +471,7 @@ impl WaylandState {
                 Arc::new(vec![pixel]),
                 1,
                 1,
+                source.shared.has_alpha,
                 None,
                 &mut present_outcome,
             ) {
@@ -600,6 +641,7 @@ impl WaylandState {
                     Arc::new(pixels),
                     width,
                     height,
+                    flight.source.shared.has_alpha,
                     premapped,
                     &mut outcome,
                 ) {
@@ -675,7 +717,9 @@ impl WaylandState {
             _ => None,
         };
         if let Some(physical_damage) = physical_damage {
+            surface.virgl_dmabuf = None;
             surface.current_buffer = Some(source.clone());
+            surface.buffer_opaque = !source.shared.has_alpha;
             surface.last_damage = surface.last_damage.union(physical_damage);
             surface.content_version = next_content_version(surface.content_version);
             outcome.mapped = true;
@@ -688,7 +732,16 @@ impl WaylandState {
         // from the patched original if the new mapping cannot take a patch.
         let original = surface.original_pixels.clone();
         drop(surface);
-        if !self.present_original(resource, shared, original, width, height, None, outcome) {
+        if !self.present_original(
+            resource,
+            shared,
+            original,
+            width,
+            height,
+            source.shared.has_alpha,
+            None,
+            outcome,
+        ) {
             return false;
         }
         if let Ok(mut surface) = shared.lock() {
@@ -697,6 +750,109 @@ impl WaylandState {
         true
     }
 
+    fn present_virgl(
+        &mut self,
+        resource: &wl_surface::WlSurface,
+        shared: &Arc<Mutex<WaylandSurfaceState>>,
+        source: &BufferData,
+        virgl: &Arc<VirglDmabufSpec>,
+        attached_buffer: Option<wl_buffer::WlBuffer>,
+        outcome: &mut Outcome,
+    ) -> bool {
+        let new_lease = attached_buffer.map(|buffer| virgl.acquire_lease(buffer));
+        let (viewport, mapping, viewport_resource, lease) = match shared.lock() {
+            Ok(surface) => (
+                surface.viewport,
+                surface.buffer_mapping,
+                surface.viewport_resource.clone(),
+                new_lease.or_else(|| {
+                    surface.virgl_dmabuf.as_ref()
+                        .filter(|snapshot| Arc::ptr_eq(&snapshot.spec, virgl))
+                        .map(|snapshot| Arc::clone(&snapshot.lease))
+                }),
+            ),
+            Err(_) => return false,
+        };
+        let Some(lease) = lease else { return false };
+        let output_scale = self.output_scale.max(1) as usize;
+        let (source_rect, width, height) = match super::viewport::virgl_viewport_geometry(
+            source.shared.width,
+            source.shared.height,
+            mapping,
+            &viewport,
+            output_scale,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                super::dmabuf::note_virgl_commit_refusal(resource, &error);
+                match error {
+                    ViewportError::BufferSize => resource.post_error(
+                        wl_surface::Error::InvalidSize,
+                        format!(
+                            "virgl buffer transform/scale unsupported (buffer={}x{} scale={} transform={})",
+                            source.shared.width,
+                            source.shared.height,
+                            mapping.scale,
+                            mapping.transform,
+                        ),
+                    ),
+                    _ => {
+                        if let Some(viewport) = viewport_resource {
+                            let code = match error {
+                                ViewportError::OutOfBuffer => wp_viewport::Error::OutOfBuffer,
+                                _ => wp_viewport::Error::BadSize,
+                            };
+                            viewport.post_error(code, "invalid viewport at commit".to_string());
+                        } else {
+                            post_protocol_error(resource, "invalid viewport at commit".into());
+                        }
+                    }
+                }
+                return false;
+            }
+        };
+        if let Ok(mut surface) = shared.lock() {
+            surface.current_buffer = Some(source.clone());
+            surface.virgl_dmabuf = Some(VirglSurfaceSnapshot {
+                spec: Arc::clone(virgl),
+                source_rect,
+                lease,
+            });
+            surface.original_pixels = Arc::default();
+            surface.pixels = Arc::default();
+            surface.original_width = source.shared.width;
+            surface.original_height = source.shared.height;
+            surface.width = width;
+            surface.height = height;
+            surface.stride_pixels = width;
+            surface.buffer_opaque = !source.shared.has_alpha;
+            surface.content_version = next_content_version(surface.content_version);
+            Self::apply_committed_buffer_frame(
+                &mut surface,
+                width,
+                height,
+                self.display_width,
+                self.display_height,
+            );
+            surface.last_damage = Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let surface_id = surface.surface_id;
+            outcome.mapped = true;
+            outcome.dirty = true;
+            outcome.trigger_initial_configure = initial_configure_due(&surface, true);
+            drop(surface);
+            super::dmabuf::note_virgl_commit(surface_id, width, height);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn present_original(
         &mut self,
         resource: &wl_surface::WlSurface,
@@ -704,6 +860,7 @@ impl WaylandState {
         original: Arc<Vec<u32>>,
         width: usize,
         height: usize,
+        has_alpha: bool,
         premapped: Option<Premapped>,
         outcome: &mut Outcome,
     ) -> bool {
@@ -781,6 +938,7 @@ impl WaylandState {
             return false;
         }
         if let Ok(mut surface) = shared.lock() {
+            surface.virgl_dmabuf = None;
             surface.original_pixels = original;
             surface.original_width = original_width;
             surface.original_height = original_height;
@@ -788,6 +946,7 @@ impl WaylandState {
             surface.width = width;
             surface.height = height;
             surface.stride_pixels = width;
+            surface.buffer_opaque = !has_alpha;
             surface.content_version = next_content_version(surface.content_version);
             Self::apply_committed_buffer_frame(
                 &mut surface,
@@ -906,11 +1065,7 @@ impl WaylandState {
                 if let Some(buffer) = released_fallback {
                     surface.pending_buffer_releases.push(buffer);
                 }
-                if !outcome.mapped
-                    && !surface.pixels.is_empty()
-                    && surface.width != 0
-                    && surface.height != 0
-                {
+                if !outcome.mapped && surface.has_committed_content() {
                     outcome.mapped = true;
                 }
             } else if let Some(buffer) = released_fallback {

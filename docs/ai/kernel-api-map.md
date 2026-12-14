@@ -287,7 +287,9 @@ Do not reorder without reading `kernel/src/main.rs` and
   capacity.
 - **DVM block transport:** use `kernel_io_manager::api::block::{dvm_info,
   submit_dvm_read,submit_dvm_write,submit_dvm_flush,poll_dvm,cancel_dvm,
-  finish_dvm}` only from the `STORAGE_POLICY`-gated compat broker. MSI-X code
+  finish_dvm}` only from the `STORAGE_POLICY`-gated compat broker. `dvm_info` and
+  the three submits take the disk index first (0 = boot disk, `disk_count` from
+  `DvmBlockTransportInfo`); the signed disk table is checked in `dvm_block.rs`. MSI-X code
   calls only the wake leaf; `storaged` owns timeout, retry, durability, and
   volume policy. Do not expose the raw ivshmem physical range to a service or
   route ordinary VFS callers directly to this API.

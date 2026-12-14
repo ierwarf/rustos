@@ -42,12 +42,20 @@ pub(crate) fn dvm_writable_block_header(
     header
 }
 
+/// `extra_disks` are the unsigned records of disks 1.., in disk order. They are
+/// signed here under the epoch's generation and written to the header page's
+/// disk table; the epoch signature covers their count.
 fn write_signed_dvm_block_aperture(
     path: &Path,
     disk: &Path,
+    extra_disks: &[driver_domain_protocol::DvmBlockDisk],
     signing_key_path: &Path,
     unsigned_header: DvmBlockHeader,
 ) -> Result<()> {
+    let extra_count = u32::try_from(extra_disks.len())
+        .ok()
+        .filter(|count| *count <= driver_domain_protocol::DVM_BLOCK_MAX_EXTRA_DISKS)
+        .context("too many extra storage-DVM disks")?;
     for candidate in [path, disk] {
         if candidate.to_string_lossy().contains(',') {
             bail!(
@@ -57,9 +65,21 @@ fn write_signed_dvm_block_aperture(
         }
     }
     let signing_key = crate::storage_epoch::load_signing_key(signing_key_path)?;
-    let header = crate::storage_epoch::sign_epoch(&signing_key, unsigned_header);
+    let header = crate::storage_epoch::sign_epoch(
+        &signing_key,
+        unsigned_header.with_extra_disks(extra_count),
+    );
     if !header.is_valid() {
         bail!("refusing to create invalid fixed DVM block header");
+    }
+    let mut signed_disks = Vec::with_capacity(extra_disks.len());
+    for (slot, record) in extra_disks.iter().enumerate() {
+        let index = u32::try_from(slot + 1).context("storage-DVM disk index")?;
+        let signed = crate::storage_epoch::sign_disk(&signing_key, header.generation, index, *record);
+        if !signed.is_valid() {
+            bail!("refusing to create invalid DVM block disk record {index}");
+        }
+        signed_disks.push(signed);
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).read(true).write(true);
@@ -73,6 +93,14 @@ fn write_signed_dvm_block_aperture(
         .with_context(|| format!("size DVM block aperture {}", path.display()))?;
     file.write_all(&header.encode())
         .with_context(|| format!("write DVM block header {}", path.display()))?;
+    for (slot, record) in signed_disks.iter().enumerate() {
+        file.seek(SeekFrom::Start(
+            (driver_domain_protocol::DVM_BLOCK_DISK_TABLE_OFFSET
+                + slot * driver_domain_protocol::DVM_BLOCK_DISK_RECORD_BYTES) as u64,
+        ))?;
+        file.write_all(&record.encode())
+            .with_context(|| format!("write DVM block disk record {} {}", slot + 1, path.display()))?;
+    }
     file.sync_all()
         .with_context(|| format!("sync DVM block aperture {}", path.display()))?;
     fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -82,6 +110,7 @@ fn write_signed_dvm_block_aperture(
 pub(crate) fn create_writable_dvm_block_aperture(
     path: &Path,
     disk: &Path,
+    extra_disks: &[PathBuf],
     signing_key_path: &Path,
 ) -> Result<()> {
     let disk_bytes = fs::metadata(disk)
@@ -89,9 +118,30 @@ pub(crate) fn create_writable_dvm_block_aperture(
         .len();
     let capacity_sectors = dvm_storage_capacity_sectors(disk_bytes)
         .context("private writable storage-DVM disk geometry")?;
+    let writable_features = DVM_BLOCK_FEATURE_FLUSH
+        | driver_domain_protocol::DVM_BLOCK_FEATURE_FUA
+        | driver_domain_protocol::DVM_BLOCK_FEATURE_WRITEBACK;
+    let extra_records = extra_disks
+        .iter()
+        .map(|extra| {
+            let bytes = fs::metadata(extra)
+                .with_context(|| format!("inspect extra storage-DVM disk {}", extra.display()))?
+                .len();
+            let sectors = dvm_storage_capacity_sectors(bytes)
+                .with_context(|| format!("extra storage-DVM disk {} geometry", extra.display()))?;
+            Ok(driver_domain_protocol::DvmBlockDisk::new(
+                sectors,
+                DVM_STORAGE_LOGICAL_BLOCK_BYTES,
+                DVM_STORAGE_PHYSICAL_BLOCK_BYTES,
+                writable_features,
+                false,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     write_signed_dvm_block_aperture(
         path,
         disk,
+        &extra_records,
         signing_key_path,
         dvm_writable_block_header(
             1,
@@ -160,6 +210,7 @@ fn create_dvm_block_aperture(path: &Path, disk: &Path, signing_key_path: &Path) 
     write_signed_dvm_block_aperture(
         path,
         disk,
+        &[],
         signing_key_path,
         dvm_read_only_block_header(
             1,

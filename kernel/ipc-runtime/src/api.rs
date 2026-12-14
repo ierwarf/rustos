@@ -124,6 +124,13 @@ pub mod endpoint {
         crate::ipc::endpoint_receiver_process_for_reply(reply)
     }
 
+    #[cfg(rustos_ipc_phase_profile)]
+    pub use crate::ipc::queued_timing::note_netd_request_op;
+    pub use crate::ipc::queued_timing::{
+        for_reply as queued_reply_timing, note_wake_returned as note_queued_reply_wake_returned,
+        QueuedReplyTiming,
+    };
+
     /// Stall diagnostics only: `(endpoint, receiver owner, state bits)`.
     pub fn reply_diagnostic(reply: KernelReplyHandle) -> Option<(u64, u64, u64)> {
         crate::ipc::reply_diagnostic(reply)

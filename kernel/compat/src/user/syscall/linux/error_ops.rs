@@ -97,7 +97,11 @@ pub(super) fn address_space_error_to_linux_errno(err: paging::AddressSpaceError)
         | paging::AddressSpaceError::AddressOutOfRange
         | paging::AddressSpaceError::AddressNotPageAligned
         | paging::AddressSpaceError::AlreadyMapped => LINUX_EINVAL,
-        paging::AddressSpaceError::OutOfFrames => LINUX_ENOMEM,
+        paging::AddressSpaceError::OutOfFrames
+        | paging::AddressSpaceError::ForkMetadataAllocation
+        | paging::AddressSpaceError::CowMappingPoolExhausted
+        | paging::AddressSpaceError::ForkRootQuota
+        | paging::AddressSpaceError::CowAliasCountOverflow => LINUX_ENOMEM,
     }
 }
 
@@ -171,6 +175,10 @@ pub(super) fn address_space_error_code(err: paging::AddressSpaceError) -> u64 {
         E::HugePageConflict => 8,
         E::OutOfFrames => 9,
         E::InvalidFrameOwnership => 10,
+        E::ForkMetadataAllocation => 11,
+        E::CowMappingPoolExhausted => 12,
+        E::ForkRootQuota => 13,
+        E::CowAliasCountOverflow => 14,
     }
 }
 

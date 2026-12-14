@@ -269,6 +269,26 @@ fn gpu_batch_admission_binds_one_atlas_to_a_physical_pool_slot() {
         128
     ));
 
+    let external = super::DvmGpuRenderSource {
+        token: 42,
+        generation: 2,
+        acquire_value: 0,
+        width: 1280,
+        height: 720,
+        stride_bytes: 1280 * 4,
+        pixel_format: super::DVM_GPU_PIXEL_FORMAT_BGRX8888,
+        flags: super::DVM_GPU_SOURCE_REQUIRED_FLAGS | super::DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL,
+        binding_slot: 0,
+        content_epoch: 0,
+    };
+    assert!(dvm_gpu_render_batch_is_valid(
+        header,
+        &[source, external],
+        &[gpu_clear(), gpu_textured(0), gpu_textured(1)],
+        128,
+        128
+    ));
+
     let mut outside_pool = source;
     outside_pool.binding_slot = super::DVM_GPU_RENDER_MAX_IN_FLIGHT;
     assert!(!outside_pool.is_valid());
@@ -405,7 +425,19 @@ fn gpu_atlas_transport_separates_immutable_sources_from_completions() {
         super::DvmGpuAtlasSubmit::decode(&submit.encode()),
         Some(submit)
     );
-    assert!(submit.matches_batch(header, source));
+    assert!(submit.matches_atlas_source(header, source));
+    let mut with_prime = header;
+    with_prime.source_count = 2;
+    assert!(!submit.matches_atlas_source(with_prime, source));
+    let mut extended_submit = submit;
+    extended_submit.batch_bytes = with_prime.encoded_batch_len().unwrap() as u32;
+    assert!(extended_submit.matches_atlas_source(with_prime, source));
+    let mut non_atlas = source;
+    non_atlas.flags |= super::DVM_GPU_SOURCE_FLAG_EXTERNAL_VIRGL;
+    non_atlas.binding_slot = 0;
+    extended_submit.slot = 0;
+    assert!(non_atlas.is_valid());
+    assert!(!extended_submit.matches_atlas_source(with_prime, non_atlas));
     let mut ambiguous = submit;
     ambiguous.flags = super::DVM_GPU_ATLAS_SUBMIT_KNOWN_FLAGS;
     assert!(!ambiguous.is_valid());

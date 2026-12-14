@@ -41,6 +41,24 @@ are applied; privilege bits are stripped during extraction. The recorded digest
 is a local pin, not an independent verification of Google's package signature.
 Locally imported payloads are not checked-in formal source evidence.
 
+For a local startup diagnostic **without `--disable-gpu`**, use
+`cargo xtask kvm-smoke --rustos-vcpus 1 --timeout 60 --chrome-gpu-launch-probe`.
+This selects fixed launch arguments from a private boot contract, not a change
+in the installed Chrome profile. The virtual DVM has no NIC or host network
+sidecar in this run; Chrome only visits the test page on the per-run disk.
+This test requires eight virgl WebGL2 draws with fences and exact pixel
+readback, as well as a real committed Wayland frame. It does not prove
+hardware browser compositing/raster or a sandboxed product profile. See the [GPU evidence](../../docs/ai/chrome-gpu-g0-evidence.md).
+
+The shipped entry no longer passes `--disable-gpu`; it sets the Mesa environment
+for the private virgl-only bundle `apps/mesavirgl` (build it with
+`python3 tools/agent/build-mesa-virgl.py`). Chrome finds the GPU only in a
+topology that attaches the render channel, so run the diagnostic as
+`cargo xtask kvm-smoke --chrome-gpu-launch-probe --dvm-gpu-rpc`; without the
+channel there is no render node and WebGL2 stays unavailable. `--no-sandbox`
+is still required, so this is not the sandboxed product profile, and
+hardware compositing is not claimed (see the handoff for what is verified).
+
 ### Startup work removed from every launch
 
 - **Font cache.** `cargo xtask stage` runs the host `fc-cache` against the image

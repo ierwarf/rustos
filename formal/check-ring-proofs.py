@@ -3,14 +3,16 @@
 
 Every registered source exists, every `kani::proof` and every loom/shuttle test
 in the proof crate is registered exactly once, every registered harness exists,
-and every Kani harness reaches a `kani::cover!`.
+and every Kani harness contains a `kani::cover!`. With --compiled, also
+check the exact tests enumerated by libtest, including backend fan-out.
 """
 
 from __future__ import annotations
 
+import argparse
+from collections import defaultdict
 import pathlib
 import re
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REGISTRY = ROOT / "formal/ring-proofs.tsv"
@@ -22,7 +24,32 @@ def fail(message: str) -> None:
     raise SystemExit(f"ring-proofs: {message}")
 
 
+def check_compiled(list_file: pathlib.Path, proofs: list[list[str]]) -> None:
+    compiled: dict[str, set[str]] = defaultdict(set)
+    for line in list_file.read_text(encoding="utf-8").splitlines():
+        if line.endswith(": test"):
+            name = line.removesuffix(": test")
+            compiled[name.rsplit("::", 1)[-1]].add(name)
+    expected = {row[4]: row[2] for row in proofs if row[2] != "kani"}
+    if compiled.keys() != expected.keys():
+        fail(f"compiled tests and registry differ: unregistered={sorted(compiled.keys() - expected.keys())} missing={sorted(expected.keys() - compiled.keys())}")
+    for name, tool in expected.items():
+        paths = compiled[name]
+        if tool == "loom+shuttle":
+            backends = sorted(
+                backend for path in paths for backend in ("loom", "shuttle")
+                if any(part.startswith(backend) for part in path.split("::")[:-1])
+            )
+            if len(paths) != 2 or backends != ["loom", "shuttle"]:
+                fail(f"{name}: expected separate compiled Loom and Shuttle tests, got {sorted(paths)}")
+        elif len(paths) != 1:
+            fail(f"{name}: expected one compiled {tool} test, got {sorted(paths)}")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiled", type=pathlib.Path, help="cargo test --lib -- --list output")
+    args = parser.parse_args()
     sources: dict[str, list[str]] = {}
     proofs: list[list[str]] = []
     registry_text = "\n".join(
@@ -113,6 +140,8 @@ def main() -> None:
     for source_id, cols in sources.items():
         if not any(p[3] == source_id for p in proofs):
             fail(f"source {source_id} has no registered proof")
+    if args.compiled is not None:
+        check_compiled(args.compiled, proofs)
     counts = {tool: sum(p[2] == tool for p in proofs) for tool in ("loom", "loom+shuttle", "shuttle")}
     print(
         f"ring-proofs: {len(sources)} sources, {len(proofs)} proofs "

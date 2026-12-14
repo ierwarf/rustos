@@ -1,17 +1,12 @@
-//! zwp_linux_dmabuf_v1 (v3): import of RustOS app DMA-BUF capabilities.
+//! zwp_linux_dmabuf_v1 (v3): import of RustOS DMA-BUF capabilities.
 //!
-//! Only what is genuinely importable is advertised: single-plane, linear
-//! (`DRM_FORMAT_MOD_LINEAR`) ARGB8888 and XRGB8888. A client fd is untrusted:
-//! it must `fstat` as the kernel-synthesised app-buffer character device
-//! (`APP_BUFFER_STAT_RDEV`, size = the kernel-held capability length). Nothing
-//! the client says about offset/stride/size is authority; the descriptor is
-//! validated against that capability length, and a stale or revoked capability
-//! fails the import-time `pread` probe (kernel `ESTALE`) or any later snapshot.
-//!
-//! Import is a copy: the fd becomes the backing of an ordinary [`BufferData`]
-//! and each commit is read by the existing bounded snapshot workers into
-//! compositor-owned pixels, so the single-atlas composition is unchanged and
-//! `wl_buffer.release` follows the same snapshot-complete rule as `wl_shm`.
+//! Only single-plane, linear buffers are advertised. `APP_BUFFER_STAT_RDEV`
+//! accepts ARGB8888/XRGB8888 and uses the bounded snapshot workers after a
+//! liveness `pread`; `wl_buffer.release` follows the snapshot-complete rule.
+//! `VIRTGPU_PRIME_STAT_RDEV` additionally accepts ABGR8888/XBGR8888. These
+//! buffers go directly to the GPU scene; the display submission checks their
+//! layout against kernel-held metadata, and the compositor retains them until
+//! the last scene or in-flight GPU slot drops custody.
 //! The compositor never maps client-visible aperture memory.
 //!
 //! The global is capped at version 3 so no feedback object can be requested.
@@ -28,6 +23,8 @@ const DMABUF_MAX_PLANES: u32 = 4;
 
 const FORMAT_ARGB8888: u32 = 0x3432_5241;
 const FORMAT_XRGB8888: u32 = 0x3432_5258;
+const FORMAT_ABGR8888: u32 = 0x3432_4241;
+const FORMAT_XBGR8888: u32 = 0x3432_4258;
 const MODIFIER_LINEAR: u64 = 0;
 
 /// The single plane a client supplied. The fd is untrusted until `admit`.
@@ -88,6 +85,12 @@ pub(super) struct FdIdentity {
     pub(super) size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DmabufBackingKind {
+    AppBuffer,
+    VirglPrime { pixel_format: u32 },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct AdmittedLayout {
     pub(super) offset: usize,
@@ -96,6 +99,7 @@ pub(super) struct AdmittedLayout {
     pub(super) height: usize,
     pub(super) len: usize,
     pub(super) has_alpha: bool,
+    pub(super) kind: DmabufBackingKind,
 }
 
 /// Pure admission of a client description against the kernel-reported
@@ -114,16 +118,48 @@ pub(super) fn admit_layout(
     if planes_mask != 0b1 || flags != 0 || modifier != MODIFIER_LINEAR {
         return Err(DmabufReject::Unsupported);
     }
-    let has_alpha = match format {
-        FORMAT_ARGB8888 => true,
-        FORMAT_XRGB8888 => false,
-        _ => return Err(DmabufReject::Unsupported),
-    };
-    if identity.mode & libc::S_IFMT != libc::S_IFCHR
-        || identity.rdev != rustos_user_abi::syscall::APP_BUFFER_STAT_RDEV
-    {
+    if identity.mode & libc::S_IFMT != libc::S_IFCHR {
         return Err(DmabufReject::NotAppBuffer);
     }
+    let is_virgl_prime = identity.rdev == rustos_user_abi::syscall::VIRTGPU_PRIME_STAT_RDEV;
+    if !is_virgl_prime && identity.rdev != rustos_user_abi::syscall::APP_BUFFER_STAT_RDEV {
+        return Err(DmabufReject::NotAppBuffer);
+    }
+    let (has_alpha, kind) = if is_virgl_prime {
+        match format {
+            FORMAT_ARGB8888 => (
+                true,
+                DmabufBackingKind::VirglPrime {
+                    pixel_format: driver_domain_protocol::DVM_GPU_PIXEL_FORMAT_BGRA8888,
+                },
+            ),
+            FORMAT_XRGB8888 => (
+                false,
+                DmabufBackingKind::VirglPrime {
+                    pixel_format: driver_domain_protocol::DVM_GPU_PIXEL_FORMAT_BGRX8888,
+                },
+            ),
+            FORMAT_ABGR8888 => (
+                true,
+                DmabufBackingKind::VirglPrime {
+                    pixel_format: driver_domain_protocol::DVM_GPU_PIXEL_FORMAT_RGBA8888,
+                },
+            ),
+            FORMAT_XBGR8888 => (
+                false,
+                DmabufBackingKind::VirglPrime {
+                    pixel_format: driver_domain_protocol::DVM_GPU_PIXEL_FORMAT_RGBX8888,
+                },
+            ),
+            _ => return Err(DmabufReject::Unsupported),
+        }
+    } else {
+        match format {
+            FORMAT_ARGB8888 => (true, DmabufBackingKind::AppBuffer),
+            FORMAT_XRGB8888 => (false, DmabufBackingKind::AppBuffer),
+            _ => return Err(DmabufReject::Unsupported),
+        }
+    };
     let (Some(width), Some(height)) =
         (wayland_nonnegative_i32(width), wayland_nonnegative_i32(height))
     else {
@@ -134,9 +170,24 @@ pub(super) fn admit_layout(
     if width == 0 || height == 0 || offset % 4 != 0 || stride % 4 != 0 || len == 0 {
         return Err(DmabufReject::Layout);
     }
+    if is_virgl_prime
+        && (offset != 0
+            || width > driver_domain_protocol::DVM_GPU_RENDER_MAX_DIMENSION as usize
+            || height > driver_domain_protocol::DVM_GPU_RENDER_MAX_DIMENSION as usize)
+    {
+        return Err(DmabufReject::Layout);
+    }
     validate_wayland_buffer_layout(offset, width, height, stride, len)
         .ok_or(DmabufReject::Layout)?;
-    Ok(AdmittedLayout { offset, stride, width, height, len, has_alpha })
+    Ok(AdmittedLayout {
+        offset,
+        stride,
+        width,
+        height,
+        len,
+        has_alpha,
+        kind,
+    })
 }
 
 /// The two kernel observations an import depends on. Production always uses
@@ -229,11 +280,37 @@ static MARKERS_ACCEPTED: AtomicU32 = AtomicU32::new(0);
 static MARKERS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static MARKERS_SNAPSHOT: AtomicU32 = AtomicU32::new(0);
 static MARKERS_RELEASE: AtomicU32 = AtomicU32::new(0);
+static VIRGL_ATTACH_MARKERS: AtomicU32 = AtomicU32::new(0);
+static VIRGL_COMMIT_MARKERS: AtomicU32 = AtomicU32::new(0);
+static VIRGL_REJECTED_COMMIT_MARKERS: AtomicU32 = AtomicU32::new(0);
 
 fn marker(counter: &AtomicU32, line: impl FnOnce() -> String) {
     if counter.fetch_add(1, Ordering::Relaxed) < MARKER_LIMIT {
         crate::sys::debug_line(&line());
     }
+}
+
+pub(super) fn note_virgl_attach(surface: &wl_surface::WlSurface, buffer: &wl_buffer::WlBuffer) {
+    marker(&VIRGL_ATTACH_MARKERS, || {
+        format!("uiserver: virgl-dmabuf attached surface={} buffer={}",
+            surface.id().protocol_id(), buffer.id().protocol_id())
+    });
+}
+
+pub(super) fn note_virgl_commit(surface_id: u32, width: usize, height: usize) {
+    marker(&VIRGL_COMMIT_MARKERS, || {
+        format!("uiserver: virgl-dmabuf committed surface={surface_id} size={width}x{height}")
+    });
+}
+
+pub(super) fn note_virgl_commit_refusal(
+    surface: &wl_surface::WlSurface,
+    reason: &super::viewport::ViewportError,
+) {
+    marker(&VIRGL_REJECTED_COMMIT_MARKERS, || {
+        format!("uiserver: virgl-dmabuf commit refused surface={} reason={reason:?}",
+            surface.id().protocol_id())
+    });
 }
 
 /// A committed app DMA-BUF was copied into compositor-owned pixels.
@@ -283,44 +360,80 @@ fn admit_import(
     let layout = admit_layout(
         mask, plane.modifier, plane.offset, plane.stride, width, height, format, flags, identity,
     )?;
-    if !(ops.probe)(plane.fd.as_raw_fd(), layout.offset) {
-        return Err(DmabufReject::Stale);
-    }
     let counts = client.get_data::<WaylandClientState>().ok_or(DmabufReject::Unsupported)?;
-    let pool_ticket = LiveObjectTicket::admit(
-        &counts.shm_pools,
-        MAX_WAYLAND_SHM_POOLS_PER_CLIENT,
-        Some((&LIVE_SHM_POOLS, MAX_WAYLAND_SHM_POOLS_TOTAL)),
-    )
-    .ok_or(DmabufReject::Unsupported)?;
     let buffer_ticket =
         LiveObjectTicket::admit(&counts.buffers, MAX_WAYLAND_BUFFERS_PER_CLIENT, None)
             .ok_or(DmabufReject::Unsupported)?;
-    marker(&MARKERS_ACCEPTED, || {
-        format!(
-            "uiserver: app-dmabuf import accepted width={} height={} stride={} size={}",
-            layout.width, layout.height, layout.stride, identity.size
-        )
-    });
-    Ok(Imported {
-        data: BufferData {
-            shared: Arc::new(WaylandBufferState {
-                pool: Some(Arc::new(Mutex::new(WaylandShmPoolState {
-                    len: layout.len,
-                    fd: Arc::new(plane.fd),
-                    _ticket: pool_ticket,
-                }))),
-                solid_pixel: None,
-                offset: layout.offset,
-                width: layout.width,
-                height: layout.height,
-                stride: layout.stride,
-                has_alpha: layout.has_alpha,
-                app_dmabuf: true,
-                _ticket: buffer_ticket,
-            }),
-        },
-    })
+    match layout.kind {
+        DmabufBackingKind::VirglPrime { pixel_format } => {
+            marker(&MARKERS_ACCEPTED, || {
+                format!(
+                    "uiserver: virgl-dmabuf import accepted width={} height={} stride={} size={}",
+                    layout.width, layout.height, layout.stride, identity.size
+                )
+            });
+            Ok(Imported {
+                data: BufferData {
+                    shared: Arc::new(WaylandBufferState {
+                        pool: None,
+                        solid_pixel: None,
+                        offset: 0,
+                        width: layout.width,
+                        height: layout.height,
+                        stride: layout.stride,
+                        has_alpha: layout.has_alpha,
+                        app_dmabuf: false,
+                        virgl_dmabuf: Some(Arc::new(VirglDmabufSpec {
+                            fd: plane.fd,
+                            width: layout.width as u32,
+                            height: layout.height as u32,
+                            stride_bytes: layout.stride as u32,
+                            pixel_format,
+                            lease: Mutex::default(),
+                        })),
+                        _ticket: buffer_ticket,
+                    }),
+                },
+            })
+        }
+        DmabufBackingKind::AppBuffer => {
+            if !(ops.probe)(plane.fd.as_raw_fd(), layout.offset) {
+                return Err(DmabufReject::Stale);
+            }
+            let pool_ticket = LiveObjectTicket::admit(
+                &counts.shm_pools,
+                MAX_WAYLAND_SHM_POOLS_PER_CLIENT,
+                Some((&LIVE_SHM_POOLS, MAX_WAYLAND_SHM_POOLS_TOTAL)),
+            )
+            .ok_or(DmabufReject::Unsupported)?;
+            marker(&MARKERS_ACCEPTED, || {
+                format!(
+                    "uiserver: app-dmabuf import accepted width={} height={} stride={} size={}",
+                    layout.width, layout.height, layout.stride, identity.size
+                )
+            });
+            Ok(Imported {
+                data: BufferData {
+                    shared: Arc::new(WaylandBufferState {
+                        pool: Some(Arc::new(Mutex::new(WaylandShmPoolState {
+                            len: layout.len,
+                            fd: Arc::new(plane.fd),
+                            _ticket: pool_ticket,
+                        }))),
+                        solid_pixel: None,
+                        offset: layout.offset,
+                        width: layout.width,
+                        height: layout.height,
+                        stride: layout.stride,
+                        has_alpha: layout.has_alpha,
+                        app_dmabuf: true,
+                        virgl_dmabuf: None,
+                        _ticket: buffer_ticket,
+                    }),
+                },
+            })
+        }
+    }
 }
 
 impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for WaylandState {
@@ -334,7 +447,7 @@ impl GlobalDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for WaylandState 
     ) {
         let resource = data_init.init(resource, ());
         // Only formats the snapshot path can read are advertised.
-        for format in [FORMAT_ARGB8888, FORMAT_XRGB8888] {
+        for format in [FORMAT_ARGB8888, FORMAT_XRGB8888, FORMAT_ABGR8888, FORMAT_XBGR8888] {
             if resource.version() >= 3 {
                 resource.modifier(format, (MODIFIER_LINEAR >> 32) as u32, MODIFIER_LINEAR as u32);
             } else {
@@ -514,12 +627,27 @@ mod tests {
         let ok = admit(1, 0, 0, 256, 64, 32, FORMAT_XRGB8888, 0, genuine(8192)).unwrap();
         assert_eq!((ok.stride, ok.width, ok.height, ok.has_alpha), (256, 64, 32, false));
         assert!(admit(1, 0, 4096, 256, 64, 16, FORMAT_ARGB8888, 0, genuine(8192)).unwrap().has_alpha);
+
+        let virgl_id = FdIdentity {
+            mode: libc::S_IFCHR | 0o600,
+            rdev: rustos_user_abi::syscall::VIRTGPU_PRIME_STAT_RDEV,
+            size: 16384,
+        };
+        let virgl = admit(1, 0, 0, 256, 64, 64, FORMAT_XBGR8888, 0, virgl_id).unwrap();
+        assert_eq!(
+            virgl.kind,
+            DmabufBackingKind::VirglPrime {
+                pixel_format: driver_domain_protocol::DVM_GPU_PIXEL_FORMAT_RGBX8888
+            }
+        );
+        assert!(!virgl.has_alpha);
+        assert_eq!(admit(1, 0, 4096, 256, 64, 16, FORMAT_ARGB8888, 0, virgl_id), Err(DmabufReject::Layout));
     }
 
     #[test]
     fn forged_fds_are_refused_before_any_read() {
         let memfd = FdIdentity { mode: libc::S_IFREG | 0o555, rdev: 0, size: 1 << 20 };
-        let wrong_dev = FdIdentity { mode: libc::S_IFCHR | 0o600, rdev: RDEV ^ 1, size: 1 << 20 };
+        let wrong_dev = FdIdentity { mode: libc::S_IFCHR | 0o600, rdev: RDEV ^ 2, size: 1 << 20 };
         let socket = FdIdentity { mode: libc::S_IFSOCK, rdev: RDEV, size: 1 << 20 };
         for id in [memfd, wrong_dev, socket] {
             assert_eq!(admit(1, 0, 0, 256, 8, 8, FORMAT_XRGB8888, 0, id), Err(DmabufReject::NotAppBuffer));

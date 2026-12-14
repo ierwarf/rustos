@@ -52,6 +52,8 @@ pub(super) use execution_time::{charge as charge_cpu_time, consumed as consumed_
 mod idle;
 pub(super) use idle::{is_idle as is_idle_slot, set as set_idle_slot};
 mod ipc_handoff;
+mod remote_mailbox;
+use remote_mailbox::{RemoteWakeMailbox, RunTransfer};
 pub(in crate::multitask) mod simd_tls;
 mod validation;
 pub(in crate::multitask) mod wait;
@@ -59,7 +61,11 @@ pub(super) mod weight;
 
 #[cfg(test)]
 use ipc_handoff::{force_adoption_retire, publish_migrating_record};
-pub(super) use ipc_handoff::{claim_blocked_handoff_duty, drain_remote_wakes, materialize_direct_handoff_with_generation, publish_local_wake, publish_remote_wake, rehome_queued_frame, rehome_queued_owned, RemoteWakeOutcome};
+pub(super) use ipc_handoff::{
+    claim_blocked_handoff_duty, drain_remote_wakes, materialize_direct_handoff_with_generation,
+    publish_local_wake, publish_local_wake_clearing, publish_remote_wake,
+    publish_remote_wake_clearing, rehome_queued_frame, rehome_queued_owned, RemoteWakeOutcome,
+};
 #[cfg(test)]
 pub(super) use ipc_handoff::{materialize_direct_handoff, publish_direct_handoff, rehome_queued, rollback_direct_handoff};
 
@@ -69,7 +75,7 @@ pub(super) use lane::lane_claim;
 pub(in crate::multitask) mod ownership;
 pub(super) use ownership::{
     commit_wait, owner, owner_sequenced, set_runnable, transition, DutyKind, EnqueueDuty,
-    OwnerEvent, RunOwnerSnapshot, RunOwnerState, Transition, WaitCommitOutcome,
+    OwnerEvent, RunOwnerSnapshot, RunOwnerState, Transition, WaitCommitOutcome, WakeWaitCustody,
 };
 use ownership::{
     claim_blocked_wake, clear_wait_arm, return_blocked, set_wait_armed, set_wait_reason,
@@ -609,75 +615,6 @@ impl PerCpuRunQueue {
 
 static MAILBOX_POOL: SlabPool<RunTransfer> = SlabPool::new();
 
-/// Fixed, allocation-free cross-CPU execution-custody transfer. The owner
-/// generation is the exact linearization identity for `RemoteQueued`; a stale
-/// mailbox slot can never publish a second runnable owner.
-#[repr(C, align(32))]
-#[derive(Clone, Copy)]
-struct RunTransfer {
-    slot: usize,
-    generation: u64,
-    weight: u32,
-}
-
-struct RemoteWakeMailbox {
-    records: SlabQueue<RunTransfer>,
-    len: usize,
-}
-
-impl RemoteWakeMailbox {
-    const fn new() -> Self {
-        Self {
-            records: SlabQueue::new(),
-            len: 0,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Empties the mailbox and returns slab blocks to the pool.
-    fn clear(&mut self) {
-        self.records.clear(&MAILBOX_POOL);
-        self.len = 0;
-    }
-
-    fn publish(&mut self, record: RunTransfer) -> usize {
-        if self.records.update_first(
-            &MAILBOX_POOL,
-            |queued| queued.slot == record.slot,
-            |existing| *existing = record,
-        ) {
-            return self.len;
-        }
-        assert!(
-            self.records.push_back(&MAILBOX_POOL, record),
-            "scheduler remote wake mailbox slab pool exhausted"
-        );
-        self.len += 1;
-        self.len
-    }
-
-    fn pop(&mut self) -> Option<RunTransfer> {
-        let popped = self.records.pop_front(&MAILBOX_POOL);
-        if popped.is_some() {
-            self.len = self.len.saturating_sub(1);
-        }
-        popped
-    }
-
-    /// Exact mailbox receipt for the slow, aged custody-conservation probe.
-    fn holds_generation(&self, slot: usize, generation: u64) -> bool {
-        self.records
-            .any(&MAILBOX_POOL, |record| record.slot == slot && record.generation == generation)
-    }
-}
-
 impl EnqueueDuty {
     /// `RunQueue` duty: the caller inserted this slot into the target CPU's
     /// queue under the rq lock it still holds (before the CAS, rolled back on
@@ -705,21 +642,15 @@ impl EnqueueDuty {
 /// Publishes one generation's mailbox record to `cpu` and raises its pending
 /// edge; true when this producer won the 0-to-1 edge (it owes the IPI).
 fn publish_mailbox_record(cpu: usize, slot: usize, generation: u64, weight: u32) -> bool {
-    {
-        let mut mailbox = REMOTE_WAKE_MAILBOXES[cpu].lock();
-        let len = mailbox.publish(RunTransfer {
-            slot,
-            generation,
-            weight,
-        });
-        MAILBOX_COUNTS[cpu].store(len, Ordering::Release);
-        update_cpu_mask_bit(&MAILBOX_PENDING_CPU_MASK, cpu, true);
-    }
-    // ORDERING: the mailbox lock release publishes the record before this
-    // 0-to-1 edge grants notification custody to the winning producer.
-    MAILBOX_PENDING[cpu]
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+    REMOTE_WAKE_MAILBOXES[cpu].lock().publish(
+        &MAILBOX_POOL,
+        &MAILBOX_PENDING[cpu],
+        RunTransfer { slot, generation, weight },
+        |len| {
+            MAILBOX_COUNTS[cpu].store(len, Ordering::Release);
+            update_cpu_mask_bit(&MAILBOX_PENDING_CPU_MASK, cpu, true);
+        },
+    )
 }
 
 static RUN_QUEUES: [PerCpuRunQueue; MAX_TRACKED_CPUS] = const {
@@ -742,7 +673,7 @@ static MAILBOX_COUNTS: [CachePadded<AtomicUsize>; MAX_TRACKED_CPUS] =
 /// suspect for two seconds. This does not authorize placement or dispatch.
 pub(super) fn mailbox_holds_generation(cpu: usize, slot: usize, generation: u64) -> bool {
     validate_cpu(cpu);
-    REMOTE_WAKE_MAILBOXES[cpu].lock().holds_generation(slot, generation)
+    REMOTE_WAKE_MAILBOXES[cpu].lock().holds_generation(&MAILBOX_POOL, slot, generation)
 }
 #[cfg(test)]
 static TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -815,7 +746,7 @@ pub(super) fn reset_before_publication() {
         RUN_QUEUES[cpu].publish_load(&mut rq);
         drop(rq);
         let mut mailbox = REMOTE_WAKE_MAILBOXES[cpu].lock();
-        mailbox.clear();
+        mailbox.clear(&MAILBOX_POOL);
         MAILBOX_COUNTS[cpu].store(0, Ordering::Release);
         MAILBOX_PENDING[cpu].store(0, Ordering::Release);
     }

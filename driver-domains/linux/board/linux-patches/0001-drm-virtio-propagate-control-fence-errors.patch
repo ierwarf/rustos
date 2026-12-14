@@ -1,0 +1,91 @@
+From: RustOS DVM <rustos@localhost>
+Subject: [PATCH] drm/virtio: propagate failed control replies through exact fences
+
+The render relay uses the sync_file status to decide whether a submitted job
+produced valid pixels. A failed control response must not be read as a
+successful fence. Keep the error on the exact fenced request and do not
+signal a fence from a mismatched response header.
+
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.h
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.h
+@@ -451,7 +451,7 @@
+ 			  struct virtio_gpu_ctrl_hdr *cmd_hdr,
+ 			  struct virtio_gpu_fence *fence);
+ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vdev,
+-				    u64 fence_id);
++				    u64 fence_id, int error);
+ 
+ /* virtgpu_object.c */
+ void virtio_gpu_cleanup_object(struct virtio_gpu_object *bo);
+--- a/drivers/gpu/drm/virtio/virtgpu_vq.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vq.c
+@@ -201,7 +201,6 @@
+ 	struct list_head reclaim_list;
+ 	struct virtio_gpu_vbuffer *entry, *tmp;
+ 	struct virtio_gpu_ctrl_hdr *resp;
+-	u64 fence_id;
+ 
+ 	INIT_LIST_HEAD(&reclaim_list);
+ 	spin_lock(&vgdev->ctrlq.qlock);
+@@ -213,23 +212,33 @@
+ 	spin_unlock(&vgdev->ctrlq.qlock);
+ 
+ 	list_for_each_entry(entry, &reclaim_list, list) {
++		const struct virtio_gpu_ctrl_hdr *cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
++		u32 type;
++		int error;
++
+ 		resp = (struct virtio_gpu_ctrl_hdr *)entry->resp_buf;
++		type = le32_to_cpu(resp->type);
++		error = type >= VIRTIO_GPU_RESP_OK_NODATA &&
++			type <= VIRTIO_GPU_RESP_OK_MAP_INFO ? 0 : -EIO;
+ 
+ 		trace_virtio_gpu_cmd_response(vgdev->ctrlq.vq, resp, entry->seqno);
+ 
+ 		if (resp->type != cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA)) {
+ 			if (le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
+-				struct virtio_gpu_ctrl_hdr *cmd;
+-				cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
+ 				DRM_ERROR_RATELIMITED("response 0x%x (command 0x%x)\n",
+ 						      le32_to_cpu(resp->type),
+ 						      le32_to_cpu(cmd->type));
+ 			} else
+ 				DRM_DEBUG("response 0x%x\n", le32_to_cpu(resp->type));
+ 		}
+-		if (resp->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE)) {
+-			fence_id = le64_to_cpu(resp->fence_id);
+-			virtio_gpu_fence_event_process(vgdev, fence_id);
++		if (cmd->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE)) {
++			if ((resp->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE)) &&
++			    cmd->fence_id == resp->fence_id)
++				virtio_gpu_fence_event_process(vgdev,
++					le64_to_cpu(cmd->fence_id), error);
++			else
++				DRM_ERROR_RATELIMITED("invalid fence echo for control request %llu\n",
++					le64_to_cpu(cmd->fence_id));
+ 		}
+ 		if (entry->resp_cb)
+ 			entry->resp_cb(vgdev, entry);
+--- a/drivers/gpu/drm/virtio/virtgpu_fence.c
++++ b/drivers/gpu/drm/virtio/virtgpu_fence.c
+@@ -125,7 +125,7 @@
+ }
+ 
+ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
+-				    u64 fence_id)
++				    u64 fence_id, int error)
+ {
+ 	struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
+ 	struct virtio_gpu_fence *signaled, *curr, *tmp;
+@@ -161,6 +161,11 @@
+ 			dma_fence_put(&curr->f);
+ 		}
+ 
++		/* An error belongs to this exact command, not earlier work on
++		 * the same timeline. Set it before publishing completion.
++		 */
++		if (error)
++			dma_fence_set_error(&signaled->f, error);
+ 		dma_fence_signal_locked(&signaled->f);
+ 		if (signaled->e) {
+ 			drm_send_event(vgdev->ddev, &signaled->e->base);

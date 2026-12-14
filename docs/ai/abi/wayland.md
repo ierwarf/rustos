@@ -11,6 +11,8 @@ lifetime and revocation contracts, and integration with compositor rendering.
 No advertised format is safe to assume until that design is implemented and
 verified.
 
+The readiness worker observes the backend epoll fd with `poll(POLLIN)`;
+only the UI owner calls the backend's `epoll_wait` to consume client events.
 The UI claims one backend readiness edge before socket dispatch and re-arms
 only the edge that turn actually used. The acceptor schedules a continuation
 if its bounded per-turn drain leaves admitted streams. Blocked outgoing bytes
@@ -19,7 +21,13 @@ a writable-only event retries that output and does not authorize input
 reads. An idle client need not send another request to receive a buffered reply.
 An idle or backpressured compositor turn cannot create a frame callback permit.
 After display activation, the independent 15 ms clock still serves pending
-callbacks during a stall without generating a catch-up burst.
+callbacks during a stall without generating a catch-up burst. A live,
+unminimized surface may request its first callback before attaching a buffer;
+callback work is separate from drawable damage, and an empty rectangle does
+not suppress it. A committed virgl PRIME buffer counts as surface content for
+output entry, activation, and idle inhibition even without a CPU pixel cache.
+The host tests cover the pre-attach wire callback and a real one-shot epoll
+registration that remains available after the worker's observation.
 
 Each snapshot worker can service one client at a time. Pool growth accounts for
 distinct runnable clients and already notified/starting workers, up to four.

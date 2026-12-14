@@ -23,7 +23,7 @@ Usage: tools/reclaim-build-space.sh [--dry-run] [--aggressive]
   --dry-run      Report sizes and exit without deleting.
 
 Never removed, at any level: driver-domains/linux/out (Buildroot toolchain,
-sysroot, and download cache), build/image, build/rustos-boot.img, and every
+sysroot, and download cache), build/image, build/rustos-system.img, build/rustos-esp.img, and every
 *.json evidence summary under build/formal.
 EOF
 }
@@ -87,7 +87,7 @@ remove() {
     fi
     # Refuse anything under the protected tree even if a future edit adds it.
     case "$path" in
-        driver-domains/linux/out*|build/image*|build/rustos-boot.img)
+        driver-domains/linux/out*|build/image*|build/rustos-system.img|build/rustos-esp.img)
             printf 'refusing protected path: %s\n' "$path" >&2
             return 0
             ;;

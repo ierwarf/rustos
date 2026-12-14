@@ -442,6 +442,45 @@ fn commercial_request_envelope_rejects_reserved_flags_and_oversized_lengths() {
 }
 
 #[test]
+fn only_storaged_block_operations_may_select_a_disk() {
+    use super::{
+        COMMERCIAL_MAX_PROTOCOL_STORAGED, COMMERCIAL_MAX_PROTOCOL_VFSD,
+        COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ,
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, CommercialMaxProtocolRequest,
+        StoragedBulkWriteRequest,
+    };
+    let mut request = CommercialMaxProtocolRequest::default();
+    request.header.protocol = COMMERCIAL_MAX_PROTOCOL_STORAGED;
+    request.header.op = COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK;
+    request.header.set_storaged_disk(5);
+    assert_eq!(request.header.storaged_disk(), 5);
+    assert!(request.has_valid_envelope());
+    request.header.flags |= 0x8;
+    assert!(!request.has_valid_envelope(), "bits above the disk mask stay reserved");
+
+    let mut other_op = CommercialMaxProtocolRequest::default();
+    other_op.header.protocol = COMMERCIAL_MAX_PROTOCOL_STORAGED;
+    other_op.header.op = COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY;
+    other_op.header.set_storaged_disk(1);
+    assert!(!other_op.has_valid_envelope(), "inventory has no disk selector");
+
+    let mut other_protocol = CommercialMaxProtocolRequest::default();
+    other_protocol.header.protocol = COMMERCIAL_MAX_PROTOCOL_VFSD;
+    other_protocol.header.op = COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ;
+    other_protocol.header.set_storaged_disk(1);
+    assert!(!other_protocol.has_valid_envelope());
+
+    let mut write = StoragedBulkWriteRequest::default();
+    write.generation = 1;
+    write.block_count = 1;
+    write.payload_len = 1;
+    write.header.set_storaged_disk(3);
+    assert!(write.has_valid_shape());
+    write.header.flags |= 0x10;
+    assert!(!write.has_valid_shape());
+}
+
+#[test]
 fn service_subject_identity_is_never_a_zero_or_foreign_wildcard() {
     let mut request = CommercialMaxProtocolRequest::default();
     assert!(!request.subject_is_exact_sender(17, 19));
@@ -866,6 +905,20 @@ fn vfs_writable_ipc_opcodes_are_distinct_and_version_unchanged() {
     assert_eq!(VFS_IPC_OP_FSYNC, 29);
     assert_eq!(VFS_IPC_OP_RENAMEAT2, 30);
     assert_eq!(VFS_IPC_OP_STATFS, 31);
+    assert_eq!(super::VFS_IPC_OP_UNIX_SOCKET_LOOKUP, 49);
+    assert_eq!(super::VFS_IPC_OP_UNIX_SOCKET_ROLLBACK, 50);
+    let mut mknod = super::VfsIpcRequest {
+        op: super::VFS_IPC_OP_MKNOD,
+        arg3: super::VFS_METADATA_REPLY_EXACT,
+        ..super::VfsIpcRequest::default()
+    };
+    assert!(mknod.wants_exact_control_reply());
+    mknod.flags = super::VFS_REQUEST_FLAG_NETD_SOCKET_NODE;
+    assert!(!mknod.wants_exact_control_reply());
+    for op in [super::VFS_IPC_OP_MKNOD, super::VFS_IPC_OP_UNIX_SOCKET_LOOKUP, super::VFS_IPC_OP_UNIX_SOCKET_ROLLBACK] {
+        assert_eq!(super::vfs_exact_control_reply_len(op, 0), Some(super::VFS_IPC_RESPONSE_HEADER_BYTES));
+        assert_eq!(super::vfs_exact_control_reply_len(op, 1), None);
+    }
     assert_eq!(VFS_IPC_OP_SYMLINKAT, 32);
     assert_eq!(VFS_IPC_OP_SET_ATTRS, 33);
 }

@@ -52,7 +52,7 @@ for case in "${cases[@]}"; do
         SHUTTLE_ITERATIONS="$iterations" \
         SHUTTLE_PCT_DEPTH="$depth" \
         CARGO_TARGET_DIR="$artifact_dir/target" \
-        cargo test -q --manifest-path formal/shuttle-proof-kernel/Cargo.toml "tests::$test_name" -- --exact \
+        cargo test -q --lib --manifest-path formal/shuttle-proof-kernel/Cargo.toml "tests::$test_name" -- --exact \
         >"$log" 2>&1; then
         tail -n 80 "$log" >&2
         exit 1

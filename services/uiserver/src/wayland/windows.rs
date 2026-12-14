@@ -70,9 +70,6 @@ impl WaylandState {
                 return false;
             }
         };
-        diag_line(format!(
-            "uiserver: retire_surface begin surface={surface_id}"
-        ));
         if self
             .moving_surface
             .is_some_and(|(id, _, _)| id == surface_id)
@@ -110,16 +107,6 @@ impl WaylandState {
             ));
             return false;
         };
-        diag_line(format!(
-            "uiserver: retire_surface state surface={} title={} alive={} minimized={} size={}x{} callbacks={}",
-            surface_id,
-            state.title,
-            state.alive,
-            state.minimized,
-            state.width,
-            state.height,
-            state.pending_callbacks.len()
-        ));
         state.alive = false;
         state.minimized = true;
         self.clear_content(&mut state);
@@ -133,7 +120,6 @@ impl WaylandState {
             buffer.release();
         }
         self.mark_dirty();
-        diag_line(format!("uiserver: retire_surface end surface={surface_id}"));
         true
     }
 
@@ -244,6 +230,8 @@ impl WaylandState {
         state.width = 0;
         state.height = 0;
         state.stride_pixels = 0;
+        state.buffer_opaque = false;
+        state.virgl_dmabuf = None;
         state.current_buffer = None;
         state.content_version = next_content_version(state.content_version);
         state.pending_buffer = None;

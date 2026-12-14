@@ -190,11 +190,11 @@ role namespace reserves two shared forms from the start:
 - private-file/section sharing for Linux `MAP_PRIVATE` and Windows
   `PAGE_WRITECOPY`/`FILE_MAP_COPY`, including image/DLL writable data.
 
-The boot-sized mapping pool names each exact `(root, virtual_address, frame)`
-and links it to the shared frame descriptor. The first mapping is inline; one
-additional record per physical frame guarantees capacity for a complete
-two-way fork of every resident frame, while later fan-out fails before
-publication on exhaustion. The descriptor supplies COW class, backing
+The mapping pool names each exact `(root, virtual_address, frame)` and links
+it to the shared frame descriptor. The first mapping is inline; the initial
+pool supplies one additional record per physical frame. Fork fan-out can
+replenish the pool outside fork locks with bounded permanent blocks; failure
+still rolls back before child publication. The descriptor supplies COW class, backing
 identity, and mapping count; exact records supply revocation and retirement
 identity. Anonymous fork COW may promote a sole survivor in place. A
 file/section-private mapping never may, because its backing identity must stay
@@ -263,7 +263,9 @@ bitmap loads, elapsed time, or the requested contiguous extent. Independent
 frame batches and CPU-cache refills used that search too. The event now reports
 the maximum-distance sample per class in the normal-context batch-profile
 drain, with its original `(distance, central free frames)` fields. It is
-coalesced evidence, so event-line counts are no longer scan counts. The central
+coalesced evidence, so event-line counts are no longer scan counts. These
+allocator samples and routine anonymous fault progress stay in milestone
+history; debugcon emits them only in the opt-in boot trace. The central
 IRQ-off lock only accumulates plain counters; housekeeping copies/resets them
 with a short IRQ-safe try-lock, then renders after releasing it. Contention
 leaves the complete window pending.

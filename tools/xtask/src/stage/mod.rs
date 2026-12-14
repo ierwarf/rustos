@@ -155,7 +155,7 @@ const STALE_ROOT_FILES: &[&str] = &["debugcon.log"];
 const ABI_FUZZ_PACKAGE_ID: &str = "abifuzz";
 const ABI_FUZZ_DESKTOP_ID: &str = "abifuzz.desktop";
 const DEFAULT_GRUB_DEV_KEY: &str = "RustOS Dev GRUB <rustos-dev-grub@example.invalid>";
-const STAGE_STAMP_VERSION: u32 = 1;
+const STAGE_STAMP_VERSION: u32 = 2;
 const STAGE_STAMP_FILE: &str = "stage-stamp.json";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -210,7 +210,8 @@ impl FileMetaStamp {
 struct StageStamp {
     version: u32,
     input_digest: String,
-    boot_disk: FileMetaStamp,
+    system_disk: FileMetaStamp,
+    esp_disk: FileMetaStamp,
     early_system: FileMetaStamp,
     early_system_sig: FileMetaStamp,
     boot_efi: Option<FileMetaStamp>,
@@ -341,8 +342,13 @@ fn compute_stage_fingerprint(config: &Config, manifests: &[PackageManifest]) -> 
     hash_str(&mut hasher, "image-dir", &config.image_dir.to_string_lossy());
     hash_str(
         &mut hasher,
-        "boot-disk",
-        &config.boot_disk_image.to_string_lossy(),
+        "system-disk",
+        &config.system_disk_image.to_string_lossy(),
+    );
+    hash_str(
+        &mut hasher,
+        "esp-disk",
+        &config.esp_disk_image.to_string_lossy(),
     );
     hash_str(
         &mut hasher,
@@ -472,8 +478,10 @@ fn stage_stamp_matches(config: &Config, input_digest: &str) -> Result<bool> {
         return Ok(false);
     }
     Ok(
-        FileMetaStamp::capture_optional(&config.boot_disk_image)?.as_ref()
-            == Some(&stamp.boot_disk)
+        FileMetaStamp::capture_optional(&config.system_disk_image)?.as_ref()
+            == Some(&stamp.system_disk)
+            && FileMetaStamp::capture_optional(&config.esp_disk_image)?.as_ref()
+                == Some(&stamp.esp_disk)
             && FileMetaStamp::capture_optional(&config.image_dir.join(EARLY_SYSTEM_IMAGE_PATH))?
                 .as_ref()
                 == Some(&stamp.early_system)
@@ -493,8 +501,10 @@ fn write_stage_stamp(config: &Config, input_digest: String) -> Result<()> {
     let stamp = StageStamp {
         version: STAGE_STAMP_VERSION,
         input_digest,
-        boot_disk: FileMetaStamp::capture_optional(&config.boot_disk_image)?
-            .context("missing staged boot disk image after write")?,
+        system_disk: FileMetaStamp::capture_optional(&config.system_disk_image)?
+            .context("missing staged system disk image after write")?,
+        esp_disk: FileMetaStamp::capture_optional(&config.esp_disk_image)?
+            .context("missing staged ESP disk image after write")?,
         early_system: FileMetaStamp::capture_optional(
             &config.image_dir.join(EARLY_SYSTEM_IMAGE_PATH),
         )?
@@ -599,8 +609,8 @@ pub(crate) fn stage(config: &Config) -> Result<()> {
     phases.mark("verify-relocations");
     write_early_system_image(config)?;
     phases.mark("early-image");
-    write_boot_disk_image(config)?;
-    phases.mark("boot-disk");
+    write_boot_disks(config)?;
+    phases.mark("boot-disks");
     write_stage_stamp(config, input_digest)?;
     phases.report();
     Ok(())
@@ -1016,7 +1026,28 @@ impl Seek for CachedDiskIo {
     }
 }
 
-fn write_boot_disk_image(config: &Config) -> Result<()> {
+/// Builds both boot disks: the ESP disk the firmware boots and the system disk
+/// GRUB reads the kernel from (the OS disk's P0 content).
+fn write_boot_disks(config: &Config) -> Result<()> {
+    write_system_disk_image(config)?;
+    write_esp_disk_image(config)
+}
+
+fn write_esp_disk_image(config: &Config) -> Result<()> {
+    crate::disk_image::write_esp_disk(
+        &config.esp_disk_image,
+        &config.boot_efi_path(),
+        &crate::disk_image::DiskSizes::PRODUCT,
+    )
+    .with_context(|| format!("write ESP disk {}", config.esp_disk_image.display()))
+}
+
+/// The system tree as one FAT32 volume that fills the hidden system partition,
+/// wrapped in a GPT disk. The volume is built and proven as a raw file first
+/// (`fat_image` lays out and verifies whole volumes), then copied into the
+/// partition.
+fn write_system_disk_image(config: &Config) -> Result<()> {
+    let sizes = crate::disk_image::DiskSizes::PRODUCT;
     let files = collect_image_files(&config.image_dir)?;
     let payload_bytes = files
         .iter()
@@ -1024,418 +1055,63 @@ fn write_boot_disk_image(config: &Config) -> Result<()> {
         .try_fold(0_u64, |acc, len| {
             acc.checked_add(len).context("image payload is too large")
         })?;
-    let image_bytes = boot_disk_image_len(payload_bytes);
-    if let Some(parent) = config.boot_disk_image.parent() {
+    // The partition never holds writable state, so the payload only has to fit
+    // with room for FAT metadata and cluster slack; `fat_image` reports an
+    // exact shortfall if the volume still runs out of clusters.
+    if payload_bytes.saturating_add(64 * 1024 * 1024) > sizes.system_bytes {
+        bail!(
+            "the system tree is {payload_bytes} bytes but the hidden system partition holds {} bytes; \
+             raise DiskSizes::PRODUCT.system_bytes (existing OS disks must then be recreated)",
+            sizes.system_bytes
+        );
+    }
+    if let Some(parent) = config.system_disk_image.parent() {
         fs::create_dir_all(parent)?;
     }
-
-    let image = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(&config.boot_disk_image)?;
-    image.set_len(image_bytes)?;
-    let image = image.into_parts().0;
-    // `fatfs` only formats the volume; the tree is laid out by `fat_image`.
-    // NullTimeProvider-equivalent: every directory entry carries the zero FAT
-    // date (reported by storage-fat as mtime=0), which keeps the boot image
-    // reproducible and lets fontconfig's FcCacheTimeValid accept the
-    // pre-generated /usr/share/fontconfig-cache/*.cache-12 files.
-    {
-        let mut formatted = fatfs::StdIoWrapper::new(CachedDiskIo::new(
-            image.try_clone()?,
-            image_bytes,
-            true,
-        ));
-        fatfs::format_volume(
-            &mut formatted,
-            fatfs::FormatVolumeOptions::new()
-                .bytes_per_sector(512)
-                .bytes_per_cluster(32 * 1024)
-                .volume_label(*b"RUSTOS     ")
-                .volume_id(0x5255_5354),
-        )?;
-        fatfs::Write::flush(&mut formatted)?;
-    }
-    fat_image::populate(&image, &files)?;
-    image.sync_data()?;
-    drop(image);
-    verify_boot_disk_image_contract(&config.boot_disk_image, &files)?;
-    Ok(())
+    let raw_path = config.system_disk_image.with_extension("raw.tmp");
+    let result = (|| -> Result<()> {
+        let image = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&raw_path)?;
+        image.set_len(sizes.system_bytes)?;
+        let image = image.into_parts().0;
+        // `fatfs` only formats the volume; the tree is laid out by `fat_image`.
+        // NullTimeProvider-equivalent: every directory entry carries the zero FAT
+        // date (reported by storage-fat as mtime=0), which keeps the image
+        // reproducible and lets fontconfig's FcCacheTimeValid accept the
+        // pre-generated /usr/share/fontconfig-cache/*.cache-12 files.
+        {
+            let mut formatted = fatfs::StdIoWrapper::new(CachedDiskIo::new(
+                image.try_clone()?,
+                sizes.system_bytes,
+                true,
+            ));
+            fatfs::format_volume(
+                &mut formatted,
+                fatfs::FormatVolumeOptions::new()
+                    .fat_type(fatfs::FatType::Fat32)
+                    .bytes_per_sector(512)
+                    .bytes_per_cluster(32 * 1024)
+                    .volume_label(*b"RUSTOS     ")
+                    .volume_id(0x5255_5354),
+            )?;
+            fatfs::Write::flush(&mut formatted)?;
+        }
+        fat_image::populate(&image, &files)?;
+        image.sync_data()?;
+        drop(image);
+        verify_boot_disk_image_contract(&raw_path, &files)?;
+        crate::disk_image::write_system_disk(&config.system_disk_image, &raw_path, &sizes)
+    })();
+    let _ = fs::remove_file(&raw_path);
+    result.with_context(|| format!("write system disk {}", config.system_disk_image.display()))
 }
 
 fn verify_boot_disk_image_contract(boot_disk_image: &Path, files: &[ImageFile]) -> Result<()> {
     fat_image::verify(boot_disk_image, files)
-}
-
-fn gpt_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
-}
-
-fn write_gpt_entry(
-    buf: &mut [u8],
-    type_guid: [u8; 16],
-    unique_guid: [u8; 16],
-    start_lba: u64,
-    end_lba: u64,
-    name: &str,
-) {
-    buf[0..16].copy_from_slice(&type_guid);
-    buf[16..32].copy_from_slice(&unique_guid);
-    buf[32..40].copy_from_slice(&start_lba.to_le_bytes());
-    buf[40..48].copy_from_slice(&end_lba.to_le_bytes());
-    buf[48..56].copy_from_slice(&0_u64.to_le_bytes());
-    for (idx, code_unit) in name.encode_utf16().take(36).enumerate() {
-        let off = 56 + idx * 2;
-        buf[off..off + 2].copy_from_slice(&code_unit.to_le_bytes());
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_gpt_header(
-    my_lba: u64,
-    alternate_lba: u64,
-    first_usable_lba: u64,
-    last_usable_lba: u64,
-    disk_guid: [u8; 16],
-    entry_lba: u64,
-    entry_count: u32,
-    entry_size: u32,
-    entry_array_crc32: u32,
-) -> [u8; 512] {
-    let mut header = [0_u8; 512];
-    header[0..8].copy_from_slice(b"EFI PART");
-    header[8..12].copy_from_slice(&0x0001_0000_u32.to_le_bytes());
-    header[12..16].copy_from_slice(&92_u32.to_le_bytes());
-    header[20..24].copy_from_slice(&0_u32.to_le_bytes());
-    header[24..32].copy_from_slice(&my_lba.to_le_bytes());
-    header[32..40].copy_from_slice(&alternate_lba.to_le_bytes());
-    header[40..48].copy_from_slice(&first_usable_lba.to_le_bytes());
-    header[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    header[56..72].copy_from_slice(&disk_guid);
-    header[72..80].copy_from_slice(&entry_lba.to_le_bytes());
-    header[80..84].copy_from_slice(&entry_count.to_le_bytes());
-    header[84..88].copy_from_slice(&entry_size.to_le_bytes());
-    header[88..92].copy_from_slice(&entry_array_crc32.to_le_bytes());
-    let header_crc = gpt_crc32(&header[..92]);
-    header[16..20].copy_from_slice(&header_crc.to_le_bytes());
-    header
-}
-
-struct PartitionFileSlice<'a> {
-    file: &'a mut std::fs::File,
-    base_offset: u64,
-    len: u64,
-    pos: u64,
-}
-
-impl<'a> PartitionFileSlice<'a> {
-    fn new(file: &'a mut std::fs::File, base_offset: u64, len: u64) -> Self {
-        Self {
-            file,
-            base_offset,
-            len,
-            pos: 0,
-        }
-    }
-}
-
-impl std::io::Read for PartitionFileSlice<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::io::Seek;
-        if self.pos >= self.len {
-            return Ok(0);
-        }
-        let max_read = usize::try_from(self.len - self.pos).unwrap_or(usize::MAX);
-        let to_read = buf.len().min(max_read);
-        self.file.seek(std::io::SeekFrom::Start(self.base_offset + self.pos))?;
-        let n = self.file.read(&mut buf[..to_read])?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl std::io::Write for PartitionFileSlice<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        use std::io::Seek;
-        if self.pos >= self.len {
-            return Ok(0);
-        }
-        let max_write = usize::try_from(self.len - self.pos).unwrap_or(usize::MAX);
-        let to_write = buf.len().min(max_write);
-        self.file.seek(std::io::SeekFrom::Start(self.base_offset + self.pos))?;
-        let n = self.file.write(&buf[..to_write])?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
-impl std::io::Seek for PartitionFileSlice<'_> {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        let next = match pos {
-            std::io::SeekFrom::Start(offset) => i128::from(offset),
-            std::io::SeekFrom::End(offset) => i128::from(self.len) + i128::from(offset),
-            std::io::SeekFrom::Current(offset) => i128::from(self.pos) + i128::from(offset),
-        };
-        if next < 0 || next > i128::from(self.len) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "seek out of partition bounds",
-            ));
-        }
-        self.pos = next as u64;
-        Ok(self.pos)
-    }
-}
-
-/// Read partition 2 of a previously written boot+data GPT image. Refuses any
-/// image that is not exactly the layout this writer produces, so a wrong file
-/// is never reinterpreted as user data.
-fn read_previous_data_partition(previous: &Path, data_size_bytes: u64) -> Result<Vec<u8>> {
-    use std::io::{Read, Seek};
-    const SECTOR: u64 = 512;
-    let mut file = fs::File::open(previous)
-        .with_context(|| format!("open existing data disk {}", previous.display()))?;
-    let mut header = [0_u8; 512];
-    file.seek(std::io::SeekFrom::Start(SECTOR))?;
-    file.read_exact(&mut header)
-        .context("existing data disk is too small to hold a GPT header")?;
-    if &header[0..8] != b"EFI PART" {
-        bail!("existing data disk {} has no GPT header", previous.display());
-    }
-    let header_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
-    if !(92..=512).contains(&header_len) {
-        bail!("existing data disk has an invalid GPT header size");
-    }
-    let stored_crc = u32::from_le_bytes(header[16..20].try_into().unwrap());
-    let mut crc_input = header[..header_len].to_vec();
-    crc_input[16..20].fill(0);
-    if gpt_crc32(&crc_input) != stored_crc {
-        bail!("existing data disk has a corrupt GPT header CRC");
-    }
-    let entries_lba = u64::from_le_bytes(header[72..80].try_into().unwrap());
-    let entry_count = u32::from_le_bytes(header[80..84].try_into().unwrap());
-    let entry_bytes = u32::from_le_bytes(header[84..88].try_into().unwrap());
-    let entries_crc = u32::from_le_bytes(header[88..92].try_into().unwrap());
-    let array_len = u64::from(entry_count) * u64::from(entry_bytes);
-    if entry_bytes < 128 || entry_count < 2 || array_len > 1 << 20 {
-        bail!("existing data disk has an unsupported GPT entry array");
-    }
-    let mut entries = vec![0_u8; array_len as usize];
-    file.seek(std::io::SeekFrom::Start(entries_lba * SECTOR))?;
-    file.read_exact(&mut entries)?;
-    if gpt_crc32(&entries) != entries_crc {
-        bail!("existing data disk has a corrupt GPT entry array CRC");
-    }
-    let entry = &entries[entry_bytes as usize..entry_bytes as usize + 128];
-    let first = u64::from_le_bytes(entry[32..40].try_into().unwrap());
-    let last = u64::from_le_bytes(entry[40..48].try_into().unwrap());
-    let name: Vec<u16> = entry[56..128]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|&c| c != 0)
-        .collect();
-    if String::from_utf16_lossy(&name) != "RUSTOSDATA" {
-        bail!("existing data disk partition 2 is not RUSTOSDATA");
-    }
-    let bytes = last
-        .checked_sub(first)
-        .and_then(|blocks| blocks.checked_add(1))
-        .and_then(|blocks| blocks.checked_mul(SECTOR))
-        .context("existing data partition bounds overflow")?;
-    if bytes != data_size_bytes {
-        bail!(
-            "existing data partition is {bytes} bytes, expected {data_size_bytes}; refusing to resize user data"
-        );
-    }
-    let mut data = vec![0_u8; bytes as usize];
-    file.seek(std::io::SeekFrom::Start(first * SECTOR))?;
-    file.read_exact(&mut data)
-        .context("existing data disk is shorter than its partition table")?;
-    if data[510..512] != [0x55, 0xAA] {
-        bail!("existing data partition has no FAT boot signature");
-    }
-    Ok(data)
-}
-
-/// Like [`write_gpt_boot_plus_writable_data_image`], but a `previous` image's
-/// data partition is carried over byte-for-byte instead of being formatted.
-/// The boot partition is always rewritten from `boot_image`. The output is
-/// built at a sibling temp path and renamed into place, so a failure at any
-/// point leaves an existing `output_gpt_image` (and `previous`) untouched.
-pub(crate) fn write_gpt_boot_plus_data_image(
-    boot_image: &Path,
-    output_gpt_image: &Path,
-    data_size_bytes: u64,
-    previous: Option<&Path>,
-) -> Result<()> {
-    let previous_data = previous
-        .map(|path| read_previous_data_partition(path, data_size_bytes))
-        .transpose()?;
-    let parent = output_gpt_image.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    write_gpt_image_impl(boot_image, temp.as_file_mut(), data_size_bytes, previous_data.as_deref())?;
-    temp.persist(output_gpt_image)
-        .with_context(|| format!("publish GPT image {}", output_gpt_image.display()))?;
-    Ok(())
-}
-
-fn write_gpt_image_impl(
-    boot_image: &Path,
-    mut out: &mut std::fs::File,
-    data_size_bytes: u64,
-    previous_data: Option<&[u8]>,
-) -> Result<()> {
-    use std::io::{Seek, Write};
-
-    const SECTOR_BYTES: u64 = 512;
-    const GPT_ENTRY_COUNT: u32 = 128;
-    const GPT_ENTRY_BYTES: u32 = 128;
-    const GPT_ARRAY_SECTORS: u64 = 32;
-    const FIRST_USABLE_LBA: u64 = 2 + GPT_ARRAY_SECTORS;
-    const EFI_SYSTEM_PART_GUID: [u8; 16] = [
-        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
-        0x3B,
-    ];
-    const BASIC_DATA_PART_GUID: [u8; 16] = [
-        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99,
-        0xC7,
-    ];
-
-    let boot_bytes = fs::metadata(boot_image)
-        .with_context(|| format!("inspect boot image {}", boot_image.display()))?
-        .len();
-    if boot_bytes == 0 || !boot_bytes.is_multiple_of(SECTOR_BYTES) {
-        bail!("boot image must be non-empty and 512-byte aligned");
-    }
-    if data_size_bytes == 0 || !data_size_bytes.is_multiple_of(SECTOR_BYTES) {
-        bail!("writable data partition size must be non-empty and 512-byte aligned");
-    }
-
-    let boot_blocks = boot_bytes / SECTOR_BYTES;
-    let data_blocks = data_size_bytes / SECTOR_BYTES;
-    let part1_start = FIRST_USABLE_LBA;
-    let part1_end = part1_start
-        .checked_add(boot_blocks)
-        .and_then(|end| end.checked_sub(1))
-        .context("boot partition LBA overflow")?;
-    let part2_start = part1_end
-        .checked_add(1)
-        .context("data partition start LBA overflow")?;
-    let part2_end = part2_start
-        .checked_add(data_blocks)
-        .and_then(|end| end.checked_sub(1))
-        .context("data partition end LBA overflow")?;
-    let last_usable_lba = part2_end;
-    let backup_array_lba = last_usable_lba + 1;
-    let backup_header_lba = backup_array_lba + GPT_ARRAY_SECTORS;
-    let total_blocks = backup_header_lba + 1;
-    let total_bytes = total_blocks
-        .checked_mul(SECTOR_BYTES)
-        .context("GPT disk byte length overflow")?;
-
-    out.set_len(total_bytes)?;
-
-    out.seek(std::io::SeekFrom::Start(part1_start * SECTOR_BYTES))?;
-    let mut boot_in = fs::File::open(boot_image)?;
-    let copied = std::io::copy(&mut boot_in, &mut out)?;
-    if copied != boot_bytes {
-        bail!("short copy from boot image {}", boot_image.display());
-    }
-
-    if let Some(data) = previous_data {
-        out.seek(std::io::SeekFrom::Start(part2_start * SECTOR_BYTES))?;
-        out.write_all(data)?;
-    } else {
-        let slice = PartitionFileSlice::new(&mut out, part2_start * SECTOR_BYTES, data_size_bytes);
-        let mut fat_io = fatfs::StdIoWrapper::new(slice);
-        fatfs::format_volume(
-            &mut fat_io,
-            fatfs::FormatVolumeOptions::new()
-                .fat_type(fatfs::FatType::Fat32)
-                .bytes_per_sector(512)
-                .volume_label(*b"RUSTOSDATA ")
-                .volume_id(0x5255_5344),
-        )
-        .context("format writable FAT32 data partition")?;
-    }
-
-    let mut entries = vec![0_u8; (GPT_ENTRY_COUNT * GPT_ENTRY_BYTES) as usize];
-    write_gpt_entry(
-        &mut entries[0..128],
-        EFI_SYSTEM_PART_GUID,
-        [0x11; 16],
-        part1_start,
-        part1_end,
-        "RUSTOSBOOT",
-    );
-    write_gpt_entry(
-        &mut entries[128..256],
-        BASIC_DATA_PART_GUID,
-        [0x22; 16],
-        part2_start,
-        part2_end,
-        "RUSTOSDATA",
-    );
-    let entry_array_crc = gpt_crc32(&entries);
-
-    let mut mbr = [0_u8; 512];
-    mbr[446 + 1..446 + 4].copy_from_slice(&[0x00, 0x02, 0x00]);
-    mbr[446 + 4] = 0xEE;
-    mbr[446 + 5..446 + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
-    mbr[446 + 8..446 + 12].copy_from_slice(&1_u32.to_le_bytes());
-    let mbr_sectors = u32::try_from(total_blocks - 1).unwrap_or(u32::MAX);
-    mbr[446 + 12..446 + 16].copy_from_slice(&mbr_sectors.to_le_bytes());
-    mbr[510] = 0x55;
-    mbr[511] = 0xAA;
-
-    let disk_guid = [0x52; 16];
-    let primary_header = build_gpt_header(
-        1,
-        backup_header_lba,
-        FIRST_USABLE_LBA,
-        last_usable_lba,
-        disk_guid,
-        2,
-        GPT_ENTRY_COUNT,
-        GPT_ENTRY_BYTES,
-        entry_array_crc,
-    );
-    let backup_header = build_gpt_header(
-        backup_header_lba,
-        1,
-        FIRST_USABLE_LBA,
-        last_usable_lba,
-        disk_guid,
-        backup_array_lba,
-        GPT_ENTRY_COUNT,
-        GPT_ENTRY_BYTES,
-        entry_array_crc,
-    );
-
-    out.seek(std::io::SeekFrom::Start(0))?;
-    out.write_all(&mbr)?;
-    out.write_all(&primary_header)?;
-    out.write_all(&entries)?;
-
-    out.seek(std::io::SeekFrom::Start(backup_array_lba * SECTOR_BYTES))?;
-    out.write_all(&entries)?;
-    out.write_all(&backup_header)?;
-    out.sync_all()?;
-    Ok(())
 }
 
 fn sign_detached_for_grub(config: &Config, input: &Path, signature: &Path) -> Result<()> {
@@ -1483,19 +1159,14 @@ fn collect_image_files(image_dir: &Path) -> Result<Vec<ImageFile>> {
         let relative = path.strip_prefix(image_dir)?.components()
             .map(|component| component.as_os_str().to_str().context("non-UTF8 image file name"))
             .collect::<Result<Vec<_>>>()?.join("/");
+        // The loader lives on the ESP disk, never in the system partition.
+        if relative.starts_with("EFI/") { continue; }
         let len = fs::metadata(&path)
             .map_err(|err| anyhow!("failed to stat image file {}: {err}", path.display()))?.len();
         files.push(ImageFile { source: path, relative, len });
     }
     files.sort_by(|lhs, rhs| lhs.relative.cmp(&rhs.relative));
     Ok(files)
-}
-
-fn boot_disk_image_len(payload_bytes: u64) -> u64 {
-    const MIB: u64 = 1024 * 1024;
-    const MIN_IMAGE_BYTES: u64 = 128 * MIB;
-    let requested = payload_bytes.saturating_mul(2).saturating_add(64 * MIB);
-    requested.max(MIN_IMAGE_BYTES).div_ceil(MIB) * MIB
 }
 
 #[cfg(test)]
@@ -2261,10 +1932,20 @@ include!("finalization.rs");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_partition_slot_is_fixed_and_large_enough_for_the_system_tree() {
+        const MIB: u64 = 1024 * 1024;
+        let sizes = crate::disk_image::DiskSizes::PRODUCT;
+        // A fixed slot lets a refresh leave `C:` where it is.
+        assert_eq!(sizes.system_bytes, 4096 * MIB);
+        assert!(sizes.c_bytes >= 4096 * MIB, "Windows installers check C: free space");
+        assert!(sizes.esp_bytes >= 64 * MIB, "FAT32 needs a volume of this size");
+    }
+
     use super::{
         EARLY_SYSTEM_BOOTSTRAP_PATHS, ImageFile, build_early_system_image, ensure_fat_parent_dirs,
         registry_deps, verify_boot_disk_image_contract, collect_image_files,
-        materialize_image_file_aliases, write_boot_disk_image, copy_tree_files, Config,
+        materialize_image_file_aliases, write_system_disk_image, copy_tree_files, Config,
     };
     use boot_protocol::{
         EARLY_SYSTEM_ENTRY_BYTES, EARLY_SYSTEM_HEADER_BYTES, EarlySystemEntry, EarlySystemHeader,
@@ -2529,9 +2210,10 @@ mod tests {
             ["libfoo.so", "libfoo.so.1", "libfoo.so.1.0"]);
         let mut config = Config::from_env().unwrap();
         config.image_dir = image;
-        config.boot_disk_image = temp.path().join("alias-fat.img");
+        config.system_disk_image = temp.path().join("alias-system.img");
         // This reopens the actual FAT volume and compares every alias payload.
-        write_boot_disk_image(&config).unwrap();
+        write_system_disk_image(&config).unwrap();
+        assert!(!temp.path().join("alias-system.raw.tmp").exists(), "the raw volume is not left behind");
     }
 
     #[test]
@@ -2557,7 +2239,7 @@ mod tests {
         let source = temp.path().join("rootd.elf");
         let payload = b"rootd bootstrap payload";
         std::fs::write(&source, payload).unwrap();
-        let boot_disk = temp.path().join("rustos-boot.img");
+        let boot_disk = temp.path().join("rustos-system.img");
         let image_file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -2589,142 +2271,5 @@ mod tests {
             }],
         )
         .unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn data_disk_carry_over_preserves_partial_sibling_and_symlink_target() {
-        use std::os::unix::fs::symlink;
-        let temp = tempfile::tempdir().unwrap();
-        let boot = temp.path().join("boot.img");
-        fs::write(&boot, vec![0u8; 512]).unwrap();
-        let output = temp.path().join("data.img");
-        let sibling = temp.path().join("data.img.partial");
-        let target = temp.path().join("target");
-        fs::write(&target, b"target").unwrap();
-        fs::write(&sibling, b"sibling").unwrap();
-        super::write_gpt_boot_plus_data_image(&boot, &output, 64 * 1024 * 1024, None).unwrap();
-        assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
-        fs::remove_file(&sibling).unwrap();
-        symlink(&target, &sibling).unwrap();
-        super::write_gpt_boot_plus_data_image(&boot, &output, 64 * 1024 * 1024, Some(&output)).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"target");
-        assert!(fs::symlink_metadata(&sibling).unwrap().file_type().is_symlink());
-    }
-
-    #[test]
-    fn gpt_boot_plus_writable_data_image_exposes_boot_and_rw_fat32_partitions() {
-        use storage_core::FsVolume;
-
-        let temp = tempfile::tempdir().unwrap();
-        let boot_disk = temp.path().join("rustos-boot.img");
-        let payload = b"rootd bootstrap payload";
-        {
-            let image_file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(true)
-                .open(&boot_disk)
-                .unwrap();
-            image_file.set_len(2 * 1024 * 1024).unwrap();
-            let mut image = fatfs::StdIoWrapper::new(image_file);
-            fatfs::format_volume(&mut image, fatfs::FormatVolumeOptions::new()).unwrap();
-            image.seek(fatfs::SeekFrom::Start(0)).unwrap();
-            let fs = fatfs::FileSystem::new(image, fatfs::FsOptions::new()).unwrap();
-            {
-                let root = fs.root_dir();
-                ensure_fat_parent_dirs(&root, "services/rootd/rootd.elf").unwrap();
-                let mut staged = root.create_file("services/rootd/rootd.elf").unwrap();
-                staged.write_all(payload).unwrap();
-                staged.flush().unwrap();
-            }
-            fs.unmount().unwrap();
-        }
-
-        let gpt_disk = temp.path().join("rustos-gpt.img");
-        super::write_gpt_boot_plus_data_image(&boot_disk, &gpt_disk, 36 * 1024 * 1024, None)
-            .unwrap();
-
-        let disk_bytes = std::fs::read(&gpt_disk).unwrap();
-        let mut dev = storage_core::MemBlockDevice::from_bytes(512, disk_bytes.clone()).unwrap();
-        let partitions = storage_core::detect_partitions(&mut dev).unwrap();
-        assert_eq!(partitions.len(), 2);
-        assert!(partitions[0].start_lba + partitions[0].block_count <= partitions[1].start_lba);
-
-        {
-            let boot_vol = storage_fat::FatVolume::from_partition(
-                dev,
-                partitions[0].start_lba,
-                partitions[0].block_count,
-            )
-            .unwrap();
-            let actual = boot_vol.read_file_to_vec("services/rootd/rootd.elf").unwrap();
-            assert_eq!(actual, payload);
-            boot_vol.unmount().unwrap();
-        }
-
-        {
-            let rw_dev = storage_core::MemBlockDevice::from_bytes(512, disk_bytes).unwrap();
-            let mut data_vol = storage_fat::FatVolume::from_partition(
-                rw_dev,
-                partitions[1].start_lba,
-                partitions[1].block_count,
-            )
-            .unwrap();
-            assert!(data_vol.read_dir("/").unwrap().is_empty());
-            {
-                let mut file = data_vol.create_file("/hello.txt").unwrap();
-                file.flush().unwrap();
-            }
-            let (written, new_len) =
-                FsVolume::write_at(&data_vol, "/hello.txt", 0, b"rustos rw").unwrap();
-            assert_eq!(written, 9);
-            assert_eq!(new_len, 9);
-            FsVolume::flush(&data_vol).unwrap();
-            assert_eq!(
-                data_vol.read_file_to_vec("/hello.txt").unwrap(),
-                b"rustos rw"
-            );
-            data_vol.unmount().unwrap();
-        }
-    }
-
-    #[test]
-    fn data_disk_carry_over_keeps_partition_two_and_refreshes_boot() {
-        let temp = tempfile::tempdir().unwrap();
-        let boot_a = temp.path().join("boot-a.img");
-        let boot_b = temp.path().join("boot-b.img");
-        std::fs::write(&boot_a, vec![0xA1_u8; 2 * 1024 * 1024]).unwrap();
-        std::fs::write(&boot_b, vec![0xB2_u8; 4 * 1024 * 1024]).unwrap();
-        let disk = temp.path().join("data.img");
-        let data_bytes = 36 * 1024 * 1024;
-        super::write_gpt_boot_plus_data_image(&boot_a, &disk, data_bytes, None).unwrap();
-        // Partition 2 start LBA lives in GPT entry 1 (second 128-byte entry).
-        let part2 = |bytes: &[u8]| {
-            let at = 2 * 512 + 128 + 32;
-            u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) * 512
-        };
-        let mut image = std::fs::read(&disk).unwrap();
-        let start = part2(&image) as usize;
-        image[start + 8192..start + 8192 + 9].copy_from_slice(b"user-data");
-        std::fs::write(&disk, &image).unwrap();
-
-        // A larger boot image moves partition 2; the data must follow it.
-        super::write_gpt_boot_plus_data_image(&boot_b, &disk, data_bytes, Some(&disk)).unwrap();
-        let after = std::fs::read(&disk).unwrap();
-        let new_start = part2(&after) as usize;
-        assert!(new_start > start);
-        assert_eq!(&after[new_start + 8192..new_start + 8192 + 9], b"user-data");
-        assert_eq!(after[34 * 512], 0xB2, "boot partition is refreshed");
-        assert!(!temp.path().join("data.img.partial").exists());
-
-        // Wrong-sized or foreign files are refused and left untouched.
-        assert!(super::write_gpt_boot_plus_data_image(&boot_b, &disk, data_bytes + 512, Some(&disk)).is_err());
-        assert_eq!(std::fs::read(&disk).unwrap(), after);
-        let foreign = temp.path().join("foreign.img");
-        std::fs::write(&foreign, vec![7_u8; 64 * 1024]).unwrap();
-        assert!(super::write_gpt_boot_plus_data_image(&boot_b, &foreign, data_bytes, Some(&foreign)).is_err());
-        assert_eq!(std::fs::read(&foreign).unwrap(), vec![7_u8; 64 * 1024]);
     }
 }

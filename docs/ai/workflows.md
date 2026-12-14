@@ -1,6 +1,6 @@
 # AI Workflows
 
-Follow `AGENTS.md`; load token policy or the task router only when their specific budget/routing detail is needed.
+Follow `AGENTS.md`.
 After product-source edits, run `cargo xtask dev-plan`, execute its `now` lane
 while iterating, and run relevant `stable-batch` checks once stable. The source
 recipes below use that plan for check/build selection, not ad hoc substitutes.

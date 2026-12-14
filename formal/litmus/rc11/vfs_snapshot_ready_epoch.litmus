@@ -1,0 +1,15 @@
+C VfsSnapshotReadyEpoch
+"A snapshot worker sampling the new epoch before scanning cannot miss READY"
+{ admission=0; epoch=0; }
+
+P0(atomic_int *admission, atomic_int *epoch) {
+    atomic_store_explicit(admission, 2, memory_order_release);
+    atomic_fetch_add_explicit(epoch, 1, memory_order_release);
+}
+
+P1(atomic_int *admission, atomic_int *epoch) {
+    int seen = atomic_load_explicit(epoch, memory_order_acquire);
+    int slot = atomic_load_explicit(admission, memory_order_acquire);
+}
+
+exists (1:seen=1 /\ 1:slot=0)

@@ -131,6 +131,8 @@ mod lane_ipc_kani;
 #[cfg(test)]
 mod lane_r3_concurrency;
 #[cfg(test)]
+mod lane_service_queue_wait_concurrency;
+#[cfg(test)]
 mod lane_r3_exhaustive;
 #[cfg(kani)]
 mod lane_r3_kani;
@@ -263,7 +265,11 @@ lane!(lane_dvm_network_tx, "lane_dvm_network_tx_shim.rs");
 lane!(lane_cp, "lane_cp_shim.rs");
 #[cfg(test)]
 lane!(lane_device_buffer_custody, "device_buffer_custody_shim.rs");
+#[cfg(test)]
+lane!(lane_gpu_pool_lease, "gpu_pool_lease_shim.rs");
 lane!(lane_hal_cpu, "lane_hal_cpu_shim.rs");
+#[cfg(kani)]
+mod d_policy_kani;
 lane!(lane_hal_sync, "lane_hal_sync_shim.rs");
 lane!(lane_io_wait, "lane_io_wait_shim.rs");
 lane!(lane_net_storage, "lane_net_storage_shim.rs");
@@ -370,6 +376,8 @@ mod snapshot_handoff_concurrency;
 #[cfg(test)]
 mod lane_waitset_audit_concurrency;
 #[cfg(test)]
+mod b_waitset_epoch_concurrency;
+#[cfg(test)]
 mod lane_hal_cpu_concurrency;
 #[cfg(test)]
 mod lane_pager_epoch_concurrency;
@@ -386,6 +394,8 @@ mod procd_queue_concurrency;
 #[cfg(test)]
 mod device_buffer_custody_concurrency;
 #[cfg(test)]
+mod gpu_pool_lease_concurrency;
+#[cfg(test)]
 mod dvm_network_tx_concurrency;
 #[cfg(test)]
 mod allocator_upper_concurrency;
@@ -396,18 +406,23 @@ mod lane_pager_grant_claim_concurrency;
 mod lane_wake_retry_audit {
     pub mod lv {
         pub(crate) use crate::lane_ps2::lv::{
-            Leaf, ps2_irq_pool_cell::{SlabPool, SlabQueue}, ps2_ownership::RunOwnerWord,
+            Leaf, ps2_irq_pool_cell::{SlabPool, SlabQueue},
+            ps2_ownership::{RunOwnerState, RunOwnerWord, WakeWaitCustody},
         };
         include!(concat!(env!("OUT_DIR"), "/mods_loom_lane_wake_retry_audit.rs"));
     }
     pub mod sv {
         pub(crate) use crate::lane_ps::sv::ps_irq_pool::{SlabPool, SlabQueue};
-        pub(crate) use crate::lane_ps2::sv::{Leaf, ps2_ownership::RunOwnerWord};
+        pub(crate) use crate::lane_ps2::sv::{
+            Leaf, ps2_ownership::{RunOwnerState, RunOwnerWord, WakeWaitCustody},
+        };
         include!(concat!(env!("OUT_DIR"), "/mods_shuttle_lane_wake_retry_audit.rs"));
     }
 }
 #[cfg(test)]
 mod wake_retry_queue_audit_concurrency;
+#[cfg(test)]
+mod remote_mailbox_concurrency;
 #[cfg(test)]
 mod win32_apc_concurrency;
 #[cfg(test)]
@@ -474,11 +489,19 @@ mod initd_custody_concurrency;
 #[cfg(test)]
 mod resident_custody_audit_concurrency;
 #[cfg(test)]
+mod resident_ack_concurrency;
+#[cfg(test)]
 mod pager_completion_custody_concurrency;
 #[cfg(test)]
 mod dvm_block_ticket_concurrency;
 #[cfg(test)]
+mod dvm_gpu_rpc_concurrency;
+#[cfg(test)]
 mod phys_refill_concurrency;
+#[cfg(test)]
+mod phys_cache_custody_concurrency;
+#[cfg(test)]
+mod cow_mapping_growth_concurrency;
 #[cfg(test)]
 mod vfs_dirty_identity_concurrency;
 lane!(lane_win32_stop, "lane_win32_stop_shim.rs");
@@ -486,3 +509,29 @@ lane!(lane_win32_stop, "lane_win32_stop_shim.rs");
 mod lane_win32_stop_kani;
 #[cfg(test)]
 mod lane_win32_stop_concurrency;
+#[cfg(test)]
+mod winsrv_publication_concurrency;
+// Stream A: Ring0 process/scheduler lock-free state (formal/ring-proofs.d/a_*.tsv).
+lane!(lane_a_pager_slot, "a_pager_slot_shim.rs");
+#[cfg(test)]
+mod a_pager_slot_concurrency;
+#[cfg(kani)]
+mod a_pager_slot_kani;
+#[cfg(test)]
+lane!(lane_a_handoff, "a_handoff_shim.rs");
+#[cfg(test)]
+mod a_handoff_exhaustive;
+// Stream B: Ring0 memory/IPC/compat/io-manager witnesses (formal/ring-proofs.d/b_*.tsv).
+lane!(lane_b_pager, "b_pager_shim.rs");
+#[cfg(test)]
+mod b_pager_shortage_concurrency;
+lane!(lane_b_mmio, "b_mmio_shim.rs");
+#[cfg(kani)]
+mod b_mmio_kani;
+// Stream C: Ring3 named-service witnesses (formal/ring-proofs.d/c_*.tsv).
+#[cfg(test)]
+mod c_storaged_concurrency;
+#[cfg(test)]
+mod c_runtimed_concurrency;
+#[cfg(test)]
+mod c_uiserver_concurrency;

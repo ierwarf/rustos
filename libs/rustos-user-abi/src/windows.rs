@@ -154,7 +154,11 @@ impl WindowsSystemBasicInformation {
     /// `KeMaximumIncrement`: 15.625 ms in 100 ns units.
     pub const TIMER_RESOLUTION: u32 = 156_250;
 
+    /// Windows reports at most one 64-CPU processor group through this class.
+    /// A larger count is clamped so the signed `CCHAR` processor count can
+    /// never go negative and always equals the number of bits in the mask.
     pub const fn from_online_count(online_count: u8) -> Self {
+        let online_count = if online_count > 64 { 64 } else { online_count };
         let mask = if online_count >= 64 {
             u64::MAX
         } else {
@@ -211,3 +215,54 @@ const _: () = {
     assert!(core::mem::offset_of!(WindowsSystemInfo, active_processor_mask) == 24);
     assert!(core::mem::offset_of!(WindowsSystemInfo, number_of_processors) == 32);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_information_never_reports_more_processors_than_the_mask_holds() {
+        for count in [0_u8, 1, 16, 63, 64, 65, 127, 128, 255] {
+            let info = WindowsSystemBasicInformation::from_online_count(count);
+            assert!(info.number_of_processors >= 0);
+            assert_eq!(
+                info.active_processors_affinity_mask.count_ones(),
+                u32::from(info.number_of_processors as u8)
+            );
+        }
+        let clamped = WindowsSystemBasicInformation::from_online_count(200);
+        assert_eq!(clamped.number_of_processors, 64);
+        assert_eq!(clamped.active_processors_affinity_mask, u64::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// `SystemBasicInformation` is derived from one untrusted-width count. The
+    /// reported processor count must be a non-negative Windows `CCHAR` that
+    /// agrees with the 64-bit affinity mask for every possible input.
+    #[kani::proof]
+    fn basic_information_count_and_mask_agree_for_every_online_count() {
+        let online_count: u8 = kani::any();
+        let info = WindowsSystemBasicInformation::from_online_count(online_count);
+        kani::cover!(online_count == 0);
+        kani::cover!(online_count > 0 && online_count < 64);
+        kani::cover!(online_count == 64);
+        kani::cover!(online_count > 64 && online_count < 128);
+        kani::cover!(online_count >= 128);
+        assert!(info.number_of_processors >= 0);
+        assert_eq!(
+            info.active_processors_affinity_mask.count_ones(),
+            info.number_of_processors as u32
+        );
+        assert_eq!(info.active_processors_affinity_mask.trailing_ones(), info.number_of_processors as u32);
+        if online_count <= 64 {
+            assert_eq!(info.number_of_processors as u8, online_count);
+        }
+        assert_eq!(info.page_size, WindowsSystemBasicInformation::PAGE_SIZE);
+        assert_eq!(info.padding, 0);
+        assert_eq!(info.reserved3, [0u8; 7]);
+    }
+}

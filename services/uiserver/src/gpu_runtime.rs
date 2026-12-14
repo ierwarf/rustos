@@ -45,14 +45,15 @@ use crate::render::{
     cursor_region_kind, gpu_cursor_layer, gpu_dock_reuse_signature, gpu_scene_reuse_signature,
     update_console_gpu_textures, update_cropped_console_textures, update_cropped_dock_texture,
     update_cropped_wayland_textures, update_dock_gpu_texture, update_gpu_cursor_texture,
-    update_gpu_desktop_clock, update_gpu_layer_destinations, update_wayland_gpu_textures,
+    update_gpu_desktop_clock, update_gpu_layer_destinations, update_wayland_gpu_textures_ext,
 };
 use crate::sys::{
-    DisplayGpuInfo, DisplayInfo, DisplaySurfaceCreate, EAGAIN, EINVAL, ENODEV, ESTALE,
-    SurfaceMapping, UiThreadRole, debug_line, diag_line, display_create_gpu_atlas_surface,
-    display_get_info, display_gpu_get_info, display_gpu_query_completion, display_gpu_submit,
-    map_surface, spawn_ui_thread,
+    DisplayGpuExternalSource, DisplayGpuInfo, DisplayInfo, DisplaySurfaceCreate, EAGAIN, EINVAL,
+    ENODEV, ESTALE, SurfaceMapping, UiThreadRole, debug_line, diag_line,
+    display_create_gpu_atlas_surface, display_get_info, display_gpu_get_info,
+    display_gpu_query_completion, display_gpu_submit_ext, map_surface, spawn_ui_thread,
 };
+use crate::wayland::VirglSurfaceSnapshot;
 
 // Upper bound on one atlas backing (the shipped atlas is 2048x2048 BGRA, 16 MiB).
 const MAX_GPU_ATLAS_BYTES: usize = 256 * 1024 * 1024;
@@ -123,6 +124,8 @@ const GPU_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 const ETIMEDOUT: i32 = 110;
 const EIO: i32 = 5;
 static GPU_SLOW_SUBMIT_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+static VIRGL_SUBMIT_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+static VIRGL_SUBMIT_ERROR_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GpuProviderAdmission {
@@ -160,6 +163,7 @@ struct GpuAtlasSlot {
     /// Last complete atlas snapshot retained by this specific backing slot.
     /// Zero means the slot has never carried a submitted snapshot.
     content_epoch: u64,
+    external_holds: Vec<VirglSurfaceSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,6 +230,7 @@ pub(crate) struct GpuCompositor {
     capacity_pressure_logged_at: Option<Instant>,
     wayland_bindings: Vec<WaylandAtlasBinding>,
     console_bindings: Vec<ConsoleAtlasBinding>,
+    virgl_holds: Vec<VirglSurfaceSnapshot>,
     next_slot: usize,
     next_content_epoch: u64,
     damage_history: VecDeque<AtlasDamageEpoch>,
@@ -626,6 +631,7 @@ impl GpuCompositor {
                 _surface_fd: surface_fd,
                 mapping,
                 content_epoch: 0,
+                external_holds: Vec::new(),
             });
         }
         slots.sort_by_key(|slot| slot.surface.reserved);
@@ -725,6 +731,7 @@ impl GpuCompositor {
                 capacity_pressure_logged_at: None,
                 wayland_bindings: Vec::new(),
                 console_bindings: Vec::new(),
+                virgl_holds: Vec::new(),
                 next_slot: 0,
                 next_content_epoch: 1,
                 damage_history: VecDeque::with_capacity(info.slot_count as usize + 1),
@@ -808,18 +815,24 @@ impl GpuCompositor {
         }
         let stride_pixels = self.info.atlas_stride_bytes as usize / size_of::<u32>();
         let mut patch_kind = 0;
+        let mut virgl_updated = false;
         if scene_dirty && !full_rebuild {
-            match update_wayland_gpu_textures(
+            match update_wayland_gpu_textures_ext(
                 state,
                 self.atlas.as_mut_slice(),
                 self.info.atlas_width as usize,
                 self.info.atlas_height as usize,
                 stride_pixels,
                 self.wayland_bindings.as_mut_slice(),
+                Some(self.layers.as_mut_slice()),
+                Some(&mut self.virgl_holds),
             )
             .map_err(gpu_scene_errno)?
             {
-                Some(changed) => damage.extend(changed.into_iter().map(damage_from_rect)),
+                Some((changed, virgl_changed)) => {
+                    damage.extend(changed.into_iter().map(damage_from_rect));
+                    virgl_updated = virgl_changed;
+                }
                 None => full_rebuild = true,
             }
             if !full_rebuild && self.cropped {
@@ -834,6 +847,9 @@ impl GpuCompositor {
                     Some(changed) => damage.extend(changed.into_iter().map(damage_from_rect)),
                     None => full_rebuild = true,
                 }
+            }
+            if virgl_updated {
+                patch_kind |= 128;
             }
             if !damage.is_empty() {
                 patch_kind |= 8;
@@ -972,6 +988,7 @@ impl GpuCompositor {
                 cursor_source_rect,
                 wayland_bindings,
                 console_bindings,
+                virgl_holds,
                 cropped_wayland_bindings,
                 cropped_console_bindings,
                 cropped_reusable,
@@ -1009,18 +1026,35 @@ impl GpuCompositor {
                     return Ok(None);
                 }
                 Err(error @ (GpuSceneError::AtlasFull | GpuSceneError::CommandLimit)) => {
+                    let has_external = crate::render::has_visible_virgl_window(state);
+                    if used_incremental && !has_external {
+                        let clear_len = self
+                            .scratch_used_height
+                            .min(self.info.atlas_height as usize)
+                            .saturating_mul(stride_pixels)
+                            .min(self.scratch_atlas.len());
+                        self.scratch_atlas[..clear_len].fill(0);
+                    }
                     used_incremental = false;
                     let now = Instant::now();
                     if self
                         .capacity_pressure_logged_at
                         .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
                     {
-                        diag_line(format!(
-                            "uiserver: gpu scene capacity={error:?}; falling back to bounded composited scene"
-                        ));
+                        let action = if has_external {
+                            "retaining previous frame (external virgl has no CPU backing)"
+                        } else {
+                            "falling back to bounded composited scene"
+                        };
+                        diag_line(format!("uiserver: gpu scene capacity={error:?}; {action}"));
                         self.capacity_pressure_logged_at = Some(now);
                     }
-                    self.scratch_atlas.fill(0);
+                    if has_external {
+                        self.force_full_snapshot = true;
+                        self.retained_regions.clear();
+                        self.next_submission_at = now + GPU_FRAME_INTERVAL;
+                        return Err(EAGAIN);
+                    }
                     match crate::render::build_composited_gpu_atlas_scene(
                         state,
                         self.scratch_atlas.as_mut_slice(),
@@ -1090,6 +1124,7 @@ impl GpuCompositor {
             self.cursor_motion = state.cursor_motion;
             self.wayland_bindings = wayland_bindings;
             self.console_bindings = console_bindings;
+            self.virgl_holds = virgl_holds;
             self.cropped = cropped;
             self.cropped_reusable = cropped_reusable;
             self.cropped_wayland_bindings = cropped_wayland_bindings;
@@ -1213,14 +1248,49 @@ impl GpuCompositor {
             return Err(err);
         }
         let copy_elapsed = copy_started.elapsed();
+        let mut ext_sources = Vec::new();
+        let mut slot_ext_holds = Vec::new();
+        if self.submission_batch.sources.len() > 1 {
+            for (src_index, src) in self.submission_batch.sources.iter().enumerate().skip(1) {
+                let Some(hold) = self.virgl_holds.iter().find(|h| {
+                    u64::try_from(h.spec.fd.as_raw_fd())
+                        .ok()
+                        .and_then(|raw| raw.checked_add(1))
+                        == Some(src.token)
+                }) else {
+                    self.compiler.restore_rejected_submit(compiler_checkpoint);
+                    self.force_full_snapshot = true;
+                    return Err(EINVAL);
+                };
+                ext_sources.push(DisplayGpuExternalSource {
+                    fd: hold.spec.fd.as_raw_fd(),
+                    source_index: src_index as u32,
+                    width: src.width,
+                    height: src.height,
+                    stride_bytes: src.stride_bytes,
+                    pixel_format: src.pixel_format,
+                    reserved: 0,
+                });
+                slot_ext_holds.push(hold.clone());
+            }
+        }
+        self.slots[slot_index].external_holds = slot_ext_holds;
         crate::note_present_step(crate::PRESENT_STEP_SUBMIT);
         let submit_started = Instant::now();
-        if let Err(err) = display_gpu_submit(
+        if let Err(err) = display_gpu_submit_ext(
             self.display_fd,
             surface_handle,
             submit_damage.as_slice(),
             self.encoded_batch.as_slice(),
+            ext_sources.as_slice(),
         ) {
+            if !ext_sources.is_empty()
+                && VIRGL_SUBMIT_ERROR_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 3
+            {
+                diag_line(format!("uiserver: virgl-dmabuf submit rejected sources={} errno={err}",
+                    ext_sources.len()));
+            }
+            self.slots[slot_index].external_holds.clear();
             // The atlas and retained scene describe the desired local state,
             // but neither the timeline nor damage history may claim that the
             // DVM accepted it. Restore admission and force the next retry to
@@ -1232,6 +1302,9 @@ impl GpuCompositor {
         // The diagnostic split ends at successful ioctl return, before slow
         // logging/formatting or pending-frame bookkeeping can run.
         let submit_accepted = Instant::now();
+        if !ext_sources.is_empty() && VIRGL_SUBMIT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 3 {
+            diag_line(format!("uiserver: virgl-dmabuf submit accepted sources={}", ext_sources.len()));
+        }
         let frame_cpu_ns = cpu_before.and_then(|before| {
             crate::input_completion::thread_cpu_ns()?.checked_sub(before)
         });
@@ -1460,6 +1533,9 @@ impl GpuCompositor {
                         .present(completion.present)
                         .map_err(gpu_scene_errno)?;
                     self.pending.remove(0);
+                    if let Some(slot) = self.slots.get_mut(frame.slot_index) {
+                        slot.external_holds.clear();
+                    }
                     self.last_completion_at = Instant::now();
                     self.completion_stall_logged = false;
                     self.stall_requery_at = None;

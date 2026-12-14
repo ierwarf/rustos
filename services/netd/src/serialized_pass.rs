@@ -58,6 +58,12 @@ impl SerializedPass {
     }
 }
 
+/// The counter covers reserved, queued and detached work. Callers may skip
+/// empty work only with a separate publication/enrolment handshake.
+pub(crate) fn has_pending_slots(counter: &AtomicUsize) -> bool {
+    counter.load(Ordering::Acquire) != 0
+}
+
 pub(crate) fn reserve_pending_slot(counter: &AtomicUsize, limit: usize) -> bool {
     // ORDERING: admission produces a slot reservation; reply completion and
     // error cleanup consume it by releasing the counter, so AcqRel prevents

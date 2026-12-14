@@ -106,6 +106,7 @@ raw_u64! {
     SYS_DUP2 = linux::__NR_dup2;
     SYS_PAUSE = linux::__NR_pause;
     SYS_NANOSLEEP = linux::__NR_nanosleep;
+    SYS_ALARM = linux::__NR_alarm;
     SYS_GETPID = linux::__NR_getpid;
     SYS_FORK = linux::__NR_fork;
     SYS_VFORK = linux::__NR_vfork;
@@ -376,6 +377,7 @@ raw_u64! {
     FUTEX_CLOCK_REALTIME = linux::FUTEX_CLOCK_REALTIME;
     FUTEX_CMD_MASK = linux::FUTEX_CMD_MASK;
     SIGKILL = linux::SIGKILL;
+    SIGALRM = linux::SIGALRM;
     SIGCHLD = linux::SIGCHLD;
     SIGCONT = linux::SIGCONT;
     SIGSTOP = linux::SIGSTOP;
@@ -431,9 +433,11 @@ pub const SOL_TCP: u64 = 6;
 pub const IP_TOS: u64 = 1;
 pub const IP_TTL: u64 = 2;
 pub const IP_PKTINFO: u64 = 8;
+pub const IP_MTU_DISCOVER: u64 = 10;
 pub const IP_RECVTOS: u64 = 13;
 pub const IPV6_V6ONLY: u64 = 26;
 pub const IPV6_RECVERR: u64 = 25;
+pub const IPV6_MTU_DISCOVER: u64 = 23;
 pub const IPV6_RECVPKTINFO: u64 = 49;
 pub const IPV6_TCLASS: u64 = 67;
 pub const SO_BROADCAST: u64 = 6;

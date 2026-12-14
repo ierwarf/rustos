@@ -3,8 +3,8 @@
 use super::*;
 
 /// `NETD_IPC_OP_POLL_BATCH`: evaluate every requested socket under one state
-/// lock acquisition and one stack advance. A socket that cannot be evaluated
-/// reports its own errno; it never fails its neighbours.
+/// lock and settle readiness generations once before emitting them. A socket
+/// that cannot be evaluated reports its own errno, not its neighbours'.
 pub(super) fn handle_poll_batch(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
     const QUERY: usize = size_of::<NetdPollQueryWire>();
     const RESULT: usize = size_of::<NetdPollResultWire>();
@@ -25,55 +25,83 @@ pub(super) fn handle_poll_batch(request: &NetdIpcRequest, response: &mut NetdIpc
             return libc::EINVAL;
         }
     }
-    // Readiness is read from the state the stack owner's last turn left: the
-    // owner applies published ring and socket work before it serves a request.
-    let mut state = lock_net_state();
-    for (index, bytes) in payload.chunks_exact(QUERY).enumerate() {
-        let socket_token = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let events = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let outcome = if state.inet_sockets.contains_key(&socket_token) {
-            inet_socket_revents(&mut state, socket_token, events)
-        } else {
-            netlink::refresh_for_member(&mut state, socket_token);
-            netlink_socket_revents(&state, socket_token, events)
-        };
-        let result = match outcome {
-            Ok(revents) => NetdPollResultWire {
-                generation: state.socket_readiness_generation(socket_token),
-                revents,
-                status: 0,
-            },
-            Err(errno) => NetdPollResultWire {
-                generation: 0,
-                revents: 0,
-                status: errno,
-            },
-        };
-        let offset = index * RESULT;
-        response.payload[offset..offset + 8].copy_from_slice(&result.generation.to_le_bytes());
-        response.payload[offset + 8..offset + 12].copy_from_slice(&result.revents.to_le_bytes());
-        response.payload[offset + 12..offset + 16].copy_from_slice(&result.status.to_le_bytes());
-    }
+    let result_bytes = count * RESULT;
+    evaluate_poll_batch(&mut lock_net_state(), payload, &mut response.payload[..result_bytes]);
     response.value = count as u64;
-    response.payload_len = (count * RESULT) as u32;
+    response.payload_len = result_bytes as u32;
     0
+}
+
+#[derive(Default)]
+struct PollEffects {
+    interfaces_refreshed: bool,
+    stack_work: bool,
+}
+
+impl PollEffects {
+    fn settle(self, state: &mut NetStateGuard<'_>) {
+        state.record_readiness_changes();
+        if !self.stack_work {
+            // Reading readiness or settling reply generations doesn't itself
+            // produce packet work. In particular a healthy TCP stream poll
+            // must not send an empty endpoint notification back to netd.
+            // Readiness publications and stream wake claims are unaffected.
+            state.suppress_local_work_wake();
+        }
+    }
+}
+
+fn query_revents(state: &mut NetState, token: u64, events: u32, effects: &mut PollEffects) -> Result<u32, i32> {
+    if let Some(socket) = state.inet_sockets.get(&token) {
+        // Listener replenishment, datagram staging and lazy installation
+        // can create work or change the state the stack owner should see.
+        // Plain TCP level evaluation does not; settling its established
+        // timeout may only push an already scheduled protocol timer later.
+        effects.stack_work |= socket.tcp_listener.is_some() || socket.transport.is_datagram() || state.inet.is_none();
+        inet_socket_revents(state, token, events)
+    } else {
+        if !effects.interfaces_refreshed {
+            effects.interfaces_refreshed = netlink::refresh_for_member(state, token);
+            effects.stack_work |= effects.interfaces_refreshed;
+        }
+        netlink_socket_revents(state, token, events)
+    }
+}
+
+pub(super) fn evaluate_poll_batch(state: &mut NetStateGuard<'_>, queries: &[u8], results: &mut [u8]) {
+    const QUERY: usize = size_of::<NetdPollQueryWire>();
+    const RESULT: usize = size_of::<NetdPollResultWire>();
+    let mut effects = PollEffects::default();
+    for (query, result) in queries.chunks_exact(QUERY).zip(results.chunks_exact_mut(RESULT)) {
+        let token = u64::from_le_bytes(query[..8].try_into().unwrap());
+        let events = u32::from_le_bytes(query[8..12].try_into().unwrap());
+        let (revents, status) = match query_revents(state, token, events, &mut effects) {
+            Ok(revents) => (revents, 0),
+            Err(errno) => (0, errno),
+        };
+        result[8..12].copy_from_slice(&revents.to_le_bytes());
+        result[12..].copy_from_slice(&status.to_le_bytes());
+    }
+    // The stack cannot produce new readiness between query and settlement.
+    // For shared TCP rings, the kernel can only consume readiness in this
+    // interval, and a false level stays false until netd releases the lock.
+    effects.settle(state);
+    for (query, result) in queries.chunks_exact(QUERY).zip(results.chunks_exact_mut(RESULT)) {
+        let token = u64::from_le_bytes(query[..8].try_into().unwrap());
+        let generation = if result[12..] == [0; 4] { state.observed_readiness_generation(token) } else { 0 };
+        result[..8].copy_from_slice(&generation.to_le_bytes());
+    }
 }
 
 pub(super) fn handle_poll_socket(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
     let mut state = lock_net_state();
-    let outcome = if state.inet_sockets.contains_key(&request.socket_token) {
-        if let Err(errno) = state.inet_stack() {
-            return errno;
-        }
-        inet_socket_revents(&mut state, request.socket_token, request.arg1 as u32)
-    } else {
-        netlink::refresh_for_member(&mut state, request.socket_token);
-        netlink_socket_revents(&state, request.socket_token, request.arg1 as u32)
-    };
+    let mut effects = PollEffects::default();
+    let outcome = query_revents(&mut state, request.socket_token, request.arg1 as u32, &mut effects);
+    effects.settle(&mut state);
     match outcome {
         Ok(revents) => {
             response.value = revents as u64;
-            let generation = state.socket_readiness_generation(request.socket_token);
+            let generation = state.observed_readiness_generation(request.socket_token);
             response.payload[..8].copy_from_slice(&generation.to_le_bytes());
             response.payload_len = 8;
             0

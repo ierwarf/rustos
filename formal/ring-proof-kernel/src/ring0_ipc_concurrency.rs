@@ -7,8 +7,8 @@ macro_rules! ring0_endpoint_concurrency {
     ($name:ident, $tool:ident, $run:path) => {
         mod $name {
             use super::super::EndpointOwner;
-            use super::super::endpoint_priority::{EndpointObject, EndpointReceiverWaiter};
-            use $tool::sync::{Arc, Mutex};
+            use super::super::endpoint_priority::{EndpointObject, EndpointReceiverWaiter, ReceiverEnrollment};
+            use $tool::sync::{Arc, Mutex, mpsc};
             use $tool::thread;
             use alloc::collections::VecDeque;
 
@@ -73,6 +73,55 @@ macro_rules! ring0_endpoint_concurrency {
                     a.join().unwrap();
                     b.join().unwrap();
                     check_no_leaked_claim(&object);
+                });
+            }
+
+            /// The bound is one endpoint, one receiver and one notification.
+            /// A one-shot wake token models arm / wake-before-commit. A
+            /// channel, unlike thread::park in Shuttle, cannot return a token
+            /// spuriously and mask a missing wake.
+            #[test]
+            fn endpoint_notification_is_latched_or_wakes_the_enrolled_receiver() {
+                $run(|| {
+                    const TASK: u64 = 7;
+                    let object = Arc::new(Mutex::new(EndpointObject::new(
+                        Some(EndpointOwner::Process(1)),
+                        VecDeque::new(),
+                        VecDeque::new(),
+                        VecDeque::with_capacity(1),
+                    )));
+                    let (send_wake, receive_wake) = mpsc::channel();
+                    let notifier = {
+                        let object = object.clone();
+                        thread::spawn(move || {
+                            let wake = object.lock().unwrap().latch_notification();
+                            if !wake.receivers().is_empty() {
+                                assert_eq!(wake.receivers(), &[TASK]);
+                                send_wake.send(TASK).unwrap();
+                            }
+                        })
+                    };
+                    let enrollment = object.lock().unwrap().enroll_receiver(TASK, 64, true, true);
+                    match enrollment {
+                        ReceiverEnrollment::Empty => {
+                            assert!(object.lock().unwrap().waiting_receivers.is_empty());
+                        }
+                        ReceiverEnrollment::Waiting => {
+                            assert_eq!(receive_wake.recv(), Ok(TASK));
+                            let mut object = object.lock().unwrap();
+                            object.waiting_receivers.retain(|waiter| waiter.task_id != TASK);
+                            // A notification is still latched after sending a
+                            // wake; retry consumes it, rather than parking twice.
+                            assert_eq!(object.enroll_receiver(TASK, 64, true, true), ReceiverEnrollment::Empty);
+                        }
+                        ReceiverEnrollment::Full => panic!("one receiver must fit"),
+                    }
+                    notifier.join().unwrap();
+                    // A bounded receive consumed exactly the one coalescing edge.
+                    assert_eq!(
+                        object.lock().unwrap().enroll_receiver(TASK, 64, true, true),
+                        ReceiverEnrollment::Waiting,
+                    );
                 });
             }
 

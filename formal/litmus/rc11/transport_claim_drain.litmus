@@ -1,0 +1,16 @@
+C TransportClaimDrain
+"An admitted claimant cannot coexist with a drainer that observes zero in-flight"
+{ state=1; inflight=0; expected=1; }
+
+P0(atomic_int *state, atomic_int *inflight) {
+    // Successful bounded increment; initial Active check selects this path.
+    atomic_fetch_add_explicit(inflight, 1, memory_order_seq_cst);
+    int s = atomic_load_explicit(state, memory_order_seq_cst);
+}
+
+P1(atomic_int *state, atomic_int *inflight, int *expected) {
+    int changed = atomic_compare_exchange_strong_explicit(state, expected, 2, memory_order_seq_cst, memory_order_seq_cst);
+    int n = atomic_load_explicit(inflight, memory_order_seq_cst);
+}
+
+exists (0:s=1 /\ 1:changed=1 /\ 1:n=0)

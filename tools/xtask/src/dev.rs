@@ -137,6 +137,14 @@ fn classify_changes(root: &Path, paths: &[PathBuf]) -> DevPlan {
     }
 
     plan.push_now("git diff --check");
+    if paths.iter().any(|path| {
+        path.starts_with("kernel") || path.starts_with("services")
+            || path.starts_with("libs") || path.starts_with("tools/xtask")
+            || path.starts_with("docs/ai/performance/static-costs.toml")
+            || path.starts_with("docs/ai/performance/static-cost-baseline.json")
+    }) {
+        plan.push_now("cargo xtask cost-check");
+    }
 
     let mut formal_models = BTreeSet::new();
     let mut formal_infrastructure_changed = false;

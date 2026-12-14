@@ -335,7 +335,7 @@ mod scratch_tests {
         fs::create_dir_all(build_dir.join("kv100.abc123")).unwrap();
         fs::create_dir_all(build_dir.join("bench-core/old-run")).unwrap();
         fs::create_dir_all(kvm_dir.join("physical-gpu-launch-1")).unwrap();
-        fs::write(build_dir.join("rustos-boot.img"), b"boot").unwrap();
+        fs::write(build_dir.join("rustos-system.img"), b"boot").unwrap();
         fs::write(build_dir.join("image/kernel.elf"), b"kern").unwrap();
         fs::write(build_dir.join("kv100.abc123/stale"), b"worktree").unwrap();
         fs::write(build_dir.join("bench-core/old-run/bin"), b"bench").unwrap();
@@ -360,7 +360,7 @@ mod scratch_tests {
         assert!(!kvm_dir.join("dvm-display.pmem").exists());
         assert!(!kvm_dir.join("perf-smp8.data").exists());
         assert!(!kvm_dir.join("physical-gpu-launch-1").exists());
-        assert!(build_dir.join("rustos-boot.img").exists());
+        assert!(build_dir.join("rustos-system.img").exists());
         assert!(build_dir.join("image/kernel.elf").exists());
         assert!(kvm_dir.join("failure-summary.json").exists());
         assert!(kvm_dir.join("rustos-kvm.img").exists());
@@ -368,6 +368,6 @@ mod scratch_tests {
         // Non-stale scratch mode removes leftover runtime KVM images too.
         clean_build_scratch(&config, None, false, false).unwrap();
         assert!(!kvm_dir.join("rustos-kvm.img").exists());
-        assert!(build_dir.join("rustos-boot.img").exists());
+        assert!(build_dir.join("rustos-system.img").exists());
     }
 }

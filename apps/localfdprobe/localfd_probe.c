@@ -31,6 +31,7 @@ extern char **environ;
 static int failures;
 static int checks;
 static volatile sig_atomic_t sigpipe_count;
+static volatile sig_atomic_t sigalrm_count;
 
 /* Lines go to the kernel debug channel: a session program has no console, and
  * `kvm-smoke --local-fd-probe` matches these lines in the debugcon log. */
@@ -81,6 +82,17 @@ static void check(bool ok, const char *name, const char *what) {
 static void on_sigpipe(int signo) {
     (void)signo;
     sigpipe_count++;
+}
+
+static void on_sigalrm(int signo) {
+    (void)signo;
+    sigalrm_count++;
+}
+
+static long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
 static void msleep(long ms) {
@@ -640,6 +652,67 @@ static void eventfd_blocking_and_poll(void) {
     case_done(name, before);
 }
 
+/* ---- alarm ------------------------------------------------------------- */
+
+static void alarm_semantics(void) {
+    const char *name = "alarm";
+    int before = failures;
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_sigalrm;
+    sigemptyset(&action.sa_mask);
+    CHECK(sigaction(SIGALRM, &action, NULL) == 0, name);
+    sigalrm_count = 0;
+
+    /* The return value is the previous alarm's remaining seconds, rounded up. */
+    CHECK(alarm(0) == 0, name);
+    CHECK(alarm(100) == 0, name);
+    unsigned left = alarm(0);
+    CHECK(left >= 99 && left <= 100, name);
+    CHECK(alarm(0) == 0, name);
+
+    /* A cancelled alarm never fires. */
+    CHECK(alarm(1) == 0, name);
+    CHECK(alarm(0) == 1, name);
+    msleep(1600);
+    CHECK(sigalrm_count == 0, name);
+
+    /* An armed alarm interrupts a sleep with EINTR after about its delay. */
+    CHECK(alarm(1) == 0, name);
+    struct timespec sleep_for = {5, 0};
+    long started = now_ms();
+    errno = 0;
+    int rc = nanosleep(&sleep_for, NULL);
+    long elapsed = now_ms() - started;
+    CHECK(rc == -1 && errno == EINTR, name);
+    CHECK(sigalrm_count == 1, name);
+    CHECK(elapsed >= 800 && elapsed <= 3000, name);
+
+    /* Arming again replaces the pending alarm and reports its remainder. */
+    CHECK(alarm(100) == 0, name);
+    unsigned replaced = alarm(1);
+    CHECK(replaced >= 99 && replaced <= 100, name);
+    long waited = 0;
+    while (sigalrm_count < 2 && waited < 3000) {
+        msleep(50);
+        waited += 50;
+    }
+    CHECK(sigalrm_count == 2, name);
+
+    /* A fork child starts without the parent's alarm; the parent keeps it. */
+    CHECK(alarm(100) == 0, name);
+    pid_t child = fork();
+    if (child == 0) {
+        _exit(alarm(0) == 0 ? 0 : 1);
+    }
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child, name);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, name);
+    left = alarm(0);
+    CHECK(left >= 98 && left <= 100, name);
+    case_done(name, before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 5 && strcmp(argv[1], "post-exec") == 0) {
         return verify_post_exec(argv);
@@ -675,6 +748,7 @@ int main(int argc, char **argv) {
     if (events) {
         eventfd_basic();
         eventfd_blocking_and_poll();
+        alarm_semantics();
     }
     say("localfd: %s (%d checks, %d failures)", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;

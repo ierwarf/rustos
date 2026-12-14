@@ -251,6 +251,11 @@ pub(in crate::multitask::scheduler) fn clear_wake(slot: usize) -> bool {
     protocol::clear_wake(&task.owner, &task.wait_epoch, &task.wait_reason_id, &task.wait_blocked_since)
 }
 
+pub(in crate::multitask::scheduler) fn try_clear_wake_if_custody(slot: usize) -> super::WakeWaitCustody {
+    let task = task_table::get(slot);
+    protocol::try_clear_wake_if_custody(&task.owner, &task.wait_epoch, &task.wait_reason_id, &task.wait_blocked_since)
+}
+
 pub(in crate::multitask) fn commit(slot: usize) -> super::WaitCommitOutcome {
     super::commit_wait(slot)
 }

@@ -430,6 +430,21 @@ fn sleep_interruption_result(remaining_ns: u64, remaining_ptr: u64) -> Result<()
     Err(LINUX_EINTR)
 }
 
+/// `alarm(seconds)`: a process-directed `SIGALRM` after `seconds`; returns the
+/// seconds the previous alarm still had to run. Expiry is serviced by ring0
+/// housekeeping (`kernel_ps::api::alarm`).
+pub fn syscall_linux_alarm(seconds: u64) -> u64 {
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return linux_errno(LINUX_ESRCH);
+    };
+    kernel_ps::api::alarm::set(
+        identity.process_id(),
+        identity.process_generation(),
+        seconds,
+        crate::arch::rtc::monotonic_nanos(),
+    )
+}
+
 pub fn syscall_linux_nanosleep(request_ptr: u64, remaining_ptr: u64) -> u64 {
     linux_unit_result((|| {
         let ts: LinuxTimespecWire = read_user_struct(request_ptr)?;

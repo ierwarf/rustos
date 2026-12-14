@@ -1,0 +1,15 @@
+C AppBackingReadyMutant
+"Reading the source first can see it unpublished despite the destination being ready"
+{ source=0; destination=0; }
+
+P0(atomic_int *source, atomic_int *destination) {
+    atomic_store_explicit(source, 1, memory_order_release);
+    atomic_store_explicit(destination, 1, memory_order_release);
+}
+
+P1(atomic_int *source, atomic_int *destination) {
+    int earlier = atomic_load_explicit(source, memory_order_acquire);
+    int ready = atomic_load_explicit(destination, memory_order_acquire);
+}
+
+exists (1:ready=1 /\ 1:earlier=0)

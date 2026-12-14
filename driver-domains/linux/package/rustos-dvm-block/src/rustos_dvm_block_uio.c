@@ -19,6 +19,9 @@
 
 #define RUSTOS_IVSHMEM_VENDOR_ID 0x1af4
 #define RUSTOS_IVSHMEM_DEVICE_ID 0x1110
+/* Signed `extra_disks` word of the header (bytes 68..72); the relay and the
+ * L0 kernel validate the disk table itself, this probe only bounds the count. */
+#define RUSTOS_DVM_BLOCK_MAX_EXTRA_DISKS 7
 #define RUSTOS_IVSHMEM_REGISTERS_BAR 0
 #define RUSTOS_IVSHMEM_SHARED_BAR 2
 #define RUSTOS_IVSHMEM_DOORBELL_OFFSET 12U
@@ -127,7 +130,7 @@ static int rustos_dvm_block_validate_aperture(struct pci_dev *pdev)
 	    !(physical % logical) && !(flags & ~RUSTOS_DVM_BLOCK_KNOWN_FLAGS) &&
 	    (!(flags & BIT(1)) ||
 	     (flags & RUSTOS_DVM_BLOCK_FLAG_RUSTOS_READY)) &&
-	    !memchr_inv(bytes + 68U, 0, 4U) &&
+	    get_unaligned_le32(bytes + 68U) <= RUSTOS_DVM_BLOCK_MAX_EXTRA_DISKS &&
 	    memchr_inv(bytes + 104U, 0, 64U) &&
 	    !memchr_inv(bytes + 168U, 0, 24U) &&
 	    rustos_dvm_cursor_pair_valid(request_producer,

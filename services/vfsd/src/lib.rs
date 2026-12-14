@@ -8,6 +8,7 @@ pub mod checkpoint_batch;
 pub mod checkpoint_wire;
 pub mod cursor_sync;
 pub mod directory;
+pub mod drive_letters;
 pub mod early_info_cache;
 pub mod inotify;
 pub mod lifecycle;
@@ -30,6 +31,7 @@ pub mod snapshot_pipeline;
 pub mod snapshot_sessions;
 pub mod snapshot_signal;
 pub mod storage_gate;
+pub mod sys_render;
 pub mod tmpfs;
 mod snapshot_lease;
 pub use snapshot_lease::ExecutableSnapshotLease;
@@ -237,7 +239,7 @@ pub fn admit_dvm_block_geometry(
             .physical_block_size
             .is_multiple_of(info.logical_block_size)
         || info.flags != expected_flags
-        || info.reserved0 != 0
+        || !disk_count_is_valid(info.disk_count)
     {
         return Err(EIO);
     }
@@ -309,6 +311,13 @@ pub fn storage_error_from_linux_status(status: i64) -> StorageError {
     }
 }
 
+/// Most disks one transport can describe (the storaged disk selector's range).
+pub const MAX_DISKS: u32 = rustos_user_abi::syscall::COMMERCIAL_MAX_STORAGED_DISK_MASK as u32 + 1;
+
+const fn disk_count_is_valid(count: u32) -> bool {
+    count >= 1 && count <= MAX_DISKS
+}
+
 pub fn admit_dvm_block_geometry_with_allowed_flags(
     info: DvmBlockInfoWire,
     response_generation: u64,
@@ -327,7 +336,7 @@ pub fn admit_dvm_block_geometry_with_allowed_flags(
             .physical_block_size
             .is_multiple_of(info.logical_block_size)
         || info.flags & !allowed_flags_mask != 0
-        || info.reserved0 != 0
+        || !disk_count_is_valid(info.disk_count)
     {
         return Err(EIO);
     }
@@ -1101,6 +1110,7 @@ mod tests {
             logical_block_size: 4096,
             physical_block_size: 4096,
             flags: 1,
+            disk_count: 1,
             ..DvmBlockInfoWire::default()
         };
         assert_eq!(
@@ -1154,6 +1164,7 @@ mod tests {
                 logical_block_size: block_size,
                 physical_block_size: block_size,
                 flags: 1,
+                disk_count: 1,
                 ..DvmBlockInfoWire::default()
             };
             assert_eq!(
@@ -1178,6 +1189,7 @@ mod tests {
             logical_block_size: 4096,
             physical_block_size: 512,
             flags: 1,
+            disk_count: 1,
             ..DvmBlockInfoWire::default()
         };
         assert!(admit_dvm_block_geometry(info, 3, 8192, 64 * 1024, 1).is_err());

@@ -134,6 +134,50 @@ fn remote_wake_has_one_mailbox_and_one_local_owner() {
 }
 
 #[test]
+fn delayed_mailbox_duty_cannot_replace_reused_slots_live_record() {
+    let _scope = RunQueueTestScope::new();
+    const SLOT: usize = 7;
+    const CPU: usize = 2;
+    admit_blocked(SLOT);
+    let delayed = transition(SLOT, owner(SLOT), OwnerEvent::WakeRemote, Some(CPU))
+        .unwrap().into_duty();
+    retire(SLOT, 1);
+    release_retired(SLOT);
+    admit_blocked(SLOT);
+    assert_eq!(
+        publish_remote_wake(SLOT, CPU, 1024),
+        RemoteWakeOutcome::Published { cpu: CPU, notify: true },
+    );
+    let live_generation = owner(SLOT).generation;
+    assert!(delayed.generation() < live_generation);
+    assert!(!delayed.publish_mailbox(1));
+    assert!(mailbox_holds_generation(CPU, SLOT, live_generation));
+    assert_eq!(drain_remote_wakes(CPU), 1);
+    assert!(is_local_dispatchable(SLOT, CPU));
+    assert_eq!(drain_remote_wakes(CPU), 0);
+}
+
+#[test]
+fn delayed_mailbox_duty_cannot_replace_the_record_after_migrating_back() {
+    let _scope = RunQueueTestScope::new();
+    const SLOT: usize = 7;
+    const FIRST: usize = 2;
+    const SECOND: usize = 3;
+    admit_blocked(SLOT);
+    let delayed = transition(SLOT, owner(SLOT), OwnerEvent::WakeRemote, Some(FIRST))
+        .unwrap().into_duty();
+    // The original publication stalls after its CAS. Rehome uses the live
+    // owner word, not the mailbox receipt, and the task need not retire.
+    assert!(matches!(rehome_queued(SLOT, SECOND, 1024), RemoteWakeOutcome::Published { .. }));
+    assert!(matches!(rehome_queued(SLOT, FIRST, 1024), RemoteWakeOutcome::Published { .. }));
+    assert!(!delayed.publish_mailbox(1));
+    assert_eq!(drain_remote_wakes(SECOND), 1);
+    assert!(!is_local_dispatchable(SLOT, SECOND));
+    assert_eq!(drain_remote_wakes(FIRST), 1);
+    assert!(is_local_dispatchable(SLOT, FIRST));
+}
+
+#[test]
 fn duplicate_wake_is_idempotent_and_terminal_wake_fails_closed() {
     let _guard = TEST_GUARD.lock().unwrap();
     reset_before_publication();

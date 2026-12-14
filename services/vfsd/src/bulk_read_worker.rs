@@ -448,7 +448,7 @@ fn read_source_chunk(source: &mut BulkReadSource, pos: u64, out: &mut [u8]) -> R
                 }
             }
             if let Some(file) = vfsd::proc_fs::sys_virtual_file(path.as_str()) {
-                return storage.read_sys_file_into(file, pos, &mut out[..want]);
+                return storage.read_sys_file_into(file, path.as_str(), pos, &mut out[..want]);
             }
             storage.read_file_slice_into(path.as_str(), *file_len, pos, &mut out[..want])
         }

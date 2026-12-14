@@ -1,0 +1,15 @@
+C TeardownEpochWait
+"An epoch publisher cannot miss a successfully armed waiter that sees the old epoch"
+{ epoch=0; waiter=0; expected=0; }
+
+P0(atomic_int *epoch, atomic_int *waiter, int *expected) {
+    int armed = atomic_compare_exchange_strong_explicit(waiter, expected, 1, memory_order_seq_cst, memory_order_seq_cst);
+    int seen = atomic_load_explicit(epoch, memory_order_seq_cst);
+}
+
+P1(atomic_int *epoch, atomic_int *waiter) {
+    atomic_fetch_add_explicit(epoch, 1, memory_order_seq_cst);
+    int task = atomic_load_explicit(waiter, memory_order_seq_cst);
+}
+
+exists (0:armed=1 /\ 0:seen=0 /\ 1:task=0)

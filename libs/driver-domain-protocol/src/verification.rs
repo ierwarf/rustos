@@ -40,6 +40,7 @@ fn read_only_block_rejects_mutations_and_bounds_admitted_reads() {
         operation,
         flags: kani::any(),
         data_slot: kani::any(),
+        disk: 0,
         sector: kani::any(),
         data_len: kani::any(),
     };
@@ -88,6 +89,7 @@ fn block_completion_binds_epoch_request_and_durability() {
         },
         flags: 0,
         data_slot: 2,
+        disk: 0,
         sector: 0,
         data_len: if flush { 0 } else { 512 },
     };

@@ -30,11 +30,13 @@ use kernel_ps::api::{
     UnixAddress, UnixNamespaceKey, UnixSocketError, UnixSocketHandle, UnixSocketType,
 };
 use rustos_user_abi::syscall::{
-    VFS_IPC_OP_ACCESS, VFS_IPC_OP_MKNOD, VFS_IPC_OP_NEWFSTATAT, VFS_IPC_OP_UNLINKAT,
-    VFS_MKNOD_S_IFMT, VFS_MKNOD_S_IFSOCK,
+    VFS_IPC_OP_MKNOD, VFS_IPC_OP_UNIX_SOCKET_LOOKUP, VFS_IPC_OP_UNIX_SOCKET_ROLLBACK,
+    VFS_MKNOD_S_IFSOCK,
 };
 
 use super::super::broker_ops::waitset_broker_ops::wake_local_fd_object;
+use super::super::kernel_vfs::{self, AT_FDCWD, MetaLookupOutcome, MknodOutcome};
+use kernel_vfs::types::{VfsIdentity, VfsMeta, VfsNodeKind, W_OK, makedev};
 use super::local_fd::wait_local_wouldblock;
 use super::vfs_meta::{
     UserCopyMode, iovec_payload_total_len, read_current_iovecs_with_mode,
@@ -220,138 +222,90 @@ fn encode_unix_addr<'a>(addr: &UnixAddress, out: &'a mut [u8; 2 + UNIX_MAX_PATH_
     &out[..len]
 }
 
-fn vfs_stat_socket_inode(path: &str, follow_symlinks: bool) -> Result<(u64, u64), i64> {
-    let remote_path = match super::super::kernel_vfs::lookup_meta(
-        super::super::kernel_vfs::AT_FDCWD,
-        path,
-        follow_symlinks,
-    ) {
-        super::super::kernel_vfs::MetaLookupOutcome::Local(res) => {
-            let (meta, _) = res?;
-            let dev = super::super::kernel_vfs::types::makedev(meta.dev_major, meta.dev_minor);
-            return Ok((dev, meta.ino));
-        }
-        super::super::kernel_vfs::MetaLookupOutcome::ProcDelegate { .. } => {
-            return Err(LINUX_EACCES);
-        }
-        super::super::kernel_vfs::MetaLookupOutcome::Remote { canonical } => canonical,
-    };
-    let mut request = new_vfs_request(VFS_IPC_OP_NEWFSTATAT);
-    request.flags = if follow_symlinks {
-        0
-    } else {
-        linux_abi::AT_SYMLINK_NOFOLLOW as u32
-    };
-    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
-    let response = call_pinned_remote_vfs_request(&request)?;
-    ensure_vfs_status(&response)?;
-    if response.payload_len as usize != LINUX_STAT_SIZE {
-        return Err(LINUX_EINVAL);
+fn local_inode_key(meta: VfsMeta) -> UnixNamespaceKey {
+    UnixNamespaceKey::Inode {
+        mount_id: makedev(meta.dev_major, meta.dev_minor),
+        node_id: meta.ino,
     }
-    let st_dev = u64::from_ne_bytes(
-        response.payload[0..8]
-            .try_into()
-            .map_err(|_| LINUX_EINVAL)?,
-    );
-    let st_ino = u64::from_ne_bytes(
-        response.payload[8..16]
-            .try_into()
-            .map_err(|_| LINUX_EINVAL)?,
-    );
-    let st_mode = u32::from_ne_bytes(
-        response.payload[24..28]
-            .try_into()
-            .map_err(|_| LINUX_EINVAL)?,
-    );
-    if u64::from(st_mode) & VFS_MKNOD_S_IFMT != VFS_MKNOD_S_IFSOCK {
-        return Err(LINUX_ECONNREFUSED);
-    }
-    Ok((st_dev, st_ino))
 }
 
-/// `connect(2)` and datagram `sendto(2)` to a pathname socket need write
-/// permission on the socket file for the caller's effective identity; vfsd
-/// owns the permission policy, so ask it instead of deciding here.
-fn vfs_check_socket_write_access(path: &str) -> Result<(), i64> {
-    let remote_path = match super::super::kernel_vfs::access(
-        super::super::kernel_vfs::AT_FDCWD,
-        path,
-        super::super::kernel_vfs::types::W_OK,
-        true,
-    ) {
-        super::super::kernel_vfs::UnitPathOutcome::Local(res) => return res,
-        super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
-    };
-    let mut request = new_vfs_request(VFS_IPC_OP_ACCESS);
-    request.flags = linux_abi::AT_EACCESS as u32;
-    request.arg0 = 0o2;
-    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
-    let response = call_pinned_remote_vfs_request(&request)?;
-    ensure_vfs_status(&response)
+fn remote_inode_key(epoch: u64, reply: VfsServiceResponse) -> Result<UnixNamespaceKey, i64> {
+    if reply.value == 0 || reply.aux == 0 {
+        return Err(LINUX_EIO);
+    }
+    Ok(UnixNamespaceKey::RemoteInode {
+        provider_epoch: epoch, mount_id: reply.value, node_id: reply.aux,
+    })
 }
 
-fn vfs_create_socket_node(path: &str) -> Result<(u64, u64), i64> {
-    // The socket file's permission bits are `0777 & ~umask`, as for any other
-    // node `bind(2)` creates; the umask is syscalld policy.
-    let mode = 0o777 & !u64::from(super::super::syscalld_ops::query_umask()?);
-    let remote_path = match super::super::kernel_vfs::mknodat(
-        super::super::kernel_vfs::AT_FDCWD,
-        path,
-        (VFS_MKNOD_S_IFSOCK | mode) as u32,
-    ) {
-        super::super::kernel_vfs::UnitPathOutcome::Local(Ok(())) => {
-            return vfs_stat_socket_inode(path, false);
-        }
-        super::super::kernel_vfs::UnitPathOutcome::Local(Err(errno)) => {
-            return Err(if errno == LINUX_EEXIST {
-                LINUX_EADDRINUSE
-            } else {
-                errno
-            });
-        }
-        super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
-    };
-    let mut request = new_vfs_request(VFS_IPC_OP_MKNOD);
-    request.arg0 = VFS_MKNOD_S_IFSOCK | mode;
-    request.arg1 = 0;
-    populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
-    let response = call_pinned_remote_vfs_request(&request)?;
-    if let Err(errno) = ensure_vfs_status(&response) {
-        return Err(if errno == LINUX_EEXIST {
-            LINUX_EADDRINUSE
-        } else {
-            errno
-        });
-    }
-    match vfs_stat_socket_inode(path, false) {
-        Ok(inode) => Ok(inode),
-        Err(errno) => {
-            vfs_unlink_socket_node(path);
-            Err(errno)
+fn vfs_socket_epoch() -> Result<u64, i64> {
+    ipc_ops::service_endpoint_epoch(linux_abi::IPC_SERVICE_VFSD).ok_or(LINUX_ENOSYS)
+}
+
+#[derive(Debug)]
+struct CreatedSocketNode {
+    path: alloc::string::String,
+    key: UnixNamespaceKey,
+}
+
+impl CreatedSocketNode {
+    fn rollback(self) -> Result<(), i64> {
+        match self.key {
+            UnixNamespaceKey::Inode { mount_id, node_id } => {
+                kernel_vfs::rollback_socket_node(&self.path, mount_id, node_id)
+            }
+            UnixNamespaceKey::RemoteInode { provider_epoch, mount_id, node_id } => {
+                let mut request = new_vfs_request(VFS_IPC_OP_UNIX_SOCKET_ROLLBACK);
+                request.arg1 = mount_id;
+                request.arg2 = node_id;
+                populate_vfs_path_base(&mut request, AT_FDCWD as u64, &self.path)?;
+                call_vfs_socket_path_at_epoch(&request, provider_epoch).map(|_| ())
+            }
+            UnixNamespaceKey::Abstract(_) => Err(LINUX_EINVAL),
         }
     }
 }
 
-fn vfs_unlink_socket_node(path: &str) {
-    let remote_path = match super::super::kernel_vfs::unlinkat(
-        super::super::kernel_vfs::AT_FDCWD,
-        path,
-        false,
-    ) {
-        super::super::kernel_vfs::UnitPathOutcome::Local(_) => return,
-        super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
-    };
-    let mut request = new_vfs_request(VFS_IPC_OP_UNLINKAT);
-    request.arg0 = 0;
-    if populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path).is_ok() {
-        let _ = call_pinned_remote_vfs_request(&request);
-    }
+fn vfs_create_socket_node(path: &str) -> Result<CreatedSocketNode, i64> {
+    // The syscall-owned, per-process umask determines the creation mode.
+    let mode = VFS_MKNOD_S_IFSOCK | (0o777 & !u64::from(super::super::syscalld_ops::query_umask()?));
+    let result = (|| match kernel_vfs::mknodat(AT_FDCWD, path, mode as u32) {
+        MknodOutcome::Local(result) => {
+            let (meta, path) = result?;
+            Ok(CreatedSocketNode { path, key: local_inode_key(meta) })
+        }
+        MknodOutcome::Remote { canonical } => {
+            let epoch = vfs_socket_epoch()?;
+            let mut request = new_vfs_request(VFS_IPC_OP_MKNOD);
+            request.arg0 = mode;
+            populate_vfs_path_base(&mut request, AT_FDCWD as u64, &canonical)?;
+            let reply = call_vfs_socket_path_at_epoch(&request, epoch)?;
+            Ok(CreatedSocketNode { path: canonical, key: remote_inode_key(epoch, reply)? })
+        }
+    })();
+    result.map_err(|errno| if errno == LINUX_EEXIST { LINUX_EADDRINUSE } else { errno })
 }
 
 fn resolve_pathname_key(path: &str) -> Result<UnixNamespaceKey, i64> {
-    let (mount_id, node_id) = vfs_stat_socket_inode(path, true)?;
-    vfs_check_socket_write_access(path)?;
-    Ok(UnixNamespaceKey::Inode { mount_id, node_id })
+    match kernel_vfs::lookup_meta(AT_FDCWD, path, true) {
+        MetaLookupOutcome::Local(result) => {
+            let (meta, _) = result?;
+            if meta.kind != VfsNodeKind::Socket {
+                return Err(LINUX_ECONNREFUSED);
+            }
+            if !VfsIdentity::current().permits(&meta, W_OK) {
+                return Err(LINUX_EACCES);
+            }
+            Ok(local_inode_key(meta))
+        }
+        MetaLookupOutcome::ProcDelegate { .. } => Err(LINUX_EACCES),
+        MetaLookupOutcome::Remote { canonical } => {
+            let epoch = vfs_socket_epoch()?;
+            let mut request = new_vfs_request(VFS_IPC_OP_UNIX_SOCKET_LOOKUP);
+            populate_vfs_path_base(&mut request, AT_FDCWD as u64, &canonical)?;
+            remote_inode_key(epoch, call_vfs_socket_path_at_epoch(&request, epoch)?)
+        }
+    }
 }
 
 fn resolve_target_key(addr_ptr: u64, addrlen: u64) -> Result<UnixNamespaceKey, i64> {
@@ -506,11 +460,10 @@ pub(in crate::user::syscall::linux) fn try_bind(
                 sock.0.bind(addr, key).map_err(unix_error_errno)
             }
             ParsedUnixAddr::Pathname(path, raw) => {
-                let (mount_id, node_id) = vfs_create_socket_node(&path)?;
+                let created = vfs_create_socket_node(&path)?;
                 let addr = UnixAddress::Pathname(raw);
-                let key = UnixNamespaceKey::Inode { mount_id, node_id };
-                if let Err(err) = sock.0.bind(addr, key) {
-                    vfs_unlink_socket_node(&path);
+                if let Err(err) = sock.0.bind(addr, created.key.clone()) {
+                    let _ = created.rollback();
                     Err(unix_error_errno(err))
                 } else {
                     Ok(())

@@ -19,19 +19,6 @@ use rustos_user_abi::syscall::{
     RustosJobPolicyArgs,
 };
 
-fn policy_args_are_valid(args: &RustosJobPolicyArgs) -> bool {
-    args.abi_version == JOB_POLICY_ABI_VERSION
-        && args.flags == 0
-        && args.job == 0
-        && args.effective.is_empty()
-        && match args.op {
-            JOB_POLICY_OP_GET => args.subject_pid == 0 && args.own.is_empty(),
-            JOB_POLICY_OP_GET_PROCESS => args.subject_pid != 0 && args.own.is_empty(),
-            JOB_POLICY_OP_SET => args.subject_pid == 0,
-            _ => false,
-        }
-}
-
 fn required_policy_right(op: u16) -> Result<JobHandleRights, i64> {
     match op {
         JOB_POLICY_OP_GET => Ok(JobHandleRights::INSPECT),
@@ -88,7 +75,7 @@ fn check_current_cache_if_enabled(args: &RustosJobPolicyArgs, caller: u64) -> Re
 pub(super) fn syscall_linux_rustos_job_policy(args_ptr: u64) -> u64 {
     linux_unit_result((|| {
         let mut args: RustosJobPolicyArgs = read_user_struct(args_ptr)?;
-        if !policy_args_are_valid(&args) {
+        if !args.request_shape_valid() {
             return Err(LINUX_EINVAL);
         }
         let caller = current_user_pid()?;
@@ -115,11 +102,11 @@ mod tests {
     #[test]
     fn policy_requests_are_versioned_closed_and_cannot_supply_output_authority() {
         let get = request(JOB_POLICY_OP_GET);
-        assert!(policy_args_are_valid(&get));
+        assert!(get.request_shape_valid());
         let set = RustosJobPolicyArgs { own: RustosJobPolicy::ALL, ..request(JOB_POLICY_OP_SET) };
-        assert!(policy_args_are_valid(&set));
+        assert!(set.request_shape_valid());
         let get_process = RustosJobPolicyArgs { subject_pid: 41, ..request(JOB_POLICY_OP_GET_PROCESS) };
-        assert!(policy_args_are_valid(&get_process));
+        assert!(get_process.request_shape_valid());
         for invalid in [
             RustosJobPolicyArgs { abi_version: 0, ..get },
             RustosJobPolicyArgs { abi_version: JOB_POLICY_ABI_VERSION + 1, ..get },
@@ -134,7 +121,7 @@ mod tests {
             RustosJobPolicyArgs { own: RustosJobPolicy::ALL, ..get },
             RustosJobPolicyArgs { effective: RustosJobPolicy::ALL, ..set },
         ] {
-            assert!(!policy_args_are_valid(&invalid));
+            assert!(!invalid.request_shape_valid());
         }
     }
 

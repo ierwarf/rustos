@@ -235,11 +235,54 @@ fn wait_until_poll_ready(
     }
 }
 
+/// One sample covers stdin, stdout, stderr and duplicate console fds in
+/// this scan. Never retain it across the wait arm/recheck or a provider/session
+/// replacement; the sampled generation still drives the normal wait-set path.
+#[derive(Debug, Default)]
+struct ConsoleReadinessScan {
+    sample: Option<(u64, u64, (bool, bool, u64))>,
+}
+
+impl ConsoleReadinessScan {
+    fn sample_with(
+        &mut self,
+        session: u64,
+        provider_epoch: u64,
+        query: impl FnOnce() -> LinuxResult<(bool, bool, u64)>,
+    ) -> LinuxResult<(bool, bool, u64)> {
+        if let Some((owner, epoch, result)) = self.sample
+            && session == owner && provider_epoch == epoch
+        {
+            return Ok(result);
+        }
+        let result = query()?;
+        self.sample = Some((session, provider_epoch, result));
+        Ok(result)
+    }
+
+    fn sample(
+        &mut self, session: u64, provider_epoch: u64, deadline: Option<Deadline>,
+    ) -> LinuxResult<(bool, bool, u64)> {
+        self.sample_with(session, provider_epoch, || {
+            let result = console_readiness_via_sessiond_with_timeout(
+                session, waitset_provider_query_timeout_ms(deadline),
+            )?;
+            // The normal request may race a restart. Do not cache a reply
+            // produced after the sampled provider epoch was withdrawn.
+            if waitset_provider_epoch(WAITSET_PROVIDER_SESSIOND) != Ok(provider_epoch) {
+                return Err(LINUX_ENODEV);
+            }
+            Ok(result)
+        })
+    }
+}
+
 #[derive(Debug)]
 struct PollReadinessState {
     ready: u64,
     provider_timed_out: bool,
     observations: Vec<super::super::broker_ops::waitset_broker_ops::ProviderObservation>,
+    console: ConsoleReadinessScan,
 }
 
 /// Where one `pollfd` gets its readiness from. Provider-backed descriptors are
@@ -273,6 +316,7 @@ pub(super) fn wait_input_readable(
         Ok(PollReadinessState {
             ready: u64::from(ready),
             provider_timed_out: false,
+            console: ConsoleReadinessScan::default(),
             observations: alloc::vec![super::super::broker_ops::waitset_broker_ops::ProviderObservation {
                 provider: WAITSET_PROVIDER_INPUTD,
                 object_id: waitset_input_object_id(access),
@@ -296,6 +340,7 @@ fn collect_poll_readiness(
         ready: 0,
         provider_timed_out: false,
         observations: Vec::with_capacity(nfds.min(WAITSET_MAX_INTERESTS)),
+        console: ConsoleReadinessScan::default(),
     };
     let mut entries = Vec::with_capacity(nfds);
     let mut netd_slots = Vec::new();
@@ -578,6 +623,7 @@ fn route_one_poll_fd(
         multitask::KernelHandle::Pipe(_)
         | multitask::KernelHandle::EventFd(_)
         | multitask::KernelHandle::TimerFd(_)
+        | multitask::KernelHandle::SyncFile(_)
         | multitask::KernelHandle::UnixSocket(_) => {
             // Kernel-local object: readiness is read directly, with no
             // provider round trip, and its generation arms the waiter.
@@ -617,16 +663,14 @@ fn route_one_poll_fd(
             }))
         }
         multitask::KernelHandle::Console(console)
-            if console.stream() == multitask::ConsoleStreamKind::Input
+            if matches!(console.stream(), multitask::ConsoleStreamKind::Input
+                | multitask::ConsoleStreamKind::Output | multitask::ConsoleStreamKind::Error)
                 && !current_console_session_is_system() =>
         {
-            let session = multitask::current_console_session()
-                .ok_or(LINUX_EBADF)?
-                .raw();
-            let (ready, live, generation) = match console_readiness_via_sessiond_with_timeout(
-                session,
-                waitset_provider_query_timeout_ms(deadline_at),
-            ) {
+            let session = multitask::current_console_session().ok_or(LINUX_EBADF)?.raw();
+            let sample = waitset_provider_epoch(WAITSET_PROVIDER_SESSIOND)
+                .and_then(|epoch| state.console.sample(session, epoch, deadline_at));
+            let (ready, live, generation) = match sample {
                 Ok(result) => result,
                 Err(errno) if provider_revoke_events(errno).is_some() => {
                     return Ok(PollRoute::Done(provider_revoke_events(errno).unwrap()));
@@ -634,39 +678,7 @@ fn route_one_poll_fd(
                 Err(errno) => return Err(errno),
             };
             note_poll_observation(state, WAITSET_PROVIDER_SESSIOND, session, generation);
-            Ok(PollRoute::Done(console_ready_events(
-                console.stream(),
-                live,
-                ready,
-                events,
-            )))
-        }
-        multitask::KernelHandle::Console(console)
-            if matches!(
-                console.stream(),
-                multitask::ConsoleStreamKind::Output | multitask::ConsoleStreamKind::Error
-            ) && !current_console_session_is_system() =>
-        {
-            let session = multitask::current_console_session()
-                .ok_or(LINUX_EBADF)?
-                .raw();
-            let (_, live, generation) = match console_readiness_via_sessiond_with_timeout(
-                session,
-                waitset_provider_query_timeout_ms(deadline_at),
-            ) {
-                Ok(result) => result,
-                Err(errno) if provider_revoke_events(errno).is_some() => {
-                    return Ok(PollRoute::Done(provider_revoke_events(errno).unwrap()));
-                }
-                Err(errno) => return Err(errno),
-            };
-            note_poll_observation(state, WAITSET_PROVIDER_SESSIOND, session, generation);
-            Ok(PollRoute::Done(console_ready_events(
-                console.stream(),
-                live,
-                false,
-                events,
-            )))
+            Ok(PollRoute::Done(console_ready_events(console.stream(), live, ready, events)))
         }
         multitask::KernelHandle::Console(console)
             if matches!(
@@ -1195,6 +1207,7 @@ fn collect_select_readiness(
         ready: 0,
         provider_timed_out: false,
         observations: Vec::with_capacity(requests.len().min(WAITSET_MAX_INTERESTS)),
+        console: ConsoleReadinessScan::default(),
     };
     let mut entries = Vec::with_capacity(requests.len());
     let mut netd_slots = Vec::new();
@@ -1730,6 +1743,7 @@ fn epoll_interest_target(fd: u64) -> Result<EpollInterestTarget, i64> {
         multitask::KernelHandle::Pipe(_)
         | multitask::KernelHandle::EventFd(_)
         | multitask::KernelHandle::TimerFd(_)
+        | multitask::KernelHandle::SyncFile(_)
         | multitask::KernelHandle::UnixSocket(_) => (
             WAITSET_PROVIDER_KERNEL,
             super::local_fd::waitset_object(&handle).ok_or(LINUX_EBADF)?,
@@ -1825,6 +1839,14 @@ fn epoll_provider_events(events: u32) -> u32 {
     provider
 }
 
+/// The stream ring carries a level and a wait-arm generation, not netd's
+/// report generation for edge-triggered interests. Keep provider arbitration
+/// for those interests, for one-shot claims and for urgent data.
+fn epoll_can_read_stream_level(events: u32) -> bool {
+    events & (linux_abi::EPOLLET | linux_abi::EPOLLONESHOT | linux_abi::EPOLLPRI
+        | linux_abi::EPOLLRDHUP) == 0
+}
+
 /// The bits `epoll_wait` reports for provider readiness `provider_revents`
 /// against the registered mask `requested`. `EPOLLERR` and `EPOLLHUP` are
 /// always reported; the normal-data aliases appear only if they were asked for.
@@ -1866,6 +1888,7 @@ fn collect_epoll_readiness(
     );
     let revoke_events = linux_abi::EPOLLERR | linux_abi::EPOLLHUP;
     let mut scans = Vec::with_capacity(entries.len());
+    let mut console = ConsoleReadinessScan::default();
     let mut netd_slots = Vec::new();
     let mut netd_queries = Vec::new();
     let mut vfs_keyed_slots = Vec::new();
@@ -1895,6 +1918,24 @@ fn collect_epoll_readiness(
         }
         let provider_events = epoll_provider_events(record.events);
         if record.key.provider == WAITSET_PROVIDER_NETD {
+            let token = record.key.object_id;
+            if epoll_can_read_stream_level(record.events)
+                && super::super::stream_tx::enabled()
+                && let Some((revents, generation)) = super::super::stream_tx::epoll_ready_attached(
+                    token, provider_events, record.provider_epoch,
+                )
+            {
+                merge_provider_observation(
+                    &mut observations,
+                    super::super::broker_ops::waitset_broker_ops::ProviderObservation {
+                        provider: WAITSET_PROVIDER_NETD,
+                        object_id: token,
+                        generation,
+                    },
+                );
+                scans.push(InterestScan::Ready { revents, generation });
+                continue;
+            }
             netd_slots.push(index);
             netd_queries.push((record.key.object_id, provider_events));
             scans.push(InterestScan::Netd);
@@ -1941,10 +1982,8 @@ fn collect_epoll_readiness(
                     let session = multitask::current_console_session()
                         .ok_or(LINUX_EBADF)?
                         .raw();
-                    let (is_ready, live, generation) = console_readiness_via_sessiond_with_timeout(
-                        session,
-                        waitset_provider_query_timeout_ms(deadline_at),
-                    )?;
+                    let (is_ready, live, generation) =
+                        console.sample(session, record.provider_epoch, deadline_at)?;
                     merge_provider_observation(
                         &mut observations,
                         super::super::broker_ops::waitset_broker_ops::ProviderObservation {
@@ -1983,9 +2022,9 @@ fn collect_epoll_readiness(
         scans.push(match queried {
             Ok((revents, generation)) => InterestScan::Ready { revents, generation },
             Err(LINUX_ETIMEDOUT) => InterestScan::TimedOut,
-            // Inputd's locked snapshot can observe retirement after the
-            // initial epoch check above. The old interest is still terminal.
-            Err(LINUX_ENODEV) if record.key.provider == WAITSET_PROVIDER_INPUTD => InterestScan::Ready {
+            // A provider snapshot can observe retirement after the initial
+            // epoch check. The old interest is still terminal.
+            Err(LINUX_ENODEV) if matches!(record.key.provider, WAITSET_PROVIDER_INPUTD | WAITSET_PROVIDER_SESSIOND) => InterestScan::Ready {
                 revents: revoke_events,
                 generation: u64::MAX,
             },
@@ -2006,7 +2045,8 @@ fn collect_epoll_readiness(
         });
     }
 
-    // Every netd-backed interest is answered by one exchange, not one each.
+    // Only interests not satisfied by an exact attached stream level need
+    // netd. Batch those into a single exchange.
     if !netd_queries.is_empty() {
         match poll_netd_socket_batch(&netd_queries, waitset_provider_query_timeout_ms(deadline_at)) {
             Ok(outcomes) => {
@@ -2220,6 +2260,27 @@ mod audit_tests {
             deadline_from_nanos_at(1_000_000_000_000 * 1_000_000, now),
             Deadline::at_monotonic_nanos(1_000_000_000_000_000_100)
         );
+    }
+
+    #[test]
+    fn stream_levels_do_not_substitute_for_urgent_edge_or_oneshot_reports() {
+        assert!(super::epoll_can_read_stream_level(linux_abi::EPOLLIN | linux_abi::EPOLLOUT));
+        for option in [linux_abi::EPOLLPRI, linux_abi::EPOLLRDHUP, linux_abi::EPOLLET, linux_abi::EPOLLONESHOT] {
+            assert!(!super::epoll_can_read_stream_level(linux_abi::EPOLLIN | option));
+        }
+    }
+
+    #[test]
+    fn console_readiness_shares_only_one_scan_and_exact_incarnation() {
+        let mut scan = super::ConsoleReadinessScan::default();
+        let mut calls = 0;
+        let mut query = || { calls += 1; Ok((true, true, 7)) };
+        for (session, epoch) in [(2, 8), (2, 8), (2, 8), (2, 9), (3, 9)] {
+            assert_eq!(scan.sample_with(session, epoch, &mut query), Ok((true, true, 7)));
+        }
+        let mut rechecked = super::ConsoleReadinessScan::default();
+        assert_eq!(rechecked.sample_with(3, 9, query), Ok((true, true, 7)));
+        assert_eq!(calls, 4);
     }
 
     #[test]

@@ -1070,6 +1070,41 @@ fn endpoint_cancel_dequeued_call_invalidates_late_reply() {
     });
 }
 
+#[cfg(rustos_ipc_phase_profile)]
+#[test]
+fn queued_reply_timing_tracks_the_exact_message_until_cancel() {
+    use super::queued_timing::{for_reply, note_netd_request_op, note_wake_returned};
+    with_isolated_ipc_test(|| {
+        let endpoint = super::create_endpoint().unwrap();
+        let (reply, _) = super::enqueue_endpoint_call(endpoint, 22, b"first").unwrap();
+        let (other, _) = super::enqueue_endpoint_call(endpoint, 23, b"other").unwrap();
+        let queued = for_reply(reply).unwrap();
+        assert_ne!(queued.enqueued_tsc, 0);
+        assert_eq!(queued.received_tsc, 0);
+        assert_eq!(queued.reply_published_tsc, 0);
+        assert_eq!(recv_endpoint(endpoint).unwrap().unwrap().0, reply);
+        note_netd_request_op(reply, 41);
+        let taken = for_reply(reply).unwrap();
+        assert_eq!(taken.netd_request_op, Some(41));
+        assert_eq!(for_reply(other).unwrap().netd_request_op, None);
+        assert_eq!(taken.enqueued_tsc, queued.enqueued_tsc);
+        assert_ne!(taken.received_tsc, 0);
+        assert_eq!(taken.reply_published_tsc, 0);
+        assert_eq!(for_reply(other).unwrap().received_tsc, 0);
+        super::complete_endpoint_reply(reply, b"response").unwrap();
+        assert_ne!(for_reply(reply).unwrap().reply_published_tsc, 0);
+        note_wake_returned(reply);
+        assert_ne!(for_reply(reply).unwrap().wake_returned_tsc, 0);
+        super::cancel_endpoint_call(reply, 22).unwrap();
+        note_wake_returned(reply);
+        note_netd_request_op(reply, 7);
+        assert!(for_reply(reply).is_none());
+        assert_eq!(for_reply(other).unwrap().netd_request_op, None);
+        assert_eq!(for_reply(other).unwrap().reply_published_tsc, 0);
+        assert_eq!(for_reply(other).unwrap().wake_returned_tsc, 0);
+    });
+}
+
 #[test]
 fn endpoint_cancel_rejects_wrong_caller_without_consuming_reply() {
     with_isolated_ipc_test(|| {

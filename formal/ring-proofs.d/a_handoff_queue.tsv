@@ -1,0 +1,11 @@
+# Stream A: exact scheduler handoff FIFO and the slab queue it is built on, replayed on host memory.
+source	a_handoff_slot_dir	lane_a_handoff	0	kani	kernel/ps/src/multitask/slot_dir.rs	grow-only chunk directory under the handoff slab pool
+source	a_handoff_irq_pool	lane_a_handoff	0	kani	kernel/ps/src/multitask/irq_pool.rs	slab queue and pool under the handoff queue (default geometry)
+source	a_handoff_queue	lane_a_handoff	0	kani	kernel/ps/src/multitask/scheduler/handoff_queue.rs	exact first-turn and IPC handoff FIFO
+rule	a_handoff_irq_pool	pub(in crate::multitask)	pub(crate)
+rule	a_handoff_irq_pool	use super::slot_dir::AtomicDir;	use super::a_handoff_slot_dir::AtomicDir;
+rule	a_handoff_queue	use crate::multitask::irq_pool::{SlabPool, SlabQueue};	use super::a_handoff_irq_pool::{SlabPool, SlabQueue};
+rule	a_handoff_queue	pub(super)	pub(crate)
+proof	a-handoff-slab-queue-model	exhaustive	a_handoff_irq_pool	slab_queue_matches_a_reference_fifo_across_nodes	every bounded op sequence over a multi-node SlabQueue (push, pop, pop_first_matching, retain) equals a Vec reference, with head/tail/len and the pool freelist intact
+proof	a-handoff-queue-model	exhaustive	a_handoff_queue	handoff_queue_matches_a_reference_fifo_across_nodes	every bounded op sequence over the real handoff queue (enqueue dedupe by slot, capacity, remove, remove_exact, pop, front) equals a Vec reference
+proof	a-handoff-slot-dir-geometry	exhaustive	a_handoff_slot_dir	slot_dir_publishes_each_chunk_once_and_reads_back	ensure publishes one chunk per index range and get returns exactly the published elements

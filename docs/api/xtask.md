@@ -20,7 +20,7 @@ is defined in `tools/xtask/src/cli.rs`.
 | `cargo xtask stage` | Stage already-built artifacts into the boot image. |
 
 When no staged input changed, `stage` returns on a metadata fingerprint (~0.2 s). Otherwise it restages the
-image tree and rewrites `build/rustos-boot.img` in one pass: `fatfs` only formats the volume, and
+image tree and rewrites `build/rustos-system.img` (system tree without `EFI/`) and `build/rustos-esp.img` in one pass: `fatfs` only formats the volume, and
 `stage/fat_image.rs` lays out directories, both FATs and `FSInfo` from memory and copies each file's bytes
 straight into its contiguous clusters (`copy_file_range`). The result is then mounted with `fatfs` and every
 file's extents are compared with its source. A restage prints per-phase `stage: timing ...` lines; the boot
@@ -78,7 +78,7 @@ read/write KVM/vhost-vsock, and the virtual display's exact AMDGPU render-node
 admission. `--dry-run` does not launch guests or require runtime devices.
 The runner writes runtime inputs and captures to `build/kvm/`:
 
-- a private writable RustOS disk copied from `build/rustos-boot.img`;
+- the ESP disk (`build/rustos-esp.img`) and the system disk (`build/rustos-system.img`), both attached read-only to the RustOS guest, plus a per-run or `--os-disk` OS disk (system partition rewritten from the system disk, `C:` preserved) for the storage DVM;
 - RustOS debugcon and serial captures;
 - Linux DVM serial and per-guest QEMU stderr captures.
 
@@ -155,7 +155,7 @@ surface는 `tools/xtask/src/cli.rs`에 있습니다.
 | `cargo xtask stage` | 기존 artifact를 boot image에 stage합니다. |
 
 입력이 바뀌지 않았으면 `stage`는 메타데이터 fingerprint만 확인하고 끝납니다(~0.2초). 바뀌었으면 image tree를
-다시 만들고 `build/rustos-boot.img`를 한 번에 씁니다. `fatfs`는 볼륨 포맷만 하고, `stage/fat_image.rs`가
+다시 만들고 `build/rustos-system.img`(`EFI/` 없는 system tree)와 `build/rustos-esp.img`를 한 번에 씁니다. `fatfs`는 볼륨 포맷만 하고, `stage/fat_image.rs`가
 디렉터리·두 FAT·`FSInfo`를 메모리에서 배치한 뒤 각 파일 바이트를 연속 클러스터에 `copy_file_range`로 직접
 복사합니다. 결과는 `fatfs`로 다시 마운트해 모든 파일의 extent를 원본과 비교합니다. 재stage는 phase별
 `stage: timing ...`을 출력하며, 1 GiB image의 boot disk 단계는 약 2초입니다.
@@ -203,8 +203,8 @@ cargo xtask kvm-smoke --expect 'runtimed: bootstrap ui done'
 실행 장치 조건은 [시작 안내](../getting-started.md#kvm-병렬-부팅-smoke)를 따릅니다:
 QEMU, read/write KVM/vhost-vsock, 가상 display용 정확한 AMDGPU render-node
 admission이 필요합니다. `--dry-run`은 guest를 실행하지 않고 실행 장치도 요구하지 않습니다. 생성 입력과 log는
-`build/kvm/`에 기록됩니다. RustOS disk는 `build/rustos-boot.img`를 복사한
-private writable image이며, 저장소에 고정된 OVMF를 QEMU에 명시 경로로
+`build/kvm/`에 기록됩니다. RustOS guest는 `build/rustos-esp.img`와 `build/rustos-system.img`를 읽기 전용으로 붙이고,
+storage DVM은 OS disk(`--os-disk` 또는 run별 private image)를 사용하며, 저장소에 고정된 OVMF를 QEMU에 명시 경로로
 연결합니다. bootstrap disk는 staged raw FAT image를 emulated IDE controller에
 연결합니다.
 

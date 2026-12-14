@@ -11,6 +11,7 @@ pub mod poll_epoll;
 pub mod proc_identity;
 mod proc_snapshot;
 pub mod process_time;
+pub(crate) mod sync_file;
 pub mod vfs_meta;
 pub mod vfs_socket;
 

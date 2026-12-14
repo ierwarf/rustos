@@ -24,7 +24,7 @@
 use alloc::vec::Vec;
 use kernel_ps::api::{
     EventFdError, EventFdHandle, LocalRelease, PipeCapacityError, PipeError, PipeHandle,
-    PipeReadError, PipeRole, TimerFdError, TimerFdHandle, TimerFdSpec, UnixSocketHandle,
+    PipeReadError, PipeRole, SyncFileHandle, TimerFdError, TimerFdHandle, TimerFdSpec, UnixSocketHandle,
 };
 
 use super::super::broker_ops::waitset_broker_ops::{
@@ -53,6 +53,7 @@ const TFD_SETTIME_ACCEPTED_FLAGS: u64 =
 pub(in crate::user::syscall::linux) enum LocalFd {
     Pipe(PipeHandle),
     EventFd(EventFdHandle),
+    SyncFile(SyncFileHandle),
     TimerFd(TimerFdHandle),
     UnixSocket(UnixSocketHandle),
 }
@@ -62,6 +63,7 @@ impl Drop for LocalFd {
         match self {
             Self::Pipe(pipe) => release_pipe(pipe, true),
             Self::EventFd(eventfd) => release_eventfd(eventfd, true),
+            Self::SyncFile(fence) => release_sync_file(fence, true),
             Self::TimerFd(timerfd) => release_timerfd(timerfd, true),
             Self::UnixSocket(sock) => {
                 release_service_handle_refs_bounded(&[ServiceHandleRef::UnixSocket(sock.clone())]);
@@ -75,6 +77,7 @@ impl LocalFd {
         match self {
             Self::Pipe(pipe) => pipe.token_id(),
             Self::EventFd(eventfd) => eventfd.token_id(),
+            Self::SyncFile(fence) => fence.token_id(),
             Self::TimerFd(timerfd) => timerfd.token_id(),
             Self::UnixSocket(sock) => sock.token_id(),
         }
@@ -84,6 +87,7 @@ impl LocalFd {
         match self {
             Self::Pipe(pipe) => pipe.status_flags(),
             Self::EventFd(eventfd) => eventfd.status_flags(),
+            Self::SyncFile(fence) => fence.status_flags(),
             Self::TimerFd(timerfd) => timerfd.status_flags(),
             Self::UnixSocket(sock) => sock.status_flags(),
         }
@@ -93,6 +97,7 @@ impl LocalFd {
         match self {
             Self::Pipe(pipe) => pipe.set_nonblocking(value),
             Self::EventFd(eventfd) => eventfd.set_nonblocking(value),
+            Self::SyncFile(fence) => fence.set_nonblocking(value),
             Self::TimerFd(timerfd) => timerfd.set_nonblocking(value),
             Self::UnixSocket(sock) => sock.set_nonblocking(value),
         }
@@ -111,6 +116,11 @@ pub(in crate::user::syscall::linux) fn current_local_fd(fd: u64) -> Option<Local
                 if eventfd.try_acquire_descriptor_reference() =>
             {
                 Some(LocalFd::EventFd(eventfd.clone()))
+            }
+            Some(multitask::KernelHandle::SyncFile(fence))
+                if fence.try_acquire_descriptor_reference() =>
+            {
+                Some(LocalFd::SyncFile(fence.clone()))
             }
             Some(multitask::KernelHandle::TimerFd(timerfd))
                 if timerfd.try_acquire_descriptor_reference() =>
@@ -152,6 +162,10 @@ pub(super) fn release_eventfd(eventfd: &EventFdHandle, bounded: bool) {
         eventfd.token_id(),
         bounded,
     );
+}
+
+pub(super) fn release_sync_file(fence: &SyncFileHandle, bounded: bool) {
+    settle_release(fence.release_descriptor_reference(), fence.epoll_registered(), fence.token_id(), bounded);
 }
 
 pub(super) fn release_timerfd(timerfd: &TimerFdHandle, bounded: bool) {
@@ -620,6 +634,7 @@ pub(in crate::user::syscall::linux) fn read(fd: u64, user_ptr: u64, user_len: u6
     Some(match &local {
         LocalFd::Pipe(pipe) => pipe_read(pipe, user_ptr, user_len),
         LocalFd::EventFd(eventfd) => eventfd_read(eventfd, user_ptr, user_len),
+        LocalFd::SyncFile(_) => linux_errno(LINUX_EINVAL),
         LocalFd::TimerFd(timerfd) => timerfd_read(timerfd, user_ptr, user_len),
         LocalFd::UnixSocket(sock) => super::local_unix::read_unix_socket(sock, user_ptr, user_len),
     })
@@ -631,7 +646,7 @@ pub(in crate::user::syscall::linux) fn write(fd: u64, user_ptr: u64, user_len: u
     Some(match &local {
         LocalFd::Pipe(pipe) => pipe_write(pipe, user_ptr, user_len),
         LocalFd::EventFd(eventfd) => eventfd_write(eventfd, user_ptr, user_len),
-        LocalFd::TimerFd(_) => linux_errno(LINUX_EINVAL),
+        LocalFd::TimerFd(_) | LocalFd::SyncFile(_) => linux_errno(LINUX_EINVAL),
         LocalFd::UnixSocket(sock) => super::local_unix::write_unix_socket(sock, user_ptr, user_len),
     })
 }
@@ -778,7 +793,7 @@ pub(in crate::user::syscall::linux) fn write_pinned_local(
             }
         }
         LocalFd::UnixSocket(sock) => super::local_unix::unix_socket_write_bytes_handle(sock, data),
-        LocalFd::EventFd(_) | LocalFd::TimerFd(_) => Err(LINUX_EINVAL),
+        LocalFd::EventFd(_) | LocalFd::TimerFd(_) | LocalFd::SyncFile(_) => Err(LINUX_EINVAL),
     }
 }
 
@@ -963,7 +978,7 @@ pub(in crate::user::syscall::linux) fn fcntl(local: &LocalFd, cmd: u64, arg: u64
         }
         linux_abi::F_GETPIPE_SZ => match local {
             LocalFd::Pipe(pipe) => Ok(pipe.shared().capacity() as u64),
-            LocalFd::EventFd(_) | LocalFd::TimerFd(_) | LocalFd::UnixSocket(_) => Err(LINUX_EBADF),
+            LocalFd::EventFd(_) | LocalFd::TimerFd(_) | LocalFd::SyncFile(_) | LocalFd::UnixSocket(_) => Err(LINUX_EBADF),
         },
         linux_abi::F_SETPIPE_SZ => match local {
             LocalFd::Pipe(pipe) => {
@@ -980,7 +995,7 @@ pub(in crate::user::syscall::linux) fn fcntl(local: &LocalFd, cmd: u64, arg: u64
                 publish(wake);
                 Ok(bytes as u64)
             }
-            LocalFd::EventFd(_) | LocalFd::TimerFd(_) | LocalFd::UnixSocket(_) => Err(LINUX_EBADF),
+            LocalFd::EventFd(_) | LocalFd::TimerFd(_) | LocalFd::SyncFile(_) | LocalFd::UnixSocket(_) => Err(LINUX_EBADF),
         },
         _ => Err(LINUX_EINVAL),
     })()))
@@ -997,14 +1012,17 @@ pub(in crate::user::syscall::linux) fn ioctl(local: &LocalFd, request: u64, arg:
                 arg,
                 &u32::try_from(sock.bytes_available()).unwrap_or(u32::MAX),
             ),
-            LocalFd::EventFd(_) | LocalFd::TimerFd(_) => Err(LINUX_ENOTTY),
+            LocalFd::EventFd(_) | LocalFd::TimerFd(_) | LocalFd::SyncFile(_) => Err(LINUX_ENOTTY),
         },
         linux_abi::FIONBIO => {
             let value = read_user_struct::<i32>(arg)?;
             local.set_nonblocking(value != 0);
             Ok(())
         }
-        _ => Err(LINUX_ENOTTY),
+        _ => match local {
+            LocalFd::SyncFile(fence) => super::sync_file::ioctl(fence, request, arg),
+            _ => Err(LINUX_ENOTTY),
+        },
     })())
 }
 
@@ -1054,6 +1072,7 @@ pub(in crate::user::syscall::linux) fn waitset_object(
     match handle {
         multitask::KernelHandle::Pipe(pipe) => Some(pipe.token_id()),
         multitask::KernelHandle::EventFd(eventfd) => Some(eventfd.token_id()),
+        multitask::KernelHandle::SyncFile(fence) => Some(fence.token_id()),
         multitask::KernelHandle::TimerFd(timerfd) => Some(timerfd.token_id()),
         multitask::KernelHandle::UnixSocket(sock) => Some(sock.token_id()),
         _ => None,
@@ -1066,6 +1085,7 @@ pub(in crate::user::syscall::linux) fn note_epoll_registered(handle: &multitask:
     match handle {
         multitask::KernelHandle::Pipe(pipe) => pipe.mark_epoll_registered(),
         multitask::KernelHandle::EventFd(eventfd) => eventfd.mark_epoll_registered(),
+        multitask::KernelHandle::SyncFile(fence) => fence.mark_epoll_registered(),
         multitask::KernelHandle::TimerFd(timerfd) => timerfd.mark_epoll_registered(),
         multitask::KernelHandle::UnixSocket(sock) => sock.mark_epoll_registered(),
         _ => {}

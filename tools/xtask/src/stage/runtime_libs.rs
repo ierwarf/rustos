@@ -932,8 +932,8 @@ mod chrome_validation {
             assert_eq!(entry.bytes, bytes.len() as u64);
         }
         let files = super::super::collect_image_files(&image).unwrap();
-        config.boot_disk_image = tmp.path().join("verified-runtime-fat.img");
-        super::super::write_boot_disk_image(&config).unwrap();
+        config.system_disk_image = tmp.path().join("verified-runtime-system.img");
+        super::super::write_system_disk_image(&config).unwrap();
         eprintln!("verified {} bundle ELF roots and {} serialized FAT files", apps.len(), files.len());
         let glib = image.join("usr/lib/x86_64-linux-gnu/libglib-2.0.so.0");
         let original = fs::read(&glib).unwrap();

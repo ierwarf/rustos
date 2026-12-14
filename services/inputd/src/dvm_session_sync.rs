@@ -208,7 +208,7 @@ mod tests {
                 &mut pending_events,
                 AbsoluteDeadline::after(monotonic_nanos(), TIMEOUT_NS),
                 |epoch, action, _| {
-                    assert!(queue.queue.try_lock().is_ok());
+                    assert!(queue.queue_is_unlocked());
                     calls.push((epoch, action));
                     assert_eq!(
                         lock_input_queue(&queue).len(),
@@ -254,7 +254,7 @@ mod tests {
                     &mut pending_events,
                     deadline,
                     |epoch, action, received| {
-                        assert!(queue.queue.try_lock().is_ok());
+                        assert!(queue.queue_is_unlocked());
                         assert_eq!(received, deadline);
                         calls.push((epoch, action));
                         if (epoch, action) == (8, NETD_DVM_SESSION_GRANT) {
@@ -299,7 +299,7 @@ mod tests {
                 &mut pending_events,
                 deadline,
                 |epoch, action, _| {
-                    assert!(queue.queue.try_lock().is_ok());
+                    assert!(queue.queue_is_unlocked());
                     if action == NETD_DVM_SESSION_REVOKE {
                         assert_eq!(epoch, 8);
                         return Err(libc::ENOSYS);
@@ -400,7 +400,7 @@ mod tests {
             &mut pending_events,
             deadline,
             |epoch, action, received_deadline| {
-                observed_unlocked = queue.queue.try_lock().is_ok();
+                observed_unlocked = queue.queue_is_unlocked();
                 assert_eq!((epoch, action), (7, NETD_DVM_SESSION_GRANT));
                 assert_eq!(received_deadline, deadline);
                 Ok(())

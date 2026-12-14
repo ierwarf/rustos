@@ -1,0 +1,9 @@
+source	phys_cache_custody	root	0	loom,shuttle	kernel/mm/src/memory/phys/cache_custody.rs	frame release arbitration and hand-back
+rule	phys_cache_custody	pub(super)	pub(crate)
+mirror	phys_cache_custody	kernel/mm/src/memory/phys.rs	cache_custody::return_claim(
+mirror	phys_cache_custody	kernel/mm/src/memory/phys.rs	.fetch_or(bit, Ordering::AcqRel)
+mirror	phys_cache_custody	kernel/mm/src/memory/phys.rs	.fetch_and(!(1_u64 << (frame % BITS_PER_WORD)), Ordering::Release)
+mirror	phys_cache_custody	kernel/mm/src/memory/phys/frame_cache.rs	super::cache_custody::claim_release(
+mirror	phys_cache_custody	kernel/mm/src/memory/phys/frame_cache.rs	while let Some(frame) = cache.pop() {\n            state.return_to_central_locked(frame);
+proof	phys-cache-duplicate-during-return	loom+shuttle	phys_cache_custody	duplicate_release_cannot_take_a_frame_during_cache_handback	duplicate release cannot claim as allocated during cache-to-central transfer or count the frame twice
+proof	phys-cache-duplicate-across-caches	loom+shuttle	phys_cache_custody	two_cache_releases_cannot_publish_the_same_frame	concurrent release to different CPU caches names exactly one free frame

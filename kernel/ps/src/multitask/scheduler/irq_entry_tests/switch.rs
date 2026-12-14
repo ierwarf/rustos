@@ -236,6 +236,10 @@ fn actual_blocking_ipc_return_parks_its_loans_and_any_owner_transition_evicts_th
         assert!(resident::is_resident(slot, owner.generation),
             "a task blocked on its reply must stay resident for the lane");
         assert_eq!(resident::permit_units(slot), 1);
+        // The dispatcher's ACK reads this word as its parking ticket before it clears the
+        // transition; once the owner moves on there is no ticket, so a late ACK never
+        // parks under a newer generation.
+        assert_eq!(resident::parking_generation(slot), Some(owner.generation));
         assert_eq!(current_identity::execution::count(slot), 0,
             "quiescence observers must not count the parked permit (was {refs} while running)");
         // Any transition out of that generation revokes the cell and releases it.
@@ -244,6 +248,7 @@ fn actual_blocking_ipc_return_parks_its_loans_and_any_owner_transition_evicts_th
         assert!(unsafe { wake_publication::guarded(slot, ID, &|_| 1) });
         drop(masked);
         assert_ne!(runqueue::owner(slot).generation, owner.generation);
+        assert_eq!(resident::parking_generation(slot), None);
         assert!(!resident::is_resident(slot, owner.generation));
         assert_eq!(resident::permit_units(slot), 0);
         assert_eq!(current_identity::execution::count(slot), 0);

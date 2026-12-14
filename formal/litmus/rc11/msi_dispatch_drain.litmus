@@ -1,0 +1,15 @@
+C MsiDispatchDrain
+"An exact handler revoke cannot miss a dispatch using the old handler"
+{ handler=1; inflight=0; expected=1; }
+
+P0(atomic_int *handler, atomic_int *inflight) {
+    atomic_fetch_add_explicit(inflight, 1, memory_order_seq_cst);
+    int h = atomic_load_explicit(handler, memory_order_seq_cst);
+}
+
+P1(atomic_int *handler, atomic_int *inflight, int *expected) {
+    int revoked = atomic_compare_exchange_strong_explicit(handler, expected, 0, memory_order_seq_cst, memory_order_seq_cst);
+    int n = atomic_load_explicit(inflight, memory_order_seq_cst);
+}
+
+exists (0:h=1 /\ 1:revoked=1 /\ 1:n=0)

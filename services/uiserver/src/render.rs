@@ -8,6 +8,7 @@
 //! * [`chrome`] — topbar, dock, home grid, window chrome, shadows.
 //! * [`icons`] — app icon themes and shape glyphs.
 
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,8 @@ use crate::canvas::{
     render_cursor_bgra_strided,
 };
 use crate::gpu_scene::{
-    AtlasLayoutPacker, GpuAtlasPacker, GpuLayerKind, GpuLayerTransform, GpuSceneError,
-    GpuSceneLayer, GpuTextureCapability, GpuTextureRegion,
+    AtlasLayoutPacker, GpuAtlasPacker, GpuExternalVirglRegion, GpuLayerKind, GpuLayerTransform,
+    GpuSceneError, GpuSceneLayer, GpuTextureCapability, GpuTextureRegion,
 };
 use crate::layout::{
     WINDOW_SHADOW_STEPS, clamp_window_rect,
@@ -29,7 +30,7 @@ use crate::layout::{
     wayland_outer_rect as layout_wayland_outer_rect,
 };
 use crate::sys::{ConsoleSessionHandle, diag_line, ui_profile_enabled};
-use crate::wayland::WaylandWindowSnapshot;
+use crate::wayland::{VirglSurfaceSnapshot, WaylandWindowSnapshot};
 
 mod background;
 mod chrome;
@@ -284,6 +285,7 @@ pub(crate) struct GpuAtlasScene {
     pub(crate) cursor_source_rect: Rect,
     pub(crate) wayland_bindings: Vec<WaylandAtlasBinding>,
     pub(crate) console_bindings: Vec<ConsoleAtlasBinding>,
+    pub(crate) virgl_holds: Vec<VirglSurfaceSnapshot>,
     /// Cropped scenes only: retained fragment placement per visible Wayland
     /// window, so a client commit patches its fragments instead of
     /// rebuilding the whole atlas.
@@ -335,8 +337,28 @@ pub(crate) struct WaylandAtlasBinding {
     pub(crate) surface_id: u32,
     pub(crate) content_version: u64,
     pub(crate) source_rect: Rect,
+    pub(crate) outer_size: (usize, usize),
+    pub(crate) client_size: (usize, usize),
     pub(crate) layer_index: usize,
     pub(crate) focused: bool,
+    pub(crate) external_virgl: bool,
+    pub(crate) server_decoration: bool,
+}
+
+fn virgl_external_region(snapshot: &VirglSurfaceSnapshot) -> GpuExternalVirglRegion {
+    let token = u64::try_from(snapshot.spec.fd.as_raw_fd())
+        .ok()
+        .and_then(|raw| raw.checked_add(1))
+        .unwrap_or(1);
+    GpuExternalVirglRegion {
+        token,
+        generation: 1,
+        width: snapshot.spec.width,
+        height: snapshot.spec.height,
+        stride_bytes: snapshot.spec.stride_bytes,
+        pixel_format: snapshot.spec.pixel_format,
+        source_rect: snapshot.source_rect,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -371,7 +393,8 @@ pub(crate) fn build_gpu_atlas_scene(
     if !state.desktop_cache.fully_valid() {
         return Err(GpuSceneError::SceneNotReady);
     }
-    if reuse_cropped_layout {
+    let has_external = has_visible_virgl_window(state);
+    if reuse_cropped_layout && !has_external {
         return fragments::build_cropped_gpu_atlas_scene(
             state,
             atlas_pixels,
@@ -391,7 +414,7 @@ pub(crate) fn build_gpu_atlas_scene(
         atlas,
         retained_regions,
     ) {
-        Err(error) if degrades_to_cropped_scene(error) => {
+        Err(error) if !has_external && degrades_to_cropped_scene(error) => {
             // `build_full_gpu_atlas_scene` runs pure-geometry reservation
             // before writing any pixels, so `atlas_pixels` is untouched on
             // capacity failure and needs no second full-atlas zero fill.
@@ -409,6 +432,13 @@ pub(crate) fn build_gpu_atlas_scene(
     }
 }
 
+pub(crate) fn has_visible_virgl_window(state: &AppState) -> bool {
+    state
+        .wayland_windows
+        .iter()
+        .any(|window| !window.minimized && window.virgl_dmabuf.is_some())
+}
+
 /// Bounded capacity recovery when both full-layer and cropped-fragment scenes
 /// overflow the DVM atlas or command wire limit. Composites desktop, windows,
 /// and dock into one screen-sized atlas layer plus the cursor layer.
@@ -421,6 +451,11 @@ pub(crate) fn build_composited_gpu_atlas_scene(
     atlas: GpuTextureCapability,
 ) -> Result<GpuAtlasScene, GpuSceneError> {
     validate_gpu_atlas_geometry(atlas, atlas_width, atlas_height, atlas_stride_pixels)?;
+    // PRIME surfaces have no CPU pixels. Keep the previous frame under
+    // capacity pressure rather than pretending a desktop with holes is valid.
+    if has_visible_virgl_window(state) {
+        return Err(GpuSceneError::AtlasFull);
+    }
     refresh_desktop_surface(state);
     if !state.desktop_cache.fully_valid() {
         return Err(GpuSceneError::SceneNotReady);
@@ -472,8 +507,12 @@ pub(crate) fn build_composited_gpu_atlas_scene(
                 surface_id: window.surface_id,
                 content_version: window.content_version,
                 source_rect: Rect::empty(),
+                outer_size: (window.frame.width, window.frame.height),
+                client_size: (window.width, window.height),
                 layer_index: 0,
                 focused: Some(window.surface_id) == state.focused_wayland_surface_id,
+                external_virgl: false,
+                server_decoration: window.server_decoration,
             });
         }
     }
@@ -507,6 +546,7 @@ pub(crate) fn build_composited_gpu_atlas_scene(
         cursor_source_rect,
         wayland_bindings,
         console_bindings,
+        virgl_holds: Vec::new(),
         cropped_wayland_bindings: Vec::new(),
         cropped_console_bindings: Vec::new(),
         cropped_reusable: false,
@@ -572,7 +612,7 @@ fn build_full_gpu_atlas_scene(
         &state.window_draw_order(),
     );
     let dock_count = usize::from(!dock_dest.is_empty());
-    if plan.len() + 1 + dock_count + 2
+    if plan.len().saturating_mul(5) + 1 + dock_count + 2
         > driver_domain_protocol::DVM_GPU_RENDER_MAX_COMMANDS as usize
     {
         return Err(GpuSceneError::CommandLimit);
@@ -592,6 +632,10 @@ fn build_full_gpu_atlas_scene(
     let cursor_source_rect = layout.reserve(CURSOR_TEXTURE_SIZE, CURSOR_TEXTURE_SIZE)?;
 
     let mut planned_window_rects: Vec<Option<(Rect, Rect)>> = vec![None; plan.len()];
+    let mut planned_virgl_windows: Vec<Option<(Rect, Option<Rect>, VirglSurfaceSnapshot)>> =
+        vec![None; plan.len()];
+    let max_ext_sources = driver_domain_protocol::DVM_GPU_RENDER_MAX_SOURCES as usize - 1;
+    let mut ext_fds = Vec::new();
     // Pack atlas slots in stable window-identity order while still emitting draw
     // commands in `plan` Z-order, so focus changes or transient popups never shift
     // retained window coordinates and invalidate megabytes of unchanged pixels.
@@ -601,17 +645,48 @@ fn build_full_gpu_atlas_scene(
         PlannedWindow::Wayland { index, .. } => (1_u8, u64::from(state.wayland_windows[index].surface_id)),
     });
     for plan_index in pack_order {
-        let outer = match plan[plan_index] {
+        match plan[plan_index] {
             PlannedWindow::Wayland { index, .. } => {
-                wayland_window_outer_rect(&state.wayland_windows[index])
+                let window = &state.wayland_windows[index];
+                let outer = wayland_window_outer_rect(window);
+                if outer.is_empty() {
+                    continue;
+                }
+                if let Some(virgl) = window.virgl_dmabuf.clone() {
+                    let fd = virgl.spec.fd.as_raw_fd();
+                    if !ext_fds.contains(&fd) {
+                        if ext_fds.len() == max_ext_sources {
+                            return Err(GpuSceneError::CommandLimit);
+                        }
+                        ext_fds.push(fd);
+                    }
+                    let title_rect = if window.server_decoration {
+                        let local_outer = Rect { x: 0, y: 0, ..outer };
+                        let local_client = wayland_window_client_rect_for(window, local_outer);
+                        let top_h = local_client.y.min(outer.height);
+                        if top_h > 0 {
+                            Some(layout.reserve(outer.width, top_h)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    planned_virgl_windows[plan_index] = Some((outer, title_rect, virgl));
+                    continue;
+                }
+                let source_rect = layout.reserve(outer.width, outer.height)?;
+                planned_window_rects[plan_index] = Some((outer, source_rect));
             }
-            PlannedWindow::Console { index, .. } => state.console_windows[index].frame,
-        };
-        if outer.is_empty() {
-            continue;
+            PlannedWindow::Console { index, .. } => {
+                let outer = state.console_windows[index].frame;
+                if outer.is_empty() {
+                    continue;
+                }
+                let source_rect = layout.reserve(outer.width, outer.height)?;
+                planned_window_rects[plan_index] = Some((outer, source_rect));
+            }
         }
-        let source_rect = layout.reserve(outer.width, outer.height)?;
-        planned_window_rects[plan_index] = Some((outer, source_rect));
     }
     let used_height = layout.used_height();
 
@@ -633,9 +708,10 @@ fn build_full_gpu_atlas_scene(
     let dock_signature = gpu_dock_reuse_signature(state);
     let mut packer =
         GpuAtlasPacker::new(atlas_pixels, atlas_width, atlas_height, atlas_stride_pixels)?;
-    let mut layers = Vec::with_capacity(plan.len() + 2);
+    let mut layers = Vec::with_capacity(plan.len() * 5 + 2);
     let mut wayland_bindings = Vec::new();
     let mut console_bindings = Vec::new();
+    let mut virgl_holds = Vec::new();
     let mut region_entries = Vec::with_capacity(plan.len() + 3);
     let mut changed_outer_rects = Vec::new();
     let mut border_only_rects = Vec::new();
@@ -695,7 +771,150 @@ fn build_full_gpu_atlas_scene(
         }
     }
 
-    for (planned, placement) in plan.iter().zip(planned_window_rects) {
+    for (plan_index, (planned, placement)) in
+        plan.iter().zip(planned_window_rects).enumerate()
+    {
+        if let Some((outer, title_rect_opt, virgl)) = planned_virgl_windows[plan_index].take() {
+            if let PlannedWindow::Wayland { index, focused } = *planned {
+                let window = &state.wayland_windows[index];
+                let client_dest = if window.server_decoration {
+                    let local_outer = Rect {
+                        x: 0,
+                        y: 0,
+                        width: outer.width,
+                        height: outer.height,
+                    };
+                    let local_client = wayland_window_client_rect_for(window, local_outer);
+                    let top_h = local_client.y.min(outer.height);
+                    if top_h > 0 {
+                        if let Some(title_source_rect) = title_rect_opt {
+                            let local_top = Rect {
+                                x: 0,
+                                y: 0,
+                                width: outer.width,
+                                height: top_h,
+                            };
+                            let entry = AtlasRegionEntry {
+                                atlas_rect: title_source_rect,
+                                source_rect: local_top,
+                                kind: AtlasRegionKind::WaylandSsd {
+                                    surface_id: window.surface_id,
+                                    focused,
+                                    outer_width: outer.width,
+                                    outer_height: top_h,
+                                    title_hash: wayland_ssd_title_hash(window),
+                                },
+                                content_version: 1,
+                            };
+                            region_entries.push(entry);
+                            match classify_retained_atlas_region(retained_regions, &entry) {
+                                RetainedAtlasAction::ReuseAll => {}
+                                RetainedAtlasAction::ReuseInteriorOnly => {
+                                    border_only_rects.push(title_source_rect)
+                                }
+                                RetainedAtlasAction::WriteAndDiff => {
+                                    packer.zero_padding_border(title_source_rect)?;
+                                    let (atlas_pixels, stride) = packer.pixels_mut();
+                                    render_wayland_gpu_texture_fragment_at(
+                                        atlas_pixels,
+                                        stride,
+                                        title_source_rect,
+                                        local_top,
+                                        window,
+                                        focused,
+                                    )?;
+                                    changed_outer_rects.push(padded_outer_rect(title_source_rect));
+                                }
+                            }
+                            layers.push(GpuSceneLayer {
+                                destination: Rect {
+                                    x: outer.x,
+                                    y: outer.y,
+                                    width: outer.width,
+                                    height: top_h,
+                                },
+                                opacity: u8::MAX,
+                                source_over: true,
+                                transform: GpuLayerTransform::flat(),
+                                kind: GpuLayerKind::Texture {
+                                    region: GpuTextureRegion {
+                                        atlas,
+                                        source_rect: title_source_rect,
+                                    },
+                                },
+                            });
+                        }
+                    }
+                    let border = crate::layout::window_border();
+                    let border_rgba = if focused {
+                        colors::COLOR_AERO_DEEP | 0xff00_0000
+                    } else {
+                        colors::COLOR_GLASS_DEEP | 0xff00_0000
+                    };
+                    let abs_client = wayland_window_client_rect_for(window, outer);
+                    if border > 0 {
+                        for border_rect in [
+                            Rect {
+                                x: outer.x,
+                                y: abs_client.y,
+                                width: abs_client.x.saturating_sub(outer.x),
+                                height: abs_client.height,
+                            },
+                            Rect {
+                                x: abs_client.x + abs_client.width,
+                                y: abs_client.y,
+                                width: (outer.x + outer.width)
+                                    .saturating_sub(abs_client.x + abs_client.width),
+                                height: abs_client.height,
+                            },
+                            Rect {
+                                x: outer.x,
+                                y: abs_client.y + abs_client.height,
+                                width: outer.width,
+                                height: (outer.y + outer.height)
+                                    .saturating_sub(abs_client.y + abs_client.height),
+                            },
+                        ] {
+                            if !border_rect.is_empty() {
+                                layers.push(GpuSceneLayer {
+                                    destination: border_rect,
+                                    opacity: u8::MAX,
+                                    source_over: false,
+                                    transform: GpuLayerTransform::flat(),
+                                    kind: GpuLayerKind::Solid { rgba: border_rgba },
+                                });
+                            }
+                        }
+                    }
+                    abs_client
+                } else {
+                    outer
+                };
+                layers.push(GpuSceneLayer {
+                    destination: client_dest,
+                    opacity: u8::MAX,
+                    source_over: window.has_alpha,
+                    transform: GpuLayerTransform::flat(),
+                    kind: GpuLayerKind::ExternalVirgl {
+                        region: virgl_external_region(&virgl),
+                    },
+                });
+                let layer_index = layers.len() - 1;
+                wayland_bindings.push(WaylandAtlasBinding {
+                    surface_id: window.surface_id,
+                    content_version: window.content_version,
+                    source_rect: title_rect_opt.unwrap_or(Rect::empty()),
+                    outer_size: (outer.width, outer.height),
+                    client_size: (window.width, window.height),
+                    layer_index,
+                    focused,
+                    external_virgl: true,
+                    server_decoration: window.server_decoration,
+                });
+                virgl_holds.push(virgl);
+                continue;
+            }
+        }
         let Some((outer, source_rect)) = placement else {
             continue;
         };
@@ -766,8 +985,12 @@ fn build_full_gpu_atlas_scene(
                     surface_id: window.surface_id,
                     content_version: window.content_version,
                     source_rect,
+                    outer_size: (outer.width, outer.height),
+                    client_size: (window.width, window.height),
                     layer_index,
                     focused,
+                    external_virgl: false,
+                    server_decoration: window.server_decoration,
                 });
             }
             PlannedWindow::Console { index, focused } => {
@@ -863,6 +1086,7 @@ fn build_full_gpu_atlas_scene(
         cursor_source_rect,
         wayland_bindings,
         console_bindings,
+        virgl_holds,
         cropped_wayland_bindings: Vec::new(),
         cropped_console_bindings: Vec::new(),
         cropped_reusable: true,
@@ -964,6 +1188,7 @@ pub(crate) fn gpu_scene_reuse_signature(state: &AppState, cropped: bool) -> u64 
         mix(window.frame.width as u64);
         mix(window.frame.height as u64);
         mix(window.minimized as u64);
+        mix(window.virgl_dmabuf.is_some() as u64);
         mix(window.server_decoration as u64);
         if window.server_decoration {
             for byte in window.title.as_bytes() {
@@ -1184,14 +1409,24 @@ pub(crate) fn update_gpu_layer_destinations(
             return false;
         };
         let destination = wayland_window_outer_rect(window);
-        if (Some(window.surface_id) == focused_wayland) != binding.focused
-            || !update_gpu_texture_layer_destination(
-                layers,
-                binding.layer_index,
-                binding.source_rect,
-                destination,
-            )
-        {
+        if (Some(window.surface_id) == focused_wayland) != binding.focused {
+            return false;
+        }
+        if binding.external_virgl {
+            let Some(layer) = layers.get_mut(binding.layer_index) else {
+                return false;
+            };
+            if !update_virgl_layer_destination(window, binding, layer, destination) {
+                return false;
+            }
+            continue;
+        }
+        if !update_gpu_texture_layer_destination(
+            layers,
+            binding.layer_index,
+            binding.source_rect,
+            destination,
+        ) {
             return false;
         }
     }
@@ -1221,6 +1456,28 @@ pub(crate) fn update_gpu_layer_destinations(
     true
 }
 
+fn update_virgl_layer_destination(
+    window: &WaylandWindowSnapshot,
+    binding: &WaylandAtlasBinding,
+    layer: &mut GpuSceneLayer,
+    outer: Rect,
+) -> bool {
+    if (outer.width, outer.height) != binding.outer_size
+        || window.server_decoration != binding.server_decoration
+        || !matches!(layer.kind, GpuLayerKind::ExternalVirgl { .. })
+    {
+        return false;
+    }
+    if binding.server_decoration {
+        // Decorations must move with the client, but unchanged geometry can
+        // reuse them while video updates just the external texture binding.
+        layer.destination == wayland_window_client_rect_for(window, outer)
+    } else {
+        layer.destination = outer;
+        true
+    }
+}
+
 fn update_gpu_texture_layer_destination(
     layers: &mut [GpuSceneLayer],
     layer_index: usize,
@@ -1246,14 +1503,17 @@ fn update_gpu_texture_layer_destination(
     true
 }
 
-pub(crate) fn update_wayland_gpu_textures(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_wayland_gpu_textures_ext(
     state: &mut AppState,
     atlas_pixels: &mut [u32],
     atlas_width: usize,
     atlas_height: usize,
     atlas_stride_pixels: usize,
     bindings: &mut [WaylandAtlasBinding],
-) -> Result<Option<Vec<Rect>>, GpuSceneError> {
+    mut layers: Option<&mut [GpuSceneLayer]>,
+    mut virgl_holds: Option<&mut Vec<VirglSurfaceSnapshot>>,
+) -> Result<Option<(Vec<Rect>, bool)>, GpuSceneError> {
     let focused = state.focused_wayland_surface_id;
     if bindings.iter().any(|binding| {
         state
@@ -1263,14 +1523,21 @@ pub(crate) fn update_wayland_gpu_textures(
             .is_none_or(|window| {
                 let outer = wayland_window_outer_rect(window);
                 (window.server_decoration && (Some(window.surface_id) == focused) != binding.focused)
-                    || outer.width != binding.source_rect.width
-                    || outer.height != binding.source_rect.height
+                    || (binding.external_virgl != window.virgl_dmabuf.is_some())
+                    || if binding.external_virgl {
+                        (outer.width, outer.height) != binding.outer_size
+                            || (window.width, window.height) != binding.client_size
+                    } else {
+                        outer.width != binding.source_rect.width
+                            || outer.height != binding.source_rect.height
+                    }
             })
     }) {
         return Ok(None);
     }
 
     let mut damage = Vec::new();
+    let mut virgl_updated = false;
     for binding in bindings.iter_mut() {
         let Some(index) = state
             .wayland_windows
@@ -1287,6 +1554,26 @@ pub(crate) fn update_wayland_gpu_textures(
         }
         let pending = state.take_wayland_pending_damage(binding.surface_id);
         let window = &state.wayland_windows[index];
+        if binding.external_virgl {
+            let (Some(virgl), Some(layers_slice)) =
+                (window.virgl_dmabuf.as_ref(), layers.as_deref_mut())
+            else {
+                return Ok(None);
+            };
+            let Some(layer) = layers_slice.get_mut(binding.layer_index) else {
+                return Ok(None);
+            };
+            if !matches!(layer.kind, GpuLayerKind::ExternalVirgl { .. }) {
+                return Ok(None);
+            }
+            layer.source_over = window.has_alpha;
+            layer.kind = GpuLayerKind::ExternalVirgl {
+                region: virgl_external_region(virgl),
+            };
+            binding.content_version = window.content_version;
+            virgl_updated = true;
+            continue;
+        }
         let client_damage = pending_or_whole_client(window, pending);
         let partial = copy_wayland_damage_to_atlas(
             atlas_pixels,
@@ -1344,7 +1631,22 @@ pub(crate) fn update_wayland_gpu_textures(
         }
         binding.content_version = window.content_version;
     }
-    Ok(Some(damage))
+    if virgl_updated {
+        if let Some(holds) = virgl_holds.as_deref_mut() {
+            holds.clear();
+            for binding in bindings.iter().filter(|binding| binding.external_virgl) {
+                if let Some(virgl) = state
+                    .wayland_windows
+                    .iter()
+                    .find(|w| !w.minimized && w.surface_id == binding.surface_id)
+                    .and_then(|w| w.virgl_dmabuf.clone())
+                {
+                    holds.push(virgl);
+                }
+            }
+        }
+    }
+    Ok(Some((damage, virgl_updated)))
 }
 
 /// A commit whose damage was already consumed (or never reported) still has to
@@ -2405,7 +2707,7 @@ pub(super) fn render_wayland_gpu_texture_fragment_at(
         chrome::paint_window_chrome(&mut canvas, local_outer, local_client, title, focused);
         let width = window.width.min(local_client.width);
         let height = window.height.min(local_client.height);
-        if width > 0 && height > 0 {
+        if width > 0 && height > 0 && !window.pixels.is_empty() {
             if window.stride_pixels < width {
                 return Err(GpuSceneError::InvalidLayer);
             }

@@ -1085,8 +1085,8 @@ impl FsVolume for TmpFs {
         }
     }
 
-    fn mknod_socket(&self, path: &str, attrs: FsCreateAttrs) -> Result<(), FsError> {
-        self.create(path, attrs, Body::Socket).map(|_| ())
+    fn mknod_socket(&self, path: &str, attrs: FsCreateAttrs) -> Result<u64, FsError> {
+        self.create(path, attrs, Body::Socket)
     }
 
     fn mknod_fifo(&self, path: &str, attrs: FsCreateAttrs) -> Result<(), FsError> {
@@ -2385,8 +2385,9 @@ mod tests {
     #[test]
     fn socket_nodes_exist_with_mode_and_block_data_io() {
         let fs = fs();
-        fs.mknod_socket("sock", FsCreateAttrs::new(0o755, 1000, 1000)).unwrap();
+        let created = fs.mknod_socket("sock", FsCreateAttrs::new(0o755, 1000, 1000)).unwrap();
         let meta = fs.metadata("sock").unwrap();
+        assert_eq!(meta.node_id, created);
         assert_eq!(meta.kind, FsNodeKind::Socket);
         assert_eq!((meta.mode, meta.uid, meta.len), (0o755, 1000, 0));
         assert_eq!(fs.mknod_socket("sock", A), Err(FsError::AlreadyExists));
@@ -2395,7 +2396,9 @@ mod tests {
         assert_eq!(fs.truncate("sock", 0), Err(FsError::InvalidInput));
         // Re-binding requires unlink, exactly as AF_UNIX does.
         fs.unlink("sock").unwrap();
-        fs.mknod_socket("sock", A).unwrap();
+        let replacement = fs.mknod_socket("sock", A).unwrap();
+        assert_ne!(created, replacement);
+        assert_eq!(fs.metadata("sock").unwrap().node_id, replacement);
         // Opening for write is not offered by the node kind.
         let open = fs.open_prepare("sock", CREATE).unwrap();
         assert_eq!(open.kind, FsNodeKind::Socket);

@@ -863,7 +863,7 @@ dvm_snapshot_file_open_line="$(grep -n -m1 -F 'std::fs::File::open(disk)' <<<"$d
 dvm_snapshot_first_sync_line="$(grep -n -m1 -F '.sync_all()' <<<"$dvm_snapshot_sync_body" | cut -d: -f1)"
 dvm_snapshot_directory_open_line="$(grep -n -m1 -F 'std::fs::File::open(directory)' <<<"$dvm_snapshot_sync_body" | cut -d: -f1)"
 dvm_snapshot_last_sync_line="$(grep -n -F '.sync_all()' <<<"$dvm_snapshot_sync_body" | tail -n 1 | cut -d: -f1)"
-dvm_snapshot_copy_line="$(rg -n -m1 -F 'copy_sparse_file(&runtime_disk, &disk)' tools/xtask/src/kvm/layout.rs | cut -d: -f1)"
+dvm_snapshot_copy_line="$(rg -n -m1 -F 'let disk = prepare_os_disk(config, options, &run_dir)?;' tools/xtask/src/kvm/layout.rs | cut -d: -f1)"
 dvm_snapshot_permissions_line="$(rg -n -m1 -F 'fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))?' tools/xtask/src/kvm/layout.rs | cut -d: -f1)"
 dvm_snapshot_sync_call_line="$(rg -n -m1 -F 'sync_private_dvm_block_snapshot(&disk, &run_dir)?' tools/xtask/src/kvm/layout.rs | cut -d: -f1)"
 dvm_snapshot_aperture_line="$(rg -n -m1 -F 'create_dvm_block_aperture(&aperture, &disk, &config.storage_epoch_signing_key)?' tools/xtask/src/kvm/layout.rs | cut -d: -f1)"
@@ -1203,11 +1203,11 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || ! rg -Fq 'errno = EPROTO;' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
     || ! rg -Fq 'storaged: dvm-block e2e media barrier completed generation=' services/storaged/src/main.rs \
     || ! rg -Fq 'path=vfs-policy->block-broker->shared-ring->linux-dvm->media-barrier' services/storaged/src/main.rs \
-    || ! rg -Fq 'let rustos_runtime_image = binary_artifact(&config.root_dir, &layout.runtime_disk)?;' tools/xtask/src/kvm/evidence/smp_qualification.rs \
+    || ! rg -Fq 'let rustos_runtime_image = binary_artifact(&config.root_dir, os_disk_path)?;' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'dvm_attached_block_disk: Option<KvmSuccessArtifact>,' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'smpqual_early_system_executable: Option<KvmSuccessArtifact>,' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'let dvm_attached_block_disk = capture_dvm_attached_block_disk(' tools/xtask/src/kvm/evidence/smp_qualification.rs \
-    || ! rg -Fq 'then(|| capture_smpqual_early_system_executable(&layout.runtime_disk))' tools/xtask/src/kvm/evidence/smp_qualification.rs \
+    || ! rg -Fq 'map(capture_smpqual_early_system_executable)' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'path: "system/boot/early-system.img#apps/smpqual/smpqual.elf".to_owned(),' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'verify_prelaunch_snapshot(&archive.root, snapshot)?' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'verify_dvm_attached_block_disk_matches_runtime(snapshot)?;' tools/xtask/src/kvm/evidence/smp_qualification.rs \
@@ -1603,6 +1603,12 @@ dvm-input-ring/DvmInputRing|driver-domain-protocol|tests::input_ring_has_separat
 dvm-input-ring/DvmInputRing|driver-domain-protocol|tests::input_frame_requires_nonzero_provenance_bounds_and_stable_checksum
 dvm-input-ring/DvmInputRing|kernel-io-manager|input::dvm_ring::tests::policy_consumer_readiness_requires_transport_and_is_idempotent
 dvm-transport-lifecycle/DvmTransportLifecycle|kernel-io-manager|transport_lifecycle::tests::drain_closes_admission_and_waits_for_exact_claim
+dvm-transport-lifecycle/DvmTransportLifecycle|kernel-io-manager|io::dvm_gpu_rpc::tests::identity_is_visible_only_after_readiness_and_only_when_well_formed
+dvm-transport-lifecycle/DvmTransportLifecycle|kernel-io-manager|io::dvm_gpu_rpc::tests::request_reaches_the_peer_and_its_completion_matches_by_ticket
+dvm-transport-lifecycle/DvmTransportLifecycle|kernel-io-manager|io::dvm_gpu_rpc::tests::unmatched_and_malformed_completions_are_dropped_not_trusted
+dvm-transport-lifecycle/DvmTransportLifecycle|kernel-io-manager|io::dvm_gpu_rpc::tests::forged_completion_cursor_is_a_protocol_error
+dvm-transport-lifecycle/DvmTransportLifecycle|kernel-io-manager|io::dvm_gpu_rpc::tests::abandoned_entry_keeps_its_slot_until_the_late_completion
+dvm-transport-lifecycle/DvmTransportLifecycle|kernel-io-manager|io::dvm_gpu_rpc::tests::ungranted_submit_and_withdrawn_generation_do_not_yield_a_success_fence
 dvm-input-ring/DvmInputRing|inputd|dvm_protocol::tests::session_sequence_and_transport_reset_are_service_owned
 dvm-input-ring/DvmInputRing|inputd|dvm_protocol::tests::invalid_checksum_and_cross_generation_record_fail_closed
 dvm-network-ring/DvmNetworkRing|driver-domain-protocol|tests::dvm_ethernet_payload_rejects_bad_checksum_and_fragments

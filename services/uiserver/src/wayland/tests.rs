@@ -36,6 +36,37 @@ fn wayland_readiness_requires_one_dispatch_before_rearm() {
 }
 
 #[test]
+fn wayland_readiness_observer_cannot_consume_a_backend_event() {
+    use std::io::Write;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    let (readable, mut peer) = UnixStream::pair().unwrap();
+    // SAFETY: epoll_create1 returns a fresh descriptor or a negative error.
+    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    assert!(fd >= 0);
+    let epoll = unsafe { OwnedFd::from_raw_fd(fd) };
+    let marker = 17;
+    let mut event = libc::epoll_event {
+        events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+        u64: marker,
+    };
+    // One-shot makes consumption distinguishable even while bytes remain readable.
+    assert_eq!(unsafe {
+        libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, readable.as_raw_fd(), &mut event)
+    }, 0);
+    assert!(!super::observe_backend_readiness(epoll.as_fd(), 0).unwrap());
+    peer.write_all(&[1]).unwrap();
+    assert!(super::observe_backend_readiness(epoll.as_fd(), 0).unwrap());
+    assert!(super::observe_backend_readiness(epoll.as_fd(), 0).unwrap());
+    // The dispatch owner alone consumes and disarms the event.
+    assert_eq!(unsafe { libc::epoll_wait(epoll.as_raw_fd(), &mut event, 1, 0) }, 1);
+    let data = event.u64;
+    assert_eq!(data, marker);
+    assert!(!super::observe_backend_readiness(epoll.as_fd(), 0).unwrap());
+}
+
+#[test]
 fn wayland_readiness_retries_only_transient_transport_failures() {
     assert!(transient_wayland_readiness_error(ErrorKind::BrokenPipe));
     assert!(transient_wayland_readiness_error(ErrorKind::TimedOut));
@@ -146,6 +177,8 @@ fn wayland_snapshot_equality_uses_content_version_not_pixels() {
         content_version: 7,
         damage: Rect::empty(),
         pixels: Arc::new(vec![1, 2, 3]),
+        virgl_dmabuf: None,
+        has_alpha: true,
         width: 3,
         height: 1,
         stride_pixels: 3,
@@ -170,6 +203,8 @@ fn pixel_snapshot(pixels: Arc<Vec<u32>>) -> WaylandWindowSnapshot {
         content_version: 1,
         damage: Rect::empty(),
         pixels,
+        virgl_dmabuf: None,
+        has_alpha: true,
         width: 4,
         height: 4,
         stride_pixels: 4,
@@ -397,6 +432,7 @@ fn shm_buffer(
             stride,
             has_alpha: false,
             app_dmabuf: false,
+            virgl_dmabuf: None,
             _ticket: test_ticket(),
         }),
     }
@@ -821,19 +857,15 @@ fn chromium_extension_globals_are_advertised_and_dispatch() {
     wire::send(&mut peer, &wire::message(4, 2, &wire::u32s(&[1, 1, 0, 0])));
     pump(&mut display, &mut state);
     let events = wire::events(&mut peer);
-    assert!(
-        events
-            .iter()
-            .filter(|(object, opcode, _)| *object == 3 && *opcode == 0)
-            .count()
-            == 0
-            && events
-                .iter()
-                .filter(|(object, opcode, _)| *object == 3 && *opcode == 1)
-                .count()
-                == 2,
-        "only linear ARGB8888/XRGB8888 modifiers may be advertised: {events:?}"
-    );
+    let mut advertised = Vec::new();
+    for (_, opcode, payload) in events.iter().filter(|(object, _, _)| *object == 3) {
+        assert_eq!(*opcode, 1, "v3 must advertise modifiers, not legacy formats");
+        let (format, modifier) = payload.split_at(4);
+        assert_eq!(modifier, &[0; 8], "only linear modifiers may be advertised");
+        advertised.push(u32::from_ne_bytes(format.try_into().unwrap()).to_le_bytes());
+    }
+    advertised.sort_unstable();
+    assert_eq!(advertised, [*b"AB24", *b"AR24", *b"XB24", *b"XR24"]);
     assert!(
         events
             .iter()

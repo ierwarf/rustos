@@ -46,7 +46,6 @@
 
 - [AI Map](ai-map.md)
 - [AI Agent Reference](ai/README.md)
-- [Token Policy](ai/token-policy.md)
 - [Task Router](ai/task-router.md)
 - [Session Handoff](ai/session-handoff.md)
 - [Repo Map](ai/repo-map.md)

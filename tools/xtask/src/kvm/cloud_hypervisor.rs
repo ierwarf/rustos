@@ -33,7 +33,8 @@ pub(crate) fn cloud_hypervisor_smoke(
     let _launch_lock = acquire_kvm_launch_lock(&config.build_dir.join("kvm"))?;
     let vmm = canonical_file(vmm)?;
     let firmware = canonical_file(firmware)?;
-    let image = canonical_file(&config.boot_disk_image)?;
+    let image = canonical_file(&config.system_disk_image)?;
+    let esp = canonical_file(&config.esp_disk_image)?;
     let dvm = verify_dvm_artifacts(config)?;
     let evidence_root = config.build_dir.join("verify");
     fs::create_dir_all(&evidence_root)?;
@@ -128,6 +129,13 @@ pub(crate) fn cloud_hypervisor_smoke(
         ])
         .arg("--firmware")
         .arg(firmware)
+        // The firmware boots the ESP disk; GRUB then finds the kernel on the
+        // system disk. Both are read-only, so the DVM may share the snapshot.
+        .arg("--disk")
+        .arg(format!(
+            "path={},readonly=on,image_type=raw,sparse=off",
+            option_path(&esp)?
+        ))
         .arg("--disk")
         .arg(format!(
             "path={},readonly=on,image_type=raw,sparse=off",

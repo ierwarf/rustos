@@ -1391,8 +1391,7 @@ impl ProcessAddressSpace {
         )
     }
 
-    /// Lists every leaf-bearing page-table page that holds at least one
-    /// root-owned leaf, plus the total owned-leaf count.
+    /// Lists every leaf-bearing page-table page that holds a root-owned leaf.
     ///
     /// Fork duplication walks the parent one 512-entry page at a time from this
     /// list instead of re-translating every virtual address. The scan applies
@@ -1403,16 +1402,15 @@ impl ProcessAddressSpace {
     /// page-table pages rather than to the number of resident leaves.
     pub(super) fn owned_leaf_table_pages(
         &self,
-    ) -> Result<(Vec<LeafTablePage>, usize), AddressSpaceError> {
+    ) -> Result<Vec<LeafTablePage>, AddressSpaceError> {
         let mut pages = Vec::new();
-        let mut total = 0_usize;
         if self.pml4_frame_phys == 0 {
-            return Ok((pages, total));
+            return Ok(pages);
         }
         let mut ignore = |_table: u64| {};
         let root = self.root_table_ref();
         let Some(pdpt_phys) = tagged_child_of(&root[USER_PML4_INDEX], &mut ignore)? else {
-            return Ok((pages, total));
+            return Ok(pages);
         };
         // SAFETY: the caller holds this address space's fork/mutation authority,
         // so the hierarchy is stable and its tables outlive this `&self`.
@@ -1429,7 +1427,7 @@ impl ProcessAddressSpace {
                 };
                 // SAFETY: as above for the leaf-bearing table.
                 let pt = unsafe { kernel_vm::phys_to_table_ref(pt_phys) };
-                let mut leaves = 0_usize;
+                let mut has_owned_leaf = false;
                 for entry in pt.iter() {
                     if entry.is_unused() || !entry.flags().contains(ROOT_OWNED_USER_LEAF) {
                         continue;
@@ -1437,24 +1435,23 @@ impl ProcessAddressSpace {
                     if !entry.flags().contains(PageTableFlags::PRESENT) {
                         return Err(AddressSpaceError::InvalidFrameOwnership);
                     }
-                    leaves += 1;
+                    has_owned_leaf = true;
                 }
-                if leaves == 0 {
+                if !has_owned_leaf {
                     continue;
                 }
                 pages
                     .try_reserve(1)
-                    .map_err(|_| AddressSpaceError::OutOfFrames)?;
+                    .map_err(|_| AddressSpaceError::ForkMetadataAllocation)?;
                 pages.push(LeafTablePage {
                     base_virtual_address: ((USER_PML4_INDEX as u64) << PML4_SHIFT)
                         | ((p3 as u64) << PDPT_SHIFT)
                         | ((p2 as u64) << PD_SHIFT),
                     table_phys: pt_phys,
                 });
-                total += leaves;
             }
         }
-        Ok((pages, total))
+        Ok(pages)
     }
 
     /// Visits every frame whose page-table tag must agree with a descriptor.

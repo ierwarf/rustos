@@ -28,6 +28,7 @@ mod ui_scale;
 mod ui_wake;
 mod wayland;
 mod wayland_accept;
+mod wayland_accept_tokens;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -802,12 +803,12 @@ fn run() -> Result<(), i32> {
                 update.add_partial_rect(focus_dirty);
                 pending_update.absorb(update);
             }
-            let frame_callback_rect = wayland.pending_frame_callback_rect();
-            wayland_callback_pending = !frame_callback_rect.is_empty();
-            let callback_only =
-                display_presented && pending_update.is_empty() && !frame_callback_rect.is_empty();
-            if callback_only {
-                log_wayland_callback_only(&state, frame_callback_rect);
+            let frame_callback_work = wayland.pending_frame_callback_work();
+            wayland_callback_pending = frame_callback_work.is_some();
+            if display_presented && pending_update.is_empty() {
+                if let Some(rect) = frame_callback_work.filter(|rect| !rect.is_empty()) {
+                    log_wayland_callback_only(&state, rect);
+                }
             }
             if wayland_callbacks.take(Instant::now(), display_presented, wayland_callback_pending) {
                 wayland.consume_frame_callback_permit();

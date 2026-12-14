@@ -7,17 +7,16 @@
 //!   `MAX_USER_HANDLES`); `[POOL_START, SIZE)` is a pool of `shared_object_t`
 //!   blocks. Offset 0 is never an object (the client's block lookup is strict).
 //! - **Concurrency:** readers use a seqlock per object (`seq` odd while the
-//!   writer is inside). Every field of an object is changed through
-//!   [`Session::write_object`], which brackets the change with two `seq`
-//!   increments; a user entry is invalidated, filled, then published by a
-//!   release store to `uniq`.
+//!   writer is inside). Creation, ordinary writes and retirement all use
+//!   the same odd/write/even publication; an entry is invalidated, filled,
+//!   then published by a release store to `uniq`.
 //! - **Failure:** the pool is bounded; a full pool refuses the allocation and
 //!   the request that needed it fails with `STATUS_NO_MEMORY`.
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::wire::generated::shm;
+use crate::{publication, wire::generated::shm};
 
 const ENTRY_BYTES: usize = shm::MAX_USER_HANDLES * shm::user_entry::SIZE;
 const POOL_START: usize = 1 << 20;
@@ -93,15 +92,11 @@ impl Session {
         unsafe { AtomicU64::from_ptr(self.base.add(offset).cast()) }
     }
 
-    pub fn fresh_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
     /// Allocates a zeroed shared object whose payload is `payload` bytes and
     /// gives it a fresh id. Returns `(offset, id)`.
     pub fn create_object(&mut self, payload: usize) -> Option<(u64, u64)> {
+        let id = self.next_id;
+        let next_id = id.checked_add(1)?;
         let total = round(shm::shared_object::shm + payload);
         let offset = match self.free.get_mut(&total).and_then(Vec::pop) {
             Some(offset) => offset,
@@ -115,13 +110,15 @@ impl Session {
                 offset
             }
         };
-        let id = self.fresh_id();
-        // Zero the whole block inside the seqlock, then publish the id.
-        self.word(offset).fetch_add(1, Ordering::Release);
-        // SAFETY: `[offset, offset + total)` lies inside the pool.
-        unsafe { std::ptr::write_bytes(self.base.add(offset + 8), 0, total - 8) };
-        self.word(offset + shm::shared_object::id).store(id, Ordering::Relaxed);
-        self.word(offset).fetch_add(1, Ordering::Release);
+        self.next_id = next_id;
+        // Zero the payload and publish its new id without touching the
+        // seqlock word or nonatomically zeroing its atomic id field.
+        let payload_offset = shm::shared_object::shm;
+        publication::object_write(self.word(offset), || {
+            // SAFETY: `[offset, offset + total)` lies inside the pool.
+            unsafe { std::ptr::write_bytes(self.base.add(offset + payload_offset), 0, total - payload_offset) };
+            self.word(offset + shm::shared_object::id).store(id, Ordering::Relaxed);
+        });
         Some((offset as u64, id))
     }
 
@@ -129,23 +126,19 @@ impl Session {
     /// block is reused only for an object of the same size.
     pub fn destroy_object(&mut self, offset: u64, payload: usize) {
         let offset = offset as usize;
-        self.write_object(offset as u64, |_| {});
-        self.word(offset).fetch_add(1, Ordering::Release);
-        self.word(offset + shm::shared_object::id).store(0, Ordering::Relaxed);
-        self.word(offset).fetch_add(1, Ordering::Release);
+        publication::object_write(self.word(offset), || {
+            self.word(offset + shm::shared_object::id).store(0, Ordering::Relaxed);
+        });
         self.free.entry(round(shm::shared_object::shm + payload)).or_default().push(offset);
     }
 
     /// Runs `f` on the object's payload inside its seqlock.
     pub fn write_object(&self, offset: u64, f: impl FnOnce(&mut Payload)) {
         let offset = offset as usize;
-        let seq = self.word(offset);
-        seq.fetch_add(1, Ordering::Release);
-        fence(Ordering::SeqCst);
-        // SAFETY: `offset` came from `create_object`.
-        f(&mut Payload { base: unsafe { self.base.add(offset + shm::shared_object::shm) } });
-        fence(Ordering::SeqCst);
-        seq.fetch_add(1, Ordering::Release);
+        publication::object_write(self.word(offset), || {
+            // SAFETY: `offset` came from `create_object`.
+            f(&mut Payload { base: unsafe { self.base.add(offset + shm::shared_object::shm) } });
+        });
     }
 
     /// Reads `size` (1..=8) payload bytes of an object as a little-endian value.
@@ -169,20 +162,22 @@ impl Session {
     pub fn set_entry(&self, index: usize, entry: Option<Entry>) {
         debug_assert!(index < shm::MAX_USER_HANDLES);
         let at = index * shm::user_entry::SIZE;
-        self.word(at + shm::user_entry::uniq).store(0, Ordering::Release);
-        fence(Ordering::SeqCst);
-        let Some(entry) = entry else { return };
-        // SAFETY: the entry lies in the table at the start of the mapping.
-        unsafe {
-            let base = self.base.add(at);
-            base.add(shm::user_entry::offset).cast::<u64>().write_volatile(entry.offset);
-            base.add(shm::user_entry::tid).cast::<u32>().write_volatile(entry.tid);
-            base.add(shm::user_entry::pid).cast::<u32>().write_volatile(entry.pid);
-            base.add(shm::user_entry::id).cast::<u64>().write_volatile(entry.id);
-        }
-        fence(Ordering::SeqCst);
+        let word = self.word(at + shm::user_entry::uniq);
+        let Some(entry) = entry else {
+            publication::entry_invalidate(word);
+            return;
+        };
         let uniq = u64::from(entry.kind) | (u64::from(entry.generation) << 16);
-        self.word(at + shm::user_entry::uniq).store(uniq, Ordering::Release);
+        publication::entry_publish(word, uniq, || {
+            // SAFETY: the entry lies in the table at the start of the mapping.
+            unsafe {
+                let base = self.base.add(at);
+                base.add(shm::user_entry::offset).cast::<u64>().write_volatile(entry.offset);
+                base.add(shm::user_entry::tid).cast::<u32>().write_volatile(entry.tid);
+                base.add(shm::user_entry::pid).cast::<u32>().write_volatile(entry.pid);
+                base.add(shm::user_entry::id).cast::<u64>().write_volatile(entry.id);
+            }
+        });
     }
 }
 
@@ -234,5 +229,26 @@ mod tests {
         assert!(POOL_START > 0 && ENTRY_BYTES <= POOL_START);
         assert_eq!(round(1), ALIGN);
         assert_eq!(round(ALIGN), ALIGN);
+    }
+
+    #[test]
+    fn object_retirement_and_reuse_keep_the_sequence_and_identity_distinct() {
+        let (mut session, fd) = Session::create().unwrap();
+        // SAFETY: the test owns the fd; the mapping remains live after close.
+        unsafe { libc::close(fd) };
+        let (offset, first_id) = session.create_object(16).unwrap();
+        session.write_object(offset, |payload| payload.u64(0, 55));
+        let seq = session.word(offset as usize).load(Ordering::Acquire);
+        assert_eq!(seq & 1, 0);
+        session.destroy_object(offset, 16);
+        assert_eq!(session.word(offset as usize + shm::shared_object::id).load(Ordering::Acquire), 0);
+        let (reused, next_id) = session.create_object(16).unwrap();
+        assert_eq!(reused, offset);
+        assert!(next_id > first_id);
+        let next_seq = session.word(reused as usize).load(Ordering::Acquire);
+        assert!(next_seq > seq && next_seq & 1 == 0);
+        assert_eq!(session.read_u64(reused, 0), 0);
+        // SAFETY: this test owns the only mapping and makes no further accesses.
+        unsafe { libc::munmap(session.base.cast(), SIZE) };
     }
 }

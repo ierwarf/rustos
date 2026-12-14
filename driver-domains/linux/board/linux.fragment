@@ -37,6 +37,13 @@ CONFIG_VIRTIO_NET=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_CONSOLE=y
 CONFIG_VIRTIO_INPUT=y
+# GPU pool: the pool is a separate NUMA node (SRAT from the VMM) that the GPU
+# driver's TTM pool is steered to with dev_to_node(). Pin the NUMA stack the
+# resolved kernel already carries so the intent cannot silently regress.
+CONFIG_NUMA=y
+CONFIG_X86_64_ACPI_NUMA=y
+CONFIG_ACPI_NUMA=y
+CONFIG_MIGRATION=y
 CONFIG_MEMORY_HOTPLUG=y
 CONFIG_MEMORY_HOTREMOVE=y
 CONFIG_ZONE_DEVICE=y

@@ -340,3 +340,38 @@
         browser.desktop_memory_default = true;
         assert_eq!(super::select_rustos_guest_memory_mib(&browser, None).unwrap(), 4096);
     }
+
+    #[test]
+    fn dvm_memory_defaults_follow_topology_and_an_override_stays_explicit() {
+        assert_eq!(super::select_dvm_ram_mib(false, false, false, None).unwrap(), 1024);
+        assert_eq!(super::select_dvm_ram_mib(true, true, false, None).unwrap(), 2048);
+        assert_eq!(super::select_dvm_ram_mib(true, true, false, Some("3072")).unwrap(), 3072);
+        assert!(super::select_dvm_ram_mib(true, true, false, Some("3073")).is_err());
+        assert_eq!(super::select_dvm_ram_mib(false, false, false, Some("4096")).unwrap(), 4096);
+        assert_eq!(super::select_dvm_ram_mib(true, true, false, Some("1024")).unwrap(), 1024);
+        assert_eq!(super::select_dvm_ram_mib(true, true, true, None).unwrap(), 1024);
+        assert_eq!(super::select_dvm_ram_mib(true, true, true, Some("1024")).unwrap(), 1024);
+        assert!(super::select_dvm_ram_mib(true, true, true, Some("2048")).is_err());
+        for input in ["", "1G", "1023", "32769"] {
+            assert!(super::select_dvm_ram_mib(false, false, false, Some(input)).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn interactive_run_enables_dvm_network_and_gpu_rpc_by_default() {
+        let source = include_str!("../options.rs");
+        let interactive = &source[source
+            .find("pub(crate) fn kvm_run_command")
+            .expect("interactive KVM command")..];
+        assert!(interactive.contains("dvm_network_shmem: true,"));
+        assert!(interactive.contains("dvm_gpu_rpc,"));
+        assert!(interactive.contains("virtgpu_render_probe: false,"));
+        let cli = include_str!("../../cli.rs");
+        assert!(cli.contains("long = \"no-dvm-gpu-rpc\""));
+        assert!(cli.contains("!no_dvm_gpu_rpc"));
+        let guest = include_str!("../guest.rs");
+        assert!(guest.contains("bins.passt.as_deref().filter(|_| options.dvm_network_shmem)"));
+        let launch = include_str!("../../../../../.vscode/launch.json");
+        assert!(launch.contains("\"RustOS: verified KVM desktop\""));
+        assert!(!launch.contains("offline KVM desktop"));
+    }

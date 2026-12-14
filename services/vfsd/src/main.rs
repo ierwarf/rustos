@@ -467,7 +467,7 @@ fn serve(endpoint: u64, mut state: VfsState) {
         receive_backoff.reset();
 
         let frame_len = received as usize;
-        // Normalize compact OPEN/CLOSE into the existing receive buffer.
+        // Normalize compact control frames into the existing receive buffer.
         // SAFETY: receive initialized exactly this prefix of the aligned
         // buffer. The omitted suffix is exclusively owned by this thread.
         let frame_len = if frame_len <= rustos_user_abi::syscall::VFS_SHORT_REQUEST_LIMIT
@@ -784,6 +784,17 @@ pub(crate) fn online_cpu_mask() -> Option<u64> {
     )?;
     let mask = u64::from_le_bytes(bytes.as_slice().try_into().ok()?);
     (mask != 0).then_some(mask)
+}
+
+/// PCI identity of the DVM render device, `None` until the worker is ready.
+pub(crate) fn render_identity() -> Option<vfsd::sys_render::RenderIdentity> {
+    let bytes = pull_proc_facts_bounded(
+        rustos_user_abi::syscall::PROC_FACTS_OP_RENDER_IDENTITY,
+        0,
+        0,
+        vfsd::sys_render::RenderIdentity::ENCODED_BYTES,
+    )?;
+    vfsd::sys_render::RenderIdentity::decode(&bytes)
 }
 
 pub(crate) fn pull_proc_facts(op: u16, pid: u64, tid: u64) -> Option<Vec<u8>> {
@@ -1683,6 +1694,7 @@ fn device_access_for_path(path: &str) -> u64 {
         "/dev/input0" => rustos_user_abi::syscall::INPUTD_ACCESS_NATIVE as u64,
         "/dev/input/event0" => rustos_user_abi::syscall::INPUTD_ACCESS_EVDEV as u64,
         "/dev/dri/card0" => rustos_user_abi::syscall::VFS_DEVICE_ACCESS_DRM_COMPAT as u64,
+        "/dev/dri/renderD128" => rustos_user_abi::syscall::VFS_DEVICE_ACCESS_DRM_RENDER as u64,
         "/dev/null" => VFS_DEVICE_ACCESS_NULL as u64,
         "/dev/urandom" | "/dev/random" => VFS_DEVICE_ACCESS_URANDOM as u64,
         "/dev/zero" => VFS_DEVICE_ACCESS_ZERO as u64,

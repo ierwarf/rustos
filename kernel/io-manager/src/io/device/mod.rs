@@ -195,6 +195,8 @@ user_device_pod! {
     device_abi::DisplayGpuInfo => 64,
     device_abi::DisplayGpuDamage => 16,
     device_abi::DisplayGpuSubmitRequest => 40,
+    device_abi::DisplayGpuExternalSource => 32,
+    device_abi::DisplayGpuSubmitExtRequest => 56,
     device_abi::DisplayGpuCompletionQuery => 264,
 }
 
@@ -249,6 +251,8 @@ mod tests {
         check::<super::device_abi::DisplayGpuInfo>();
         check::<super::device_abi::DisplayGpuDamage>();
         check::<super::device_abi::DisplayGpuSubmitRequest>();
+        check::<super::device_abi::DisplayGpuExternalSource>();
+        check::<super::device_abi::DisplayGpuSubmitExtRequest>();
         check::<super::device_abi::DisplayGpuCompletionQuery>();
     }
 

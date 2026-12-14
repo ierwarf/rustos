@@ -6,7 +6,15 @@ does not treat a passing test as a generic SMP proof. Every row instead binds
 one critical/high system flow, one TLA+ model, one concrete Rust source symbol,
 the exact ordering anchors in that symbol, one Loom proof kernel, and one
 Shuttle schedule test. A row whose decision is an ISA-visible lock-free
-publication also binds an x86_64 herd7 litmus and one order-reversal mutant.
+publication also binds an x86_64 herd7 litmus and one ordering mutant.
+
+`[[atomic_edge]]` entries are local, source-anchored litmus claims in the
+same registry and runner. They pair with the ring proofs where applicable;
+they neither require nor claim a whole TLA+ system flow. They can use
+`x86tso-mixed.cat` for a WB-memory ISA projection or `rc11.cat` (herd's C
+syntax) for a Rust atomic memory-order projection. RC11 provides an independent
+check where Shuttle only samples SC schedules and Loom does not model the
+required SeqCst total order.
 
 ## Admission and bounded execution
 
@@ -23,7 +31,7 @@ The default PR budget is deliberately finite:
 | --- | --- | --- | --- |
 | Loom | 200 branch bound | 1..=10,000 | smallest enumerated interleaving that violates a model assertion |
 | Shuttle PCT | 128 schedules, depth 3 | 16..=2,048 schedules; depth 1..=4; 30 s/scenario | controlled failing schedule, reproducible through Shuttle replay |
-| herd7 | x86_64 x86tso-mixed.cat, 10 s/litmus | 1..=60 s/litmus | exact forbidden-state report and the corresponding mutant result |
+| herd7 | x86_64 `x86tso-mixed.cat` or local `rc11.cat`, 10 s/litmus | 1..=60 s/litmus | exact forbidden-state report and the corresponding mutant result |
 
 The bounds are guardrails, not proof-strength labels. An override outside
 those ranges fails the runner rather than creating an unreviewable long test
@@ -40,12 +48,12 @@ pass is insufficient when a small property alteration also passes.
 
 The herd7 lane applies the same rule at the memory-order boundary. The
 baseline uses an explicit bad outcome and must report Never, with zero positive
-witnesses. Its paired mutant reverses the protocol's publication order and
-must report Sometimes, with a positive witness. A baseline that passes but a
-mutant that is still Never is rejected as a vacuous or mis-specified litmus.
-This is not a claim that the temporary assembly mutant is production Rust
-code; it proves only that the exact stated bad outcome is sensitive to the
-ordering edge being modeled.
+witnesses. Its paired mutant weakens or reverses the relevant order and must
+report Sometimes for the **same** predicate, with a positive witness. The
+checker rejects unregistered litmus files, and the runner rejects missing tests,
+Never/Always mutants and baseline survivors. Where x86 already preserves an
+order, a mutant may move a publication rather than pretending that a Rust
+Acquire-to-Relaxed change weakens the resulting x86 instruction.
 
 ## Scope and non-claims
 
@@ -53,11 +61,12 @@ Loom exhaustively explores the small Rust synchronization abstractions in
 loom-proof-kernel; it is not a complete C11 implementation. Shuttle scales the
 same source-anchored protocols through controlled PCT schedules but is
 probabilistic, so a pass is bug-finding evidence rather than a sound proof.
-herd7 enumerates the explicit x86_64 assembly litmus executions under the
-pinned x86 TSO cat model; it does not prove Rust-to-assembly compilation,
-device DMA ordering, APIC delivery, or a non-x86 target. The source anchors,
-TLA+ flow contracts, and later target KVM/QEMU evidence close different gaps;
-none may be substituted for another.
+herd7 evaluates the explicit x86_64 assembly or C atomic litmus model. An x86
+case assumes coherent WB memory, not WC payloads, UC MMIO, DMA or interrupt
+delivery. RC11 atomic projections do not prove cross-language compiler
+lowering, non-atomic payload validity or socket handoffs. Source anchors,
+TLA+ flow contracts, and target evidence close different gaps; none may be
+substituted for another.
 
 An ISA litmus is intentionally not required for mutex/identity protocols such
 as endpoint revocation, IPC terminal ownership, and generic wait-set arming.
@@ -71,8 +80,9 @@ herdtools.lock pins official herdtools7 release 7.58, its source archive, and
 the matching Ubuntu 7.58-1 amd64 package SHA-256. setup-herdtools.sh verifies
 and extracts that package below build/formal/tools/; it never elevates
 privileges or performs a global install. run-herd.sh accepts only the pinned
-version, uses the tool-reported library directory, and accepts only
-x86tso-mixed.cat.
+version and uses the installed model library (or the pinned source library
+for the extracted package). The checker restricts triangle rows to
+`x86tso-mixed.cat` and local rows to `x86tso-mixed.cat` and `rc11.cat`.
 
 Run the complete pre-QEMU gate with the following two commands after the
 documented OCaml prerequisites are present:

@@ -939,6 +939,26 @@ pub fn call_vfs_ipc_request(request: &VfsIpcRequest) -> Result<VfsServiceRespons
     call_vfs_ipc_request_impl(request, as_bytes(request), None)
 }
 
+/// Socket inode ids are valid only in the publication that minted them.
+/// In particular a rollback must never be replayed into a replacement VFS.
+pub(super) fn call_vfs_socket_path_at_epoch(
+    request: &VfsIpcRequest,
+    epoch: u64,
+) -> LinuxResult<VfsServiceResponse> {
+    let class = ipc_ops::ServiceIpcClass::BulkData;
+    let wire = as_bytes(request);
+    let used = rustos_user_abi::syscall::vfs_short_request_len(request).unwrap_or(wire.len());
+    let response = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+        IPC_SERVICE_VFSD, epoch, &wire[..used], class, class.timeout_ms(),
+    )?;
+    let response = decode_vfs_reply(request.op, response)?;
+    ensure_vfs_status(&response)?;
+    if response.payload_len != 0 || response.remote_id != 0 || response.handle_kind != 0 {
+        return Err(LINUX_EIO);
+    }
+    Ok(response)
+}
+
 /// Build the ordinary WRITE envelope plus a bounded data suffix. Copyin
 /// happens before the I/O begins; callers may fall back to smaller writes
 /// only when this step fails, never after submission.
@@ -2338,6 +2358,95 @@ pub fn open_device_via_devmgrd(path: &str, flags: u64) -> Result<u64, i64> {
             Err(if other.is_none() { LINUX_EINVAL } else { LINUX_EMFILE })
         }
     }
+}
+
+pub fn authorize_render_open_via_devmgrd(
+    flags: u64,
+    context_id: u32,
+) -> Result<crate::user::sysops::render_node::RenderPolicyGrant, i64> {
+    let snapshot = multitask::current_user_snapshot().ok_or(LINUX_ESRCH)?;
+    let owner_generation = snapshot.process_generation();
+    if owner_generation == 0 || context_id == 0 {
+        return Err(LINUX_EINVAL);
+    }
+    let devmgrd_epoch =
+        ipc_ops::service_endpoint_epoch(IPC_SERVICE_DEVMGRD).ok_or(LINUX_ENOSYS)?;
+    let request = rustos_user_abi::syscall::DevmgrdRenderPolicyRequest {
+        version: rustos_user_abi::syscall::DEVMGRD_RENDER_POLICY_ABI_VERSION,
+        op: rustos_user_abi::syscall::DEVMGRD_RENDER_OP_OPEN_ADMIT,
+        pid: snapshot.process_id(),
+        tid: snapshot.thread_id(),
+        owner_generation,
+        open_flags: flags,
+        lease_token: 0,
+        context_id,
+        had_fault: 0,
+        reserved0: 0,
+    };
+    let response_bytes = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+        IPC_SERVICE_DEVMGRD,
+        devmgrd_epoch,
+        as_bytes(&request),
+        ipc_ops::ServiceIpcClass::StateMutation,
+        ipc_ops::ServiceIpcClass::StateMutation.timeout_ms(),
+    )?;
+    let reply = decode_fixed_response::<rustos_user_abi::syscall::DevmgrdRenderPolicyResponse>(
+        response_bytes.as_slice(),
+    )?;
+    if reply.version != rustos_user_abi::syscall::DEVMGRD_RENDER_POLICY_ABI_VERSION {
+        return Err(LINUX_EINVAL);
+    }
+    check_ipc_status(reply.status)?;
+    if reply.lease_token == 0
+        || reply.rights == 0
+        || reply.max_buffer_objects == 0
+        || reply.max_submits_per_sec == 0
+        || reply.max_gpu_bytes == 0
+        || reply.max_visible_bytes == 0
+    {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(crate::user::sysops::render_node::RenderPolicyGrant {
+        lease_token: reply.lease_token,
+        devmgrd_epoch,
+        rights: reply.rights,
+        max_buffer_objects: reply.max_buffer_objects as usize,
+        max_inflight: reply.max_inflight,
+        max_submits_per_sec: reply.max_submits_per_sec,
+        max_gpu_bytes: reply.max_gpu_bytes,
+        max_visible_bytes: reply.max_visible_bytes,
+    })
+}
+
+pub(crate) fn release_render_lease_via_devmgrd(
+    lease_token: u64,
+    devmgrd_epoch: u64,
+    context_id: u32,
+    had_fault: bool,
+) {
+    if lease_token == 0 || devmgrd_epoch == 0 {
+        return;
+    }
+    let stamp = CallerStamp::current_ids_only();
+    let request = rustos_user_abi::syscall::DevmgrdRenderPolicyRequest {
+        version: rustos_user_abi::syscall::DEVMGRD_RENDER_POLICY_ABI_VERSION,
+        op: rustos_user_abi::syscall::DEVMGRD_RENDER_OP_CLOSE_RELEASE,
+        pid: stamp.pid,
+        tid: stamp.tid,
+        owner_generation: 0,
+        open_flags: 0,
+        lease_token,
+        context_id,
+        had_fault: u32::from(had_fault),
+        reserved0: 0,
+    };
+    let _ = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+        IPC_SERVICE_DEVMGRD,
+        devmgrd_epoch,
+        as_bytes(&request),
+        ipc_ops::ServiceIpcClass::InteractiveControl,
+        rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS,
+    );
 }
 
 pub fn ioctl_tty_via_sessiond(fd: u64, request_number: u64, arg: u64) -> Result<u64, i64> {

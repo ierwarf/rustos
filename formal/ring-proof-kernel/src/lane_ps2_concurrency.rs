@@ -18,9 +18,11 @@ macro_rules! ps2_task_model {
     ($tool:ident, $src:ident) => {
         use super::$src::ps2_ownership::{
             BlockedReturn, BlockedWake, DutyKind, OwnerEvent, RunOwnerState, RunOwnerWord,
-            WaitCommitOutcome,
+            WaitCommitOutcome, WakeWaitCustody,
         };
-        use super::$src::ps2_wait_protocol::{self as wait, WaitEpochLeaf, new_wait_epoch_leaf};
+        use super::$src::ps2_wait_protocol::{
+            self as wait, WaitEpochLeaf, WaitInstance, new_wait_epoch_leaf,
+        };
         use $tool::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use $tool::sync::{Arc, Condvar, Mutex};
         use $tool::thread;
@@ -185,6 +187,78 @@ macro_rules! ps2_task_model {
                 }
             }
 
+            /// `CurrentSlot::arm` for an exact typed wait reason.
+            fn arm_reason(&self, kind: u8, id: u64) -> bool {
+                if self.blocked() {
+                    return false;
+                }
+                wait::try_publish_arm(&self.owner, &self.epoch, &self.reason, kind, id)
+            }
+
+            /// Records a fallback retry tuple `(serial, kind, id)` via the real
+            /// `wait::wait_instance`, accepting both `Waiting` and `WakePending`.
+            fn observe_retry_tuple(&self, expected: (u8, u64)) -> Option<(u64, u8, u64)> {
+                let (serial, kind, id) = match wait::wait_instance(
+                    &self.owner,
+                    &self.epoch,
+                    &self.reason,
+                ) {
+                    WaitInstance::Waiting { serial, kind, id }
+                    | WaitInstance::WakePending { serial, kind, id } => (serial, kind, id),
+                    WaitInstance::Idle => return None,
+                };
+                ((kind, id) == expected).then_some((serial, kind, id))
+            }
+
+            /// Executes the repaired typed-wake path against a single token:
+            /// first clear only if holding run custody (`try_clear_typed_if_custody`),
+            /// otherwise publish `Blocked -> Local` and clear only after claim.
+            fn wake_typed_instance(&self, serial: u64, kind: u8, id: u64) -> bool {
+                match wait::try_clear_typed_if_custody(
+                    &self.owner,
+                    &self.epoch,
+                    &self.reason,
+                    &self.since,
+                    serial,
+                    kind,
+                    id,
+                ) {
+                    WakeWaitCustody::Cleared => true,
+                    WakeWaitCustody::Refused => false,
+                    WakeWaitCustody::NeedsBlockedPublish => {
+                        match self.owner.claim_blocked_wake(0, 1, |_| {}, |_, _| {}) {
+                            BlockedWake::Claimed(duty) => {
+                                duty.into_duty().discharge(DutyKind::RunQueue);
+                                self.claims.fetch_add(1, Ordering::Relaxed);
+                                let cleared = wait::clear_typed_after_blocked_publish(
+                                    &self.owner,
+                                    &self.epoch,
+                                    &self.reason,
+                                    &self.since,
+                                    serial,
+                                    kind,
+                                    id,
+                                );
+                                self.run.set();
+                                cleared
+                            }
+                            BlockedWake::AlreadyOwned { .. } => {
+                                wait::try_clear_typed_if_custody(
+                                    &self.owner,
+                                    &self.epoch,
+                                    &self.reason,
+                                    &self.since,
+                                    serial,
+                                    kind,
+                                    id,
+                                ) == WakeWaitCustody::Cleared
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+            }
+
             fn assert_settled_running_or_queued(&self) {
                 let owner = self.owner.load();
                 assert!(owner.state != RunOwnerState::Blocked, "task stranded Blocked: {owner:?}");
@@ -340,6 +414,260 @@ macro_rules! ps2_concurrency {
                     let before = task.owner.load();
                     assert!(!task.wake());
                     assert_eq!(task.owner.load(), before);
+                });
+            }
+
+            /// Two concurrent wake producers racing on the same typed wait:
+            /// Producer A captures `pending` and drops on a transient refusal;
+            /// Producer B hits `pending` and falls back to `wait_instance` retry
+            /// capture (`WakePending { serial, kind, id }`). In every interleaving
+            /// neither loses the wakeup, and a stale token never wakes a later arm.
+            #[test]
+            fn wait_pending_typed_wake_preserves_retry_custody() {
+                $run(|| {
+                    const REPLY_KIND: u8 = 3;
+                    const REPLY_ID: u64 = 0x6010e;
+                    let task = Task::running();
+                    assert!(task.arm_reason(REPLY_KIND, REPLY_ID));
+                    assert_eq!(task.commit_and_return(true), Slept::Blocked);
+
+                    let retry_a = Arc::new(Mutex::new(None));
+                    let retry_b = Arc::new(Mutex::new(None));
+
+                    let a = {
+                        let (task, retry_a) = (task.clone(), retry_a.clone());
+                        thread::spawn(move || {
+                            if let Some(serial) = wait::try_begin_pending(
+                                &task.owner, &task.epoch, &task.reason,
+                                REPLY_KIND, REPLY_ID, None,
+                            ) {
+                                // Simulate transient frame refusal after capturing pending phase.
+                                wait::release_pending(&task.epoch, serial);
+                            }
+                            *retry_a.lock().unwrap() = task.observe_retry_tuple((REPLY_KIND, REPLY_ID));
+                        })
+                    };
+                    let b = {
+                        let (task, retry_b) = (task.clone(), retry_b.clone());
+                        thread::spawn(move || {
+                            if let Some(serial) = wait::try_begin_pending(
+                                &task.owner, &task.epoch, &task.reason,
+                                REPLY_KIND, REPLY_ID, None,
+                            ) {
+                                // Transient refusal while holding pending -> record retry before drop.
+                                *retry_b.lock().unwrap() =
+                                    task.observe_retry_tuple((REPLY_KIND, REPLY_ID));
+                                wait::release_pending(&task.epoch, serial);
+                            } else {
+                                // Racing A's pending phase: fallback MUST still record `(serial, kind, id)`.
+                                *retry_b.lock().unwrap() =
+                                    task.observe_retry_tuple((REPLY_KIND, REPLY_ID));
+                            }
+                        })
+                    };
+                    a.join().unwrap();
+                    b.join().unwrap();
+
+                    let token = retry_b
+                        .lock()
+                        .unwrap()
+                        .or(*retry_a.lock().unwrap())
+                        .expect("refused typed wake must retain a retry observation while still waiting");
+                    let (serial, kind, id) = token;
+                    assert!(
+                        wait::try_begin_pending(&task.owner, &task.epoch, &task.reason, kind, id, Some(serial))
+                            .is_some_and(|captured| {
+                                let ok = task.wake_typed_instance(captured, kind, id);
+                                wait::release_pending(&task.epoch, captured);
+                                ok
+                            }),
+                        "recorded retry token must rescue the waiting task"
+                    );
+                    task.run.park();
+                    task.resume();
+                    task.assert_settled_running_or_queued();
+
+                    // Re-arming the next wait on the same slot cannot be woken by the stale token.
+                    assert!(task.arm_reason(REPLY_KIND, REPLY_ID + 1));
+                    assert!(wait::try_begin_pending(
+                        &task.owner, &task.epoch, &task.reason,
+                        REPLY_KIND, REPLY_ID + 1, Some(serial),
+                    ).is_none());
+                    assert!(task.cancel());
+                });
+            }
+
+            /// A typed wake racing `PairPark` + `restore_paired_wait` (`Paired -> Blocked`)
+            /// must never clear `(kind, id)` or advance `serial` while `Paired` or
+            /// when `Blocked -> Local` refuses, so retry after `PairBreakBlocked`
+            /// preserves the exact wait identity and wakes cleanly.
+            #[test]
+            fn wait_blocked_wake_custody_never_erases_refused_reason() {
+                $run(|| {
+                    const REPLY_KIND: u8 = 3;
+                    const REPLY_ID: u64 = 0x60222;
+                    let task = Task::running();
+                    assert!(task.arm_reason(REPLY_KIND, REPLY_ID));
+                    assert_eq!(task.owner.commit_wait(), WaitCommitOutcome::Committed);
+                    let running = task.owner.load();
+                    let _ = task
+                        .owner
+                        .transition(0, running, OwnerEvent::PairPark, Some(0), |_, _| {})
+                        .unwrap()
+                        .settled();
+
+                    let broken = Arc::new(AtomicBool::new(false));
+                    let breaker = {
+                        let (task, broken) = (task.clone(), broken.clone());
+                        thread::spawn(move || {
+                            let paired = task.owner.load();
+                            assert_eq!(paired.state, RunOwnerState::Paired);
+                            let _ = wait::restore_paired_wait(
+                                &task.owner,
+                                &task.epoch,
+                                &task.reason,
+                                REPLY_KIND,
+                                REPLY_ID,
+                                || {
+                                    task.owner
+                                        .transition(0, paired, OwnerEvent::PairBreakBlocked, None, |_, _| {})
+                                        .unwrap()
+                                        .settled()
+                                },
+                            );
+                            broken.store(true, Ordering::Release);
+                        })
+                    };
+                    let waker = {
+                        let task = task.clone();
+                        thread::spawn(move || {
+                            let woke = wait::try_begin_pending(
+                                &task.owner, &task.epoch, &task.reason,
+                                REPLY_KIND, REPLY_ID, None,
+                            )
+                            .is_some_and(|serial| {
+                                let ok = task.wake_typed_instance(serial, REPLY_KIND, REPLY_ID);
+                                wait::release_pending(&task.epoch, serial);
+                                ok
+                            });
+                            if !woke {
+                                // Refusal while Paired/breaking MUST preserve exact wait identity.
+                                assert!(task.observe_retry_tuple((REPLY_KIND, REPLY_ID)).is_some());
+                            }
+                            woke
+                        })
+                    };
+
+                    breaker.join().unwrap();
+                    let woke_first = waker.join().unwrap();
+                    if !woke_first {
+                        assert!(broken.load(Ordering::Acquire));
+                        let (serial, kind, id) = task
+                            .observe_retry_tuple((REPLY_KIND, REPLY_ID))
+                            .expect("refused wake must leave (kind, id) intact for retry");
+                        let cap = wait::try_begin_pending(
+                            &task.owner, &task.epoch, &task.reason, kind, id, Some(serial),
+                        )
+                        .expect("preserved wait must remain capturable after pair break");
+                        assert!(task.wake_typed_instance(cap, kind, id));
+                        wait::release_pending(&task.epoch, cap);
+                    }
+                    task.run.park();
+                    task.resume();
+                    task.assert_settled_running_or_queued();
+                    assert_eq!(task.claims.load(Ordering::Relaxed), 1);
+                });
+            }
+
+            /// Two-phase reply wait (`Poll 1 -> Arm -> Poll 2 -> Commit/Return`)
+            /// racing reply publication + typed wake + fallback `WakePending` retry:
+            /// Caller always observes `response_ready` and never strands `Blocked`.
+            #[test]
+            fn wait_two_phase_reply_poll_vs_concurrent_pending_retry() {
+                $run(|| {
+                    const REPLY_KIND: u8 = 3;
+                    const REPLY_ID: u64 = 0x60333;
+                    let task = Task::running();
+                    let response_ready = Arc::new(AtomicBool::new(false));
+                    let retry_obs = Arc::new(Mutex::new(None));
+
+                    let replier = {
+                        let (task, response_ready, retry_obs) =
+                            (task.clone(), response_ready.clone(), retry_obs.clone());
+                        thread::spawn(move || {
+                            response_ready.store(true, Ordering::Release);
+                            if let Some(serial) = wait::try_begin_pending(
+                                &task.owner, &task.epoch, &task.reason,
+                                REPLY_KIND, REPLY_ID, None,
+                            ) {
+                                // Model transient refusal on first attempt after arm, or direct wake.
+                                let woke = task.wake_typed_instance(serial, REPLY_KIND, REPLY_ID);
+                                if !woke {
+                                    *retry_obs.lock().unwrap() =
+                                        task.observe_retry_tuple((REPLY_KIND, REPLY_ID));
+                                }
+                                wait::release_pending(&task.epoch, serial);
+                                woke
+                            } else {
+                                *retry_obs.lock().unwrap() =
+                                    task.observe_retry_tuple((REPLY_KIND, REPLY_ID));
+                                false
+                            }
+                        })
+                    };
+
+                    let caller_saw_response = {
+                        if response_ready.load(Ordering::Acquire) {
+                            true
+                        } else if !task.arm_reason(REPLY_KIND, REPLY_ID) {
+                            response_ready.load(Ordering::Acquire)
+                        } else if response_ready.load(Ordering::Acquire) {
+                            let _ = task.cancel();
+                            true
+                        } else {
+                            match task.commit_and_return(true) {
+                                Slept::Ran => {
+                                    // WakeWon or ReturnLocal raced; retry observer or replier woke us.
+                                    false
+                                }
+                                Slept::Blocked => {
+                                    // Blocked after Poll 2: replier / retry service wakes us.
+                                    false
+                                }
+                                Slept::Woken => true,
+                            }
+                        }
+                    };
+
+                    let _ = replier.join().unwrap();
+                    if !caller_saw_response {
+                        if let Some((serial, kind, id)) = *retry_obs.lock().unwrap() {
+                            if let Some(cap) = wait::try_begin_pending(
+                                &task.owner, &task.epoch, &task.reason, kind, id, Some(serial),
+                            ) {
+                                let _ = task.wake_typed_instance(cap, kind, id);
+                                wait::release_pending(&task.epoch, cap);
+                            }
+                        } else if task.owner.load().state == RunOwnerState::Blocked {
+                            // Caller committed right after replier's early check: retry observer
+                            // captured at scheduler entry rescues the still-Blocked waiter.
+                            let (serial, kind, id) = task
+                                .observe_retry_tuple((REPLY_KIND, REPLY_ID))
+                                .expect("blocked caller must keep retryable wait identity");
+                            let cap = wait::try_begin_pending(
+                                &task.owner, &task.epoch, &task.reason, kind, id, Some(serial),
+                            )
+                            .unwrap();
+                            assert!(task.wake_typed_instance(cap, kind, id));
+                            wait::release_pending(&task.epoch, cap);
+                        }
+                        if task.owner.load().state == RunOwnerState::Local {
+                            task.run.park();
+                            task.resume();
+                        }
+                    }
+                    assert!(response_ready.load(Ordering::Acquire));
+                    task.assert_settled_running_or_queued();
                 });
             }
         }

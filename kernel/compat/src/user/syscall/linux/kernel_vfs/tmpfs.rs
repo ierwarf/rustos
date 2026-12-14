@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use super::super::{
-    multitask, LINUX_EACCES, LINUX_EINVAL, LINUX_EIO, LINUX_ENOENT, LINUX_ENOMEM, LINUX_EPERM,
+    multitask, LINUX_EACCES, LINUX_EINVAL, LINUX_ENOENT, LINUX_ENOMEM, LINUX_EPERM,
 };
 use super::types::{
     check_errno_exist, check_errno_isdir, check_errno_nospc, check_errno_notdir,
@@ -31,6 +31,8 @@ pub const RUN_MAX_INODES: u64 = 2048;
 
 const ROOT_INO: u64 = 1;
 const CHUNK_SIZE: usize = 4096;
+/// Staging buffer for promoting a chunked file to a shared memfd.
+const MEMFD_PROMOTE_STAGE_BYTES: usize = 64 * CHUNK_SIZE;
 
 enum FileStorage {
     Chunks {
@@ -708,6 +710,12 @@ impl TmpFs {
     }
 
     pub fn unlink(&self, parent_ino: u64, name: &str, ident: &VfsIdentity) -> Result<(), i64> {
+        self.unlink_matching(parent_ino, name, ident, None)
+    }
+
+    pub(super) fn unlink_matching(
+        &self, parent_ino: u64, name: &str, ident: &VfsIdentity, socket_ino: Option<u64>,
+    ) -> Result<(), i64> {
         if name.is_empty() || name == "." || name == ".." {
             return Err(LINUX_EINVAL);
         }
@@ -719,6 +727,9 @@ impl TmpFs {
             };
             let &child_ino = children.get(name).ok_or(LINUX_ENOENT)?;
             let child = st.inodes.get(&child_ino).ok_or(LINUX_ENOENT)?;
+            if socket_ino.is_some_and(|ino| ino != child_ino || child.kind != VfsNodeKind::Socket) {
+                return Err(116); // ESTALE: a failed bind cannot unlink a different inode.
+            }
             if child.kind == VfsNodeKind::Directory {
                 return Err(check_errno_isdir());
             }
@@ -1322,73 +1333,60 @@ impl TmpFs {
     /// Promotes a regular `TmpFs` inode to a shared `MemfdHandle` (if not already
     /// promoted) so `MAP_SHARED` maps the exact same frames as future reads/writes.
     pub fn ensure_shared_memfd(&self, ino: u64) -> Result<multitask::MemfdHandle, i64> {
-        let snapshot = {
-            let st = self.state.lock();
-            let node = st.inodes.get(&ino).ok_or(LINUX_ENOENT)?;
-            match &node.payload {
-                TmpNodePayload::Regular(FileStorage::Memfd { handle, .. }) => {
-                    return Ok(handle.clone());
-                }
-                TmpNodePayload::Regular(FileStorage::Chunks { len, chunks }) => {
-                    let mut copy = Vec::with_capacity(chunks.len());
-                    for (&idx, buf) in chunks {
-                        copy.push((idx, buf.as_ref().clone()));
-                    }
-                    (*len, copy)
-                }
-                _ => return Err(LINUX_ENODEV),
-            }
-        };
-        let (len, chunks_copy) = snapshot;
         let charge_group = multitask::current_user_job_charge_group();
         let name = alloc::format!("tmpfs:{}:{}", self.mount_point, ino);
+        // The state lock is held while the bytes move, so a concurrent write cannot be
+        // lost between the copy and the payload swap. The copy goes through one bounded
+        // staging buffer: a whole-file snapshot needs one allocation as large as the
+        // file, which a fragmented kernel heap cannot satisfy for a large download.
+        let mut st = self.state.lock();
+        let prev_used = st.used_bytes;
+        let node = st.inodes.get_mut(&ino).ok_or(LINUX_ENOENT)?;
+        let (len, chunks) = match &node.payload {
+            TmpNodePayload::Regular(FileStorage::Memfd { handle, .. }) => {
+                return Ok(handle.clone());
+            }
+            TmpNodePayload::Regular(FileStorage::Chunks { len, chunks }) => (*len, chunks),
+            _ => return Err(LINUX_ENODEV),
+        };
         let handle = multitask::MemfdHandle::new(name, false, charge_group);
         let target_len = usize::try_from(len).map_err(|_| LINUX_EINVAL)?;
-        for (idx, chunk) in chunks_copy {
-            let start = usize::try_from(idx * (CHUNK_SIZE as u64)).map_err(|_| LINUX_EINVAL)?;
+        let mut stage = Vec::new();
+        stage.try_reserve_exact(MEMFD_PROMOTE_STAGE_BYTES).map_err(|_| LINUX_ENOMEM)?;
+        let mut stage_start = 0usize;
+        for (&idx, buf) in chunks {
+            let start = usize::try_from(idx.saturating_mul(CHUNK_SIZE as u64))
+                .map_err(|_| LINUX_EINVAL)?;
             let end = (start + CHUNK_SIZE).min(target_len);
-            if end > start {
-                handle.write_at(start, &chunk[..end - start]).map_err(map_memfd_err)?;
+            if end <= start {
+                continue;
             }
+            let contiguous = !stage.is_empty() && stage_start + stage.len() == start;
+            if !stage.is_empty()
+                && (!contiguous || stage.len() + (end - start) > MEMFD_PROMOTE_STAGE_BYTES)
+            {
+                handle.write_at(stage_start, &stage).map_err(map_memfd_err)?;
+                stage.clear();
+            }
+            if stage.is_empty() {
+                stage_start = start;
+            }
+            stage.extend_from_slice(&buf[..end - start]);
+        }
+        if !stage.is_empty() {
+            handle.write_at(stage_start, &stage).map_err(map_memfd_err)?;
         }
         if target_len > 0 && handle.len() < target_len {
             handle.truncate(target_len).map_err(map_memfd_err)?;
         }
-
-        let mut st = self.state.lock();
-        let prev_used = st.used_bytes;
-        let mut next_used = None;
-        let res = {
-            let node = st.inodes.get_mut(&ino).ok_or(LINUX_ENOENT)?;
-            match &mut node.payload {
-                TmpNodePayload::Regular(FileStorage::Memfd { handle: existing, .. }) => {
-                    Ok(existing.clone())
-                }
-                TmpNodePayload::Regular(slot @ FileStorage::Chunks { .. }) => {
-                    let mut old_chunks = 0_u64;
-                    if let FileStorage::Chunks { chunks, .. } = slot {
-                        old_chunks = chunks.len() as u64;
-                    }
-                    let reserved_bytes = len.div_ceil(TMPFS_BLOCK_SIZE) * TMPFS_BLOCK_SIZE;
-                    let old_bytes = old_chunks * (CHUNK_SIZE as u64);
-                    next_used = Some(
-                        prev_used
-                            .saturating_sub(old_bytes)
-                            .saturating_add(reserved_bytes),
-                    );
-                    *slot = FileStorage::Memfd {
-                        handle: handle.clone(),
-                        reserved_bytes,
-                    };
-                    Ok(handle)
-                }
-                _ => Err(LINUX_EIO),
-            }
-        };
-        if let Some(u) = next_used {
-            st.used_bytes = u;
-        }
-        res
+        let old_bytes = (chunks.len() as u64) * (CHUNK_SIZE as u64);
+        let reserved_bytes = len.div_ceil(TMPFS_BLOCK_SIZE) * TMPFS_BLOCK_SIZE;
+        node.payload = TmpNodePayload::Regular(FileStorage::Memfd {
+            handle: handle.clone(),
+            reserved_bytes,
+        });
+        st.used_bytes = prev_used.saturating_sub(old_bytes).saturating_add(reserved_bytes);
+        Ok(handle)
     }
 }
 

@@ -1,0 +1,15 @@
+# Stream B: the anonymous pager's frame-shortage episode word against a concurrent recovery.
+source	b_pager_geometry	lane_b_pager	0	loom,shuttle	kernel/compat/src/pager/geometry.rs	the shortage_window decision the episode word applies (also proven by Kani in mm2_pager_geometry)
+rule	b_pager_geometry	pub(super)	pub
+mirror	b_pager_geometry	kernel/mm/src/memory/address_space/huge.rs	pub const ANON_HUGE_BYTES: u64 = 2 * 1024 * 1024;
+mirror	b_pager_geometry	kernel/mm/src/memory/address_space/pager_fault_mapping.rs	pub const ANON_FOLIO_BYTES: u64 = phys::ANON_FOLIO_PAGES as u64 * PAGE_4KIB_U64;
+mirror	b_pager_geometry	kernel/mm/src/memory/phys.rs	pub(crate) const ANON_FOLIO_PAGES: usize = 16;
+source	b_pager_shortage	lane_b_pager	0	loom,shuttle	kernel/compat/src/pager/shortage.rs	frame-shortage episode start and last-seen words shared by every faulting CPU
+rule	b_pager_shortage	pub(super)	pub
+rule	b_pager_shortage	super::geometry::shortage_window	super::b_pager_geometry::shortage_window
+mirror	b_pager_shortage	kernel/compat/src/pager.rs	static SHORTAGE: ShortageEpisode = ShortageEpisode::new();
+mirror	b_pager_shortage	kernel/compat/src/pager.rs	let (since, within_grace) = SHORTAGE.record_empty_supply(now);
+mirror	b_pager_shortage	kernel/compat/src/pager.rs	fn frame_supply_recovered() {\n    SHORTAGE.recovered();
+proof	b-pager-shortage-recovery-sticks	loom+shuttle	b_pager_shortage	b_pager_shortage_recovery_is_not_undone	a recovery racing a fault that decides from the pre-recovery episode start is never overwritten, so the next shortage gets its full grace window
+proof	b-pager-shortage-concurrent-faults	loom+shuttle	b_pager_shortage	b_pager_shortage_concurrent_faults_keep_one_episode	two faults recording an empty supply concurrently keep one episode start and never report a window longer than the real elapsed time
+proof	b-pager-shortage-exhaustion-refuses	loom+shuttle	b_pager_geometry	b_pager_shortage_exhaustion_refuses_concurrent_faults	faults that race after the grace expired inside one unbroken episode are all refused with the original episode start, so real exhaustion is never retried forever

@@ -94,6 +94,10 @@ impl ProcessLoadError {
             Self::AddressSpace(AddressSpaceError::OutOfFrames) => {
                 "process frame allocator is exhausted"
             }
+            Self::AddressSpace(AddressSpaceError::ForkMetadataAllocation) => "fork metadata allocation failed",
+            Self::AddressSpace(AddressSpaceError::CowMappingPoolExhausted) => "fork COW mapping records are exhausted",
+            Self::AddressSpace(AddressSpaceError::ForkRootQuota) => "fork root charge was refused",
+            Self::AddressSpace(AddressSpaceError::CowAliasCountOverflow) => "fork COW alias count overflow",
             Self::AddressSpace(AddressSpaceError::InvalidFrameOwnership) => {
                 "process address space frame ownership is corrupted"
             }

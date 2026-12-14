@@ -34,6 +34,11 @@ mod proc_broker_ops;
 mod runtime_maintenance;
 mod scheduler_ops;
 pub(super) mod service_ops;
+pub(crate) use service_ops::ipc_helpers::{
+    authorize_render_open_via_devmgrd, release_render_lease_via_devmgrd,
+};
+pub(crate) use mm_broker_ops::unmap_pool_holder;
+pub(crate) use service_ops::sync_file::{export_completed_virtgpu_fence, is_completed_sync_file};
 mod stream_tx;
 mod smp_qualification_ops;
 mod proc_exit_watch;
@@ -448,6 +453,7 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
             syscall_linux_vfs_pread64(rdi, rsi, rdx, r10)
         }
         linux_abi::SYS_NANOSLEEP => syscall_linux_nanosleep(rdi, rsi),
+        linux_abi::SYS_ALARM => syscall_linux_alarm(rdi),
         linux_abi::SYS_GETPID => syscall_linux_getpid(),
         linux_abi::SYS_FORK => syscall_linux_fork(frame),
         linux_abi::SYS_VFORK => syscall_linux_vfork(frame),

@@ -93,10 +93,12 @@ impl VfsState {
             if let Some((bytes, overflowed)) =
                 self.win32_dir_watches.drain_serialized(request.remote_id, max_bytes)
             {
-                response.value = u64::from(overflowed);
                 if !bytes.is_empty() {
                     write_vfs_payload_bytes(response, &bytes);
                 }
+                // After the payload write: it sets `value` to the payload
+                // length, which the caller would read as "overflowed".
+                response.value = u64::from(overflowed);
                 response.status = 0;
                 return;
             }
@@ -279,7 +281,11 @@ impl VfsState {
                 return;
             }
         }
-        let check_create_existed = if self.inotify.total_watch_count() > 0
+        // A Win32 directory watch needs the same "did this open create the
+        // file" verdict as an inotify watch: without it `IN_CREATE` is never
+        // emitted and `FILE_ACTION_ADDED` is never delivered.
+        let check_create_existed = if (self.inotify.total_watch_count() > 0
+            || self.win32_dir_watches.has_any())
             && (request.arg0 & linux_abi::O_CREAT) != 0
             && !self.handles.contains_key(&request.arg3)
         {
@@ -1483,6 +1489,32 @@ impl VfsState {
         }
     }
 
+    fn vfs_lookup_unix_socket(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        const ECONNREFUSED: i32 = 111;
+        let result = (|| {
+            if request.flags != 0 || request.remote_id != 0 || !is_at_fdcwd(request.dirfd)
+                || request.arg0 != 0 || request.arg1 != 0 || request.arg2 != 0 || request.payload_len != 0
+            {
+                return Err(EINVAL);
+            }
+            let raw = vfs_request_path(request).ok_or(EINVAL)?;
+            let path = self.resolve_path_follow(request, request.dirfd, raw, true)?;
+            // Check kind, permission and identity from the same metadata.
+            // Do not authorize one pathname observation and return another.
+            let metadata = lock_vfs_storage().metadata(&path)?;
+            if metadata.kind != RemoteKind::Socket {
+                return Err(ECONNREFUSED);
+            }
+            let inode = metadata.fs.ok_or(EIO)?;
+            check_metadata_permission(metadata, request, 2, false)?;
+            Ok((metadata.dev, inode.node_id))
+        })();
+        match result {
+            Ok((mount, node)) => { response.value = mount; response.aux = node; }
+            Err(errno) => response.status = errno,
+        }
+    }
+
     fn resolve_proc_exe_target(
         &self,
         request: &VfsIpcRequest,
@@ -1672,6 +1704,21 @@ impl VfsState {
                     }
                     return;
                 }
+                if path.starts_with("/sys/") {
+                    drop(storage);
+                    match vfsd::sys_render::lookup(path.as_str(), crate::render_identity().as_ref()) {
+                        Some(vfsd::sys_render::SysNode::Symlink(target)) => {
+                            write_vfs_payload_bytes(response, target.as_bytes());
+                            return;
+                        }
+                        Some(_) => {
+                            response.status = EINVAL;
+                            return;
+                        }
+                        None => {}
+                    }
+                    storage = lock_vfs_storage();
+                }
                 response.status = match storage.metadata(path.as_str()) {
                     Ok(_) => EINVAL,
                     Err(errno) => errno,
@@ -1757,10 +1804,17 @@ impl VfsState {
                 return;
             }
         };
+        let rollback = request.op == rustos_user_abi::syscall::VFS_IPC_OP_UNIX_SOCKET_ROLLBACK;
+        if rollback && (request.flags != 0 || request.remote_id != 0 || !is_at_fdcwd(request.dirfd)
+            || request.arg0 != 0 || request.payload_len != 0)
+        {
+            response.status = EINVAL;
+            return;
+        }
         let remove_dir = (request.flags & linux_abi::AT_REMOVEDIR as u32) != 0;
         let mut storage = lock_vfs_storage();
         if let Err(e) = check_parent(&mut storage, &path, request, true) { response.status = e; return; }
-        if request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0 {
+        if rollback || request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0 {
             // A delayed bind rollback may not unlink a replacement inode.
             if request.arg1 == 0 || request.arg2 == 0 {
                 response.status = EINVAL;
@@ -2340,21 +2394,12 @@ impl VfsState {
         };
         let attrs = FsCreateAttrs::new(request.arg0 as u32, request.euid, request.egid);
         let mut storage = lock_vfs_storage();
-        response.status = match check_parent(&mut storage, &path, request, false) { Ok(()) => storage.mknod_path(&path, request.arg0, attrs), Err(e) => e };
-        if response.status == 0
-            && request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0
+        match check_parent(&mut storage, &path, request, false)
+            .and_then(|()| storage.mknod_path(&path, request.arg0, attrs))
         {
-            match storage.metadata(path.as_str()) {
-                Ok(metadata) => {
-                    if let Some(fs) = metadata.fs {
-                        response.value = metadata.dev;
-                        response.aux = fs.node_id;
-                    } else {
-                        response.status = EIO;
-                    }
-                }
-                Err(errno) => response.status = errno,
-            }
+            Ok(Some((mount, node))) => { response.value = mount; response.aux = node; }
+            Ok(None) => {}
+            Err(errno) => response.status = errno,
         }
         drop(storage);
         if response.status == 0 {

@@ -128,7 +128,7 @@ pub use frame_descriptor_ledger::{
     TableClaim, claim_data_leaf, claim_lazy_table_record, commit_cow_mapping,
     data_leaf_census, data_leaf_count, data_leaf_cow_identity, data_leaf_is_owned, lazy_table_record_count,
     lazy_table_record_is_owned, pop_lazy_table_record, prepare_shared_alias,
-    prepare_shared_alias_run,
+    prepare_shared_alias_run, grow_cow_mapping_pool, MappingGrowth,
     promote_cow_mapping_in_place, publish_data_leaf, publish_lazy_table_record,
     publish_shared_alias, publish_shared_alias_run,
     register_data_leaf_root,
@@ -140,6 +140,7 @@ pub use frame_descriptor_ledger::{
 use frame_descriptor_ledger::{CowMappingRecord, FRAME_DESCRIPTORS, FrameDescriptorRecord};
 
 mod frame_batch_profile;
+mod cache_custody;
 mod frame_cache;
 mod free_word_index;
 mod refill_transition;
@@ -1066,25 +1067,31 @@ impl PhysAllocatorState {
         let frame_index = self.geo.validate_release(phys)?;
         // The `cached` bit arbitrates against a concurrent release of the same
         // frame through a CPU cache: whoever sets it first owns the release.
-        if self.geo.cached.test_and_set(frame_index) {
-            return Err(FreeFrameError::AlreadyFree);
-        }
-        if !self.is_used(frame_index) {
-            self.geo.cached.clear(frame_index);
+        if !cache_custody::claim_release(
+            || self.geo.cached.test_and_set(frame_index),
+            || self.is_used(frame_index),
+            || self.geo.cached.clear(frame_index),
+        ) {
             return Err(FreeFrameError::AlreadyFree);
         }
         self.return_to_central_locked(frame_index);
-        self.geo.cached.clear(frame_index);
         Ok(())
     }
 
     /// Marks a used (allocated or cached) frame free in the central bitmap.
-    /// Clearing `used` before the caller clears `cached` keeps a racing
-    /// duplicate release rejected throughout the transition.
+    /// Clearing `used` before `cached` keeps a racing duplicate release
+    /// rejected throughout the transition.
     fn return_to_central_locked(&mut self, frame_index: usize) {
-        self.set_free(frame_index);
-        self.free_frames = self.free_frames.saturating_add(1);
-        self.next_hint = self.next_hint.min(frame_index);
+        let cached = self.geo.cached;
+        cache_custody::return_claim(
+            frame_index,
+            |frame| {
+                self.set_free(frame);
+                self.free_frames = self.free_frames.saturating_add(1);
+                self.next_hint = self.next_hint.min(frame);
+            },
+            |frame| cached.clear(frame),
+        );
     }
 
     /// Refills a CPU cache one bitmap word at a time. Publish each cached bit

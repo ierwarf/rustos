@@ -18,7 +18,11 @@ pid_file="$run_dir/block.pid"
 #                    owned by the built-in `virtio-pci` + `virtio_blk` drivers
 # The relay repeats the classification from the bound drivers and refuses any
 # other combination, so this script only decides how many functions to expect
-# and which drivers to admit.
+# and which drivers to admit. The signed block header names how many disks the
+# transport carries; the relay requires exactly that many admitted controllers
+# (disk N is the Nth in PCI-path order) and refuses any other count, so this
+# script only bounds the count by the transport's eight-disk limit.
+max_controllers=8
 storage_controller_class() {
     device=$1
     [ -r "$device/class" ] || return 1
@@ -68,8 +72,8 @@ load_storage_controller() {
         [ -r "$device/modalias" ] || continue
         class=$(storage_controller_class "$device") || continue
         found=$((found + 1))
-        [ "$found" -eq 1 ] || {
-            echo "rustos-dvm-block: ambiguous assigned storage controllers" >&2
+        [ "$found" -le "$max_controllers" ] || {
+            echo "rustos-dvm-block: too many assigned storage controllers" >&2
             return 1
         }
         if [ ! -L "$device/driver" ]; then
@@ -102,14 +106,14 @@ load_storage_controller() {
                 ;;
         esac
     done
-    [ "$found" -eq 1 ]
+    [ "$found" -ge 1 ]
 }
 
 start() {
     count=$(storage_controller_count)
     [ "$count" -ne 0 ] || return 0
-    [ "$count" -eq 1 ] || {
-        echo "rustos-dvm-block: expected exactly one assigned controller, found $count" >&2
+    [ "$count" -le "$max_controllers" ] || {
+        echo "rustos-dvm-block: expected at most $max_controllers assigned controllers, found $count" >&2
         return 1
     }
     mkdir -p "$run_dir" && chmod 0700 "$run_dir" || return 1

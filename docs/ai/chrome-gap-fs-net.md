@@ -56,8 +56,8 @@ Launch directories are ensured on every launch (a successful previous mkdir is
 not cached across deletion or remount); without a writable `/data` the profile
 moves to a verified per-uid TmpFs directory, and with no usable root the launch
 fails with the real errno instead of starting Chrome with a dead `HOME`. Ordinary build/boot does not run Chrome.
-`kvm-run --writable-storage --data-disk <path>` and the corresponding smoke
-options preserve partition 2 while refreshing the boot partition. Existing
+`kvm-run --os-disk <path>` and the corresponding smoke
+options preserve `C:` (partition 2) while refreshing the system partition. Existing
 images are layout/CRC validated; publication uses an exclusive same-directory
 temporary file, never a predictable truncating `.partial` sibling.
 
@@ -199,8 +199,8 @@ short trace does not waive their requested compatibility tests.
    Reproduce with:
 
    ```sh
-   cargo xtask kvm-smoke --chrome-compat-probe --chrome-probe-persist first --data-disk <path>
-   cargo xtask kvm-smoke --chrome-compat-probe --chrome-probe-persist second --data-disk <same path>
+   cargo xtask kvm-smoke --chrome-compat-probe --chrome-probe-persist first --os-disk <path>
+   cargo xtask kvm-smoke --chrome-compat-probe --chrome-probe-persist second --os-disk <same path>
    ```
 
    A missing/corrupt second-boot marker is failure, not another first-boot pass.

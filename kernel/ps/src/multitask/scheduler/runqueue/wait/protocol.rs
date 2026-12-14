@@ -22,8 +22,49 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::ownership::RunOwnerWord;
+use super::super::ownership::{RunOwnerState, WakeWaitCustody};
 use crate::multitask::irq_leaf::IrqLeaf;
 use nucleus_core::util::lockdep::LockClass;
+
+/// What a wake or retry observed about a task's current wait instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::multitask::scheduler) enum WaitInstance {
+    /// No wait is published (or the owner is terminal): nothing to wake.
+    Idle,
+    /// Another typed wake currently owns this wait's publication phase,
+    /// while the exact wait identity remains live for fallback retry capture.
+    WakePending { serial: u64, kind: u8, id: u64 },
+    /// The exact wait instance: arm epoch plus reason kind and object.
+    Waiting { serial: u64, kind: u8, id: u64 },
+}
+
+pub(super) fn wait_instance(
+    owner: &RunOwnerWord,
+    epoch: &WaitEpochLeaf,
+    reason_id: &AtomicU64,
+) -> WaitInstance {
+    with_epoch(epoch, |state| {
+        let observed = owner.load();
+        let kind = observed.wait_reason_kind;
+        // ORDERING: Acquire pairs with the Release store in arm/restore/clear.
+        let id = reason_id.load(Ordering::Acquire);
+        if kind == 0 || observed.state.is_terminal() {
+            WaitInstance::Idle
+        } else if state.pending.is_some() {
+            WaitInstance::WakePending {
+                serial: state.serial,
+                kind,
+                id,
+            }
+        } else {
+            WaitInstance::Waiting {
+                serial: state.serial,
+                kind,
+                id,
+            }
+        }
+    })
+}
 
 pub(in crate::multitask) struct State {
     pub(super) serial: u64,
@@ -179,5 +220,130 @@ pub(super) fn clear_wake(
         }
         state.serial = next;
         true
+    })
+}
+
+/// Clears an untyped wake only if the task already holds run custody
+/// (`holds_run_custody()`), leaving `Blocked`/`Paired` wait identity intact.
+pub(super) fn try_clear_wake_if_custody(
+    owner: &RunOwnerWord,
+    epoch: &WaitEpochLeaf,
+    reason_id: &AtomicU64,
+    blocked_since: &AtomicU64,
+) -> WakeWaitCustody {
+    with_epoch(epoch, |state| {
+        let next = state.serial.checked_add(1).expect("scheduler wait wake epoch exhausted");
+        let custody = owner.wake_wait_if_run_custody();
+        if custody == WakeWaitCustody::Cleared {
+            // ORDERING: all scalar payload withdrawal remains inside this SAME leaf.
+            blocked_since.store(0, Ordering::Release);
+            reason_id.store(0, Ordering::Release);
+            state.serial = next;
+        }
+        custody
+    })
+}
+
+pub(super) fn try_begin_pending(
+    owner: &RunOwnerWord,
+    epoch: &WaitEpochLeaf,
+    reason_id: &AtomicU64,
+    kind: u8,
+    id: u64,
+    expected_serial: Option<u64>,
+) -> Option<u64> {
+    if kind == 0 {
+        return None;
+    }
+    with_epoch(epoch, |state| {
+        let observed = owner.load();
+        if state.pending.is_some()
+            || expected_serial.is_some_and(|serial| serial != state.serial)
+            || observed.wait_reason_kind != kind
+            || reason_id.load(Ordering::Acquire) != id
+            || observed.state.is_terminal()
+        {
+            return None;
+        }
+        state.serial.checked_add(1)?;
+        state.pending = Some(state.serial);
+        Some(state.serial)
+    })
+}
+
+pub(super) fn release_pending(epoch: &WaitEpochLeaf, serial: u64) {
+    with_epoch(epoch, |state| {
+        assert_eq!(
+            state.pending,
+            Some(serial),
+            "original typed wake publication lost its owner"
+        );
+        state.pending = None;
+    });
+}
+
+/// Clears a pending typed wake only if it matches `(serial, kind, id)` and the
+/// task already holds run custody; otherwise leaves epoch/payload untouched.
+pub(super) fn try_clear_typed_if_custody(
+    owner: &RunOwnerWord,
+    epoch: &WaitEpochLeaf,
+    reason_id: &AtomicU64,
+    blocked_since: &AtomicU64,
+    serial: u64,
+    kind: u8,
+    id: u64,
+) -> WakeWaitCustody {
+    with_epoch(epoch, |state| {
+        let observed = owner.load();
+        if state.pending != Some(serial)
+            || state.serial != serial
+            || observed.wait_reason_kind != kind
+            || reason_id.load(Ordering::Acquire) != id
+            || observed.state.is_terminal()
+        {
+            return WakeWaitCustody::Refused;
+        }
+        let Some(next) = state.serial.checked_add(1) else {
+            return WakeWaitCustody::Refused;
+        };
+        let custody = owner.wake_wait_if_run_custody();
+        if custody == WakeWaitCustody::Cleared {
+            // ORDERING: all scalar payload withdrawal remains inside this SAME leaf.
+            blocked_since.store(0, Ordering::Release);
+            reason_id.store(0, Ordering::Release);
+            state.serial = next;
+        }
+        custody
+    })
+}
+
+/// Completes clearing a pending typed wake after `Blocked -> Local/RemoteQueued`
+/// has already committed (while queue lock or unpublished mailbox custody still
+/// prevents the task from running and arming a newer wait).
+pub(super) fn clear_typed_after_blocked_publish(
+    owner: &RunOwnerWord,
+    epoch: &WaitEpochLeaf,
+    reason_id: &AtomicU64,
+    blocked_since: &AtomicU64,
+    serial: u64,
+    kind: u8,
+    id: u64,
+) -> bool {
+    with_epoch(epoch, |state| {
+        let observed = owner.load();
+        if state.pending != Some(serial)
+            || state.serial != serial
+            || observed.state == RunOwnerState::Blocked
+            || !observed.state.holds_run_custody()
+            || (observed.wait_reason_kind != kind && observed.wait_reason_kind != 0)
+            || reason_id.load(Ordering::Acquire) != id
+        {
+            return false;
+        }
+        assert!(
+            state.advance(),
+            "scheduler wait epoch exhausted during blocked wake publish"
+        );
+        clear_wake_locked(owner, reason_id, blocked_since)
     })
 }

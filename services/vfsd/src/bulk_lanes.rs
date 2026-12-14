@@ -107,6 +107,7 @@ static LANE_POOL: PoolStart = PoolStart::new();
 /// One read: the caller's buffer split into storaged-call-sized chunks.
 struct LaneJob {
     cursor: ChunkCursor,
+    disk: u32,
     generation: u64,
     base_lba: u64,
     block_size: usize,
@@ -142,6 +143,7 @@ static WORK: AtomicU32 = AtomicU32::new(0);
 /// lanes. `None` means lanes are unavailable right now and the caller must read
 /// sequentially; the buffer is untouched in that case.
 pub(super) fn read_parallel(
+    disk: u32,
     generation: u64,
     block_size: usize,
     chunk_blocks: u64,
@@ -161,6 +163,7 @@ pub(super) fn read_parallel(
     let slot = JOB_SLOTS_TABLE.iter().find_map(JobSlot::reserve)?;
     let job = LaneJob {
         cursor,
+        disk,
         generation,
         base_lba: lba,
         block_size,
@@ -186,6 +189,7 @@ pub(super) fn read_parallel(
 /// `request` is pre-initialized with the calling thread's PID/TID so each chunk
 /// updates only `arg0..=arg2` instead of zeroing 4 KiB and invoking `gettid`.
 fn run_lane(job: &LaneJob, request: &mut CommercialMaxProtocolRequest, response: &mut [u64]) {
+    request.header.set_storaged_disk(job.disk);
     request.arg0 = job.generation;
     while let Some(index) = job.cursor.claim() {
         let result = if job.cursor.error() == 0 {

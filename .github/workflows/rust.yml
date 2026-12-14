@@ -51,8 +51,14 @@ jobs:
           ${{ runner.os }}-cargo-
     - name: Check RustOS config
       run: cargo xtask config check
+    - name: Check OS hot-path source costs
+      run: cargo xtask cost-check --report static-cost-report.json
     - name: Check OS build
       run: cargo xtask check
+    - name: Test DVM DMA-BUF retirement
+      run: |
+        cc -std=c11 -Wall -Wextra -Werror formal/dvm-app-retire-test.c -o /tmp/dvm-app-retire-test
+        /tmp/dvm-app-retire-test
     - name: Run Python host tooling tests
       run: |
         python3 tools/agent/test_kvm_ab.py

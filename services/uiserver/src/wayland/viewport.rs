@@ -71,6 +71,69 @@ pub(super) fn map_buffer(
 /// (e.g. a `2880x1720` buffer at `buffer_scale=1` with `destination=(1440, 860)`
 /// on `output_scale=2`) hit this exact 1:1 identity and need neither a 20 MiB
 /// resample allocation nor full-buffer SHM reads on partial damage.
+/// Resolve `(source_rect, output_width, output_height)` for a zero-copy
+/// `VIRTGPU_PRIME` DMA-BUF surface without reading or resampling pixels on CPU.
+pub(super) fn virgl_viewport_geometry(
+    width: usize,
+    height: usize,
+    mapping: BufferMapping,
+    viewport: &ViewportState,
+    output_scale: usize,
+) -> Result<(Rect, usize, usize), ViewportError> {
+    let scale = mapping.scale;
+    let output_scale = output_scale.max(1);
+    if scale == 0 || mapping.transform != 0 || width == 0 || height == 0 {
+        return Err(ViewportError::BufferSize);
+    }
+    let (sw, sh) = (width.div_ceil(scale), height.div_ceil(scale));
+    let (sx, sy, cw, ch) = match viewport.source {
+        Some(src)
+            if src.x >= 0.0
+                && src.y >= 0.0
+                && src.x + src.width <= sw as f64 + 1e-9
+                && src.y + src.height <= sh as f64 + 1e-9 =>
+        {
+            (src.x, src.y, src.width, src.height)
+        }
+        Some(_) => return Err(ViewportError::OutOfBuffer),
+        None => (0.0, 0.0, sw as f64, sh as f64),
+    };
+    let (logical_dw, logical_dh) = match viewport.destination {
+        Some(size) => size,
+        None if cw.fract() == 0.0 && ch.fract() == 0.0 => (cw as usize, ch as usize),
+        None => return Err(ViewportError::BadSize),
+    };
+    let (dw, dh) = (
+        logical_dw
+            .checked_mul(output_scale)
+            .ok_or(ViewportError::BadSize)?,
+        logical_dh
+            .checked_mul(output_scale)
+            .ok_or(ViewportError::BadSize)?,
+    );
+    let _ = checked_wayland_pixel_count(dw, dh).ok_or(ViewportError::BadSize)?;
+    let bx = (sx * scale as f64).round().max(0.0) as usize;
+    let by = (sy * scale as f64).round().max(0.0) as usize;
+    let bw = (cw * scale as f64).round().max(1.0) as usize;
+    let bh = (ch * scale as f64).round().max(1.0) as usize;
+    let source_rect = Rect {
+        x: bx,
+        y: by,
+        width: bw,
+        height: bh,
+    }
+    .intersect(Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    });
+    if source_rect.is_empty() {
+        return Err(ViewportError::OutOfBuffer);
+    }
+    Ok((source_rect, dw, dh))
+}
+
 pub(super) fn is_identity_output_mapping(
     width: usize,
     height: usize,

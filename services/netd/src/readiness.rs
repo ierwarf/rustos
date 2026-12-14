@@ -137,13 +137,6 @@ fn observe(
 }
 
 impl NetState {
-    pub(super) fn tcp_stream_writable(&mut self, token: u64) -> bool {
-        self.inet_sockets.mark_dirty(token);
-        self.record_readiness_changes();
-        matches!(self.readiness_observations.get(&token),
-            Some(Readiness::Inet(ready)) if ready.can_send)
-    }
-
     pub(super) fn record_readiness_changes(&mut self) {
         let stack_advanced = self
             .inet

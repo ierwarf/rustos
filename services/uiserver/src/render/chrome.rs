@@ -293,7 +293,7 @@ pub(super) fn draw_wayland_window(
     // into the topbar or dock.
     let blit_w = window.width.min(client_rect.width);
     let blit_h = window.height.min(client_rect.height);
-    if blit_w == 0 || blit_h == 0 {
+    if blit_w == 0 || blit_h == 0 || window.pixels.is_empty() {
         return;
     }
     canvas.draw_surface_premultiplied(

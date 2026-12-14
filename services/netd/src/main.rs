@@ -373,6 +373,10 @@ struct SocketOptions {
     ip_ttl: i32,
     ip_pktinfo: bool,
     ip_recvtos: bool,
+    /// `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` (`IP_PMTUDISC_*`). Recorded and
+    /// read back; netd never fragments, so every mode sends the same packets.
+    ip_mtu_discover: i32,
+    ipv6_mtu_discover: i32,
     ip_multicast_if: [u8; 4],
     ip_multicast_ttl: i32,
     ip_multicast_loop: bool,
@@ -414,6 +418,8 @@ impl Default for SocketOptions {
             ip_ttl: 64,
             ip_pktinfo: false,
             ip_recvtos: false,
+            ip_mtu_discover: IP_PMTUDISC_WANT,
+            ipv6_mtu_discover: IP_PMTUDISC_WANT,
             ip_multicast_if: [0, 0, 0, 0],
             ip_multicast_ttl: 1,
             ip_multicast_loop: true,
@@ -481,11 +487,16 @@ impl NetState {
         self.netlink_sockets.contains_key(&token) || self.inet_sockets.contains_key(&token)
     }
 
-    fn socket_readiness_generation(&mut self, token: u64) -> u64 {
-        // Poll responses must pair readiness with its stamped generation, not
-        // wait for the guard's eventual drop to publish the mutation.
-        self.record_readiness_changes();
+    /// Read only after recording the batch's socket observations. The caller
+    /// must still hold the state lock when pairing this with readiness bits.
+    fn observed_readiness_generation(&self, token: u64) -> u64 {
         self.readiness_generations.get(&token).copied().unwrap_or(1)
+    }
+
+    #[cfg(test)]
+    fn socket_readiness_generation(&mut self, token: u64) -> u64 {
+        self.record_readiness_changes();
+        self.observed_readiness_generation(token)
     }
 
     /// Whether one more netlink identity fits under the table ceiling.

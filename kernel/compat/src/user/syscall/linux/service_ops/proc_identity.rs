@@ -911,17 +911,20 @@ pub(in crate::user::syscall::linux) fn syscall_linux_rustos_proc_facts_broker(
 ) -> u64 {
     use rustos_user_abi::syscall::{
         ProcFactsBrokerArgs, PROC_FACTS_BROKER_ABI_VERSION, PROC_FACTS_OP_PROCESS,
-        PROC_FACTS_OP_ONLINE_CPUS, PROC_FACTS_OP_THREAD,
+        PROC_FACTS_OP_ONLINE_CPUS, PROC_FACTS_OP_RENDER_IDENTITY, PROC_FACTS_OP_THREAD,
     };
 
     linux_unit_result((|| {
         let args: ProcFactsBrokerArgs =
             require_capability_and_read_args(ServiceCapability::VfsPolicy, args_ptr)?;
+        // Machine-wide facts name no process: pid and tid must both be zero.
+        let is_machine_facts_op =
+            matches!(args.op, PROC_FACTS_OP_ONLINE_CPUS | PROC_FACTS_OP_RENDER_IDENTITY);
         if args.abi_version != PROC_FACTS_BROKER_ABI_VERSION
             || args.flags != 0
             || args.reserved0 != 0
-            || (args.pid == 0) != (args.op == PROC_FACTS_OP_ONLINE_CPUS)
-            || (args.op == PROC_FACTS_OP_ONLINE_CPUS && args.tid != 0)
+            || (args.pid == 0) != is_machine_facts_op
+            || (is_machine_facts_op && args.tid != 0)
             || args.out_ptr == 0
             || args.out_len_ptr == 0
             || args.out_capacity == 0
@@ -938,6 +941,9 @@ pub(in crate::user::syscall::linux) fn syscall_linux_rustos_proc_facts_broker(
             PROC_FACTS_OP_ONLINE_CPUS => {
                 Ok(kernel_hal::api::cpu::admitted_online_mask().to_le_bytes().to_vec())
             }
+            PROC_FACTS_OP_RENDER_IDENTITY => kernel_io_manager::api::gpu_rpc::identity()
+                .map(|identity| identity.encode().to_vec())
+                .ok_or(LINUX_ENODEV),
             _ => Err(LINUX_EINVAL),
         }?;
         if bytes.len() > args.out_capacity as usize {

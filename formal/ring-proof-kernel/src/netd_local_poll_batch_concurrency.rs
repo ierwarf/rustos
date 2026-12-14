@@ -17,7 +17,7 @@ macro_rules! poll_batch {
     ($module:ident, $variant:ident, $tool:ident, $payload:ident, $run:path) => {
         mod $module {
             use super::$payload as Payload;
-            use crate::lane_p3::$variant::netd_local_poll_batch::{service_batch, reattach_batch};
+            use crate::lane_p3::$variant::netd_local_poll_batch::{LocalPollQueue, service_batch, reattach_batch};
             use crate::lane_r3::$variant::r3_serialized_pass::SerializedPass;
             use $tool::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
             use $tool::thread;
@@ -63,6 +63,34 @@ macro_rules! poll_batch {
                     assert_eq!(replies.len(), 1);
                     assert!(replies[0].visits() >= 2);
                     assert!(s.pass.is_idle());
+                });
+            }
+
+            #[test]
+            fn detached_deadline_survives_concurrent_receive_and_enqueue() {
+                $run(|| {
+                    let queue = Arc::new(Mutex::new(LocalPollQueue::new()));
+                    queue.lock().unwrap().push_back(7_u64);
+                    let q = queue.clone();
+                    let executor = thread::spawn(move || {
+                        let detached = q.lock().unwrap().detach(|entry| *entry);
+                        thread::yield_now();
+                        q.lock().unwrap().reattach(detached);
+                    });
+                    {
+                        let mut queue = queue.lock().unwrap();
+                        // The oldest request remains live even when its reply
+                        // authority is held by the executor, not in the deque.
+                        assert_eq!(queue.deadline(|entry| *entry), Some(7));
+                        queue.push_back(9);
+                        assert_eq!(queue.deadline(|entry| *entry), Some(7));
+                    }
+                    executor.join().unwrap();
+                    let mut queue = queue.lock().unwrap();
+                    let mut pending = queue.detach(|entry| *entry);
+                    service_batch(&mut pending, |entry| (entry != 7).then_some(entry));
+                    queue.reattach(pending);
+                    assert_eq!(queue.deadline(|entry| *entry), Some(9));
                 });
             }
 

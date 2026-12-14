@@ -2,6 +2,7 @@
 // syscall routing policy. Ring0 keeps module dispatch substrate.
 mod api;
 mod dir_notify;
+mod drive_map;
 mod dispatch;
 mod fs_object;
 mod job;

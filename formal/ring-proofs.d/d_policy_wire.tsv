@@ -1,0 +1,28 @@
+# Stream D: Kani over pure, trust-boundary admission logic. Harnesses live in src/d_policy_kani.rs.
+source	d_mmap_policy	root	3	kani	services/syscalld/src/mmap_policy.rs	syscalld Linux mmap flag and backing classification
+source	d_affinity_policy	root	3	kani	services/syscalld/src/affinity_policy.rs	syscalld kernel-stamped affinity and topology admission
+rule	d_affinity_policy	crate::errno::EINVAL	22
+source	d_rootd_job_policy	root	3	kani	services/rootd/src/job_policy.rs	rootd typed job policy client envelope check
+rule	d_rootd_job_policy	pub(super) struct Info	pub struct Info
+rule	d_rootd_job_policy	const EPROTO: i64 = 71;	pub const EPROTO: i64 = 71;
+rule	d_rootd_job_policy	fn call_with(	pub fn call_with(
+rule	d_rootd_job_policy	super::syscall1(SYS_RUSTOS_JOB_POLICY, (args as *mut RustosJobPolicyArgs) as u64)	{ let _ = (SYS_RUSTOS_JOB_POLICY, args as *mut RustosJobPolicyArgs); -38 }
+rule	d_rootd_job_policy	pub(super) fn	pub fn
+source	d_winsrvd_wire	root	3	kani	services/winsrvd/src/wire.rs	winsrvd Windows-session hello and request framing
+rule	d_winsrvd_wire	pub mod generated;	pub mod generated { pub const SERVER_PROTOCOL_VERSION: u32 = 979; pub const REQUEST_MAX_SIZE: usize = 64; pub const REPLY_MAX_SIZE: usize = 64; pub const REQUEST_COUNT: usize = 308; }
+rule	d_winsrvd_wire	pub use generated::{REPLY_MAX_SIZE, REQUEST_COUNT, REQUEST_MAX_SIZE, REQUEST_NAMES};	pub use generated::{REPLY_MAX_SIZE, REQUEST_COUNT, REQUEST_MAX_SIZE};
+mirror	d_winsrvd_wire	services/winsrvd/src/wire/generated.rs	pub const SERVER_PROTOCOL_VERSION: u32 = 979;
+mirror	d_winsrvd_wire	services/winsrvd/src/wire/generated.rs	pub const REQUEST_MAX_SIZE: usize = 64;
+mirror	d_winsrvd_wire	services/winsrvd/src/wire/generated.rs	pub const REPLY_MAX_SIZE: usize = 64;
+mirror	d_winsrvd_wire	services/winsrvd/src/wire/generated.rs	pub const REQUEST_COUNT: usize = 308;
+source	d_windows_api	root	0	kani	kernel/compat/src/user/syscall/windows/api.rs	ring0 Windows syscall-number decode
+proof	d-mmap-plan	kani	d_mmap_policy	mmap_plan_admits_only_shapes_the_broker_can_honour	an admitted mmap plan has exactly the anonymous/sharing/descriptor shape the broker honours; a writable private memfd, anonymous shared or descriptor/anonymous mismatch is never admitted
+proof	d-mmap-type-nibble	kani	d_mmap_policy	mmap_type_nibble_is_exactly_private_or_shared	only MAP_PRIVATE or MAP_SHARED in the type nibble parses; zero, MAP_SHARED_VALIDATE and every other nibble is InvalidFlags
+proof	d-library-bind-hint	kani	d_mmap_policy	library_bind_hints_require_a_readable_aligned_private_file_mapping	the library bind/demand hints fire only for a readable page-aligned private file mapping (and a long map for demand)
+proof	d-affinity-linux-stamp	kani	d_affinity_policy	linux_topology_stamp_is_admitted_exactly_when_intact	a Linux topology stamp is admitted iff version, owner pid, nonempty bounded mask and exact count hold; the task mask is a nonempty subset of it
+proof	d-affinity-windows-stamp	kani	d_affinity_policy	windows_topology_stamp_is_exact_and_its_count_never_truncates	the Windows packed stamp is admitted iff version, zero reserved bits, bounded mask and exact count hold; the u8 count equals the mask population
+proof	d-affinity-windows-handles	kani	d_affinity_policy	windows_affinity_admission_is_handle_exact_and_online_bounded	process/thread affinity admission needs the exact pseudo handle and a nonempty mask inside the online mask; a query needs both output pointers
+proof	d-rootd-job-policy-reply	kani	d_rootd_job_policy	job_policy_reply_is_accepted_only_when_it_echoes_the_request	a job policy reply is accepted only when it echoes the closed request and effective is a subset of own; errno is preserved, anything else is EPROTO
+proof	d-winsrvd-hello	kani	d_winsrvd_wire	hello_is_accepted_only_with_magic_version_tid_and_zero_reserved	a Windows-session hello is attached iff magic, protocol version, nonzero tid and zero reserved word are exact
+proof	d-winsrvd-framing	kani	d_winsrvd_wire	framing_never_completes_past_the_buffer_and_refuses_oversize_or_unknown	a completed frame fits the buffer, decodes with exactly the declared data size; unknown request id or oversize payload is Invalid before consumption
+proof	d-windows-syscall-decode	kani	d_windows_api	windows_syscall_numbers_decode_to_exactly_their_own_discriminant	the NT and RustOS syscall decoders are total over u64, admit only the variant whose discriminant is the number, and never overlap

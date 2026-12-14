@@ -567,9 +567,22 @@ fn inherited_region_template(
     Ok(template)
 }
 
+fn retry_unstable_inherited_region<T>(
+    mut publish: impl FnMut() -> Result<T, multitask::PagerVmaError>,
+    mut wait: impl FnMut() -> bool,
+) -> Result<T, multitask::PagerVmaError> {
+    loop {
+        match publish() {
+            Err(multitask::PagerVmaError::Unstable) if wait() => continue,
+            result => return result,
+        }
+    }
+}
+
 pub(super) fn admit_inherited_region(
     target_pid: u64,
     parent: rustos_user_abi::pager::PagerVmRegionWire,
+    retry_until_ns: u64,
 ) -> Result<PagerVmRegionWire, i64> {
     let policy = crate::pager_policy::anonymous_policy();
     if policy.demand_enabled == 0 || in_pager_control_graph(target_pid, policy) {
@@ -585,14 +598,27 @@ pub(super) fn admit_inherited_region(
     };
     let template = inherited_region_template(parent, anonymous_identity)?;
 
-    multitask::publish_inherited_pager_vma_for_process(
-        target_pid,
-        template,
-        policy.process_vma_ceiling as usize,
-    )
-    .map_err(|error| {
+    retry_unstable_inherited_region(
+        || multitask::publish_inherited_pager_vma_for_process(
+            target_pid, template, policy.process_vma_ceiling as usize,
+        ),
+        || {
+            if crate::arch::clock::monotonic_nanos() >= retry_until_ns {
+                return false;
+            }
+            // The writer and process state have unwound. Keep the exact
+            // template and suspended child; stale predecessor cleanup may
+            // have progressed but no new alias was published on Unstable.
+            crate::arch::rtc::sleep(1);
+            true
+        },
+    ).map_err(|error| {
         record_publish_failure(parent.start, error);
-        LINUX_ENOMEM
+        match error {
+            multitask::PagerVmaError::Unstable => LINUX_EAGAIN,
+            multitask::PagerVmaError::Stale => LINUX_ESRCH,
+            _ => LINUX_ENOMEM,
+        }
     })
 }
 
@@ -700,6 +726,22 @@ fn admit_anonymous_rights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_publication_retries_only_transient_refusals() {
+        use multitask::PagerVmaError::{Pressure, Stale, Unstable};
+        let mut statuses = [Err(Unstable), Err(Unstable), Ok(17)].into_iter();
+        let mut waits = 0;
+        assert_eq!(retry_unstable_inherited_region(|| statuses.next().unwrap(), || {
+            waits += 1;
+            true
+        }), Ok(17));
+        assert_eq!(waits, 2);
+        for failure in [Pressure, Stale] {
+            assert_eq!(retry_unstable_inherited_region::<()>(|| Err(failure), || panic!("non-retryable failure")), Err(failure));
+        }
+        assert_eq!(retry_unstable_inherited_region::<()>(|| Err(Unstable), || false), Err(Unstable));
+    }
 
     fn canonical_parent_region() -> PagerVmRegionWire {
         let endpoint = PagerEndpointCapabilityWire {

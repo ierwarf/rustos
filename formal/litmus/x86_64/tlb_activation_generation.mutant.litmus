@@ -1,0 +1,11 @@
+X86_64 TlbActivationGenerationMutant
+"A plain root store without the activation fence lets both CPUs miss"
+{
+uint64_t root=0; uint64_t generation=0;
+uint64_t 0:rax; uint64_t 1:rax;
+}
+P0                       | P1                        ;
+movq $1,(root)           | lock addq $1,(generation) ;
+                         | mfence                    ;
+movq (generation),%rax   | movq (root),%rax          ;
+exists (0:rax=0 /\ 1:rax=0)

@@ -33,6 +33,7 @@
 #include <linux/uaccess.h>
 #include <linux/uio_driver.h>
 #include <asm/pgtable.h>
+#include "rustos-dvm-app-retire.h"
 
 #define RUSTOS_IVSHMEM_VENDOR_ID 0x1af4
 #define RUSTOS_IVSHMEM_DEVICE_ID 0x1110
@@ -89,6 +90,7 @@
 #define RUSTOS_GPU_RENDER_HEADER_BYTES 64
 #define RUSTOS_GPU_RENDER_SOURCE_BYTES 64
 #define RUSTOS_GPU_RENDER_COMMAND_BYTES 64
+#define RUSTOS_GPU_RENDER_MAX_SOURCES 9
 #define RUSTOS_GPU_RENDER_MAX_COMMANDS 512
 #define RUSTOS_GPU_RENDER_MAX_BUDGET_US 50000
 #define RUSTOS_GPU_PRIME_READY 1
@@ -403,8 +405,7 @@ struct rustos_dvm_app_export {
 	u64 bytes;
 	u8 record[RUSTOS_APP_RECORD_BYTES];
 	bool revoked;
-	/* Host revoke request awaiting the final dma-buf reference; 0 if none. */
-	u64 revoke_sequence;
+	struct rustos_dvm_app_retire retirement;
 };
 
 static bool rustos_dvm_app_valid(const u8 *record)
@@ -544,13 +545,15 @@ static void rustos_dvm_app_release(struct dma_buf *dmabuf)
 {
 	struct rustos_dvm_app_export *app = dmabuf->priv;
 	struct rustos_dvm_ivshmem *state = app->state;
+	u64 sequence;
 
 	mutex_lock(&state->app_lock);
 	list_del(&app->link);
-	/* The revoke acknowledgement is the proof the host waits for: every
-	 * importer, mapping and device reference to this range is gone. */
-	if (app->revoke_sequence)
-		rustos_dvm_app_reply(state, app->revoke_sequence, 0);
+	/* Only final release proves all importer/mapping/device holds are gone.
+	 * A newer outstanding mailbox command must never lose its response. */
+	sequence = rustos_dvm_app_final_ack(&app->retirement, state->app_sequence);
+	if (sequence)
+		rustos_dvm_app_reply(state, sequence, 0);
 	mutex_unlock(&state->app_lock);
 	put_dev_pagemap(app->pgmap);
 	kfree(app);
@@ -602,33 +605,44 @@ static long rustos_dvm_app_take(struct rustos_dvm_ivshmem *state, unsigned long 
 		err = -EPROTO;
 		goto reply;
 	}
+	offset = rustos_dvm_read_le64(event.record + 32);
+	end = offset + rustos_dvm_read_le64(event.record + 40);
 	if (event.kind == RUSTOS_APP_REVOKE) {
 		list_for_each_entry(app, &state->app_exports, link) {
+			u64 app_offset = app->phys - RUSTOS_APP_REGION_PHYS;
+
 			if (!memcmp(app->record, event.record, sizeof(event.record))) {
-				/* Duplicate revoke while closing: acknowledge without
-				 * overwriting the prior revoke sequence. */
-				if (READ_ONCE(app->revoked)) {
-					err = 0;
-					goto reply;
-				}
-				/* Relay closes its fd after receiving this event. No reply
-				 * is sent until the final dma-buf reference has gone. */
-				if (copy_to_user((void __user *)argument, &event, sizeof(event))) {
-					err = -EFAULT;
+				/* A replay after transport replacement retargets the
+				 * final ACK. Do not close the relay FD a second time,
+				 * and never acknowledge a still-live export. */
+				err = -EAGAIN;
+				switch (rustos_dvm_app_revoke_action_for(&app->retirement, event.sequence)) {
+				case RUSTOS_APP_REVOKE_IGNORE:
 					goto out;
+				case RUSTOS_APP_REVOKE_CLOSE_RELAY_FD:
+					if (copy_to_user((void __user *)argument, &event, sizeof(event))) {
+						err = -EFAULT;
+						goto out;
+					}
+					WRITE_ONCE(app->revoked, true);
+					err = 0;
+					break;
+				case RUSTOS_APP_REVOKE_RETARGET:
+					break;
 				}
-				WRITE_ONCE(app->revoked, true);
-				app->revoke_sequence = event.sequence;
+				app->retirement.sequence = event.sequence;
 				state->app_sequence = event.sequence;
-				err = 0;
 				goto out;
 			}
+			if (offset < app_offset + app->bytes && app_offset < end) {
+				err = -ESTALE;
+				goto reply;
+			}
 		}
+		/* No matching or overlapping export retains the range. */
 		err = 0;
 		goto reply;
 	}
-	offset = rustos_dvm_read_le64(event.record + 32);
-	end = offset + rustos_dvm_read_le64(event.record + 40);
 	list_for_each_entry(other, &state->app_exports, link) {
 		u64 other_offset = other->phys - RUSTOS_APP_REGION_PHYS;
 		if (offset < other_offset + other->bytes && other_offset < end) {
@@ -726,11 +740,13 @@ static bool rustos_dvm_valid_gpu_acquire(
 	u8 batch[128];
 	u32 batch_bytes;
 	u32 command_count;
+	u32 source_count;
 	u32 damage_count;
 	u64 command_phys;
 	u64 damage_bytes;
 	u64 batch_phys;
 	u64 batch_end;
+	u64 sources_bytes;
 	u64 expected_batch_bytes;
 	u64 slot_end;
 
@@ -791,13 +807,20 @@ static bool rustos_dvm_valid_gpu_acquire(
 	if (!rustos_dvm_copy_pixels(state, batch_phys, batch, sizeof(batch)))
 		return false;
 	command_count = rustos_dvm_read_le32(batch + 20);
+	source_count = rustos_dvm_read_le32(batch + 52);
 	if (!command_count || command_count > RUSTOS_GPU_RENDER_MAX_COMMANDS ||
+	    !source_count || source_count > RUSTOS_GPU_RENDER_MAX_SOURCES ||
+	    check_mul_overflow((u64)source_count,
+			       (u64)RUSTOS_GPU_RENDER_SOURCE_BYTES,
+			       &sources_bytes) ||
 	    check_mul_overflow((u64)command_count,
 			       (u64)RUSTOS_GPU_RENDER_COMMAND_BYTES,
 			       &expected_batch_bytes) ||
 	    check_add_overflow(expected_batch_bytes,
-			       (u64)RUSTOS_GPU_RENDER_HEADER_BYTES +
-			       RUSTOS_GPU_RENDER_SOURCE_BYTES,
+			       (u64)RUSTOS_GPU_RENDER_HEADER_BYTES,
+			       &expected_batch_bytes) ||
+	    check_add_overflow(expected_batch_bytes,
+			       sources_bytes,
 			       &expected_batch_bytes) ||
 	    expected_batch_bytes != batch_bytes)
 		return false;
@@ -813,7 +836,7 @@ static bool rustos_dvm_valid_gpu_acquire(
 	       request->acquire_value <= rustos_dvm_read_le64(batch + 32) &&
 	       rustos_dvm_read_le32(batch + 48) != 0 &&
 	       rustos_dvm_read_le32(batch + 48) <= RUSTOS_GPU_RENDER_MAX_BUDGET_US &&
-	       rustos_dvm_read_le32(batch + 52) == 1 &&
+	       source_count >= 1 &&
 	       rustos_dvm_read_le32(batch + 56) == 1 &&
 	       !memchr_inv(batch + 60, 0, 4) &&
 	       rustos_dvm_read_le64(batch + 64) != 0 &&

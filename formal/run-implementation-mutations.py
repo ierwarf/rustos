@@ -66,7 +66,10 @@ _MIRROR_EXCLUDED_TOP_LEVEL = frozenset(
         "result_output_dir",
     }
 )
-_MIRROR_EXCLUDED_PATHS = (Path("driver-domains/linux/out"),)
+_MIRROR_EXCLUDED_PATHS = (
+    Path("driver-domains/linux/out"),
+    Path("driver-domains/linux/out-sim"),
+)
 _MIRROR_EXCLUDED_GLOBS = ("formal/*/target", "formal/*/_apalache-out", "formal/__pycache__")
 
 

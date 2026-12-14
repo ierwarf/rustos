@@ -1,0 +1,14 @@
+X86_64 WinsrvEntrySnapshot
+"Wine cannot accept an id or offset from the wrong exact uniq"
+{
+uint64_t uniq=1; uint64_t id=1; uint64_t offset=1;
+uint64_t 1:rax; uint64_t 1:rbx; uint64_t 1:rcx; uint64_t 1:rdx;
+}
+P0                     | P1                   ;
+movq $0,(uniq)         | movq (uniq),%rax     ;
+mfence                 | movq (offset),%rcx   ;
+movq $2,(offset)       | movq (id),%rbx       ;
+movq $2,(id)           | movq (uniq),%rdx     ;
+mfence                 |                      ;
+movq $2,(uniq)         |                      ;
+exists ((1:rax=1 /\ 1:rdx=1 /\ (1:rbx=2 \/ 1:rcx=2)) \/ (1:rax=2 /\ 1:rdx=2 /\ (1:rbx=1 \/ 1:rcx=1)))

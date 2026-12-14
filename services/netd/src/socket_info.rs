@@ -128,6 +128,7 @@ pub(super) fn handle_getsockopt_in_state(
                     linux_abi::IP_TTL => socket.options.ip_ttl,
                     linux_abi::IP_PKTINFO => i32::from(socket.options.ip_pktinfo),
                     linux_abi::IP_RECVTOS => i32::from(socket.options.ip_recvtos),
+                    linux_abi::IP_MTU_DISCOVER => socket.options.ip_mtu_discover,
                     IP_MULTICAST_IF => {
                         response.payload[..4].copy_from_slice(&socket.options.ip_multicast_if);
                         response.payload_len = 4;
@@ -145,6 +146,7 @@ pub(super) fn handle_getsockopt_in_state(
                     linux_abi::IPV6_V6ONLY => i32::from(socket.options.ipv6_only),
                     linux_abi::IPV6_TCLASS => socket.options.ipv6_tclass,
                     linux_abi::IPV6_RECVPKTINFO => i32::from(socket.options.ipv6_recvpktinfo),
+                    linux_abi::IPV6_MTU_DISCOVER => socket.options.ipv6_mtu_discover,
                     IPV6_MULTICAST_IF => socket.options.ipv6_multicast_if,
                     IPV6_MULTICAST_HOPS => socket.options.ipv6_multicast_hops,
                     IPV6_MULTICAST_LOOP => i32::from(socket.options.ipv6_multicast_loop),
@@ -384,6 +386,13 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
                                 }
                             }
                         }
+                        if let InetTransport::Udp(handle) = transport {
+                            if request.arg2 == linux_abi::SO_RCVBUF {
+                                if let Some(stack) = state.inet.as_mut() {
+                                    inet_datagram::resize_udp_receive_buffer(stack, handle, new_rx);
+                                }
+                            }
+                        }
                     }
                     _ => return libc::ENOPROTOOPT,
                 }
@@ -415,6 +424,12 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
                     }
                     linux_abi::IP_PKTINFO => socket.options.ip_pktinfo = value != 0,
                     linux_abi::IP_RECVTOS => socket.options.ip_recvtos = value != 0,
+                    linux_abi::IP_MTU_DISCOVER => {
+                        if !(IP_PMTUDISC_DONT..=IP_PMTUDISC_OMIT).contains(&value) {
+                            return libc::EINVAL;
+                        }
+                        socket.options.ip_mtu_discover = value;
+                    }
                     _ => return libc::ENOPROTOOPT,
                 }
                 return 0;
@@ -443,6 +458,12 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
                         }
                     }
                     linux_abi::IPV6_RECVPKTINFO => socket.options.ipv6_recvpktinfo = value != 0,
+                    linux_abi::IPV6_MTU_DISCOVER => {
+                        if !(IP_PMTUDISC_DONT..=IP_PMTUDISC_OMIT).contains(&value) {
+                            return libc::EINVAL;
+                        }
+                        socket.options.ipv6_mtu_discover = value;
+                    }
                     IPV6_MULTICAST_IF => {
                         if value < 0 {
                             return libc::EINVAL;
@@ -572,6 +593,10 @@ const SO_TIMESTAMPNS: u64 = 35;
 const TIMEVAL_SIZE: usize = 16;
 
 const IP_MULTICAST_IF: u64 = 32;
+pub(super) const IP_PMTUDISC_DONT: i32 = 0;
+pub(super) const IP_PMTUDISC_WANT: i32 = 1;
+pub(super) const IP_PMTUDISC_DO: i32 = 2;
+pub(super) const IP_PMTUDISC_OMIT: i32 = 5;
 const IP_MULTICAST_TTL: u64 = 33;
 const IP_MULTICAST_LOOP: u64 = 34;
 const IP_ADD_MEMBERSHIP: u64 = 35;

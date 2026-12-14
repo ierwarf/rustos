@@ -1,0 +1,15 @@
+C FrameCacheHandback
+"A duplicate release acquiring the cached bit after return cannot still see the frame as used"
+{ used=1; cached=1; }
+
+P0(atomic_int *used, atomic_int *cached) {
+    atomic_store_explicit(used, 0, memory_order_relaxed);
+    atomic_fetch_and_explicit(cached, 0, memory_order_release);
+}
+
+P1(atomic_int *used, atomic_int *cached) {
+    int prior = atomic_fetch_or_explicit(cached, 1, memory_order_acq_rel);
+    int live = atomic_load_explicit(used, memory_order_relaxed);
+}
+
+exists (1:prior=0 /\ 1:live=1)

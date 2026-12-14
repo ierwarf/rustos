@@ -6,20 +6,74 @@
 //!   record holds a strong reference, so `NtDuplicateObject`, fork/inheritance,
 //!   exec retirement, process teardown and `NtClose` all keep the exact holder
 //!   count with no explicit hook. The object dies with its last handle.
-//! - **Concurrency:** the body fields are atomics only so the object can be
-//!   shared without an interior lock. A multi-object wait must observe and
-//!   consume several objects as one step, so every read-modify-write of a body
-//!   is serialized by the compat sync lock (`WIN32_SYNC_WAITERS`); ordering
-//!   inside that critical section is the lock's, hence `Relaxed`.
-//! - **Forbidden:** the object holds no waiter list and takes no lock, so
-//!   dropping a handle record from teardown or exec retirement never acquires
-//!   one either.
+//! - **Concurrency:** signal-state writes for multi-object waits are serialized
+//!   by the compat sync lock (`WIN32_SYNC_WAITERS`), hence `Relaxed` body atomics.
+//!   IOCP packet custody is independent: each port has one queue lock, always
+//!   released before compat registers or wakes a waiter.
+//! - **Teardown:** no waiter list or global packet registry is owned here.
+//!   Dropping the last handle frees its queued packets without acquiring a
+//!   wait or packet-queue lock.
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 /// Unique for the life of the kernel; waiters name objects by this id.
 static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Win32IoCompletionPacket {
+    pub key: u64,
+    pub apc_ctx: u64,
+    pub status: i32,
+    pub info: u64,
+}
+
+pub struct Win32IoCompletionQueue {
+    packets: TrackedSpinLock<VecDeque<Win32IoCompletionPacket>, { LockClass::CompatWaitset as u8 }>,
+}
+
+impl core::fmt::Debug for Win32IoCompletionQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Debug formatting may be called from a handle or wait critical section.
+        f.debug_struct("Win32IoCompletionQueue").finish_non_exhaustive()
+    }
+}
+
+impl Win32IoCompletionQueue {
+    const fn new() -> Self {
+        Self {
+            packets: TrackedSpinLock::new(VecDeque::new()),
+        }
+    }
+
+    pub fn push(&self, packet: Win32IoCompletionPacket) {
+        self.packets.lock().push_back(packet);
+    }
+
+    pub fn pop_batch(&self, max: usize) -> Vec<Win32IoCompletionPacket> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let mut packets = self.packets.lock();
+        let count = packets.len().min(max);
+        packets.drain(..count).collect()
+    }
+
+    /// Restore an undelivered prefix ahead of packets posted after the dequeue.
+    pub fn requeue_front(&self, prefix: &[Win32IoCompletionPacket]) {
+        let mut packets = self.packets.lock();
+        for packet in prefix.iter().rev() {
+            packets.push_front(*packet);
+        }
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.packets.lock().len().min(u32::MAX as usize) as u32
+    }
+}
 
 #[derive(Debug)]
 pub enum Win32SyncBody {
@@ -39,6 +93,7 @@ pub enum Win32SyncBody {
     },
     IoCompletion {
         max_concurrency: u32,
+        queue: Win32IoCompletionQueue,
     },
     /// A waitable timer. Its signal state is derived from `due_ns`, so no
     /// kernel timer callback is needed: a waiter observes it lazily and the
@@ -111,7 +166,20 @@ impl Win32SyncObject {
     }
 
     pub fn io_completion(name: Option<String>, max_concurrency: u32) -> Arc<Self> {
-        Self::new(name, Win32SyncBody::IoCompletion { max_concurrency })
+        Self::new(
+            name,
+            Win32SyncBody::IoCompletion {
+                max_concurrency,
+                queue: Win32IoCompletionQueue::new(),
+            },
+        )
+    }
+
+    pub fn completion_queue(&self) -> Option<&Win32IoCompletionQueue> {
+        match &self.body {
+            Win32SyncBody::IoCompletion { queue, .. } => Some(queue),
+            _ => None,
+        }
     }
 
     pub fn timer(name: Option<String>, manual_reset: bool) -> Arc<Self> {
@@ -149,6 +217,24 @@ pub struct Win32SyncHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_ports_share_packets_but_unrelated_ports_have_no_queue_dependency() {
+        let port = Win32SyncObject::io_completion(None, 0);
+        let duplicate = port.clone();
+        let other = Win32SyncObject::io_completion(None, 0);
+        let packet = Win32IoCompletionPacket {
+            key: 7,
+            apc_ctx: 8,
+            status: 9,
+            info: 10,
+        };
+        port.completion_queue().unwrap().push(packet);
+        assert_eq!(other.completion_queue().unwrap().depth(), 0);
+        drop(port);
+        assert!(duplicate.completion_queue().unwrap().pop_batch(0).is_empty());
+        assert_eq!(duplicate.completion_queue().unwrap().pop_batch(2), [packet]);
+    }
 
     #[test]
     fn a_handle_clone_shares_the_object_and_the_last_drop_frees_it() {

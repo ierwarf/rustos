@@ -173,6 +173,16 @@ before arming a finite deadline. A future mutable time policy must be admitted
 once through an immutable scheduler-local lease, never through each clock read
 or sleep.
 
+Linux `alarm` is ring0 mechanism in `kernel/ps/src/user/alarm.rs`: one alarm
+per `(pid, process-table generation)`, replaced by a new `alarm`, cancelled by
+`alarm(0)`, and reported as the previous alarm's remaining whole seconds rounded
+up. Housekeeping queues a process-directed `SIGALRM` through the normal signal
+path at expiry (about 200 ms granularity), so masking, handlers and the default
+action are unchanged. A pending alarm survives `execve`, is not inherited by a
+`fork` child, and is never delivered to a process that reused the pid.
+`setitimer`/`getitimer` are not implemented. `kvm-smoke --local-fd-probe`
+covers the semantics (`apps/localfdprobe`).
+
 `nanosleep`/`clock_nanosleep` sleep in the timer substrate but end early with
 `EINTR` when a signal that will be delivered arrives; a relative sleep stores
 the unslept time in `rem` (an absolute sleep stores none, as Linux).
@@ -488,7 +498,7 @@ not extension points and must continue to return `ENOSYS`.
   add `PROT_WRITE` (`EACCES`) so a private view can never write through.
 - `SYS_RUSTOS_PROC_FACTS_BROKER` (`0x5255_0066`, ABI v1, `VfsPolicy`-only):
   bounded pull of kernel-attested raw `/proc/<pid>` facts (`PROC_FACTS_OP_*`
-  `PROCESS`=1, `THREAD`=2, `ONLINE_CPUS`=3: pid/tid zero, 8-byte LE mask of hardware CPUs admitted by the kernel, independent of any affinity) so `vfsd`
+  `PROCESS`=1, `THREAD`=2, `ONLINE_CPUS`=3: pid/tid zero, 8-byte LE mask of hardware CPUs admitted by the kernel, independent of any affinity; `RENDER_IDENTITY`=4: pid/tid zero, the 16-byte PCI identity of the DVM virtio-gpu render device, `ENODEV` until its worker is ready) so `vfsd`
   formats `/proc/<pid>/*` ASCII nodes in Ring3; writable `/proc` nodes (`comm`,
   `task/<tid>/comm`, `oom_score_adj`) route through `proc_identity::write_snapshot`.
   `/proc/self/smaps_rollup` (`ProcKernelNode::SmapsRollup`, node code 12,
@@ -638,6 +648,13 @@ adoption pins the exact source through current MM/VMA validation and independent
 COW leaf publication; source pages are never anonymously populated as a run.
 This is not yet live file paging: VFS identity/VMA admission, pagerd I/O/cache
 reuse and boot prewarming still need connection.
+
+An existing immutable alias upgraded to private writable memory stages all
+copies before publication. The MM owner draws up to 64 unclaimed frames per
+allocator refill; each copied leaf still receives its own quota and owner
+claim before installation. Failure returns the unused draw and cancels the
+staged claims, leaving the old mapping intact. Successful replacement keeps
+one reclaim shootdown for the staged range.
 
 ### syscalld offload envelopes
 

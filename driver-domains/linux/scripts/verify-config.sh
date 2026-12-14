@@ -52,3 +52,11 @@ require 'BR2_PACKAGE_RUSTOS_DVM_AGENT=y'
 require 'BR2_PACKAGE_RUSTOS_DVM_BLOCK=y'
 require 'BR2_PACKAGE_RUSTOS_DVM_DISPLAY=y'
 require 'BR2_PACKAGE_RUSTOS_DVM_NVIDIA_OPEN=y'
+# The GPU pool simulator stands in for amdgpu and exists for test images only.
+# A release configuration must never carry it; the test profile is selected
+# explicitly (RUSTOS_DVM_GPU_POOL_SIM=1) and must agree with the option.
+if test "${RUSTOS_DVM_GPU_POOL_SIM:-0}" = 1; then
+    require 'BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM=y'
+else
+    reject_enabled 'BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM'
+fi

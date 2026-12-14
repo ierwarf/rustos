@@ -1,0 +1,15 @@
+C DvmBlockRequestProducer
+"Kernel publishes request record and write payload to relay; abstract coherent WB atomic record, not the C watchdog handoff"
+{ cursor=0; record=0; }
+
+P0(atomic_int *cursor, atomic_int *record) {
+    atomic_store_explicit(record, 1, memory_order_relaxed);
+    atomic_store_explicit(cursor, 1, memory_order_release);
+}
+
+P1(atomic_int *cursor, atomic_int *record) {
+    int seen = atomic_load_explicit(cursor, memory_order_acquire);
+    int value = atomic_load_explicit(record, memory_order_relaxed);
+}
+
+exists (1:seen=1 /\ 1:value=0)

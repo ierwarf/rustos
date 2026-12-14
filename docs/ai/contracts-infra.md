@@ -27,8 +27,7 @@ Package/stage schemas, runtime control, kernel API, build, fault injection, logg
   config/workspace checks, and host tests; the separate AI-context workflow
   validates the context-contract script's syntax and policy checks.
 - Agent hooks do not run post-edit Rust checks or maintain reusable success
-  stamps. Validation runs explicitly after coherent batches; see
-  `token-policy.md` for guard and commit-hook behavior.
+  stamps. Validation runs explicitly after coherent batches.
 
 ## Package Manifest
 
@@ -447,4 +446,3 @@ scatter fault checks through arbitrary helper functions.**
 - Human docs bilingual; English first; mandatory language jump links.
 - AI docs English-only and compact.
 - mdBook nav source: `docs/SUMMARY.md`. mdBook config: `book.toml`. Output: `build/mdbook`.
-- Mandatory token policy: `docs/ai/token-policy.md`.

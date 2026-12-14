@@ -126,6 +126,12 @@ pub fn prepare_shared_alias_run(
     FRAME_DESCRIPTORS.prepare_shared_alias_run(owner_root, new_root, requests, tickets_out)
 }
 
+/// Refill after rollback, in normal context outside the VMA, process and
+/// address-space mutation locks. Existing claim/publish paths never allocate.
+pub fn grow_cow_mapping_pool() -> MappingGrowth {
+    FRAME_DESCRIPTORS.grow_mapping_pool()
+}
+
 pub fn publish_shared_alias_run(tickets: &[SharedAliasTicket]) {
     FRAME_DESCRIPTORS.publish_shared_alias_run(tickets);
 }

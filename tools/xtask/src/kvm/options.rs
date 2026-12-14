@@ -63,7 +63,14 @@ impl DvmControlContract {
 struct KvmLayout {
     run_dir: PathBuf,
     guest_cid: u32,
-    runtime_disk: PathBuf,
+    /// Normal RAM (node 0), resolved once and reused on DVM restart.
+    dvm_ram_mib: u64,
+    /// The disk the firmware boots: the ESP with only the UEFI loader.
+    esp_disk: PathBuf,
+    /// The system disk GRUB reads the kernel and early-system image from.
+    /// Both are read-only for the RustOS VM; the storage DVM attaches the
+    /// separate OS disk (`dvm_block_disk`).
+    system_disk: PathBuf,
     debugcon_log: PathBuf,
     rustos_serial_log: PathBuf,
     dvm_serial_log: PathBuf,
@@ -88,14 +95,33 @@ struct KvmLayout {
     gui_dvm_surfaces: Option<PathBuf>,
     gui_dvm_pixels: Option<PathBuf>,
     gui_dvm_app_buffers: Option<PathBuf>,
+    /// A0v GPU pool backing, mapped by both guests (`--gpu-pool-probe`).
+    gpu_pool: Option<GpuPoolLayout>,
     display_geometry: DisplayGeometry,
     dvm_display_doorbell: Option<PathBuf>,
     dvm_network_shmem: Option<PathBuf>,
     dvm_network_doorbell: Option<PathBuf>,
+    dvm_gpu_rpc_shmem: Option<PathBuf>,
+    dvm_gpu_rpc_doorbell: Option<PathBuf>,
+    /// Owns the doorbell broker for the whole run; set once by
+    /// `start_dvm_gpu_rpc_doorbell` so the fixed peer order needs no extra
+    /// threading through every spawn/recovery signature.
+    dvm_gpu_rpc_server: GpuRpcDoorbellSlot,
     dvm_block_aperture: Option<PathBuf>,
     dvm_block_doorbell: Option<PathBuf>,
     dvm_block_disk: Option<PathBuf>,
+    /// Disks 1.. of the block transport, in attach order.
+    dvm_block_extra_disks: Vec<PathBuf>,
     writable_storage: bool,
+}
+
+#[derive(Default)]
+struct GpuRpcDoorbellSlot(std::sync::OnceLock<IvshmemDoorbellServer>);
+
+impl std::fmt::Debug for GpuRpcDoorbellSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() { "GpuRpcDoorbell(running)" } else { "GpuRpcDoorbell(idle)" })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -457,8 +483,8 @@ fn run_one_smoke_unarchived(
 
     if options.dry_run {
         println!(
-            "xtask: KVM smoke inputs prepared in {}",
-            layout.run_dir.display()
+            "xtask: KVM smoke inputs prepared in {} (Linux DVM RAM={} MiB, excluding any GPU pool)",
+            layout.run_dir.display(), layout.dvm_ram_mib
         );
         return Ok(());
     }
@@ -474,6 +500,7 @@ fn run_one_smoke_unarchived(
     let display_doorbell = start_dvm_display_doorbell(&layout)?;
     let block_doorbell = start_dvm_block_doorbell(&layout)?;
     let network_doorbell = start_dvm_network_doorbell(&layout)?;
+    start_dvm_gpu_rpc_doorbell(&layout)?;
     let host_render_node = if guest_display != GuestDisplay::Physical {
         Some(require_host_render_node()?)
     } else {
@@ -589,11 +616,14 @@ fn run_one_smoke_unarchived(
             }
         }
     });
-    // The Chrome web probe does not screendump: its pixels come from uiserver (`pixel_evidence.rs`).
-    let screendump_path = options.screendump.clone();
-    let result = if result.is_ok()
-        && let Some(ppm_path) = screendump_path.as_deref()
-    {
+    // The SHM web probe uses uiserver pixel reports; PRIME never maps
+    // the browser's pixels into uiserver, so verify the actual DVM scanout.
+    let result = if result.is_ok() && options.chrome_gpu_launch_probe {
+        let ppm_path = options.screendump.clone().unwrap_or_else(|| {
+            layout.dvm_gpu_screendump_socket.with_file_name("chrome-gpu-scanout.ppm")
+        });
+        capture_chrome_gpu_scanout(&layout.dvm_gpu_screendump_socket, &ppm_path).and(result)
+    } else if result.is_ok() && let Some(ppm_path) = options.screendump.as_deref() {
         match capture_dvm_screendump(
             &layout.dvm_gpu_screendump_socket,
             ppm_path,
@@ -657,6 +687,22 @@ fn run_one_smoke_unarchived(
             verdict.distinct_hashes,
         );
     }
+    if options.dvm_gpu_rpc {
+        let dvm = read_log_lossy(&layout.dvm_serial_log)?;
+        if let Some(error) = dvm_gpu_submission_failure(&dvm) {
+            bail!("{error}");
+        }
+        // Scanout capture runs after the live supervisor stops polling. A
+        // draw marker and usable pixels cannot hide a terminal relay fault.
+        if options.chrome_gpu_launch_probe && let Some(error) = dvm_display_failure(&dvm, false) {
+            bail!("{error}");
+        }
+    }
+    if options.chrome_gpu_launch_probe {
+        let log = rejoin_user_debug_records(&read_log_lossy(&layout.debugcon_log)?);
+        verify_chrome_gpu_launch(&log)?;
+        println!("xtask: Chrome offline WebGL2: 8 fenced virgl frames, exact readback and PRIME scanout pixels; no DRM submission errors");
+    }
     validate_ui_fps_proof(&layout, &options)?;
     if let (Some(shared_display), Some(shared_pixels)) = (
         layout.gui_dvm_surfaces.as_deref(),
@@ -703,7 +749,7 @@ fn run_one_smoke_unarchived(
             },
             &layout.debugcon_log,
             &layout.dvm_serial_log,
-            &layout.runtime_disk,
+            &layout.system_disk,
         )?;
     }
     if options.job_policy_probe {
@@ -770,10 +816,52 @@ fn run_one_smoke_unarchived(
         let rustos_log = read_log_lossy(&layout.debugcon_log)
             .with_context(|| format!("read {}", layout.debugcon_log.display()))?;
         let evidence = validate_app_dmabuf_probe_log(&rustos_log)?;
+        let dvm_log = read_log_lossy(&layout.dvm_serial_log)
+            .with_context(|| format!("read {}", layout.dvm_serial_log.display()))?;
+        let mode = AppBackingMode::from_options(&options);
+        validate_app_backing_probe_log(&rustos_log, &dvm_log, mode)?;
+        println!("xtask: app backing: exact 4 KiB cross-VM copy, both exports retired, mode={}",
+            mode.description());
         println!(
             "xtask: app DMA-BUF probe: aperture range {:#x}+{:#x} was allocated through devmgrd, exported and acknowledged by the DVM, imported and presented by uiserver, a forged descriptor was refused, and the range was revoked, acknowledged and scrubbed",
             evidence.offset, evidence.length
         );
+    }
+    if options.gpu_render_selftest {
+        let dvm_log = read_log_lossy(&layout.dvm_serial_log)
+            .with_context(|| format!("read {}", layout.dvm_serial_log.display()))?;
+        let pixels = validate_gpu_render_selftest_log(&dvm_log)?;
+        println!(
+            "xtask: gpu render self-test: virgl clear fenced and read back by the DVM render-node surface ({pixels} pixels verified)"
+        );
+    }
+    if options.dvm_gpu_rpc {
+        let dvm_log = read_log_lossy(&layout.dvm_serial_log)
+            .with_context(|| format!("read {}", layout.dvm_serial_log.display()))?;
+        if options.gpu_pool_probe {
+            validate_gpu_pool_worker_log(&dvm_log)?;
+            println!("xtask: gpu pool worker: RSDVMGR1 adapter bound and the pool-simulator render worker served the pool");
+            let rustos_log = read_log_lossy(&layout.debugcon_log)
+                .with_context(|| format!("read {}", layout.debugcon_log.display()))?;
+            let evidence = gpu_pool_probe_evidence(&options, &layout, &rustos_log)?;
+            println!(
+                "xtask: gpu pool probe: P1..P7 passed over a {} MiB window ({} pool pages, {} node fallbacks; close-while-mapped {}; forced revoke {}); the DVM attested the simulator image and the window",
+                evidence.pool_bytes / GPU_POOL_MIB_BYTES,
+                evidence.p2_pages,
+                evidence.p2_fallbacks,
+                evidence.p3_mapping,
+                evidence.p6_revoke,
+            );
+        } else {
+            let capsets = validate_gpu_rpc_worker_log(&dvm_log)?;
+            println!("xtask: gpu rpc worker: RSDVMGR1 adapter bound and the DVM render worker advertised virgl capsets {capsets:#x}");
+        }
+        if options.virtgpu_render_probe {
+            let rustos_log = read_log_lossy(&layout.debugcon_log)
+                .with_context(|| format!("read {}", layout.debugcon_log.display()))?;
+            validate_virtgpu_probe_log(&rustos_log, options.mesa_virgl_probe)?;
+            println!("xtask: virtgpu render probe: a RustOS process rendered through /dev/dri/renderD128 and read the host pixels back");
+        }
     }
     if options.mmap_cost_probe {
         let rustos_log = read_log_lossy(&layout.debugcon_log)
@@ -877,14 +965,17 @@ pub(crate) fn kvm_run_command(
     physical_usb_bdf: Option<String>,
     fit_host_window: bool,
     writable_storage: bool,
-    data_disk: Option<PathBuf>,
+    os_disk: Option<PathBuf>,
+    disks: Vec<PathBuf>,
+    dvm_gpu_rpc: bool,
 ) -> Result<()> {
-    if let Some(path) = data_disk.as_deref() {
+    validate_disks(&disks, os_disk.as_deref())?;
+    if let Some(path) = os_disk.as_deref() {
         if !writable_storage {
-            bail!("--data-disk requires --writable-storage");
+            bail!("--os-disk requires --writable-storage");
         }
         if path.exists() && !path.is_file() {
-            bail!("--data-disk {} exists but is not a regular file", path.display());
+            bail!("--os-disk {} exists but is not a regular file", path.display());
         }
     }
     let _launch_lock = acquire_kvm_launch_lock(&config.build_dir.join("kvm"))?;
@@ -905,9 +996,15 @@ pub(crate) fn kvm_run_command(
         exercise_google_ping: false,
         gui_dvm_surfaces: true,
         dvm_network_shmem: true,
+        dvm_gpu_rpc,
+        virtgpu_render_probe: false,
+        mesa_virgl_probe: false,
+        gpu_pool_probe: false,
+        gpu_pool_mib: None,
         dvm_block_shmem: true,
         writable_storage,
-        data_disk,
+        os_disk,
+        disks,
         rustos_vcpus,
         desktop_memory_default: true,
         // Interactive SMP uses the same exact-tree bounded evidence profile as
@@ -917,6 +1014,7 @@ pub(crate) fn kvm_run_command(
         launch_desktop: None,
         screendump: None,
         chrome_web_probe: false,
+        chrome_gpu_launch_probe: false,
         host_cpu_pressure: None,
         smp_formal_profile_override: None,
         smp_ring3_qualification: false,
@@ -938,6 +1036,8 @@ pub(crate) fn kvm_run_command(
         kernel_stack_guard_fault_probe: false,
         library_map_probe: false,
         app_dmabuf_probe: false,
+        app_dmabuf_virtio_gpu: false,
+        gpu_render_selftest: false,
         mmap_cost_probe: false,
         mmap_cost_sizes_mib: MMAP_COST_DEFAULT_SIZES_MIB.to_vec(),
         library_reclaim_probe: false,
@@ -1009,6 +1109,7 @@ pub(crate) fn kvm_run_command(
     log_kvm_start_phase("started-display-doorbell", started_at);
     let block_doorbell = start_dvm_block_doorbell(&layout)?;
     let network_doorbell = start_dvm_network_doorbell(&layout)?;
+    start_dvm_gpu_rpc_doorbell(&layout)?;
     log_kvm_start_phase("started-block-doorbell", started_at);
     let (mut rustos, mut dvm) = spawn_guests(
         &bins,
@@ -1212,7 +1313,7 @@ fn run_interactive_session(
                 },
                 &layout.debugcon_log,
                 &layout.dvm_serial_log,
-                &layout.runtime_disk,
+                &layout.system_disk,
             ) {
                 stop_guest(dvm);
                 stop_guest(rustos);
@@ -1262,14 +1363,6 @@ fn dvm_display_backend_flags(
         GuestDisplay::DvmGtk => vec!["--actual-size", "--exit-on-disconnect"],
         GuestDisplay::Headless | GuestDisplay::Physical => Vec::new(),
     }
-}
-
-// TEST-HARNESS: host unit tests assert the canonical Cloud Hypervisor DVM machine string.
-#[cfg_attr(not(test), allow(dead_code))]
-fn dvm_machine() -> &'static str {
-    // Cloud Hypervisor does not instantiate i8042 or ICH9 SATA/AHCI by default,
-    // so only the explicit virtio-input and virtio-blk devices appear.
-    "cloud-hypervisor,kvm,i8042=off,sata=off"
 }
 
 fn dvm_gpu_device(
@@ -1367,13 +1460,22 @@ fn dvm_dir(config: &Config) -> PathBuf {
     config.root_dir.join("driver-domains/linux")
 }
 
+/// Output tree of the DVM build. `RUSTOS_DVM_OUT` selects a separate tree (the
+/// GPU pool simulator image must never share the release `out/`); relative
+/// values resolve against `driver-domains/linux`, like `build.sh`'s `OUT`.
+fn dvm_out_dir(config: &Config) -> PathBuf {
+    match std::env::var_os("RUSTOS_DVM_OUT") {
+        Some(out) if !out.is_empty() => dvm_dir(config).join(out),
+        _ => dvm_dir(config).join("out"),
+    }
+}
+
 fn dvm_artifact_dir(config: &Config) -> PathBuf {
-    dvm_dir(config).join("out/artifacts")
+    dvm_out_dir(config).join("artifacts")
 }
 
 fn verify_dvm_artifacts(config: &Config) -> Result<DvmArtifacts> {
-    let dvm_root = dvm_dir(config);
-    let dev_output_marker = dvm_root.join(DVM_DEV_OUTPUT_MARKER);
+    let dev_output_marker = dvm_out_dir(config).join(DVM_DEV_OUTPUT_MARKER);
     if dev_output_marker.is_file() {
         bail!(
             "Linux DVM artifacts are stale after a development-only package build ({}); run the matching make rebuild-* target before verification or KVM",

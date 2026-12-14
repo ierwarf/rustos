@@ -14,6 +14,7 @@ paths = [
   "formal/check-concurrency-triangle.py",
   "formal/concurrency-triangle.toml",
   "formal/concurrency-witnesses.tsv",
+  "formal/system-flows.tsv",
   "formal/run-loom.sh",
   "formal/run-shuttle.sh",
   "formal/run-herd.sh",

@@ -109,6 +109,8 @@ fn arg_kinds(nr: u64) -> [Kind; 6] {
         SYS_RT_SIGPROCMASK => [U, W, W, W, W, W],
         SYS_WAIT4 => [S, W, U, W, W, W],
         SYS_KILL | SYS_TKILL => [S, S, W, W, W, W],
+        // unsigned int seconds
+        SYS_ALARM => [U, W, W, W, W, W],
         SYS_TGKILL => [S, S, S, W, W, W],
         SYS_SETPGID => [S, S, W, W, W, W],
         SYS_GETPGID | SYS_GETSID => [S, W, W, W, W, W],

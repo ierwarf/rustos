@@ -16,9 +16,10 @@
 //! - **Evidence:** `dvm-block-startup`, `dvm-read-cache`,
 //!   `dvm-volume-io`, and `durable-block-mutation`.
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
+use crate::quarantine::{self, latch_quarantine, require_unquarantined_for};
 use crate::read_engine::{Engine, Geometry, PumpScratch, Transport, COMPLETION_TIMEOUT};
 use rustos_user_abi::syscall::{
     DvmBlockInfoWire, DvmBlockTicketWire, RustosBlockBrokerArgs, BLOCK_BROKER_ABI_VERSION,
@@ -35,31 +36,17 @@ const WRITE_PIPELINE_DEPTH: usize = 32;
 // Windowed read cache, in-flight tracking and stream read-ahead live in
 // `read_engine`; this module is its DVM transport and the write/flush policy.
 static ENGINE: Engine = Engine::new();
+
+/// Most disks one aperture can describe (header plus signed table records).
+pub(super) const MAX_DISKS: u32 =
+    rustos_user_abi::syscall::COMMERCIAL_MAX_STORAGED_DISK_MASK as u32 + 1;
 // A timeout does not cancel Linux I/O. Never re-admit the timed-out
 // generation after an uncertain operation; only a strictly newer DVM
 // generation with proven quiescence may clear quarantine.
 static QUARANTINED_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn require_unquarantined_for(quarantined_gen: &AtomicU64, generation: u64) -> Result<(), i32> {
-    // ORDERING: Acquire pairs with the Release publication in `latch_quarantine`,
-    // so a request admitted after the quarantine sees it.
-    let q = quarantined_gen.load(Ordering::Acquire);
-    if q != 0 && generation <= q {
-        Err(libc::EIO)
-    } else {
-        Ok(())
-    }
-}
-
 pub(super) fn clear_quarantine_for_new_generation(new_generation: u64) {
-    // ORDERING: Acquire read of the quarantined generation published by
-    // `quarantine_provider`.
-    let q = QUARANTINED_GENERATION.load(Ordering::Acquire);
-    if q != 0 && new_generation > q {
-        // ORDERING: AcqRel CAS lifts exactly the generation read above; a
-        // concurrent newer quarantine makes it fail and stays in force.
-        let _ = QUARANTINED_GENERATION.compare_exchange(q, 0, Ordering::AcqRel, Ordering::Acquire);
-    }
+    quarantine::lift_for_new_generation(&QUARANTINED_GENERATION, new_generation);
 }
 
 pub(super) fn cache_proof(generation: u64, publish: bool, quarantine: bool) -> Result<(), i32> {
@@ -85,23 +72,20 @@ fn quarantine_provider(ticket: DvmBlockTicketWire, cause: &str) {
         std::process::exit(125);
     }
     latch_quarantine(&QUARANTINED_GENERATION, ticket.generation);
-    clear_read_cache();
+    clear_read_cache(0);
     eprintln!(
         "storaged: dvm provider quarantined generation={} request_id={} slot={} cause={cause} quiescence=unproven",
         ticket.generation, ticket.request_id, ticket.data_slot
     );
 }
 
-fn latch_quarantine(quarantined: &AtomicU64, generation: u64) {
-    // ORDERING: Release publishes quarantine before cache invalidation. An
-    // older completion timeout must never overwrite a newer quarantine and
-    // accidentally readmit that newer, still-uncertain provider generation.
-    quarantined.fetch_max(generation.max(1), Ordering::AcqRel);
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct BlockInfo {
     pub generation: u64,
+    /// Disk this geometry describes (0 is the boot disk).
+    pub disk: u32,
+    /// Disks behind the transport, disk 0 included.
+    pub disk_count: u32,
     pub capacity_sectors: u64,
     pub logical_block_size: u32,
     pub physical_block_size: u32,
@@ -113,7 +97,13 @@ pub(super) struct BlockInfo {
 /// observation into a service-wide startup wait. The readiness supervisor owns
 /// the bounded wait; request turns return `EAGAIN` to their caller instead.
 pub(super) fn info() -> Result<BlockInfo, i32> {
-    info_once()
+    info_once(0)
+}
+
+/// Geometry of `disk`. Disks other than 0 are immutable within an epoch, so a
+/// caller may cache the result by generation.
+pub(super) fn info_for_disk(disk: u32) -> Result<BlockInfo, i32> {
+    info_once(disk)
 }
 
 /// Wait for asynchronous DVM bringup with the kernel's atomic
@@ -121,7 +111,7 @@ pub(super) fn info() -> Result<BlockInfo, i32> {
 /// path, never a caller-owned storage RPC turn.
 pub(super) fn wait_until_ready(deadline: Instant) -> Result<BlockInfo, i32> {
     loop {
-        match info_once() {
+        match info_once(0) {
             Ok(info) => return Ok(info),
             Err(libc::EAGAIN) => match wait_for_readiness_change(0, deadline) {
                 Ok(()) => {}
@@ -134,11 +124,12 @@ pub(super) fn wait_until_ready(deadline: Instant) -> Result<BlockInfo, i32> {
     }
 }
 
-fn info_once() -> Result<BlockInfo, i32> {
+fn info_once(disk: u32) -> Result<BlockInfo, i32> {
     let mut wire = DvmBlockInfoWire::default();
     let args = RustosBlockBrokerArgs {
         abi_version: BLOCK_BROKER_ABI_VERSION,
         op: BLOCK_BROKER_OP_DVM_INFO,
+        disk,
         out_info_ptr: (&mut wire as *mut DvmBlockInfoWire) as u64,
         ..RustosBlockBrokerArgs::default()
     };
@@ -153,12 +144,16 @@ fn info_once() -> Result<BlockInfo, i32> {
         || !wire
             .physical_block_size
             .is_multiple_of(wire.logical_block_size)
-        || wire.reserved0 != 0
+        || wire.disk_count == 0
+        || wire.disk_count > MAX_DISKS
+        || disk >= wire.disk_count
     {
         return Err(libc::EIO);
     }
     Ok(BlockInfo {
         generation: wire.generation,
+        disk,
+        disk_count: wire.disk_count,
         capacity_sectors: wire.capacity_sectors,
         logical_block_size: wire.logical_block_size,
         physical_block_size: wire.physical_block_size,
@@ -237,7 +232,9 @@ impl Transport for DvmTransport {
         block_count: u64,
         byte_len: usize,
     ) -> Result<DvmBlockTicketWire, i32> {
+        // The read-ahead engine caches one device, the boot disk.
         submit(
+            0,
             generation,
             BLOCK_BROKER_OP_DVM_SUBMIT_READ,
             lba,
@@ -279,8 +276,11 @@ pub(super) fn read_into_with_info(
     out: &mut [u8],
     deadline: Instant,
 ) -> Result<usize, i32> {
+    if info.disk != 0 {
+        return read_direct(info, expected_generation, lba, block_count, out, deadline);
+    }
     require_generation(info, expected_generation).inspect_err(|errno| {
-        clear_read_cache();
+        clear_read_cache(0);
         eprintln!(
             "storaged: dvm read rejected stage=generation expected={} actual={} errno={errno}",
             expected_generation, info.generation
@@ -305,6 +305,37 @@ pub(super) fn read_into_with_info(
                 "storaged: dvm read rejected stage=engine lba={lba} blocks={block_count} errno={errno}"
             );
         })
+}
+
+/// Read from a disk without the boot disk's read-ahead engine: one
+/// generation-bound request per call, collected under the caller's deadline.
+/// The engine's window and slot budget cover a single device, and a secondary
+/// disk's latency is the DVM round trip, not a cache miss.
+fn read_direct(
+    info: BlockInfo,
+    expected_generation: u64,
+    lba: u64,
+    block_count: u64,
+    out: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, i32> {
+    require_generation(info, expected_generation)?;
+    let byte_len = checked_byte_len(info, lba, block_count)?;
+    if byte_len > out.len() {
+        return Err(libc::EOVERFLOW);
+    }
+    let ticket = submit(
+        info.disk,
+        expected_generation,
+        BLOCK_BROKER_OP_DVM_SUBMIT_READ,
+        lba,
+        block_count,
+        0,
+        std::ptr::null(),
+        byte_len,
+    )?;
+    wait_and_collect_before(ticket, Some(&mut out[..byte_len]), deadline)?;
+    Ok(byte_len)
 }
 
 /// Whether any stream or freed in-flight capacity wants a read-ahead top-up.
@@ -387,6 +418,7 @@ pub(super) fn write_with_info(
 ) -> Result<(), i32> {
     write_admitted_with(info, expected_generation, lba, block_count, bytes, || {
         let ticket = submit(
+            info.disk,
             expected_generation,
             BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
             lba,
@@ -404,9 +436,9 @@ pub(super) fn write_with_info(
             // Neither a local timeout nor a transport error proves that the
             // submitted mutation did not reach the media. Do not replay it.
             quarantine_provider(ticket, "write-outcome-unknown");
-            clear_read_cache();
+            clear_read_cache(info.disk);
         } else {
-            invalidate_read_cache_range(expected_generation, lba, block_count);
+            invalidate_read_cache_range(info.disk, expected_generation, lba, block_count);
         }
         result
     })
@@ -428,15 +460,17 @@ trait WritePipelineTransport {
     fn quarantine(&self, ticket: DvmBlockTicketWire, cause: &str);
 }
 
-struct DvmWritePipelineTransport;
+struct DvmWritePipelineTransport {
+    disk: u32,
+}
 
 impl WritePipelineTransport for DvmWritePipelineTransport {
     fn invalidate_range(&self, generation: u64, lba: u64, block_count: u64) {
-        invalidate_read_cache_range(generation, lba, block_count);
+        invalidate_read_cache_range(self.disk, generation, lba, block_count);
     }
 
     fn clear_cache(&self) {
-        clear_read_cache();
+        clear_read_cache(self.disk);
     }
 
     fn submit_write(
@@ -447,6 +481,7 @@ impl WritePipelineTransport for DvmWritePipelineTransport {
         bytes: &[u8],
     ) -> Result<DvmBlockTicketWire, i32> {
         submit(
+            self.disk,
             expected_generation,
             BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
             lba,
@@ -490,7 +525,7 @@ pub(super) fn write_group_pipelined(
     is_late: impl Fn() -> bool,
 ) -> Result<(), i32> {
     write_group_pipelined_with(
-        &DvmWritePipelineTransport,
+        &DvmWritePipelineTransport { disk: info.disk },
         info,
         expected_generation,
         runs,
@@ -672,7 +707,7 @@ fn write_admitted_with(
         return Err(libc::EROFS);
     }
     validate_write_extent(info, lba, block_count, bytes.len())?;
-    invalidate_read_cache_range(info.generation, lba, block_count);
+    invalidate_read_cache_range(info.disk, info.generation, lba, block_count);
     write()
 }
 
@@ -688,12 +723,18 @@ fn validate_write_extent(
     Ok(())
 }
 
-fn clear_read_cache() {
-    ENGINE.clear();
+/// The engine caches only the boot disk; a write to another disk has nothing
+/// to invalidate.
+fn clear_read_cache(disk: u32) {
+    if disk == 0 {
+        ENGINE.clear();
+    }
 }
 
-fn invalidate_read_cache_range(generation: u64, lba: u64, block_count: u64) {
-    ENGINE.invalidate_range(generation, lba, block_count);
+fn invalidate_read_cache_range(disk: u32, generation: u64, lba: u64, block_count: u64) {
+    if disk == 0 {
+        ENGINE.invalidate_range(generation, lba, block_count);
+    }
 }
 
 pub(super) fn flush_with_info(info: BlockInfo, expected_generation: u64) -> Result<(), i32> {
@@ -718,6 +759,7 @@ fn flush_with_info_before(
     let args = RustosBlockBrokerArgs {
         abi_version: BLOCK_BROKER_ABI_VERSION,
         op: BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH,
+        disk: info.disk,
         expected_generation,
         out_ticket_ptr: (&mut ticket as *mut DvmBlockTicketWire) as u64,
         ..RustosBlockBrokerArgs::default()
@@ -729,6 +771,7 @@ fn flush_with_info_before(
 }
 
 fn submit(
+    disk: u32,
     expected_generation: u64,
     operation: u16,
     lba: u64,
@@ -741,6 +784,7 @@ fn submit(
     let args = RustosBlockBrokerArgs {
         abi_version: BLOCK_BROKER_ABI_VERSION,
         op: operation,
+        disk,
         expected_generation,
         lba,
         block_count,
@@ -910,6 +954,7 @@ fn syscall_block(args: &RustosBlockBrokerArgs) -> Result<u64, i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     /// Tests that reach the process-wide `ENGINE` (a valid write invalidates it)
     /// run one at a time so one test's invalidation cannot clear another's seed.
@@ -946,6 +991,8 @@ mod tests {
 
     fn info() -> BlockInfo {
         BlockInfo {
+            disk: 0,
+            disk_count: 1,
             generation: 7,
             capacity_sectors: 8192,
             logical_block_size: 4096,

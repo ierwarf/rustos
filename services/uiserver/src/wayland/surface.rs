@@ -49,6 +49,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for WaylandState {
                 }
                 let pending = buffer.and_then(|buffer| {
                     let data = buffer.data::<BufferData>().cloned()?;
+                    if data.shared.virgl_dmabuf.is_some() {
+                        super::dmabuf::note_virgl_attach(resource, &buffer);
+                    }
                     Some(BufferAttachment {
                         resource: buffer,
                         data,
@@ -172,13 +175,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for WaylandState {
     fn destroyed(
         state: &mut Self,
         _client: wayland_server::backend::ClientId,
-        resource: &wl_surface::WlSurface,
+        _resource: &wl_surface::WlSurface,
         data: &SurfaceData,
     ) {
-        diag_line(format!(
-            "uiserver: wl_surface destroyed object={:?}",
-            resource.id()
-        ));
         let _ = state.retire_surface(&data.shared);
     }
 }

@@ -87,6 +87,10 @@ mod backend {
         kernel_io_manager::api::boot::init_dvm_block_provider()
     }
 
+    pub(crate) fn init_dvm_gpu_rpc_provider() -> bool {
+        kernel_io_manager::api::boot::init_dvm_gpu_rpc_provider()
+    }
+
     pub(crate) fn userspace_display_active() -> bool {
         kernel_io_manager::api::io::gui::is_userspace_display_active()
     }
@@ -140,7 +144,8 @@ mod backend {
 pub(crate) use backend::{
     boot_volume_identity, boot_volume_transport_hint, bootstrap_phase, console_write,
     enter_kernel_vfs_runtime, enter_userspace_runtime, gui_init, init_boot_info,
-    init_dvm_block_provider, init_dvm_display_provider, init_dvm_network_provider, init_input,
+    init_dvm_block_provider, init_dvm_display_provider, init_dvm_gpu_rpc_provider,
+    init_dvm_network_provider, init_input,
     init_vfs, input_debug_snapshot, system_console_session_raw, tty_init, userspace_display_active,
     userspace_ready,
 };

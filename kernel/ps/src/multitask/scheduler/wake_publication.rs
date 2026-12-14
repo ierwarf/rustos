@@ -557,21 +557,16 @@ unsafe fn retained_wake_admitted(
                 if !stack_resources::cpu_leases::owns_current(current_cpu, slot) {
                     return Err(false);
                 }
-                if !clear_wait(slot, typed.as_ref()) {
-                    return Err(false);
-                }
-                // The CPU may have published its outgoing Blocked queue custody
-                // after our Current observation. Wake AFTER that return CAS must
-                // publish queue custody too; clearing an arm alone would lose it.
-                // Original BindingPin/backing survives publication and notification;
-                // physical Current/Transition banks still exclude frame execution.
-                if runqueue::owner(slot).state == runqueue::RunOwnerState::Blocked
-                    && matches!(
-                        publish(slot, current_cpu, cpu),
-                        runqueue::RemoteWakeOutcome::Rejected
-                    )
-                {
-                    return Err(false);
+                match clear_wait_if_custody(slot, typed.as_ref()) {
+                    runqueue::WakeWaitCustody::Cleared => {}
+                    runqueue::WakeWaitCustody::Refused => return Err(false),
+                    runqueue::WakeWaitCustody::NeedsBlockedPublish => {
+                        // The CPU published Blocked after our Current observation;
+                        // claim Blocked -> Local/Remote before clearing wait identity.
+                        if publish_clearing(slot, current_cpu, cpu, typed.as_ref()).is_err() {
+                            return Err(false);
+                        }
+                    }
                 }
                 runqueue::wait::set_ready_since_ticks(slot, 0);
                 if !on_wake(&binding) {
@@ -581,29 +576,31 @@ unsafe fn retained_wake_admitted(
                 return Ok(binding);
             }
             Some(cpu_local::TaskExecutionOwner::Transition(target)) => {
-                // Clear before queue effects for both wake kinds: once published,
-                // the task can finish the assembly switch, run, and arm another
-                // wait. This wake must not clear that new arm after enqueue.
-                if !clear_wait(slot, typed.as_ref()) {
-                    // An inactive pair still owns its payload. Only its pair
-                    // owner can dissolve the wait; leave the exact retry live.
-                    let owner = runqueue::owner(slot);
-                    if owner.state == runqueue::RunOwnerState::Paired {
-                        if let Some(pair_cpu) = owner.cpu {
-                            if super::pair::request_break_with_wake(pair_cpu, slot, owner.generation) {
-                                #[cfg(not(test))]
-                                crate::multitask::irq::request_target_reschedule(pair_cpu);
+                // Clear before queue effects when custody is already runnable, or
+                // clear atomically with the Blocked -> Local/Remote wake transition
+                // so a refused publish never drops wait identity.
+                match clear_wait_if_custody(slot, typed.as_ref()) {
+                    runqueue::WakeWaitCustody::Cleared => {}
+                    runqueue::WakeWaitCustody::Refused => {
+                        // An inactive pair still owns its payload. Only its pair
+                        // owner can dissolve the wait; leave the exact retry live.
+                        let owner = runqueue::owner(slot);
+                        if owner.state == runqueue::RunOwnerState::Paired {
+                            if let Some(pair_cpu) = owner.cpu {
+                                if super::pair::request_break_with_wake(pair_cpu, slot, owner.generation) {
+                                    #[cfg(not(test))]
+                                    crate::multitask::irq::request_target_reschedule(pair_cpu);
+                                }
                             }
                         }
+                        return Err(false);
                     }
-                    return Err(false);
-                }
-                // No read of the assembly-owned frame is allowed.
-                if matches!(
-                    publish(slot, target, cpu),
-                    runqueue::RemoteWakeOutcome::Rejected
-                ) {
-                    return Err(false);
+                    runqueue::WakeWaitCustody::NeedsBlockedPublish => {
+                        // No read of the assembly-owned frame is allowed.
+                        if publish_clearing(slot, target, cpu, typed.as_ref()).is_err() {
+                            return Err(false);
+                        }
+                    }
                 }
                 runqueue::wait::set_ready_since_ticks(slot, crate::arch::rtc::ticks().max(1));
                 if !on_wake(&binding) {
@@ -708,16 +705,6 @@ unsafe fn retained_wake_admitted(
     let woken_class = class(slot);
     let system = woken_class == SchedClass::System;
     let floor = kernel_creation::ready_floor(cpu, Some(system));
-    if !clear_wait(slot, typed.as_ref()) {
-        return Err(false);
-    }
-    if !already {
-        runqueue::wait::set_ready_since_ticks(slot, now);
-        runqueue::raise_vruntime_floor(slot, floor.saturating_sub(SLEEPER_LATENCY_BONUS_NS));
-    }
-    if blocked_since != 0 {
-        record_blocked_wait(slot, id, binding.context.process_id, blocked_since, now);
-    }
     let lifecycle = identity::lifecycle(slot);
     let stop_wake_decision = crate::multitask::task_table::get(slot)
         .win32_stop
@@ -730,15 +717,48 @@ unsafe fn retained_wake_admitted(
             stop_wake_decision,
             super::thread_stop_protocol::WakeSuspensionDecision::EnqueueNow
         );
-    if runnable {
-        let target = if sync_wake {
-            runqueue_policy::sync_wake_target_cpu(slot, eligible_cpus(slot))
-        } else {
-            runqueue_policy::affinity_target_cpu(slot, eligible_cpus(slot))
-        };
-        let outcome = publish(slot, target, cpu);
-        if matches!(outcome, runqueue::RemoteWakeOutcome::Rejected) {
+    if !runnable {
+        if !clear_wait(slot, typed.as_ref()) {
             return Err(false);
+        }
+        if !already {
+            runqueue::wait::set_ready_since_ticks(slot, now);
+            runqueue::raise_vruntime_floor(slot, floor.saturating_sub(SLEEPER_LATENCY_BONUS_NS));
+        }
+        if blocked_since != 0 {
+            record_blocked_wait(slot, id, binding.context.process_id, blocked_since, now);
+        }
+    } else {
+        match clear_wait_if_custody(slot, typed.as_ref()) {
+            runqueue::WakeWaitCustody::Cleared => {
+                if !already {
+                    runqueue::wait::set_ready_since_ticks(slot, now);
+                    runqueue::raise_vruntime_floor(slot, floor.saturating_sub(SLEEPER_LATENCY_BONUS_NS));
+                }
+                if blocked_since != 0 {
+                    record_blocked_wait(slot, id, binding.context.process_id, blocked_since, now);
+                }
+            }
+            runqueue::WakeWaitCustody::Refused => return Err(false),
+            runqueue::WakeWaitCustody::NeedsBlockedPublish => {
+                if !already {
+                    runqueue::raise_vruntime_floor(slot, floor.saturating_sub(SLEEPER_LATENCY_BONUS_NS));
+                }
+                let target = if sync_wake {
+                    runqueue_policy::sync_wake_target_cpu(slot, eligible_cpus(slot))
+                } else {
+                    runqueue_policy::affinity_target_cpu(slot, eligible_cpus(slot))
+                };
+                if publish_clearing(slot, target, cpu, typed.as_ref()).is_err() {
+                    return Err(false);
+                }
+                if !already {
+                    runqueue::wait::set_ready_since_ticks(slot, now);
+                }
+                if blocked_since != 0 {
+                    record_blocked_wait(slot, id, binding.context.process_id, blocked_since, now);
+                }
+            }
         }
         if let Some(target) = runqueue::owner(slot).cpu {
             let notify_idle = runqueue::is_cpu_running_idle(target);
@@ -778,6 +798,66 @@ fn clear_wait(slot: usize, typed: Option<&runqueue::wait::TypedWake<'_>>) -> boo
     }
 }
 
+fn clear_wait_if_custody(
+    slot: usize,
+    typed: Option<&runqueue::wait::TypedWake<'_>>,
+) -> runqueue::WakeWaitCustody {
+    if let Some(typed) = typed {
+        typed.try_clear_if_custody()
+    } else {
+        runqueue::wait::try_clear_wake_if_custody(slot)
+    }
+}
+
+fn publish_clearing(
+    slot: usize,
+    target: usize,
+    cpu: usize,
+    typed: Option<&runqueue::wait::TypedWake<'_>>,
+) -> Result<(), ()> {
+    let weight = runqueue::weight::value(slot);
+    let cleared_on_publish = core::cell::Cell::new(false);
+    let clear = |claimed_slot: usize| {
+        let ok = if let Some(typed) = typed {
+            typed.clear_after_blocked_publish()
+        } else {
+            runqueue::wait::clear_wake(claimed_slot)
+        };
+        cleared_on_publish.set(ok);
+    };
+    let outcome = if target == cpu {
+        runqueue::publish_local_wake_clearing(slot, target, weight, clear)
+    } else {
+        runqueue::publish_remote_wake_clearing(slot, target, weight, clear)
+    };
+    #[cfg(not(test))]
+    if let runqueue::RemoteWakeOutcome::Published { cpu, notify: true } = outcome {
+        crate::multitask::irq::request_target_reschedule(cpu);
+    }
+    match outcome {
+        runqueue::RemoteWakeOutcome::Rejected => Err(()),
+        runqueue::RemoteWakeOutcome::Published { .. } => {
+            if typed.is_some() && !cleared_on_publish.get() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        runqueue::RemoteWakeOutcome::AlreadyOwned { .. } => {
+            if let Some(typed) = typed {
+                match typed.try_clear_if_custody() {
+                    runqueue::WakeWaitCustody::Cleared => Ok(()),
+                    runqueue::WakeWaitCustody::Refused
+                    | runqueue::WakeWaitCustody::NeedsBlockedPublish => Err(()),
+                }
+            } else {
+                let _ = runqueue::wait::try_clear_wake_if_custody(slot);
+                Ok(())
+            }
+        }
+    }
+}
+
 fn class(slot: usize) -> SchedClass {
     if runqueue::is_idle_slot(slot) {
         SchedClass::Idle
@@ -788,20 +868,6 @@ fn class(slot: usize) -> SchedClass {
     } else {
         SchedClass::User
     }
-}
-
-fn publish(slot: usize, target: usize, cpu: usize) -> runqueue::RemoteWakeOutcome {
-    let weight = runqueue::weight::value(slot);
-    let outcome = if target == cpu {
-        runqueue::publish_local_wake(slot, target, weight)
-    } else {
-        runqueue::publish_remote_wake(slot, target, weight)
-    };
-    #[cfg(not(test))]
-    if let runqueue::RemoteWakeOutcome::Published { cpu, notify: true } = outcome {
-        crate::multitask::irq::request_target_reschedule(cpu);
-    }
-    outcome
 }
 
 fn record_blocked_wait(slot: usize, id: u64, process: Option<u64>, since: u64, now: u64) {

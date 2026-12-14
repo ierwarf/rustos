@@ -142,8 +142,22 @@ pub(super) fn capture_kvm_launch_evidence(
         .and_then(serde_json::Value::as_str)
         .context("SMP formal evidence lacks source_tree_sha256")?
         .to_owned();
-    let private_smp_qualification_contract = if options.smp_ring3_qualification {
-        let actual = read_private_smp_ring3_qualification_contract(&layout.runtime_disk)?;
+    // The private contract and the early-system image the storage DVM serves
+    // live on the OS disk; GRUB loads the same early-system image from the
+    // system disk. They are copies of one build output and must stay equal.
+    let os_disk = layout
+        .dvm_block_disk
+        .as_deref()
+        .filter(|_| options.smp_ring3_qualification);
+    if let Some(os_disk) = os_disk {
+        if read_private_early_system_image(os_disk)?
+            != read_private_early_system_image(&layout.system_disk)?
+        {
+            bail!("the OS disk's early-system image differs from the one the RustOS VM boots");
+        }
+    }
+    let private_smp_qualification_contract = if let Some(os_disk) = os_disk {
+        let actual = read_private_smp_ring3_qualification_contract(os_disk)?;
         let expected = render_smp_ring3_qualification_contract(options.rustos_vcpus).into_bytes();
         if actual != expected {
             bail!("private SMP qualification contract diverged before QEMU launch");
@@ -152,22 +166,27 @@ pub(super) fn capture_kvm_launch_evidence(
     } else {
         None
     };
-    let rustos_runtime_image = binary_artifact(&config.root_dir, &layout.runtime_disk)?;
+    // The private runtime image is the OS disk: the run's contracts and the
+    // system partition the storage DVM serves are on it.
+    let os_disk_path = layout
+        .dvm_block_disk
+        .as_deref()
+        .context("the KVM launch evidence needs the OS disk of the storage DVM")?;
+    let rustos_runtime_image = binary_artifact(&config.root_dir, os_disk_path)?;
     let dvm_attached_block_disk = capture_dvm_attached_block_disk(
         &config.root_dir,
         &rustos_runtime_image,
         layout.dvm_block_disk.as_deref(),
         options.smp_ring3_qualification,
     )?;
-    let smpqual_early_system_executable = options
-        .smp_ring3_qualification
-        .then(|| capture_smpqual_early_system_executable(&layout.runtime_disk))
+    let smpqual_early_system_executable = os_disk
+        .map(capture_smpqual_early_system_executable)
         .transpose()?;
     let snapshot = KvmLaunchEvidenceSnapshot {
         run: SmpEvidenceRun::new(options.smp_evidence_cohort.as_deref())?,
         source_tree_sha256,
         formal_verification: binary_artifact(&config.root_dir, &formal_path)?,
-        rustos_boot_image: binary_artifact(&config.root_dir, &config.boot_disk_image)?,
+        rustos_boot_image: binary_artifact(&config.root_dir, &config.system_disk_image)?,
         rustos_runtime_image,
         dvm_attached_block_disk,
         smpqual_early_system_executable,

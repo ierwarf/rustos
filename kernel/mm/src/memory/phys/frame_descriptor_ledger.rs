@@ -1,4 +1,4 @@
-//! Boot-sized physical-frame descriptors and shared COW mapping records.
+//! Boot-sized physical-frame descriptors and bounded growable COW records.
 //!
 //! - **Owner:** `kernel-mm::phys` owns every descriptor role and mapping node.
 //! - **Boundary:** A PTE may publish a frame only after its exact descriptor
@@ -10,7 +10,8 @@
 //! - **Failure:** Capacity, identity, and stale-state failures leave the prior
 //!   live descriptor unchanged and return unpublished metadata.
 //! - **Forbidden:** No allocator or sleepable lock is entered by descriptor
-//!   operations, and no shared frame is reused before the final mapping ends.
+//!   transitions, and no shared frame is reused before the final mapping ends.
+//!   Only the cold replenisher allocates, outside all fork/mutation locks.
 //! - **Evidence:** `CowFrameLifecycle`, `PageTableMapTransaction`, and focused
 //!   frame-descriptor implementation mutations.
 //!
@@ -18,7 +19,7 @@
 //! Roots own their lazy table list and count every live data leaf; exclusive
 //! data frames name one exact `(root, virtual_address)` mapping; shared frames
 //! retain one inline mapping plus an intrusive list drawn from a second
-//! boot-sized record pool. The shared role distinguishes anonymous-fork COW
+//! record pool. The shared role distinguishes anonymous-fork COW
 //! from private-file/section COW and carries an opaque backing identity for the
 //! latter, so Linux `MAP_PRIVATE` and Windows write-copy sections do not need a
 //! second physical-ownership design.
@@ -26,10 +27,9 @@
 //! otherwise-unused backing word. Demotion detaches it before ordinary 4 KiB
 //! sharing, rekeying or release can repurpose that descriptor.
 //!
-//! The shared-record pool contains one record per physical frame. Keeping the
-//! first mapping inline means that budget admits a complete two-way fork of
-//! every resident frame; later forks fail before publication if the bounded
-//! pool is exhausted. No operation here allocates or takes the allocator lock.
+//! The boot pool has one record per physical frame. A busy multi-process Job
+//! can consume more aliases than physical pages; an exhausted fork rolls back
+//! and may replenish the pool with permanent, bounded blocks in normal context.
 
 use core::hint::spin_loop;
 use core::ptr;
@@ -41,8 +41,14 @@ use crate::memory::{charge, kmem_charge};
 mod api;
 mod anon_run;
 mod encoding;
+mod mapping_growth;
 pub use api::*;
 use encoding::*;
+use mapping_growth::{GrowthDirectory, prepend_chain};
+pub use mapping_growth::MappingGrowth;
+
+const GROWTH_RECORDS: usize = 16 * 1024;
+const MAX_GROWTH_BLOCKS: usize = 64;
 
 const ROLE_FREE: u64 = 0;
 const ROLE_ROOT: u64 = 1;
@@ -120,9 +126,9 @@ impl SharedAliasRequest {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SharedAliasRunError {
-    /// Root charge quota, COW mapping record pool, or shared mapping count was
-    /// exhausted.
-    OutOfFrames,
+    RootQuota,
+    MappingPoolExhausted,
+    AliasCountOverflow,
     /// Root, mapping key, parent ownership, or shared role validation failed.
     InvalidFrameOwnership,
 }
@@ -222,6 +228,7 @@ pub struct FrameDescriptorLedger {
     mappings: AtomicPtr<CowMappingRecord>,
     mapping_count: AtomicUsize,
     free_mapping_head: AtomicU64,
+    growth: GrowthDirectory<CowMappingRecord, MAX_GROWTH_BLOCKS>,
 }
 
 impl FrameDescriptorLedger {
@@ -232,6 +239,7 @@ impl FrameDescriptorLedger {
             mappings: AtomicPtr::new(ptr::null_mut()),
             mapping_count: AtomicUsize::new(0),
             free_mapping_head: AtomicU64::new(0),
+            growth: GrowthDirectory::new(),
         }
     }
 
@@ -252,12 +260,51 @@ impl FrameDescriptorLedger {
     fn mapping(&self, id: u32) -> Option<&CowMappingRecord> {
         let index = usize::try_from(id.checked_sub(1)?).ok()?;
         let count = self.mapping_count.load(DESCRIPTOR_ACQUIRE);
-        let mappings = self.mappings.load(DESCRIPTOR_ACQUIRE);
-        if mappings.is_null() || index >= count {
-            return None;
+        if index < count {
+            let mappings = self.mappings.load(DESCRIPTOR_ACQUIRE);
+            // SAFETY: bootstrap publishes and permanently reserves this array.
+            return Some(unsafe { &*mappings.add(index) });
         }
-        // SAFETY: bootstrap permanently reserves this whole array.
-        Some(unsafe { &*mappings.add(index) })
+        let index = index - count;
+        let block = self.growth.get(index / GROWTH_RECORDS)?;
+        // SAFETY: every growth block is initialized and kept for kernel lifetime.
+        Some(unsafe { &*block.add(index % GROWTH_RECORDS) })
+    }
+
+    fn grow_mapping_pool(&self) -> MappingGrowth {
+        use alloc::vec::Vec;
+        let boot_count = self.mapping_count.load(DESCRIPTOR_ACQUIRE);
+        if boot_count == 0 {
+            return MappingGrowth::Unavailable;
+        }
+        self.growth.try_grow(|slot| {
+            let first = boot_count + slot * GROWTH_RECORDS + 1;
+            let Ok(last) = u32::try_from(first + GROWTH_RECORDS - 1) else {
+                return false;
+            };
+            let first = first as u32;
+            let mut nodes = Vec::new();
+            if nodes.try_reserve_exact(GROWTH_RECORDS).is_err() {
+                return false;
+            }
+            for id in first..=last {
+                nodes.push(CowMappingRecord {
+                    root_and_state: AtomicU64::new(MAPPING_STATE_FREE),
+                    virtual_address: AtomicU64::new(0),
+                    next: AtomicU64::new(if id == last { 0 } else { u64::from(id) + 1 }),
+                });
+            }
+            let nodes: &[CowMappingRecord] = nodes.leak();
+            self.growth.publish(slot, nodes.as_ptr().cast_mut());
+            prepend_chain(
+                &self.free_mapping_head,
+                &nodes[GROWTH_RECORDS - 1].next,
+                first,
+                free_head_id,
+                |head, id| pack_free_head(free_head_generation(head).wrapping_add(1), id),
+            );
+            true
+        })
     }
 
     pub fn install(
@@ -785,7 +832,7 @@ impl FrameDescriptorLedger {
         // Single hierarchical charge reservation for the entire run.
         let pages = len as u64;
         if !self.try_charge_root(new_root, pages) {
-            return Err(SharedAliasRunError::OutOfFrames);
+            return Err(SharedAliasRunError::RootQuota);
         }
 
         // Build lock-acquisition order in ascending `frame_phys` so concurrent
@@ -857,7 +904,7 @@ impl FrameDescriptorLedger {
             .ok_or(SharedAliasRunError::InvalidFrameOwnership)?;
         let mapping_id = self
             .claim_mapping(new_root, req.new_va)
-            .ok_or(SharedAliasRunError::OutOfFrames)?;
+            .ok_or(SharedAliasRunError::MappingPoolExhausted)?;
 
         let (kind, converted_exclusive, owns_frame_lock) =
             if let Some(locked_kind) = already_locked_kind {
@@ -1010,7 +1057,7 @@ impl FrameDescriptorLedger {
                 }
             }
             self.release_mapping_record(mapping_id);
-            return Err(SharedAliasRunError::OutOfFrames);
+            return Err(SharedAliasRunError::AliasCountOverflow);
         };
         let new_head =
             self.avl_insert_locked(head, mapping_id, (new_root, req.new_va, mapping_id));

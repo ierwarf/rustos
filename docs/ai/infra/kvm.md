@@ -14,6 +14,13 @@ That script applies [v55.0-rustos.patch](../../../tools/cloud-hypervisor/v55.0-r
 `tools/build-cloud-hypervisor.sh --display-only` refreshes just the host viewer
 without rebuilding the VMM or the Linux DVM.
 
+The virtio GPU captures virgl capsets at renderer initialization. A guest
+`GET_CAPSET` retrieves immutable bytes; rerunning the library's multisample
+probe on a live context can replace its framebuffer binding with zero.
+Fenced VMM replies retain the exact request tuple even for payload/error
+responses; failure to create the renderer fence stops the worker instead of
+publishing premature completion.
+
 The viewer automatically uses the host's active GDK keymap for Korean
 input-method commands. A host `Hangul`/`Hangul_Hanja` symbol (including the
 `kr104` Right Alt/Right Ctrl layout) goes over virtio-input as evdev 122/123;
@@ -26,6 +33,18 @@ Key runtime mechanics:
 - **SMP clocksource**: Cloud Hypervisor exposes no HPET; RustOS uses per-vCPU KVM pvclock (`MSR_KVM_SYSTEM_TIME_NEW` when `KVM_FEATURE_CLOCKSOURCE2` and `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT` are advertised) for `--rustos-vcpus 1..=16`.
 - **DVM networking**: Linux DVM connects its `virtio-net` frontend to `passt --vhost-user`, forwarding guest `10.0.2.3` DNS queries via `--dns-forward 10.0.2.3 --dns-host <routable_v4_or_8.8.8.8>`.
 - **DVM control / vsock**: Cloud Hypervisor terminates vsock on per-launch Unix sockets `<vsock-base>_<port>`, verified via `SO_PEERCRED` against the unreaped VMM PID/UID and `dvm-agent-hmac-sha256-v1` over `fw_cfg` (`--fw-cfg-config items=[name=opt/rustos/dvm-control-secret,file=...]`). `dvm_input_doorbell` remains strictly two-peer (`RustOS` peer 0, host `control_relay` peer 1); the Linux DVM itself does not attach `dvm_input_doorbell`.
+- **DVM RAM**: The ordinary Linux DVM boots with 1 GiB. A normal launch with
+  the app GPU RPC channel uses 2 GiB independently of RustOS guest RAM: live
+  virtio GEM/shmem and PRIME imports consume memory in addition to the appliance
+  and scanout. Override the default with `KVM_DVM_MEMORY_MIB=3072`, for example,
+  on `kvm-run` or `kvm-smoke`. The signed display DVM binds its pixel PMEM at
+  4 GiB, so display launches reject RAM above 3072 MiB (CH places additional
+  RAM above the PCI gap at 4 GiB). The range is 1024–3072 MiB with display, or
+  1024–32768 MiB without; the chosen size stays fixed across a DVM restart.
+  The GPU-pool simulation retains its 1 GiB node-0 RAM; `--gpu-pool-mib` sizes
+  its separate zone. A confirmed DVM OOM kill fails display readiness/health
+  even if the relay had logged `ready` and the independent health check responds.
+  These are topology defaults, not an aggregate budget on live GPU objects.
 - **PMEM placement**: Guest display pixel and app-buffer PMEM apertures start above Cloud Hypervisor's 3 GiB PCI gap (`>= 4 GiB`, tracking RAM above 3072 MiB).
 - **Experimental bootstrap smoke**: `cargo xtask cloud-hypervisor-smoke --vmm ... --firmware ... [--block]` remains available as a minimal standalone smoke against stock or patched v55.0 binaries.
 
@@ -68,7 +87,7 @@ Key runtime mechanics:
   `libelf-dev` package for non-root CI; the wrapper validates and hashes those
   headers/library before it configures Buildroot.
 - `cargo xtask kvm-smoke` requires `qemu-system-x86_64` and `/dev/kvm`, makes a
-  private writable copy of `build/rustos-boot.img`, restricts `build/kvm/` to
+  per-run or `--os-disk` OS disk next to the read-only `build/rustos-esp.img` / `build/rustos-system.img` the RustOS guest boots from, restricts `build/kvm/` to
   the launch user, and uses the repository-pinned `OVMF_PATH` with QEMU. It
   starts RustOS and Linux DVM as independent KVM guests and preserves their
   logs under `build/kvm/`.

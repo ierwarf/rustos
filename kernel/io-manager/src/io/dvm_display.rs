@@ -19,11 +19,14 @@
 // host-created three-slot pool, maps one slot-scoped staging capability to
 // uiserver, commits bounded command metadata, and handles the two fixed MSI-X
 // leaf notifications without composing or interpreting a guest command stream.
+use alloc::vec::Vec;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
+
+use kernel_ps::api::handles::VirtgpuPrimeCapability;
 
 use crate::transport_types::{
     DISPLAY_FRAMEBUFFER_FLAG_DVM_SCANOUT, DISPLAY_FRAMEBUFFER_FLAG_PRIMARY_PROVIDER,
@@ -36,7 +39,7 @@ use driver_domain_protocol::{
     DVM_GPU_ATLAS_SUBMIT_BYTES, DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
     DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY, DVM_GPU_PRIME_COMPLETION_BYTES,
     DVM_GPU_RENDER_HEADER_BYTES, DVM_GPU_RENDER_MAX_BATCH_BYTES, DVM_GPU_RENDER_MAX_IN_FLIGHT,
-    DVM_GPU_RENDER_SOURCE_BYTES, DVM_GUI_SURFACE_POOL_DVM_RECORD_OFFSET,
+    DVM_GPU_RENDER_MAX_SOURCES, DVM_GPU_RENDER_SOURCE_BYTES, DVM_GUI_SURFACE_POOL_DVM_RECORD_OFFSET,
     DVM_GUI_SURFACE_POOL_DVM_SEQUENCE_OFFSET, DVM_GUI_SURFACE_POOL_HEADER_BYTES,
     DVM_GUI_SURFACE_POOL_HOST_ACK_OFFSET, DVM_GUI_SURFACE_POOL_HOST_RECORD_OFFSET,
     DVM_GUI_SURFACE_POOL_INVITATION_OFFSET, DVM_GUI_SURFACE_POOL_READY_ACK_OFFSET,
@@ -59,6 +62,7 @@ pub(crate) use app_buffer::{
 };
 pub(crate) use app_buffer_event::{arm as arm_app_buffer_waiter, disarm as disarm_app_buffer_waiter};
 mod installation;
+mod pmem_config;
 mod peer;
 
 use installation::*;
@@ -88,6 +92,28 @@ fn gui_dvm_pixel_region_phys_addr() -> Option<u64> {
     BASE.store(base, Ordering::Release);
     Some(base)
 }
+/// Whether a DVM-published GPU pool window is a virtio-pmem range of its own.
+/// It must exactly match one pmem function (which also keeps it out of boot
+/// RAM) and must not overlap the display atlas or the app-buffer aperture,
+/// whose custody is separate. Without a derivable display layout there is
+/// nothing to collide with.
+pub(crate) fn verify_gpu_pool_window(base: u64, bytes: u64) -> bool {
+    let Some(end) = base.checked_add(bytes) else {
+        return false;
+    };
+    if let Some(pixel) = gui_dvm_pixel_region_phys_addr() {
+        let Some(display_end) = driver_domain_protocol::dvm_app_buffer_phys_addr(pixel)
+            .and_then(|app| app.checked_add(driver_domain_protocol::DVM_APP_BUFFER_APERTURE_BYTES))
+        else {
+            return false;
+        };
+        if base < display_end && end > pixel {
+            return false;
+        }
+    }
+    pmem_config::has_exact_range(base, bytes)
+}
+
 const GUI_DVM_PEER_ID: u32 = 1;
 const GUI_DVM_CONTROL_VECTOR_INDEX: usize = 0;
 const GUI_DVM_OFFLINE_VECTOR_INDEX: usize = 1;
@@ -165,6 +191,11 @@ static GPU_SLOT_CONTEXT_EPOCH: [AtomicU32; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize
     [const { AtomicU32::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
 static GPU_SLOT_SUBMIT_VALUE: [AtomicU64; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
     [const { AtomicU64::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
+/// Kernel PRIME buffer holds retained for each submitted GPU slot so the DVM
+/// never loses custody of external virgl textures before frame completion.
+static GPU_SLOT_PRIME_HOLDS: [spin::Mutex<Vec<VirtgpuPrimeCapability>>;
+    DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
+    [const { spin::Mutex::new(Vec::new()) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
 /// Last invitation or recovery doorbell time for each submitted slot. The
 /// DVM consumes invitations idempotently by sequence. Recovery is based on
 /// elapsed time, not on how often callers happen to query the completion.
@@ -431,6 +462,7 @@ pub(crate) fn gpu_atlas_slot_mapping(slot: u32) -> Option<(u64, *mut u8, usize)>
 /// Publish one immutable private-compositor atlas snapshot and its bounded
 /// command batch. The DVM sees only the host-created slot; neither the user
 /// pointer nor a GPU address crosses the domain boundary.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_submit_gpu_atlas(
     surface_token: u64,
     binding_slot: u32,
@@ -439,6 +471,7 @@ pub(crate) fn try_submit_gpu_atlas(
     stride_bytes: u32,
     damage: &[DvmGpuAtlasDamage],
     batch: &[u8],
+    prime_holds: Vec<VirtgpuPrimeCapability>,
 ) -> DvmGpuSubmitOutcome {
     service_gpu_epoch_reset();
     // ORDERING: Acquire gate loads pair with the Release stores of INSTALLED and
@@ -507,6 +540,7 @@ pub(crate) fn try_submit_gpu_atlas(
         width,
         height,
         stride_bytes,
+        &prime_holds,
     );
     let Some((header, source)) = parsed else {
         // ORDERING: Release abandons the WRITING claim; nothing was published (state
@@ -566,7 +600,7 @@ pub(crate) fn try_submit_gpu_atlas(
         content_epoch: source.content_epoch,
         damage_count: damage.len() as u32,
     };
-    if !submit.matches_batch(header, source) || !publish_gpu_batch(slot, damage, batch, submit) {
+    if !submit.matches_atlas_source(header, source) || !publish_gpu_batch(slot, damage, batch, submit) {
         // ORDERING: Release abandons the claim; the shared command bytes already written
         // are never consumed because no invitation was written.
         GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
@@ -585,8 +619,9 @@ pub(crate) fn try_submit_gpu_atlas(
     GPU_SLOT_CONTEXT_EPOCH[slot].store(header.context_epoch, Ordering::Release);
     // ORDERING: last capability word; Release like the stores above, published by the SUBMITTED CAS.
     GPU_SLOT_SUBMIT_VALUE[slot].store(header.submit_value, Ordering::Release);
-    // ORDERING: the AcqRel CAS is the final slot publication and follows all
-    // payload/context Release stores under the still-live epoch claim.
+    if !prime_holds.is_empty() {
+        *GPU_SLOT_PRIME_HOLDS[slot].lock() = prime_holds;
+    }
     // ORDERING: the AcqRel CAS is the final slot publication and follows all
     // payload/context Release stores under the still-live epoch claim.
     if !lifecycle_claim.validate_current()
@@ -604,13 +639,17 @@ pub(crate) fn try_submit_gpu_atlas(
     {
         // ORDERING: Release abandons the claim when the epoch moved or the publication
         // CAS failed because a reset already freed the slot.
+        let abandoned_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
         GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        drop(abandoned_primes);
         return DvmGpuSubmitOutcome::Unavailable;
     }
     let Some(invitation_offset) = dvm_gpu_atlas_invitation_offset(binding_slot) else {
         // ORDERING: Release abandons the claim after SUBMITTED was published but the
         // invitation offset could not be formed (unreachable: slot < MAX_IN_FLIGHT).
+        let abandoned_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
         GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        drop(abandoned_primes);
         return DvmGpuSubmitOutcome::Invalid;
     };
     write_u64(invitation_offset, sequence);
@@ -783,8 +822,10 @@ pub(crate) fn query_gpu_atlas_completion(
     GPU_SLOT_CONTEXT_EPOCH[slot].store(0, Ordering::Release);
     // ORDERING: last cleared capability word; the Release FREE store follows.
     GPU_SLOT_SUBMIT_VALUE[slot].store(0, Ordering::Release);
+    let retired_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
     // ORDERING: Release FREE is last; pairs with the next submitter's AcqRel claim CAS on FREE.
     GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+    drop(retired_primes);
     *result = bytes;
     DvmGpuCompletionOutcome::Completed
 }
@@ -837,11 +878,16 @@ fn parse_gpu_batch(
     width: u32,
     height: u32,
     stride_bytes: u32,
+    prime_holds: &[VirtgpuPrimeCapability],
 ) -> Option<(DvmGpuRenderBatchHeader, DvmGpuRenderSource)> {
     let header_bytes: [u8; DVM_GPU_RENDER_HEADER_BYTES] =
         batch.get(..DVM_GPU_RENDER_HEADER_BYTES)?.try_into().ok()?;
     let header = DvmGpuRenderBatchHeader::decode(&header_bytes)?;
-    if header.source_count != 1 || header.encoded_batch_len()? != batch.len() {
+    let expected_sources = 1_u32.checked_add(u32::try_from(prime_holds.len()).ok()?)?;
+    if header.source_count != expected_sources
+        || header.source_count > DVM_GPU_RENDER_MAX_SOURCES
+        || header.encoded_batch_len()? != batch.len()
+    {
         return None;
     }
     let source_end = DVM_GPU_RENDER_HEADER_BYTES.checked_add(DVM_GPU_RENDER_SOURCE_BYTES)?;
@@ -850,12 +896,28 @@ fn parse_gpu_batch(
         .try_into()
         .ok()?;
     let source = DvmGpuRenderSource::decode(&source_bytes)?;
-    (source.token == surface_token
-        && source.binding_slot == binding_slot
-        && source.width == width
-        && source.height == height
-        && source.stride_bytes == stride_bytes)
-        .then_some((header, source))
+    if source.is_external_virgl()
+        || source.token != surface_token
+        || source.binding_slot != binding_slot
+        || source.width != width
+        || source.height != height
+        || source.stride_bytes != stride_bytes
+    {
+        return None;
+    }
+    for (ext_index, prime) in prime_holds.iter().enumerate() {
+        let start = DVM_GPU_RENDER_HEADER_BYTES + (ext_index + 1) * DVM_GPU_RENDER_SOURCE_BYTES;
+        let end = start + DVM_GPU_RENDER_SOURCE_BYTES;
+        let ext_bytes: [u8; DVM_GPU_RENDER_SOURCE_BYTES] = batch.get(start..end)?.try_into().ok()?;
+        let ext_source = DvmGpuRenderSource::decode(&ext_bytes)?;
+        if !ext_source.is_external_virgl()
+            || ext_source.token != prime.export_id()
+            || ext_source.generation != prime.provider_generation()
+        {
+            return None;
+        }
+    }
+    Some((header, source))
 }
 
 fn next_gpu_sequence() -> Option<u64> {

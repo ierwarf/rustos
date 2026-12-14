@@ -1,0 +1,7 @@
+source	gpu_pool_lease	lane_gpu_pool_lease	0	loom,shuttle	kernel/ps/src/user/pool_lease.rs	DVM GPU pool lease state word: mapping admission CAS, lock-free hold drop, revoke and reclaim
+rule	gpu_pool_lease	use alloc::sync::Arc;	use super::tool::sync::Arc;
+rule	gpu_pool_lease	use spin::{Mutex, MutexGuard};	use super::tool::sync::{Mutex, MutexGuard};
+rule	gpu_pool_lease	static POOL: Mutex<GpuPool> =	#[cfg(any())] static POOL: Mutex<GpuPool> =
+rule	gpu_pool_lease	pub fn pool() -> MutexGuard<'static, GpuPool> {	#[cfg(any())] pub fn pool() -> MutexGuard<'static, GpuPool> {
+proof	gpu-pool-lease-release-reclaim	loom+shuttle	gpu_pool_lease	gpu_pool_release_reclaim_vs_mapping_hold	reclaim never frees a lease while a mapping hold is alive; hold drop happens-before page reuse; no mapping is admitted after reclaim
+proof	gpu-pool-lease-barrier	loom+shuttle	gpu_pool_lease	gpu_pool_provider_change_barrier_waits_for_holds	provider-change revoke races admission and hold drop; the barrier reports quiescent only after every stale lease is reclaimed

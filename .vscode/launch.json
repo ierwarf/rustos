@@ -5,7 +5,7 @@
       "name": "RustOS: verified KVM desktop",
       "type": "node-terminal",
       "request": "launch",
-      "command": "exec env KVM_RUSTOS_MEMORY_MIB=6144 cargo xtask kvm-run --build --rustos-vcpus 16",
+      "command": "mkdir -p \"$HOME/.local/share/rustos-disks\" && exec env KVM_RUSTOS_MEMORY_MIB=6144 cargo xtask kvm-run --build --rustos-vcpus 16 --os-disk \"$HOME/.local/share/rustos-disks/os.img\" --disk \"$HOME/.local/share/rustos-disks/d.img\"",
       "cwd": "${workspaceFolder}"
     }
   ]

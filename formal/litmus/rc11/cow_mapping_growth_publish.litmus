@@ -1,0 +1,17 @@
+C CowMappingGrowthPublish
+"Acquiring the new free-list head publishes the directory and the graft's tail link"
+{ directory=0; tail=0; head=1; expected=1; }
+
+P0(atomic_int *directory, atomic_int *tail, atomic_int *head, int *expected) {
+    atomic_store_explicit(directory, 1, memory_order_release);
+    atomic_store_explicit(tail, 1, memory_order_relaxed);
+    int added = atomic_compare_exchange_strong_explicit(head, expected, 2, memory_order_acq_rel, memory_order_acquire);
+}
+
+P1(atomic_int *directory, atomic_int *tail, atomic_int *head) {
+    int id = atomic_load_explicit(head, memory_order_acquire);
+    int block = atomic_load_explicit(directory, memory_order_acquire);
+    int link = atomic_load_explicit(tail, memory_order_relaxed);
+}
+
+exists (1:id=2 /\ (1:block=0 \/ 1:link=0))

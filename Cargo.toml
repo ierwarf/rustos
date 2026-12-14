@@ -7,6 +7,7 @@ members = [
     "libs/boot-random",
     "libs/driver-domain-protocol",
     "libs/driver-domain-host",
+    "libs/gpu-policy",
     "libs/rustos-app-dmabuf",
     "libs/rustos-image-admission",
     "libs/rustos-kani-stubs",
@@ -78,6 +79,7 @@ resolver = "3"
 # That is the invocation to avoid; `cargo xtask check` is the whole-tree gate.
 default-members = [
     "libs/driver-domain-host",
+    "libs/gpu-policy",
     "libs/observability-client",
     "libs/runtime-control",
     "libs/trace-loc-macro",

@@ -47,6 +47,7 @@ fn object_observations_are_deduplicated_and_keep_the_newest_generation() {
     let mut state = PollReadinessState {
         ready: 0,
         provider_timed_out: false,
+        console: super::ConsoleReadinessScan::default(),
         observations: Vec::new(),
     };
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 7);

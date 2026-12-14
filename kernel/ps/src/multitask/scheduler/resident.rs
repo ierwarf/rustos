@@ -220,12 +220,20 @@ pub(in crate::multitask) fn permit_units(slot: usize) -> u32 {
 
 /// The ACK of a changed return. Releases the outgoing loans, or parks them when
 /// the outgoing task just blocked in an endpoint wait on a valid published frame.
-pub(in crate::multitask) fn commit_outgoing(cpu: usize, from: usize, physical: bool) {
+///
+/// `generation` is the parking ticket [`parking_generation`] read while the outgoing
+/// transition was still active. It must not be re-read here: the caller has already
+/// cleared the transition, so another CPU may have run the task since and blocked it
+/// again, and that newer Blocked word belongs to that CPU's own ACK.
+pub(in crate::multitask) fn commit_outgoing(cpu: usize, from: usize, physical: bool, generation: Option<u64>) {
     use crate::multitask::current_identity::execution::banks;
     let pin = if physical { super::stack_resources::cpu_leases::take_outgoing(cpu) } else { None };
     let permit = banks::take_outgoing(cpu);
     let (Some(pin), Some(permit)) = (pin, permit) else { return };
-    let Some(generation) = parkable(from, &pin, &permit) else { return };
+    if pin.slot() != from || permit.slot() != from {
+        return;
+    }
+    let Some(generation) = generation else { return };
     let Some(saved_rsp) = kernel_frame_rsp(cpu, from, generation) else { return };
     let Some(arch) = super::ipc_lane::outgoing_arch(cpu, from) else { return };
     park(from, generation, Loans { pin, permit, saved_rsp, arch, cpu });
@@ -247,9 +255,14 @@ pub(in crate::multitask) fn commit_outgoing_lane(cpu: usize, from: usize, saved_
     park(from, generation, Loans { pin, permit, saved_rsp, arch, cpu });
 }
 
-/// Generation of a Blocked IPC wait whose published frame is intact.
-fn parkable(from: usize, pin: &StackPin, permit: &ExecutionPermit) -> Option<u64> {
-    if pin.slot() != from || permit.slot() != from || runqueue::is_idle_slot(from) {
+/// Generation of the Blocked IPC wait the outgoing task left on this CPU, whose
+/// published frame is intact: the parking ticket of the ACK that follows.
+///
+/// Read before the CPU clears its outgoing transition. While the transition is
+/// active no other CPU can select the task, so the word read here is the one this
+/// switch published (or a wake that already moved it, which is not parkable).
+pub(in crate::multitask) fn parking_generation(from: usize) -> Option<u64> {
+    if runqueue::is_idle_slot(from) {
         return None;
     }
     let owner = runqueue::owner(from);

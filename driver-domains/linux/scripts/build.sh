@@ -12,6 +12,17 @@ readonly LOCK_FILE="$ROOT/sources.lock"
 readonly ADDITIVE_PACKAGE_CACHE_POLICY="$ROOT/scripts/additive-package-cache-v1.txt"
 readonly COMMAND="${1:-build}"
 readonly OUT_DIR="${OUT:-$ROOT/out}"
+# Test profile: build the GPU pool simulator (never in a release image). It
+# needs its own OUT tree so a release build tree is never reconfigured into it.
+readonly GPU_POOL_SIM="${RUSTOS_DVM_GPU_POOL_SIM:-0}"
+if test "$GPU_POOL_SIM" != 0 && test "$GPU_POOL_SIM" != 1; then
+    echo "rustos-linux-dvm: RUSTOS_DVM_GPU_POOL_SIM must be 0 or 1" >&2
+    exit 1
+fi
+if test "$GPU_POOL_SIM" = 1 && test "$OUT_DIR" = "$ROOT/out"; then
+    echo "rustos-linux-dvm: RUSTOS_DVM_GPU_POOL_SIM=1 requires OUT=<separate test output directory>" >&2
+    exit 1
+fi
 readonly JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
 readonly DL_DIR="$OUT_DIR/dl"
 readonly SRC_DIR="$OUT_DIR/src"
@@ -169,6 +180,7 @@ config_input_hash() {
         find configs -type f -print0 | sort -z | xargs -0 sha256sum
         find package -name Config.in -type f -print0 | sort -z | xargs -0 sha256sum
         sha256sum external.desc external.mk Config.in
+        printf 'gpu-pool-sim=%s\n' "$GPU_POOL_SIM"
     ) | sha256sum | awk '{print $1}'
 }
 
@@ -192,11 +204,22 @@ kernel_config_input_hash() {
         # target toolchain and userspace packages.
         sha256sum "$fragment" | awk '{print $1}'
         printf '%s\n' "$LINUX_VERSION" "$LINUX_SHA256"
+        find board/linux-patches -type f -name '*.patch' -print0 | sort -z | xargs -0 sha256sum
         sha256sum "$LIBELF_INCLUDE_DIR/libelf.h" "$LIBELF_INCLUDE_DIR/gelf.h"
         if test -n "$LIBELF_LIBRARY_DIR"; then
             sha256sum "$LIBELF_LIBRARY_DIR/libelf.so"
         fi
     ) | sha256sum | awk '{print $1}'
+}
+
+# The simulator option is not part of the release defconfig; the explicit test
+# profile appends it before olddefconfig resolves dependencies.
+apply_test_profile() {
+    local config=$1
+
+    if test "$GPU_POOL_SIM" = 1; then
+        printf '%s\n' 'BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM=y' >>"$config"
+    fi
 }
 
 render_desired_config() {
@@ -209,6 +232,9 @@ render_desired_config() {
     make -C "$BUILDROOT_DIR" O="$probe" \
         BR2_EXTERNAL="$ROOT" BR2_DL_DIR="$DL_DIR" BR2_LOCALVERSION= \
         rustos_linux_dvm_x86_64_defconfig >/dev/null || result=$?
+    if test "$result" -eq 0; then
+        apply_test_profile "$probe/.config" || result=$?
+    fi
     if test "$result" -eq 0; then
         make -C "$BUILDROOT_DIR" O="$probe" \
             BR2_EXTERNAL="$ROOT" BR2_DL_DIR="$DL_DIR" BR2_LOCALVERSION= \
@@ -535,6 +561,9 @@ require_warm_dvm_configuration() {
     current_config="$(config_input_hash)"
     test "$(cat "$config_stamp")" = "$current_config" \
         || die "DVM configuration or toolchain inputs changed; run make build, not dev-*"
+    test -f "$BUILD_DIR/.rustos-kernel-config-input-v1.sha256" \
+        && test "$(cat "$BUILD_DIR/.rustos-kernel-config-input-v1.sha256")" = "$(kernel_config_input_hash)" \
+        || die "DVM kernel inputs changed; run make build, not dev-*"
     test -d "$BUILD_DIR/host/bin" \
         || die "no cached DVM host toolchain; run make build, not dev-*"
 }
@@ -705,6 +734,7 @@ configure() {
     fi
     mkdir -p "$BUILD_DIR"
     make_buildroot rustos_linux_dvm_x86_64_defconfig
+    apply_test_profile "$BUILD_DIR/.config"
     make_buildroot olddefconfig
     write_stamp "$stamp" "$current"
     write_stamp "$structural_stamp" "$current_structural"
@@ -877,8 +907,9 @@ rebuild_service() {
     prepare_sources
     configure
     verify_config
+    prepare_mutable_inputs
     make_buildroot "${service}-dirclean"
-        invalidate_rootfs_image
+    invalidate_rootfs_image
     make_release_rootfs
     verify_config
     verify_kernel_config

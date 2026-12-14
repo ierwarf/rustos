@@ -60,6 +60,7 @@ proof	remote-vfs-final-drop	loom+shuttle	remote_vfs_ref_count	remote_vfs_fast_un
 proof	snapshot-handoff	loom+shuttle	snapshot_signal	snapshot_handoff_never_strands_a_published_job	a published job is never slept on, its payload is visible to the worker, the slot is reusable
 proof	endpoint-claim-leak	loom+shuttle	endpoint_priority	two_senders_and_a_re_registering_receiver_never_leak_a_claim	no interleaving of two senders and a re-registering receiver leaves a claim behind
 proof	endpoint-claim-token	loom+shuttle	endpoint_priority	token_addressed_settles_never_leak_a_claim_either	token-addressed settles never leave a claim behind
+proof	endpoint-notification-enrollment	loom+shuttle	endpoint_priority	endpoint_notification_is_latched_or_wakes_the_enrolled_receiver	a bounded receive either consumes the latch without waiting or enrolls and receives a wake; no timer
 mirror	transport_lifecycle	kernel/io-manager/src/transport_lifecycle.rs	.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
 mirror	transport_lifecycle	kernel/io-manager/src/transport_lifecycle.rs	if self.state_epoch.load(Ordering::SeqCst) != expected {
 mirror	transport_lifecycle	kernel/io-manager/src/transport_lifecycle.rs	.compare_exchange_weak(current, draining, Ordering::SeqCst, Ordering::SeqCst)

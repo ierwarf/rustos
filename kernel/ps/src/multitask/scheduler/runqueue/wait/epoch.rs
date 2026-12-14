@@ -10,36 +10,18 @@ use crate::multitask::scheduler::wake_publication::Binding;
 use crate::multitask::task_table;
 
 pub(in crate::multitask) use super::protocol::{State, WaitEpochLeaf, new_wait_epoch_leaf};
+pub(in crate::multitask::scheduler) use super::protocol::WaitInstance;
 
 pub(super) fn with<R>(slot: usize, f: impl FnOnce(&mut State) -> R) -> R {
     super::protocol::with_epoch(&task_table::get(slot).wait_epoch, f)
-}
-
-/// What a refused wake observed about the target's wait, for a later retry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::multitask::scheduler) enum WaitInstance {
-    /// No wait is published (or the owner is terminal): nothing to wake.
-    Idle,
-    /// Another typed wake currently owns this wait's publication phase.
-    WakePending,
-    /// The exact wait instance: arm epoch plus reason kind and object.
-    Waiting { serial: u64, kind: u8, id: u64 },
 }
 
 /// Read-only observation of the slot's current wait instance. The epoch serial
 /// advances on every arm, cancel and wake, so an equal serial with the same
 /// reason is the same, still-uncompleted wait. Grants no wake or custody.
 pub(in crate::multitask::scheduler) fn wait_instance(slot: usize) -> WaitInstance {
-    with(slot, |state| {
-        let (kind, id) = super::reason_locked(slot);
-        if kind == REASON_NONE || owner(slot).state.is_terminal() {
-            WaitInstance::Idle
-        } else if matches!(state.pending, Some(_)) {
-            WaitInstance::WakePending
-        } else {
-            WaitInstance::Waiting { serial: state.serial, kind, id }
-        }
-    })
+    let task = task_table::get(slot);
+    super::protocol::wait_instance(&task.owner, &task.wait_epoch, &task.wait_reason_id)
 }
 
 /// The typed receive wake of a parked task, fused: capture, publish and clear
@@ -113,32 +95,65 @@ impl<'a> TypedWake<'a> {
     fn capture_expected(
         binding: &'a Binding, kind: u8, id: u64, expected_serial: Option<u64>,
     ) -> Option<Self> {
-        if kind == REASON_NONE {
-            return None;
-        }
-        with(binding.slot(), |state| {
-            if state.pending.is_some()
-                || expected_serial.is_some_and(|serial| serial != state.serial)
-                || super::reason_locked(binding.slot()) != (kind, id)
-                || owner(binding.slot()).state.is_terminal()
-            {
-                return None;
-            }
-            // Reserve the clear's successor before any publication ownership.
-            // Exhaustion refuses capture, never panics after taking a wake loan.
-            state.serial.checked_add(1)?;
-            state.pending = Some(state.serial);
-            Some(Self {
-                binding,
-                serial: state.serial,
-                kind,
-                id,
-                cleared: core::cell::Cell::new(false),
-            })
+        let task = task_table::get(binding.slot());
+        let serial = super::protocol::try_begin_pending(
+            &task.owner,
+            &task.wait_epoch,
+            &task.wait_reason_id,
+            kind,
+            id,
+            expected_serial,
+        )?;
+        Some(Self {
+            binding,
+            serial,
+            kind,
+            id,
+            cleared: core::cell::Cell::new(false),
         })
     }
     pub(in crate::multitask::scheduler) fn clear(&self) -> bool {
         self.publish_and_clear(|| Some(())).is_some()
+    }
+
+    pub(in crate::multitask::scheduler) fn try_clear_if_custody(&self) -> super::super::WakeWaitCustody {
+        if self.cleared.get() {
+            return super::super::WakeWaitCustody::Refused;
+        }
+        let task = task_table::get(self.binding.slot());
+        let custody = super::protocol::try_clear_typed_if_custody(
+            &task.owner,
+            &task.wait_epoch,
+            &task.wait_reason_id,
+            &task.wait_blocked_since,
+            self.serial,
+            self.kind,
+            self.id,
+        );
+        if custody == super::super::WakeWaitCustody::Cleared {
+            self.cleared.set(true);
+        }
+        custody
+    }
+
+    pub(in crate::multitask::scheduler) fn clear_after_blocked_publish(&self) -> bool {
+        if self.cleared.get() {
+            return false;
+        }
+        let task = task_table::get(self.binding.slot());
+        let cleared = super::protocol::clear_typed_after_blocked_publish(
+            &task.owner,
+            &task.wait_epoch,
+            &task.wait_reason_id,
+            &task.wait_blocked_since,
+            self.serial,
+            self.kind,
+            self.id,
+        );
+        if cleared {
+            self.cleared.set(true);
+        }
+        cleared
     }
 
     /// Join only a scalar owner CAS to this ORIGINAL pending wait. No queue,
@@ -175,14 +190,8 @@ impl<'a> TypedWake<'a> {
 }
 impl Drop for TypedWake<'_> {
     fn drop(&mut self) {
-        with(self.binding.slot(), |state| {
-            assert_eq!(
-                state.pending,
-                Some(self.serial),
-                "original typed wake publication lost its owner"
-            );
-            state.pending = None;
-        });
+        let task = task_table::get(self.binding.slot());
+        super::protocol::release_pending(&task.wait_epoch, self.serial);
     }
 }
 

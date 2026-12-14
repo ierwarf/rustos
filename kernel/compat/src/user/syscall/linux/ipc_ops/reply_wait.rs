@@ -360,6 +360,9 @@ pub(super) enum ReplyCancelReason {
 }
 
 pub(super) fn cancel_reply_wait(reply: KernelReplyHandle, caller_task_id: u64, reason: ReplyCancelReason) {
+    if matches!(reason, ReplyCancelReason::DeadlineBeforeArm | ReplyCancelReason::DeadlineAfterArm) {
+        diagnostics::observe_reply_before_expiry_cancel(reply);
+    }
     let result =
         kernel_ipc_runtime::api::cancel_endpoint_call_with_transfers(reply, caller_task_id);
     let mut in_flight = false;

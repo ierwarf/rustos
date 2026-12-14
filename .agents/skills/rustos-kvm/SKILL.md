@@ -6,7 +6,7 @@ description: Prepare, run, and diagnose bounded RustOS KVM and Linux DVM boots w
 # RustOS KVM
 
 If source changes are needed, use `rustos-code-editing`; use `rustos-build` for
-build routing. Do not preload either when no source/build decision needs it.
+build routing.
 
 ## Run
 
@@ -42,6 +42,5 @@ For physical GPU/VFIO work read `docs/ai/physical-gpu-status.md` first. A stable
 panel proves visual behavior only, not FPS, reset, revoke, latency, or recovery.
 Do not repeat a failure-sticky physical launch in the same boot.
 
-Never inspect all generated KVM output. Search the exact failure/acceptance
-marker first and expose only the bounded surrounding lines needed for the next
-decision; follow `docs/ai/token-policy.md` limits when more detail is required.
+Search the exact failure/acceptance marker in KVM output first and read the
+surrounding lines needed for the next decision.

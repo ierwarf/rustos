@@ -5,10 +5,10 @@
 // AF_UNIX seqpacket/SCM_RIGHTS/path/abstract sockets, rtnetlink dumps, mremap
 // and friends, `/proc/self`, and fd identity (fstat, O_PATH, sendfile).
 //
-// The probe is armed only by a private contract file on the per-run boot disk;
-// without it the session program exits at once, silently. The flag implies a
-// writable `/data` partition; pass `--data-disk <path>` to keep it across two
-// boots with `--chrome-probe-persist first` and then `second`: each requires
+// The probe is armed only by a private contract file on the OS disk's system
+// partition; without it the session program exits at once, silently. The flag
+// implies a writable `C:` (`/data`); pass `--os-disk <path>` to keep it across
+// two boots with `--chrome-probe-persist first` and then `second`: each requires
 // its corresponding marker, and second verifies the exact persisted bytes.
 //
 // Per-case failures print `chromeprobe: <case> FAIL <detail>` and do not end the
@@ -204,18 +204,38 @@ mod chrome_probe_tests {
             assert!(String::from_utf8(chrome_probe_contract(Some(phase))).unwrap().ends_with(&format!("persist={phase}\n")));
         }
         assert!(parse_smoke_options(["--chrome-probe-persist", "second"].into_iter().map(String::from)).is_err());
-        assert!(parse_smoke_options(["--chrome-compat-probe", "--data-disk", "/tmp/x", "--chrome-probe-persist", "second"].into_iter().map(String::from)).is_ok());
+        assert!(parse_smoke_options(["--chrome-compat-probe", "--os-disk", "/tmp/x", "--chrome-probe-persist", "second"].into_iter().map(String::from)).is_ok());
     }
 
     #[test]
-    fn flag_implies_writable_storage_and_data_disk_is_accepted() {
+    fn flag_implies_writable_storage_and_os_disk_is_accepted() {
         let parse = |extra: &[&str]| parse_smoke_options(extra.iter().map(|arg| arg.to_string()));
         let options = parse(&["--chrome-compat-probe"]).unwrap();
         assert!(options.chrome_compat_probe && options.writable_storage && options.dvm_block_shmem);
-        assert!(options.gui_dvm_surfaces && options.data_disk.is_none());
+        assert!(options.gui_dvm_surfaces && options.os_disk.is_none());
         assert!(options.expected_markers.iter().any(|m| m == CHROME_PROBE_PASSED_MARKER));
-        let options = parse(&["--chrome-compat-probe", "--data-disk", "/tmp/x.img"]).unwrap();
-        assert_eq!(options.data_disk.as_deref(), Some(std::path::Path::new("/tmp/x.img")));
-        assert!(parse(&["--data-disk", "/tmp/x.img"]).unwrap().writable_storage);
+        let options = parse(&["--chrome-compat-probe", "--os-disk", "/tmp/x.img"]).unwrap();
+        assert_eq!(options.os_disk.as_deref(), Some(std::path::Path::new("/tmp/x.img")));
+        assert!(parse(&["--os-disk", "/tmp/x.img"]).unwrap().writable_storage);
+        assert!(parse(&["--os-disk", "/tmp/x.img", "--os-disk", "/tmp/y.img"]).is_err());
+    }
+
+    #[test]
+    fn disks_imply_writable_storage_and_reject_repeats() {
+        let parse = |extra: &[&str]| parse_smoke_options(extra.iter().map(|arg| arg.to_string()));
+        let options = parse(&["--disk", "/tmp/xtask-d.img", "--disk", "/tmp/xtask-e.img"]).unwrap();
+        assert!(options.writable_storage && options.dvm_block_shmem);
+        assert_eq!(options.disks.len(), 2);
+        // Two virtio-blk devices over one image would corrupt it.
+        assert!(parse(&["--disk", "/tmp/xtask-d.img", "--disk", "/tmp/xtask-d.img"]).is_err());
+        assert!(parse(&["--os-disk", "/tmp/xtask-d.img", "--disk", "/tmp/xtask-d.img"]).is_err());
+        // The old flags are gone, not aliased.
+        assert!(parse(&["--data-disk", "/tmp/xtask-d.img"]).is_err());
+        assert!(parse(&["--extra-disk", "/tmp/xtask-d.img"]).is_err());
+        let eight: Vec<String> = (0..8)
+            .flat_map(|index| ["--disk".to_string(), format!("/tmp/xtask-many-{index}.img")])
+            .collect();
+        assert!(parse_smoke_options(eight.into_iter()).is_err());
+        assert!(parse(&["--disk", "/tmp/a,b.img"]).is_err());
     }
 }

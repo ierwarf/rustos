@@ -405,6 +405,14 @@ fn wayland_opaque_subrect_local(window: &WaylandWindowSnapshot, width: usize, he
     if width == 0 || height == 0 || window.stride_pixels < width {
         return Rect::empty();
     }
+    if !window.has_alpha {
+        return Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+    }
     // Clients with rounded corners or drop-shadow borders fail whole-surface
     // opacity even when their entire interior is solid. Check the interior
     // ONCE first (with O(1) corner fast-reject), then only scan the four thin
@@ -768,6 +776,9 @@ pub(super) fn build_cropped_gpu_atlas_scene(
             match plan[fragment.layer_index - 1] {
                 PlannedWindow::Wayland { index, focused } => {
                     let window = &state.wayland_windows[index];
+                    if window.pixels.is_empty() {
+                        return Err(GpuSceneError::AtlasFull);
+                    }
                     if window.server_decoration {
                         packer.zero_padding_border(region)?;
                         let (pixels, stride) = packer.pixels_mut();
@@ -903,6 +914,7 @@ pub(super) fn build_cropped_gpu_atlas_scene(
         cursor_source_rect,
         wayland_bindings: Vec::new(),
         console_bindings: Vec::new(),
+        virgl_holds: Vec::new(),
         cropped_wayland_bindings,
         cropped_console_bindings,
         cropped_reusable: true,

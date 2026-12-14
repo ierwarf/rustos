@@ -99,6 +99,26 @@ pub struct RustosJobPolicyArgs {
     pub subject_pid: u64,
 }
 
+impl RustosJobPolicyArgs {
+    /// The closed request envelope ring0 admits before it consults any job
+    /// authority: current ABI version, zero flags, no preset job or effective
+    /// ceiling, and the operation's own `subject_pid`/`own` shape. GET and
+    /// GET_PROCESS carry an empty `own`; only GET_PROCESS names a subject; SET
+    /// carries the requested ceiling and no subject. Anything else is refused.
+    pub const fn request_shape_valid(&self) -> bool {
+        self.abi_version == JOB_POLICY_ABI_VERSION
+            && self.flags == 0
+            && self.job == 0
+            && self.effective.is_empty()
+            && match self.op {
+                JOB_POLICY_OP_GET => self.subject_pid == 0 && self.own.is_empty(),
+                JOB_POLICY_OP_GET_PROCESS => self.subject_pid != 0 && self.own.is_empty(),
+                JOB_POLICY_OP_SET => self.subject_pid == 0,
+                _ => false,
+            }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +135,30 @@ mod tests {
         assert_eq!(core::mem::offset_of!(RustosJobPolicyArgs, effective), 56);
         assert_eq!(core::mem::offset_of!(RustosJobPolicyArgs, subject_pid), 88);
         assert_eq!(super::super::JOB_ABI_VERSION, 4);
+    }
+
+    #[test]
+    fn request_envelope_is_closed_per_operation() {
+        let base = RustosJobPolicyArgs { abi_version: JOB_POLICY_ABI_VERSION, ..Default::default() };
+        let get = RustosJobPolicyArgs { op: JOB_POLICY_OP_GET, job_handle: 9, ..base };
+        let set = RustosJobPolicyArgs { op: JOB_POLICY_OP_SET, own: RustosJobPolicy::ALL, ..base };
+        let process = RustosJobPolicyArgs { op: JOB_POLICY_OP_GET_PROCESS, subject_pid: 7, ..base };
+        assert!(get.request_shape_valid() && set.request_shape_valid() && process.request_shape_valid());
+        for invalid in [
+            RustosJobPolicyArgs { abi_version: JOB_POLICY_ABI_VERSION + 1, ..get },
+            RustosJobPolicyArgs { flags: 1, ..get },
+            RustosJobPolicyArgs { job: 1, ..get },
+            RustosJobPolicyArgs { effective: RustosJobPolicy::ALL, ..get },
+            RustosJobPolicyArgs { subject_pid: 1, ..get },
+            RustosJobPolicyArgs { own: RustosJobPolicy::ALL, ..get },
+            RustosJobPolicyArgs { subject_pid: 1, ..set },
+            RustosJobPolicyArgs { subject_pid: 0, ..process },
+            RustosJobPolicyArgs { own: RustosJobPolicy::ALL, ..process },
+            RustosJobPolicyArgs { op: 0, ..get },
+            RustosJobPolicyArgs { op: 4, ..get },
+        ] {
+            assert!(!invalid.request_shape_valid());
+        }
     }
 
     #[test]
@@ -152,6 +196,129 @@ mod tests {
         assert_eq!(child.intersection(parent), parent.intersection(child));
         assert_eq!(child.intersection(parent).intersection(grandparent),
                    child.intersection(parent.intersection(grandparent)));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    fn any_policy() -> RustosJobPolicy {
+        RustosJobPolicy { words: [kani::any(), kani::any(), kani::any(), kani::any()] }
+    }
+
+    /// One bit per operation, for every `u16` operation index: an index
+    /// outside the 256-bit bitmap is refused rather than wrapped into a word.
+    #[kani::proof]
+    fn operation_index_selects_exactly_its_bit_and_out_of_range_never_permits() {
+        let policy = any_policy();
+        let operation: u16 = kani::any();
+        let allowed: bool = kani::any();
+        let in_range = (operation as usize) < JOB_POLICY_OPERATIONS;
+        kani::cover!(in_range);
+        kani::cover!(!in_range);
+        if !in_range {
+            assert!(!policy.allows(operation));
+            assert!(!RustosJobPolicy::ALL.allows(operation));
+            assert!(policy.with_operation(operation, allowed).is_none());
+            return;
+        }
+        let word = operation as usize / 64;
+        let bit = operation as usize % 64;
+        assert_eq!(policy.allows(operation), (policy.words[word] >> bit) & 1 == 1);
+        let Some(updated) = policy.with_operation(operation, allowed) else {
+            panic!("an in-range operation must be settable");
+        };
+        assert_eq!(updated.allows(operation), allowed);
+        // No other operation changes, so one grant cannot leak into a neighbour.
+        let other: u16 = kani::any();
+        kani::assume(other != operation);
+        assert_eq!(updated.allows(other), policy.allows(other));
+        assert!(!RustosJobPolicy::EMPTY.allows(operation));
+        assert!(RustosJobPolicy::ALL.allows(operation));
+    }
+
+    /// The request envelope admits exactly the three closed shapes and nothing
+    /// else, for every field value.
+    #[kani::proof]
+    fn request_envelope_admits_exactly_the_three_closed_shapes() {
+        let args = RustosJobPolicyArgs {
+            abi_version: kani::any(),
+            op: kani::any(),
+            flags: kani::any(),
+            job_handle: kani::any(),
+            job: kani::any(),
+            own: any_policy(),
+            effective: any_policy(),
+            subject_pid: kani::any(),
+        };
+        let accepted = args.request_shape_valid();
+        let common = args.abi_version == JOB_POLICY_ABI_VERSION
+            && args.flags == 0
+            && args.job == 0
+            && args.effective.is_empty();
+        kani::cover!(accepted && args.op == JOB_POLICY_OP_GET);
+        kani::cover!(accepted && args.op == JOB_POLICY_OP_GET_PROCESS);
+        kani::cover!(accepted && args.op == JOB_POLICY_OP_SET);
+        kani::cover!(!accepted && common);
+        if accepted {
+            assert!(common);
+            match args.op {
+                JOB_POLICY_OP_GET => assert!(args.subject_pid == 0 && args.own.is_empty()),
+                JOB_POLICY_OP_GET_PROCESS => assert!(args.subject_pid != 0 && args.own.is_empty()),
+                JOB_POLICY_OP_SET => assert!(args.subject_pid == 0),
+                _ => panic!("an unknown operation was admitted"),
+            }
+        }
+        // Each rejected deviation is rejected for every other field value.
+        if !common {
+            assert!(!accepted);
+        }
+        if args.op != JOB_POLICY_OP_GET && args.op != JOB_POLICY_OP_GET_PROCESS && args.op != JOB_POLICY_OP_SET {
+            assert!(!accepted);
+        }
+        // A GET-class read can never smuggle a ceiling in through `own`.
+        if args.op != JOB_POLICY_OP_SET && !args.own.is_empty() {
+            assert!(!accepted);
+        }
+    }
+
+    /// The effective ceiling is the bitwise meet: an ancestor denial can never
+    /// be restored by a descendant, and subset/empty agree with `allows`.
+    #[kani::proof]
+    fn ceiling_algebra_is_the_bitwise_meet_for_every_operation() {
+        let child = any_policy();
+        let parent = any_policy();
+        let operation: u16 = kani::any();
+        let meet = child.intersection(parent);
+        assert_eq!(
+            meet.allows(operation),
+            child.allows(operation) && parent.allows(operation)
+        );
+        assert!(meet.is_subset_of(child));
+        assert!(meet.is_subset_of(parent));
+        if child.is_subset_of(parent) {
+            kani::cover!(child.allows(operation));
+            assert!(!child.allows(operation) || parent.allows(operation));
+            assert_eq!(meet, child);
+        } else {
+            // A non-subset has a witness operation the parent denies.
+            let witness = (0..JOB_POLICY_WORDS).find(|w| child.words[*w] & !parent.words[*w] != 0);
+            kani::cover!(witness.is_some());
+            assert!(witness.is_some());
+        }
+        kani::assume((operation as usize) < JOB_POLICY_OPERATIONS);
+        if child.allows(operation) && !parent.allows(operation) {
+            kani::cover!(true);
+            assert!(!child.is_subset_of(parent));
+        }
+        assert_eq!(
+            child.is_empty(),
+            child.words[0] == 0 && child.words[1] == 0 && child.words[2] == 0 && child.words[3] == 0
+        );
+        if child.allows(operation) {
+            assert!(!child.is_empty());
+        }
     }
 }
 

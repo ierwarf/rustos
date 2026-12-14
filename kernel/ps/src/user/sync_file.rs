@@ -1,0 +1,145 @@
+//! An immutable, successfully completed Linux sync_file open description.
+//!
+//! The virtgpu producer waits for the real DVM fence before creating this
+//! object. There is no pending state, writable counter, or userspace signal
+//! operation. Descriptor transfer retains this exact object.
+
+use alloc::sync::Arc;
+
+use super::local_wait::{self, LocalDescription, LocalReadiness, LocalRelease, LocalWaitable};
+use super::page_lease::PageLease;
+use crate::user::linux as linux_abi;
+
+struct SyncFileObject {
+    description: LocalDescription,
+    _lease: PageLease,
+    name: [u8; 32],
+    timestamp_ns: u64,
+}
+
+impl LocalWaitable for SyncFileObject {
+    fn readiness(&self) -> Option<LocalReadiness> {
+        (!self.description.is_closed()).then_some(LocalReadiness::uniform(linux_abi::EPOLLIN, 1))
+    }
+}
+
+impl Drop for SyncFileObject {
+    fn drop(&mut self) {
+        if !self.description.is_closed() {
+            local_wait::unregister(self.description.token());
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SyncFileHandle(Arc<SyncFileObject>);
+
+impl SyncFileHandle {
+    pub fn completed(
+        mut name: [u8; 32],
+        timestamp_ns: u64,
+        charge_group: Option<usize>,
+    ) -> Option<Self> {
+        name[31] = 0;
+        let lease = PageLease::acquire(charge_group, 1)?;
+        let token = local_wait::allocate_token()?;
+        let object = Arc::new(SyncFileObject {
+            description: LocalDescription::new(token, false),
+            _lease: lease,
+            name,
+            timestamp_ns,
+        });
+        let waitable: Arc<dyn LocalWaitable> = object.clone();
+        local_wait::register(token, Arc::downgrade(&waitable)).then_some(Self(object))
+    }
+
+    pub fn token_id(&self) -> u64 {
+        self.0.description.token()
+    }
+
+    pub fn name(&self) -> [u8; 32] {
+        self.0.name
+    }
+
+    pub fn timestamp_ns(&self) -> u64 {
+        self.0.timestamp_ns
+    }
+
+    pub fn status_flags(&self) -> u64 {
+        linux_abi::O_RDWR
+            | if self.0.description.nonblocking() {
+                linux_abi::O_NONBLOCK
+            } else {
+                0
+            }
+    }
+
+    pub fn set_nonblocking(&self, value: bool) {
+        self.0.description.set_nonblocking(value);
+    }
+
+    pub fn mark_epoll_registered(&self) {
+        self.0.description.mark_epoll_registered();
+    }
+
+    pub fn epoll_registered(&self) -> bool {
+        self.0.description.epoll_registered()
+    }
+
+    pub fn try_acquire_descriptor_reference(&self) -> bool {
+        self.0.description.try_acquire()
+    }
+
+    pub fn release_descriptor_reference(&self) -> LocalRelease {
+        let last = self.0.description.release();
+        if last {
+            local_wait::unregister(self.token_id());
+        }
+        LocalRelease { last, wake: None }
+    }
+}
+
+impl core::fmt::Debug for SyncFileHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncFileHandle")
+            .field("token", &self.token_id())
+            .finish()
+    }
+}
+
+impl PartialEq for SyncFileHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.token_id() == other.token_id()
+    }
+}
+
+impl Eq for SyncFileHandle {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicated_completed_fence_stays_readable_and_keeps_its_timestamp() {
+        let fence = SyncFileHandle::completed([b'x'; 32], 17, None).unwrap();
+        let descriptor = crate::user::handles::KernelHandle::SyncFile(fence.clone());
+        assert!(
+            descriptor
+                .supports_descriptor_transfer(descriptor.default_rights(fence.status_flags()))
+        );
+        assert!(fence.try_acquire_descriptor_reference());
+        let duplicate = fence.clone();
+        assert!(!fence.release_descriptor_reference().last);
+        assert_eq!(
+            local_wait::readiness_of(duplicate.token_id())
+                .unwrap()
+                .events,
+            linux_abi::EPOLLIN
+        );
+        assert_eq!(duplicate.timestamp_ns(), 17);
+        assert_eq!(duplicate.name()[31], 0);
+        assert!(duplicate.release_descriptor_reference().last);
+        assert!(local_wait::readiness_of(duplicate.token_id()).is_none());
+        assert!(!duplicate.try_acquire_descriptor_reference());
+    }
+}

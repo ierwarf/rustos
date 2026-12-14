@@ -16,6 +16,8 @@ use crate::user::sysops::usermem;
 use rustos_user_abi::device as device_abi;
 use rustos_user_abi::syscall::VFS_DEVICE_ACCESS_DRM_COMPAT;
 
+use super::render_node;
+
 /// DRM_IOCTL_VERSION identity, reported identically by the current-process and
 /// process-state ioctl paths.
 const DRM_DRIVER_NAME: &[u8] = b"rustos-virtio-gpu";
@@ -201,6 +203,9 @@ pub(crate) enum DeviceSysopError {
     StaleSurface,
     TryAgain,
     Unsupported,
+    /// A Linux errno (positive) chosen by a device emulation, for example the
+    /// worker's own ioctl error on the render node.
+    Errno(i64),
 }
 
 impl From<paging::AddressSpaceError> for DeviceSysopError {
@@ -256,28 +261,40 @@ pub(crate) fn ioctl_current_process_fd(
     let Some(process_id) = multitask::current_user_process_id() else {
         return Err(DeviceSysopError::Unsupported);
     };
-    let Some((fd_check, display_target, gpu_atlas_create_slot)) =
-        multitask::with_current_user_process_state_mut(|_, _, process_state| {
-            let Some(entry) = process_state.handles().get_entry(fd) else {
-                return (Err(DeviceSysopError::BadFileDescriptor), false, None);
-            };
-            let is_drm = is_drm_compat_entry(entry);
-            let display_target = fd_targets_display(process_state, fd);
-            let gpu_atlas_create_slot = display_target
-                .then(|| {
-                    kernel_io_manager::api::device::display_gpu_atlas_create_slot_from_user(
-                        process_state,
-                        request,
-                        arg,
-                    )
-                })
-                .flatten();
-            (Ok(is_drm), display_target, gpu_atlas_create_slot)
-        })
-    else {
-        return Err(DeviceSysopError::Unsupported);
+    enum IoctlTarget {
+        Render(alloc::sync::Arc<render_node::RenderNode>),
+        Other {
+            is_drm: bool,
+            display: bool,
+            atlas_slot: Option<u32>,
+        },
+    }
+    // Pin the exact render description in the same lookup that classifies
+    // the device. The DVM call may sleep, so run it after the table is released.
+    let target = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+        let entry = process_state
+            .handles()
+            .get_entry(fd)
+            .ok_or(DeviceSysopError::BadFileDescriptor)?;
+        if let Some(render) = render_node::resolve(entry) {
+            return render.map(IoctlTarget::Render).map_err(DeviceSysopError::Errno);
+        }
+        let is_drm = is_drm_compat_entry(entry);
+        let display = handle_targets_display(entry.handle());
+        let atlas_slot = display
+            .then(|| {
+                kernel_io_manager::api::device::display_gpu_atlas_create_slot_from_user(
+                    process_state, request, arg,
+                )
+            })
+            .flatten();
+        Ok(IoctlTarget::Other { is_drm, display, atlas_slot })
+    })
+    .ok_or(DeviceSysopError::Unsupported)??;
+    let (is_drm, display_target, gpu_atlas_create_slot) = match target {
+        IoctlTarget::Render(render) => return render.ioctl(process_id, request, arg),
+        IoctlTarget::Other { is_drm, display, atlas_slot } => (is_drm, display, atlas_slot),
     };
-    let is_drm = fd_check?;
     if is_drm && is_drm_ioctl(request) {
         return ioctl_current_drm_device(process_id, fd, request, arg);
     }
@@ -318,19 +335,20 @@ fn is_drm_ioctl(request: u64) -> bool {
 }
 
 fn fd_targets_display(process_state: &UserProcessState, fd: u64) -> bool {
-    process_state
-        .handles()
-        .get_entry(fd)
-        .is_some_and(|entry| match entry.handle() {
-            KernelHandle::Device(device_handle) => {
-                device_handle.device_id() == kernel_object::api::device::DeviceId::Display
-            }
-            KernelHandle::RemoteVfs(remote) => {
-                remote.kind() == RemoteVfsHandleKind::Device
-                    && remote.device_access() == VFS_DEVICE_ACCESS_DRM_COMPAT
-            }
-            _ => false,
-        })
+    process_state.handles().get_entry(fd).is_some_and(|entry| handle_targets_display(entry.handle()))
+}
+
+fn handle_targets_display(handle: &KernelHandle) -> bool {
+    match handle {
+        KernelHandle::Device(device_handle) => {
+            device_handle.device_id() == kernel_object::api::device::DeviceId::Display
+        }
+        KernelHandle::RemoteVfs(remote) => {
+            remote.kind() == RemoteVfsHandleKind::Device
+                && remote.device_access() == VFS_DEVICE_ACCESS_DRM_COMPAT
+        }
+        _ => false,
+    }
 }
 
 fn ioctl_via_process_state(
@@ -368,13 +386,7 @@ fn ioctl_display_device(
     arg: u64,
 ) -> Result<u64, DeviceSysopError> {
     match request {
-        device_abi::DISPLAY_IOCTL_GET_INFO
-        | device_abi::DISPLAY_IOCTL_CREATE_SURFACE
-        | device_abi::DISPLAY_IOCTL_PRESENT
-        | device_abi::DISPLAY_IOCTL_PRESENT_RECT
-        | device_abi::DISPLAY_IOCTL_GPU_GET_INFO
-        | device_abi::DISPLAY_IOCTL_GPU_SUBMIT
-        | device_abi::DISPLAY_IOCTL_GPU_QUERY_COMPLETION => {
+        request if device_abi::display_ioctl_is_known(request) => {
             kernel_io_manager::api::device::ioctl_display_from_user(
                 process_id,
                 process_state,
@@ -1105,14 +1117,14 @@ fn copy_user_u32_array(
     Ok(())
 }
 
-fn read_current_struct<T: Copy + Default>(ptr: u64) -> Result<T, DeviceSysopError> {
+pub(super) fn read_current_struct<T: Copy + Default>(ptr: u64) -> Result<T, DeviceSysopError> {
     if ptr == 0 {
         return Err(DeviceSysopError::InvalidArgument);
     }
     Ok(usermem::read_current_user_struct::<T>(ptr)?)
 }
 
-fn write_current_struct<T: Copy>(ptr: u64, value: &T) -> Result<(), DeviceSysopError> {
+pub(super) fn write_current_struct<T: Copy>(ptr: u64, value: &T) -> Result<(), DeviceSysopError> {
     if ptr == 0 {
         return Err(DeviceSysopError::InvalidArgument);
     }

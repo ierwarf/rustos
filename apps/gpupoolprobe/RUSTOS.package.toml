@@ -1,0 +1,24 @@
+id = "gpupoolprobe"
+kind = "app"
+execution_domain = "user"
+startup = "session"
+
+[build]
+builder = "c-demo"
+source = "gpupool_probe.c"
+
+[install]
+path = "apps/gpupoolprobe/gpupoolprobe.elf"
+
+# In-guest checker for the A0v GPU pool window (docs/ai/chrome-gpu-a0v-pool-window.md):
+# DVM-owned pool pages mapped into an application under a lease. Test profile
+# only: it needs the pool-simulator DVM image. Session program: runs only when
+# `cargo xtask kvm-smoke --gpu-pool-probe` wrote the private contract file.
+# Reports `GPUPOOL_PROBE phase=P1..P7 result=ok|fail` and `GPUPOOL_PROBE done`
+# on the kernel debug channel.
+[[desktop.entries]]
+display_name = "GPU pool probe"
+weight_micros = 100
+logical_admin = false
+console_hosted = false
+no_display = true

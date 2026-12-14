@@ -322,7 +322,7 @@ fn spawn_cow_fork_child(
                 .map_err(|_| crate::memory::paging::AddressSpaceError::AddressOverflow)?;
             eager_private_ranges
                 .try_reserve_exact(1)
-                .map_err(|_| crate::memory::paging::AddressSpaceError::OutOfFrames)?;
+                .map_err(|_| crate::memory::paging::AddressSpaceError::ForkMetadataAllocation)?;
             eager_private_ranges.push(crate::memory::paging::UserRegion {
                 start: VirtAddr::new(first_page),
                 page_count,
@@ -332,7 +332,7 @@ fn spawn_cow_fork_child(
         let mut cow_ranges = Vec::new();
         cow_ranges
             .try_reserve_exact(regions.len())
-            .map_err(|_| crate::memory::paging::AddressSpaceError::OutOfFrames)?;
+            .map_err(|_| crate::memory::paging::AddressSpaceError::ForkMetadataAllocation)?;
         for region in regions {
             if fork_shares_region_copy_on_write(region) {
                 let bytes = region
@@ -360,24 +360,36 @@ fn spawn_cow_fork_child(
         let mut inherited_regions = Vec::new();
         inherited_regions
             .try_reserve_exact(regions.len())
-            .map_err(|_| crate::memory::paging::AddressSpaceError::OutOfFrames)?;
+            .map_err(|_| crate::memory::paging::AddressSpaceError::ForkMetadataAllocation)?;
         inherited_regions.extend_from_slice(regions);
         let mut child_state = parent.fork_clone(address_space, None);
         child_state.inherit_linux_posix_group_from_parent(args.source_pid);
         parent.begin_fork_handle_pin();
         Ok::<_, crate::memory::paging::AddressSpaceError>((child_state, inherited_regions))
         });
-    // All fork locks are released here. Frame exhaustion is often a transient
-    // overlap with an exiting process or the memory governor's reclaim, so
-    // wait boundedly before reporting ENOMEM (Linux retries small allocations
-    // under pressure instead of failing the clone at the first miss).
-    if matches!(
-        attempt,
-        Ok(Err(crate::memory::paging::AddressSpaceError::OutOfFrames))
-    ) && wait_for_fork_frames(&mut frame_waits)
-    {
-        continue;
-    }
+    // No fork locks or reference to the failed child are held here.
+    // Replenish alias metadata separately from physical frames; neither a
+    // kernel heap failure nor a hard charge refusal benefits from blind retry.
+    use crate::memory::paging::AddressSpaceError;
+    let retry = match &attempt {
+        Ok(Err(AddressSpaceError::CowMappingPoolExhausted))
+            if frame_waits * FORK_FRAME_WAIT_STEP_MS < FORK_FRAME_WAIT_MS => {
+            use crate::memory::phys::{MappingGrowth, grow_cow_mapping_pool};
+            match grow_cow_mapping_pool() {
+                MappingGrowth::Added => {
+                    debug::record_milestone(debug::LogCategory::Memory, "cow-mapping-pool-grow", args.source_pid, u64::from(frame_waits));
+                    frame_waits += 1;
+                    true
+                }
+                MappingGrowth::Busy | MappingGrowth::Unavailable => wait_for_fork_frames(&mut frame_waits),
+            }
+        }
+        Ok(Err(AddressSpaceError::OutOfFrames)) | Err(multitask::PagerVmaError::Unstable) => {
+            wait_for_fork_frames(&mut frame_waits)
+        }
+        _ => false,
+    };
+    if retry { continue; }
     break attempt;
     };
     let (child_state, inherited_regions) =
@@ -486,7 +498,12 @@ fn unpack_fork_parent_result<T>(
         }
         Err(error) => {
             let _ = multitask::cancel_process_spawn(spawn_reservation);
-            Err(fork_stage_failed(5 + error as i64 as u64, LINUX_ENOMEM, 0))
+            let errno = match error {
+                multitask::PagerVmaError::Unstable => LINUX_EAGAIN,
+                multitask::PagerVmaError::Stale => LINUX_ESRCH,
+                _ => LINUX_ENOMEM,
+            };
+            Err(fork_stage_failed(5 + error as i64 as u64, errno, 0))
         }
     }
 }

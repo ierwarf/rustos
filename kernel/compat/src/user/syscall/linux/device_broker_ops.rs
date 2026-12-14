@@ -149,6 +149,7 @@ pub(in crate::user::syscall::linux) fn device_sysop_error_to_linux_errno(
         DeviceSysopError::StaleSurface => LINUX_ESTALE,
         DeviceSysopError::TryAgain => LINUX_EAGAIN,
         DeviceSysopError::Unsupported => LINUX_ENOSYS,
+        DeviceSysopError::Errno(errno) => errno,
     }
 }
 

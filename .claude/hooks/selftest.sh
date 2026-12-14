@@ -55,12 +55,12 @@ expect_deny "git push with a hook bypass in a chain is denied" .claude/hooks/pre
 expect_quiet_allow "bypass flag text in a heredoc body is allowed" .claude/hooks/pre_bash_destructive.sh \
   "$(jq -n --arg cmd $'cat > /tmp/note.txt <<\'EOF\'\nNever pass --no-verify to git commit.\nEOF' '{tool_input:{cmd:$cmd}}')"
 # Writes into generated paths are denied per command, not per whole command line.
-expect_deny "cp into build is denied" .claude/hooks/pre_bash_destructive.sh \
-  "$(jq -n --arg cmd 'cp a.img build/a.img' '{tool_input:{cmd:$cmd}}')"
-expect_deny "tee into logs after a pipe is denied" .claude/hooks/pre_bash_destructive.sh \
-  "$(jq -n --arg cmd 'cargo test | tee logs/test.log' '{tool_input:{cmd:$cmd}}')"
-expect_deny "redirection into build is still denied" .claude/hooks/pre_bash_destructive.sh \
-  "$(jq -n --arg cmd 'echo x > build/a.log' '{tool_input:{cmd:$cmd}}')"
+expect_deny "cp into vendor is denied" .claude/hooks/pre_bash_destructive.sh \
+  "$(jq -n --arg cmd 'cp a.img vendor/a.img' '{tool_input:{cmd:$cmd}}')"
+expect_deny "tee into vendor after a pipe is denied" .claude/hooks/pre_bash_destructive.sh \
+  "$(jq -n --arg cmd 'cargo test | tee vendor/test.log' '{tool_input:{cmd:$cmd}}')"
+expect_deny "redirection into vendor is still denied" .claude/hooks/pre_bash_destructive.sh \
+  "$(jq -n --arg cmd 'echo x > vendor/a.log' '{tool_input:{cmd:$cmd}}')"
 expect_quiet_allow "a Rust match arrow before a protected word is not a redirection" .claude/hooks/pre_bash_destructive.sh \
   "$(jq -n --arg cmd 'echo "IPC_SERVICE_INPUTD => target == NETD"' '{tool_input:{cmd:$cmd}}')"
 expect_deny "git push --force is still denied" .claude/hooks/pre_bash_destructive.sh \

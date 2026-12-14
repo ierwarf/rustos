@@ -1,6 +1,8 @@
 pub mod abi;
 pub mod epoll;
 pub mod eventfd;
+pub mod sync_file;
+pub mod alarm;
 pub mod handles;
 pub mod linux;
 pub mod local_wait;
@@ -8,6 +10,7 @@ pub mod memfd;
 pub mod memlock;
 pub mod page_lease;
 pub mod pipe;
+pub mod pool_lease;
 pub mod process;
 pub mod process_state;
 pub mod socket;

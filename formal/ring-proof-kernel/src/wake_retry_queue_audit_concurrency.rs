@@ -4,7 +4,7 @@ macro_rules! witness {
     ($name:ident, $tool:ident, $src:ident, $run:expr) => {
         mod $name {
             use crate::lane_wake_retry_audit::$src::{SlabPool, RunOwnerWord, wake_retry_queue_audit::{Queue, Token}, wake_retry_wait_protocol as wait};
-            use crate::lane_ps2::$src::ps2_ownership::OwnerEvent;
+            use crate::lane_ps2::$src::ps2_ownership::{BlockedWake, DutyKind, OwnerEvent, RunOwnerState};
             use $tool::sync::{Arc, atomic::{AtomicU64, Ordering}};
             use $tool::thread;
 
@@ -133,6 +133,74 @@ macro_rules! witness {
                     assert_eq!(task.observe(), before, "refused wake invalidated the existing wait");
                     task.restore(77);
                     assert_eq!(task.observe(), before);
+                });
+            }
+
+            #[test]
+            fn wake_pending_fallback_enqueues_exact_token_into_retry_queue() {
+                ($run)(|| {
+                    const KIND: u8 = 3;
+                    const ID: u64 = 0x6010e;
+                    struct BlockedTask {
+                        owner: RunOwnerWord,
+                        epoch: wait::WaitEpochLeaf,
+                        reason: AtomicU64,
+                        since: AtomicU64,
+                    }
+                    let task = Arc::new(BlockedTask {
+                        owner: RunOwnerWord::new(),
+                        epoch: wait::new_wait_epoch_leaf(),
+                        reason: AtomicU64::new(0),
+                        since: AtomicU64::new(0),
+                    });
+                    let initial = task.owner.load();
+                    let _ = task.owner.transition(0, initial, OwnerEvent::AdmitRunning, Some(0), |_, _| {}).unwrap().settled();
+                    assert!(wait::try_publish_arm(&task.owner, &task.epoch, &task.reason, KIND, ID));
+                    let _ = task.owner.commit_wait();
+                    let committed = task.owner.load();
+                    let _ = task.owner.transition(0, committed, OwnerEvent::ReturnBlocked, None, |_, _| {}).unwrap().settled();
+
+                    let holder = task.clone();
+                    let pending_holder = thread::spawn(move || {
+                        if let Some(serial) = wait::try_begin_pending(&holder.owner, &holder.epoch, &holder.reason, KIND, ID, None) {
+                            // Refused after acquiring pending phase: release without clearing.
+                            wait::release_pending(&holder.epoch, serial);
+                        }
+                    });
+
+                    let pool = SlabPool::new();
+                    pool.preallocate_reserve(1);
+                    let mut queue = Queue::new();
+                    // Fallback producer records even when WaitInstance::WakePending is observed.
+                    let (serial, kind, id) = match wait::wait_instance(&task.owner, &task.epoch, &task.reason) {
+                        wait::WaitInstance::Waiting { serial, kind, id }
+                        | wait::WaitInstance::WakePending { serial, kind, id } => (serial, kind, id),
+                        wait::WaitInstance::Idle => panic!("blocked wait unexpectedly Idle"),
+                    };
+                    assert_eq!((kind, id), (KIND, ID));
+                    assert!(queue.insert(&pool, Token { task_id: 1, slot: 0, serial, kind, id, expires_tick: 10 }));
+
+                    pending_holder.join().unwrap();
+
+                    // Service dequeues from the real slab Queue and wakes the blocked task.
+                    let retry = queue.pop_front(&pool).unwrap();
+                    match wait::wait_instance(&task.owner, &task.epoch, &task.reason) {
+                        wait::WaitInstance::Waiting { serial, kind, id } => {
+                            assert_eq!((serial, kind, id), (retry.serial, retry.kind, retry.id));
+                        }
+                        other => panic!("expected Waiting after pending holder dropped, got {other:?}"),
+                    }
+                    let cap = wait::try_begin_pending(&task.owner, &task.epoch, &task.reason, retry.kind, retry.id, Some(retry.serial))
+                        .expect("queued retry token must capture pending phase");
+                    let BlockedWake::Claimed(duty) = task.owner.claim_blocked_wake(0, 0, |_| {}, |_, _| {}) else {
+                        panic!("expected Blocked task to claim cleanly");
+                    };
+                    duty.into_duty().discharge(DutyKind::RunQueue);
+                    assert!(wait::clear_typed_after_blocked_publish(&task.owner, &task.epoch, &task.reason, &task.since, cap, retry.kind, retry.id));
+                    wait::release_pending(&task.epoch, cap);
+
+                    assert_eq!(task.owner.load().state, RunOwnerState::Local);
+                    assert_eq!(wait::wait_instance(&task.owner, &task.epoch, &task.reason), wait::WaitInstance::Idle);
                 });
             }
 

@@ -20,6 +20,9 @@
   the same change, taking the nearest `lf.tsv` rows as the template. Plain
   counters, diagnostics and state serialized by one lock do not need one. This
   is guidance, not a gate: nothing fails when a file has no row.
+- **Run closure:** after checking source and registry definitions, `run-ring-proofs.sh`
+  also checks the libtest listing: every registered dual proof builds one Loom
+  and one Shuttle test, and the serial run may not skip ignored tests.
 - **Adding a proof:** make the state machine a small file that depends only on
   `core`/`alloc` (extract it, as `slot_pool.rs`, `class_limit.rs`,
   `snapshot_signal.rs` were extracted), add a `source` row, write the harness in
@@ -58,6 +61,116 @@
   host behavior of `phys::irq_safe` (run the closure directly): its Loom runs
   exercise the ledger's cross-thread synchronization, not same-CPU IRQ
   exclusion.
+
+## Pager installer rejection
+
+`a_pager_slot.tsv` exercises the real registration and release guard on both
+Loom and Shuttle, including a forced error from the post-registration snapshot.
+Withdrawal and a new publication must succeed after the installer returns an
+error. A native regression also acquires/drops against the replacement slot.
+Existing `pager_fault_install_permit` herd witnesses still cover the SeqCst
+writer/installer handoff; the new safeguard is balanced lifetime, not another
+ordering edge.
+
+## COW mapping-record pool growth
+
+`cow_mapping_growth.tsv` uses the production directory and tagged-list graft
+in Loom and Shuttle. A model pop races a grower and two grow requests race for
+one directory slot. It checks exact final free IDs, initialized tail links and
+single-writer publication, not allocator or page-table behavior. The RC11
+`cow-mapping-growth-publish` pair isolates the head publication (the acquire-only
+CAS mutant must expose a stale link or directory). A native ledger test exhausts
+a small boot pool midway through a three-alias run, checks exact rollback and
+charges, then retries the same run against a real refill.
+
+## Ring 3 service wake and publication gaps
+
+- Netd / compat stream rings now share `rustos_user_abi::stream_wait`. Loom and
+  Shuttle exercise the production arm/recheck and exact notification claim,
+  including one byte making an armed full-ring writer runnable. The existing
+  RC11 `stream-ring-arm-recheck` pair is anchored to the shared implementation
+  and both call sites. A native witness kills the old threshold behavior.
+- Netd's stack-owner work epoch, VFS's snapshot-worker READY epoch, rootd's
+  pressure snapshot, and storaged's proved-generation/cache-revision ordering
+  now have source-anchored RC11 baseline/mutant pairs as well as their existing
+  production-source Loom/Shuttle witnesses (`p3.tsv`, `vfs.tsv`/`ring-proofs.tsv`,
+  `r3.tsv`, `c_storaged.tsv`). Herd isolates the ordering edge; it does not
+  simulate futex/IPC hardware wake delivery or apply to every branch of a service.
+- Netd's zero-reservation poll shortcut uses the same AcqRel revision word
+  for commit and the post-enrolment RMW. `netd-local-poll-empty-gate` forbids
+  both the producer missing the reservation and the enroller missing the
+  revision; an acquire-load-only mutant admits that outcome. `p3.tsv`
+  exercises exact reply and reservation settlement with both schedulers.
+  `netd-local-poll-batch.tsv` uses the actual queue to check that a detached
+  live deadline is visible even while another receiver or enroller runs.
+  The deadline field is mutex-owned, not a separate weak-memory edge.
+- `service_queue_wait.tsv` runs devmgrd's actual app-buffer queue and inputd's
+  ingress handoff in both models. Devmgrd drains an accepted reply and any
+  pending reap before close; a racing rejected enqueue returns its exact reply
+  capability. Inputd gives already-announced ingress priority over new readers
+  and releases blocked readers after ingress acquires the queue. These are
+  mutex/condvar predicates, so a stand-alone weak-order litmus would not test
+  the actual protocol. The kernel-side input generation already has separate
+  Loom/Shuttle and UI publication witnesses in `ui.tsv` and the triangle.
+- A service's source-count is not its proof boundary. The synchronous loaderd
+  begin queue and sessiond's owner loop are serialized; their cross-service
+  watches and completions go through other owners. Pagerd fault tickets are
+  covered by the kernel's `lf.tsv`; the warm-worker's single-stack startup
+  is still a separate unmodeled Ring 3 edge. Relaxed diagnostic counters do
+  not get standalone ordering litmus tests merely for using atomics. IPC and
+  display delivery/liveness still require qualified runtime evidence: models
+  of the producer and waiter cannot prove that a PCI doorbell was delivered.
+
+## Wayland readiness and callback scheduling
+
+`ui.tsv` exercises the real `UiWakeEpoch` and `WaylandReadinessEdge` on
+Loom and Shuttle. Two backend notifications must survive callback-only
+turns and each requires a claimed permit to rearm. The RC11
+`ui-wayland-readiness-publish` pair requires the readiness bit to precede
+the observed wake epoch; removing release from the epoch increment must
+admit the stale-bit outcome. Epoll consumption and the no-buffer callback
+are tested on the native host, not by the weak-memory model. None establishes
+Chrome's first GPU attach or KVM presentation.
+
+## GPU pool lease custody
+
+`gpu_pool_lease.tsv` runs `kernel/ps/src/user/pool_lease.rs` (the `GpuPool`
+lease state word) in Loom and Shuttle: two mappers admit under the pool lock
+and drop their hold lock-free while a releaser or provider-generation change
+revokes and reclaims under the same lock. Checked: no reclaim while a hold is
+live (ghost count plus a Loom payload cell ordered only by the hold's
+`fetch_sub`), no admission after revoke, freed pages claimable again, and
+`try_finish_barrier` open only after every stale lease is reclaimed. Rules
+swap `Arc`/`Mutex` for the tool's, and cfg out the `POOL` static and `pool()`. Weakened controls
+run by hand against the rule rows: `== REVOKED` to `& REVOKED != 0`, admit CAS
+ignoring `REVOKED`, `fetch_sub` to `Relaxed`, and a barrier that ignores stale
+leases each fail. The unmap, TLB shootdown and `BO_UNSHARE` delivery are test
+actions; Shuttle is sequentially consistent and does not see the ordering
+control.
+
+## GPU render RPC custody
+
+`dvm_gpu_rpc_custody.tsv` runs the production helpers in Loom and Shuttle:
+request/completion payload and credit publication, foreign replies racing
+abandonment, and close/late fence signal racing reuse of the scoreboard slot.
+The RC11 `gpu-rpc-request-publish` and `gpu-rpc-completion-credit` pairs pin
+RustOS and DVM cursor anchors and require reachable weakened controls. The
+native reply-drain tests distinguish request abandonment from fence-credit
+retirement and reject stale-generation results. The dual wait-table
+witnesses cover reuse, saturation and the IRQ-epoch/post-arm handshake;
+`gpu-rpc-fence-irq-arm` requires a missed wake in the weakened control.
+State-lock serialization, the peer and park commit are modeled; these
+checks do not execute PCI doorbells, Linux ioctl/fence internals, GPU DMA,
+renderer recovery or app-facing pending `sync_file`s.
+
+The G0 backing probe uses the production RustOS CPU-side control helpers
+with a modeled DVM peer. The `app-backing-ready` and
+`app-backing-cpu-complete` RC11 pairs check the C acquire/read and
+write/release edges, including the old source-before-destination order as
+an explicit bad witness. This does not validate physical DMA coherency.
+The DVM final-release mailbox decision is under `app_lock` and is exercised
+by the separate production C selector witness (`dvm-app-retire-test.c`);
+there is no weak-memory handoff across that mutex to model in herd7.
 
 ## Concurrency audit against `b5cfb041`
 
@@ -185,9 +298,58 @@ now one installer owns both. The ordinary VFS and NT optimizations (mount
 borrows, proof-bound FAT reads, read-ahead sizing, short memfd reads, approved
 arguments and queued reply consumption) are sequential or use one existing
 lock; use native tests and the existing deadline model rather than duplicate
-concurrency fixtures for them. Cross-language winsrvd/Wine shared memory,
-Win32 waiter-to-scheduler notification, and HAL exception hook/IDT installation
-remain distinct integration/proof work, not verified by these tests.
+concurrency fixtures for them. The winsrvd/Wine ordering witnesses below are separate. Win32
+waiter-to-scheduler notification and HAL exception hook/IDT installation
+remain distinct integration/proof work.
+
+## Follow-up transition audit
+
+| Area | New evidence | Still outside the witness |
+| --- | --- | --- |
+| Resident ordinary ACK | Source-bound capture/clear/settle (Loom and Shuttle), including a forced later block between clear and settlement. Both rejected moving capture after clear in an isolated source copy. | Real stack/pins, remote dispatch and bank reaping in one model |
+| Endpoint notification | Actual latch/enrol methods with model slot guard and non-spurious modeled wake; no fallback timeout | Syscall, scheduler arm/commit implementation in composition, stale endpoint handles |
+| DVM block | Both schedules check exact cancellation/slot reuse across disk views with distinct WRITEBACK policy. RC11 checks four cursor handoffs plus fresh waiter-chunk publication | Worker/supervisor socket handoff, WC and MMIO, full drain-to-rebind, per-disk durability under in-flight FUA/flush |
+| winsrvd/Wine | Production writer covered by Loom/Shuttle; independent x86 object and entry read-order litmus pairs. Generations never wrap into wildcard values | Real ABI/compiler/mappings, object sequence exhaustion, cached reader lifetimes and cross-process integration |
+| Weak-memory edges | RC11 for transport claim/drain, GPU revoke/reset, MSI dispatch/drain, ProcessStateLock and teardown epoch; x86 for TLB activation, pager waiter and DVM network/input wake | Exact lifecycle actions remain those of the ring, triangle or runtime witnesses; no hardware delivery claim |
+
+### High-risk custody follow-up
+
+- **Scheduler remote mailbox:** a delayed old duty could replace a newer
+  record for the same slot. The drain then discarded the stale record and
+  left the new runnable owner with no mailbox record. `remote_mailbox.tsv`
+  exercises actual scheduler owner rows and slab upsert. Native regressions
+  drive the real drain after reuse and after migration away and back without
+  retirement. A separate witness batches one record while a second
+  is published and checks who owes a wake after the edge is cleared. Actual
+  IRQ delivery and the full runqueue lock/adoption race remain distinct. The
+  focused implementation mutation that accepts any unequal generation was
+  killed by the native reuse/drain test.
+- **Physical frame return:** `phys_cache_custody.tsv` checks two CPU releases
+  and a release racing cache-to-central return. The same helpers now guard
+  bulk release, cache spill and drain. `frame-cache-handback` checks the
+  Release/AcqRel publication independently in RC11. Clearing the cached
+  claim before the used bit failed both backend tests. These cover the old
+  allocation before reuse, not a stale raw frame number after reallocation,
+  the full cache watermark or address-space retirement.
+- **DVM input retirement:** `dvm_input_mapping_audit.tsv` now runs an admitted
+  copy against the real close gate and aperture unpublication. Loom tracks
+  a payload cell; Shuttle uses atomic stand-ins with 100 schedules. A
+  separate installer schedule can observe absence only after old aperture
+  cleanup. Publishing absence before cleanup failed both backends. The BAR,
+  IRQ delivery and same-epoch
+  policy-withdraw/reattach are not modeled as hardware execution.
+
+Open composition work from the audit: scheduler IPC-lane donation/fallback,
+full mailbox-to-runqueue rollback, dispatch admission rollback, retry
+servicing, SIMD bank admission, virtual-rendezvous cancellation; full
+address-space retirement and frame-cache watermark/refill composition;
+ACK-to-reclaim across the device-buffer broker; netd TX suffix/credit and
+owner notification after repeated flush. These are not covered just because
+their primitives have registry rows. CPU lifecycle
+publication already has `hal-cpu-publication`; GDT/TSS privileged loads and
+same-CPU interrupt exclusion need integration evidence rather than a duplicate
+mutex or CAS fixture. Diagnostic app timers/futex lifetime and non-atomic
+single-owner policy are not counted as shared-memory ordering edges.
 
 ## Findings
 
@@ -202,7 +364,8 @@ remain distinct integration/proof work, not verified by these tests.
   hardware evidence. loom 0.7 treats SeqCst as acquire/release and therefore
   still rejects the fixed code: the test runs under shuttle only
   (`ring3_sc_concurrency!`), and `mirror` rows keep the four SeqCst sites from
-  being weakened again. A herd7 litmus would be the independent check.
+  being weakened again. The `transport-claim-drain` RC11 litmus now
+  independently checks the SeqCst ordering and detects its AcqRel weakening.
 - **netd `run_serialized_passes` store-buffering (fixed).** The requester
   stored `requested` then CAS-read `running`; the runner stored `running=false`
   then re-read `requested`. Acquire/Release lets both miss each other, so a
@@ -256,6 +419,21 @@ remain distinct integration/proof work, not verified by these tests.
   transition checked the slot generation, then CAS'd only the state byte; a stale
   token could pass the check and cancel the next generation's fault. The slot word
   is now `generation << 8 | state` and every transition CASes the whole word.
+- **Pager VMA slot seqlock reader missing its Acquire fence (fixed, 2026-12-13).**
+  `PublishedPagerVma::snapshot` and `stable_extent` read the Relaxed payload
+  between two Acquire loads of the sequence. An Acquire load orders only what
+  follows it, so the re-read could return the old even sequence while a payload
+  field already came from the next publication: a fault reader could accept a
+  mixed region (the extent prefilter returned `(0x1000, 0x4000)` for publications
+  `(0x1000, 0x3000)` and `(0x2000, 0x4000)` in loom, `a-pager-slot-extent-not-torn`).
+  x86 TSO hid it; the compiler was free to sink the payload loads. Both readers
+  now put `fence(Acquire)` before a Relaxed re-read, the form `rewrite_epoch.rs` and
+  `StartMirror` already use. The slot moved to `pager_vma/slot.rs` so the real code can
+  be registered (`ring-proofs.d/a_pager_slot.tsv`); loom is tractable for the
+  two-field prefilter and the no-payload-store fork hold, while the 21-field snapshot and
+  the withdrawal run under shuttle only (loom branches on 2^21 stale-value
+  combinations). The RC11 litmus `a-pager-slot-seqlock-reader` pins the reader pattern, and
+  removing the SeqCst fences (writer, hold, installer) fails the loom fork-hold test.
 - **Task-table publish bound (fixed, 2026-12-01).** Chunk/task publication raised
   `PUBLISHED_CHUNK_BOUND` / `ALLOCATED_SLOT_BOUND` after the publishing CAS, so a
   scan starting in between could skip a live slot. `publish_once` now raises the
@@ -314,6 +492,23 @@ remain distinct integration/proof work, not verified by these tests.
   `docs/ai/polling-p3.md` distinguish implemented wakes from missing producers.
 - Kani 0.67 `compare_exchange` and CBMC `VecDeque`/64-bit division limits are in
   the section above; they produced no production findings.
+- **Stream B memory/IPC/compat/io-manager audit (fixed, 2026-12).**
+  `poll_attached` (netd stream poll in `stream_tx.rs`) sampled the published
+  readiness generation after computing readiness. A transition published
+  between the two was folded into the observed generation, and the wait-set
+  wake needs a strictly newer one, so an epoll scan that registered before the
+  provider's epoch bump slept through it. The generation is now sampled first
+  (`b-waitset-*`, with the old order kept as a `should_panic` witness).
+  The pager frame-shortage episode (`pager/shortage.rs`) stored back a stale
+  episode start after a concurrent recovery cleared it, so the next shortage
+  inherited an expired grace and the thread was killed early. The start now
+  moves by compare-exchange and recovery is a swap (`b-pager-shortage-*`; loom
+  does not order a plain store against a concurrent RMW, so the clear is an RMW).
+  The pure MMIO interval arithmetic was extracted to `driver/mmio/interval.rs`
+  and proven with Kani (`b-mmio-*`): byte/page overlap, direct-map span, and the
+  sorted override table; no defect. Open: `PublishedReadinessTable` has 16
+  never-released slots, so after 16 netd sockets publications are dropped and
+  readers fall back to generation 1 (spurious wakes only).
 
 ## Current exit and retirement producer
 
@@ -370,3 +565,50 @@ use the native netd suites and `service-mutation-recovery` contract there.
 Real scheduler CPU parking (`win32_stop.rs`), IPI delivery, and Ring3/syscall
 frame reads/writes sit above this atomic state machine and are validated by
 native tests and `nt-probe` in 4-vCPU KVM.
+
+## Pager VMA slot and scheduler handoff queue (`a_*`)
+
+- `a_pager_slot.tsv` runs `pager_vma/slot.rs` (`PublishedPagerVma`: sequence
+  publication, fault-installer permit, fork hold). Loom and Shuttle check the
+  extent prefilter, fork-hold readers and fork hold against an installer
+  permit; Shuttle alone checks the 21-field snapshot and withdrawal; Kani
+  checks that each wire field round-trips and that publish/hold/release never
+  wrap or change the sequence parity. Not covered: the process writer lock,
+  page-table leaf CAS, TLB acknowledgement, and `with_fork_held_regions`' callback.
+- `a_handoff_queue.tsv` replays the real `SlabQueue` and `SlotHandoffQueue`
+  against a `Vec` reference over bounded operation sequences that start from
+  one to three slab nodes (host memory, exhaustive tool). The per-CPU Policy
+  leaf that serializes the queue in production is not modeled.
+- `a_epoll_refs.tsv` only pins `EpollHandle`'s descriptor count to the
+  `LocalDescription` protocol that `hal-local-description-close` proves.
+
+## Admission and wire-decoding Kani proofs
+
+Pure parsers and validators that sit on a trust boundary are proved with Kani
+over the real function, in one of two wirings:
+
+- **`cfg(kani)` next to the code, indexed in `formal/proof-index.toml`.** Used for
+  `libs/rustos-user-abi` (already a `formal/run-kani.sh` package): `region_edit`
+  (`pager-region-edit`: unmap/protect fragment geometry, backing offsets,
+  non-widening, slot growth), `job_policy` (`job-policy-ceiling-bitmap`,
+  `job-policy-request-envelope`), `windows` (`windows-basic-information`),
+  `abi_revision` (`abi-revision-note-walk`: untrusted `PT_NOTE` walk) and the VFS
+  payload/reply decoders in `syscall.rs` (`vfs-two-path-payload`,
+  `vfs-exact-reply-frame`).
+- **Ring-proof lane (`ring-proofs.d/d_policy_wire.tsv`, harnesses in
+  `src/d_policy_kani.rs`).** Used for production files outside any Kani package:
+  syscalld `mmap_policy`/`affinity_policy`, rootd `job_policy`, winsrvd `wire`, and
+  the ring0 Windows syscall-number decoder `windows/api.rs`. Hand-written shims
+  are limited to rule rows (`crate::errno::EINVAL` -> `22`, the rootd `syscall1`
+  call -> a refusing stub, winsrvd's generated constants guarded by `mirror`
+  rows).
+
+Bounds are stated in each row's `scope`. `abi_revision` walks every 24-byte
+segment (a 36-byte bound did not finish in four minutes and a 28-byte bound took 122 s against the 180 s harness timeout), the
+VFS decoders cover payloads up to 520 bytes, and the storage write-group parser
+is proved for two 512-byte runs.
+
+Defect found this way: `WindowsSystemBasicInformation::from_online_count`
+wrapped a count of 128 or more to a negative `CCHAR` processor count and
+reported a count that disagreed with its 64-bit mask for 65..=127; it now
+clamps to one 64-CPU group.

@@ -3,9 +3,8 @@
 //! drives the broker's timeout, cancellation and reaping. It never selects an
 //! aperture offset and never trusts a client-supplied identity.
 use std::mem::size_of;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,104 +17,30 @@ use rustos_user_abi::syscall::{
     SYS_RUSTOS_IPC_REPLY, SYS_RUSTOS_IPC_REPLY_WITH_HANDLES,
 };
 
+mod work_queue;
+pub(crate) use work_queue::Work;
+use work_queue::{Shared, Step};
+#[cfg(test)]
+use work_queue::{QUEUE, RETRY_BACKOFF};
+
 const FORMAT_XRGB8888: u32 = 0x3432_5258;
 const FORMAT_ARGB8888: u32 = 0x3432_5241;
 const MAX_DIMENSION: u32 = 8192;
 const BROKER_TIMEOUT_MS: u32 = 500;
 /// The broker deadline plus time to drive its retirement before giving up.
 const WORKER_BUDGET: Duration = Duration::from_millis(2500);
-/// Retry cadence while a retirement or scrub keeps failing (provider outage,
-/// aperture unavailable). Idle with nothing pending never uses it.
-// timing(backoff): only armed after a REAP that failed or exhausted its budget; a quiescent worker parks on
-// requests and kernel teardown events.
-const RETRY_BACKOFF: Duration = Duration::from_millis(250);
-const QUEUE: usize = 4;
-
-pub(crate) struct Work {
-    pub(crate) reply_cap: u64,
-    pub(crate) request: DevmgrdAppBufferRequest,
-}
-
-/// Request queue plus the "reap now" edge. The worker parks here without a
-/// timer: a request or a kernel teardown event (published by the watcher) ends
-/// the wait.
-struct Shared {
-    inner: Mutex<Inner>,
-    wake: Condvar,
-    watcher_alive: AtomicBool,
-}
-
-#[derive(Default)]
-struct Inner {
-    queue: VecDeque<Work>,
-    reap: bool,
-    closed: bool,
-}
-
-enum Step {
-    Work(Work),
-    Reap,
-    Closed,
-}
-
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-    fn request_reap(&self) {
-        self.lock().reap = true;
-        self.wake.notify_one();
-    }
-    /// Blocks for the next step. With `retry` set (a retirement is stuck on an
-    /// error) the park is bounded by `RETRY_BACKOFF` and a timeout yields a reap.
-    fn next(&self, retry: bool) -> Step {
-        let mut inner = self.lock();
-        loop {
-            if let Some(work) = inner.queue.pop_front() {
-                return Step::Work(work);
-            }
-            if std::mem::take(&mut inner.reap) {
-                return Step::Reap;
-            }
-            if inner.closed {
-                return Step::Closed;
-            }
-            inner = if retry {
-                let (guard, timeout) = self
-                    .wake
-                    .wait_timeout(inner, RETRY_BACKOFF)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if timeout.timed_out() {
-                    let mut guard = guard;
-                    guard.reap = true;
-                    guard
-                } else {
-                    guard
-                }
-            } else {
-                self.wake.wait(inner).unwrap_or_else(|poisoned| poisoned.into_inner())
-            };
-        }
-    }
-}
-
 pub(crate) struct Worker {
     shared: Arc<Shared>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
-        self.shared.wake.notify_one();
+        self.shared.close();
     }
 }
 
 pub(crate) fn start() -> Result<Worker, i32> {
-    let shared = Arc::new(Shared {
-        inner: Mutex::new(Inner::default()),
-        wake: Condvar::new(),
-        watcher_alive: AtomicBool::new(false),
-    });
+    let shared = Arc::new(Shared::new());
     let worker = shared.clone();
     thread::Builder::new()
         .name("devmgrd-appbuf".into())
@@ -127,15 +52,7 @@ pub(crate) fn start() -> Result<Worker, i32> {
 impl Worker {
     /// Returns the reply capability when the bounded queue is saturated.
     pub(crate) fn try_send(&self, work: Work) -> Result<(), u64> {
-        {
-            let mut inner = self.shared.lock();
-            if inner.closed || inner.queue.len() >= QUEUE {
-                return Err(work.reply_cap);
-            }
-            inner.queue.push_back(work);
-        }
-        self.shared.wake.notify_one();
-        Ok(())
+        self.shared.try_send(work)
     }
 }
 
@@ -455,7 +372,7 @@ mod tests {
     }
     fn args_op(args: &RustosAppBufferBrokerArgs) -> u32 { args.op }
     fn shared() -> Arc<Shared> {
-        Arc::new(Shared { inner: Mutex::new(Inner::default()), wake: Condvar::new(), watcher_alive: AtomicBool::new(false) })
+        Arc::new(Shared::new())
     }
     fn work(cap: u64) -> Work { Work { reply_cap: cap, request: ok() } }
     #[test]

@@ -268,6 +268,14 @@ impl InetStack {
             if sent_or_changed {
                 changed = true;
             }
+            // Frames staged by ingress replies or egress (a new connection's
+            // SYN, ACKs) leave now, not after the rest of this turn's receive
+            // budget: a turn can chew through hundreds of frames of another
+            // flow, and a SYN held behind them delays that handshake by the
+            // whole turn.
+            if !self.device.tx.blocked {
+                self.device.flush_tx();
+            }
             // An egress pass can reflect a packet into loopback even when
             // ingress just saw empty. Count that towards the same RX budget.
             outcome.exhausted = !drained || !self.device.loopback_rx.is_empty();

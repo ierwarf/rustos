@@ -19,6 +19,16 @@ impl ReadinessRevision {
         self.0.load(Ordering::Acquire)
     }
 
+    /// Called after reserving the slot and installing reply custody. A load
+    /// is insufficient: the commit's empty fast path could then miss the
+    /// reservation while the enroller misses the commit. This zero-delta
+    /// RMW and `advance` share one modification order. If the enrolment is
+    /// first, the commit acquires the reservation; otherwise enrolment sees
+    /// the changed revision and explicitly requests a pass.
+    pub(crate) fn after_local_poll_enrolment(&self) -> u64 {
+        self.0.fetch_add(0, Ordering::AcqRel)
+    }
+
     pub(crate) fn advance(&self) -> Option<u64> {
         // ORDERING: reserve a unique, non-wrapping published generation.
         self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| old.checked_add(1))

@@ -82,7 +82,17 @@ pub(super) fn milestone_output_class(name: &str) -> MilestoneOutputClass {
         | "proc-image-bytes"
         | "fork-clone-leaves"
         | "frame-batch-alloc"
-        | "frame-batch-free" => MilestoneOutputClass::BootTrace,
+        | "frame-batch-free"
+        | "pager-anon-fault-progress"
+        | "pager-anon-folio-installed"
+        | "phys-contig-scan"
+        | "phys-scan-word-work"
+        | "phys-frame-scan-total"
+        | "phys-frame-scan-work"
+        | "phys-cache-scan-total"
+        | "phys-cache-scan-work"
+        | "phys-run-scan-total"
+        | "phys-run-scan-work" => MilestoneOutputClass::BootTrace,
         _ if name.starts_with("pager-anon-census-") => MilestoneOutputClass::BootTrace,
         _ if name.starts_with("kernel-scheduler-") => MilestoneOutputClass::Measurement,
         _ if name.starts_with("smp-")

@@ -286,8 +286,8 @@ pub fn syscall_linux_vfs_mknodat(dirfd: u64, path_ptr: u64, mode: u64, dev: u64)
     linux_unit_result((|| {
         let path = copy_current_user_path(path_ptr, VFS_IPC_PATH_CAPACITY)?;
         let remote_path = match super::super::kernel_vfs::mknodat(dirfd as i64, &path, mode as u32) {
-            super::super::kernel_vfs::UnitPathOutcome::Local(res) => return res,
-            super::super::kernel_vfs::UnitPathOutcome::Remote { canonical } => canonical,
+            super::super::kernel_vfs::MknodOutcome::Local(res) => return res.map(|_| ()),
+            super::super::kernel_vfs::MknodOutcome::Remote { canonical } => canonical,
         };
         let mut request = new_vfs_request(VFS_IPC_OP_MKNOD);
         request.arg0 = mode;
@@ -1092,6 +1092,7 @@ fn resolve_sendfile_out_end(fd: u64) -> Result<CopyEnd, i64> {
                         }
                     }
                     super::local_fd::LocalFd::EventFd(_)
+                    | super::local_fd::LocalFd::SyncFile(_)
                     | super::local_fd::LocalFd::TimerFd(_) => Err(LINUX_EINVAL),
                 }
             } else if let Some(snapshot) = snapshot_socket(fd) {

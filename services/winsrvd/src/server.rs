@@ -223,9 +223,17 @@ impl Window {
     }
 }
 
+// Wine treats both 0 and 0xffff as wildcard handles. Do not publish either
+// as an incarnation, and never wrap back to a previously visible identity.
+const LAST_USER_GENERATION: u16 = u16::MAX - 1;
+
 struct UserSlot {
     generation: u16,
     used: bool,
+    // Only the generic client allocation request creates this close right.
+    // Windows, hooks and other service-managed entries are closed by their
+    // owning subsystem, never through the raw handle request.
+    client_owner: Option<(u32, u16)>,
 }
 
 pub struct Ctx {
@@ -391,23 +399,44 @@ impl Ctx {
                 if self.slots.len() >= shm::MAX_USER_HANDLES {
                     return None;
                 }
-                self.slots.push(UserSlot { generation: 0, used: false });
+                self.slots.push(UserSlot { generation: 0, used: false, client_owner: None });
                 self.slots.len() - 1
             }
         };
         let slot = &mut self.slots[index];
-        slot.generation = slot.generation.wrapping_add(1).max(1);
+        assert!(!slot.used && slot.client_owner.is_none() && slot.generation < LAST_USER_GENERATION);
+        slot.generation += 1;
         slot.used = true;
         Some((index, user_handle(index, slot.generation)))
     }
 
-    pub fn free_user_handle_slot(&mut self, handle: UserHandle) {
-        let Some(index) = handle_index(handle) else { return };
-        if self.slots.get(index).is_some_and(|slot| slot.used) {
-            self.slots[index].used = false;
-            self.session.set_entry(index, None);
+    pub fn alloc_client_user_handle(&mut self, pid: u32, kind: u16) -> Option<UserHandle> {
+        let (index, handle) = self.alloc_user_handle()?;
+        self.slots[index].client_owner = Some((pid, kind));
+        Some(handle)
+    }
+
+    pub fn free_client_user_handle(&mut self, pid: u32, kind: u16, handle: UserHandle) -> bool {
+        let Some(index) = handle_index(handle) else { return false };
+        if self.slots.get(index).and_then(|slot| slot.client_owner) != Some((pid, kind)) {
+            return false;
+        }
+        self.free_user_handle_slot(handle)
+    }
+
+    pub fn free_user_handle_slot(&mut self, handle: UserHandle) -> bool {
+        let Some(index) = handle_index(handle) else { return false };
+        let Some(slot) = self.slots.get_mut(index) else { return false };
+        if !slot.used || user_handle(index, slot.generation) != handle {
+            return false;
+        }
+        self.session.set_entry(index, None);
+        slot.used = false;
+        slot.client_owner = None;
+        if slot.generation < LAST_USER_GENERATION {
             self.free_slots.push(index);
         }
+        true
     }
 
     pub fn publish_entry(&mut self, handle: UserHandle, entry: Entry) {
@@ -512,10 +541,45 @@ mod tests {
     fn freed_slot_gets_a_new_generation() {
         let mut ctx = Ctx::for_test();
         let (_, first) = ctx.alloc_user_handle().unwrap();
-        ctx.free_user_handle_slot(first);
+        assert!(ctx.free_user_handle_slot(first));
         let (_, second) = ctx.alloc_user_handle().unwrap();
         assert_eq!(handle_index(first), handle_index(second));
         assert_ne!(first, second);
+        assert!(!ctx.free_user_handle_slot(first));
+        assert!(ctx.free_user_handle_slot(second));
+    }
+
+    #[test]
+    fn a_slot_retires_before_issuing_a_wildcard_generation() {
+        let mut ctx = Ctx::for_test();
+        let (index, first) = ctx.alloc_user_handle().unwrap();
+        assert!(ctx.free_user_handle_slot(first));
+        ctx.slots[index].generation = LAST_USER_GENERATION - 1;
+        let (last_index, last) = ctx.alloc_user_handle().unwrap();
+        assert_eq!(last_index, index);
+        assert_eq!(last >> 16, u32::from(LAST_USER_GENERATION));
+        assert!(!ctx.free_user_handle_slot(user_handle(index, 0)));
+        assert!(!ctx.free_user_handle_slot(user_handle(index, u16::MAX)));
+        assert!(ctx.free_user_handle_slot(last));
+        let (next, next_handle) = ctx.alloc_user_handle().unwrap();
+        assert_ne!(next, index);
+        assert_eq!(next_handle >> 16, 1);
+    }
+
+    #[test]
+    fn raw_free_needs_the_original_client_and_kind_and_cannot_free_managed_handles() {
+        let mut ctx = Ctx::for_test();
+        let (_, managed) = ctx.alloc_user_handle().unwrap();
+        let first = ctx.alloc_client_user_handle(3, 2).unwrap();
+        assert!(!ctx.free_client_user_handle(3, 2, managed));
+        assert!(!ctx.free_client_user_handle(4, 2, first));
+        assert!(!ctx.free_client_user_handle(3, 1, first));
+        assert!(ctx.free_client_user_handle(3, 2, first));
+        let second = ctx.alloc_client_user_handle(3, 2).unwrap();
+        assert_eq!(handle_index(first), handle_index(second));
+        assert!(!ctx.free_client_user_handle(3, 2, first));
+        assert!(ctx.free_client_user_handle(3, 2, second));
+        assert!(ctx.free_user_handle_slot(managed));
     }
 
     #[test]

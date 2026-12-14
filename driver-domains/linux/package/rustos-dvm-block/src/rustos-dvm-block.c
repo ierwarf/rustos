@@ -40,6 +40,15 @@
 #define DVM_BLOCK_HEADER_BYTES 4096U
 #define DVM_BLOCK_HEADER_RECORD_BYTES 192U
 #define DVM_BLOCK_RECORD_BYTES 64U
+/* Disk 0 is the header record; disks 1..=7 are signed records in the header
+ * page. The relay never verifies the signatures (the L0 kernel does, on every
+ * live check); it snapshots the table and treats any later change as a
+ * revocation. */
+#define DVM_BLOCK_MAX_EXTRA_DISKS 7U
+#define DVM_BLOCK_MAX_DISKS (DVM_BLOCK_MAX_EXTRA_DISKS + 1U)
+#define DVM_BLOCK_DISK_TABLE_OFFSET 256U
+#define DVM_BLOCK_DISK_RECORD_BYTES 128U
+#define EXTRA_DISKS_OFFSET 68U
 #define DVM_BLOCK_QUEUE_DEPTH 64U
 #define DVM_BLOCK_DATA_SLOT_BYTES (64U * 1024U)
 #define DVM_BLOCK_LOG_BYTES 1024U
@@ -113,6 +122,15 @@ _Static_assert((DVM_BLOCK_APERTURE_BYTES &
 /* One bounded diagnostic line per this many completed reads. */
 #define BLOCK_READ_STATS_INTERVAL 256U
 
+/* What the signed L0 record says about one disk. */
+struct disk_geometry {
+    uint64_t capacity_sectors;
+    uint32_t logical_block_size;
+    uint32_t physical_block_size;
+    uint64_t features;
+    uint32_t flags;
+};
+
 struct block_header {
     uint64_t region_bytes;
     uint32_t queue_depth;
@@ -128,6 +146,12 @@ struct block_header {
     uint64_t completion_producer;
     uint64_t completion_consumer;
     uint8_t epoch_signature[64];
+    /* Disks 1..=extra_disks; `disks[0]` is unused (disk 0 is the fields
+     * above). `disk_table` is the raw signed bytes, compared on every live
+     * check so a rewritten record revokes the relay. */
+    uint32_t extra_disks;
+    struct disk_geometry disks[DVM_BLOCK_MAX_DISKS];
+    uint8_t disk_table[DVM_BLOCK_MAX_EXTRA_DISKS * DVM_BLOCK_DISK_RECORD_BYTES];
 };
 
 struct block_request {
@@ -137,6 +161,7 @@ struct block_request {
     uint32_t operation;
     uint32_t flags;
     uint32_t data_slot;
+    uint32_t disk;
     uint64_t sector;
     uint32_t data_len;
 };
@@ -190,11 +215,12 @@ struct read_stats {
 
 struct relay_state {
     struct transport transport;
-    struct block_device device;
+    struct block_device devices[DVM_BLOCK_MAX_DISKS];
     struct block_header header;
     uint64_t last_request_id;
     uint64_t last_operation_id;
-    uint64_t durable_through;
+    /* Per disk: a flush or FUA write on one disk says nothing about another. */
+    uint64_t durable_through[DVM_BLOCK_MAX_DISKS];
     bool ready_published;
     int watchdog_fd;
     _Atomic bool *quarantined;
@@ -344,6 +370,83 @@ static bool valid_cursor_pair(uint64_t producer, uint64_t consumer)
            producer - consumer <= DVM_BLOCK_QUEUE_DEPTH;
 }
 
+static bool valid_disk_geometry(const struct disk_geometry *disk)
+{
+    return (disk->features & ~DVM_BLOCK_KNOWN_FEATURES) == 0U &&
+           (disk->features & DVM_BLOCK_FEATURE_FLUSH) != 0U &&
+           disk->capacity_sectors != 0U &&
+           disk->capacity_sectors <= UINT64_MAX / 512U &&
+           valid_block_size(disk->logical_block_size) &&
+           valid_block_size(disk->physical_block_size) &&
+           disk->physical_block_size >= disk->logical_block_size &&
+           disk->physical_block_size % disk->logical_block_size == 0U &&
+           (disk->flags & ~DVM_BLOCK_FLAG_READ_ONLY) == 0U;
+}
+
+/* Disk `disk` of `header`: disk 0 is the header record itself. Callers have
+ * already checked `disk < header->extra_disks + 1`. */
+static struct disk_geometry disk_geometry_of(const struct block_header *header,
+                                             uint32_t disk)
+{
+    struct disk_geometry geometry;
+
+    if (disk != 0U)
+        return header->disks[disk];
+    geometry.capacity_sectors = header->capacity_sectors;
+    geometry.logical_block_size = header->logical_block_size;
+    geometry.physical_block_size = header->physical_block_size;
+    geometry.features = header->features;
+    geometry.flags = header->flags;
+    return geometry;
+}
+
+static int read_disk_table(const volatile uint8_t *base,
+                           struct block_header *header)
+{
+    uint32_t slot;
+
+    if (header->extra_disks > DVM_BLOCK_MAX_EXTRA_DISKS) {
+        errno = EPROTO;
+        return -1;
+    }
+    memset(header->disks, 0, sizeof(header->disks));
+    for (slot = 0U; slot < DVM_BLOCK_MAX_EXTRA_DISKS; slot++) {
+        const volatile uint8_t *record =
+            base + DVM_BLOCK_DISK_TABLE_OFFSET +
+            (size_t)slot * DVM_BLOCK_DISK_RECORD_BYTES;
+        uint8_t *copy =
+            header->disk_table + (size_t)slot * DVM_BLOCK_DISK_RECORD_BYTES;
+        struct disk_geometry *disk = &header->disks[slot + 1U];
+        size_t index;
+
+        for (index = 0U; index < DVM_BLOCK_DISK_RECORD_BYTES; index++)
+            copy[index] = record[index];
+        if (slot >= header->extra_disks) {
+            if (!bytes_are_zero(record, DVM_BLOCK_DISK_RECORD_BYTES)) {
+                errno = EPROTO;
+                return -1;
+            }
+            continue;
+        }
+        if (!bytes_are_zero(record + 28U, 4U) ||
+            !bytes_are_zero(record + 96U, DVM_BLOCK_DISK_RECORD_BYTES - 96U) ||
+            bytes_are_zero(record + 32U, 64U)) {
+            errno = EPROTO;
+            return -1;
+        }
+        disk->capacity_sectors = read_le64(record);
+        disk->logical_block_size = read_le32(record + 8U);
+        disk->physical_block_size = read_le32(record + 12U);
+        disk->features = read_le64(record + 16U);
+        disk->flags = read_le32(record + 24U);
+        if (!valid_disk_geometry(disk)) {
+            errno = EPROTO;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int read_header(const volatile uint8_t *base, size_t mapped_bytes,
                        struct block_header *header)
 {
@@ -352,7 +455,6 @@ static int read_header(const volatile uint8_t *base, size_t mapped_bytes,
         memcmp((const void *)base, DVM_BLOCK_MAGIC, 8U) != 0 ||
         read_le32(base + 8U) != DVM_BLOCK_VERSION ||
         read_le32(base + 12U) != DVM_BLOCK_HEADER_BYTES ||
-        !bytes_are_zero(base + 68U, 4U) ||
         bytes_are_zero(base + 104U, 64U) ||
         !bytes_are_zero(base + 168U,
                         DVM_BLOCK_HEADER_RECORD_BYTES - 168U)) {
@@ -368,6 +470,7 @@ static int read_header(const volatile uint8_t *base, size_t mapped_bytes,
     header->capacity_sectors = read_le64(base + 48U);
     header->logical_block_size = read_le32(base + 56U);
     header->physical_block_size = read_le32(base + 60U);
+    header->extra_disks = read_le32(base + EXTRA_DISKS_OFFSET);
     header->flags = load_flags(base);
     header->request_consumer =
         load_cursor(base, REQUEST_CONSUMER_OFFSET, __ATOMIC_ACQUIRE);
@@ -400,7 +503,7 @@ static int read_header(const volatile uint8_t *base, size_t mapped_bytes,
         errno = EPROTO;
         return -1;
     }
-    return 0;
+    return read_disk_table(base, header);
 }
 
 static bool same_immutable_header(const struct block_header *left,
@@ -416,6 +519,9 @@ static bool same_immutable_header(const struct block_header *left,
            left->physical_block_size == right->physical_block_size &&
            memcmp(left->epoch_signature, right->epoch_signature,
                   sizeof(left->epoch_signature)) == 0 &&
+           left->extra_disks == right->extra_disks &&
+           memcmp(left->disk_table, right->disk_table,
+                  sizeof(left->disk_table)) == 0 &&
            (left->flags & DVM_BLOCK_FLAG_READ_ONLY) ==
                (right->flags & DVM_BLOCK_FLAG_READ_ONLY);
 }
@@ -697,8 +803,18 @@ static void read_virtio_children(const char *pci_path,
     globfree(&matches);
 }
 
-static int find_storage_controller(char *controller, size_t controller_capacity,
-                                   char *driver, size_t driver_capacity)
+/* Admitted storage controllers in PCI-path order. Disk N of the signed table
+ * is the Nth controller: the harness attaches disks in disk order and the
+ * kernel enumerates the bus in that order. The count must equal the signed
+ * disk count exactly (a missing or extra controller revokes the relay), and
+ * each device's geometry is then checked against its own signed record. */
+struct controller_slot {
+    char path[PATH_MAX];
+    char driver[16];
+};
+
+static int find_storage_controllers(struct controller_slot *slots,
+                                    unsigned int expected)
 {
     glob_t matches;
     size_t index;
@@ -738,20 +854,20 @@ static int find_storage_controller(char *controller, size_t controller_capacity,
         admitted = classify_storage_controller(&identity);
         if (admitted == NULL)
             continue;
-        found++;
-        if (found != 1U) {
+        if (found >= expected) {
             errno = EEXIST;
             goto out;
         }
-        if (snprintf(controller, controller_capacity, "%s",
-                     resolved_controller) >= (int)controller_capacity ||
-            snprintf(driver, driver_capacity, "%s", admitted) >=
-                (int)driver_capacity) {
+        if (snprintf(slots[found].path, sizeof(slots[found].path), "%s",
+                     resolved_controller) >= (int)sizeof(slots[found].path) ||
+            snprintf(slots[found].driver, sizeof(slots[found].driver), "%s",
+                     admitted) >= (int)sizeof(slots[found].driver)) {
             errno = ENAMETOOLONG;
             goto out;
         }
+        found++;
     }
-    if (found != 1U) {
+    if (found != expected) {
         errno = ENODEV;
         goto out;
     }
@@ -863,9 +979,11 @@ static int controller_pci_id(const char *controller, const char *attribute,
 }
 
 static int open_block_device(struct block_device *device,
-                             const struct block_header *header)
+                             const struct disk_geometry *header,
+                             const struct controller_slot *slot,
+                             uint32_t disk)
 {
-    char controller[PATH_MAX];
+    const char *controller = slot->path;
     char node[PATH_MAX];
     uint64_t capacity_bytes;
     uint64_t discard_bytes = 0U;
@@ -878,11 +996,11 @@ static int open_block_device(struct block_device *device,
 
     memset(device, 0, sizeof(*device));
     device->fd = -1;
-    if (find_storage_controller(controller, sizeof(controller),
-                                device->controller_driver,
-                                sizeof(device->controller_driver)) != 0) {
-        relay_log("rustos-dvm-block: block-device rejected stage=controller errno=%d\n",
-                  errno);
+    if (snprintf(device->controller_driver, sizeof(device->controller_driver),
+                 "%s", slot->driver) >= (int)sizeof(device->controller_driver)) {
+        errno = ENAMETOOLONG;
+        relay_log("rustos-dvm-block: block-device rejected stage=controller disk=%u errno=%d\n",
+                  disk, errno);
         return -1;
     }
     if (snprintf(device->controller_bdf, sizeof(device->controller_bdf), "%s",
@@ -956,11 +1074,11 @@ static int open_block_device(struct block_device *device,
         /* The signed L0 header is the contract; the device the guest kernel
          * discovered is the evidence. Name both sides so a harness/QEMU
          * geometry or read-only disagreement is diagnosable from the log. */
-        relay_log("rustos-dvm-block: block-device rejected stage=geometry device=%s"
+        relay_log("rustos-dvm-block: block-device rejected stage=geometry disk=%u device=%s"
                   " sectors=%" PRIu64 "/%" PRIu64
                   " logical=%u/%u physical=%u/%u read_only=%d/%d"
                   " (device/header)\n",
-                  device->name, device->capacity_sectors,
+                  disk, device->name, device->capacity_sectors,
                   header->capacity_sectors, device->logical_block_size,
                   header->logical_block_size, device->physical_block_size,
                   header->physical_block_size, device->read_only ? 1 : 0,
@@ -985,11 +1103,33 @@ static void close_block_device(struct block_device *device)
     device->fd = -1;
 }
 
+static int open_all_block_devices(struct relay_state *state)
+{
+    struct controller_slot slots[DVM_BLOCK_MAX_DISKS];
+    const unsigned int count = state->header.extra_disks + 1U;
+    unsigned int disk;
+
+    memset(slots, 0, sizeof(slots));
+    if (find_storage_controllers(slots, count) != 0) {
+        relay_log("rustos-dvm-block: block-device rejected stage=controller disks=%u errno=%d\n",
+                  count, errno);
+        return -1;
+    }
+    for (disk = 0U; disk < count; disk++) {
+        struct disk_geometry geometry =
+            disk_geometry_of(&state->header, disk);
+
+        if (open_block_device(&state->devices[disk], &geometry, &slots[disk],
+                              disk) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int decode_request(const volatile uint8_t *record,
                           struct block_request *request)
 {
-    if (!bytes_are_zero(record + 36U, 4U) ||
-        !bytes_are_zero(record + 52U, 12U)) {
+    if (!bytes_are_zero(record + 52U, 12U)) {
         errno = EPROTO;
         return -1;
     }
@@ -999,33 +1139,40 @@ static int decode_request(const volatile uint8_t *record,
     request->operation = read_le32(record + 24U);
     request->flags = read_le32(record + 28U);
     request->data_slot = read_le32(record + 32U);
+    request->disk = read_le32(record + 36U);
     request->sector = read_le64(record + 40U);
     request->data_len = read_le32(record + 48U);
     return 0;
 }
 
 static bool valid_data_range(const struct block_header *header,
+                             const struct disk_geometry *disk,
                              const struct block_request *request)
 {
     uint64_t sectors;
 
     if (request->data_len == 0U ||
         request->data_len > header->data_slot_bytes ||
-        request->data_len % header->logical_block_size != 0U ||
+        request->data_len % disk->logical_block_size != 0U ||
         request->data_slot >= header->queue_depth ||
-        request->sector % (header->logical_block_size / 512U) != 0U)
+        request->sector % (disk->logical_block_size / 512U) != 0U)
         return false;
     sectors = request->data_len / 512U;
-    return request->sector <= header->capacity_sectors &&
-           sectors <= header->capacity_sectors - request->sector;
+    return request->sector <= disk->capacity_sectors &&
+           sectors <= disk->capacity_sectors - request->sector;
 }
 
 static bool valid_request(const struct relay_state *state,
                           const struct block_request *request,
                           uint64_t sequence)
 {
-    bool range_valid = valid_data_range(&state->header, request);
+    struct disk_geometry disk;
+    bool range_valid;
 
+    if (request->disk > state->header.extra_disks)
+        return false;
+    disk = disk_geometry_of(&state->header, request->disk);
+    range_valid = valid_data_range(&state->header, &disk, request);
     if (request->generation != state->header.generation ||
         request->request_id == 0U ||
         request->request_id != state->last_request_id + 1U ||
@@ -1039,29 +1186,29 @@ static bool valid_request(const struct relay_state *state,
         return request->operation_id == 0U && request->flags == 0U &&
                range_valid;
     case DVM_BLOCK_OP_WRITE:
-        return !state->device.read_only && request->operation_id != 0U &&
+        return (disk.flags & DVM_BLOCK_FLAG_READ_ONLY) == 0U && request->operation_id != 0U &&
                request->operation_id == state->last_operation_id + 1U &&
                (request->flags & DVM_BLOCK_REQUEST_FLAG_UNMAP) == 0U &&
                ((request->flags & DVM_BLOCK_REQUEST_FLAG_FUA) == 0U ||
-                (state->header.features & DVM_BLOCK_FEATURE_FUA) != 0U) &&
+                (disk.features & DVM_BLOCK_FEATURE_FUA) != 0U) &&
                range_valid;
     case DVM_BLOCK_OP_FLUSH:
         return request->operation_id != 0U &&
                request->operation_id == state->last_operation_id + 1U &&
                request->flags == 0U && request->sector == 0U &&
                request->data_len == 0U &&
-               (state->header.features & DVM_BLOCK_FEATURE_FLUSH) != 0U;
+               (disk.features & DVM_BLOCK_FEATURE_FLUSH) != 0U;
     case DVM_BLOCK_OP_DISCARD:
-        return !state->device.read_only && request->operation_id != 0U &&
+        return (disk.flags & DVM_BLOCK_FLAG_READ_ONLY) == 0U && request->operation_id != 0U &&
                request->operation_id == state->last_operation_id + 1U &&
                request->flags == 0U &&
-               (state->header.features & DVM_BLOCK_FEATURE_DISCARD) != 0U &&
+               (disk.features & DVM_BLOCK_FEATURE_DISCARD) != 0U &&
                range_valid;
     case DVM_BLOCK_OP_WRITE_ZEROES:
-        return !state->device.read_only && request->operation_id != 0U &&
+        return (disk.flags & DVM_BLOCK_FLAG_READ_ONLY) == 0U && request->operation_id != 0U &&
                request->operation_id == state->last_operation_id + 1U &&
                (request->flags & DVM_BLOCK_REQUEST_FLAG_FUA) == 0U &&
-               (state->header.features &
+               (disk.features &
                 DVM_BLOCK_FEATURE_WRITE_ZEROES) != 0U &&
                range_valid;
     default:
@@ -1187,6 +1334,9 @@ static int execute_request(struct relay_state *state,
     volatile uint8_t *slot =
         state->transport.base + DVM_BLOCK_DATA_OFFSET +
         (uint64_t)request->data_slot * DVM_BLOCK_DATA_SLOT_BYTES;
+    const struct disk_geometry disk =
+        disk_geometry_of(&state->header, request->disk);
+    const int fd = state->devices[request->disk].fd;
     uint64_t range[2];
     off_t offset = 0;
     int result = 0;
@@ -1208,7 +1358,7 @@ static int execute_request(struct relay_state *state,
                 errno = EINVAL;
                 result = -1;
             } else {
-                result = pread_full(state->device.fd, read_bounce,
+                result = pread_full(fd, read_bounce,
                                     request->data_len, offset);
                 if (result == 0) {
                     memcpy((void *)slot, read_bounce, request->data_len);
@@ -1222,27 +1372,27 @@ static int execute_request(struct relay_state *state,
                 result = -1;
             } else {
                 copy_from_wc(write_bounce, slot, request->data_len);
-                result = pwrite_full(state->device.fd, write_bounce,
+                result = pwrite_full(fd, write_bounce,
                                      request->data_len, offset);
             }
             if (result == 0 &&
                 ((request->flags & DVM_BLOCK_REQUEST_FLAG_FUA) != 0U ||
-                 (state->header.features &
+                 (disk.features &
                   DVM_BLOCK_FEATURE_WRITEBACK) == 0U))
-                result = fdatasync(state->device.fd);
+                result = fdatasync(fd);
             break;
         case DVM_BLOCK_OP_FLUSH:
-            result = fdatasync(state->device.fd);
+            result = fdatasync(fd);
             break;
         case DVM_BLOCK_OP_DISCARD:
             range[0] = (uint64_t)offset;
             range[1] = request->data_len;
-            result = ioctl(state->device.fd, BLKDISCARD, &range);
+            result = ioctl(fd, BLKDISCARD, &range);
             break;
         case DVM_BLOCK_OP_WRITE_ZEROES:
             range[0] = (uint64_t)offset;
             range[1] = request->data_len;
-            result = ioctl(state->device.fd, BLKZEROOUT, &range);
+            result = ioctl(fd, BLKZEROOUT, &range);
             break;
         default:
             errno = EOPNOTSUPP;
@@ -1267,11 +1417,11 @@ static int execute_request(struct relay_state *state,
     if (request->operation == DVM_BLOCK_OP_FLUSH ||
         (request->operation == DVM_BLOCK_OP_WRITE &&
          ((request->flags & DVM_BLOCK_REQUEST_FLAG_FUA) != 0U ||
-          (state->header.features & DVM_BLOCK_FEATURE_WRITEBACK) == 0U))) {
-        state->durable_through = request->operation_id;
+          (disk.features & DVM_BLOCK_FEATURE_WRITEBACK) == 0U))) {
+        state->durable_through[request->disk] = request->operation_id;
         completion->durable_through_operation_id = request->operation_id;
     } else if (request->operation != DVM_BLOCK_OP_READ) {
-        completion->durable_through_operation_id = state->durable_through;
+        completion->durable_through_operation_id = state->durable_through[request->disk];
     }
     return 0;
 }
@@ -1371,10 +1521,11 @@ static uint64_t monotonic_ns(void)
 static size_t plan_prefetch(const struct relay_state *state, uint64_t first,
                             uint64_t producer,
                             struct prefetch_range ranges[DVM_BLOCK_QUEUE_DEPTH],
-                            uint64_t *scanned_through)
+                            uint64_t *scanned_through, uint32_t *disk_out)
 {
     size_t count = 0U;
     uint64_t cursor = first;
+    uint32_t batch_disk = 0U;
 
     if (producer < first || producer - first > DVM_BLOCK_QUEUE_DEPTH) {
         *scanned_through = first;
@@ -1385,13 +1536,23 @@ static size_t plan_prefetch(const struct relay_state *state, uint64_t first,
             state->transport.base + DVM_BLOCK_REQUEST_RING_OFFSET +
             (cursor % DVM_BLOCK_QUEUE_DEPTH) * DVM_BLOCK_RECORD_BYTES;
         struct block_request request;
+        struct disk_geometry disk;
         off_t offset;
 
         if (decode_request(record, &request) != 0 ||
             request.operation != DVM_BLOCK_OP_READ ||
             request.generation != state->header.generation ||
-            !valid_data_range(&state->header, &request) ||
+            request.disk > state->header.extra_disks)
+            break;
+        disk = disk_geometry_of(&state->header, request.disk);
+        if (!valid_data_range(&state->header, &disk, &request) ||
             checked_offset(&request, &offset) != 0)
+            break;
+        /* One batch targets one disk's page cache; the next disk's reads
+         * are offered when the drain loop reaches them. */
+        if (cursor == first)
+            batch_disk = request.disk;
+        else if (request.disk != batch_disk)
             break;
         if (count != 0U &&
             ranges[count - 1U].offset + ranges[count - 1U].bytes ==
@@ -1404,6 +1565,7 @@ static size_t plan_prefetch(const struct relay_state *state, uint64_t first,
         }
     }
     *scanned_through = cursor;
+    *disk_out = batch_disk;
     return count;
 }
 
@@ -1425,6 +1587,7 @@ static void prefetch_pending_reads(struct relay_state *state,
     uint64_t producer;
     uint64_t scanned_through;
     uint64_t started;
+    uint32_t disk = 0U;
     size_t count;
     size_t index;
 
@@ -1440,12 +1603,13 @@ static void prefetch_pending_reads(struct relay_state *state,
         first = state->prefetched_through;
     if (first >= producer)
         return;
-    count = plan_prefetch(state, first, producer, ranges, &scanned_through);
+    count = plan_prefetch(state, first, producer, ranges, &scanned_through,
+                          &disk);
     if (scanned_through == first)
         return;
     started = monotonic_ns();
     for (index = 0U; index < count; index++) {
-        if (readahead(state->device.fd, (off_t)ranges[index].offset,
+        if (readahead(state->devices[disk].fd, (off_t)ranges[index].offset,
                       (size_t)ranges[index].bytes) != 0) {
             relay_log("rustos-dvm-block: readahead disabled errno=%d\n", errno);
             state->prefetch_disabled = true;
@@ -1674,12 +1838,12 @@ static int publish_block_evidence(const struct relay_state *state)
             "\nBLOCK_NAME=%s\nCAPACITY_SECTORS=%" PRIu64
             "\nLOGICAL_BLOCK_SIZE=%u\nPHYSICAL_BLOCK_SIZE=%u"
             "\nFEATURES_HEX=%016" PRIx64 "\nREAD_ONLY=%s\n",
-            state->header.generation, state->device.controller_driver,
-            state->device.pci_vendor, state->device.pci_device,
-            state->device.controller_bdf, state->device.name,
-            state->device.capacity_sectors, state->device.logical_block_size,
-            state->device.physical_block_size, state->header.features,
-            state->device.read_only ? "yes" : "no") < 0 ||
+            state->header.generation, state->devices[0].controller_driver,
+            state->devices[0].pci_vendor, state->devices[0].pci_device,
+            state->devices[0].controller_bdf, state->devices[0].name,
+            state->devices[0].capacity_sectors, state->devices[0].logical_block_size,
+            state->devices[0].physical_block_size, state->header.features,
+            state->devices[0].read_only ? "yes" : "no") < 0 ||
         fsync(evidence_fd) != 0)
         goto out;
     if (close(evidence_fd) != 0) {
@@ -1916,7 +2080,8 @@ static int serve(void)
 
     memset(&state, 0, sizeof(state));
     state.transport.uio_fd = -1;
-    state.device.fd = -1;
+    for (unsigned int disk = 0U; disk < DVM_BLOCK_MAX_DISKS; disk++)
+        state.devices[disk].fd = -1;
     state.watchdog_fd = -1;
     memset(&action, 0, sizeof(action));
     action.sa_handler = handle_signal;
@@ -1937,7 +2102,7 @@ static int serve(void)
                     &state.header) != 0)
         goto out;
     failed_stage = "block-device";
-    if (open_block_device(&state.device, &state.header) != 0)
+    if (open_all_block_devices(&state) != 0)
         goto out;
     failed_stage = "rustos-ready";
     if (wait_for_rustos_ready(&state) != 0)
@@ -1954,11 +2119,12 @@ static int serve(void)
         "rustos-dvm-block: ready abi=2 generation=%" PRIu64
         " controller=%s device=%s sectors=%" PRIu64
         " logical=%u physical=%u features=0x%" PRIx64
-        " event=ivshmem-msix-uio\n",
-        state.header.generation, state.device.controller_driver,
-        state.device.name, state.device.capacity_sectors,
-        state.device.logical_block_size,
-        state.device.physical_block_size, state.header.features);
+        " disks=%u event=ivshmem-msix-uio\n",
+        state.header.generation, state.devices[0].controller_driver,
+        state.devices[0].name, state.devices[0].capacity_sectors,
+        state.devices[0].logical_block_size,
+        state.devices[0].physical_block_size, state.header.features,
+        state.header.extra_disks + 1U);
 
     failed_stage = "watchdog";
     state.quarantined = mmap(NULL, sizeof(*state.quarantined), PROT_READ | PROT_WRITE,
@@ -1996,11 +2162,12 @@ static int serve(void)
                     "rustos-dvm-block: ready abi=2 generation=%" PRIu64
                     " controller=%s device=%s sectors=%" PRIu64
                     " logical=%u physical=%u features=0x%" PRIx64
-                    " event=ivshmem-msix-uio\n",
-                    state.header.generation, state.device.controller_driver,
-                    state.device.name, state.device.capacity_sectors,
-                    state.device.logical_block_size,
-                    state.device.physical_block_size, state.header.features);
+                    " disks=%u event=ivshmem-msix-uio\n",
+                    state.header.generation, state.devices[0].controller_driver,
+                    state.devices[0].name, state.devices[0].capacity_sectors,
+                    state.devices[0].logical_block_size,
+                    state.devices[0].physical_block_size, state.header.features,
+                    state.header.extra_disks + 1U);
             }
             do {
                 count = read(state.transport.uio_fd, &event_count,
@@ -2022,7 +2189,8 @@ out:
                   failed_stage, errno);
     if (lock_fd >= 0 && !watchdog_worker)
         withdraw_ready(&state);
-    close_block_device(&state.device);
+    for (unsigned int disk = 0U; disk < DVM_BLOCK_MAX_DISKS; disk++)
+        close_block_device(&state.devices[disk]);
     close_transport(&state.transport);
     if (lock_fd >= 0)
         close(lock_fd);
@@ -2053,6 +2221,7 @@ static int selftest_prefetch_plan(struct relay_state *state)
 {
     struct prefetch_range ranges[DVM_BLOCK_QUEUE_DEPTH];
     uint64_t through = 0U;
+    uint32_t disk = 0U;
     size_t count;
 
     put_request(state, 0U, 7U, DVM_BLOCK_OP_READ, 0U, 4096U);
@@ -2061,30 +2230,59 @@ static int selftest_prefetch_plan(struct relay_state *state)
     put_request(state, 3U, 7U, DVM_BLOCK_OP_READ, 40U, 4096U);
     put_request(state, 4U, 7U, DVM_BLOCK_OP_WRITE, 56U, 4096U);
     put_request(state, 5U, 7U, DVM_BLOCK_OP_READ, 64U, 4096U);
-    count = plan_prefetch(state, 0U, 6U, ranges, &through);
+    count = plan_prefetch(state, 0U, 6U, ranges, &through, &disk);
     if (count != 2U || through != 4U || ranges[0].offset != 0U ||
         ranges[0].bytes != 3U * 4096U || ranges[1].offset != 40U * 512U ||
         ranges[1].bytes != 4096U)
         return -1;
     /* A scan that starts after the merged head keeps the same tail ranges. */
-    count = plan_prefetch(state, 2U, 4U, ranges, &through);
+    count = plan_prefetch(state, 2U, 4U, ranges, &through, &disk);
     if (count != 2U || through != 4U || ranges[0].offset != 16U * 512U ||
         ranges[0].bytes != 4096U)
         return -1;
     /* A wrong-generation, oversized or out-of-capacity record ends the scan. */
     put_request(state, 1U, 9U, DVM_BLOCK_OP_READ, 8U, 4096U);
-    count = plan_prefetch(state, 0U, 3U, ranges, &through);
+    count = plan_prefetch(state, 0U, 3U, ranges, &through, &disk);
     if (count != 1U || through != 1U || ranges[0].bytes != 4096U)
         return -1;
     put_request(state, 1U, 7U, DVM_BLOCK_OP_READ, 8U,
                 DVM_BLOCK_DATA_SLOT_BYTES + 4096U);
-    if (plan_prefetch(state, 1U, 2U, ranges, &through) != 0U || through != 1U)
+    if (plan_prefetch(state, 1U, 2U, ranges, &through, &disk) != 0U || through != 1U)
         return -1;
     put_request(state, 1U, 7U, DVM_BLOCK_OP_READ, 4096U, 4096U);
-    if (plan_prefetch(state, 1U, 2U, ranges, &through) != 0U || through != 1U)
+    if (plan_prefetch(state, 1U, 2U, ranges, &through, &disk) != 0U || through != 1U)
         return -1;
+    /* Reads of another disk are never merged into the scanned disk's ranges:
+     * the scan ends at the first disk change and reports the disk it covered. */
+    state->header.extra_disks = 1U;
+    state->header.disks[1].capacity_sectors = 4096U;
+    state->header.disks[1].logical_block_size = 4096U;
+    state->header.disks[1].physical_block_size = 4096U;
+    state->header.disks[1].features = DVM_BLOCK_FEATURE_FLUSH;
+    put_request(state, 0U, 7U, DVM_BLOCK_OP_READ, 0U, 4096U);
+    put_request(state, 1U, 7U, DVM_BLOCK_OP_READ, 8U, 4096U);
+    put_request(state, 2U, 7U, DVM_BLOCK_OP_READ, 16U, 4096U);
+    write_le32((uint8_t *)state->transport.base +
+                   DVM_BLOCK_REQUEST_RING_OFFSET + 2U * DVM_BLOCK_RECORD_BYTES + 36U,
+               1U);
+    count = plan_prefetch(state, 0U, 3U, ranges, &through, &disk);
+    if (count != 1U || through != 2U || disk != 0U ||
+        ranges[0].bytes != 2U * 4096U)
+        return -1;
+    count = plan_prefetch(state, 2U, 3U, ranges, &through, &disk);
+    if (count != 1U || through != 3U || disk != 1U ||
+        ranges[0].offset != 16U * 512U)
+        return -1;
+    /* A disk past the signed table ends the scan before anything is offered. */
+    write_le32((uint8_t *)state->transport.base +
+                   DVM_BLOCK_REQUEST_RING_OFFSET + 2U * DVM_BLOCK_RECORD_BYTES + 36U,
+               2U);
+    if (plan_prefetch(state, 2U, 3U, ranges, &through, &disk) != 0U ||
+        through != 2U)
+        return -1;
+    state->header.extra_disks = 0U;
     /* An implausible cursor span is refused instead of walked. */
-    if (plan_prefetch(state, 0U, DVM_BLOCK_QUEUE_DEPTH + 1U, ranges, &through) != 0U ||
+    if (plan_prefetch(state, 0U, DVM_BLOCK_QUEUE_DEPTH + 1U, ranges, &through, &disk) != 0U ||
         through != 0U)
         return -1;
 
@@ -2277,6 +2475,76 @@ static int selftest_controller_classes(void)
 /* Request validation is parameterised by the signed logical block size: every
  * size the protocol admits works, none is special-cased, and read-only media
  * admits only reads and the media barrier. */
+/* Requests are admitted against the disk they name: its own capacity, block
+ * size, features and read-only bit, and never a disk past the signed table. */
+static int selftest_multi_disk_admission(void)
+{
+    struct relay_state state;
+    struct block_request request;
+
+    memset(&state, 0, sizeof(state));
+    state.header.queue_depth = DVM_BLOCK_QUEUE_DEPTH;
+    state.header.data_slot_bytes = DVM_BLOCK_DATA_SLOT_BYTES;
+    state.header.generation = 3U;
+    state.header.capacity_sectors = 4096U;
+    state.header.logical_block_size = 512U;
+    state.header.physical_block_size = 512U;
+    state.header.features = DVM_BLOCK_FEATURE_FLUSH;
+    state.header.extra_disks = 2U;
+    state.header.disks[1].capacity_sectors = 64U;
+    state.header.disks[1].logical_block_size = 4096U;
+    state.header.disks[1].physical_block_size = 4096U;
+    state.header.disks[1].features = DVM_BLOCK_FEATURE_FLUSH;
+    state.header.disks[1].flags = DVM_BLOCK_FLAG_READ_ONLY;
+    state.header.disks[2].capacity_sectors = 128U;
+    state.header.disks[2].logical_block_size = 512U;
+    state.header.disks[2].physical_block_size = 512U;
+    state.header.disks[2].features = DVM_BLOCK_FEATURE_FLUSH;
+    request = (struct block_request){
+        .generation = 3U,
+        .request_id = 1U,
+        .operation = DVM_BLOCK_OP_READ,
+        .disk = 1U,
+        .sector = 56U,
+        .data_len = 4096U,
+    };
+    /* Last block of the 64-sector disk 1, which disk 0's 4096 sectors would
+     * also admit, and a read one block further is past disk 1's end. */
+    if (!valid_request(&state, &request, 0U))
+        return -1;
+    request.sector = 64U;
+    if (valid_request(&state, &request, 0U))
+        return -1;
+    request.disk = 0U;
+    if (!valid_request(&state, &request, 0U))
+        return -1;
+    /* Disk 1 is read-only, disk 2 is writable, disk 3 does not exist. */
+    request.operation = DVM_BLOCK_OP_WRITE;
+    request.operation_id = 1U;
+    request.sector = 8U;
+    request.disk = 1U;
+    if (valid_request(&state, &request, 0U))
+        return -1;
+    request.disk = 2U;
+    request.data_len = 512U;
+    if (!valid_request(&state, &request, 0U))
+        return -1;
+    request.disk = 3U;
+    if (valid_request(&state, &request, 0U))
+        return -1;
+    /* Flush is per-disk too, and an unsigned disk is never reachable. */
+    request.operation = DVM_BLOCK_OP_FLUSH;
+    request.sector = 0U;
+    request.data_len = 0U;
+    request.disk = 2U;
+    if (!valid_request(&state, &request, 0U))
+        return -1;
+    request.disk = 0xffffffffU;
+    if (valid_request(&state, &request, 0U))
+        return -1;
+    return 0;
+}
+
 static int selftest_geometry_and_read_only(void)
 {
     static const uint32_t block_sizes[] = {512U, 1024U, 2048U, 4096U};
@@ -2298,7 +2566,7 @@ static int selftest_geometry_and_read_only(void)
         state.header.physical_block_size = block;
         state.header.features = DVM_BLOCK_FEATURE_FLUSH;
         state.header.flags = DVM_BLOCK_FLAG_READ_ONLY;
-        state.device.read_only = true;
+        state.devices[0].read_only = true;
         request = (struct block_request){
             .generation = 3U,
             .request_id = 1U,
@@ -2344,13 +2612,13 @@ static int selftest_geometry_and_read_only(void)
         if (valid_request(&state, &request, 0U))
             return -1;
         /* The same write is admitted once the device is writable. */
-        state.device.read_only = false;
+        state.devices[0].read_only = false;
         state.header.flags = 0U;
         request.operation = DVM_BLOCK_OP_WRITE;
         if (!valid_request(&state, &request, 0U))
             return -1;
     }
-    return 0;
+    return selftest_multi_disk_admission();
 }
 
 static int selftest_write_fast_paths(void)
@@ -2396,14 +2664,14 @@ static int selftest(void)
     memset(&state, 0, sizeof(state));
     state.transport.base = calloc(1U, DVM_BLOCK_APERTURE_BYTES);
     state.transport.bytes = DVM_BLOCK_APERTURE_BYTES;
-    state.device.fd = -1;
+    state.devices[0].fd = -1;
     if (state.transport.base == NULL)
         return 1;
     backing = tmpfile();
     if (backing == NULL ||
         ftruncate(fileno(backing), 128U * 512U) != 0)
         goto out;
-    state.device.fd = fileno(backing);
+    state.devices[0].fd = fileno(backing);
     state.header.region_bytes = DVM_BLOCK_APERTURE_BYTES;
     state.header.queue_depth = DVM_BLOCK_QUEUE_DEPTH;
     state.header.data_slot_bytes = DVM_BLOCK_DATA_SLOT_BYTES;
@@ -2438,7 +2706,7 @@ static int selftest(void)
         completion.status != DVM_BLOCK_STATUS_SUCCESS ||
         completion.completed_bytes != sizeof(expected) ||
         completion.durable_through_operation_id != 1U ||
-        pread(state.device.fd, actual, sizeof(actual), 4096) !=
+        pread(state.devices[0].fd, actual, sizeof(actual), 4096) !=
             (ssize_t)sizeof(actual) ||
         memcmp(actual, expected, sizeof(actual)) != 0)
         goto out;

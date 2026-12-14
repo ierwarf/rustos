@@ -1,0 +1,214 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Chrome GPU probe running</title>
+<style>body { background: #203559; color: white; font: 24px sans-serif; }
+canvas { width: 384px; height: 384px; image-rendering: pixelated; }</style>
+<h1>RustOS offline Chrome GPU probe</h1>
+<canvas width="64" height="64"></canvas>
+<p id="status">Testing WebGL2…</p>
+<script>
+'use strict';
+const canvas = document.querySelector('canvas');
+function check(condition, reason) {
+  if (!condition) throw Error(reason);
+}
+function shader(gl, type, source) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, source);
+  gl.compileShader(s);
+  check(gl.getShaderParameter(s, gl.COMPILE_STATUS), 'shader');
+  return s;
+}
+function pixel(gl, x, y, expected) {
+  const actual = new Uint8Array(4);
+  gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, actual);
+  check(actual.every((byte, i) => byte === expected[i]), `pixel-${x}-${y}-${actual.join('-')}`);
+}
+function verdict(state, detail) {
+  document.querySelector('#status').textContent = detail;
+  document.title = `Chrome GPU probe ${state}`;
+  console.log(`rustos-chrome-webgl: ${state} ${detail}`);
+}
+// This measures page callback cadence, not the corresponding physical flips.
+// Keep the fixed acceptance canvas intact while measuring independent motion.
+async function cadence(mode, draw) {
+  const warmupMs = 1000, sampleMs = 4000;
+  const deltas = [], work = [];
+  let lastCallback = performance.now(), callbacks = 0, reportedStall = false;
+  // A renderer that can still run timers but not animation callbacks is a
+  // different failure from one whose main loop makes no progress at all.
+  const watchdog = setInterval(() => {
+    const age = performance.now() - lastCallback;
+    if (age >= 1000 && !reportedStall) {
+      reportedStall = true;
+      console.log(`rustos-chrome-cadence: raf-stall mode=${mode} callbacks=${callbacks} age_ms=${age.toFixed(0)} visibility=${document.visibilityState}`);
+    }
+  }, 250);
+  try {
+    await new Promise((resolve, reject) => {
+      let start, first, previous;
+      function frame(now) {
+        try {
+          lastCallback = performance.now();
+          callbacks++;
+          if (reportedStall) {
+            console.log(`rustos-chrome-cadence: raf-resumed mode=${mode} callbacks=${callbacks}`);
+            reportedStall = false;
+          }
+          start ??= now;
+          if (now - start >= warmupMs) {
+            first ??= now;
+            if (previous !== undefined) deltas.push(now - previous);
+            previous = now;
+          }
+          const before = performance.now();
+          draw(now);
+          if (first !== undefined) work.push(performance.now() - before);
+          if (first !== undefined && now - first >= sampleMs) resolve();
+          else requestAnimationFrame(frame);
+        } catch (error) {
+          reject(error);
+        }
+      }
+      requestAnimationFrame(frame);
+    });
+  } finally {
+    clearInterval(watchdog);
+  }
+  const elapsed = deltas.reduce((sum, ms) => sum + ms, 0);
+  const q = (values, fraction) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.ceil(fraction * sorted.length) - 1].toFixed(2);
+  };
+  console.log(`rustos-chrome-cadence: mode=${mode} samples=${deltas.length} fps=${(1000 * deltas.length / elapsed).toFixed(2)} p50_ms=${q(deltas, .5)} p95_ms=${q(deltas, .95)} p99_ms=${q(deltas, .99)} max_ms=${q(deltas, 1)} over_25ms=${deltas.filter(ms => ms > 25).length} over_50ms=${deltas.filter(ms => ms > 50).length} js_p95_ms=${q(work, .95)}`);
+}
+
+async function measureCadence() {
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;top:16px;right:16px;width:320px;height:256px;overflow:hidden;pointer-events:none';
+  document.body.append(box);
+  try {
+    const tile = document.createElement('div');
+    tile.style.cssText = 'width:96px;height:192px;background:linear-gradient(25deg,#c60,#e9b);will-change:transform';
+    box.append(tile);
+    await cadence('dom', now => {
+      tile.style.transform = `translateX(${96 + 88 * Math.sin(now / 190)}px)`;
+    });
+    tile.remove();
+    const scene = document.createElement('canvas');
+    scene.width = 320;
+    scene.height = 256;
+    scene.style.cssText = 'width:320px;height:256px';
+    box.append(scene);
+    const gpu = scene.getContext('webgl2', { antialias: false, failIfMajorPerformanceCaveat: true });
+    check(gpu, 'cadence-no-webgl2');
+    const info = gpu.getExtension('WEBGL_debug_renderer_info');
+    check(info, 'cadence-no-renderer-info');
+    console.log(`rustos-chrome-cadence: renderer=${gpu.getParameter(info.UNMASKED_RENDERER_WEBGL)}`);
+    gpu.enable(gpu.SCISSOR_TEST);
+    await cadence('webgl', now => {
+      check(!gpu.isContextLost(), 'cadence-context-lost');
+      gpu.scissor(0, 0, 320, 256);
+      gpu.clearColor(.05, .15, .2, 1);
+      gpu.clear(gpu.COLOR_BUFFER_BIT);
+      gpu.scissor(Math.round(96 + 88 * Math.sin(now / 190)), 32, 96, 192);
+      gpu.clearColor(.85, .4, .1, 1);
+      gpu.clear(gpu.COLOR_BUFFER_BIT);
+    });
+    check(gpu.getError() === gpu.NO_ERROR, 'cadence-gl-error');
+  } finally {
+    box.remove();
+  }
+  console.log('rustos-chrome-cadence: complete');
+}
+
+async function runCadence() {
+  try {
+    await measureCadence();
+  } catch (error) {
+    console.error(`rustos-chrome-cadence: fail ${error.message}`);
+  }
+}
+
+(async () => {
+  // The same standalone page is also usable as a native Linux control.
+  if (location.search === '?cadence') {
+    await runCadence();
+    return;
+  }
+  canvas.addEventListener('webglcontextlost', () => verdict('fail', 'context-lost'));
+  const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true,
+                                          failIfMajorPerformanceCaveat: true });
+  try {
+    check(gl, 'no-webgl2');
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    check(info, 'no-renderer-info');
+    const renderer = gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+    check(/\bvirgl\b/i.test(renderer) && !/swiftshader|llvmpipe|softpipe/i.test(renderer), 'not-virgl');
+    const program = gl.createProgram();
+    gl.attachShader(program, shader(gl, gl.VERTEX_SHADER, '#version 300 es\nlayout(location=0) in vec2 pos;void main(){gl_Position=vec4(pos,0,1);}'));
+    gl.attachShader(program, shader(gl, gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float;uniform vec4 color;out vec4 pixel;void main(){pixel=color;}'));
+    gl.linkProgram(program);
+    check(gl.getProgramParameter(program, gl.LINK_STATUS), 'link');
+    gl.useProgram(program);
+    const color = gl.getUniformLocation(program, 'color');
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-.75, -.75, .75, -.75, 0., .75]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, 64, 64);
+    gl.disable(gl.DITHER);
+    const query = gl.createQuery();
+    check(query, 'no-query');
+    for (let frame = 0; frame < 8; ++frame) {
+      const covered = frame % 2 === 0;
+      const fence = (() => {
+        gl.clearColor(0, 0, 1, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform4f(color, frame % 2, 1, 0, 1);
+        if (!covered) {
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(0, 0, 1, 1); // Off the triangle: the query must return zero.
+        }
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED, query);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.endQuery(gl.ANY_SAMPLES_PASSED);
+        if (!covered) {
+          gl.disable(gl.SCISSOR_TEST);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        check(sync, 'no-fence');
+        gl.flush();
+        return sync;
+      })();
+      const deadline = performance.now() + 4000;
+      for (;;) {
+        const status = gl.clientWaitSync(fence, 0, 0);
+        if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) break;
+        check(status === gl.TIMEOUT_EXPIRED && performance.now() < deadline, 'fence-wait');
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      gl.deleteSync(fence);
+      while (!gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)) {
+        check(performance.now() < deadline, 'query-wait');
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      const result = gl.getQueryParameter(query, gl.QUERY_RESULT);
+      pixel(gl, 32, 32, [255 * (frame % 2), 255, 0, 255]);
+      pixel(gl, 1, 1, [0, 0, 255, 255]);
+      check(result === covered || result === Number(covered),
+            `query-result-frame-${frame}-${typeof result}-${result}`);
+      check(gl.getError() === gl.NO_ERROR && !gl.isContextLost(), 'gl-error');
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    gl.deleteQuery(query);
+    verdict('pass', '8 fenced virgl frames, exact center and corner pixels, 8 exact occlusion queries');
+  } catch (error) {
+    verdict('fail', error.message);
+    return;
+  }
+  await runCadence();
+})();
+</script>

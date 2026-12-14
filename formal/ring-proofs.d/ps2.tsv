@@ -13,10 +13,12 @@ rule	ps2_ownership	const _: () = assert!(core::mem::size_of::<RunOwnerWord>() ==
 rule	ps2_ownership	super::super::resident::on_owner_transition(slot, left_generation);	let _ = (slot, left_generation);
 rule	ps2_ownership	u8::try_from(nucleus_core::util::lockdep::current_cpu_index()).unwrap_or(ACTOR_IS_TARGET - 1)	0
 rule	ps2_wait_protocol	use super::super::ownership::RunOwnerWord;	use super::ps2_ownership::RunOwnerWord;
+rule	ps2_wait_protocol	use super::super::ownership::{RunOwnerState, WakeWaitCustody};	use super::ps2_ownership::{RunOwnerState, WakeWaitCustody};
 rule	ps2_wait_protocol	use crate::multitask::irq_leaf::IrqLeaf;	
 rule	ps2_wait_protocol	use nucleus_core::util::lockdep::LockClass;	
 rule	ps2_wait_protocol	IrqLeaf<State, { LockClass::TaskWaitEpoch as u8 }>;	super::Leaf<State>;
 rule	ps2_wait_protocol	    IrqLeaf::new(State::new())	    super::Leaf::new(State::new())
+rule	ps2_wait_protocol	pub(in crate::multitask::scheduler)	pub(crate)
 rule	ps2_wait_protocol	pub(in crate::multitask) const fn new_wait_epoch_leaf()	pub(crate) fn new_wait_epoch_leaf()
 rule	ps2_wait_protocol	pub(in crate::multitask)	pub(crate)
 rule	ps2_wait_protocol	pub(super)	pub(crate)
@@ -37,6 +39,9 @@ rule	ps2_irq_pool_cell	f(unsafe { &mut *self.dir[id as usize].node.get() })	self
 proof	ps2-wait-wake-vs-commit	loom+shuttle	ps2_ownership	wait_wake_never_strands_a_committed_waiter	arm, publish, commit and return against a waker that saw the waiter: the task is never left Blocked, armed or without intent
 proof	ps2-wait-wake-vs-rehome	loom+shuttle	ps2_ownership	wait_wake_never_strands_a_rehomed_waiter	the same for a return that cannot stay local: the outgoing CPU republish and the waker claim the Blocked task exactly once
 proof	ps2-wait-cancel-vs-wake	loom+shuttle	ps2_wait_protocol	wait_cancel_and_wake_exactly_one_effect	a cancel and a wake of one arm leave the task running with intent, no claim, and the wait word reusable
+proof	ps2-wait-pending-retry	loom+shuttle	ps2_wait_protocol	wait_pending_typed_wake_preserves_retry_custody	a concurrent WakePending observation captures (serial, kind, id) and rescues any transient typed-wake refusal without hitting a later arm
+proof	ps2-wait-blocked-wake-custody	loom+shuttle	ps2_wait_protocol	wait_blocked_wake_custody_never_erases_refused_reason	refused Blocked -> Local wakes against PairClaim/ReturnBlocked preserve (kind, id) and wait serial so retry after PairBreakBlocked wakes cleanly
+proof	ps2-wait-two-phase-reply-poll	loom+shuttle	ps2_wait_protocol	wait_two_phase_reply_poll_vs_concurrent_pending_retry	caller Poll 1 -> Arm -> Poll 2 -> Commit racing replier publication and fallback retry never strands a waiter after reply publication
 proof	ps2-wait-two-wakers	loom+shuttle	ps2_ownership	wait_two_wakers_claim_exactly_once	wake and timeout of one wait: exactly one claims the blocked task, the loser is a no-op
 proof	ps2-wait-wake-after-exit	loom+shuttle	ps2_ownership	wait_wake_after_exit_never_resurrects_the_task	a wake racing the terminal Withdraw ends Retiring in every order; a wake after the exit is refused without a write
 source	ps2_state_wait	lane_ps2	0	shuttle	kernel/ps/src/multitask/process_state_wait.rs	ProcessStateLock arm, publish and acquire/recheck transition

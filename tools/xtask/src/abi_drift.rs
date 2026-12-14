@@ -330,6 +330,9 @@ fn marker_fixed_pieces(marker: &str) -> Vec<String> {
 }
 
 fn collect_marker_sources(root: &Path) -> Result<String> {
+    // The simulator has a second complete Buildroot tree. Its generated and
+    // upstream sources are neither marker producers nor RustOS-owned input.
+    let simulator_output = root.join("driver-domains/linux/out-sim");
     let mut all = String::new();
     for dir in ["kernel", "services", "libs", "apps", "driver-domains", "boot"] {
         let base = root.join(dir);
@@ -338,7 +341,8 @@ fn collect_marker_sources(root: &Path) -> Result<String> {
         }
         let walker = WalkDir::new(&base).into_iter().filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            !(name == "target" || name == "node_modules" || name == ".git" || name == "out")
+            entry.path() != simulator_output
+                && !matches!(name.as_ref(), "target" | "node_modules" | ".git" | "out")
         });
         for entry in walker {
             let entry = entry.with_context(|| format!("walk {}", base.display()))?;
@@ -360,6 +364,20 @@ fn collect_marker_sources(root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markers_only_come_from_dvm_sources_not_simulator_build_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dvm = tmp.path().join("driver-domains/linux");
+        let simulator = dvm.join("out-sim/buildroot-output/build");
+        fs::create_dir_all(&simulator).unwrap();
+        fs::write(simulator.join("producer.c"), "simulator-artifact-only").unwrap();
+        fs::write(dvm.join("producer.c"), "live-dvm-marker").unwrap();
+
+        let sources = collect_marker_sources(tmp.path()).unwrap();
+        assert!(marker_present(&sources, "live-dvm-marker"));
+        assert!(!marker_present(&sources, "simulator-artifact-only"));
+    }
 
     fn registry() -> SyscallRegistry {
         let mut by_name = BTreeMap::new();

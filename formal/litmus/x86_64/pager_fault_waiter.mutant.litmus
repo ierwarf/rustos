@@ -1,0 +1,11 @@
+X86_64 PagerFaultWaiterMutant
+"The pager registration store can stay buffered across its dispatch recheck"
+{
+uint64_t state=0; uint64_t task=0;
+uint64_t 0:rax; uint64_t 1:rax;
+}
+P0                    | P1                 ;
+lock addq $1,(state)  | movq $1,(task)     ;
+mfence                |                    ;
+movq (task),%rax      | movq (state),%rax  ;
+exists (0:rax=0 /\ 1:rax=0)

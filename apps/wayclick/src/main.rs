@@ -22,6 +22,8 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+mod app_backing_probe;
+
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 520;
 const HUD_HEIGHT: u32 = 56;
@@ -57,11 +59,13 @@ fn dmabuf_requested() -> bool {
 const APP_DMABUF_PROBE_CONTRACT_PATH: &str = "/system/registry/system/appdmabuf-probe-v1.env";
 const APP_DMABUF_PROBE_CONTRACT_BODY: &str = "contract=rustos-appdmabuf-probe-v1\n";
 const APP_DMABUF_PROBE_FAIL: &str = "app-dmabuf-probe: FAIL";
+const APP_DMABUF_PROBE_PASSED: &str =
+    "wayclick: app-dmabuf probe passed proof=forged-refused,frame-presented,buffer-released";
 
 /// `kvm-smoke --app-dmabuf-probe` publishes this exact private contract file;
 /// without it (the production image) the probe is inert. The probe presents
 /// through app DMA-BUFs, proves a forged descriptor is refused by the real
-/// compositor, and exits once a buffer has been presented and released.
+/// compositor, then checks a separate backing copy before exiting.
 fn app_dmabuf_probe_armed() -> bool {
     std::fs::read_to_string(APP_DMABUF_PROBE_CONTRACT_PATH)
         .is_ok_and(|body| body == APP_DMABUF_PROBE_CONTRACT_BODY)
@@ -75,15 +79,29 @@ fn profile_enabled() -> bool {
 }
 
 fn raw_stderr_line(message: &str) {
+    diagnostic_line(message, std::thread::yield_now);
+}
+
+// Private acceptance markers can afford a real delay on debugcon backpressure;
+// 64 yields alone can expire before the boot diagnostic queue drains at all.
+fn probe_evidence_line(message: &str) {
+    diagnostic_line(message, || std::thread::sleep(Duration::from_millis(4)));
+}
+
+fn diagnostic_line(message: &str, retry: impl FnMut()) {
     use std::io::Write;
     let line = format!("{message}\n");
-    let written = debug_prefix_with(line.as_bytes(), raw_debug_write);
+    let written = debug_prefix_with(line.as_bytes(), raw_debug_write, retry);
     if written < line.len() {
         let _ = std::io::stderr().write_all(&line.as_bytes()[written..]);
     }
 }
 
-fn debug_prefix_with(bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<usize, i32>) -> usize {
+fn debug_prefix_with(
+    bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> Result<usize, i32>,
+    mut retry: impl FnMut(),
+) -> usize {
     let mut written = 0;
     for _ in 0..64 {
         if written == bytes.len() { break; }
@@ -92,8 +110,8 @@ fn debug_prefix_with(bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<usize,
             Err(libc::EAGAIN) => {},
             _ => break,
         }
-        // timing(pace): at most 64 bounded yields for a best-effort debug write.
-        if written < bytes.len() { std::thread::yield_now(); }
+        // timing(pace): at most 64 retry delays for a best-effort debug write.
+        if written < bytes.len() { retry(); }
     }
     written
 }
@@ -106,7 +124,7 @@ fn diagnostic_short_writes_retry_only_the_remaining_suffix() {
     assert_eq!(debug_prefix_with(b"hello\n", |bytes| {
         lengths.push(bytes.len());
         replies.next().unwrap()
-    }), 6);
+    }, || {}), 6);
     assert_eq!(lengths, [6, 4, 4]);
 }
 
@@ -290,8 +308,19 @@ fn main() {
             .profile
             .maybe_emit(state.frame_callback.is_some(), state.redraw_pending);
     }
+    let run_backing_probe = state.probe.armed && state.probe.finished;
     if state.probe.armed && !state.probe.finished {
         state.probe.fail("wayclick stopped before every proof step was observed");
+    }
+    // Return the Wayland buffers before opening the separate backing exercise.
+    drop(state);
+    drop(event_queue);
+    drop(conn);
+    if run_backing_probe {
+        if let Err(error) = app_backing_probe::run() {
+            probe_evidence_line(&format!("{APP_DMABUF_PROBE_FAIL} backing round trip: {error}"));
+            std::process::exit(1);
+        }
     }
     raw_stderr_line("wayclick: main exit");
 }
@@ -361,7 +390,7 @@ impl AppDmabufProbe {
 
     fn fail(&mut self, why: &str) {
         if self.armed {
-            raw_stderr_line(&format!("{APP_DMABUF_PROBE_FAIL} {why}"));
+            probe_evidence_line(&format!("{APP_DMABUF_PROBE_FAIL} {why}"));
         }
     }
 
@@ -374,7 +403,7 @@ impl AppDmabufProbe {
             && self.buffer_released
         {
             self.finished = true;
-            raw_stderr_line("wayclick: app-dmabuf probe passed");
+            probe_evidence_line(APP_DMABUF_PROBE_PASSED);
             return true;
         }
         false
@@ -966,8 +995,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GameState {
                     );
                     state.buffers.clear();
                     state.buffer_available.clear();
+                    let probe_startup_deadline = state.probe.armed.then(|| Instant::now() + Duration::from_secs(5));
                     for index in 0..SHM_BUFFER_COUNT {
-                        match ShmBuffer::new_dmabuf(&dmabuf, WIDTH, HEIGHT, qh, index) {
+                        match ShmBuffer::new_dmabuf(&dmabuf, WIDTH, HEIGHT, qh, index, probe_startup_deadline) {
                             Ok(buffer) => {
                                 state.buffers.push(buffer);
                                 state.buffer_available.push(true);
@@ -1331,13 +1361,32 @@ impl ShmBuffer {
         height: u32,
         qh: &QueueHandle<GameState>,
         buffer_index: usize,
+        probe_startup_deadline: Option<Instant>,
     ) -> io::Result<Self> {
-        let buf = rustos_app_dmabuf::AppDmabuf::allocate(
-            &rustos_app_dmabuf::KernelSource,
-            width,
-            height,
-            rustos_app_dmabuf::Format::Argb8888,
-        )?;
+        let mut waiting = false;
+        let buf = loop {
+            match rustos_app_dmabuf::AppDmabuf::allocate(
+                &rustos_app_dmabuf::KernelSource,
+                width,
+                height,
+                rustos_app_dmabuf::Format::Argb8888,
+            ) {
+                // The Wayland global may be advertised before the display
+                // provider has completed its invitation. The private boot
+                // probe can wait for that provider, but never masks a hard
+                // error, retries indefinitely, or falls back to wl_shm.
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV)
+                    && probe_startup_deadline.is_some_and(|deadline| Instant::now() < deadline) =>
+                {
+                    if !waiting {
+                        raw_stderr_line("wayclick: app-dmabuf probe waiting for display provider");
+                        waiting = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                result => break result?,
+            }
+        };
         raw_stderr_line(&format!(
             "wayclick: app-dmabuf allocated index={buffer_index} width={width} height={height} stride={} bytes={}",
             buf.stride(),

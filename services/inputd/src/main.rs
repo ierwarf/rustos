@@ -21,12 +21,13 @@ use std::io::Write;
 use std::mem::size_of;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 mod dvm_protocol;
 mod dvm_session_sync;
+mod queue_handoff;
 mod service_loop;
 
 use keyboard_core::{KeyAction, KeyboardDriver, KeyboardEvent};
@@ -115,26 +116,7 @@ impl Default for InputQueue {
     }
 }
 
-struct SharedInputQueueState {
-    queue: Mutex<InputQueue>,
-    handoff: Mutex<InputQueueHandoff>,
-    handoff_changed: Condvar,
-}
-
-#[derive(Default)]
-struct InputQueueHandoff {
-    ingestion_waiting: bool,
-}
-
-impl SharedInputQueueState {
-    fn new() -> Self {
-        Self {
-            queue: Mutex::new(InputQueue::default()),
-            handoff: Mutex::new(InputQueueHandoff::default()),
-            handoff_changed: Condvar::new(),
-        }
-    }
-}
+type SharedInputQueueState = queue_handoff::QueueHandoff<InputQueue>;
 
 type SharedInputQueue = Arc<SharedInputQueueState>;
 
@@ -193,59 +175,17 @@ impl Drop for InputQueueGuard<'_> {
 }
 
 fn lock_input_queue(queue: &SharedInputQueue) -> InputQueueGuard<'_> {
-    loop {
-        let mut handoff = queue.handoff.lock().unwrap_or_else(|_| {
-            debug_line("inputd: input queue handoff synchronization failed");
-            std::process::exit(134);
-        });
-        while handoff.ingestion_waiting {
-            handoff = queue.handoff_changed.wait(handoff).unwrap_or_else(|_| {
-                debug_line("inputd: input queue handoff wait failed");
-                std::process::exit(134);
-            });
-        }
-        drop(handoff);
-        let guard = queue.queue.lock().unwrap_or_else(|_| {
-            debug_line("inputd: input queue synchronization failed");
-            std::process::exit(134);
-        });
-        let handoff = queue.handoff.lock().unwrap_or_else(|_| {
-            debug_line("inputd: input queue handoff synchronization failed");
-            std::process::exit(134);
-        });
-        if !handoff.ingestion_waiting {
-            return InputQueueGuard::new(guard);
-        }
-        drop(handoff);
-        drop(guard);
-    }
+    InputQueueGuard::new(queue.reader().unwrap_or_else(|| {
+        debug_line("inputd: input queue reader synchronization failed");
+        std::process::exit(134);
+    }))
 }
 
 fn lock_input_queue_for_ingestion(queue: &SharedInputQueue) -> InputQueueGuard<'_> {
-    {
-        let mut handoff = queue.handoff.lock().unwrap_or_else(|_| {
-            debug_line("inputd: input queue handoff synchronization failed");
-            std::process::exit(134);
-        });
-        handoff.ingestion_waiting = true;
-    }
-    // Block behind the exact current owner. Readers that observe this handoff
-    // sleep on a condition variable rather than remaining runnable at the
-    // service scheduling class, so the designated ingestion worker always gets
-    // the turn needed to acquire the queue and return ring credit.
-    let guard = queue.queue.lock().unwrap_or_else(|_| {
-        debug_line("inputd: input queue synchronization failed");
+    InputQueueGuard::new(queue.ingress().unwrap_or_else(|| {
+        debug_line("inputd: input queue ingress synchronization failed");
         std::process::exit(134);
-    });
-    {
-        let mut handoff = queue.handoff.lock().unwrap_or_else(|_| {
-            debug_line("inputd: input queue handoff synchronization failed");
-            std::process::exit(134);
-        });
-        handoff.ingestion_waiting = false;
-        queue.handoff_changed.notify_all();
-    }
-    InputQueueGuard::new(guard)
+    }))
 }
 
 impl InputQueue {
@@ -663,7 +603,7 @@ mod tests {
 
     use super::{
         apply_dvm_ingress_wire, ingest_batch_needs_immediate_retry, lock_input_queue,
-        lock_input_queue_for_ingestion, validate_commercial_request, DvmIngressLogState,
+        validate_commercial_request, DvmIngressLogState,
         InputQueue, SharedInputQueueState, INPUTD_INGEST_MAX_EVENTS,
     };
     use crate::dvm_session_sync;
@@ -674,7 +614,7 @@ mod tests {
         INPUTD_INGRESS_FLAG_RESET_STATE, INPUTD_INGRESS_KIND_DVM_LINUX_KEY,
     };
     use std::sync::{mpsc, Arc};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
     fn netd_dvm_session_request_uses_one_nonzero_transaction_end() {
@@ -748,23 +688,18 @@ mod tests {
     #[test]
     fn ingestion_handoff_prevents_hot_reader_mutex_barging() {
         let queue = Arc::new(SharedInputQueueState::new());
-        let held = queue.queue.lock().unwrap();
+        let held = queue.reader().unwrap();
         let (tx, rx) = mpsc::channel();
+        let (announced, announcement) = mpsc::channel();
 
         let ingestion_queue = Arc::clone(&queue);
         let ingestion_tx = tx.clone();
         let ingestion = std::thread::spawn(move || {
-            let _guard = lock_input_queue_for_ingestion(&ingestion_queue);
+            let _guard = ingestion_queue.ingress_with(|| announced.send(()).unwrap()).unwrap();
             ingestion_tx.send("ingestion").unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !queue.handoff.lock().unwrap().ingestion_waiting {
-            assert!(
-                Instant::now() < deadline,
-                "ingestion did not declare handoff"
-            );
-            std::thread::yield_now();
-        }
+        announcement.recv_timeout(Duration::from_secs(1))
+            .expect("ingestion did not declare handoff");
 
         let reader_queue = Arc::clone(&queue);
         let reader = std::thread::spawn(move || {

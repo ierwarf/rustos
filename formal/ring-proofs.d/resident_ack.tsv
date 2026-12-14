@@ -1,0 +1,6 @@
+source	resident_ack	root	0	loom,shuttle	kernel/ps/src/multitask/cpu_local/resident_ack.rs	ordinary outgoing ACK uses the ticket captured before transition clear
+rule	resident_ack	pub(super) fn capture_clear_commit	pub(crate) fn capture_clear_commit
+mirror	resident_ack	kernel/ps/src/multitask/cpu_local.rs	resident_ack::capture_clear_commit(\n        || super::scheduler::resident::parking_generation(outgoing),\n        || {
+mirror	resident_ack	kernel/ps/src/multitask/cpu_local.rs	TRANSITION_ACTIVE[logical_index].store(false, Ordering::Release);\n        },\n        |ticket| {\n            super::scheduler::resident::commit_outgoing(logical_index, outgoing, commit.physical_banks(), ticket);
+proof	resident-ack-ticket	loom+shuttle	resident_ack	outgoing_ticket_precedes_transition_clear_and_later_block	an ordinary ACK cannot adopt a block made after a remote CPU observes its transition clear
+proof	resident-ack-forced-later-block	loom+shuttle	resident_ack	outgoing_ticket_survives_forced_later_block_before_commit	the ACK passes the original ticket even when a later block intervenes before settlement

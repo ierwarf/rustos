@@ -198,6 +198,27 @@ pub struct DisplayGpuSubmitRequest {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DisplayGpuExternalSource {
+    pub fd: i32,
+    pub source_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub pixel_format: u32,
+    pub reserved: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DisplayGpuSubmitExtRequest {
+    pub base: DisplayGpuSubmitRequest,
+    pub external_sources_ptr: u64,
+    pub external_source_count: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DisplayGpuCompletionQuery {
     pub surface_handle: u32,
@@ -239,3 +260,26 @@ pub const DISPLAY_IOCTL_GPU_SUBMIT: u64 =
     ioctl::iow::<DisplayGpuSubmitRequest>(DISPLAY_IOCTL_TYPE, 6);
 pub const DISPLAY_IOCTL_GPU_QUERY_COMPLETION: u64 =
     ioctl::iowr::<DisplayGpuCompletionQuery>(DISPLAY_IOCTL_TYPE, 7);
+pub const DISPLAY_IOCTL_GPU_SUBMIT_EXT: u64 =
+    ioctl::iow::<DisplayGpuSubmitExtRequest>(DISPLAY_IOCTL_TYPE, 8);
+
+/// Display operations on the descriptor-authorized presentation hot path.
+pub const fn display_ioctl_is_present_path(request: u64) -> bool {
+    matches!(
+        request,
+        DISPLAY_IOCTL_PRESENT
+            | DISPLAY_IOCTL_PRESENT_RECT
+            | DISPLAY_IOCTL_GPU_SUBMIT
+            | DISPLAY_IOCTL_GPU_SUBMIT_EXT
+            | DISPLAY_IOCTL_GPU_QUERY_COMPLETION
+    )
+}
+
+/// All display-device operations, including uiserver policy operations.
+pub const fn display_ioctl_is_known(request: u64) -> bool {
+    display_ioctl_is_present_path(request)
+        || matches!(
+            request,
+            DISPLAY_IOCTL_GET_INFO | DISPLAY_IOCTL_GPU_GET_INFO | DISPLAY_IOCTL_CREATE_SURFACE
+        )
+}

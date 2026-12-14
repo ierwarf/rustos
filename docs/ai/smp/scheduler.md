@@ -136,10 +136,14 @@ its published runnable count exceeds a permitted target by more than one. The
 same source-owner CAS and target mailbox perform the transfer without dual-rq
 locking; a directed IPI is sent only for a newly pending remote mailbox. This
 closes the permanently-runnable imbalance that wake placement and idle stealing
-cannot repair. Repeated affinity rehome replaces an older
-mailbox record for the same slot, so stale generations cannot amplify one task
-into finite-capacity exhaustion. Waiting for an IPI while holding either queue
-or mailbox lock is forbidden. Internal duplicate ownership, lost generation,
+cannot repair. Each target mailbox keeps at most one record per slot. It
+replaces that record only with a higher owner generation: a duty delayed past
+retirement and slot reuse cannot overwrite the live record. Adoption still
+requires an exact owner generation. Publishing a record and raising the
+pending edge, and draining the last record and clearing that edge, each run
+under the same mailbox leaf. Only the producer that raises the edge owes an
+IPI, sent after unlocking. Waiting for an IPI while holding either queue or
+mailbox lock is forbidden. Internal duplicate ownership, lost generation,
 invalid queue order, or dispatch on an unready CPU panics.
 
 An empty periodic edge is not itself dispatch authority. After CPU0 has

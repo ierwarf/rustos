@@ -424,6 +424,7 @@ impl Dispatch<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1, (
                         stride: 4,
                         has_alpha: (pixel >> 24) != 0xff,
                         app_dmabuf: false,
+                        virgl_dmabuf: None,
                         _ticket: ticket,
                     }),
                 },
@@ -484,7 +485,7 @@ impl Dispatch<xdg_activation_v1::XdgActivationV1, ()> for WaylandState {
                             let is_mapped = target.alive
                                 && target.toplevel.is_some()
                                 && !target.needs_initial_configure
-                                && !target.pixels.is_empty();
+                                && target.has_committed_content();
                             drop(target);
                             if is_mapped {
                                 let _ = state.focus_surface(target_id);
@@ -744,7 +745,7 @@ impl WaylandState {
                 && entry
                     .surface
                     .lock()
-                    .is_ok_and(|s| s.alive && !s.pixels.is_empty())
+                    .is_ok_and(|s| s.alive && s.has_committed_content())
         });
         !self.idle_inhibitors.is_empty()
     }

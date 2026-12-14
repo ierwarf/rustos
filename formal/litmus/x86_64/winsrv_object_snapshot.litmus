@@ -1,0 +1,14 @@
+X86_64 WinsrvObjectSnapshot
+"Wine cannot accept a recycled object's id or payload under the old even sequence"
+{
+uint64_t seq=2; uint64_t id=1; uint64_t payload=1;
+uint64_t 1:rax; uint64_t 1:rbx; uint64_t 1:rcx; uint64_t 1:rdx;
+}
+P0                     | P1                   ;
+lock addq $1,(seq)     | movq (seq),%rax      ;
+mfence                 | movq (id),%rbx       ;
+movq $2,(id)           | movq (payload),%rcx  ;
+movq $2,(payload)      | movq (seq),%rdx      ;
+mfence                 |                      ;
+lock addq $1,(seq)     |                      ;
+exists ((1:rax=2 /\ 1:rdx=2 /\ (1:rbx=2 \/ 1:rcx=2)) \/ (1:rax=4 /\ 1:rdx=4 /\ (1:rbx=1 \/ 1:rcx=1)))

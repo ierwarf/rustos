@@ -114,6 +114,8 @@ pub enum UnixAddress {
 pub enum UnixNamespaceKey {
     Abstract(Vec<u8>),
     Inode { mount_id: u64, node_id: u64 },
+    /// VFS-owned ephemeral node ids are scoped to the exact server instance.
+    RemoteInode { provider_epoch: u64, mount_id: u64, node_id: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -130,6 +130,8 @@ fn every_protocol_exposes_its_version_constant() {
         ("input-ring", DVM_INPUT_RING_VERSION as u64),
         ("input-frame", RUSTOS_INPUT_VERSION as u64),
         ("gpu-render", DVM_GPU_RENDER_VERSION as u64),
+        ("gpu-context", DVM_GPU_CTX_VERSION as u64),
+        ("gpu-rpc-transport", DVM_GPU_RPC_TRANSPORT_VERSION as u64),
         ("gpu-prime-completion", DVM_GPU_PRIME_COMPLETION_VERSION as u64),
         ("gpu-atlas-transport", DVM_GPU_ATLAS_TRANSPORT_VERSION as u64),
     ];

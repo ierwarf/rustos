@@ -1,0 +1,11 @@
+X86_64 TlbActivationGeneration
+"An eligible activation and the generation-bumping sender cannot both sample old state"
+{
+uint64_t root=0; uint64_t generation=0;
+uint64_t 0:rbx=1; uint64_t 0:rax; uint64_t 1:rax;
+}
+P0                       | P1                        ;
+xchgq %rbx,(root)        | lock addq $1,(generation) ;
+mfence                   | mfence                    ;
+movq (generation),%rax   | movq (root),%rax          ;
+exists (0:rax=0 /\ 1:rax=0)

@@ -1,6 +1,7 @@
 use crate::io::device::DeviceHandle;
 use crate::user::epoll::EpollHandle;
 use crate::user::eventfd::EventFdHandle;
+use crate::user::sync_file::SyncFileHandle;
 use crate::user::linux as linux_abi;
 use crate::user::memfd::MemfdHandle;
 use crate::user::pipe::PipeHandle;
@@ -34,10 +35,13 @@ mod table;
 mod transfer_registry;
 #[path = "handles/vfs.rs"]
 mod vfs;
+#[path = "handles/virtgpu_prime.rs"]
+mod virtgpu_prime;
 
 pub use transfer_registry::*;
 
 pub use display_surface::DisplaySurfaceHandle;
+pub use virtgpu_prime::VirtgpuPrimeCapability;
 pub use device_buffer::{app_buffer_pool, TEARDOWN_EPOCH_MASK, arm_teardown_waiter, disarm_teardown_waiter, notify_teardown_owner_revoked, teardown_epoch, BufferCapability, BufferError, BufferIdentity, BufferMappingHold, BufferOwner, BufferPool, BufferRights};
 pub use table::{HandleEntry, HandleTable, TransferredHandleEntry};
 pub use vfs::{
@@ -246,6 +250,7 @@ pub enum KernelHandle {
     Device(DeviceHandle),
     Epoll(EpollHandle),
     EventFd(EventFdHandle),
+    SyncFile(SyncFileHandle),
     TimerFd(TimerFdHandle),
     InetSocket(InetSocketHandle),
     Memfd(MemfdHandle),
@@ -256,6 +261,7 @@ pub enum KernelHandle {
     VfsDirectory(VfsDirectoryHandle),
     DisplaySurface(DisplaySurfaceHandle),
     DeviceBuffer(BufferCapability),
+    VirtgpuPrime(VirtgpuPrimeCapability),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -277,6 +283,12 @@ struct RemoteVfsCursorState {
 /// Shared across `dup`/`fork`/`SCM_RIGHTS` clones of one [`RemoteVfsHandle`].
 pub struct RemoteVfsOpenDescription {
     cursor_state: TrackedSpinLock<RemoteVfsCursorState, { LockClass::LocalFdObject as u8 }>,
+    /// Per-open-description state owned by the compat device that the vfsd
+    /// route selected (for example a render node's context and objects). It
+    /// is shared by every dup/fork/transfer clone and dropped with the last
+    /// close, exec-cloexec or process exit, so the device needs no fd-keyed
+    /// registry that could go stale.
+    device_state: spin::Mutex<Option<Arc<dyn core::any::Any + Send + Sync>>>,
 }
 
 impl core::fmt::Debug for RemoteVfsOpenDescription {
@@ -294,7 +306,25 @@ impl RemoteVfsOpenDescription {
                 durable_cursor: 0,
                 durable_epoch,
             }),
+            device_state: spin::Mutex::new(None),
         }
+    }
+
+    /// Install exactly once before publishing a device fd. An existing state
+    /// must never be confused with a newly admitted lease of the same type.
+    pub fn install_device_state<T: Send + Sync + 'static>(&self, state: T) -> bool {
+        let mut slot = self.device_state.lock();
+        if slot.is_some() {
+            drop(slot);
+            return false;
+        }
+        *slot = Some(Arc::new(state));
+        true
+    }
+
+    /// The existing device state of type `T`, if any.
+    pub fn device_state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.device_state.lock().as_ref().cloned().and_then(|state| state.downcast::<T>().ok())
     }
 
     pub fn cursor(&self) -> u64 {
@@ -598,6 +628,11 @@ impl KernelHandle {
                 eventfd.token_id(),
             )
             .expect("eventfd open-description token is nonzero and nonreusable"),
+            Self::SyncFile(fence) => HandleToken::from_nonreusable_open_description(
+                HandleOwner::Ps,
+                fence.token_id(),
+            )
+            .expect("sync_file open-description token is nonzero and nonreusable"),
             Self::TimerFd(timerfd) => HandleToken::from_nonreusable_open_description(
                 HandleOwner::Ps,
                 timerfd.token_id(),
@@ -634,6 +669,7 @@ impl KernelHandle {
                 HandleToken::new(HandleOwner::Io, surface.generation())
             }
             Self::DeviceBuffer(buffer) => HandleToken::new(HandleOwner::DeviceBuffer, buffer.identity().allocation),
+            Self::VirtgpuPrime(prime) => HandleToken::new(HandleOwner::Io, prime.token_id()),
         }
     }
 
@@ -677,6 +713,7 @@ impl KernelHandle {
                 FileHandleRights::READ.union(FileHandleRights::WRITE),
             ),
             Self::TimerFd(_) => HandleRights::File(FileHandleRights::READ),
+            Self::SyncFile(_) => HandleRights::File(FileHandleRights::READ.union(FileHandleRights::TRANSFER)),
             Self::Pipe(pipe) => {
                 let access = match pipe.role() {
                     crate::user::pipe::PipeRole::Read => FileHandleRights::READ,
@@ -761,6 +798,9 @@ impl KernelHandle {
                     .union(SharedRegionRights::WRITE)
                     .union(SharedRegionRights::MAP),
             ),
+            Self::VirtgpuPrime(_) => HandleRights::VirtgpuPrime(
+                SharedRegionRights::READ.union(SharedRegionRights::TRANSFER),
+            ),
         }
     }
 
@@ -776,6 +816,8 @@ impl KernelHandle {
                 | Self::RemoteVfs(_)
                 | Self::KernelVfs(_)
                 | Self::DeviceBuffer(_)
+                | Self::VirtgpuPrime(_)
+                | Self::SyncFile(_)
         ) && rights.allows_transfer()
     }
 }

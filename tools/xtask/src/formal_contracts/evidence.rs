@@ -325,7 +325,7 @@ fn validate_runtime_trace(
         bail!("KVM runtime trace was not recorded from the current source tree");
     }
     for (field, relative) in [
-        ("rustos_boot_image_sha256", "build/rustos-boot.img"),
+        ("rustos_boot_image_sha256", "build/rustos-system.img"),
         (
             "dvm_manifest_sha256",
             "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.manifest",

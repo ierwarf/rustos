@@ -216,6 +216,7 @@ fn retain_periodic_continuation(
     // (Deferred wakes need no term: every deferral publishes the request bit.)
     let deferred_reschedule_pending = super::reschedule_observation::request_pending(logical_index)
         || super::scheduler::pending_reply::present()
+        || super::scheduler::wake_retry::pending(logical_index)
         || super::scheduler::pair::break_requested(logical_index);
     // ORDERING: Acquire pairs with the Release store that raised the flag, so a
     // tick that sees the request also sees the work published before it.
