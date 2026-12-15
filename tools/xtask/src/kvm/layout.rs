@@ -18,7 +18,7 @@ mod input_completion_bench_tests {
         }
         let options = parse_smoke_options(std::iter::empty()).unwrap();
         assert!(!private_ui_profile_requested(&options));
-        let options = parse_smoke_options(["--chrome-4k-probe", "local.webm"].map(str::to_owned).into_iter()).unwrap();
+        let options = parse_smoke_options(["--chrome-4k-probe", "local.webm", "--os-disk", "os.img"].map(str::to_owned).into_iter()).unwrap();
         assert!(private_ui_profile_requested(&options));
     }
 }
@@ -87,7 +87,11 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
         || options.launch_desktop.is_some();
     if let Some(id) = options.launch_desktop.as_deref() {
         // Refuse an unknown id before spending a boot on it.
-        validate_launch_desktop_registered(&config.image_dir.join("usr/share/applications"), id)?;
+        validate_launch_desktop_registered(
+            &config.image_dir.join("usr/share/applications"),
+            id,
+            options.os_disk.is_some(),
+        )?;
     }
     if needs_private_contracts && !options.dvm_block_shmem {
         bail!("private KVM contracts live on the OS disk and need --dvm-block-shmem");
@@ -2176,23 +2180,32 @@ fn ensure_data_disk(path: &Path) -> Result<()> {
 /// a private image in the run directory, so every boot has the same shape. A
 /// read-only run has no `C:` partition (the guest then uses a RAM drive).
 fn prepare_os_disk(config: &Config, options: &SmokeOptions, run_dir: &Path) -> Result<PathBuf> {
-    use crate::disk_image::{CDrive, DiskSizes, create_os_disk, refresh_os_disk};
+    use crate::disk_image::{
+        CDrive, DiskSizes, create_os_disk, refresh_os_disk, sync_c_drive_dir,
+    };
     let sizes = DiskSizes::PRODUCT;
-    let disk = match options.os_disk.as_deref() {
+    let (disk, has_c_drive) = match options.os_disk.as_deref() {
         Some(path) => {
             if path.exists() {
                 refresh_os_disk(path, &config.system_disk_image, &sizes)?;
             } else {
                 create_os_disk(path, &config.system_disk_image, CDrive::Writable, &sizes)?;
             }
-            path.to_path_buf()
+            (path.to_path_buf(), true)
         }
         None => {
             let path = run_dir.join("rustos-os.img");
-            let c_drive = if options.writable_storage { CDrive::Writable } else { CDrive::Absent };
+            let c_drive = if options.smp_ring3_qualification {
+                CDrive::Absent
+            } else {
+                CDrive::Writable
+            };
             create_os_disk(&path, &config.system_disk_image, c_drive, &sizes)?;
-            path
+            (path, c_drive == CDrive::Writable)
         }
     };
+    if has_c_drive {
+        sync_c_drive_dir(&disk, &config.data_image_dir)?;
+    }
     Ok(disk)
 }

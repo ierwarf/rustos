@@ -1291,7 +1291,7 @@ mod tests {
         let remote = multitask::RemoteVfsHandle::new_with_epoch(
             42,
             multitask::RemoteVfsHandleKind::File,
-            alloc::string::String::from("/data/copy.bin"),
+            alloc::string::String::from("/partitions/C/copy.bin"),
             8192,
             0,
             7,

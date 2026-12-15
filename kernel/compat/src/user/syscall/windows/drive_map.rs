@@ -1,6 +1,6 @@
 //! Which DOS drive letters exist, as a Windows process sees them.
 //!
-//! vfsd owns the volumes (`/drives/<x>`); the kernel keeps no copy of the
+//! vfsd owns the volumes (`/partitions/<X>`); the kernel keeps no copy of the
 //! table. A letter exists when its mount root answers, so a volume vfsd drops
 //! or never mounted disappears from `GetLogicalDrives`, `\??` and `\Device`
 //! together. `C:` is always reported: it is the profile's drive root even
@@ -41,7 +41,12 @@ pub(super) fn drive_map_with(mut probe: impl FnMut(char) -> bool) -> DriveMap {
 
 pub(super) fn mounted_drive_map() -> DriveMap {
     drive_map_with(|letter| {
-        vfs_meta::kernel_vfs_statx_path(&format!("{}/{letter}", layout::DRIVES_ROOT)).is_ok()
+        vfs_meta::kernel_vfs_statx_path(&format!(
+            "{}/{}",
+            layout::DRIVES_ROOT,
+            letter.to_ascii_uppercase()
+        ))
+        .is_ok()
     })
 }
 

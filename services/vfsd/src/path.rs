@@ -52,12 +52,12 @@ mod tests {
     fn path_inode_for_policy_separates_case_for_exact_mounts() {
         use storage_core::fs::CasePolicy;
         assert_eq!(
-            path_inode_for_policy(b"/data/Foo", CasePolicy::AsciiInsensitive),
-            path_inode_for_policy(b"/data/foo", CasePolicy::AsciiInsensitive),
+            path_inode_for_policy(b"/partitions/C/Foo", CasePolicy::AsciiInsensitive),
+            path_inode_for_policy(b"/partitions/C/foo", CasePolicy::AsciiInsensitive),
         );
         assert_ne!(
-            path_inode_for_policy(b"/data/Foo", CasePolicy::Exact),
-            path_inode_for_policy(b"/data/foo", CasePolicy::Exact),
+            path_inode_for_policy(b"/partitions/C/Foo", CasePolicy::Exact),
+            path_inode_for_policy(b"/partitions/C/foo", CasePolicy::Exact),
         );
     }
 }

@@ -603,7 +603,7 @@ pub fn proc_virtual_bytes(node: VirtualProcNode) -> Vec<u8> {
               tmpfs /run tmpfs rw 0 0\n\
               proc /proc proc rw 0 0\n\
               sysfs /sys sysfs rw 0 0\n\
-              vfat /data vfat rw 0 0\n"
+              vfat /partitions/C vfat rw 0 0\n"
                 .to_vec()
         }
         VirtualProcNode::MountInfoFile(_) => b"1 1 0:1 / / ro - rootfs rootfs ro\n\
@@ -612,7 +612,7 @@ pub fn proc_virtual_bytes(node: VirtualProcNode) -> Vec<u8> {
               4 1 0:4 / /run rw - tmpfs tmpfs rw\n\
               5 1 0:5 / /proc rw - proc proc rw\n\
               6 1 0:6 / /sys rw - sysfs sysfs rw\n\
-              7 1 0:7 / /data rw - vfat /dev/vda rw\n"
+              7 1 0:7 / /partitions/C rw - vfat /dev/vda rw\n"
             .to_vec(),
         VirtualProcNode::CgroupFile(_) => b"0::/\n".to_vec(),
         VirtualProcNode::UptimeFile => {
@@ -664,7 +664,7 @@ pub fn with_root_dir_entries<R>(f: impl FnOnce(&[VfsDirEntry]) -> R) -> R {
                 }
             }
         }
-        for name in ["data", "dev", "proc", "run", "sys", "tmp"] {
+        for name in ["dev", "partitions", "proc", "run", "sys", "tmp"] {
             if seen.insert(String::from(name)) {
                 entries.push(VfsDirEntry {
                     name: String::from(name),

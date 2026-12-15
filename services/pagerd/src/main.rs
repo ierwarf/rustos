@@ -980,7 +980,7 @@ mod warm_worker {
         if hit != 0 { return Ok(hit); }
         let path = core::str::from_utf8(plan.path.get(..plan.path_len as usize).ok_or(-22_i64)?).map_err(|_| -22_i64)?;
         let want = (plan.file.len.checked_sub(r.object_offset).ok_or(-22_i64)?).min(u64::from(run) * 4096) as usize;
-        if want == 0 || !plan.file.is_immutable() { return Err(-22); }
+        if want == 0 || !plan.file.allows_demand_map() { return Err(-22); }
         // SAFETY: `worker_slot` exclusively owns `FAULT_IO[worker_slot]`.
         let io = unsafe { &mut (*core::ptr::addr_of_mut!(FAULT_IO))[worker_slot] };
         if io.endpoint == 0 {

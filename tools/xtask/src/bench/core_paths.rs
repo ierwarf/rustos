@@ -328,7 +328,7 @@ impl Capture {
                         .build_dir
                         .join("artifacts/services/uiserver/uiserver.elf"),
                 )?;
-        let staged = self.app == file_hash(&config.image_dir.join("apps/ipcbench/ipcbench.elf"))?
+        let staged = self.app == file_hash(&config.data_image_dir.join("apps/ipcbench/ipcbench.elf"))?
             && self.kernel == file_hash(&config.image_dir.join("nucleus.elf"))?
             && self.ui == file_hash(&config.image_dir.join("services/uiserver/uiserver.elf"))?;
         let staged = staged && match &self.seek_fixture {

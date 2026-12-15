@@ -39,7 +39,7 @@ impl LaunchMemory {
             // The deferred UI service is supervised via the realm for budget
             // and lifetime, but must be strict before it can publish IPC.
             Self::StrictWx
-        } else if limit_probe && exec_path == b"/apps/oomhog/oomhog.elf" {
+        } else if limit_probe && exec_path == b"/partitions/C/apps/oomhog/oomhog.elf" {
             Self::ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES)
         } else {
             Self::Inherit
@@ -507,11 +507,11 @@ mod tests {
 
     #[test]
     fn limit_proof_only_tightens_the_explicit_hog_and_is_off_by_default() {
-        let hog = b"/apps/oomhog/oomhog.elf";
+        let hog = b"/partitions/C/apps/oomhog/oomhog.elf";
         use LaunchMemory::ProbePages;
         assert_eq!(LaunchMemory::for_executable(false, hog), Inherit);
         assert_eq!(LaunchMemory::for_executable(true, hog), ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES));
-        for path in [b"/apps/oomhog/oomhog.elf.extra".as_slice(), b""] {
+        for path in [b"/partitions/C/apps/oomhog/oomhog.elf.extra".as_slice(), b""] {
             assert_eq!(LaunchMemory::for_executable(true, path), Inherit);
         }
         // The proof lowers the page limit only; it never raises it, and the

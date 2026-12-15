@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include "../common/rustos_debug.h"
 
-#define PROBE_PATH "/apps/localfdprobe/localfdprobe.elf"
+#define PROBE_PATH "/partitions/C/apps/localfdprobe/localfdprobe.elf"
 #define CONTRACT_PATH "/system/registry/system/localfdprobe-v1.env"
 #define CONTRACT_BODY "contract=rustos-localfd-probe-v1\n"
 #define START_DELAY_S 4

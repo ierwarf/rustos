@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(Template::parse("{profile_root}/cache").unwrap().profile_suffix(), Some("/cache"));
         assert_eq!(Template::parse("{profile_root}").unwrap().profile_suffix(), Some(""));
         assert_eq!(Template::parse("{runtime_dir}").unwrap().profile_suffix(), None);
-        assert_eq!(Template::parse("/data/home").unwrap().profile_suffix(), None);
+        assert_eq!(Template::parse("/partitions/C/home").unwrap().profile_suffix(), None);
         assert!(Template::parse("{profile_root}/a").unwrap().uses(Placeholder::ProfileRoot));
     }
 

@@ -10,6 +10,7 @@ extra_args = ["-O2", "-Wall", "-Wextra", "-Werror"]
 
 [install]
 path = "apps/diskbench/diskbench.elf"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "Disk throughput probe"

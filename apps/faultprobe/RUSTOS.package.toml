@@ -10,6 +10,7 @@ extra_args = ["-pthread"]
 
 [install]
 path = "apps/faultprobe/faultprobe.elf"
+partition = "data"
 
 # In-guest checker for process-group fault semantics: a fault in any thread
 # kills the whole group exactly once, leader-retired groups stay killable, and

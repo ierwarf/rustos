@@ -47,6 +47,14 @@ pub(crate) enum InstallLayout {
     Directory,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum InstallPartition {
+    #[default]
+    System,
+    Data,
+}
+
 fn default_install_layout() -> InstallLayout {
     InstallLayout::File
 }
@@ -112,6 +120,8 @@ pub(crate) struct InstallSpec {
     pub(crate) path: String,
     #[serde(default = "default_install_layout")]
     pub(crate) layout: InstallLayout,
+    #[serde(default)]
+    pub(crate) partition: InstallPartition,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -197,8 +207,28 @@ impl PackageManifest {
         config.artifact_dir.join(&self.install.path)
     }
 
-    pub(crate) fn image_path(&self, config: &Config) -> PathBuf {
-        config.image_dir.join(&self.install.path)
+    /// Host directory tree where this package is staged (`P0` for system
+    /// components; `C:` data tree for Ring 3 apps and probes).
+    pub(crate) fn stage_path(&self, config: &Config) -> PathBuf {
+        match self.install.partition {
+            InstallPartition::System => config.image_dir.join(&self.install.path),
+            InstallPartition::Data => config.data_image_dir.join(&self.install.path),
+        }
+    }
+
+    /// Runtime path visible inside RustOS for a path relative to this
+    /// package's staged partition (`/...` on P0, `/partitions/C/...` on `C:`).
+    pub(crate) fn runtime_path(&self, path: &str) -> String {
+        match self.install.partition {
+            InstallPartition::System => path.to_owned(),
+            InstallPartition::Data => {
+                if path.starts_with("/partitions/C/") || path == "/partitions/C" {
+                    path.to_owned()
+                } else {
+                    format!("/partitions/C/{}", path.trim_start_matches('/'))
+                }
+            }
+        }
     }
 
     pub(crate) fn resolved_source_path(&self) -> Option<PathBuf> {
@@ -591,6 +621,13 @@ fn is_normal_relative_install_path(path: &str) -> bool {
 
 fn validate_install_taxonomy(manifest: &PackageManifest) -> Result<()> {
     let path = manifest.install.path.as_str();
+    if manifest.install.partition == InstallPartition::Data && manifest.kind != PackageKind::App {
+        bail!(
+            "package {} ({:?}) must stay on the system partition (only kind = \"app\" may set partition = \"data\")",
+            manifest.id,
+            manifest.kind
+        );
+    }
 
     match manifest.kind {
         PackageKind::Service => {
@@ -665,6 +702,7 @@ mod tests {
             install: InstallSpec {
                 path: format!("services/{id}/{id}.elf"),
                 layout: InstallLayout::File,
+                partition: InstallPartition::System,
             },
             startup: StartupMode::None,
             desktop: DesktopSection::default(),

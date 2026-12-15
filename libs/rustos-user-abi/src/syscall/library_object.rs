@@ -81,16 +81,22 @@ crate::user_wire!(LibraryFaultReadWire {
 /// vfsd reports this for files that live on the read-only DVM volume mount.
 pub const VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME: u64 = 1 << 0;
 /// vfsd reports this for files that live on a mutable volume mount (or `0` when
-/// neither flag is set; mutable files are never cacheable).
+/// neither flag is set; mutable files are not whole-object immutable).
 pub const VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME: u64 = 1 << 1;
+/// vfsd reports this alongside a volume flag when clean read-only ranges are
+/// generation-guarded (`MapRegistry` / immutable) and may back a page-fault
+/// demand object (`library_cache` `State::Demand`). Any mutation bumps the
+/// `FatReadMap` generation or drops this flag so stale ranges never match.
+pub const VFS_FILE_IDENTITY_FLAG_DEMAND_MAP: u64 = 1 << 2;
 /// `VfsFileIdentityWire::volume` of every file served by the authenticated
 /// early-system image. It is a reserved id, not a storage volume: the image is
 /// read-only for the whole boot, its `object` is the SHA-256 prefix of the
 /// image-relative path, and its epoch/mount generation are fixed at 1.
 pub const VFS_EARLY_SYSTEM_VOLUME_ID: u64 = 0x4553_5953_494d_4701;
 
-pub const VFS_FILE_IDENTITY_FLAGS_KNOWN: u64 =
-    VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME | VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME;
+pub const VFS_FILE_IDENTITY_FLAGS_KNOWN: u64 = VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME
+    | VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME
+    | VFS_FILE_IDENTITY_FLAG_DEMAND_MAP;
 
 /// vfsd-attested identity of one open file description's backing file. The
 /// `volume`/`object`/`generation` triple is the storage layer's file identity;
@@ -109,8 +115,11 @@ pub struct VfsFileIdentityWire {
 }
 impl VfsFileIdentityWire {
     pub const fn is_canonical(self) -> bool {
-        let both_volume_flags = self.flags & VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME != 0
-            && self.flags & VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME != 0;
+        let has_immutable = self.flags & VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME != 0;
+        let has_mutable = self.flags & VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME != 0;
+        let both_volume_flags = has_immutable && has_mutable;
+        let valid_demand_flag =
+            self.flags & VFS_FILE_IDENTITY_FLAG_DEMAND_MAP == 0 || has_immutable || has_mutable;
         self.object != 0
             && self.generation != 0
             && self.storage_epoch != 0
@@ -118,11 +127,20 @@ impl VfsFileIdentityWire {
             && self.len != 0
             && self.flags & !VFS_FILE_IDENTITY_FLAGS_KNOWN == 0
             && !both_volume_flags
+            && valid_demand_flag
     }
-    /// Only files on the immutable volume are cacheable.
+    /// Only files on the immutable volume are cacheable as whole sealed objects.
     pub const fn is_immutable(self) -> bool {
         self.flags & VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME != 0
             && self.flags & VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME == 0
+    }
+    /// Returns `true` when clean reads for this exact identity/generation can
+    /// safely back a lazily populated `State::Demand` object.
+    pub const fn allows_demand_map(self) -> bool {
+        self.is_immutable()
+            || (self.flags & VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME != 0
+                && self.flags & VFS_FILE_IDENTITY_FLAG_DEMAND_MAP != 0
+                && self.flags & VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME == 0)
     }
     /// Returns `true` when the file is on a mutable volume (explicit
     /// `VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME` or `0` / non-immutable).
@@ -244,7 +262,7 @@ impl RustosLibraryObjectArgs {
                     && self.payload_len == core::mem::size_of::<LibraryFaultReadWire>() as u64
             }
             LIBRARY_OBJECT_OP_FAULT_SUPPLY => {
-                self.object != 0 && self.identity.file.is_immutable()
+                self.object != 0 && self.identity.file.allows_demand_map()
                     && self.identity.file.is_canonical() && self.identity.content_hash == [0; 32]
                     && self.payload_ptr != 0 && self.payload_len != 0
                     && self.payload_len <= super::VFS_LIBRARY_READ_MAX_BYTES as u64
@@ -481,6 +499,18 @@ mod tests {
         assert!(bad.file.is_canonical());
         assert!(bad.file.is_mutable());
         assert!(!bad.file.is_immutable());
+        assert!(!bad.file.allows_demand_map());
+        let mut mutable_demand = identity();
+        mutable_demand.file.flags =
+            VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME | VFS_FILE_IDENTITY_FLAG_DEMAND_MAP;
+        assert!(!mutable_demand.is_canonical(), "sealed warm objects stay immutable-only");
+        assert!(mutable_demand.file.is_canonical());
+        assert!(mutable_demand.file.is_mutable());
+        assert!(!mutable_demand.file.is_immutable());
+        assert!(mutable_demand.file.allows_demand_map());
+        let mut lone_demand = identity();
+        lone_demand.file.flags = VFS_FILE_IDENTITY_FLAG_DEMAND_MAP;
+        assert!(!lone_demand.file.is_canonical());
         let mut both = identity();
         both.file.flags =
             VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME | VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME;

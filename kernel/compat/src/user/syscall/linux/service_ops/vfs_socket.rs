@@ -3700,7 +3700,7 @@ mod datagram_regression_tests {
             multitask::RemoteVfsHandle::new(
                 11,
                 multitask::RemoteVfsHandleKind::File,
-                alloc::string::String::from("/data/f"),
+                alloc::string::String::from("/partitions/C/f"),
                 0,
                 0,
             )

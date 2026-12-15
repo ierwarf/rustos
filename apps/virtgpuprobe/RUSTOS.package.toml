@@ -9,6 +9,7 @@ source = "virtgpu_probe.c"
 
 [install]
 path = "apps/virtgpuprobe/virtgpuprobe.elf"
+partition = "data"
 
 # In-guest checker for the compat virtio-gpu render node (docs/ai/abi/gpu-rpc.md).
 # Session program: runs only when `cargo xtask kvm-smoke --dvm-gpu-rpc` wrote the

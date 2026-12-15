@@ -10,3 +10,4 @@ extra_args = ["-fno-builtin"]
 
 [install]
 path = "apps/windows/crt-boundaries/crt-boundaries.exe"
+partition = "data"

@@ -22,8 +22,8 @@ pub const RUN_USER_DIR: &str = "/run/user";
 pub const WAYLAND_SOCKET_NAME: &str = "wayland-0";
 /// Mount point of the volatile world-writable TmpFs (`TMPDIR`).
 pub const TEMP_DIR: &str = "/tmp";
-/// Mount point of the optional persistent data volume (second FAT partition).
-pub const PERSISTENT_DATA_DIR: &str = "/data";
+/// Mount point of `C:` (the optional persistent second FAT partition).
+pub const PERSISTENT_DATA_DIR: &str = "/partitions/C";
 
 /// `/run/user/<uid>`: the session directory of `uid` (`XDG_RUNTIME_DIR`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

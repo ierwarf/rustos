@@ -918,7 +918,7 @@ uiserver profile: elapsed_ms=1000 frame_hz_milli=60000 input_events=60 input_gap
     fn failure_evidence_keeps_only_bounded_causal_records() {
         let rustos = "unrelated payload\n\
 milestone: name=product-root-core-ready pid=1 tid=1 ts_us=100\n\
-vfsd: volume-read begin path=apps/wayclick/wayclick.elf ts_us=200";
+vfsd: volume-read begin path=partitions/C/apps/wayclick/wayclick.elf ts_us=200";
         let dvm = "rustos-dvm-block: ready abi=2 generation=1 ts_us=150\nsecret payload";
         let events = causal_tail(rustos, dvm);
         assert_eq!(events.len(), 3);

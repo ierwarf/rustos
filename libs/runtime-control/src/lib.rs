@@ -17,9 +17,14 @@ const LAUNCH_TRANSACTION_TIMEOUT: Duration =
     Duration::from_nanos(protocol::MAX_TRANSACTION_LIFETIME_NS);
 
 mod config_snapshot;
+mod external_apps;
 pub mod protocol;
 
 pub use config_snapshot::read_bounded_config_snapshot;
+pub use external_apps::{
+    load_external_app_entries, merge_external_entries, ExternalAppScan, EXTERNAL_APPS_DIR,
+    EXTERNAL_APP_MANIFEST,
+};
 use config_snapshot::read_config_snapshot;
 pub use protocol::RuntimeRunningProgram;
 use protocol::{

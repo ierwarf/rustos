@@ -130,7 +130,7 @@ impl VfsState {
         }
         if DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
             && request.euid == 0
-            && path.starts_with("/data/")
+            && path.starts_with("/partitions/C/")
             && !path.ends_with('/')
             && !path.contains("//")
             && !path.ends_with("/.")
@@ -319,7 +319,7 @@ impl VfsState {
         let mut mount_id = 0_u64;
         let mut reset_live_len = false;
         let data_fast_mounted = DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
-            && path.starts_with("/data/");
+            && path.starts_with("/partitions/C/");
         let tmpfs_owned = if data_fast_mounted
             || path == "/proc"
             || path.starts_with("/proc/")
@@ -603,6 +603,7 @@ impl VfsState {
                 metadata.len,
                 reset_live_len,
                 id,
+                writable,
                 allow_clean_bind,
                 allow_writable_bind,
             );
@@ -872,7 +873,7 @@ impl VfsStorage {
     ) -> Result<usize, i32> {
         if mount_id == 0
             && !(DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
-                && path.starts_with("/data/"))
+                && path.starts_with("/partitions/C/"))
         {
             if let Some(Ok(node)) = vfsd::proc_fs::lookup(path, pid) {
                 if vfsd::proc_fs::is_virtual_file(node) {
@@ -1016,7 +1017,13 @@ impl VfsStorage {
             return Ok(read);
         }
 
-        let cacheable_len = if is_immutable {
+        let clean_cacheable = is_immutable
+            || (!self.dirty_keys.contains_key(key)
+                && self
+                    .open_nodes
+                    .get(key)
+                    .is_none_or(|node| node.writable_refs == 0 && !node.pending_unlink));
+        let cacheable_len = if clean_cacheable {
             should_materialize_file_cache(file_len, start, dest.len())
         } else {
             None
@@ -1049,7 +1056,14 @@ impl VfsStorage {
 
         if let Some(rms) = read_map_source {
             return self.read_mapped_file_on(
-                rel_path, key, rms, remote_id, file_len, start, dest, sequential && is_immutable,
+                rel_path,
+                key,
+                rms,
+                remote_id,
+                file_len,
+                start,
+                dest,
+                sequential && clean_cacheable,
             );
         }
         volume
@@ -1153,6 +1167,55 @@ impl VfsStorage {
             return Err(EIO);
         }
         if !is_immutable {
+            if !caps.posix_nodes()
+                && mount_id != 0
+                && self.dvm_storage_epoch != 0
+                && len >= 4096
+                && !self.dirty_keys.contains_key(&key)
+                && self
+                    .open_nodes
+                    .get(&key)
+                    .is_none_or(|node| node.writable_refs == 0 && !node.pending_unlink)
+            {
+                let in_shared = {
+                    let mut shared = SHARED_PATH_FILES.lock();
+                    shared.sync_generation(self.mount_generation);
+                    shared.contains(&key)
+                };
+                if !in_shared {
+                    if let Some(rms) = read_map_source {
+                        if let Some(existing) = self.read_maps.get(&key) {
+                            if existing.len() != len || !rms.read_map_is_current(existing) {
+                                self.read_maps_lru.remove(&key);
+                                if self.last_read_map_key.as_ref() == Some(&key) {
+                                    self.last_read_map_key = None;
+                                }
+                                if let Some(removed) = self.read_maps.remove(&key) {
+                                    self.read_map_bytes =
+                                        self.read_map_bytes.saturating_sub(removed.metadata_bytes());
+                                }
+                            }
+                        }
+                        if self.ensure_read_map(&rel_path, &key, &*rms, len).is_ok() {
+                            if let Some(map) = self.read_maps.get(&key) {
+                                if map.len() == len && rms.read_map_is_current(map) {
+                                    let identity = map.identity();
+                                    return Ok(VfsFileIdentityWire {
+                                        volume: identity.volume,
+                                        object: identity.object,
+                                        generation: identity.generation,
+                                        storage_epoch: self.dvm_storage_epoch,
+                                        mount_generation: self.mount_generation,
+                                        len,
+                                        flags: rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME
+                                            | rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_DEMAND_MAP,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let node_id = volume
                 .metadata(&rel_path)
                 .map(|m| m.node_id)
@@ -1365,7 +1428,7 @@ impl VfsStorage {
             return Err(if metadata.len == 0 { ENOEXEC } else { EOVERFLOW });
         }
         let file_len = usize::try_from(metadata.len).map_err(|_| EOVERFLOW)?;
-        let product_interactive_snapshot = path == "/apps/wayclick/wayclick.elf";
+        let product_interactive_snapshot = path == "/partitions/C/apps/wayclick/wayclick.elf";
         let backing = if early_system_owned {
             ExecutableSnapshotBacking::EarlySystem
         } else {
@@ -1767,7 +1830,7 @@ impl VfsStorage {
                 })?;
             if let vfsd::mount_table::DataMountStatus::Unavailable(errno) = data {
                 DATA_FAT_MOUNTED.store(false, core::sync::atomic::Ordering::Release);
-                debug_line(&format!("vfsd: /data volume unavailable stage=fat-admission errno={errno}"));
+                debug_line(&format!("vfsd: /partitions/C volume unavailable stage=fat-admission errno={errno}"));
             } else if matches!(data, vfsd::mount_table::DataMountStatus::Mounted) {
                 let recovery = if !device_read_only && use_ring0_clean_cache {
                     clean_cache::prewarm(8192);
@@ -1777,9 +1840,9 @@ impl VfsStorage {
                 };
                 if let Err(errno) = recovery {
                     // Preserve unacknowledged broker entries. Never fall through
-                    // to the root filesystem for an unavailable /data mount.
+                    // to the carrier or root filesystem for an unavailable C: mount.
                     self.mounts.quarantine_data(errno);
-                    debug_line(&format!("vfsd: /data volume unavailable stage=dirty-recovery errno={errno}"));
+                    debug_line(&format!("vfsd: /partitions/C volume unavailable stage=dirty-recovery errno={errno}"));
                 }
                 DATA_FAT_MOUNTED.store(recovery.is_ok(), core::sync::atomic::Ordering::Release);
             }
@@ -2180,6 +2243,7 @@ impl VfsStorage {
         len: u64,
         reset_len: bool,
         remote_id: u64,
+        writable: bool,
         allow_clean_bind: bool,
         allow_writable_bind: bool,
     ) {
@@ -2187,12 +2251,24 @@ impl VfsStorage {
             let key = &resolved.key;
             let entry = self.open_nodes.entry(key.clone()).or_insert(OpenNodeState {
                 refs: 0,
+                writable_refs: 0,
                 live_len: len,
                 pending_unlink: false,
             });
             entry.refs = entry.refs.saturating_add(1);
+            if writable {
+                entry.writable_refs = entry.writable_refs.saturating_add(1);
+            }
             if reset_len || entry.refs == 1 {
                 entry.live_len = len;
+            }
+            if writable {
+                let key_owned = key.clone();
+                self.file_bytes_cache_lru.remove(&key_owned);
+                if let Some(bytes) = self.file_bytes_cache.remove(&key_owned) {
+                    self.file_bytes_cache_bytes =
+                        self.file_bytes_cache_bytes.saturating_sub(bytes.len());
+                }
             }
             if (allow_clean_bind || allow_writable_bind) && clean_cache::is_enabled() && remote_id != 0 {
                 let in_shared = {
@@ -2277,13 +2353,16 @@ impl VfsStorage {
         }
     }
 
-    fn note_close_node(&mut self, abs_path: &str) {
+    fn note_close_node(&mut self, abs_path: &str, writable: bool) {
         if let Ok(resolved) = self.resolve_mount_for_read(abs_path) {
             let key = &resolved.key;
             let mut should_unlink = false;
             let mut last_ref_closed = false;
             if let Some(entry) = self.open_nodes.get_mut(key) {
                 entry.refs = entry.refs.saturating_sub(1);
+                if writable {
+                    entry.writable_refs = entry.writable_refs.saturating_sub(1);
+                }
                 if entry.refs == 0 {
                     last_ref_closed = true;
                     should_unlink = entry.pending_unlink;
@@ -3504,11 +3583,12 @@ impl VfsStorage {
             self.dir_entries_cache_lru.touch(&key);
         }
         let cached = self.dir_entries_cache.get(&key).ok_or(EIO)?;
-        let hide_failed_data = handle.path == "/" && self.mounts.data_mount_error("/data").is_some();
+        let hide_failed_data = handle.path == vfsd::drive_letters::DRIVES_ROOT
+            && self.mounts.data_mount_error(vfsd::drive_letters::DRIVE_C_MOUNT).is_some();
         let visible = cached.iter().filter(|entry| {
             // A configured but failed data mount must not masquerade as a
-            // same-name placeholder on the read-only boot volume.
-            if hide_failed_data && entry.name.eq_ignore_ascii_case("data") {
+            // same-name placeholder on the carrier filesystem.
+            if hide_failed_data && entry.name.eq_ignore_ascii_case("C") {
                 return false;
             }
             // Skip past cookies before constructing any path keys.

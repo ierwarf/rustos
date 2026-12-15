@@ -194,8 +194,9 @@ options:
   --gpu-pool-mib <n>   pool size for --gpu-pool-probe: an even number in
                        16..=1024 (default 256)
   --chrome-gpu-launch-probe
-                       test Chrome without --disable-gpu on an offline, private
-                       volume. Implies --dvm-gpu-rpc; require fenced WebGL2 draw
+                       test Chrome without --disable-gpu on an offline VM. Needs
+                       --os-disk PATH whose C: already holds /partitions/C/apps/chrome
+                       (installed by hand; xtask never writes C: or D:). Implies --dvm-gpu-rpc; require fenced WebGL2 draw
                        and exact virgl readback, an external GPU draw, and
                        the WebGL canvas on DVM scanout. Never edits Chrome's
                        installed entry.
@@ -225,24 +226,26 @@ options:
                        standalone legacy surface or native-GPU path is accepted
   --dvm-network-shmem  attach the bounded RustOS↔DVM Ethernet ring; RustOS keeps
                        no native virtio-net device in this topology
-  --dvm-block-shmem    attach the OS disk (a private per-run GPT image, readonly=on,
+  --dvm-block-shmem    attach the OS disk (a private per-run GPT image,
                        512-byte blocks, queued) to Linux DVM as its only storage
                        controller, and the fixed RustOS↔DVM block ring; the DVM
                        machine carries no implicit AHCI controller and RustOS
-                       receives no native storage controller. The RustOS VM boots
-                       a separate read-only ESP disk (only EFI/BOOT/BOOTX64.EFI)
-                       and system disk; the OS disk's hidden system partition is
-                       mounted as / and there is no C: partition (RAM drive)
-  --storage-dvm-only   run the independent storage-DVM acceptance gate: enable
-                       --dvm-block-shmem and require boot, both block peers,
-                       first completion, and a read-only media barrier without
-                       depending on UI, input, network, or GPU readiness markers
-  --writable-storage   give the OS disk a writable FAT32 C: partition (/data), as
-                       the same virtio-blk device with a writable backing; the
-                       disk is recreated every run unless --os-disk is used
+                       receives no native storage controller. Enabled by default
+                       for `kvm-smoke` (with writable `C:` populated from
+                       `build/data-image` unless qualification/recovery/fault
+                       modes force read-only)
+  --storage-dvm-only   run the independent storage-DVM acceptance gate: require
+                       boot, both block peers, first completion, and storage
+                       readiness without depending on UI, input, network, or
+                       GPU readiness markers
+  --writable-storage   give the OS disk a writable FAT32 C: partition (/partitions/C),
+                       as the same virtio-blk device with a writable backing;
+                       enabled by default for `kvm-smoke` (the ephemeral per-run
+                       disk is recreated each run unless --os-disk is used)
   --os-disk <path>     keep the OS disk in this image across boots (implies
                        --writable-storage): its hidden system partition is
-                       rewritten from the fresh build, C: and the disk's
+                       rewritten from the fresh build and managed C: apps are
+                       synced while user files and installed apps on C: and
                        partition identities are kept. A missing file is created;
                        an older single-disk image or any other file is refused
   --disk <path>        attach one more whole disk after the OS disk, repeatable up

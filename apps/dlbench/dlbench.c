@@ -441,7 +441,7 @@ int main(void) {
     if (!valid) return fail("not-armed");
 
     for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = (unsigned char)(i * 131 + 7);
-    const char *dirs[] = {"/tmp", "/data"};
+    const char *dirs[] = {"/tmp", "/partitions/C"};
     size_t disk_bytes = 64 * (size_t)MIB;
     size_t net_bytes = 256 * (size_t)MIB;
     size_t chunks[] = {64 * 1024, 1024 * 1024};
@@ -465,7 +465,7 @@ int main(void) {
         for (int c = 0; c < 2; ++c)
             if (download(dirs[d], disk_bytes, chunks[c]) != 0) return 1;
     }
-    if (internet(NULL) != 0 || internet("/data") != 0) return 1;
+    if (internet(NULL) != 0 || internet("/partitions/C") != 0) return 1;
     report("dlbench: done\n");
     return 0;
 }

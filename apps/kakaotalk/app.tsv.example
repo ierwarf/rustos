@@ -1,0 +1,7 @@
+# Registers this folder as an application on C: (C:\apps\kakaotalk = /partitions/C/apps/kakaotalk).
+# Copy it to /partitions/C/apps/kakaotalk/app.tsv by hand; xtask never writes C: or D:.
+# One tab-separated line, same keys as the signed desktop-programs.tsv. The
+# runtime accepts only a manual, unprivileged launch of a program inside this
+# folder (see libs/runtime-control/src/external_apps.rs); startup, autostart,
+# logical_admin, console, deps and resource requests are refused.
+desktop_id=kakaotalk.desktop	package_id=kakaotalk	startup=none	display_name=KakaoTalk	exec=/partitions/C/apps/kakaotalk/KakaoTalk.exe	weight=1000	logical_admin=0	console_hosted=0	terminal=0	hidden=0	no_display=0	autostart_enabled=0	deps=	args=	env=	request_processes=0	request_threads=0	request_memory_pages=0

@@ -68,7 +68,7 @@ struct ChromePixelVerdict {
 /// the VM as a whole, or an old framebuffer still present in the transcript.
 /// During a live hold, None means launch evidence has not arrived yet.
 fn chrome_browser_lifetime(log: &str) -> Result<Option<u64>> {
-    const LAUNCH: &str = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/apps/chrome/chrome pid=Some(";
+    const LAUNCH: &str = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/partitions/C/apps/chrome/chrome pid=Some(";
     const EXIT: &str = "user-debug payload=runtimed: reaped child pid=";
     let mut launches = log.lines().filter_map(|line| line.strip_prefix(LAUNCH));
     let Some(first) = launches.next() else { return Ok(None) };
@@ -201,12 +201,12 @@ mod pixel_evidence_tests {
 
     #[test]
     fn chrome_historical_pixels_cannot_hide_the_launched_browser_exit() {
-        let launch = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/apps/chrome/chrome pid=Some(158) rpc=false\\n\n";
+        let launch = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/partitions/C/apps/chrome/chrome pid=Some(158) rpc=false\\n\n";
         let frame = line(3, "YouTube - Google Chrome", 1712, 1248, 1918186, "1144", "41e2064e1dce718a");
         let log = format!("{launch}{frame}\nuser-debug payload=runtimed: reaped child pid=15 status=0x0\\n\n");
         assert_eq!(chrome_browser_lifetime(&log).unwrap(), Some(158));
         assert!(verify_chrome_pixels(&log).is_ok());
-        let oom = format!("{log}user-debug payload=runtimed: reaped child pid=158 status=0x9 (signal(9)) desktop_id=chrome.desktop exec=/apps/chrome/chrome\\n\n");
+        let oom = format!("{log}user-debug payload=runtimed: reaped child pid=158 status=0x9 (signal(9)) desktop_id=chrome.desktop exec=/partitions/C/apps/chrome/chrome\\n\n");
         assert!(verify_chrome_pixels(&oom).is_ok(), "the historical frame is still there");
         assert!(chrome_browser_lifetime(&oom).unwrap_err().to_string().contains("signal(9)"));
         assert!(chrome_browser_lifetime(&format!("{log}{launch}")).is_err());

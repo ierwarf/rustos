@@ -9,6 +9,7 @@ source = "netprobe.c"
 
 [install]
 path = "apps/netprobe/netprobe.elf"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "netprobe"

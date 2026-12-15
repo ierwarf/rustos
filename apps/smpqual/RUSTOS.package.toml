@@ -11,3 +11,4 @@ extra_sources = ["registers.S"]
 
 [install]
 path = "apps/smpqual/smpqual.elf"
+partition = "system"

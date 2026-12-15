@@ -351,9 +351,13 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
         }
         return false;
     }
-    // Strictly the catalog's own entry for this exact id; resolution by exec
-    // path (which the RPC path also allows) is not accepted here.
-    let Some(metadata) = state.programs.get(id.as_str()).cloned() else {
+    // Strictly the entry for this exact id (the signed catalog's, or one
+    // installed by hand on `C:`); resolution by exec path, which the RPC path
+    // also allows, is not accepted here.
+    let Some(metadata) = super::catalog::resolve_program_request(state, id.as_str())
+        .ok()
+        .filter(|metadata| metadata.desktop_file_id == id)
+    else {
         state.kvm_launch_desktop.finish_failed(&id, "unknown-desktop-id", libc::ENOENT);
         return true;
     };
@@ -363,7 +367,7 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
     }
     let chrome_diagnostic = matches!(state.kvm_launch_desktop.profile, Profile::ChromeGpuDiagnostic { .. });
     if chrome_diagnostic && (id != "chrome.desktop" || metadata.package_id != "chrome"
-        || metadata.exec.trim_start_matches('/') != "apps/chrome/chrome"
+        || metadata.exec.trim_start_matches('/') != "partitions/C/apps/chrome/chrome"
         || metadata.startup != crate::StartupMode::None || metadata.logical_admin) {
         state.kvm_launch_desktop.finish_failed(&id, "not-the-manual-chrome-package", libc::EPERM);
         return true;

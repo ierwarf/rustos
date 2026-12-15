@@ -10,6 +10,7 @@ source = "bundle"
 [install]
 path = "apps/mesavirgl"
 layout = "directory"
+partition = "system"
 
 # Private, LLVM-free, virgl-only Mesa (EGL, GBM, libgallium) for applications
 # that render through the compat virtio-gpu render node `/dev/dri/renderD128`.

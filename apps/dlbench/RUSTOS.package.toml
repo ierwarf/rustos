@@ -10,6 +10,7 @@ extra_args = ["-O2", "-Wall", "-Wextra", "-Werror", "-pthread"]
 
 [install]
 path = "apps/dlbench/dlbench.elf"
+partition = "data"
 
 # Download-path probe for `cargo xtask kvm-smoke --launch-desktop dlbench.desktop`
 # with `tools/bench/dl-server.py` running on the host: network receive alone,

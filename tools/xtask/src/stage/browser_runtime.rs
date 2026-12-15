@@ -496,8 +496,9 @@ mod tests {
             ]
         );
         assert!(
-            !FONTS_CONF.contains("/data/cache/fontconfig"),
-            "fonts.conf must not hardcode /data/cache/fontconfig because /data may be read-only; prefix=\"xdg\" follows XDG_CACHE_HOME"
+            !FONTS_CONF.contains("/partitions/C/cache/fontconfig")
+                && !FONTS_CONF.contains("/data/cache/fontconfig"),
+            "fonts.conf must not hardcode C:/cache/fontconfig because C: may be read-only; prefix=\"xdg\" follows XDG_CACHE_HOME"
         );
         assert_eq!(format!("/{FONT_CACHE_DIR}"), "/usr/share/fontconfig-cache");
     }

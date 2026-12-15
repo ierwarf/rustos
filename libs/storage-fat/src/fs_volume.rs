@@ -167,7 +167,15 @@ impl<D: BlockDevice> FatVolume<D> {
             return Ok((fs.root_dir(), String::new()));
         }
         let key = normalized_dir.to_ascii_lowercase();
-        let cached = self.device.lock().dir_cache.get(&key).cloned();
+        let cached = {
+            let mut dev = self.device.lock();
+            dev.tick = dev.tick.wrapping_add(1);
+            let stamp = dev.tick;
+            dev.dir_cache.get_mut(&key).map(|entry| {
+                entry.2 = stamp;
+                (entry.0, entry.1.clone())
+            })
+        };
         if let Some((cluster, canon)) = cached
             && let Some(dir) = fs.dir_from_cluster(cluster)
         {
@@ -193,11 +201,20 @@ impl<D: BlockDevice> FatVolume<D> {
             cur_lower.push_str(&exact.to_ascii_lowercase());
             if let Some(cluster) = entry.dir_cluster() {
                 let mut dev = self.device.lock();
-                if dev.dir_cache.len() >= 256 {
-                    dev.dir_cache.clear();
+                dev.tick = dev.tick.wrapping_add(1);
+                let stamp = dev.tick;
+                if dev.dir_cache.len() >= 1024
+                    && !dev.dir_cache.contains_key(&cur_lower)
+                    && let Some(victim) = dev
+                        .dir_cache
+                        .iter()
+                        .min_by_key(|(_, (_, _, entry_stamp))| *entry_stamp)
+                        .map(|(k, _)| k.clone())
+                {
+                    dev.dir_cache.remove(&victim);
                 }
                 dev.dir_cache
-                    .insert(cur_lower.clone(), (cluster, canonical.clone()));
+                    .insert(cur_lower.clone(), (cluster, canonical.clone(), stamp));
             }
             dir = entry.to_dir();
         }

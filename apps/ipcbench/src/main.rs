@@ -230,7 +230,7 @@ fn benchmark_executable() -> CString {
         )
         .expect("executable path has no NUL")
     } else {
-        CString::new("apps/ipcbench/ipcbench.elf").expect("fixed exec path")
+        CString::new("/partitions/C/apps/ipcbench/ipcbench.elf").expect("fixed exec path")
     }
 }
 

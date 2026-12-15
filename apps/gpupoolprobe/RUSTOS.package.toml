@@ -9,6 +9,7 @@ source = "gpupool_probe.c"
 
 [install]
 path = "apps/gpupoolprobe/gpupoolprobe.elf"
+partition = "data"
 
 # In-guest checker for the A0v GPU pool window (docs/ai/chrome-gpu-a0v-pool-window.md):
 # DVM-owned pool pages mapped into an application under a lease. Test profile

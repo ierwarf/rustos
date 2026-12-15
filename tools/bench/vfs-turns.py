@@ -34,7 +34,7 @@ def main():
     if len(sys.argv) == 3:
         pid = int(sys.argv[2])
     else:
-        launches = set(re.findall(r"loaderd: spawn done exec=/apps/ipcbench/ipcbench\.elf pid=(\d+)", log))
+        launches = set(re.findall(r"loaderd: spawn done exec=/partitions/C/apps/ipcbench/ipcbench\.elf pid=(\d+)", log))
         if len(launches) != 1:
             raise SystemExit(f"need one attested benchmark launch, got {launches}; supply an exact PID")
         pid = int(launches.pop())

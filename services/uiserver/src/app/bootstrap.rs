@@ -2,7 +2,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
-use runtime_control::{DEFAULT_APPLICATIONS_DIR, StartupMode, load_desktop_program_entries};
+use runtime_control::{
+    DEFAULT_APPLICATIONS_DIR, EXTERNAL_APPS_DIR, StartupMode, load_desktop_program_entries,
+    load_external_app_entries, merge_external_entries,
+};
 
 use super::{
     AppState, CursorMotion, DesktopSurfaceCache, LauncherProgram, MAX_DISPLAY_HEIGHT,
@@ -617,8 +620,26 @@ pub(crate) fn start_launcher_program_loader() -> Receiver<Vec<LauncherProgram>> 
         UiThreadRole::Background,
         "uiserver-launcher-loader",
         move || {
-            let _ = sender.send(load_launcher_programs());
+            let mut shown = load_launcher_programs();
+            let _ = sender.send(shown.clone());
             crate::input_loop::wake_main_loop();
+            // timing(backoff): initial external-app rescan delay while waiting for C: mount.
+            let mut delay = std::time::Duration::from_secs(1);
+            loop {
+                // timing(backoff): slow-poll for late C: volume mount without blocking UI loop.
+                std::thread::sleep(delay);
+                // timing(backoff): cap external-app rescan interval at 30s once mounted or absent.
+                delay = (delay * 2).min(std::time::Duration::from_secs(30));
+                let next = load_launcher_programs();
+                if next == shown {
+                    continue;
+                }
+                if sender.send(next.clone()).is_err() {
+                    return;
+                }
+                shown = next;
+                crate::input_loop::wake_main_loop();
+            }
         },
     )
     .unwrap_or_else(|_| std::process::exit(134));
@@ -626,9 +647,32 @@ pub(crate) fn start_launcher_program_loader() -> Receiver<Vec<LauncherProgram>> 
 }
 
 fn load_launcher_programs() -> Vec<LauncherProgram> {
-    let Ok(entries) = load_desktop_program_entries(DEFAULT_APPLICATIONS_DIR) else {
+    let Ok(mut entries) = load_desktop_program_entries(DEFAULT_APPLICATIONS_DIR) else {
         return Vec::new();
     };
+    // Unsigned applications installed by hand on `C:`; a missing volume only
+    // means there are none to show yet. Log rejections/unexpected errors once.
+    match load_external_app_entries(EXTERNAL_APPS_DIR) {
+        Ok(scan) => {
+            for (folder, reason) in &scan.rejected {
+                static LOGGED_REJECTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_REJECTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    diag_line(format!("uiserver: external app {folder} refused: {reason}"));
+                }
+                break;
+            }
+            let external = merge_external_entries(&entries, scan.entries);
+            entries.extend(external);
+        }
+        Err(error) => {
+            static LOGGED_ERR: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_ERR.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                diag_line(format!("uiserver: external apps scan failed: {error}"));
+            }
+        }
+    }
 
     let mut programs = Vec::new();
     for entry in entries {

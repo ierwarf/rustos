@@ -9,6 +9,7 @@ package = "ipcbench"
 
 [install]
 path = "apps/ipcbench/ipcbench.elf"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "IPC Bench"

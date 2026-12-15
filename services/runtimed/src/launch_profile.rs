@@ -5,7 +5,7 @@
 //!   (`session-profile` grammar); the image builder never embeds a uid, a
 //!   profile path or a volume assumption.
 //! - **Facts resolved here:** the uid/gid the launch runs as
-//!   (`launch_credentials`), the profile root (persistent `/data` volume when it
+//!   (`launch_credentials`), the profile root (persistent `C:` volume when it
 //!   is mounted and writable, else a verified per-uid directory on the TmpFs),
 //!   the per-uid runtime directory and the Wayland socket name shared with
 //!   uiserver through `rustos_user_abi::desktop_session`.
@@ -242,13 +242,26 @@ impl LaunchHost for SystemLaunchHost {
     }
 
     fn ensure_persistent_dir(&mut self, dir: &str) -> std::io::Result<()> {
+        if (dir == PERSISTENT_DATA_DIR
+            || dir
+                .strip_prefix(PERSISTENT_DATA_DIR)
+                .is_some_and(|rest| rest.starts_with('/')))
+            && !self.probed_persistent_writable
+            && is_volatile_tmpfs(PERSISTENT_DATA_DIR)?
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::ENODEV));
+        }
         std::fs::create_dir_all(dir)?;
         // Probe writability once per launch when all subdirectories sit on the
         // same persistent volume instead of creating+unlinking a probe file
-        // for every suffix (`/data/home`, `/data/config`, `/data/cache`).
+        // for every suffix (`home`, `config`, `cache`).
         if !self.probed_persistent_writable {
             probe_writable(dir)?;
-            if dir.starts_with(PERSISTENT_DATA_DIR) {
+            if dir == PERSISTENT_DATA_DIR
+                || dir
+                    .strip_prefix(PERSISTENT_DATA_DIR)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
                 self.probed_persistent_writable = true;
             }
         }
@@ -279,6 +292,20 @@ impl LaunchHost for SystemLaunchHost {
     fn log(&mut self, line: &str) {
         super::debug_line(line);
     }
+}
+
+/// Returns whether `path` currently sits on a volatile `tmpfs` (such as the
+/// RAM drive fallback for `C:`) rather than a persistent disk volume.
+fn is_volatile_tmpfs(path: &str) -> std::io::Result<bool> {
+    let c_path = CString::new(path).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut stat: libc::statfs = unsafe { core::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated string and `stat` is a valid
+    // mutable `libc::statfs` output buffer for the duration of the syscall.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stat.f_type == libc::TMPFS_MAGIC as _)
 }
 
 /// Creates and removes a probe file in `dir`. The probe is the only check that

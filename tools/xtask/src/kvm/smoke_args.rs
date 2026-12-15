@@ -240,6 +240,7 @@ where
         expected_dvm_markers: vec![DVM_GPU_COMPOSITOR_MARKER.to_owned()],
     };
 
+    let mut explicit_writable_storage = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" => options.dry_run = true,
@@ -265,7 +266,10 @@ where
             "--gui-dvm-surfaces" => options.gui_dvm_surfaces = true,
             "--dvm-network-shmem" => options.dvm_network_shmem = true,
             "--dvm-block-shmem" => options.dvm_block_shmem = true,
-            "--writable-storage" => options.writable_storage = true,
+            "--writable-storage" => {
+                explicit_writable_storage = true;
+                options.writable_storage = true;
+            }
             "--os-disk" => {
                 if options.os_disk.is_some() {
                     bail!("--os-disk may be given once");
@@ -545,11 +549,16 @@ where
     if options.chrome_gpu_launch_probe {
         if options.chrome_web_probe || options.dvm_network_shmem || options.exercise_network
             || options.physical_gpu_bdf.is_some() || options.physical_usb_bdf.is_some()
-            || options.os_disk.is_some() || !options.disks.is_empty() || options.writable_storage
+            || !options.disks.is_empty() || explicit_writable_storage
             || options.chrome_compat_probe || options.app_dmabuf_probe
             || options.recovery_probe != RecoveryProbe::None
         {
-            bail!("--chrome-gpu-launch-probe needs an offline virtual DVM and a private throwaway volume");
+            bail!("--chrome-gpu-launch-probe needs an offline virtual DVM and no extra volumes");
+        }
+        // Chrome lives on `C:` (`/partitions/C/apps/chrome`), and xtask never writes
+        // `C:`: the probe boots an OS disk whose C: already holds it.
+        if options.os_disk.is_none() {
+            bail!("--chrome-gpu-launch-probe needs --os-disk PATH, an OS disk whose C: already holds /partitions/C/apps/chrome (installed by hand)");
         }
         if options.launch_desktop.as_deref().is_some_and(|id| id != "chrome.desktop") {
             bail!("--chrome-gpu-launch-probe only launches its private chrome.desktop entry");
@@ -908,6 +917,19 @@ where
         options
             .expected_dvm_markers
             .push(DVM_BOOTSTRAP_FRAME_MARKER.to_owned());
+    }
+    if !options.kernel_stack_guard_fault_probe {
+        // Default `kvm-smoke` attaches the OS disk with a writable `C:` so all
+        // Ring 3 apps and test probes run from disk rather than RAM tmpfs;
+        // read-only qualification, recovery, and flush-fault modes keep read-only
+        // DVM block transport.
+        options.dvm_block_shmem = true;
+        if !options.smp_ring3_qualification
+            && options.recovery_probe == RecoveryProbe::None
+            && !options.expect_block_flush_fault
+        {
+            options.writable_storage = true;
+        }
     }
     if options.dvm_block_shmem {
         options

@@ -30,7 +30,7 @@ use storage_core::{BlockDevice, BlockSlice, IoResult, StorageError};
 pub type FatError = fatfs::Error<StorageError>;
 const FILE_READ_CHUNK_CAP: usize = 256 * 1024;
 const FAT_LOGICAL_BLOCK_SIZES: [usize; 4] = [512, 1024, 2048, 4096];
-const MAX_DIR_INDEX_DIRS: usize = 32;
+const MAX_DIR_INDEX_DIRS: usize = 128;
 const MAX_DIR_INDEX_ENTRIES_PER_DIR: usize = 16_384;
 // Retain decoded slots only for a bounded prefix of each immutable directory.
 const MAX_DIR_SNAPSHOTS_PER_DIR: usize = 1024;
@@ -137,7 +137,7 @@ const READ_WINDOW_BYTES: usize = 60 * 1024;
 /// Resident read windows (LRU). Path resolution touches the FAT, a few
 /// directory clusters per component and the file data; two windows made every
 /// `openat` of a deep path re-fetch metadata over storaged IPC.
-const READ_WINDOW_COUNT: usize = 32;
+const READ_WINDOW_COUNT: usize = 64;
 
 struct ReadWindow {
     start_lba: u64,
@@ -172,8 +172,8 @@ struct SharedDevice<D> {
     /// Metadata-only dependencies (`FAT + dir entry`) for in-place mapped writes.
     write_maps: map_registry::MapRegistry,
     cached_geometry: Option<read_map::FatGeometry>,
-    /// Bounded directory path -> `(first_cluster, canonical)` cache.
-    dir_cache: BTreeMap<String, (u32, String)>,
+    /// Bounded directory path -> `(first_cluster, canonical, stamp)` cache.
+    dir_cache: BTreeMap<String, (u32, String, u64)>,
     /// Per-directory child name -> byte offset index & free-slot tracker.
     dir_index: BTreeMap<u32, CachedDirIndex>,
     /// Coalesced dirty blocks shared by `FatDisk` and mapped reads/writes.

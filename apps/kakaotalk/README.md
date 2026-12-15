@@ -27,3 +27,10 @@ mode is **none**.
 This is installation/discovery, not proof that KakaoTalk runs. `KakaoTalk.exe`
 is Themida-protected (`.themida`, `.vm_sec`, `.boot` sections) and imports 36
 DLLs, most of which RustOS does not provide yet. See `docs/ai/abi/winui.md`.
+
+## On `C:` by hand
+
+`app.tsv.example` registers a copy placed at `C:\apps\kakaotalk`
+(`/partitions/C/apps/kakaotalk`); the runtime discovers it like Chrome (see
+`apps/chrome/README.md`). xtask never writes `C:` or `D:`. Not booted yet: the
+system partition install above is the one in use.

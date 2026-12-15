@@ -477,7 +477,7 @@ impl VfsState {
             if closed.node != 0 {
                 lock_vfs_storage().unpin_node(closed.mount_id, closed.node);
             } else if closed.mount_id != 0 {
-                lock_vfs_storage().note_close_node(closed.path.as_str());
+                lock_vfs_storage().note_close_node(closed.path.as_str(), closed.writable);
             }
         }
     }
@@ -818,7 +818,7 @@ impl VfsState {
         // Identity first: refusal for a non-volume file is data, not an error,
         // because the pager also reads its own (bootstrap-image) manifest here.
         let (identity, attested) = match storage.file_identity(path.as_str(), metadata.len) {
-            Ok(identity) if identity.flags & VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME != 0 => {
+            Ok(identity) if identity.allows_demand_map() => {
                 (identity, 1)
             }
             Ok(_) | Err(EOPNOTSUPP | ENOENT | EIO | EINVAL) => (VfsFileIdentityWire::default(), 0),

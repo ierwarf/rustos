@@ -9,6 +9,7 @@ extra_args = ["-pthread"]
 
 [install]
 path = "apps/execsmoke/execsmoke.elf"
+partition = "data"
 
 
 [[desktop.entries]]

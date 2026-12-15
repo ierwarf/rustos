@@ -132,7 +132,7 @@ mod chrome_gpu_launch_tests {
 
     #[test]
     fn startup_has_to_paint_its_own_local_page() {
-        let launch = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/apps/chrome/chrome pid=Some(7) rpc=false";
+        let launch = "user-debug payload=runtimed: launched desktop_id=chrome.desktop exec=/partitions/C/apps/chrome/chrome pid=Some(7) rpc=false";
         let local = format!("{launch}\n{CHROME_GPU_PASS}");
         assert!(verify_chrome_gpu_launch(&local).is_ok());
         assert!(verify_chrome_gpu_launch(&local.replace(CHROME_GPU_PASS, "Chrome GPU probe pass")).is_err());
@@ -152,7 +152,7 @@ mod chrome_gpu_launch_tests {
         let parse = |args: &[&str]| parse_smoke_options(args.iter().copied().map(str::to_owned));
         assert!(parse(&["--chrome-video-threads", "8"]).is_err());
         assert!(parse(&["--chrome-4k-probe", "clip.webm", "--screendump", "pic.ppm"]).is_err());
-        assert_eq!(parse(&["--chrome-4k-probe", "clip.webm", "--chrome-video-threads", "8"]).unwrap().chrome_video_threads, Some(8));
+        assert_eq!(parse(&["--chrome-4k-probe", "clip.webm", "--chrome-video-threads", "8", "--os-disk", "os.img"]).unwrap().chrome_video_threads, Some(8));
     }
 
     #[test]
@@ -175,16 +175,26 @@ mod chrome_gpu_launch_tests {
             "--chrome-web-probe",
             "--writable-storage",
         ] {
-            let args = ["--chrome-gpu-launch-probe".to_owned(), flag.to_owned()];
+            let args = [
+                "--chrome-gpu-launch-probe".to_owned(),
+                "--os-disk".to_owned(),
+                "os.img".to_owned(),
+                flag.to_owned(),
+            ];
             assert!(
                 parse_smoke_options(args.into_iter()).is_err(),
                 "accepted {flag}"
             );
         }
-        let good =
-            parse_smoke_options(["--chrome-gpu-launch-probe".to_owned()].into_iter()).unwrap();
+        // Chrome lives on C:, which xtask never writes: the probe has to be
+        // pointed at an OS disk that already carries it.
+        assert!(parse_smoke_options(["--chrome-gpu-launch-probe".to_owned()].into_iter()).is_err());
+        let good = parse_smoke_options(
+            ["--chrome-gpu-launch-probe", "--os-disk", "os.img"].map(str::to_owned).into_iter(),
+        )
+        .unwrap();
         assert!(good.gui_dvm_surfaces && good.dvm_block_shmem);
-        assert!(!good.dvm_network_shmem && !good.writable_storage);
+        assert!(!good.dvm_network_shmem);
         let runtimed = include_str!("../../../../services/runtimed/src/kvm_launch_desktop.rs");
         assert!(runtimed.contains(CHROME_GPU_LAUNCH_PROFILE));
         assert!(good.dvm_gpu_rpc);

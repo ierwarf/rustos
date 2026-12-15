@@ -10,6 +10,7 @@ extra_args = ["-pthread"]
 
 [install]
 path = "apps/localfdprobe/localfdprobe.elf"
+partition = "data"
 
 # In-guest checker for pipe/pipe2/eventfd/eventfd2 (docs/ai/abi/local-fd.md).
 # Session program: runs only when `cargo xtask kvm-smoke --local-fd-probe` wrote

@@ -401,18 +401,124 @@ fn find_partition<'a>(layout: &'a Layout, path: &Path, name: &str) -> Result<&'a
     })
 }
 
-/// The hidden system partition of an OS disk (or of the system disk), opened
-/// for mounting its FAT volume with `fatfs`: read-only access unless `write`.
-/// Used to read back and to patch the per-run private contracts.
-pub(crate) fn open_system_partition(disk: &Path, write: bool) -> Result<PartitionFileSlice<std::fs::File>> {
+fn open_partition_by_name(disk: &Path, name: &str, write: bool) -> Result<PartitionFileSlice<std::fs::File>> {
     let layout = read_layout(disk)?;
-    let partition = find_partition(&layout, disk, SYSTEM_PARTITION_NAME)?;
+    let partition = find_partition(&layout, disk, name)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(write)
         .open(disk)
         .with_context(|| format!("open disk {}", disk.display()))?;
     Ok(PartitionFileSlice::new(file, partition.offset(), partition.bytes()))
+}
+
+/// The hidden system partition of an OS disk (or of the system disk), opened
+/// for mounting its FAT volume with `fatfs`: read-only access unless `write`.
+/// Used to read back and to patch the per-run private contracts.
+pub(crate) fn open_system_partition(disk: &Path, write: bool) -> Result<PartitionFileSlice<std::fs::File>> {
+    open_partition_by_name(disk, SYSTEM_PARTITION_NAME, write)
+}
+
+fn ensure_fat_parent_dirs<IO: fatfs::ReadWriteSeek, TP: fatfs::TimeProvider, OCC: fatfs::OemCpConverter>(
+    root: &fatfs::Dir<'_, IO, TP, OCC>,
+    relative: &str,
+) -> Result<()>
+where
+    IO::Error: std::error::Error + Send + Sync + 'static,
+{
+    let Some((parent, _)) = relative.rsplit_once('/') else {
+        return Ok(());
+    };
+    let mut current = String::new();
+    for segment in parent.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(segment);
+        if root.open_dir(current.as_str()).is_err() {
+            root.create_dir(current.as_str())
+                .with_context(|| format!("create directory {current} on C:"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Syncs staged files from `data_dir` (e.g. `build/data-image`) onto `C:`
+/// (`RUSTOSC`) without touching any other directory or user data on `C:`.
+/// Unchanged files are skipped by size and exact bytes.
+pub(crate) fn sync_c_drive_dir(disk: &Path, data_dir: &Path) -> Result<()> {
+    use std::io::Read as _;
+    use walkdir::WalkDir;
+
+    if !data_dir.is_dir() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for entry in WalkDir::new(data_dir) {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            bail!("data image contains unsupported symlink {}", entry.path().display());
+        }
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(data_dir)?
+            .components()
+            .map(|c| match c {
+                std::path::Component::Normal(part) => part
+                    .to_str()
+                    .map(str::to_owned)
+                    .with_context(|| format!("non-utf8 path under {}", data_dir.display())),
+                other => bail!("unsupported path component {other:?} under {}", data_dir.display()),
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("/");
+        if !rel.is_empty() {
+            files.push((entry.into_path(), rel));
+        }
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let slice = open_partition_by_name(disk, C_PARTITION_NAME, true)?;
+    let mut io = fatfs::StdIoWrapper::new(slice);
+    fatfs::Seek::seek(&mut io, fatfs::SeekFrom::Start(0))?;
+    let fs = fatfs::FileSystem::new(io, fatfs::FsOptions::new())
+        .with_context(|| format!("mount C: of {} for app sync", disk.display()))?;
+    {
+        let root = fs.root_dir();
+        let mut existing = Vec::new();
+        for (source, rel) in files {
+            let want = std::fs::read(&source)
+                .with_context(|| format!("read staged C: file {}", source.display()))?;
+            let mut up_to_date = false;
+            if let Ok(mut file) = root.open_file(&rel) {
+                existing.clear();
+                if file.read_to_end(&mut existing).is_ok() && existing == want {
+                    up_to_date = true;
+                }
+            }
+            if up_to_date {
+                continue;
+            }
+            ensure_fat_parent_dirs(&root, &rel)?;
+            let mut dst = root
+                .create_file(&rel)
+                .with_context(|| format!("create C:/{rel}"))?;
+            dst.truncate()?;
+            fatfs::Write::write_all(&mut dst, &want)?;
+            fatfs::Write::flush(&mut dst)?;
+        }
+    }
+    fs.unmount()?;
+    Ok(())
 }
 
 /// Zeroes `len` bytes at `offset`, as a hole when the filesystem can.
@@ -953,5 +1059,40 @@ mod tests {
         assert_ne!(la.partitions[0].guid, lb.partitions[0].guid);
         assert!(write_data_disk(&dir.path().join("odd.img"), 128 * MIB + 512, *b"EXTRADISK  ").is_err());
         assert!(write_data_disk(&dir.path().join("tiny.img"), 4096 * 64, *b"EXTRADISK  ").is_err());
+    }
+
+    #[test]
+    fn sync_c_drive_updates_managed_apps_while_preserving_user_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = system_disk(dir.path(), b"v1");
+        let os = dir.path().join("os.img");
+        create_os_disk(&os, &system, CDrive::Writable, &SMALL).unwrap();
+
+        {
+            let slice = open_partition_by_name(&os, C_PARTITION_NAME, true).unwrap();
+            let vol = fatfs::FileSystem::new(fatfs::StdIoWrapper::new(slice), fatfs::FsOptions::new()).unwrap();
+            {
+                vol.root_dir().create_dir("apps").unwrap();
+                vol.root_dir().create_dir("apps/chrome").unwrap();
+                let mut f = vol.root_dir().create_file("apps/chrome/chrome").unwrap();
+                fatfs::Write::write_all(&mut f, b"user-chrome").unwrap();
+                let mut note = vol.root_dir().create_file("note.txt").unwrap();
+                fatfs::Write::write_all(&mut note, b"keep").unwrap();
+            }
+            vol.unmount().unwrap();
+        }
+
+        let data_dir = dir.path().join("data-image");
+        std::fs::create_dir_all(data_dir.join("apps/shell")).unwrap();
+        std::fs::write(data_dir.join("apps/shell/shell.elf"), b"shell-v1").unwrap();
+        sync_c_drive_dir(&os, &data_dir).unwrap();
+        assert_eq!(read_in_partition(&os, C_PARTITION_NAME, "apps/shell/shell.elf").unwrap(), b"shell-v1");
+        assert_eq!(read_in_partition(&os, C_PARTITION_NAME, "apps/chrome/chrome").unwrap(), b"user-chrome");
+        assert_eq!(read_in_partition(&os, C_PARTITION_NAME, "note.txt").unwrap(), b"keep");
+
+        std::fs::write(data_dir.join("apps/shell/shell.elf"), b"shell-v2-longer").unwrap();
+        sync_c_drive_dir(&os, &data_dir).unwrap();
+        assert_eq!(read_in_partition(&os, C_PARTITION_NAME, "apps/shell/shell.elf").unwrap(), b"shell-v2-longer");
+        assert_eq!(read_in_partition(&os, C_PARTITION_NAME, "apps/chrome/chrome").unwrap(), b"user-chrome");
     }
 }

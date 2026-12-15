@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use runtime_control::{
-    load_desktop_program_entries, load_runtime_launch_program_entries, DesktopProgramEntry, StartupMode,
-    DEFAULT_APPLICATIONS_DIR, DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH,
+    load_desktop_program_entries, load_external_app_entries, load_runtime_launch_program_entries,
+    DesktopProgramEntry, StartupMode, DEFAULT_APPLICATIONS_DIR, DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH,
+    EXTERNAL_APPS_DIR,
 };
 
 use super::{
@@ -479,7 +480,40 @@ pub(super) fn resolve_program_request(
                 .find(|program| program.exec == target)
                 .cloned()
         })
+        .or_else(|| resolve_external_program(state, target))
         .ok_or(libc::ENOENT)
+}
+
+/// Applications installed by hand on `C:` (`/partitions/C/apps/<name>/app.tsv`).
+///
+/// They are not in the signed catalog, which is read once per boot while `C:`
+/// may still be mounting, so the folder is read when a request names a program
+/// the catalog does not know. Only a miss pays for the read. The entries are
+/// already restricted to unprivileged manual launches (see
+/// `runtime_control::external_apps`); here a signed program of the same launch
+/// id or package id still wins.
+fn resolve_external_program(state: &BrokerState, target: &str) -> Option<ProgramMetadata> {
+    let scan = match load_external_app_entries(EXTERNAL_APPS_DIR) {
+        Ok(scan) => scan,
+        Err(error) => {
+            debug_line(format!("runtimed: external apps unavailable: {error}").as_str());
+            return None;
+        }
+    };
+    for (folder, reason) in &scan.rejected {
+        debug_line(format!("runtimed: external app {folder} refused: {reason}").as_str());
+    }
+    scan.entries
+        .into_iter()
+        .filter(|entry| {
+            !state.programs.contains_key(entry.desktop_file_id.as_str())
+                && !state
+                    .programs
+                    .values()
+                    .any(|program| program.package_id == entry.package_id)
+        })
+        .find(|entry| entry.desktop_file_id == target || entry.exec == target)
+        .map(program_metadata_from_desktop_entry)
 }
 
 fn runtime_registry_errno(error: std::io::Error) -> i32 {

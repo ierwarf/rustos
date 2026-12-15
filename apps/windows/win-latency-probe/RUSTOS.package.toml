@@ -10,6 +10,7 @@ extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows"]
 
 [install]
 path = "apps/windows/win-latency-probe/win-latency-probe.exe"
+partition = "data"
 
 # Win32 wait/wake, creation and small-file latency probe. Run in KVM with
 # `cargo xtask kvm-smoke --launch-desktop win-latency-probe.desktop --expect

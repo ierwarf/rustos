@@ -10,6 +10,7 @@ extra_args = ["-pthread"]
 
 [install]
 path = "apps/chromeprobe/chromeprobe.elf"
+partition = "data"
 
 # In-guest checker for the Linux surface a Chromium-class browser needs (tmpfs,
 # /data persistence, locks, AF_UNIX/netlink, memory syscalls, /proc/self, fd

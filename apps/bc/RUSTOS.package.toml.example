@@ -10,6 +10,7 @@ source = "bundle"
 [install]
 path = "apps/bc"
 layout = "directory"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "GNU bc"

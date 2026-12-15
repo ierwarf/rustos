@@ -25,13 +25,20 @@
                 RUSTOS_BOOT_MARKER.to_owned(),
                 RUSTOS_INIT_IDENTITY_MARKER.to_owned(),
                 RUSTOS_POST_INIT_PROVENANCE_MARKER.to_owned(),
-                RUSTOS_GPU_SCENE_COMPILER_MARKER.to_owned()
+                RUSTOS_GPU_SCENE_COMPILER_MARKER.to_owned(),
+                RUSTOS_DVM_BLOCK_MARKER.to_owned(),
+                RUSTOS_DVM_BLOCK_FIRST_COMPLETION_MARKER.to_owned(),
+                RUSTOS_DVM_BLOCK_E2E_MARKER.to_owned(),
             ]
         );
         assert_eq!(
             options.expected_dvm_markers,
-            vec![DVM_GPU_COMPOSITOR_MARKER.to_owned()]
+            vec![
+                DVM_GPU_COMPOSITOR_MARKER.to_owned(),
+                DVM_BLOCK_READY_MARKER.to_owned(),
+            ]
         );
+        assert!(options.dvm_block_shmem && options.writable_storage);
         let extra =
             parse_smoke_options(vec!["--expect-dvm".into(), "gpu-extra".into()].into_iter())
                 .unwrap();

@@ -15,8 +15,8 @@
 
 extern char **environ;
 
-#define EXECSMOKE_PATH "/apps/execsmoke/execsmoke.elf"
-#define EXECSMOKE_DIR "/apps/execsmoke"
+#define EXECSMOKE_PATH "/partitions/C/apps/execsmoke/execsmoke.elf"
+#define EXECSMOKE_DIR "/partitions/C/apps/execsmoke"
 
 static void log_line(const char *fmt, ...) {
     va_list args;

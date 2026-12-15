@@ -1,16 +1,15 @@
 //! Windows drive-letter namespace: which volume is `C:`, `D:`, ...
 //!
-//! - **Owner:** `vfsd`. The kernel only rewrites `X:\path` to `/drives/x/path`
+//! - **Owner:** `vfsd`. The kernel only rewrites `X:\path` to `/partitions/X/path`
 //!   (`translate_dos_path`); which volume answers there is decided here.
 //! - **Boundary:** `C:` is the writable data volume of the OS disk when one is
-//!   mounted (`/drives/c` aliases `/data`, one mount, one cache), otherwise a
-//!   RAM drive with a fixed quota; it is the OS disk's second partition and is
-//!   never looked up in the letter book. Every other partition (the OS disk's
-//!   later partitions and all partitions of the disks behind it) names its
-//!   letter through the [`LetterBook`], keyed by the partition's identity so
-//!   the letter follows the partition across boots, disk order changes and
-//!   removals (Windows' MountedDevices). `A:`, `B:` and `Z:` are never
-//!   assigned: `Z:` is the whole POSIX namespace.
+//!   mounted at `/partitions/C`, otherwise a RAM drive with a fixed quota; it is
+//!   the OS disk's second partition and is never looked up in the letter book.
+//!   Every other partition (the OS disk's later partitions and all partitions of
+//!   the disks behind it) names its letter through the [`LetterBook`], keyed by
+//!   the partition's identity so the letter follows the partition across boots,
+//!   disk order changes and removals (Windows' MountedDevices). `A:`, `B:` and
+//!   `Z:` are never assigned: `Z:` is the whole POSIX namespace.
 //! - **Lifecycle:** the book is read from `C:` (`/.rustos/drive-letters`) when
 //!   the OS disk is admitted, extended as partitions are found, and written
 //!   back once every disk is mounted; it is dropped with every other
@@ -34,7 +33,7 @@ use alloc::vec::Vec;
 pub const DRIVES_ROOT: &str = rustos_user_abi::platform::layout::DRIVES_ROOT;
 
 /// The system drive's mount point.
-pub const DRIVE_C_MOUNT: &str = "/drives/c";
+pub const DRIVE_C_MOUNT: &str = "/partitions/C";
 const _: () = assert!(DRIVE_C_MOUNT.len() == DRIVES_ROOT.len() + 2);
 
 /// Free space of the RAM drive that stands in for `C:` when the boot disk has
@@ -259,7 +258,7 @@ impl LetterBook {
 pub fn drive_mount_point(letter: char) -> String {
     let mut path = String::from(DRIVES_ROOT);
     path.push('/');
-    path.push(letter.to_ascii_lowercase());
+    path.push(letter.to_ascii_uppercase());
     path
 }
 
@@ -374,16 +373,16 @@ mod tests {
     }
 
     #[test]
-    fn letters_are_lowercase_mount_points() {
-        assert_eq!(drive_mount_point('D'), "/drives/d");
+    fn letters_are_uppercase_mount_points() {
+        assert_eq!(drive_mount_point('D'), "/partitions/D");
         assert_eq!(drive_mount_point('c'), DRIVE_C_MOUNT);
     }
 
     #[test]
     fn path_predicates_match_whole_components() {
-        assert!(is_drive_path("/drives") && is_drive_path("/drives/d/x"));
-        assert!(!is_drive_path("/drivesx") && !is_drive_path("/data"));
-        assert!(is_drive_c_path("/drives/c") && is_drive_c_path("/drives/c/users"));
-        assert!(!is_drive_c_path("/drives/cd") && !is_drive_c_path("/drives/d"));
+        assert!(is_drive_path("/partitions") && is_drive_path("/partitions/D/x"));
+        assert!(!is_drive_path("/partitionsx") && !is_drive_path("/data"));
+        assert!(is_drive_c_path("/partitions/C") && is_drive_c_path("/partitions/C/users"));
+        assert!(!is_drive_c_path("/partitions/Cd") && !is_drive_c_path("/partitions/D"));
     }
 }

@@ -46,13 +46,25 @@ fn validate_launch_desktop_id(id: &str) -> Result<()> {
 /// The id must be a file of the staged registry (`usr/share/applications`), the
 /// one runtimed's catalog is built from. An unknown id is refused before any
 /// guest boots; runtimed re-checks against its own loaded catalog.
-fn validate_launch_desktop_registered(applications_dir: &Path, id: &str) -> Result<()> {
+///
+/// With `--os-disk` an id the staged registry does not know is let through: it
+/// may be an application installed by hand on that disk's `C:`
+/// (`/partitions/C/apps/<name>/app.tsv`), which xtask never reads. runtimed still
+/// refuses it at boot if it is not there.
+fn validate_launch_desktop_registered(
+    applications_dir: &Path,
+    id: &str,
+    may_be_on_c: bool,
+) -> Result<()> {
     validate_launch_desktop_id(id)?;
     let path = applications_dir.join(id);
     if path.is_file() {
         let entry = fs::read_to_string(&path)
             .with_context(|| format!("--launch-desktop {id}: cannot read {}", path.display()))?;
         return validate_launch_desktop_launchable(id, &entry);
+    }
+    if may_be_on_c {
+        return Ok(());
     }
     let mut known = fs::read_dir(applications_dir)
         .map(|entries| {
@@ -156,18 +168,18 @@ mod launch_desktop_tests {
         let dir = std::env::temp_dir().join(format!("rustos-launch-desktop-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("shell.desktop"), b"[Desktop Entry]\n").unwrap();
-        assert!(validate_launch_desktop_registered(&dir, "shell.desktop").is_ok());
-        let err = validate_launch_desktop_registered(&dir, "chrome.desktop")
+        assert!(validate_launch_desktop_registered(&dir, "shell.desktop", false).is_ok());
+        let err = validate_launch_desktop_registered(&dir, "chrome.desktop", false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("chrome.desktop") && err.contains("shell.desktop"), "{err}");
-        assert!(validate_launch_desktop_registered(&dir, "../x.desktop").is_err());
+        assert!(validate_launch_desktop_registered(&dir, "../x.desktop", false).is_err());
         fs::write(
             dir.join("probe.desktop"),
             b"[Desktop Entry]\nNoDisplay=true\nX-RustOS-Startup=none\n",
         )
         .unwrap();
-        let err = validate_launch_desktop_registered(&dir, "probe.desktop")
+        let err = validate_launch_desktop_registered(&dir, "probe.desktop", false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("NoDisplay=true"), "{err}");
@@ -176,7 +188,7 @@ mod launch_desktop_tests {
             b"[Desktop Entry]\nX-RustOS-Startup=session\n",
         )
         .unwrap();
-        assert!(validate_launch_desktop_registered(&dir, "session.desktop").is_err());
+        assert!(validate_launch_desktop_registered(&dir, "session.desktop", false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -733,7 +733,7 @@ mod tests {
     fn transfer_window_matches_the_sources_lock_bound() {
         let tmpfs = BulkReadSource::TmpfsNode { mount_id: 1, node: 2 };
         let path = BulkReadSource::PathChunked {
-            path: alloc::string::String::from("/data/f"),
+            path: alloc::string::String::from("/partitions/C/f"),
             pid: 1,
             file_len: 1024 * 1024,
             mount_generation: 1,

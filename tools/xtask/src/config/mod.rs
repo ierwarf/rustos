@@ -42,6 +42,9 @@ pub(crate) struct Config {
     pub(crate) artifact_dir: PathBuf,
     pub(crate) logs_dir: PathBuf,
     pub(crate) image_dir: PathBuf,
+    /// Staged partition `C:` (`RUSTOSC`) payload: user applications and test
+    /// probes live here (`/partitions/C/...`) rather than on the system partition.
+    pub(crate) data_image_dir: PathBuf,
     /// GPT disk holding only the hidden system partition (the OS disk's P0
     /// content). The RustOS VM boots it second, behind the ESP disk.
     pub(crate) system_disk_image: PathBuf,
@@ -84,6 +87,8 @@ impl Config {
         let logs_dir = env_path("LOGS_DIR").unwrap_or_else(|| root_dir.join("logs"));
         let artifact_dir = env_path("ARTIFACT_DIR").unwrap_or_else(|| build_dir.join("artifacts"));
         let image_dir = env_path("IMAGE_DIR").unwrap_or_else(|| build_dir.join("image"));
+        let data_image_dir =
+            env_path("DATA_IMAGE_DIR").unwrap_or_else(|| build_dir.join("data-image"));
         let system_disk_image =
             env_path("SYSTEM_DISK_IMAGE").unwrap_or_else(|| build_dir.join("rustos-system.img"));
         let esp_disk_image =
@@ -173,6 +178,7 @@ impl Config {
             artifact_dir,
             logs_dir,
             image_dir,
+            data_image_dir,
             system_disk_image,
             esp_disk_image,
         })

@@ -1,7 +1,7 @@
 //! Ring 0 POSIX Virtual File System (`/`, `/tmp`, `/dev/shm`, `/run`,
 //! `early_system`, `/proc`, `/sys`, and virtual `/dev/{null,zero,urandom,full}`).
 //!
-//! Persistent FAT32 `/data` and hardware device nodes (`/dev`, `/dev/dri*`,
+//! Persistent FAT32 `/partitions/*` and hardware device nodes (`/dev`, `/dev/dri*`,
 //! `/dev/input*`, unknown `/dev/*`) route explicitly to `vfsd` so driver domains
 //! and block isolation stay in Ring 3.
 
@@ -800,14 +800,14 @@ fn is_tmp_mount_point(abs: &str) -> bool {
 
 /// Roots whose namespace belongs to vfsd. A kernel-held mount or node below
 /// one of them (`/dev/shm`, the virtual device nodes) is claimed first.
-const VFSD_ROOTS: [&str; 5] = [
-    "/data",
+const VFSD_ROOTS: [&str; 4] = [
     "/dev",
     // Device-identity sysfs (`/sys/dev/char/<maj>:<min>/...`, `/sys/bus/*`) is
     // vfsd policy fed by kernel facts; the kernel serves only the CPU tree.
     "/sys/dev",
     "/sys/bus",
-    // The drive-letter namespace belongs to vfsd.
+    // The partition/drive-letter namespace (`/partitions/C`, `/partitions/D`, ...)
+    // belongs to vfsd.
     rustos_user_abi::platform::layout::DRIVES_ROOT,
 ];
 
@@ -926,7 +926,7 @@ fn check_symlink_at(cand: &str, caller_pid_cache: &mut Option<u64>) -> Result<Op
 }
 
 /// Resolves `(dirfd, raw_path)` with full symlink traversal across Ring 0 mounts
-/// (`/tmp`, `/dev/shm`, `/run`, `/proc`). If resolution crosses into `/data*` or a
+/// (`/tmp`, `/dev/shm`, `/run`, `/proc`). If resolution crosses into `/partitions*` or a
 /// non-emulated `/dev/*` node, returns `PathRoute::Remote` with the resolved path.
 pub fn resolve_route(
     dirfd: i64,
@@ -2271,14 +2271,14 @@ mod routing_tests {
         for local in ["/tmp", "/tmp/a", "/run/user", "/dev/shm", "/dev/shm/x", "/dev/null", "/dev/urandom", "/proc/1", "/etc"] {
             assert!(!is_remote_namespace_path(local), "{local} is kernel-held");
         }
-        for remote in ["/data", "/data/x", "/dev", "/dev/tty", "/dev/null/x", "/dev/dri/renderD128", "/sys/dev/char/1:3", "/sys/bus/pci", "/sys/bus"] {
+        for remote in ["/partitions", "/partitions/C", "/partitions/C/x", "/dev", "/dev/tty", "/dev/null/x", "/dev/dri/renderD128", "/sys/dev/char/1:3", "/sys/bus/pci", "/sys/bus"] {
             assert!(is_remote_namespace_path(remote), "{remote} belongs to vfsd");
         }
     }
 
     #[test]
     fn a_shared_textual_prefix_is_not_below_the_root() {
-        for sibling in ["/tmpfoo", "/devx", "/dev/shmx", "/datax", "/sys/devices", "/sys/busy"] {
+        for sibling in ["/tmpfoo", "/devx", "/dev/shmx", "/partitionsx", "/sys/devices", "/sys/busy"] {
             assert!(match_tmp_mount(sibling).is_none(), "{sibling}");
         }
         assert!(!is_remote_namespace_path("/devx") && !is_remote_namespace_path("/sys/devices"));

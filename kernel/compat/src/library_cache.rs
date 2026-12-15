@@ -701,8 +701,9 @@ impl Registry {
         true
     }
 
-    /// Creates the demand object of one attested immutable file. Evicts least
-    /// recently used demand objects when the object bound is reached.
+    /// Creates the demand object of one attested file that allows demand
+    /// mapping (`is_immutable()` or generation-guarded `DEMAND_MAP`). Evicts
+    /// least recently used demand objects when the object bound is reached.
     pub(crate) fn create_demand<S: PageSources>(
         &mut self,
         sources: &S,
@@ -710,7 +711,7 @@ impl Registry {
         group: usize,
         file: &VfsFileIdentityWire,
     ) -> Result<u64, LibraryError> {
-        if !owner.is_valid() || !file.is_canonical() || !file.is_immutable() {
+        if !owner.is_valid() || !file.is_canonical() || !file.allows_demand_map() {
             return Err(LibraryError::Invalid);
         }
         self.drop_foreign_owner(owner);
@@ -912,15 +913,15 @@ pub(crate) enum BindDecision {
 }
 
 /// Pure decision core of the bind: which registry object, if any, a vfsd
-/// attestation selects. Every identity field and the immutable-mount flag must
-/// agree, and the length vfsd attested must be the length the guest sees.
+/// attestation selects. Every identity field and demand-mapping eligibility
+/// must agree, and the length vfsd attested must be the length the guest sees.
 pub(crate) fn decide_bind(
     registry: &Registry,
     file: &VfsFileIdentityWire,
     guest_len: u64,
 ) -> BindDecision {
     let registry_epoch = registry.epoch();
-    if !file.is_canonical() || !file.is_immutable() || file.len != guest_len {
+    if !file.is_canonical() || !file.allows_demand_map() || file.len != guest_len {
         return BindDecision::NotEligible { registry_epoch };
     }
     match registry.find(file) {
@@ -1561,6 +1562,27 @@ mod tests {
         registry.retire_owner(o);
         assert_eq!(registry.demand_census(), (0, 0));
         assert_eq!(registry.view(handle), Err(LibraryError::Stale));
+    }
+
+    #[test]
+    fn mutable_demand_objects_require_demand_flag_and_generation_match() {
+        let (mut registry, model) = (Registry::new(), Model::default());
+        let o = owner(1);
+        let plain_mutable = VfsFileIdentityWire {
+            flags: rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME,
+            ..demand_file(7, 4096)
+        };
+        assert_eq!(registry.create_demand(&model, o, 0, &plain_mutable), Err(LibraryError::Invalid));
+        let guarded_mutable = VfsFileIdentityWire {
+            flags: rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME
+                | rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_DEMAND_MAP,
+            generation: 10,
+            ..demand_file(9, 4096)
+        };
+        let mut_handle = registry.create_demand(&model, o, 0, &guarded_mutable).unwrap();
+        assert_eq!(decide_bind(&registry, &guarded_mutable, 4096), BindDecision::Bound(mut_handle));
+        let revoked_mutable = VfsFileIdentityWire { generation: 11, ..guarded_mutable };
+        assert!(matches!(decide_bind(&registry, &revoked_mutable, 4096), BindDecision::NotEligible { .. }));
     }
 
     #[test]

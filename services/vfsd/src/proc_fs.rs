@@ -1344,13 +1344,13 @@ mod tests {
         };
         let live = [
             info("/", "vfat", true),
-            info("/data", "vfat", false),
+            info("/partitions/C", "vfat", false),
             info("/dev/shm", "tmpfs", false),
             info("/run", "tmpfs", false),
             info("/tmp", "tmpfs", false),
         ];
         let mounts = String::from_utf8(format_mounts(&live)).unwrap();
-        assert!(mounts.starts_with("boot / vfat ro 0 0\ndata /data vfat rw 0 0\n"));
+        assert!(mounts.starts_with("boot / vfat ro 0 0\ndata /partitions/C vfat rw 0 0\n"));
         assert!(mounts.contains("tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"));
         assert!(mounts.contains("tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"));
         assert!(mounts.contains("tmpfs /run tmpfs rw,nosuid,nodev 0 0\n"));

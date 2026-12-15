@@ -12,7 +12,7 @@ pub(crate) fn after_launch(exec: &str) {
     let Some(path) = mapping_path.or(option_env!("RUSTOS_RUNTIME_IMAGE_PROBE")) else {
         return;
     };
-    if exec.trim_start_matches('/') != "apps/wayclick/wayclick.elf"
+    if exec.trim_start_matches('/') != "partitions/C/apps/wayclick/wayclick.elf"
         || STARTED.swap(true, Ordering::AcqRel)
     {
         return;

@@ -550,7 +550,8 @@ pub(super) fn smp_iteration_is_bounded_and_cannot_claim_acceptance() {
 pub(super) fn smp_ring3_qualification_has_exact_private_kvm_admission() {
     let default_options = parse_smoke_options(Vec::new().into_iter()).unwrap();
     assert!(!default_options.smp_ring3_qualification);
-    assert!(!default_options.dvm_block_shmem);
+    assert!(default_options.dvm_block_shmem);
+    assert!(default_options.writable_storage);
     let nonqualification = parse_smoke_options(
         vec![
             "--rustos-vcpus".into(),
@@ -563,7 +564,8 @@ pub(super) fn smp_ring3_qualification_has_exact_private_kvm_admission() {
     )
     .unwrap();
     assert!(!nonqualification.smp_ring3_qualification);
-    assert!(!nonqualification.dvm_block_shmem);
+    assert!(nonqualification.dvm_block_shmem);
+    assert!(nonqualification.writable_storage);
 
     for rustos_vcpus in ["1", "2", "4", "8"] {
         let qualified = parse_smoke_options(
@@ -583,6 +585,7 @@ pub(super) fn smp_ring3_qualification_has_exact_private_kvm_admission() {
         assert!(qualified.smp_iteration);
         assert!(qualified.smp_ring3_qualification);
         assert!(qualified.dvm_block_shmem);
+        assert!(!qualified.writable_storage);
         assert_eq!(
             qualified.smp_evidence_cohort.as_deref(),
             Some("0123456789abcdef0123456789abcdef")

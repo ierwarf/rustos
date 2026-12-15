@@ -737,11 +737,11 @@ fn broker_bind_library_inner(
         },
     };
     // No pager-warmed object matches. For a large private mapping of an exactly
-    // attested immutable file, create the file's demand object instead; the map
-    // that follows fills it and every later mapping of the file aliases it.
+    // attested file allowing demand mapping, create the file's demand object
+    // instead; the map that follows fills it and every later mapping aliases it.
     let decision = match (decision, attested) {
         (BindDecision::NotEligible { .. }, file)
-            if demand_requested && file.is_immutable() && file.len == snapshot.len =>
+            if demand_requested && file.allows_demand_map() && file.len == snapshot.len =>
         {
             match create_demand_object(&file) {
                 Some(object) => BindDecision::Bound(object),
@@ -751,7 +751,7 @@ fn broker_bind_library_inner(
         _ => decision,
     };
     if matches!(decision, BindDecision::NotEligible { .. }) {
-        if attested.is_immutable() {
+        if attested.allows_demand_map() {
             record_library_bind_mismatch(&attested, snapshot.len);
         }
         crate::library_cache::note_decline(

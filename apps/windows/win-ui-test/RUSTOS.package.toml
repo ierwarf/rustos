@@ -10,6 +10,7 @@ extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows", "-luser32", "-lgdi32
 
 [install]
 path = "apps/windows/win-ui-test/win-ui-test.exe"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "win ui test"

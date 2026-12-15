@@ -9,6 +9,7 @@ source = "winmain.c"
 
 [install]
 path = "apps/windows/userdemo2/userdemo2.exe"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "userdemo2.exe"

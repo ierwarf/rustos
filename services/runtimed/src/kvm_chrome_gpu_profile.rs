@@ -3,7 +3,7 @@
 
 pub(super) fn args(video_threads: Option<u8>) -> Vec<String> {
     let mut argv: Vec<String> = [
-        "/apps/chrome/chrome",
+        "/partitions/C/apps/chrome/chrome",
         "--ozone-platform=wayland",
         "--no-sandbox", // existing compatibility limit; xtask removes all network devices
         "--disable-background-networking",
@@ -32,9 +32,11 @@ pub(super) fn env() -> Vec<String> {
     [
         "GSETTINGS_BACKEND=memory",
         "GIO_USE_VFS=local",
-        // The private virgl-only Mesa (apps/mesavirgl): its EGL and GBM sit
-        // beside the glvnd vendor file and GBM backend directory.
-        "LD_LIBRARY_PATH=/apps/mesavirgl/lib",
+        // The private virgl-only Mesa (apps/mesavirgl) and Chrome's C: library
+        // closure (`/partitions/C/apps/chrome/lib`): EGL/GBM sit beside the
+        // glvnd vendor file and GBM backend directory.
+        "LD_LIBRARY_PATH=/partitions/C/apps/chrome/lib:/apps/mesavirgl/lib",
+        "QT_PLUGIN_PATH=/partitions/C/apps/chrome/lib/qt5/plugins",
         "__EGL_VENDOR_LIBRARY_DIRS=/apps/mesavirgl/share/glvnd/egl_vendor.d",
         "GBM_BACKENDS_PATH=/apps/mesavirgl/lib/gbm",
     ]
@@ -51,7 +53,7 @@ mod tests {
     fn diagnostic_uses_local_content_and_does_not_force_software_gpu() {
         let args = args(Some(16));
         assert!(args.iter().any(|arg| arg == "--video-threads=16"));
-        assert_eq!(args[0], "/apps/chrome/chrome");
+        assert_eq!(args[0], "/partitions/C/apps/chrome/chrome");
         assert_eq!(args.last().unwrap(), "file:///system/registry/system/chrome-gpu-probe-v1.html");
         assert!(
             args.iter().map(|arg| arg.len() + 1).sum::<usize>()

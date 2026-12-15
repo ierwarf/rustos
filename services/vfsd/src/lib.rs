@@ -1080,12 +1080,12 @@ mod tests {
     fn executable_snapshot_marker_binds_source_and_mount_identity() {
         assert_eq!(
             executable_snapshot_marker(
-                "apps/wayclick/wayclick.elf",
+                "partitions/C/apps/wayclick/wayclick.elf",
                 916_224,
                 ExecutableSnapshotBacking::DvmVolume,
                 7,
             ),
-            "vfsd: executable snapshot sealed path=apps/wayclick/wayclick.elf bytes=916224 backing=dvm-volume mount_generation=7"
+            "vfsd: executable snapshot sealed path=partitions/C/apps/wayclick/wayclick.elf bytes=916224 backing=dvm-volume mount_generation=7"
         );
     }
     #[test]

@@ -10,6 +10,7 @@ extra_args = ["-O2", "-pthread"]
 
 [install]
 path = "apps/waitprobe/waitprobe.elf"
+partition = "data"
 
 # Wait/wake latency probe (timer precision, blocking wakeups, signal delivery).
 # Run in KVM with `cargo xtask kvm-smoke --launch-desktop waitprobe.desktop

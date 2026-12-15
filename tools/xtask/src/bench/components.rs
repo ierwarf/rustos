@@ -262,7 +262,7 @@ pub(crate) fn bench_components(config: &Config, vcpus: u8, timeout: u64) -> Resu
         && kernel_hash == sha256(&fs::read(config.build_dir.join("image/nucleus.elf"))?)
         && app_hash
             == sha256(&fs::read(
-                config.build_dir.join("image/apps/ipcbench/ipcbench.elf"),
+                config.data_image_dir.join("apps/ipcbench/ipcbench.elf"),
             )?);
     let faults = runtime_fault(&log);
     let launch_acceptable_for_diagnostic =

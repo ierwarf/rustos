@@ -255,7 +255,15 @@ fn expand_paths(value: &str, origin: &Path) -> Result<Vec<PathBuf>> {
 }
 pub(super) fn image_path(root: &Path, virtual_path: &Path) -> Result<PathBuf> {
     let rel = virtual_path.strip_prefix("/")?;
-    let candidate = root.join(rel);
+    image_rel_path(root, rel)
+}
+
+fn image_rel_path(root: &Path, rel: &Path) -> Result<PathBuf> {
+    let candidate = if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
     let mut ancestor = candidate.as_path();
     while std::fs::symlink_metadata(ancestor).is_err() {
         ancestor = ancestor
@@ -270,6 +278,19 @@ pub(super) fn image_path(root: &Path, virtual_path: &Path) -> Result<PathBuf> {
         candidate.display()
     );
     Ok(candidate)
+}
+
+fn partition_host_path(
+    image: &Path,
+    data_image: Option<&Path>,
+    virtual_path: &Path,
+) -> Result<PathBuf> {
+    if let Some(data_dir) = data_image
+        && let Ok(rel) = virtual_path.strip_prefix("/partitions/C")
+    {
+        return image_rel_path(data_dir, rel);
+    }
+    image_path(image, virtual_path)
 }
 fn inspect(path: &Path) -> Result<Dynamic> {
     parse_elf(&fs::read(path).with_context(|| format!("read {}", path.display()))?)
@@ -297,14 +318,21 @@ impl RuntimeBaseline {
     }
 }
 
-fn collect_bundle_elfs(image: &Path, bundle: &Path, objects: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_bundle_elfs(
+    image: &Path,
+    data_image: Option<&Path>,
+    bundle: &Path,
+    objects: &mut Vec<PathBuf>,
+) -> Result<()> {
     use std::io::Read;
-    let path = image_path(image, bundle)?;
+    let path = partition_host_path(image, data_image, bundle)?;
     let metadata = fs::symlink_metadata(&path)?;
     if metadata.is_dir() {
         let mut entries = fs::read_dir(&path)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries { collect_bundle_elfs(image, &bundle.join(entry.file_name()), objects)?; }
+        for entry in entries {
+            collect_bundle_elfs(image, data_image, &bundle.join(entry.file_name()), objects)?;
+        }
     } else {
         ensure!(!metadata.is_symlink() || !path.is_dir(), "directory symlink in prebuilt bundle");
         ensure!(path.is_file(), "non-file prebuilt bundle entry {}", path.display());
@@ -327,10 +355,14 @@ pub(super) fn stage_prebuilt_app_runtime_libraries(
     manifests: &[PackageManifest],
 ) -> Result<Vec<PathBuf>> {
     let mut apps = Vec::new();
+    let data_image = config.data_image_dir.is_dir().then_some(config.data_image_dir.as_path());
     for m in manifests {
-        if m.build.builder == BuilderKind::PrebuiltApp && m.artifact_path(config).exists() {
-            let root = safe_virtual(Path::new(&format!("/{}", m.install.path.trim_start_matches('/'))))?;
-            collect_bundle_elfs(&config.image_dir, &root, &mut apps)?;
+        if m.build.builder == BuilderKind::PrebuiltApp && m.stage_path(config).exists() {
+            let root = safe_virtual(Path::new(&format!(
+                "/{}",
+                m.runtime_path(&m.install.path).trim_start_matches('/')
+            )))?;
+            collect_bundle_elfs(&config.image_dir, data_image, &root, &mut apps)?;
         }
     }
     apps.sort();
@@ -350,6 +382,48 @@ pub(super) fn stage_prebuilt_app_runtime_libraries(
         .context("run verified Noble runtime provisioner")?;
     ensure!(status.success(), "Noble runtime provisioning failed");
     let source = config.build_dir.join("runtime-libs/noble/root");
+    // Shared OS-level Linux desktop runtime (XKB, Noto fonts, UTF-8 locales,
+    // gconv) lives on the system partition so applications on C: share it just
+    // like on native Linux.
+    let xkb = Path::new("/usr/share/X11/xkb");
+    let from = image_path(&source, xkb)?;
+    let to = image_path(&config.image_dir, xkb)?;
+    ensure!(from.join("rules/evdev").is_file(), "missing authenticated XKB rules");
+    ensure!(!to.exists(), "refusing to overwrite staged XKB data");
+    super::copy_tree_files(&from, &to)?;
+
+    let noto_fonts = Path::new("/usr/share/fonts");
+    let fonts_from = image_path(&source, noto_fonts)?;
+    let fonts_to = image_path(&config.image_dir, noto_fonts)?;
+    ensure!(
+        fonts_from.join("opentype/noto/NotoSansCJK-Regular.ttc").is_file()
+            && fonts_from.join("truetype/noto/NotoSans-Regular.ttf").is_file()
+            && fonts_from.join("truetype/noto/NotoColorEmoji.ttf").is_file(),
+        "missing authenticated Noto multilingual/CJK/emoji fonts"
+    );
+    super::copy_tree_files(&fonts_from, &fonts_to)?;
+
+    let locales = Path::new("/usr/lib/locale");
+    let locales_from = image_path(&source, locales)?;
+    let locales_to = image_path(&config.image_dir, locales)?;
+    ensure!(
+        locales_from.join("locale-archive").is_file()
+            && locales_from.join("C.utf8/LC_CTYPE").is_file(),
+        "missing authenticated glibc UTF-8 locales"
+    );
+    ensure!(!locales_to.exists(), "refusing to overwrite staged locales");
+    super::copy_tree_files(&locales_from, &locales_to)?;
+
+    let gconv = Path::new("/usr/lib/x86_64-linux-gnu/gconv");
+    let gconv_from = image_path(&source, gconv)?;
+    let gconv_to = image_path(&config.image_dir, gconv)?;
+    ensure!(
+        gconv_from.join("gconv-modules").is_file() && gconv_from.join("EUC-KR.so").is_file(),
+        "missing authenticated glibc gconv modules"
+    );
+    ensure!(!gconv_to.exists(), "refusing to overwrite staged gconv modules");
+    super::copy_tree_files(&gconv_from, &gconv_to)?;
+
     if apps.iter().any(|app| app == Path::new("/apps/chrome/chrome")) {
         // Qt loads these via its plugin directories, not Chrome's DT_NEEDED.
         // Admit each as an explicit relocation root before final cache checks.
@@ -363,46 +437,8 @@ pub(super) fn stage_prebuilt_app_runtime_libraries(
             &nss_dlopen_roots()?,
             "NSS module",
         )?);
-        let xkb = Path::new("/usr/share/X11/xkb");
-        let from = image_path(&source, xkb)?;
-        let to = image_path(&config.image_dir, xkb)?;
-        ensure!(from.join("rules/evdev").is_file(), "missing authenticated XKB rules");
-        ensure!(!to.exists(), "refusing to overwrite staged XKB data");
-        super::copy_tree_files(&from, &to)?;
-
-        let noto_fonts = Path::new("/usr/share/fonts");
-        let fonts_from = image_path(&source, noto_fonts)?;
-        let fonts_to = image_path(&config.image_dir, noto_fonts)?;
-        ensure!(
-            fonts_from.join("opentype/noto/NotoSansCJK-Regular.ttc").is_file()
-                && fonts_from.join("truetype/noto/NotoSans-Regular.ttf").is_file()
-                && fonts_from.join("truetype/noto/NotoColorEmoji.ttf").is_file(),
-            "missing authenticated Noto multilingual/CJK/emoji fonts"
-        );
-        super::copy_tree_files(&fonts_from, &fonts_to)?;
-
-        let locales = Path::new("/usr/lib/locale");
-        let locales_from = image_path(&source, locales)?;
-        let locales_to = image_path(&config.image_dir, locales)?;
-        ensure!(
-            locales_from.join("locale-archive").is_file()
-                && locales_from.join("C.utf8/LC_CTYPE").is_file(),
-            "missing authenticated glibc UTF-8 locales"
-        );
-        ensure!(!locales_to.exists(), "refusing to overwrite staged locales");
-        super::copy_tree_files(&locales_from, &locales_to)?;
-
-        let gconv = Path::new("/usr/lib/x86_64-linux-gnu/gconv");
-        let gconv_from = image_path(&source, gconv)?;
-        let gconv_to = image_path(&config.image_dir, gconv)?;
-        ensure!(
-            gconv_from.join("gconv-modules").is_file() && gconv_from.join("EUC-KR.so").is_file(),
-            "missing authenticated glibc gconv modules"
-        );
-        ensure!(!gconv_to.exists(), "refusing to overwrite staged gconv modules");
-        super::copy_tree_files(&gconv_from, &gconv_to)?;
     }
-    resolve_closures(&config.image_dir, &source, &apps)?;
+    resolve_closures(&config.image_dir, data_image, &source, &apps)?;
     Ok(apps)
 }
 
@@ -453,7 +489,12 @@ fn stage_dlopen_roots(
     Ok(roots.to_vec())
 }
 
-fn resolve_closures(image: &Path, source: &Path, apps: &[PathBuf]) -> Result<()> {
+fn resolve_closures(
+    image: &Path,
+    data_image: Option<&Path>,
+    source: &Path,
+    apps: &[PathBuf],
+) -> Result<()> {
     for app in apps {
         let mut queue = VecDeque::from([(app.clone(), Vec::<PathBuf>::new())]);
         let mut visited = HashSet::new();
@@ -462,7 +503,7 @@ fn resolve_closures(image: &Path, source: &Path, apps: &[PathBuf]) -> Result<()>
             if !visited.insert(object.clone()) {
                 continue;
             }
-            let info = inspect(&image_path(image, &object)?)?;
+            let info = inspect(&partition_host_path(image, data_image, &object)?)?;
             let origin = object.parent().context("object has no parent")?;
             let own_rpath = if info.runpath.is_none() {
                 info.rpath
@@ -588,7 +629,16 @@ fn verify_baseline_resolution(image: &Path, trace: &str, baseline: &RuntimeBasel
     Ok(resolutions)
 }
 
+#[cfg(test)]
 pub(super) fn verify_relocations(image: &Path, apps: &[PathBuf]) -> Result<Vec<super::library_cache::LibraryUse>> {
+    verify_relocations_with_data(image, None, apps)
+}
+
+pub(super) fn verify_relocations_with_data(
+    image: &Path,
+    data_image: Option<&Path>,
+    apps: &[PathBuf],
+) -> Result<Vec<super::library_cache::LibraryUse>> {
     use std::os::unix::fs::PermissionsExt;
     // Image staging does not retain executable mode. Bind an executable copy of
     // the *same* signed loader over its image path inside the isolated root.
@@ -601,18 +651,34 @@ pub(super) fn verify_relocations(image: &Path, apps: &[PathBuf]) -> Result<Vec<s
     let mut uses = Vec::new();
     let mut dlopen_roots = qt_wayland_plugin_roots()?;
     dlopen_roots.extend(nss_dlopen_roots()?);
+    let bind_data = data_image.filter(|dir| dir.is_dir());
     for app in apps {
-        let info = inspect(&image_path(image, app)?)?;
+        let info = inspect(&partition_host_path(image, bind_data, app)?)?;
         let interpreter = info.interp.as_deref().unwrap_or(LOADER);
         ensure!(fs::read(image_path(image, Path::new(interpreter))?)? == fs::read(&loader)?,
             "PT_INTERP is not the image loader baseline for {}", app.display());
-        let output = std::process::Command::new("bwrap")
-            .args(["--die-with-parent", "--unshare-all", "--ro-bind"])
-            .arg(image)
-            .arg("/")
-            .arg("--ro-bind")
-            .arg(&copy)
-            .arg(interpreter)
+        let mut cmd = std::process::Command::new("bwrap");
+        cmd.args(["--die-with-parent", "--unshare-all"]);
+        if let Some(data_dir) = bind_data {
+            cmd.args(["--tmpfs", "/"]);
+            let mut entries = fs::read_dir(image)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let name = entry.file_name();
+                if name == "partitions" {
+                    continue;
+                }
+                let target = Path::new("/").join(&name);
+                cmd.arg("--ro-bind").arg(entry.path()).arg(target);
+            }
+            cmd.args(["--dir", "/partitions", "--ro-bind"])
+                .arg(data_dir)
+                .arg("/partitions/C");
+        } else {
+            cmd.arg("--ro-bind").arg(image).arg("/");
+        }
+        cmd.arg("--ro-bind").arg(&copy).arg(interpreter);
+        let output = cmd
             .args([
                 "--clearenv",
                 "--setenv",
@@ -716,9 +782,9 @@ mod tests {
         fixture(&image, "a", "liba.so");
         fixture(&image, "b", "libb.so");
         let apps = [PathBuf::from("/a/program"), PathBuf::from("/b/program")];
-        resolve_closures(&image, &source, &apps).unwrap();
+        resolve_closures(&image, None, &source, &apps).unwrap();
         fs::remove_file(image.join("b/libb.so")).unwrap();
-        let err = resolve_closures(&image, &source, &apps)
+        let err = resolve_closures(&image, None, &source, &apps)
             .unwrap_err()
             .to_string();
         assert!(err.contains("libb.so"), "{err}");
@@ -767,12 +833,12 @@ mod tests {
         fixture(tmp.path(), "bundle", "libhelper.so");
         fs::write(tmp.path().join("bundle/asset.dat"), b"asset").unwrap();
         let mut objects = Vec::new();
-        collect_bundle_elfs(tmp.path(), Path::new("/bundle"), &mut objects).unwrap();
+        collect_bundle_elfs(tmp.path(), None, Path::new("/bundle"), &mut objects).unwrap();
         assert!(objects.iter().any(|p| p.ends_with("program")));
         assert!(objects.iter().any(|p| p.ends_with("libhelper.so")));
         assert!(objects.iter().any(|p| p.ends_with("libprivate.so")));
         fs::write(tmp.path().join("bundle/truncated-helper"), b"\x7fELF").unwrap();
-        assert!(collect_bundle_elfs(tmp.path(), Path::new("/bundle"), &mut Vec::new()).is_err());
+        assert!(collect_bundle_elfs(tmp.path(), None, Path::new("/bundle"), &mut Vec::new()).is_err());
     }
 
     #[test]

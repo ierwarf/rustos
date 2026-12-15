@@ -5484,3 +5484,42 @@ Design: `chrome-gpu-acceleration-design.md` (revision 3, real-hardware basis,
   The two isolated regressions can corrupt or starve rendering; the original
   screenshot alone does not establish which path produced it. No physical GPU,
   full PR gate, or long-duration video result.
+
+## C:/D: are never written by xtask; external apps on C: (2026-12-15)
+
+- Decided with the user: `build`, `kvm-run` and `kvm-smoke` only touch the system
+  partition (P0). C:/D: hold only what a person puts there by hand; no `install-c`
+  command and no `data/` staging folder exist (an earlier automatic C: installer
+  was written and removed; its diff is not kept in the repository).
+- Done: `libs/runtime-control/src/external_apps.rs` scans `/data/apps/<name>/app.tsv`
+  (registry line format) and admits only manual, unprivileged launches of a program
+  inside its own folder; signed entries win id/package clashes. runtimed resolves an
+  unknown program id through it (`catalog::resolve_external_program`), uiserver's
+  launcher merges it and re-polls with backoff for a late C: mount. xtask: the Chrome
+  probes (`--chrome-gpu-launch-probe`, `--chrome-4k-probe`) require `--os-disk` and
+  expect `exec=/data/apps/chrome/chrome`; `--launch-desktop` accepts an id missing
+  from the staged registry when `--os-disk` is given. Unit tests: runtime-control,
+  xtask (506 pass).
+- Disconnected: Chrome/KakaoTalk are still staged into P0 (`/apps/...`) by the local
+  `RUSTOS.package.toml`; the C: layout has never been booted. Chrome's closure outside
+  the bundle is 107 libs / 111 MiB plus NSS dlopen modules, Qt Wayland plugins, XKB
+  data, Noto fonts, glibc locales and gconv (`stage/runtime_libs.rs` stages them only
+  when `/apps/chrome/chrome` is staged); a self-contained C: folder needs them all
+  plus env overrides (LD_LIBRARY_PATH, LOCPATH, GCONV_PATH, XKB_CONFIG_ROOT, fontconfig).
+  Once proven, delete the Chrome branches of `stage_prebuilt_app_runtime_libraries`.
+- Unverified: no KVM boot ran after these edits; the `--chrome-gpu-launch-probe`
+  failure (`virtgpu ... errno=5`, hang before kernel output) seen before this work was
+  never attributed. Chrome on mutable C: also loses the immutable-volume exec/pager
+  fast paths (unmeasured).
+- To write a file onto C: from the host there is no mtools/root here; a loop mount
+  with root, or `fatfs` code outside the repository, is needed.
+- **2026-12-15 completion (`/partitions/C`, `/partitions/D`, Chrome/KakaoTalk on C:, optimization):**
+  - Migrated partition/drive mounts from `/data`/`/drives/...` to colon-free `/partitions/C`, `/partitions/D`.. (preserving Windows `C:\`/`D:\` translation; avoiding `:` splitting in POSIX `LD_LIBRARY_PATH`/`QT_PLUGIN_PATH`/`PATH`). Fixed `virtual_fs.rs::with_root_dir_entries` (`"partitions"` missing) and `state_checkpoint.rs::is_volatile_mount_path` (only exact `/partitions` volatile), `launch_profile.rs` `is_volatile_tmpfs(statfs)`, `stage/runtime_libs.rs` (OS P0 always stages XKB/Noto/locale/gconv when a prebuilt app like `mesavirgl` is staged), `kvm_chrome_gpu_profile.rs` (`QT_PLUGIN_PATH`, `LD_LIBRARY_PATH`), and `apps/{chrome,kakaotalk}/{README.md,app.tsv.example}`.
+  - Enabled generation-guarded mutable-volume `State::Demand` paging (`VFS_FILE_IDENTITY_FLAG_DEMAND_MAP`), clean mutable `file_bytes_cache` + `ReadAheadWindow`, and larger `storage-fat` `dir_cache`/`dir_index`/`READ_WINDOW_COUNT`.
+  - Measured 8-vCPU KVM (`build/test-disks/os-apps.img`): Chrome `--chrome-gpu-launch-probe` launch->WebGL pass `3.956 s -> 2.891 s` (`storaged` reads `26,624 -> 20,480`, stalls `3.687 s -> 1.925 s`, `pager-file` `9.52 MB -> 46.02 MB`); KakaoTalk `kakaotalk.desktop` launch->first frame `9.124 s -> 8.144 s` (`storaged` reads `35,840 -> 7,168`, `pager-file` `37.57 MB -> 66.77 MB`).
+  - Verified C:/D: persistence (`--chrome-compat-probe` `first` & `second`), `nt-probe.desktop` with `--os-disk` + `--disk`, and 1-vCPU `kvm-smoke` on the final build (`~/.local/share/rustos-disks/os.img` untouched; test images remain in `build/test-disks/`).
+- **2026-12-15 completion (Android-style P0 vs `C:` separation & default disk-backed `kvm-smoke`):**
+  - Added `InstallPartition::{System, Data}` (`partition = "data"` in `[install]`) and `Config::data_image_dir` (`build/data-image`). Moved all 24 non-system Ring 3 app/probe packages (`shell`, `wayclick`, `bc`, `diskbench`, `dlbench`, `execsmoke`, `waitprobe`, `windows/*`, `abifuzz`, `chromeprobe`, `faultprobe`, `gpupoolprobe`, `ipcbench`, `libmapprobe`, `localfdprobe`, `netprobe`, `oomhog`, `procstress`, `virtgpuprobe`) out of P0 (`build/image/apps`) into `build/data-image/apps` and updated staged desktop/startup/launch registries and runtime path checks (`kernel/compat/src/user/syscall/linux/debug_ops.rs::first_frame_source`, `services/loaderd/src/application_jobs.rs` + `formal/implementation-mutations.tsv` lines 69-70, `services/vfsd/src/state_storage.rs`, `services/runtimed/src/image_probe.rs`, `apps/{execsmoke,localfdprobe,ipcbench}`, `tools/xtask/src/{bench,native_abi,stage}`). Only `apps/mesavirgl` (vendor GPU `.so` bundle) and `apps/smpqual` (formally pinned in `early-system.img` / `SmpRing3Qualification.tla`) remain in P0 `apps/`.
+  - Updated `kvm-smoke` (`tools/xtask/src/kvm/smoke_args.rs`, `layout.rs`, `disk_image.rs`) to attach a disk with writable `C:` populated from `build/data-image` by default (except `--kernel-stack-guard-fault-probe`, `--smp-ring3-qualification`, `--recovery-probe`, `--storage-dvm-expect-flush-fault` read-only/isolation proofs), and added `disk_image::sync_c_drive_dir` to sync staged `build/data-image` files onto ephemeral or `--os-disk` `C:` partitions without touching user data or external apps (`chrome`, `kakaotalk`).
+  - Added 1-time diagnostic rejection logging in `services/uiserver/src/app/bootstrap.rs` for `/partitions/C/apps/*/app.tsv` scans and installed Chrome/KakaoTalk onto `~/.local/share/rustos-disks/os.img` P1.
+  - Verified under KVM: bare `kvm-smoke --timeout 60`, `--gui-dvm-surfaces --hold-seconds 3`, `--chrome-compat-probe`, `--launch-desktop nt-probe.desktop`, `--launch-desktop execsmoke-1.desktop`, `--oom-hog`, `--local-fd-probe`, `--rustos-vcpus 8 --chrome-gpu-launch-probe --os-disk ~/.local/share/rustos-disks/os.img`, and `--os-disk ... --disk ~/.local/share/rustos-disks/d.img --launch-desktop kakaotalk.desktop`. Full `formal/verify-all.sh --profile pr` seal and `--recovery-probe` / `--smp-ring3-qualification` KVM re-runs remain unexecuted.

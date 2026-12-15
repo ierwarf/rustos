@@ -21,6 +21,34 @@ checkout without the import has no Chrome package and no download requirement.
 A changed package version requires an explicitly reviewed `--sha256` value.
 Existing imports are never overwritten implicitly.
 
+## Installing on `C:` by hand (no staging)
+
+Chrome can also live on the writable `C:` volume instead of the system
+partition. Nothing in `cargo xtask` writes `C:` or `D:` (build, `kvm-run` and
+`kvm-smoke` only rewrite the system partition), so this is a manual copy onto
+the disk image's `C:` partition:
+
+- `C:\apps\chrome` (`/partitions/C/apps/chrome`) holds the whole self-contained
+  folder: the `bundle/` contents, the shared libraries Chrome needs in `lib/`
+  (the launch environment puts it first on `LD_LIBRARY_PATH`), and `app.tsv`,
+  copied from [`app.tsv.example`](app.tsv.example).
+- The runtime reads `/partitions/C/apps/*/app.tsv` when a program is requested
+  (runtimed) and keeps looking while uiserver runs (launcher). An entry from
+  `C:` is unsigned, so it may only be a manual, unprivileged launch of a
+  program inside its own folder, and a signed entry always wins a name clash
+  (`libs/runtime-control/src/external_apps.rs`).
+- `kvm-smoke --chrome-gpu-launch-probe` needs `--os-disk PATH` for a disk that
+  already carries the folder.
+
+**Not proven yet.** The staged build still installs Chrome under `/apps/chrome`
+because the closure it needs is larger than the library directory: on the
+current image 107 shared libraries (111 MiB) lie outside the bundle, and the
+build also supplies NSS dlopen modules, Qt Wayland plugins, XKB data, Noto
+fonts, glibc locales and gconv modules from the system partition. Moving
+Chrome to `C:` means placing all of that in the folder and pointing Chrome at
+it with environment variables; none of that has been booted. Until it has,
+keep the local `RUSTOS.package.toml` so Chrome stays in the system partition.
+
 `Google Chrome` appears on uiserver's desktop with a browser glyph. Its startup
 mode is **none**: no Chrome autostart file or boot/session launch is installed.
 The desktop action names the real `/apps/chrome/chrome` ELF, not the host shell

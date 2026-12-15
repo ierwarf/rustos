@@ -45,7 +45,7 @@ pub const DEFAULT_ZONE_NAME: &str = "UTC";
 pub const DEFAULT_USER_NAME: &str = "rustos";
 pub const DEFAULT_COMPUTER_NAME: &str = "RUSTOS";
 /// Host directory that backs `C:\` of the Windows personality.
-pub const DEFAULT_DRIVE_C: &str = "/drives/c";
+pub const DEFAULT_DRIVE_C: &str = "/partitions/C";
 /// Pixels per inch at 100%.
 pub const BASE_DPI: u32 = 96;
 
@@ -379,10 +379,10 @@ mod tests {
     #[test]
     fn identity_and_drive_c_default_and_override() {
         let default = parse_text(KOREA).unwrap().to_windows().unwrap();
-        assert_eq!((default.user(), default.computer(), default.drive_c()), ("rustos", "RUSTOS", "/drives/c"));
-        let text = format!("{KOREA}[identity]\nuser_name = hana\ncomputer_name = DESK-1\n[windows]\ndrive_c = /data/drive_c\n");
+        assert_eq!((default.user(), default.computer(), default.drive_c()), ("rustos", "RUSTOS", "/partitions/C"));
+        let text = format!("{KOREA}[identity]\nuser_name = hana\ncomputer_name = DESK-1\n[windows]\ndrive_c = /partitions/C/drive_c\n");
         let custom = parse_text(&text).unwrap().to_windows().unwrap();
-        assert_eq!((custom.user(), custom.computer(), custom.drive_c()), ("hana", "DESK-1", "/data/drive_c"));
+        assert_eq!((custom.user(), custom.computer(), custom.drive_c()), ("hana", "DESK-1", "/partitions/C/drive_c"));
         for (bad, expect) in [
             ("[identity]\nuser_name = a b\n", "`user_name` must be"),
             ("[identity]\ncomputer_name = SIXTEEN-CHARS-XX\n", "`computer_name` must be"),

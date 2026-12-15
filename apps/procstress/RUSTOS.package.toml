@@ -10,6 +10,7 @@ extra_args = ["-pthread"]
 
 [install]
 path = "apps/procstress/procstress.elf"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "Process stress"

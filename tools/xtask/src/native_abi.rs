@@ -172,7 +172,7 @@ pub(crate) fn check_native_abi_stamps(config: &Config) -> Result<()> {
 /// bootstrap-allowlist services `loaderd` never sees.
 pub(crate) fn verify_staged_native_elfs(config: &Config, manifests: &[PackageManifest]) -> Result<()> {
     for manifest in manifests.iter().filter(|m| is_native_package(m)) {
-        let image = manifest.image_path(config);
+        let image = manifest.stage_path(config);
         verify_native_elf_file(&image)
             .with_context(|| format!("native ABI stamp check of staged package {}", manifest.id))?;
     }

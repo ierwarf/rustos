@@ -203,7 +203,7 @@ const BOOT_STAGES: &[BootStage] = &[
     stage("uiserver-settled", "uiserver: readiness v1 state=ready"),
     stage(
         "wayclick-spawned",
-        "loaderd: spawn done exec=/apps/wayclick/wayclick.elf",
+        "loaderd: spawn done exec=/partitions/C/apps/wayclick/wayclick.elf",
     ),
     stage("wayclick-running", "wayclick: main enter"),
     stage("wayclick-first-frame", WAYCLICK_FIRST_FRAME_MARKER),
@@ -384,7 +384,7 @@ user-debug payload=devmgrd: service start\\n
 
     #[test]
     fn a_spawned_app_that_never_reached_main_is_named() {
-        let log = "uiserver: readiness v1 state=ready gen=13 assets=ready display=ready input=ready wayland=ready runtime=ready gpu=ready\nloaderd: spawn done exec=/apps/wayclick/wayclick.elf pid=83\n";
+        let log = "uiserver: readiness v1 state=ready gen=13 assets=ready display=ready input=ready wayland=ready runtime=ready gpu=ready\nloaderd: spawn done exec=/partitions/C/apps/wayclick/wayclick.elf pid=83\n";
         let progress = boot_progress(log);
         assert_eq!(progress.last_reached, Some("wayclick-spawned"));
         assert!(boot_progress(&format!("{log}wayclick: main enter\n")).last_reached

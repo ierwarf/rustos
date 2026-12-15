@@ -605,19 +605,24 @@ the read-only accelerator; TmpFs has it (next section).
   listings. `MountTable::mount_fat_disk_into` wraps the DVM block device in
   `SharedBlockDevice` and inspects partitions via `detect_partitions`:
   0 or 1 partition mounts `/` with `device_read_only`; 2+ partitions force
-  partition 0 read-only at `/` and mount partition 1 at `/data` with
-  `device_read_only` (so `/data` is writable when both the mount and DVM device
+  partition 0 read-only at `/` and mount partition 1 directly as `C:` at
+  `/partitions/C` (`DRIVE_C_MOUNT`) with
+  `device_read_only` (so `/partitions/C` is writable when both the mount and DVM device
   admit writes). If the second slice or FAT mount fails, `/` stays available,
-  but vfsd logs the distinct `/data` failure, omits that mount from listings,
-  and returns the saved error for `/data` and its descendants instead of
+  but vfsd logs the distinct `/partitions/C` failure, omits that mount from listings,
+  and returns the saved error for `/partitions/C` and its descendants instead of
   treating them as boot-volume paths. A disk without a second partition is
   distinct from a second partition that failed admission.
-- **Drive-letter namespace (`/drives`):** `/drives` is a vfsd carrier tmpfs.
-  `/drives/c` is the `/data` volume itself (`MountTable::drive_c_alias`) when a
+- **Drive-letter namespace (`/partitions`):** `/partitions` is a vfsd carrier tmpfs
+  (`DRIVES_ROOT`).
+  `/partitions/C` is the partition-1 volume (`DRIVE_C_MOUNT`) when a
   writable data partition mounted, else a 512 MiB RAM tmpfs mounted after disk admission
-  (`mount_drive_c_ram`, root mode 1777); a failed data mount makes `/drives/c` return
-  the saved error. Partitions beyond the second mount at `/drives/d`.. in order
-  (failures kept in `drive_failures`). The kernel routes `/drives` to vfsd like `/data`.
+  (`mount_drive_c_ram`, root mode 1777); a failed data mount makes `/partitions/C` return
+  the saved error. Partitions beyond the second mount at `/partitions/D`.. (uppercase letter)
+  in order (failures kept in `drive_failures`). POSIX mounts omit literal `:` because glibc
+  `LD_LIBRARY_PATH`, `PATH`, `QT_PLUGIN_PATH`, `XDG_DATA_DIRS`, and `DT_RPATH` split on `:`;
+  Windows drive letters (`C:\`, `D:\`) translate to `/partitions/C/...` and `/partitions/D/...`.
+  Only exact `/partitions` is volatile in checkpoints (`/partitions/C/...` and `/partitions/D/...` persist). The kernel routes `/partitions` to vfsd (`VFSD_ROOTS`).
   **Disk layout** (`tools/xtask/src/disk_image.rs`): the RustOS VM boots from an ESP disk
   (`build/rustos-esp.img`: GPT, one 64 MiB FAT32 partition, only `EFI/BOOT/BOOTX64.EFI`,
   never mounted by vfsd and never lettered) and the read-only system disk
@@ -626,7 +631,8 @@ the read-only accelerator; TmpFs has it (next section).
   (4 GiB fixed slot at LBA 2048, FAT32, attributes read-only|hidden|no-drive-letter,
   mounted read-only as `/`; everything in `build/image` except `EFI/`, rewritten by xtask
   every run, in place for an existing `--os-disk`) and P1 `RUSTOSC` (4 GiB FAT32 = `C:`,
-  `/data`, never touched by a refresh). FAT32 limits a file to 4 GiB, so `C:` cannot hold
+  `/partitions/C`, never touched by a refresh, holding `/partitions/C/apps/<pkg>` external
+  bundles and user profile data). FAT32 limits a file to 4 GiB, so `C:` cannot hold
   larger files. The system tree must fit the 4 GiB slot (xtask refuses a larger tree).
   Each further disk of the DVM block transport (see "Multi-disk DVM block transport",
   `--disk` files in attach order) is mounted behind the OS disk's letters
@@ -634,14 +640,14 @@ the read-only accelerator; TmpFs has it (next section).
   partition order, takes a letter, or the whole disk when it has no partition table.
   **Letter book** (`services/vfsd/src/drive_letters.rs`, `LetterBook`): a partition's letter
   is remembered by its GPT partition GUID (`storage_core::PartitionInfo::guid`; a disk with
-  no GPT is keyed by its FAT volume serial) in `/data/.rustos/drive-letters` (text, `d
+  no GPT is keyed by its FAT volume serial) in `/partitions/C/.rustos/drive-letters` (text, `d
   gpt:<guid>` / `e fat:<serial>` lines, written temp + rename, hidden/system directory),
-  loaded after `/data` mounts. A known partition keeps its letter regardless of attach
+  loaded after `/partitions/C` mounts. A known partition keeps its letter regardless of attach
   order; a new one gets the lowest free letter from `D:` (never `C:`) and is recorded;
   a partition that fails to mount keeps its recorded letter unassigned (`ENOENT`, logged),
   so later letters never shift. A partition without an identity, or a duplicate GUID, gets
   a transient letter that is not recorded. An existing book that cannot be read or parsed
-  is never overwritten; malformed lines are dropped and logged. No writable `/data` (RAM
+  is never overwritten; malformed lines are dropped and logged. No writable `/partitions/C` (RAM
   `C:`, read-only device, failed mount) means letters are not persisted. Letters stop at
   `Y:`; a disk that fails to mount is logged and skipped.
 - `vfsd` keys path caches (`metadata_cache`, `dir_entries_cache`,
@@ -650,7 +656,9 @@ the read-only accelerator; TmpFs has it (next section).
   ASCII/Unicode-insensitive mounts and preserves case for `Exact`). Every
   filesystem mutation invalidates the target and parent `CacheKey` entries
   (and matching subtree keys on directory/rename mutations); remounts clear all
-  caches via `invalidate_caches_if_remounted`.
+  caches via `invalidate_caches_if_remounted`. Clean, non-writable-open files
+  on mutable FAT volumes also participate in `file_bytes_cache`,
+  `ReadAheadWindow`, and generation-guarded `VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME | VFS_FILE_IDENTITY_FLAG_DEMAND_MAP` demand paging (`FatDisk` `MapRegistry` generation, while `is_immutable()` stays false).
 - **Directory iteration:** vfsd merges immediate mount children with the
   backing entries for node-, path- and virtual-backed directories. Namespace
   entries shadow equivalent backing names. `getdents64` returns opaque `d_off`
@@ -672,7 +680,7 @@ the read-only accelerator; TmpFs has it (next section).
 ### Ring-0 Compat VFS Overlay (`KernelVfs`)
 
 - **Compat namespace & open-description substrate (`kernel/compat/src/user/syscall/linux/kernel_vfs`):** Linux pathname resolution, open file descriptions (`O_PATH`, `O_CLOEXEC`, `O_APPEND`, `O_NONBLOCK`, `O_ACCMODE` flags), `cwd`, `TmpFs` mounts (`/tmp`, `/dev/shm`, `/run`), boot-image `EarlySystemCatalog` (`early_image`), synthetic `/`, `/proc`, `/sys`, `/dev/{null,zero,full,random,urandom}`, and POSIX/OFD/flock advisory locks execute directly in `kernel/compat` without per-syscall IPC round-trips to `vfsd`.
-- **Overlay split preserving Ring-3 owners:** Persistent storage volumes (`/data`, `/apps`, `/system/registry/...`, FAT32/VFS storage), hardware `/dev/*` (`devmgrd`, `/dev/dri*`, `/dev/input*`, DRM compat), and `inotify` remain owned by Ring-3 `vfsd` / `storaged` / `devmgrd` / DVM; requests outside local `KernelVfs` mounts fall back to the existing `vfsd` IPC/checkpoint protocol unchanged.
+- **Overlay split preserving Ring-3 owners:** Persistent storage volumes (`/partitions/C`, `/apps`, `/system/registry/...`, FAT32/VFS storage), hardware `/dev/*` (`devmgrd`, `/dev/dri*`, `/dev/input*`, DRM compat), and `inotify` remain owned by Ring-3 `vfsd` / `storaged` / `devmgrd` / DVM; requests outside local `KernelVfs` mounts fall back to the existing `vfsd` IPC/checkpoint protocol unchanged.
 - **Immutable `EarlySystemCatalog` & read-only image files:** `kernel/io-manager` stages `EarlySystemCatalog` entries directly from the authenticated boot image, preserving `lseek(SEEK_END)` local cursor updates and `i64` offset overflow checks (`EOVERFLOW`).
 
 ## Storage Surface (`storaged`)

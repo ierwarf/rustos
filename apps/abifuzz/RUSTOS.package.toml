@@ -10,6 +10,7 @@ source = "abifuzz.c"
 
 [install]
 path = "apps/abifuzz/abifuzz.elf"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "ABI fuzzer"

@@ -3303,7 +3303,7 @@ fn ensure_win_c_tree() {
     for dir in &dirs {
         match vfs_meta::kernel_vfs_mkdir_path(dir, 0o755) {
             Ok(()) | Err(LINUX_EEXIST) => {}
-            // The drive root is a mount point vfsd owns (`/drives/c`); a
+            // The drive root is a mount point vfsd owns (`/partitions/C`); a
             // filesystem refuses to create its own root, so its existence is
             // what counts.
             Err(_) if *dir == root && vfs_meta::kernel_vfs_statx_path(dir).is_ok() => {}
@@ -3365,14 +3365,15 @@ pub(super) fn translate_dos_path(dos_path: &str) -> (String, Option<String>) {
         let orig_rest = &dos_path[2..];
         return (String::from(orig_rest), None);
     }
-    // `D:` and later: the partitions vfsd mounts under `/drives/<x>`. Which
+    // `D:` and later: the partitions vfsd mounts under `/partitions/<X>`. Which
     // volume a letter names is vfsd's decision; the kernel only rewrites the
     // syntax. FAT folds case itself, so the tail keeps the caller's spelling.
     if let Some((letter, tail)) = drive_letter_split(dos_path) {
         let root = layout::DRIVES_ROOT;
+        let upper = letter.to_ascii_uppercase();
         let tail = tail.trim_start_matches('/');
         return (
-            if tail.is_empty() { format!("{root}/{letter}") } else { format!("{root}/{letter}/{tail}") },
+            if tail.is_empty() { format!("{root}/{upper}") } else { format!("{root}/{upper}/{tail}") },
             None,
         );
     }
@@ -7652,8 +7653,8 @@ mod tests {
         assert_eq!(root_dir, 0);
         assert_eq!(parsed, "renamed.txt");
         assert_eq!(
-            resolve_rename_target_posix("/data/dir/old.txt", root_dir, &parsed),
-            "/data/dir/renamed.txt"
+            resolve_rename_target_posix("/partitions/C/dir/old.txt", root_dir, &parsed),
+            "/partitions/C/dir/renamed.txt"
         );
     }
 
@@ -7743,9 +7744,9 @@ mod tests {
 
     #[test]
     fn later_drive_letters_map_to_the_vfsd_drive_namespace() {
-        assert_eq!(translate_dos_path("d:/Games/save.dat"), (String::from("/drives/d/Games/save.dat"), None));
-        assert_eq!(translate_dos_path("E:"), (String::from("/drives/e"), None));
-        assert_eq!(translate_dos_path("e:/"), (String::from("/drives/e"), None));
+        assert_eq!(translate_dos_path("d:/Games/save.dat"), (String::from("/partitions/D/Games/save.dat"), None));
+        assert_eq!(translate_dos_path("E:"), (String::from("/partitions/E"), None));
+        assert_eq!(translate_dos_path("e:/"), (String::from("/partitions/E"), None));
         // `Z:` stays the POSIX root; a relative name that merely starts like a
         // drive ("d:file") is not a drive-rooted path.
         assert_eq!(translate_dos_path("z:/etc/passwd"), (String::from("/etc/passwd"), None));

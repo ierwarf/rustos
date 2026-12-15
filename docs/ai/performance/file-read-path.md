@@ -439,3 +439,14 @@ Every final sequential write+sync boot exceeded the recorded Linux median
 (28,220 IOPS), and runs remained below the Linux reference. First/repeat
 read and random-read p99 regressed relative to `wb16`; these are unresolved,
 not evidence of global Linux parity.
+
+### Mutable `C:` (`/partitions/C`) external-app optimization (2026-12-15)
+
+When external apps (`Chrome`, `KakaoTalk`) run directly from the writable P1 partition (`/partitions/C/apps/...`) rather than read-only P0:
+- `libs/rustos-user-abi` keeps `is_immutable()` strictly false for mutable volumes and adds `VFS_FILE_IDENTITY_FLAG_DEMAND_MAP` (`allows_demand_map()`), while `services/vfsd` attests `VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME | VFS_FILE_IDENTITY_FLAG_DEMAND_MAP` using the file's live `FatDisk` `MapRegistry` generation only when `open_nodes` has zero `writable_refs`, `dirty_keys` is absent, and `SHARED_PATH_FILES` does not own the path. Any mutation revokes the `MapRegistry` generation so `library_cache` / `pagerd` (`file_source`) reject stale generations.
+- `services/vfsd` (`read_volume_slice_resolved`) also enables `file_bytes_cache` and `ReadAheadWindow` (`clean_cache::supply` + 32 KiB small-stream read-ahead) for clean, non-writable-open files on mutable FAT mounts (`!dirty_keys && writable_refs == 0`).
+- `libs/storage-fat` expands `dir_cache` from 256 (full-clear on overflow) to 1024 entries with oldest-stamp eviction, `MAX_DIR_INDEX_DIRS` from 32 to 128, and `READ_WINDOW_COUNT` from 32 to 64.
+
+Single-boot 8-vCPU KVM comparisons on `build/test-disks/os-apps.img`:
+- **Chrome (`/partitions/C/apps/chrome/chrome`, `--chrome-gpu-launch-probe`)**: launch-to-WebGL2-pass improved from **3.956 s** to **2.891 s** (`-27%`); `storaged` reads dropped `26,624 -> 20,480`, waits `2,902 -> 1,534`, storage stalls `3.687 s -> 1.925 s` (`-48%`), and `pager-file` demand-paged `9.52 MB -> 46.02 MB` (`256 -> 1,536` faults).
+- **KakaoTalk (`/partitions/C/apps/kakaotalk/KakaoTalk.exe`, `kakaotalk.desktop`)**: launch-to-first-GPU-frame improved from **9.124 s** to **8.144 s**; `storaged` reads dropped `35,840 -> 7,168` (`-80%`), `pager-file` demand-paged `37.57 MB -> 66.77 MB` (`1,024 -> 1,536` faults), and `storaged` `scheduling-budget-exhausted` events dropped from 3 to 0.

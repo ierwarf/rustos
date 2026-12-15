@@ -94,9 +94,9 @@ fn values(env: Vec<std::ffi::CString>) -> Vec<String> {
 fn persistent_profile_is_kept_when_the_data_volume_works() {
     let mut host = FakeHost::for_uid(1000);
     let env = values(build(&[], &staged_defaults(), &mut host).unwrap());
-    assert!(env.contains(&String::from("HOME=/data/home")));
-    assert!(env.contains(&String::from("XDG_CONFIG_HOME=/data/config")));
-    assert!(env.contains(&String::from("XDG_CACHE_HOME=/data/cache")));
+    assert!(env.contains(&String::from("HOME=/partitions/C/home")));
+    assert!(env.contains(&String::from("XDG_CONFIG_HOME=/partitions/C/config")));
+    assert!(env.contains(&String::from("XDG_CACHE_HOME=/partitions/C/cache")));
     assert!(env.contains(&String::from("XDG_RUNTIME_DIR=/run/user/1000")));
     assert!(env.contains(&String::from("TMPDIR=/tmp")));
     assert!(env.contains(&String::from("WAYLAND_DISPLAY=wayland-0")));
@@ -105,9 +105,9 @@ fn persistent_profile_is_kept_when_the_data_volume_works() {
     assert_eq!(
         host.calls,
         [
-            "persistent:/data/home",
-            "persistent:/data/config",
-            "persistent:/data/cache",
+            "persistent:/partitions/C/home",
+            "persistent:/partitions/C/config",
+            "persistent:/partitions/C/cache",
             "session:/run/user/1000",
             "bus:/run/user/1000",
             "temp:/tmp",
@@ -115,16 +115,16 @@ fn persistent_profile_is_kept_when_the_data_volume_works() {
     );
     assert_eq!(
         host.logs,
-        ["runtimed: profile root=/data reason=persistent-volume-writable uid=1000"]
+        ["runtimed: profile root=/partitions/C reason=persistent-volume-writable uid=1000"]
     );
 }
 
 #[test]
 fn unusable_data_volume_moves_the_whole_profile_to_a_verified_tmpfs_root() {
     let mut host = FakeHost::for_uid(1000)
-        .failing("/data/home", libc::EROFS)
-        .failing("/data/config", libc::EROFS)
-        .failing("/data/cache", libc::EROFS);
+        .failing("/partitions/C/home", libc::EROFS)
+        .failing("/partitions/C/config", libc::EROFS)
+        .failing("/partitions/C/cache", libc::EROFS);
     let env = values(build(&[], &staged_defaults(), &mut host).unwrap());
     for expected in [
         "HOME=/tmp/rustos-profile-1000/home",
@@ -133,7 +133,7 @@ fn unusable_data_volume_moves_the_whole_profile_to_a_verified_tmpfs_root() {
     ] {
         assert!(env.contains(&String::from(expected)), "{expected}");
     }
-    assert!(!env.iter().any(|item| item.contains("/data")), "{env:?}");
+    assert!(!env.iter().any(|item| item.contains("/partitions/C")), "{env:?}");
     let private: Vec<_> = host.calls.iter().filter(|c| c.starts_with("private:")).collect();
     assert_eq!(
         private,
@@ -148,16 +148,16 @@ fn unusable_data_volume_moves_the_whole_profile_to_a_verified_tmpfs_root() {
         host.logs,
         [
             "runtimed: profile root=/tmp/rustos-profile-1000 reason=persistent-unusable(\
-             /data/home:errno=30,/data/config:errno=30,/data/cache:errno=30) uid=1000"
+             /partitions/C/home:errno=30,/partitions/C/config:errno=30,/partitions/C/cache:errno=30) uid=1000"
         ]
     );
 }
 
 #[test]
 fn one_unusable_persistent_directory_moves_the_whole_profile() {
-    // A split profile (some keys on /data, some on /tmp) would make HOME and
+    // A split profile (some keys on C:, some on /tmp) would make HOME and
     // XDG_CACHE_HOME disagree about durability; the root is chosen once.
-    let mut host = FakeHost::for_uid(1000).failing("/data/cache", libc::ENOSPC);
+    let mut host = FakeHost::for_uid(1000).failing("/partitions/C/cache", libc::ENOSPC);
     let env = values(build(&[], &staged_defaults(), &mut host).unwrap());
     assert!(env.contains(&String::from("HOME=/tmp/rustos-profile-1000/home")));
     assert!(env.contains(&String::from("XDG_CACHE_HOME=/tmp/rustos-profile-1000/cache")));
@@ -166,9 +166,9 @@ fn one_unusable_persistent_directory_moves_the_whole_profile() {
 #[test]
 fn no_usable_root_fails_the_launch_with_the_real_errno() {
     let mut host = FakeHost::for_uid(1000)
-        .failing("/data/home", libc::ENOENT)
-        .failing("/data/config", libc::ENOENT)
-        .failing("/data/cache", libc::ENOENT)
+        .failing("/partitions/C/home", libc::ENOENT)
+        .failing("/partitions/C/config", libc::ENOENT)
+        .failing("/partitions/C/cache", libc::ENOENT)
         .failing("/tmp/rustos-profile-1000", libc::EROFS);
     assert_eq!(build(&[], &staged_defaults(), &mut host).unwrap_err(), libc::EROFS);
     assert!(host.logs[0].contains("profile root unavailable"), "{:?}", host.logs);
@@ -180,7 +180,7 @@ fn no_usable_root_fails_the_launch_with_the_real_errno() {
 
     // A fallback leaf failing after its root succeeded is equally fatal.
     let mut host = FakeHost::for_uid(1000)
-        .failing("/data/home", libc::ENODEV)
+        .failing("/partitions/C/home", libc::ENODEV)
         .failing("/tmp/rustos-profile-1000/config", libc::ENOSPC);
     assert_eq!(build(&[], &staged_defaults(), &mut host).unwrap_err(), libc::ENOSPC);
 }
@@ -295,13 +295,13 @@ fn resolver_never_expands_profile_root_without_a_selected_root() {
     // profile-rooted value always selects (and ensures) a root first.
     let mut host = FakeHost::for_uid(7);
     let env = resolve_launch_env(&["CACHE={profile_root}/a/b"], 0, &mut host).unwrap();
-    assert_eq!(env[0].to_str().unwrap(), "CACHE=/data/a/b");
-    assert_eq!(host.calls, ["persistent:/data/a/b"]);
+    assert_eq!(env[0].to_str().unwrap(), "CACHE=/partitions/C/a/b");
+    assert_eq!(host.calls, ["persistent:/partitions/C/a/b"]);
 }
 
 #[test]
 fn nested_fallback_suffix_verifies_every_component() {
-    let mut host = FakeHost::for_uid(7).failing("/data/a/b", libc::EROFS);
+    let mut host = FakeHost::for_uid(7).failing("/partitions/C/a/b", libc::EROFS);
     let env = resolve_launch_env(&["CACHE={profile_root}/a/b"], 0, &mut host).unwrap();
     assert_eq!(env[0].to_str().unwrap(), "CACHE=/tmp/rustos-profile-7/a/b");
     let private: Vec<_> = host.calls.iter().filter(|c| c.starts_with("private:")).collect();
@@ -318,16 +318,16 @@ fn nested_fallback_suffix_verifies_every_component() {
 #[test]
 fn ensure_dirs_reports_each_failure_and_keeps_going() {
     let mut seen = Vec::new();
-    let failures = ensure_dirs_with(&["/data/home", "/data/config", "/data/cache"], |dir: &str| {
+    let failures = ensure_dirs_with(&["/partitions/C/home", "/partitions/C/config", "/partitions/C/cache"], |dir: &str| {
         seen.push(dir.to_owned());
-        if dir == "/data/config" {
+        if dir == "/partitions/C/config" {
             Err(std::io::Error::from_raw_os_error(libc::ENOENT))
         } else {
             Ok(())
         }
     });
     assert_eq!(seen.len(), 3);
-    assert_eq!(failures, [(String::from("/data/config"), libc::ENOENT)]);
+    assert_eq!(failures, [(String::from("/partitions/C/config"), libc::ENOENT)]);
 }
 
 fn scratch_dir(name: &str) -> std::path::PathBuf {

@@ -45,6 +45,16 @@ fn application_group(app: &Path) -> PathBuf {
         .collect();
     if parts.len() >= 2 && (parts[0] == "apps" || parts[0] == "opt") {
         Path::new("/").join(parts[0]).join(parts[1])
+    } else if parts.len() >= 4
+        && parts[0] == "partitions"
+        && parts[1].len() == 1
+        && (parts[2] == "apps" || parts[2] == "opt")
+    {
+        Path::new("/")
+            .join(parts[0])
+            .join(parts[1])
+            .join(parts[2])
+            .join(parts[3])
     } else {
         app.to_path_buf()
     }

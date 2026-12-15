@@ -28,8 +28,8 @@
 #define DIRS 16
 #define FILES_PER_DIR 64
 #define SMALL_FILES (DIRS * FILES_PER_DIR)
-#define SEED "/data/dbench.in"
-#define OUTPUT "/data/dbench.out"
+#define SEED "/partitions/C/dbench.in"
+#define OUTPUT "/partitions/C/dbench.out"
 #define MSDOS_MAGIC 0x4d44
 
 static uint64_t input[SIZE / sizeof(uint64_t)];
@@ -230,7 +230,7 @@ static int small_files(int seed) {
     char source[64], dest[64];
     uint64_t start = now();
     for (unsigned dir = 0; dir < DIRS; ++dir) {
-        snprintf(dest, sizeof(dest), "/data/db%c%02u", seed ? 's' : 'd', dir);
+        snprintf(dest, sizeof(dest), "/partitions/C/db%c%02u", seed ? 's' : 'd', dir);
         if (mkdir(dest, 0700) != 0)
             return fail("small-mkdir");
         for (unsigned file = 0; file < FILES_PER_DIR; ++file) {
@@ -239,12 +239,12 @@ static int small_files(int seed) {
             if (seed) {
                 fill_small(buf, len, index);
             } else {
-                snprintf(source, sizeof(source), "/data/dbs%02u/f%02u.bin", dir, file);
+                snprintf(source, sizeof(source), "/partitions/C/dbs%02u/f%02u.bin", dir, file);
                 int src = open(source, O_RDONLY);
                 if (src < 0 || exact_io(src, buf, len, -1, 0) != 0 || close(src) != 0)
                     return fail("small-read");
             }
-            snprintf(dest, sizeof(dest), "/data/db%c%02u/f%02u.bin", seed ? 's' : 'd', dir, file);
+            snprintf(dest, sizeof(dest), "/partitions/C/db%c%02u/f%02u.bin", seed ? 's' : 'd', dir, file);
             int dst = open(dest, O_WRONLY | O_CREAT | O_EXCL, 0600);
             if (dst < 0 || exact_io(dst, buf, len, -1, 1) != 0 || close(dst) != 0)
                 return fail("small-write");
@@ -264,7 +264,7 @@ static int small_files(int seed) {
             unsigned index = dir * FILES_PER_DIR + file;
             size_t len = small_size(index);
             struct stat st;
-            snprintf(dest, sizeof(dest), "/data/dbd%02u/f%02u.bin", dir, file);
+            snprintf(dest, sizeof(dest), "/partitions/C/dbd%02u/f%02u.bin", dir, file);
             int fd = open(dest, O_RDONLY);
             if (fd < 0 || fstat(fd, &st) != 0 || exact_io(fd, buf, len, -1, 0) != 0 || close(fd) != 0)
                 return fail("small-verify");
@@ -283,7 +283,7 @@ static int small_files(int seed) {
 }
 
 static int mapping_coherence(void) {
-    static const char path[] = "/data/db-map.bin";
+    static const char path[] = "/partitions/C/db-map.bin";
     unsigned char bytes[2 * BLOCK], check[BLOCK];
     fill_small(bytes, sizeof(bytes), 407);
     int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -325,7 +325,7 @@ static int mapping_coherence(void) {
 
 static int benchmark(void) {
     struct statfs fs;
-    if (statfs("/data", &fs) != 0)
+    if (statfs("/partitions/C", &fs) != 0)
         return fail("statfs");
     if (fs.f_type != MSDOS_MAGIC) {
         errno = ENODEV;
@@ -386,17 +386,18 @@ static int init_dir(const char *path) {
 
 int main(void) {
 #ifdef DISKBENCH_LINUX_INIT
-    if (init_dir("/dev") != 0 || init_dir("/data") != 0 ||
+    if (init_dir("/dev") != 0 || init_dir("/partitions") != 0 ||
+        init_dir("/partitions/C") != 0 ||
         mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0)
         fail("init-mount");
     else {
         for (int tries = 0; tries < 100 && access("/dev/vda2", F_OK) != 0; ++tries)
             usleep(20000);
-        if (mount("/dev/vda2", "/data", "vfat", 0, NULL) != 0)
+        if (mount("/dev/vda2", "/partitions/C", "vfat", 0, NULL) != 0)
             fail("mount-fat");
         else {
             int result = benchmark();
-            if (umount("/data") != 0)
+            if (umount("/partitions/C") != 0)
                 fail("unmount");
             else if (result == 0)
                 report("diskbench: linux exit=0\n");

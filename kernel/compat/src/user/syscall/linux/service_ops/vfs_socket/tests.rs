@@ -190,7 +190,7 @@ fn remote_vfs_handle_table_enforces_write_rights_by_open_flags() {
     let ro_remote = multitask::RemoteVfsHandle::new(
         1,
         multitask::RemoteVfsHandleKind::File,
-        alloc::string::String::from("/data/ro.txt"),
+        alloc::string::String::from("/partitions/C/ro.txt"),
         0,
         0,
     )
@@ -208,7 +208,7 @@ fn remote_vfs_handle_table_enforces_write_rights_by_open_flags() {
     let rw_remote = multitask::RemoteVfsHandle::new(
         2,
         multitask::RemoteVfsHandleKind::File,
-        alloc::string::String::from("/data/rw.txt"),
+        alloc::string::String::from("/partitions/C/rw.txt"),
         0,
         0,
     )
@@ -302,7 +302,7 @@ fn regular_file_read_fault_at_zero_leaves_cursor_and_dirty_state_untouched() {
     let remote = multitask::RemoteVfsHandle::new_with_epoch(
         77,
         multitask::RemoteVfsHandleKind::File,
-        alloc::string::String::from("/data/a.bin"),
+        alloc::string::String::from("/partitions/C/a.bin"),
         4096,
         0,
         3,
@@ -331,7 +331,7 @@ fn regular_file_read_mid_transfer_fault_advances_cursor_by_exact_copied_chunks()
     let remote = multitask::RemoteVfsHandle::new_with_epoch(
         78,
         multitask::RemoteVfsHandleKind::File,
-        alloc::string::String::from("/data/b.bin"),
+        alloc::string::String::from("/partitions/C/b.bin"),
         200_000,
         0,
         4,
@@ -381,7 +381,7 @@ fn regular_file_bulk_read_partial_fault_and_eopnotsupp_fallback_keep_exact_curso
     let bulk_remote = multitask::RemoteVfsHandle::new_with_epoch(
         79,
         multitask::RemoteVfsHandleKind::File,
-        alloc::string::String::from("/data/bulk.bin"),
+        alloc::string::String::from("/partitions/C/bulk.bin"),
         512 * 1024,
         0,
         2,
@@ -448,7 +448,7 @@ fn remote_vfs_cursor_dirty_tracking_tracks_reads_settle_sync_and_epoch_restarts(
     let remote = multitask::RemoteVfsHandle::new_with_epoch(
         81,
         multitask::RemoteVfsHandleKind::File,
-        alloc::string::String::from("/data/sync.bin"),
+        alloc::string::String::from("/partitions/C/sync.bin"),
         1024,
         0,
         10,

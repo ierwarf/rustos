@@ -74,10 +74,17 @@ pub const TMPFS_MOUNTS: [TmpfsMountSpec; 4] = [
 ];
 
 /// Whether a checkpointed path belongs to a filesystem lost on restart.
+/// `DRIVES_ROOT` (`/partitions`) is only a volatile carrier directory itself;
+/// mounted partitions beneath it (`/partitions/C`, `/partitions/D`, ...) are
+/// persistent volumes unless backed by a RAM drive.
 pub fn is_volatile_mount_path(path: &str) -> bool {
     TMPFS_MOUNTS.iter().any(|spec| {
-        path == spec.mount_point
-            || path.strip_prefix(spec.mount_point).is_some_and(|rest| rest.starts_with('/'))
+        if spec.mount_point == DRIVES_ROOT {
+            path == spec.mount_point
+        } else {
+            path == spec.mount_point
+                || path.strip_prefix(spec.mount_point).is_some_and(|rest| rest.starts_with('/'))
+        }
     })
 }
 
@@ -108,6 +115,7 @@ pub type CacheKey = (u64, String);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OpenNodeState {
     pub refs: u64,
+    pub writable_refs: u64,
     pub live_len: u64,
     pub pending_unlink: bool,
 }
@@ -309,9 +317,6 @@ pub struct MountTable {
     entries: Vec<MountEntry>,
     next_id: u64,
     data_mount: DataMountStatus,
-    /// `/drives/c` is the `/data` volume itself (one mount, one cache), not a
-    /// second mount of it.
-    drive_c_alias: bool,
     /// Letters whose partition was present but did not mount, with the errno.
     drive_failures: Vec<(char, i32)>,
     /// Which partition owns which letter after `C:`; persisted on `C:`.
@@ -328,7 +333,6 @@ impl MountTable {
             entries: Vec::new(),
             next_id: 1,
             data_mount: DataMountStatus::NotConfigured,
-            drive_c_alias: false,
             drive_failures: Vec::new(),
             letters: LetterBook::new(),
             letters_storable: false,
@@ -340,7 +344,7 @@ impl MountTable {
     pub fn data_mount_error(&self, path: &str) -> Option<i32> {
         // `C:` is the data volume when there is one: its failure is `C:`'s
         // failure, never a reason to answer from some other volume.
-        if path == "/data" || path.starts_with("/data/") || is_drive_c_path(path) {
+        if is_drive_c_path(path) {
             if let DataMountStatus::Unavailable(errno) = self.data_mount {
                 return Some(errno);
             }
@@ -348,12 +352,11 @@ impl MountTable {
         None
     }
 
-    /// Remove a writable /data mount whose recovery could not be completed.
+    /// Remove a writable `C:` mount whose recovery could not be completed.
     /// Store its error so neither mount selection nor readiness can fall back
-    /// to the boot volume for this path.
+    /// to the carrier or boot volume for this path.
     pub fn quarantine_data(&mut self, errno: i32) {
-        self.entries.retain(|entry| entry.mount_point != "/data");
-        self.drive_c_alias = false;
+        self.entries.retain(|entry| entry.mount_point != DRIVE_C_MOUNT);
         self.data_mount = DataMountStatus::Unavailable(errno);
     }
 
@@ -435,7 +438,6 @@ impl MountTable {
             .collect();
         self.entries.retain(|entry| entry.storage_epoch == 0);
         self.data_mount = DataMountStatus::NotConfigured;
-        self.drive_c_alias = false;
         self.drive_failures.clear();
         self.letters = LetterBook::new();
         self.letters_storable = false;
@@ -476,10 +478,6 @@ impl MountTable {
     pub fn resolve<'a>(&'a self, abs_path: &'a str) -> Option<(&'a MountEntry, &'a str)> {
         if self.data_mount_error(abs_path).is_some() {
             return None;
-        }
-        if self.drive_c_alias && is_drive_c_path(abs_path) {
-            let entry = self.entries.iter().find(|entry| entry.mount_point == "/data")?;
-            return Some((entry, abs_path[DRIVE_C_MOUNT.len()..].trim_start_matches('/')));
         }
         let mut best: Option<(&MountEntry, &str)> = None;
         for entry in &self.entries {
@@ -526,11 +524,6 @@ impl MountTable {
                 }
             }
         }
-        if self.drive_c_alias && abs_dir == DRIVES_ROOT {
-            if let Some(data) = self.entries.iter().find(|entry| entry.mount_point == "/data") {
-                names.push((data.id, "c"));
-            }
-        }
         names.sort_unstable_by_key(|(id, _)| *id);
         names
     }
@@ -543,8 +536,7 @@ impl MountTable {
     /// Whether `C:` still has nothing behind it: no data volume mounted, none
     /// that failed (that failure is `C:`'s answer), and no RAM drive yet.
     pub fn drive_c_needs_ram(&self) -> bool {
-        !self.drive_c_alias
-            && self.data_mount == DataMountStatus::NotConfigured
+        self.data_mount == DataMountStatus::NotConfigured
             && !self.entries.iter().any(|entry| entry.mount_point == DRIVE_C_MOUNT)
     }
 
@@ -693,7 +685,7 @@ impl MountTable {
     fn load_letter_book(&mut self) -> Option<(i32, usize)> {
         self.letters = LetterBook::new();
         self.letters_storable = false;
-        let Some(volume) = self.entries.iter().find(|e| e.mount_point == "/data").map(|e| e.volume.clone())
+        let Some(volume) = self.entries.iter().find(|e| e.mount_point == DRIVE_C_MOUNT).map(|e| e.volume.clone())
         else {
             return None;
         };
@@ -740,7 +732,7 @@ impl MountTable {
         if !self.letters.is_dirty() || !self.letters_storable || self.data_mount != DataMountStatus::Mounted {
             return Ok(false);
         }
-        let Some(volume) = self.entries.iter().find(|e| e.mount_point == "/data").map(|e| e.volume.clone())
+        let Some(volume) = self.entries.iter().find(|e| e.mount_point == DRIVE_C_MOUNT).map(|e| e.volume.clone())
         else {
             return Ok(false);
         };
@@ -853,7 +845,7 @@ impl MountTable {
                         volume.prewarm_file_pages();
                     }
                     let volume = Arc::new(volume);
-                    table.mount("/data", volume.clone(), Some(volume), storage_epoch);
+                    table.mount(DRIVE_C_MOUNT, volume.clone(), Some(volume), storage_epoch);
                     DataMountStatus::Mounted
                 }
                 Err(errno) => DataMountStatus::Unavailable(errno),
@@ -878,10 +870,6 @@ impl MountTable {
                     break;
                 }
             }
-        }
-        if data == DataMountStatus::Mounted {
-            table.drive_c_alias = true;
-            table.entries.retain(|entry| entry.mount_point != DRIVE_C_MOUNT);
         }
         table.data_mount = data;
         Ok(data)
@@ -1081,29 +1069,29 @@ mod tests {
         let v1 = Arc::new(FatVolume::new_with_park_and_mode(d1, FnPark::SPIN, true).unwrap());
         let v2 = Arc::new(FatVolume::new_with_park_and_mode(d2, FnPark::SPIN, false).unwrap());
 
-        let mut table = MountTable::new();
+        let mut table = tmpfs_table();
         let id1 = table.mount("/", v1.clone(), Some(v1), 1);
-        let id2 = table.mount("/data", v2.clone(), Some(v2), 1);
+        let id2 = table.mount("/partitions/C", v2.clone(), Some(v2), 1);
 
         let (m, rel) = table.resolve("/bin/ls").unwrap();
         assert_eq!(m.id, id1);
         assert_eq!(rel, "bin/ls");
 
-        let (m, rel) = table.resolve("/data").unwrap();
+        let (m, rel) = table.resolve("/partitions/C").unwrap();
         assert_eq!(m.id, id2);
         assert_eq!(rel, "");
 
-        let (m, rel) = table.resolve("/data/sub/file.txt").unwrap();
+        let (m, rel) = table.resolve("/partitions/C/sub/file.txt").unwrap();
         assert_eq!(m.id, id2);
         assert_eq!(rel, "sub/file.txt");
 
-        // `/database` must NOT match `/data`
-        let (m, rel) = table.resolve("/database/x").unwrap();
-        assert_eq!(m.id, id1);
-        assert_eq!(rel, "database/x");
+        // `/partitions/Cextra` must NOT match `/partitions/C`
+        let (m, rel) = table.resolve("/partitions/Cextra/x").unwrap();
+        assert_eq!(m.mount_point, "/partitions");
+        assert_eq!(rel, "Cextra/x");
 
-        assert_eq!(table.submount_names_at("/"), alloc::vec!["data"]);
-        assert!(table.submount_names_at("/data").is_empty());
+        assert_eq!(table.submount_names_at("/partitions"), alloc::vec!["C"]);
+        assert!(table.submount_names_at("/partitions/C").is_empty());
     }
 
     #[test]
@@ -1111,30 +1099,30 @@ mod tests {
         let mut disk = build_mbr_two_partition_disk(4096, 4096);
         let data_boot_sector = (2048 + 4096) * 512;
         disk.as_bytes_mut()[data_boot_sector..data_boot_sector + 512].fill(0);
-        let mut table = MountTable::new();
+        let mut table = tmpfs_table();
         let status = table.mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9).unwrap();
         let DataMountStatus::Unavailable(errno) = status else { panic!("unexpected outcome: {status:?}"); };
         assert!(table.has_root());
-        assert!(!table.submount_names_at("/").contains(&"data"));
-        assert_eq!(table.data_mount_error("/data"), Some(errno));
-        assert_eq!(table.data_mount_error("/data/home"), Some(errno));
-        assert_eq!(table.data_mount_error("/database"), None);
+        assert!(!table.submount_names_at("/partitions").contains(&"C"));
+        assert_eq!(table.data_mount_error("/partitions/C"), Some(errno));
+        assert_eq!(table.data_mount_error("/partitions/C/home"), Some(errno));
+        assert_eq!(table.data_mount_error("/partitions/Cextra"), None);
     }
 
     #[test]
     fn failed_dirty_recovery_quarantines_data_without_root_fallback() {
         let disk = build_mbr_two_partition_disk(4096, 4096);
-        let mut table = MountTable::new();
+        let mut table = tmpfs_table();
         table.mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9).unwrap();
-        let (mounted, _) = table.resolve("/data").unwrap();
+        let (mounted, _) = table.resolve("/partitions/C").unwrap();
         let id = mounted.id;
         table.quarantine_data(116);
         assert_eq!(table.data_status(), DataMountStatus::Unavailable(116));
         assert!(table.by_id(id).is_none());
-        assert!(table.resolve("/data/home").is_none());
-        assert!(table.resolve("/database").is_some());
+        assert!(table.resolve("/partitions/C/home").is_none());
+        assert!(table.resolve("/partitions/Cextra").is_some());
         assert!(table.has_root());
-        assert!(!table.submount_names_at("/").contains(&"data"));
+        assert!(!table.submount_names_at("/partitions").contains(&"C"));
     }
 
     #[test]
@@ -1149,7 +1137,7 @@ mod tests {
         assert!(table.has_root());
         assert_eq!(table.data_status(), DataMountStatus::Mounted);
         let removed = table.remove_volume_backed();
-        assert_eq!(removed.len(), 2, "root and /data");
+        assert_eq!(removed.len(), 2, "root and /partitions/C");
         assert!(!table.has_root());
         assert_eq!(table.data_status(), DataMountStatus::NotConfigured);
         assert_eq!(table.mount_infos().len(), memory_mounts, "tmpfs mounts survive a provider replacement");
@@ -1165,25 +1153,25 @@ mod tests {
             .unwrap();
         assert_eq!(status, DataMountStatus::Mounted);
 
-        // `C:` and `/data` are one mount: one id, one cache, one write path.
-        let (data, _) = table.resolve("/data/a").unwrap();
+        // `C:` is mounted directly at `/partitions/C`.
+        let (data, _) = table.resolve("/partitions/C/a").unwrap();
         let data_id = data.id;
         data.volume.mkdir("shared").unwrap();
-        let (c, rel) = table.resolve("/drives/c/shared/x").unwrap();
+        let (c, rel) = table.resolve("/partitions/C/shared/x").unwrap();
         assert_eq!((c.id, rel), (data_id, "shared/x"));
-        assert_eq!(table.resolve("/drives/c").map(|(e, r)| (e.id, r)), Some((data_id, "")));
-        assert!(table.resolve("/drives/cd").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        assert_eq!(table.resolve("/partitions/C").map(|(e, r)| (e.id, r)), Some((data_id, "")));
+        assert!(table.resolve("/partitions/CD").is_none_or(|(e, _)| e.mount_point == "/partitions"));
         assert!(!table.drive_c_needs_ram());
 
         // The remaining partitions follow in disk order, each its own volume.
-        let (d, drel) = table.resolve("/drives/d/f").unwrap();
-        let (e, _) = table.resolve("/drives/e/f").unwrap();
-        assert_eq!((d.mount_point.as_str(), drel, e.mount_point.as_str()), ("/drives/d", "f", "/drives/e"));
+        let (d, drel) = table.resolve("/partitions/D/f").unwrap();
+        let (e, _) = table.resolve("/partitions/E/f").unwrap();
+        assert_eq!((d.mount_point.as_str(), drel, e.mount_point.as_str()), ("/partitions/D", "f", "/partitions/E"));
         assert_ne!(d.id, e.id);
         assert!(table.drive_failures().is_empty());
 
-        // The directory listing of `/drives` names every assigned letter.
-        assert_eq!(table.submount_names_at("/drives"), ["c", "d", "e"]);
+        // The directory listing of `/partitions` names every assigned letter.
+        assert_eq!(table.submount_names_at("/partitions"), ["C", "D", "E"]);
     }
 
     #[test]
@@ -1204,12 +1192,12 @@ mod tests {
             .mount_extra_disk(SharedBlockDevice::new(third, FnPark::SPIN), false, 9, None, true)
             .unwrap();
 
-        let mount_ids: Vec<u64> = ["d", "e", "f", "g"]
+        let mount_ids: Vec<u64> = ["D", "E", "F", "G"]
             .iter()
             .map(|letter| {
-                let path = format!("/drives/{letter}/x");
+                let path = format!("/partitions/{letter}/x");
                 let (entry, rel) = table.resolve(&path).unwrap();
-                assert_eq!(entry.mount_point, format!("/drives/{letter}"));
+                assert_eq!(entry.mount_point, format!("/partitions/{letter}"));
                 assert_eq!(rel, "x");
                 entry.id
             })
@@ -1218,14 +1206,14 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), 4, "every letter is its own volume");
-        assert!(table.resolve("/drives/h/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
-        assert_eq!(table.submount_names_at("/drives"), ["c", "d", "e", "f", "g"]);
+        assert!(table.resolve("/partitions/H/x").is_none_or(|(e, _)| e.mount_point == "/partitions"));
+        assert_eq!(table.submount_names_at("/partitions"), ["C", "D", "E", "F", "G"]);
         assert!(table.drive_failures().is_empty());
 
         // Writes land on the disk behind the letter.
-        let (e, _) = table.resolve("/drives/e/f").unwrap();
+        let (e, _) = table.resolve("/partitions/E/f").unwrap();
         e.volume.mkdir("only-on-e").unwrap();
-        let (f, _) = table.resolve("/drives/f/f").unwrap();
+        let (f, _) = table.resolve("/partitions/F/f").unwrap();
         assert!(f.volume.metadata("only-on-e").is_err());
         assert!(e.volume.metadata("only-on-e").is_ok());
     }
@@ -1239,20 +1227,20 @@ mod tests {
                 .mount_extra_disk(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9, None, true)
                 .unwrap();
         }
-        assert!(table.resolve("/drives/d/x").is_some());
-        assert!(table.resolve("/drives/y/x").is_some_and(|(e, _)| e.mount_point == "/drives/y"));
+        assert!(table.resolve("/partitions/D/x").is_some());
+        assert!(table.resolve("/partitions/Y/x").is_some_and(|(e, _)| e.mount_point == "/partitions/Y"));
         // The 23rd volume finds no letter left and is not mounted anywhere.
         let extra = format_fat_mem_disk(4096);
         table
             .mount_extra_disk(SharedBlockDevice::new(extra, FnPark::SPIN), false, 9, None, true)
             .unwrap();
-        assert!(table.resolve("/drives/z/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        assert!(table.resolve("/partitions/Z/x").is_none_or(|(e, _)| e.mount_point == "/partitions"));
         table.remove_volume_backed();
         let again = format_fat_mem_disk(4096);
         table
             .mount_extra_disk(SharedBlockDevice::new(again, FnPark::SPIN), false, 9, None, true)
             .unwrap();
-        assert!(table.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"));
+        assert!(table.resolve("/partitions/D/x").is_some_and(|(e, _)| e.mount_point == "/partitions/D"));
     }
 
     #[test]
@@ -1266,15 +1254,15 @@ mod tests {
         assert!(table.drive_c_needs_ram());
         table.mount_drive_c_ram(zero_clock, None);
         assert!(!table.drive_c_needs_ram());
-        let (c, rel) = table.resolve("/drives/c/users").unwrap();
-        assert_eq!((c.mount_point.as_str(), rel), ("/drives/c", "users"));
+        let (c, rel) = table.resolve("/partitions/C/users").unwrap();
+        assert_eq!((c.mount_point.as_str(), rel), ("/partitions/C", "users"));
         let free = c.volume.statfs().unwrap().free_blocks * 4096;
         assert!(free > 200 * 1024 * 1024, "KakaoTalk refuses to start below 200 MB free");
         assert_eq!(c.volume.metadata("").unwrap().mode, 0o1777, "any session user creates the tree");
         // Idempotent: a second call keeps the same mount.
         let id = c.id;
         table.mount_drive_c_ram(zero_clock, None);
-        assert_eq!(table.resolve("/drives/c").map(|(e, _)| e.id), Some(id));
+        assert_eq!(table.resolve("/partitions/C").map(|(e, _)| e.id), Some(id));
     }
 
     #[test]
@@ -1282,10 +1270,10 @@ mod tests {
         let mut table = tmpfs_table();
         table.quarantine_data(5);
         assert!(!table.drive_c_needs_ram());
-        assert_eq!(table.data_mount_error("/drives/c/x"), Some(5));
-        assert!(table.resolve("/drives/c/x").is_none());
+        assert_eq!(table.data_mount_error("/partitions/C/x"), Some(5));
+        assert!(table.resolve("/partitions/C/x").is_none());
         // Other letters are unaffected by the data volume's verdict.
-        assert_eq!(table.data_mount_error("/drives/d/x"), None);
+        assert_eq!(table.data_mount_error("/partitions/D/x"), None);
     }
 
     #[test]
@@ -1293,9 +1281,9 @@ mod tests {
         let disk = build_mbr_disk(&[4096, 4096]);
         let mut table = tmpfs_table();
         table.mount_fat_disk_into(SharedBlockDevice::new(disk, FnPark::SPIN), false, 9).unwrap();
-        assert!(table.resolve("/drives/c").is_some());
+        assert!(table.resolve("/partitions/C").is_some());
         table.remove_volume_backed();
-        assert!(table.resolve("/drives/c").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        assert!(table.resolve("/partitions/C").is_none_or(|(e, _)| e.mount_point == "/partitions"));
         assert!(table.drive_c_needs_ram());
     }
 
@@ -1310,7 +1298,7 @@ mod tests {
         assert!(root_m.volume.is_immutable());
         assert!(root_m.volume.capabilities().read_only);
 
-        let (data_m, _) = table.resolve("/data").unwrap();
+        let (data_m, _) = table.resolve("/partitions/C").unwrap();
         assert!(!data_m.volume.is_immutable());
         assert!(!data_m.volume.capabilities().read_only);
 
@@ -1443,7 +1431,7 @@ mod tests {
         let table = tmpfs_table();
         assert!(!table.has_root());
         let points: Vec<&str> = table.mount_infos().iter().map(|i| i.mount_point).collect();
-        assert_eq!(points, ["/dev/shm", "/drives", "/run", "/tmp"]);
+        assert_eq!(points, ["/dev/shm", "/partitions", "/run", "/tmp"]);
         assert!(table.mount_infos().iter().all(|i| i.fs_type == "tmpfs" && !i.read_only));
         // Idempotent: a second call mounts nothing new and keeps contents.
         let (entry, _) = table.resolve("/tmp/x").unwrap();
@@ -1474,11 +1462,11 @@ mod tests {
         );
         let user = entry.volume.metadata("user").unwrap();
         assert_eq!((user.mode, user.uid), (0o755, 0));
-        // /dev/shm is a submount of /dev; /drives, /tmp and /run are listed at the root.
+        // /dev/shm is a submount of /dev; /partitions, /tmp and /run are listed at the root.
         assert_eq!(table.submount_names_at("/dev"), ["shm"]);
         let mut root = table.submount_names_at("/");
         root.sort();
-        assert_eq!(root, ["drives", "run", "tmp"]);
+        assert_eq!(root, ["partitions", "run", "tmp"]);
     }
 
     #[test]
@@ -1515,10 +1503,10 @@ mod tests {
 
     #[test]
     fn volatile_mount_path_requires_component_boundary() {
-        for path in ["/tmp", "/tmp/a", "/run/user/1000", "/dev/shm/a", "/drives/c/x"] {
+        for path in ["/tmp", "/tmp/a", "/run/user/1000", "/dev/shm/a", "/partitions"] {
             assert!(is_volatile_mount_path(path));
         }
-        for path in ["/", "/tmpfile", "/runtime", "/dev/shmem"] {
+        for path in ["/", "/tmpfile", "/runtime", "/dev/shmem", "/partitionsx", "/partitions/C/x", "/partitions/D/x"] {
             assert!(!is_volatile_mount_path(path));
         }
     }
@@ -1647,14 +1635,15 @@ mod letter_book_tests {
     }
 
     fn marker(table: &MountTable, letter: char, name: &str) -> bool {
-        let path = format!("/drives/{letter}/{name}");
+        let mount = drive_mount_point(letter);
+        let path = format!("{mount}/{name}");
         table.resolve(&path).is_some_and(|(entry, rel)| {
-            entry.mount_point == format!("/drives/{letter}") && entry.volume.metadata(&rel).is_ok()
+            entry.mount_point == mount && entry.volume.metadata(&rel).is_ok()
         })
     }
 
     fn put_book(table: &MountTable, bytes: &[u8]) {
-        let (data, _) = table.resolve("/data/x").unwrap();
+        let (data, _) = table.resolve("/partitions/C/x").unwrap();
         let _ = data.volume.mkdir(".rustos");
         data.volume
             .open_prepare(
@@ -1667,7 +1656,7 @@ mod letter_book_tests {
     }
 
     fn book_bytes(table: &MountTable) -> Option<Vec<u8>> {
-        let (data, _) = table.resolve("/data/x").unwrap();
+        let (data, _) = table.resolve("/partitions/C/x").unwrap();
         let len = data.volume.metadata(LETTER_BOOK_PATH).ok()?.len as usize;
         let mut out = vec![0_u8; len];
         let n = data.volume.read_at(LETTER_BOOK_PATH, 0, &mut out).ok()?;
@@ -1682,11 +1671,11 @@ mod letter_book_tests {
         // OS disk's third partition, then disk a, then disk b.
         assert!(first.drive_failures().is_empty());
         assert_eq!(first.persist_drive_letters(), Ok(true));
-        first.resolve("/drives/e/x").unwrap().0.volume.mkdir("on-a").unwrap();
-        first.resolve("/drives/f/x").unwrap().0.volume.mkdir("on-b").unwrap();
-        first.resolve("/drives/d/x").unwrap().0.volume.mkdir("on-os3").unwrap();
-        for letter in ["d", "e", "f"] {
-            first.resolve(&format!("/drives/{letter}/x")).unwrap().0.volume.flush().unwrap();
+        first.resolve("/partitions/E/x").unwrap().0.volume.mkdir("on-a").unwrap();
+        first.resolve("/partitions/F/x").unwrap().0.volume.mkdir("on-b").unwrap();
+        first.resolve("/partitions/D/x").unwrap().0.volume.mkdir("on-os3").unwrap();
+        for letter in ["D", "E", "F"] {
+            first.resolve(&format!("/partitions/{letter}/x")).unwrap().0.volume.flush().unwrap();
         }
         drop(first);
 
@@ -1696,7 +1685,7 @@ mod letter_book_tests {
         assert!(marker(&second, 'd', "on-os3"));
         assert!(marker(&second, 'e', "on-a"), "a stays E: wherever it is attached");
         assert!(marker(&second, 'f', "on-b"));
-        assert_eq!(second.resolve("/drives/g/x").unwrap().0.mount_point, "/drives/g", "newcomer takes the next letter");
+        assert_eq!(second.resolve("/partitions/G/x").unwrap().0.mount_point, "/partitions/G", "newcomer takes the next letter");
         assert_eq!(second.persist_drive_letters(), Ok(true));
         let stored = String::from_utf8(book_bytes(&second).unwrap()).unwrap();
         assert!(stored.contains("d gpt:03030303"), "{stored}");
@@ -1706,11 +1695,11 @@ mod letter_book_tests {
         // A disk that is absent keeps its letter reserved for a later return.
         let third = boot(&os, &[&b], false);
         assert!(marker(&third, 'f', "on-b"));
-        assert!(third.resolve("/drives/e/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
+        assert!(third.resolve("/partitions/E/x").is_none_or(|(e, _)| e.mount_point == "/partitions"));
         let d = extra(0xD0);
         let fourth = boot(&os, &[&d, &a], false);
         assert!(marker(&fourth, 'e', "on-a"));
-        assert_eq!(fourth.resolve("/drives/h/x").unwrap().0.mount_point, "/drives/h");
+        assert_eq!(fourth.resolve("/partitions/H/x").unwrap().0.mount_point, "/partitions/H");
     }
 
     #[test]
@@ -1726,9 +1715,9 @@ mod letter_book_tests {
         // D: is the OS disk's third partition; the broken volume is E:.
         assert_eq!(first.drive_failures().len(), 1);
         assert_eq!(first.drive_failures()[0].0, 'e');
-        assert!(first.resolve("/drives/e/x").is_none_or(|(e, _)| e.mount_point == "/drives"));
-        first.resolve("/drives/f/x").unwrap().0.volume.mkdir("second").unwrap();
-        first.resolve("/drives/f/x").unwrap().0.volume.flush().unwrap();
+        assert!(first.resolve("/partitions/E/x").is_none_or(|(e, _)| e.mount_point == "/partitions"));
+        first.resolve("/partitions/F/x").unwrap().0.volume.mkdir("second").unwrap();
+        first.resolve("/partitions/F/x").unwrap().0.volume.flush().unwrap();
         assert_eq!(first.persist_drive_letters(), Ok(true));
         drop(first);
 
@@ -1737,7 +1726,7 @@ mod letter_book_tests {
         let second = boot(&os, &[&fresh, &bad], false);
         assert_eq!(second.drive_failures().iter().map(|f| f.0).collect::<Vec<_>>(), ['e']);
         assert!(marker(&second, 'f', "second"));
-        assert_eq!(second.resolve("/drives/g/x").unwrap().0.mount_point, "/drives/g");
+        assert_eq!(second.resolve("/partitions/G/x").unwrap().0.mount_point, "/partitions/G");
     }
 
     #[test]
@@ -1749,7 +1738,7 @@ mod letter_book_tests {
         assert_eq!(first.persist_drive_letters(), Ok(false), "nothing new to store");
         let stored = book_bytes(&first).unwrap();
         assert!(String::from_utf8(stored.clone()).unwrap().starts_with("# rustos drive letters v1\nd gpt:"));
-        let (data, _) = first.resolve("/data/x").unwrap();
+        let (data, _) = first.resolve("/partitions/C/x").unwrap();
         assert!(data.volume.metadata(LETTER_BOOK_TEMP_PATH).is_err(), "the temp file is renamed away");
         drop(first);
         let mut second = boot(&os, &[], false);
@@ -1766,8 +1755,8 @@ mod letter_book_tests {
         drop(first);
         let mut second = boot(&os, &[&extra(0x70)], false);
         assert_eq!(second.letter_book_notice(), Some((crate::EIO, 0)));
-        assert!(second.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"));
-        assert!(second.resolve("/drives/e/x").is_some_and(|(e, _)| e.mount_point == "/drives/e"));
+        assert!(second.resolve("/partitions/D/x").is_some_and(|(e, _)| e.mount_point == "/partitions/D"));
+        assert!(second.resolve("/partitions/E/x").is_some_and(|(e, _)| e.mount_point == "/partitions/E"));
         assert_eq!(second.persist_drive_letters(), Ok(false));
         assert_eq!(book_bytes(&second).unwrap(), b"\xff\xfe not a book \x00");
     }
@@ -1781,8 +1770,8 @@ mod letter_book_tests {
         drop(first);
         let mut second = boot(&os, &[&extra(0x71)], false);
         assert_eq!(second.letter_book_notice(), Some((0, 1)));
-        assert!(second.resolve("/drives/h/x").is_some_and(|(e, _)| e.mount_point == "/drives/h"));
-        assert!(second.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"), "newcomer takes the lowest free");
+        assert!(second.resolve("/partitions/H/x").is_some_and(|(e, _)| e.mount_point == "/partitions/H"));
+        assert!(second.resolve("/partitions/D/x").is_some_and(|(e, _)| e.mount_point == "/partitions/D"), "newcomer takes the lowest free");
         assert_eq!(second.persist_drive_letters(), Ok(true));
         let stored = String::from_utf8(book_bytes(&second).unwrap()).unwrap();
         assert!(stored.contains("h gpt:03030303") && stored.contains("d gpt:71717171"), "{stored}");
@@ -1793,10 +1782,10 @@ mod letter_book_tests {
     fn a_read_only_c_drive_assigns_letters_without_storing_them() {
         let os = os_disk();
         let mut table = boot(&os, &[&extra(0x72)], true);
-        assert!(table.resolve("/drives/d/x").is_some_and(|(e, _)| e.mount_point == "/drives/d"));
-        assert!(table.resolve("/drives/e/x").is_some_and(|(e, _)| e.mount_point == "/drives/e"));
+        assert!(table.resolve("/partitions/D/x").is_some_and(|(e, _)| e.mount_point == "/partitions/D"));
+        assert!(table.resolve("/partitions/E/x").is_some_and(|(e, _)| e.mount_point == "/partitions/E"));
         assert_eq!(table.persist_drive_letters(), Ok(false));
-        let (data, _) = table.resolve("/data/x").unwrap();
+        let (data, _) = table.resolve("/partitions/C/x").unwrap();
         assert!(data.volume.metadata(".rustos").is_err());
     }
 

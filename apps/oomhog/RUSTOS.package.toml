@@ -10,6 +10,7 @@ extra_args = ["-pthread"]
 
 [install]
 path = "apps/oomhog/oomhog.elf"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "OOM hog"

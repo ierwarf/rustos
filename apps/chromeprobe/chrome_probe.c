@@ -367,8 +367,8 @@ static void tmpfs_suite(const char *name, const char *base) {
 
 /* ---- /data ---------------------------------------------------------------- */
 
-#define PERSIST_DIR "/data/chromeprobe"
-#define PERSIST_MARKER "/data/chromeprobe/marker"
+#define PERSIST_DIR "/partitions/C/chromeprobe"
+#define PERSIST_MARKER "/partitions/C/chromeprobe/marker"
 #define PERSIST_SIZE 4097
 
 static void persist_pattern(unsigned char *buf) {
@@ -431,7 +431,7 @@ static void persist_check(void) {
 
 static void data_dirs(void) {
     case_begin("data.dirs");
-    static const char *const dirs[] = {"/data/home", "/data/config", "/data/cache"};
+    static const char *const dirs[] = {"/partitions/C/home", "/partitions/C/config", "/partitions/C/cache"};
     for (size_t i = 0; i < 3; i++) {
         struct stat st;
         CHECK(stat(dirs[i], &st) == 0 && S_ISDIR(st.st_mode));
@@ -1107,7 +1107,7 @@ static void mem_truncate_sigbus_fat(void) {
     }
     unlink(tpath);
 
-    const char *dpath = "/data/chromeprobe/mapshared.bin";
+    const char *dpath = "/partitions/C/chromeprobe/mapshared.bin";
     int dfd = make_file(dpath, NULL);
     CHECK(dfd >= 0 && ftruncate(dfd, (off_t)page) == 0);
     if (dfd >= 0) {
@@ -1384,7 +1384,7 @@ static void proc_mounts(void) {
     static char buf[16384];
     ssize_t n = slurp("/proc/mounts", buf, sizeof(buf));
     CHECK(n > 0);
-    static const char *const mounts[] = {" / ", " /data ", " /tmp ", " /dev/shm ", " /run "};
+    static const char *const mounts[] = {" / ", " /partitions/C ", " /tmp ", " /dev/shm ", " /run "};
     for (size_t i = 0; i < 5; i++) {
         bool found = n > 0 && strstr(buf, mounts[i]) != NULL;
         if (!found) {
@@ -1735,7 +1735,8 @@ static bool dir_lists_once(const char *path, const char *name) {
 
 static void directory_mount_overlay(void) {
     case_begin("dir.mount-overlay");
-    CHECK(dir_lists_once("/", "data"));
+    CHECK(dir_lists_once("/", "partitions"));
+    CHECK(dir_lists_once("/partitions", "C"));
     CHECK(dir_lists_once("/", "tmp"));
     CHECK(dir_lists_once("/dev", "shm"));
     case_end();
@@ -1761,12 +1762,12 @@ static void overlong_path_errno(void) {
 static void wait_for_data(void) {
     for (int i = 0; i < DATA_WAIT_S * 2; i++) {
         struct stat st;
-        if (stat("/data/home", &st) == 0 && stat("/tmp", &st) == 0) {
+        if (stat("/partitions/C/home", &st) == 0 && stat("/tmp", &st) == 0) {
             return;
         }
         msleep(500);
     }
-    say("chromeprobe: setup FAIL /data/home never appeared (errno=%d)", errno);
+    say("chromeprobe: setup FAIL /partitions/C/home never appeared (errno=%d)", errno);
 }
 
 int main(int argc, char **argv) {
@@ -1795,11 +1796,11 @@ int main(int argc, char **argv) {
     data_dirs();
     data_atomic_write();
     directory_cookie_mutation("dir.tmpfs-cookie", "/tmp/chromeprobe-cookies");
-    directory_cookie_mutation("dir.fat-cookie", "/data/chromeprobe/cookies");
+    directory_cookie_mutation("dir.fat-cookie", "/partitions/C/chromeprobe/cookies");
     directory_mount_overlay();
     overlong_path_errno();
     posix_lock_suite("lock.posix-tmpfs", "/tmp/chromeprobe.plock");
-    posix_lock_suite("lock.posix-data", "/data/chromeprobe/plock");
+    posix_lock_suite("lock.posix-data", "/partitions/C/chromeprobe/plock");
     lock_ofd();
     lock_flock();
     lock_autorelease();

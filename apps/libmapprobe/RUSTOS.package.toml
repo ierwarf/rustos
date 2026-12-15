@@ -10,6 +10,7 @@ extra_args = []
 
 [install]
 path = "apps/libmapprobe/libmapprobe.elf"
+partition = "data"
 
 [[desktop.entries]]
 display_name = "Library map probe"

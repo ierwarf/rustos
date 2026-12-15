@@ -111,7 +111,11 @@ fn product_milestone_name(milestone: u64) -> Option<(&'static str, bool)> {
 fn first_frame_source(exec_path: &str, process_id: u64, thread_id: u64) -> Option<u64> {
     (process_id != 0
         && thread_id == process_id
-        && matches!(exec_path, "/apps/wayclick/wayclick.elf" | "apps/wayclick/wayclick.elf"))
+        && matches!(
+            exec_path,
+            "/partitions/C/apps/wayclick/wayclick.elf"
+                | "partitions/C/apps/wayclick/wayclick.elf"
+        ))
         .then_some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE)
 }
 
@@ -228,12 +232,12 @@ mod product_milestone_tests {
 
     #[test]
     fn first_frame_evidence_is_owned_by_the_exact_wayclick_main_thread() {
-        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
-        assert_eq!(first_frame_source("apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
+        assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
+        assert_eq!(first_frame_source("partitions/C/apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
         assert_eq!(first_frame_source("/tmp/wayclick.elf", 203, 203), None);
-        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf.other", 203, 203), None);
-        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf", 203, 204), None);
-        assert_eq!(first_frame_source("/apps/wayclick/wayclick.elf", 0, 0), None);
+        assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf.other", 203, 203), None);
+        assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf", 203, 204), None);
+        assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf", 0, 0), None);
     }
 
     #[test]

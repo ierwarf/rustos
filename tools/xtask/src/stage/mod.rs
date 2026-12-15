@@ -155,7 +155,7 @@ const STALE_ROOT_FILES: &[&str] = &["debugcon.log"];
 const ABI_FUZZ_PACKAGE_ID: &str = "abifuzz";
 const ABI_FUZZ_DESKTOP_ID: &str = "abifuzz.desktop";
 const DEFAULT_GRUB_DEV_KEY: &str = "RustOS Dev GRUB <rustos-dev-grub@example.invalid>";
-const STAGE_STAMP_VERSION: u32 = 2;
+const STAGE_STAMP_VERSION: u32 = 3;
 const STAGE_STAMP_FILE: &str = "stage-stamp.json";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -342,6 +342,11 @@ fn compute_stage_fingerprint(config: &Config, manifests: &[PackageManifest]) -> 
     hash_str(&mut hasher, "image-dir", &config.image_dir.to_string_lossy());
     hash_str(
         &mut hasher,
+        "data-image-dir",
+        &config.data_image_dir.to_string_lossy(),
+    );
+    hash_str(
+        &mut hasher,
         "system-disk",
         &config.system_disk_image.to_string_lossy(),
     );
@@ -462,7 +467,7 @@ fn stale_paths_present(config: &Config) -> bool {
 }
 
 fn stage_stamp_matches(config: &Config, input_digest: &str) -> Result<bool> {
-    if stale_paths_present(config) || !config.image_dir.is_dir() {
+    if stale_paths_present(config) || !config.image_dir.is_dir() || !config.data_image_dir.is_dir() {
         return Ok(false);
     }
     let stamp_text = match fs::read_to_string(stage_stamp_path(config)) {
@@ -562,6 +567,8 @@ pub(crate) fn stage(config: &Config) -> Result<()> {
     let mut phases = StagePhases::new();
 
     remove_dir_if_exists(&config.image_dir)?;
+    remove_dir_if_exists(&config.data_image_dir)?;
+    fs::create_dir_all(&config.data_image_dir)?;
     cleanup_stale_build_paths(config)?;
     phases.mark("clean");
 
@@ -604,7 +611,11 @@ pub(crate) fn stage(config: &Config) -> Result<()> {
     materialize_image_file_aliases(&config.image_dir)?;
     phases.mark("ld-cache+aliases");
     runtime_baseline.verify(&config.image_dir)?;
-    let library_uses = runtime_libs::verify_relocations(&config.image_dir, &prebuilt_elfs)?;
+    let library_uses = runtime_libs::verify_relocations_with_data(
+        &config.image_dir,
+        Some(&config.data_image_dir),
+        &prebuilt_elfs,
+    )?;
     library_cache::stage_plan(&config.image_dir, &library_uses)?;
     phases.mark("verify-relocations");
     write_early_system_image(config)?;
@@ -727,18 +738,18 @@ fn align_early_system_offset(value: u64) -> Result<u64> {
 
 fn stage_manifest(config: &Config, manifest: &PackageManifest) -> Result<()> {
     let artifact = manifest.artifact_path(config);
-    let image = manifest.image_path(config);
+    let staged = manifest.stage_path(config);
 
     match manifest.install.layout {
         InstallLayout::File => {
             if artifact.is_file() {
-                copy_with_parent(&artifact, &image)?;
+                copy_with_parent(&artifact, &staged)?;
                 return Ok(());
             }
         }
         InstallLayout::Directory => {
             if artifact.is_dir() {
-                stage_directory_manifest(&artifact, &image)?;
+                stage_directory_manifest(&artifact, &staged)?;
                 return Ok(());
             }
         }
@@ -1210,17 +1221,18 @@ fn write_application_desktop_files(config: &Config, manifests: &[PackageManifest
 
         for (index, entry) in manifest.desktop.entries.iter().enumerate() {
             let desktop_file_id = desktop_file_id(manifest, index);
-            let exec = entry.exec.as_deref().unwrap_or(&manifest.install.path);
+            let (_image, exec) = entry_runtime_paths(manifest, entry);
             let deps = registry_deps(&manifest.runtime_deps)?;
-            let argv = if entry.args.is_empty() {
-                vec![exec.to_string()]
+            let argv = runtime_entry_args(manifest, entry, &exec);
+            let desktop_exec_argv = if argv.is_empty() {
+                vec![exec.clone()]
             } else {
-                entry.args.clone()
+                argv.clone()
             };
             let content = format!(
                 "[Desktop Entry]\nType=Application\nName={name}\nExec={exec_line}\nTerminal={terminal}\nOnlyShowIn=RustOS;\nNoDisplay={no_display}\nX-RustOS-DesktopId={desktop_id}\nX-RustOS-PackageId={package_id}\nX-RustOS-Startup={startup}\nX-RustOS-Deps={deps}\nX-RustOS-WeightMicros={weight}\nX-RustOS-LogicalAdmin={logical_admin}\nX-RustOS-ConsoleHosted={console_hosted}\nX-RustOS-Argv={argv}\nX-RustOS-Env={env}\n{request}",
                 name = desktop_value(&entry.display_name)?,
-                exec_line = desktop_exec_line(&argv)?,
+                exec_line = desktop_exec_line(&desktop_exec_argv)?,
                 terminal = desktop_bool(entry.console_hosted),
                 no_display = desktop_bool(
                     manifest.kind == crate::package_manifest::PackageKind::Service
@@ -1233,7 +1245,7 @@ fn write_application_desktop_files(config: &Config, manifests: &[PackageManifest
                 weight = entry.weight_micros,
                 logical_admin = desktop_bool(entry.logical_admin),
                 console_hosted = desktop_bool(entry.console_hosted),
-                argv = desktop_value(&join_registry_list(&entry.args)?)?,
+                argv = desktop_value(&join_registry_list(&argv)?)?,
                 env = desktop_value(&join_registry_list(&entry.env)?)?,
                 request = desktop_request_lines(&entry_application_request(manifest, entry)?),
             );
@@ -1282,9 +1294,8 @@ fn write_desktop_registry(config: &Config, manifests: &[PackageManifest]) -> Res
         }
         for (index, entry) in manifest.desktop.entries.iter().enumerate() {
             let desktop_id = desktop_file_id(manifest, index);
-            let image = entry.image.as_deref().unwrap_or(&manifest.install.path);
-            let exec = entry.exec.as_deref().unwrap_or(image);
-            let args = runtime_launch_args(config, manifest, entry, exec);
+            let (image, exec) = entry_runtime_paths(manifest, entry);
+            let args = runtime_launch_args(config, manifest, entry, &exec);
             let args = if args.is_empty() {
                 String::new()
             } else {
@@ -1320,8 +1331,8 @@ fn write_desktop_registry(config: &Config, manifests: &[PackageManifest]) -> Res
                 registry_value(&manifest.id)?,
                 startup,
                 registry_value(&entry.display_name)?,
-                registry_value(image)?,
-                registry_value(exec)?,
+                registry_value(&image)?,
+                registry_value(&exec)?,
                 entry.weight_micros,
                 if entry.logical_admin { 1 } else { 0 },
                 if entry.console_hosted { 1 } else { 0 },
@@ -1358,9 +1369,8 @@ fn write_runtime_launch_registry(config: &Config, manifests: &[PackageManifest])
                 continue;
             }
 
-            let image = entry.image.as_deref().unwrap_or(&manifest.install.path);
-            let exec = entry.exec.as_deref().unwrap_or(image);
-            let args = runtime_launch_args(config, manifest, entry, exec);
+            let (image, exec) = entry_runtime_paths(manifest, entry);
+            let args = runtime_launch_args(config, manifest, entry, &exec);
             let args = if args.is_empty() {
                 String::new()
             } else {
@@ -1394,8 +1404,8 @@ fn write_runtime_launch_registry(config: &Config, manifests: &[PackageManifest])
                 registry_value(&manifest.id)?,
                 desktop_startup_mode(startup_mode),
                 registry_value(&entry.display_name)?,
-                registry_value(image)?,
-                registry_value(exec)?,
+                registry_value(&image)?,
+                registry_value(&exec)?,
                 entry.weight_micros,
                 if entry.logical_admin { 1 } else { 0 },
                 if entry.console_hosted { 1 } else { 0 },
@@ -1432,13 +1442,49 @@ fn runtime_launch_enabled_for_manifest(config: &Config, manifest: &PackageManife
     manifest.id != ABI_FUZZ_PACKAGE_ID || config.project.fuzzing.enabled
 }
 
+fn entry_runtime_paths(
+    manifest: &PackageManifest,
+    entry: &DesktopEntrySpec,
+) -> (String, String) {
+    let raw_image = entry.image.as_deref().unwrap_or(&manifest.install.path);
+    let raw_exec = entry.exec.as_deref().unwrap_or(raw_image);
+    (
+        manifest.runtime_path(raw_image),
+        manifest.runtime_path(raw_exec),
+    )
+}
+
+fn runtime_entry_args(
+    manifest: &PackageManifest,
+    entry: &DesktopEntrySpec,
+    exec: &str,
+) -> Vec<String> {
+    let raw_image = entry.image.as_deref().unwrap_or(&manifest.install.path);
+    let raw_exec = entry.exec.as_deref().unwrap_or(raw_image);
+    entry
+        .args
+        .iter()
+        .map(|arg| {
+            let trimmed = arg.trim_start_matches('/');
+            if trimmed == manifest.install.path.trim_start_matches('/')
+                || trimmed == raw_image.trim_start_matches('/')
+                || trimmed == raw_exec.trim_start_matches('/')
+            {
+                exec.to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect()
+}
+
 fn runtime_launch_args(
     config: &Config,
     manifest: &PackageManifest,
     entry: &DesktopEntrySpec,
     exec: &str,
 ) -> Vec<String> {
-    let mut args = entry.args.clone();
+    let mut args = runtime_entry_args(manifest, entry, exec);
     if manifest.id == ABI_FUZZ_PACKAGE_ID {
         if args.is_empty() {
             args.push(exec.to_string());
@@ -1538,8 +1584,7 @@ fn write_startup_registry(config: &Config, manifests: &[PackageManifest]) -> Res
                 manifest.id
             )
         })?;
-        let image = entry.image.as_deref().unwrap_or(&manifest.install.path);
-        let exec = entry.exec.as_deref().unwrap_or(image);
+        let (_image, exec) = entry_runtime_paths(manifest, entry);
         let launch = match entry.launch {
             DesktopLaunchMode::None => "none",
             DesktopLaunchMode::NewSession => "new-session",
@@ -1559,7 +1604,7 @@ fn write_startup_registry(config: &Config, manifests: &[PackageManifest]) -> Res
             registry_value(&manifest.id)?,
             mode,
             registry_value(&entry.display_name)?,
-            registry_value(exec)?,
+            registry_value(&exec)?,
             launch,
             deps,
         ));
@@ -1971,6 +2016,7 @@ mod tests {
         // No resolved uid, profile path or volume assumption reaches the image.
         for (scope, key, value) in &rows {
             assert!(!value.contains("/data"), "{scope}/{key}={value}");
+            assert!(!value.contains("/partitions"), "{scope}/{key}={value}");
             assert!(!value.contains("/run/user"), "{scope}/{key}={value}");
             assert!(!value.contains("1000"), "{scope}/{key}={value}");
             assert!(!value.contains("/tmp"), "{scope}/{key}={value}");
@@ -2107,6 +2153,66 @@ mod tests {
         super::write_application_desktop_files(&config, &[disabled_fuzzer]).unwrap();
         assert!(!config.image_dir.join(super::APPLICATIONS_DIR).join("abifuzz.desktop").exists());
         assert_eq!(std::fs::read(config.image_dir.join("apps/chrome/chrome")).unwrap(), b"browser fixture");
+    }
+
+    #[test]
+    fn non_system_apps_stage_onto_c_and_register_under_partitions_c() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifests = crate::package_manifest::load_manifests(&root).unwrap();
+        let system_only: std::collections::BTreeSet<&str> = ["mesavirgl", "smpqual"].into_iter().collect();
+        let app_manifests: Vec<_> = manifests
+            .iter()
+            .filter(|m| m.kind == crate::package_manifest::PackageKind::App)
+            .collect();
+        assert!(!app_manifests.is_empty());
+        for manifest in &app_manifests {
+            let expected = if system_only.contains(manifest.id.as_str()) {
+                crate::package_manifest::InstallPartition::System
+            } else {
+                crate::package_manifest::InstallPartition::Data
+            };
+            assert_eq!(
+                manifest.install.partition,
+                expected,
+                "package {} must use partition {:?} (system holds only mesavirgl + smpqual)",
+                manifest.id,
+                expected
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::from_env().unwrap();
+        config.image_dir = temp.path().join("image");
+        config.data_image_dir = temp.path().join("data-image");
+        config.artifact_dir = temp.path().join("artifacts");
+        let mut data_app: crate::package_manifest::PackageManifest = toml::from_str(
+            include_str!("../../../../apps/execsmoke/RUSTOS.package.toml"),
+        )
+        .unwrap();
+        let artifact = data_app.artifact_path(&config);
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::write(&artifact, b"execsmoke fixture").unwrap();
+        data_app.startup = super::StartupMode::Session;
+        let list = [data_app.clone()];
+        super::stage_manifest(&config, &data_app).unwrap();
+        assert!(!config.image_dir.join(&data_app.install.path).exists());
+        assert_eq!(
+            std::fs::read(config.data_image_dir.join(&data_app.install.path)).unwrap(),
+            b"execsmoke fixture"
+        );
+        super::write_application_desktop_files(&config, &list).unwrap();
+        super::write_desktop_registry(&config, &list).unwrap();
+        super::write_runtime_launch_registry(&config, &list).unwrap();
+        super::write_startup_registry(&config, &list).unwrap();
+        let desktop = std::fs::read_to_string(config.image_dir.join(super::DESKTOP_REGISTRY_PATH)).unwrap();
+        assert!(desktop.contains("exec=/partitions/C/apps/execsmoke/execsmoke.elf"), "{desktop}");
+        assert!(desktop.contains("args=/partitions/C/apps/execsmoke/execsmoke.elf|execve"), "{desktop}");
+        let launch = std::fs::read_to_string(config.image_dir.join(super::RUNTIME_LAUNCH_REGISTRY_PATH)).unwrap();
+        assert!(launch.contains("exec=/partitions/C/apps/execsmoke/execsmoke.elf"), "{launch}");
+        let startup = std::fs::read_to_string(config.image_dir.join(super::STARTUP_REGISTRY_PATH)).unwrap();
+        assert!(startup.contains("exec=/partitions/C/apps/execsmoke/execsmoke.elf"), "{startup}");
+        let desktop_file = std::fs::read_to_string(config.image_dir.join(super::APPLICATIONS_DIR).join("execsmoke-1.desktop")).unwrap();
+        assert!(desktop_file.contains("Exec=/partitions/C/apps/execsmoke/execsmoke.elf execve"), "{desktop_file}");
     }
 
     #[test]
