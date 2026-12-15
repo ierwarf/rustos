@@ -1,0 +1,15 @@
+C W3DvmAppBufferApertureVerify
+"Publishing APERTURE_VERIFIED (Release) after recording the validated physical base guarantees an Acquire reader seeing verified=1 observes the published base"
+{ base=0; verified=0; }
+
+P0(atomic_int *base, atomic_int *verified) {
+    atomic_store_explicit(base, 1, memory_order_release);
+    atomic_store_explicit(verified, 1, memory_order_release);
+}
+
+P1(atomic_int *base, atomic_int *verified) {
+    int ok = atomic_load_explicit(verified, memory_order_acquire);
+    int addr = atomic_load_explicit(base, memory_order_acquire);
+}
+
+exists (1:ok=1 /\ 1:addr=0)

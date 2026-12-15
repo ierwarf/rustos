@@ -195,6 +195,7 @@ def checkout_mirror_has_a_no_rsync_path() -> None:
         (root / "formal/proof-kernel/target").mkdir(parents=True)
         (root / "formal/proof-kernel/target/artifact").write_text("ignore\n", encoding="utf-8")
         (root / "formal/proof-kernel/src.rs").write_text("proof source\n", encoding="utf-8")
+        (root / ".claude/worktrees/other/target").mkdir(parents=True)
         (root / ".tlacache").mkdir()
         (root / ".tlacache/state").write_text("ignore\n", encoding="utf-8")
 
@@ -215,6 +216,7 @@ def checkout_mirror_has_a_no_rsync_path() -> None:
             assert not (checkout / "removed.rs").exists()
             assert not (checkout / "target").exists()
             assert not (checkout / "build").exists()
+            assert not (checkout / ".claude/worktrees").exists()
             assert not (checkout / "driver-domains/linux/out").exists()
             assert not (checkout / "formal/proof-kernel/target").exists()
             assert not (checkout / ".tlacache").exists()

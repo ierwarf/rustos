@@ -129,6 +129,14 @@ pub(super) fn dispatch_admitted_request(
         && request.arg2 == NETD_POLL_MODE_WAIT
     {
         if inet_socket_exists(request.socket_token) {
+            // One inline evaluation first: a socket that is already ready
+            // replies here instead of paying a worker handoff. Only a wait
+            // that must block moves to the pool, whose loop evaluates again
+            // before it parks, so a change racing this check is not lost.
+            let status = handle_poll_socket(request, response);
+            if status != 0 || response.value != 0 {
+                return Some(status);
+            }
             match enqueue_blocking_request(*request, reply_cap) {
                 Ok(()) => return None,
                 Err(errno) => errno,
@@ -167,6 +175,16 @@ pub(super) fn dispatch_admitted_request(
             Err(errno) => errno,
         }
     } else if is_blocking_request(request) {
+        // Blocking send/recv that can complete now (a datagram fits, data is
+        // queued) completes inline like its nonblocking twin. Only `EAGAIN`
+        // hands the request to a blocking worker, which retries before it
+        // waits. CONNECT is excluded: starting it twice is not idempotent.
+        if blocking_request_tries_inline(request) {
+            let status = dispatch_request(request, response, reply_cap);
+            if status != libc::EAGAIN {
+                return Some(status);
+            }
+        }
         match enqueue_blocking_request(*request, reply_cap) {
             Ok(()) => return None,
             Err(errno) => errno,

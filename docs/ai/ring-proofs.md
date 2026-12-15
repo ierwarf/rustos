@@ -85,6 +85,10 @@ charges, then retries the same run against a real refill.
 
 ## Ring 3 service wake and publication gaps
 
+- UDP RX shares `stream_wait` for the producer's refill-credit arm/recheck.
+  `p3-udp-rx-cell-credit` runs the same head/tail accessors as production with
+  Loom and Shuttle. The `udp-rx-record-publication` and `udp-rx-record-release`
+  RC11 pairs separately test initialized data and ordered reuse of the cell.
 - Netd / compat stream rings now share `rustos_user_abi::stream_wait`. Loom and
   Shuttle exercise the production arm/recheck and exact notification claim,
   including one byte making an armed full-ring writer runnable. The existing
@@ -115,8 +119,8 @@ charges, then retries the same run against a real refill.
 - A service's source-count is not its proof boundary. The synchronous loaderd
   begin queue and sessiond's owner loop are serialized; their cross-service
   watches and completions go through other owners. Pagerd fault tickets are
-  covered by the kernel's `lf.tsv`; the warm-worker's single-stack startup
-  is still a separate unmodeled Ring 3 edge. Relaxed diagnostic counters do
+  covered by the kernel's `lf.tsv`; `pagerd_worker_gate.tsv` separately covers
+  the worker admission protocol, not actual thread creation. Relaxed diagnostic counters do
   not get standalone ordering litmus tests merely for using atomics. IPC and
   display delivery/liveness still require qualified runtime evidence: models
   of the producer and waiter cannot prove that a PCI doorbell was delivered.
@@ -544,6 +548,13 @@ these simulates the original crash's CPU schedule, physical stack or IRQ path.
 | Deferred poll enrolment, detachment and rerun | `p3-local-poll-enrolment`, `r3-pass-no-stranded-rerun` (Loom/Shuttle); native expiry/terminal-reply tests |
 | Worker queue/reply custody, atomic slot bound | `p3-worker-custody`, `r3-pending-bound` (Loom/Shuttle); native per-client accounting and rejection tests |
 | TX credit vs. transport generation retirement | `p3-tx-generation` (Loom/Shuttle), `ipc-doorbell-sc` plus endpoint TX-space Loom; real DVM credit wake is KVM |
+| Inline first attempt of a blocking request, then worker hand-off | `p3-blocking-inline-handoff` (Loom/Shuttle) on the real `EpochWake` and `WorkerQueue`: exactly one reply across a racing readiness change. Disabling `EpochWake::signal`'s wake makes Loom report a deadlock |
+| Owner turn owed while loopback frames are queued | Sequential owner-local rule, so native `stream_egress_leaves_loopback_owed_until_an_ingress_pass` rather than a model; the KVM `--net-bench` gap counts are the end-to-end check |
+
+`EpochWake` is mutex/condvar-based, and the 2026-12-14 network changes added
+no atomic ordering edge, so they have no new herd7 pair; the existing
+`netd-work-epoch`, `netd-local-poll-empty-gate` and `stream-ring-arm-recheck`
+pairs (anchored in the changed files) were re-run and pass.
 
 These run the selected production protocol sources with model synchronization.
 The application/TCP state machines under the net state mutex, exact ref-ACK
@@ -612,3 +623,60 @@ Defect found this way: `WindowsSystemBasicInformation::from_online_count`
 wrapped a count of 128 or more to a negative `CCHAR` processor count and
 reported a count that disagreed with its 64-bit mask for 65..=127; it now
 clamps to one 64-CPU group.
+
+## Cross-subsystem publication and arithmetic checks
+
+The `w3_*` rows in `formal/ring-proofs.d/` define the following proof boundaries.
+Use `bash formal/run-ring-proofs.sh` for registration, compiled-test closure,
+serial Loom/Shuttle and exhaustive execution, and Kani with reached covers.
+`bash formal/run-herd.sh` separately requires each forbidden outcome to be
+absent on the baseline and observable on its weakened counterpart.
+
+- **HAL/boot:** One BSP publishes the clock source, SIMD profile and kernel
+  image mapping. The TSC rendezvous admits one AP per invitation, closes before
+  reuse, and rejects a still-busy prior epoch. Kani checks conversion brackets,
+  selected rates, Multiboot2 walk steps and address translation. Native tests
+  enumerate low and shifted 16-bit counter deltas. Hardware MSRs, real skew,
+  interrupt delivery and physical boot memory reads are outside these proofs.
+- **MM/PS/virgl:** The BSP/AP cache baseline substitutes CPU register reads;
+  scheduler latch tests exercise actual atomic words. Refill proofs use up to
+  three slots for push and four for pop. File VMA transfer adds before dropping
+  the old slot; the bitmap proof crosses the 64-bit boundary with 65 indices.
+  The virgl parser emits provisional effects and any malformed tail makes the
+  caller fall back to whole mapped objects. Kani checks short streams, bounded
+  transfer records and the sorted fold; rank compression preserves every order
+  among eight endpoints and a probe. Native tests exercise allocation, sort,
+  fallback and a wide-integer copy-extent reference over finite domains.
+- **DVM/display:** The installer and revoker use the production gate. Mailbox
+  admission checks epoch, readiness and epoch again under the mailbox lock.
+  SeqCst store-buffering cases use Shuttle and herd7, not Loom alone. Display
+  lengths, render records and timeline checks use bounded batches and selected
+  layouts; they do not prove DMA completion or PCI geometry. The protocol
+  crate's independent GPU wire harnesses run via `bash formal/run-kani.sh`.
+- **Services/storage:** Admission registration, slow-lane handoff, UI metadata
+  snapshots and volume watcher retry are scheduler-tested. The watcher retry
+  stride is reduced from 32 to 1 to exercise reuse. Kani checks PE layout,
+  shared-frame I/O, canvas geometry and FAT date conversion. The pager edit
+  proof in `rustos-user-abi` also exercises inconsistent input protections;
+  accepted delegated replacements must respect the original object ceiling.
+
+## DVM GPU watchdog, file-fault denial, and `pagerd` worker gate
+
+- `dvm_gpu_watchdog.tsv` runs `libs/driver-domain-protocol/src/gpu_watchdog.rs`
+  (mirrored in `rustos-dvm-display.c` and `rustos-dvm-gpu-runtime.c`): Loom and
+  Shuttle verify that `tighten` CAS never loosens or resurrects a disarmed/fired
+  deadline, `disarm` versus `try_expire` yields at most one winner with terminal
+  `GPU_WATCHDOG_FIRED` (`u64::MAX`), and re-arming across generations disarms
+  first so expired metadata is never torn. Paired RC11 herd7 litmus tests
+  (`dvm_gpu_watchdog_publish`, `dvm_gpu_watchdog_tighten`) verify metadata
+  visibility across arm Release and tighten AcqRel CAS.
+- `pager_file_denial.tsv` runs `kernel/compat/src/pager/denial.rs`: Loom and
+  Shuttle verify Release/Acquire visibility across the wake handoff, exact
+  generation isolation across slot reuse, and independent slot storage. Paired
+  RC11 herd7 litmus (`pager_file_fault_denial`) verifies the denial-before-wake
+  release/acquire edge.
+- `pagerd_worker_gate.tsv` runs `services/pagerd/src/worker_gate.rs`: Loom and
+  Shuttle verify exclusive worker-stack slot claiming with spawn-error rollback,
+  `PagerStateLock` mutual exclusion/visibility, and `CONTROL_ENDPOINT`
+  publication after `SHARED_PAGER` initialization. Paired RC11 herd7 litmus
+  (`pagerd_worker_lock`) verifies Acquire/Release visibility across unlock/lock.

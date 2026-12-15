@@ -165,21 +165,19 @@ pub(super) fn drain_dvm_control() {
             POOL_HEIGHT.load(Ordering::Acquire),
         )
         && usize::try_from(message.slot).ok().is_some_and(|slot| {
-            slot < GUI_SLOT_COUNT
-                // ORDERING: Acquire of READY then the generation pairs with publish_frame's Release stores, which store the
-                // generation before READY; a slot the host never published, or that is WRITING/FREE, cannot be released by the DVM.
-                && SLOT_STATE[slot].load(Ordering::Acquire) == GUI_SLOT_READY
-                && SLOT_GENERATION[slot].load(Ordering::Acquire) == message.generation
+            // A slot the host never published, or that is WRITING/FREE, cannot be released by the DVM
+            // (`matches_ready` Acquire-loads READY then the generation, pairing with publish_ready).
+            slot < GUI_SLOT_COUNT && GUI_SLOTS[slot].matches_ready(message.generation)
         });
     if !valid_release {
         revoke_transport("unauthorized-dvm-slot-release", sequence);
         return;
     }
     let slot = message.slot as usize;
-    // ORDERING: the DVM release is validated; generation is cleared, then Release FREE pairs with reserve_free_slot's
-    // AcqRel claim CAS, and the acknowledged sequence is Released last so the host ack below reflects the freed slot.
-    SLOT_GENERATION[slot].store(0, Ordering::Release);
-    SLOT_STATE[slot].store(GUI_SLOT_FREE, Ordering::Release);
+    // ORDERING: the DVM release is validated; `release_ready` clears the generation, then Release FREE pairs with
+    // reserve_free_slot's AcqRel claim CAS, and the acknowledged sequence is Released last so the host ack below
+    // reflects the freed slot.
+    GUI_SLOTS[slot].release_ready();
     GUI_DVM_ACKED_CONTROL_SEQUENCE.store(sequence, Ordering::Release);
     write_u64(DVM_GUI_SURFACE_POOL_HOST_ACK_OFFSET, sequence);
 }
@@ -299,18 +297,13 @@ fn reset_gpu_slots() {
     // counter may already include a speculative increment that will fail its
     // epoch recheck; it is not evidence of a live operation in this state.
     debug_assert!(GPU_LIFECYCLE.is_revoked());
-    for slot in 0..GPU_SLOT_STATE.len() {
+    for slot in 0..GPU_SLOTS.len() {
         // ORDERING: no admitted claim since the drain closed the epoch. Capability words are cleared, then the Release FREE
         // store at the end pairs with the next submitter's AcqRel claim CAS on FREE.
-        GPU_SLOT_GENERATION[slot].store(0, Ordering::Release);
-        GPU_SLOT_SEQUENCE[slot].store(0, Ordering::Release);
-        GPU_SLOT_CONTEXT_ID[slot].store(0, Ordering::Release);
-        // ORDERING: remaining capability words cleared with Release; see the group above.
-        GPU_SLOT_CONTEXT_EPOCH[slot].store(0, Ordering::Release);
-        GPU_SLOT_SUBMIT_VALUE[slot].store(0, Ordering::Release);
+        GPU_SLOTS[slot].clear_capability();
         let reset_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
         // ORDERING: Release FREE last, pairs with the AcqRel claim CAS in try_submit_gpu_atlas.
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].release();
         drop(reset_primes);
         if let Some(offset) = dvm_gpu_atlas_invitation_offset(slot as u32) {
             write_u64(offset, 0);
@@ -367,13 +360,7 @@ pub(super) fn reinvite_newest_ready_slot() {
     if GUI_DVM_PEER_READY.load(Ordering::Acquire) || TRANSPORT_REVOKED.load(Ordering::SeqCst) {
         return;
     }
-    let mut newest = 0_u64;
-    for slot in 0..GUI_SLOT_COUNT {
-        // ORDERING: Acquire of READY then the generation pairs with publish_frame's Release stores (generation before READY).
-        if SLOT_STATE[slot].load(Ordering::Acquire) == GUI_SLOT_READY {
-            newest = newest.max(SLOT_GENERATION[slot].load(Ordering::Acquire));
-        }
-    }
+    let newest = gui_slot::newest_ready_generation(&GUI_SLOTS);
     if newest == 0 || newest & 1 != 0 {
         return;
     }

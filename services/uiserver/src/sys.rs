@@ -7,9 +7,13 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
+
+use crate::display_policy_snapshot::{
+    DisplayPolicyCell, DisplayPolicyMetadata, DisplayPolicySnapshot,
+};
 
 use keyboard_core::{KeyAction, KeyboardDriver};
 use rustos_user_abi::{console as console_abi, device as device_abi, syscall as syscall_abi};
@@ -91,14 +95,7 @@ pub(crate) const ENODEV: i32 = 19;
 pub(crate) const ESTALE: i32 = 116;
 pub(crate) type ConsoleSessionHandle = u64;
 
-static DISPLAY_POLICY_READY: AtomicBool = AtomicBool::new(false);
-static DISPLAY_POLICY_WIDTH: AtomicU32 = AtomicU32::new(0);
-static DISPLAY_POLICY_HEIGHT: AtomicU32 = AtomicU32::new(0);
-static DISPLAY_POLICY_STRIDE: AtomicU32 = AtomicU32::new(0);
-static DISPLAY_POLICY_BPP: AtomicU32 = AtomicU32::new(0);
-static DISPLAY_POLICY_FORMAT: AtomicU32 = AtomicU32::new(0);
-static DISPLAY_POLICY_FLAGS: AtomicU32 = AtomicU32::new(0);
-static DISPLAY_POLICY_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_POLICY: DisplayPolicyCell = DisplayPolicyCell::new();
 static BACKGROUND_THREAD_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
@@ -157,13 +154,15 @@ pub(crate) fn start_display_policy_endpoint() -> Result<(), i32> {
 }
 
 pub(crate) fn publish_display_policy_metadata(display: DisplayInfo) {
-    DISPLAY_POLICY_WIDTH.store(display.width, Ordering::Release);
-    DISPLAY_POLICY_HEIGHT.store(display.height, Ordering::Release);
-    DISPLAY_POLICY_STRIDE.store(display.stride_bytes, Ordering::Release);
-    DISPLAY_POLICY_BPP.store(display.bytes_per_pixel, Ordering::Release);
-    DISPLAY_POLICY_FORMAT.store(display.pixel_format, Ordering::Release);
-    DISPLAY_POLICY_FLAGS.store(display.flags, Ordering::Release);
-    DISPLAY_POLICY_GENERATION.store(display.generation, Ordering::Release);
+    DISPLAY_POLICY.publish(DisplayPolicyMetadata {
+        width: display.width,
+        height: display.height,
+        stride_bytes: display.stride_bytes,
+        bytes_per_pixel: display.bytes_per_pixel,
+        pixel_format: display.pixel_format,
+        flags: display.flags,
+        generation: display.generation,
+    });
 }
 
 pub(crate) fn publish_input_pointer_surface(display: DisplayInfo) -> Result<(), i32> {
@@ -238,7 +237,7 @@ pub(crate) fn publish_input_pointer_surface(display: DisplayInfo) -> Result<(), 
 }
 
 pub(crate) fn mark_display_policy_ready() {
-    DISPLAY_POLICY_READY.store(true, Ordering::Release);
+    DISPLAY_POLICY.mark_ready();
 }
 
 fn serve_display_policy(endpoint: u64) {
@@ -358,24 +357,22 @@ fn fill_display_policy_response(
 ) -> i32 {
     match request.header.op {
         syscall_abi::COMMERCIAL_MAX_UISERVER_OP_DISPLAY_READINESS => {
-            response.value0 = if DISPLAY_POLICY_READY.load(Ordering::Acquire) {
-                1
-            } else {
-                0
-            };
-            response.value1 = DISPLAY_POLICY_GENERATION.load(Ordering::Acquire);
+            let snapshot = DISPLAY_POLICY.read();
+            response.value0 = if snapshot.ready { 1 } else { 0 };
+            response.value1 = snapshot.generation;
             response.capability = display_policy_capability("display-readiness", request.header.op);
             0
         }
         syscall_abi::COMMERCIAL_MAX_UISERVER_OP_DISPLAY_METADATA => {
-            response.value0 = (u64::from(DISPLAY_POLICY_WIDTH.load(Ordering::Acquire)) << 32)
-                | u64::from(DISPLAY_POLICY_HEIGHT.load(Ordering::Acquire));
-            response.value1 = (u64::from(DISPLAY_POLICY_STRIDE.load(Ordering::Acquire)) << 32)
-                | u64::from(DISPLAY_POLICY_BPP.load(Ordering::Acquire));
+            let snapshot = DISPLAY_POLICY.read();
+            response.value0 =
+                (u64::from(snapshot.width) << 32) | u64::from(snapshot.height);
+            response.value1 =
+                (u64::from(snapshot.stride_bytes) << 32) | u64::from(snapshot.bytes_per_pixel);
             response.capability = display_policy_capability("display-metadata", request.header.op);
             response.descriptor_count = 1;
             response.descriptors[0] =
-                display_policy_descriptor("display-metadata", request.header.op);
+                display_policy_descriptor("display-metadata", request.header.op, snapshot);
             0
         }
         syscall_abi::COMMERCIAL_MAX_UISERVER_OP_SURFACE_POLICY => {
@@ -398,8 +395,9 @@ fn fill_display_policy_response(
             0
         }
         syscall_abi::COMMERCIAL_MAX_UISERVER_OP_TRUSTED_UI_STATUS => {
-            response.value0 = trusted_ui_status(DISPLAY_POLICY_FLAGS.load(Ordering::Acquire));
-            response.value1 = DISPLAY_POLICY_GENERATION.load(Ordering::Acquire);
+            let snapshot = DISPLAY_POLICY.read();
+            response.value0 = trusted_ui_status(snapshot.flags);
+            response.value1 = snapshot.generation;
             response.capability = display_policy_capability("trusted-ui-status", request.header.op);
             0
         }
@@ -410,14 +408,14 @@ fn fill_display_policy_response(
 fn display_policy_descriptor(
     label: &str,
     op: u16,
+    snapshot: DisplayPolicySnapshot,
 ) -> syscall_abi::CommercialMaxProtocolDescriptorWire {
     let mut descriptor = syscall_abi::CommercialMaxProtocolDescriptorWire {
         protocol: syscall_abi::COMMERCIAL_MAX_PROTOCOL_UISERVER,
         op,
         service_id: syscall_abi::IPC_SERVICE_UISERVER,
-        value0: (u64::from(DISPLAY_POLICY_WIDTH.load(Ordering::Acquire)) << 32)
-            | u64::from(DISPLAY_POLICY_HEIGHT.load(Ordering::Acquire)),
-        value1: DISPLAY_POLICY_GENERATION.load(Ordering::Acquire),
+        value0: (u64::from(snapshot.width) << 32) | u64::from(snapshot.height),
+        value1: snapshot.generation,
         ..syscall_abi::CommercialMaxProtocolDescriptorWire::default()
     };
     copy_policy_label(label, &mut descriptor.name, &mut descriptor.name_len);

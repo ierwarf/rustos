@@ -23,6 +23,14 @@ use smoltcp::wire::{
 pub(super) const LINK_LOCAL_IPV6: Ipv6Address =
     Ipv6Address::new(0xfe80, 0, 0, 0, 0x5054, 0x00ff, 0xfe12, 0x3456);
 
+/// Whether `addr` is one of this stack's own addresses (loopback included).
+pub(super) fn is_local_address(addr: IpAddress) -> bool {
+    match addr {
+        IpAddress::Ipv4(addr) => is_local_ipv4(addr),
+        IpAddress::Ipv6(addr) => is_local_ipv6(addr),
+    }
+}
+
 fn is_local_ipv4(addr: Ipv4Address) -> bool {
     addr.octets()[0] == 127 || addr == QEMU_USERNET_ADDR
 }
@@ -130,7 +138,7 @@ impl InetStack {
         if immediate_abort && socket.state() != tcp::State::TimeWait {
             pending_tx.clear();
             socket.abort();
-        } else if pending_tx.is_empty() {
+        } else if pending_tx.is_empty() && socket.send_queue() == 0 {
             socket.close();
         }
         if socket.remote_endpoint().is_some() {
@@ -156,6 +164,11 @@ impl InetStack {
         }
         self.sockets.remove(handle);
         inet_tcp::forget_tcp_termination(handle);
+    }
+
+    /// Frames this stack addressed to itself that no ingress pass delivered yet.
+    pub(super) fn loopback_pending(&self) -> bool {
+        !self.device.loopback_rx.is_empty()
     }
 
     pub(super) fn closing_deadline(&self) -> Option<StdInstant> {
@@ -189,9 +202,11 @@ impl InetStack {
                     sent += socket.send_slice(s2).unwrap_or(0);
                 }
                 closing.pending_tx.drain(..sent);
-                if closing.pending_tx.is_empty() {
-                    socket.close();
-                }
+            }
+            if closing.pending_tx.is_empty() && socket.may_send() && socket.send_queue() == 0 {
+                // Match shutdown: let outstanding payload be acknowledged
+                // before handing a FIN to smoltcp's segment builder.
+                socket.close();
             }
             // smoltcp retains the remote tuple after abort, and clears it
             // only after a TX token took the RST (or on peer teardown).
@@ -637,6 +652,24 @@ pub(super) fn seed_loopback_neighbors(device: &mut BrokerDevice) {
     push_na(&mut device.loopback_rx, LINK_LOCAL_IPV6);
 }
 
+/// Whether `frame` is a TCP or UDP segment addressed to this stack.
+fn is_local_tcp_or_udp(frame: &[u8]) -> bool {
+    let Ok(eth) = EthernetFrame::new_checked(frame) else {
+        return false;
+    };
+    match eth.ethertype() {
+        EthernetProtocol::Ipv4 => Ipv4Packet::new_checked(eth.payload()).is_ok_and(|ip| {
+            is_local_ipv4(ip.dst_addr())
+                && matches!(ip.next_header(), IpProtocol::Tcp | IpProtocol::Udp)
+        }),
+        EthernetProtocol::Ipv6 => Ipv6Packet::new_checked(eth.payload()).is_ok_and(|ip| {
+            is_local_ipv6(ip.dst_addr())
+                && matches!(ip.next_header(), IpProtocol::Tcp | IpProtocol::Udp)
+        }),
+        _ => false,
+    }
+}
+
 fn maybe_reflect_loopback(frame: &[u8], loopback_rx: &mut VecDeque<Vec<u8>>) -> bool {
     let Ok(eth) = EthernetFrame::new_checked(frame) else {
         return false;
@@ -965,7 +998,12 @@ impl TxToken for BrokerTxToken<'_> {
         let len = len.min(NET_BROKER_PACKET_MTU);
         self.tx.stage(len, |frame| {
             let result = f(frame);
-            fill_tx_frame_checksum(frame);
+            // A TCP/UDP segment this stack sends itself is never verified:
+            // smoltcp ignores checksums and its bytes never reach a wire or an
+            // application. ICMP keeps one: ping sockets return the header.
+            if !is_local_tcp_or_udp(frame) {
+                fill_tx_frame_checksum(frame);
+            }
             (result, !maybe_reflect_loopback(frame, self.loopback_rx))
         })
     }
@@ -1033,6 +1071,61 @@ mod tests {
         let next = stack.poll_owner_budget_at(budget, wall, now);
         assert!(next.ingress && !next.exhausted);
         assert!(stack.device.loopback_rx.is_empty());
+    }
+
+    fn loopback_test_stack(wall: StdInstant, now: SmolInstant) -> InetStack {
+        let mut device = BrokerDevice::default();
+        device.ring_rx_enabled = false;
+        let mut iface = Interface::new(SmolConfig::new(HardwareAddress::Ethernet(QEMU_USERNET_MAC)), &mut device, now);
+        iface.update_ip_addrs(|ip_addrs| {
+            let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv4(QEMU_USERNET_ADDR), 24));
+            let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::LOCALHOST), 8));
+        });
+        seed_loopback_neighbors(&mut device);
+        let mut stack = InetStack {
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            device,
+            next_port: 49152,
+            closing: Vec::new(),
+            readiness_dirty: false,
+            last_timer_sweep: wall,
+        };
+        // Deliver the seeded neighbour entries.
+        stack.poll_owner_budget_at(64, wall, now);
+        assert!(!stack.loopback_pending());
+        stack
+    }
+
+    /// Egress outside the stack pass (stream drain, window update) reflects
+    /// local segments into loopback without delivering them. The owner must
+    /// see that as owed work; an ingress pass then delivers the frame.
+    #[test]
+    fn stream_egress_leaves_loopback_owed_until_an_ingress_pass() {
+        let wall = StdInstant::now();
+        let now = smol_instant_at(wall);
+        let mut stack = loopback_test_stack(wall, now);
+        let udp_socket = || {
+            let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]);
+            let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]);
+            udp::Socket::new(rx, tx)
+        };
+        let local = IpAddress::Ipv4(Ipv4Address::LOCALHOST);
+        let sender = stack.sockets.add(udp_socket());
+        let receiver = stack.sockets.add(udp_socket());
+        stack.sockets.get_mut::<udp::Socket>(sender).bind(IpEndpoint::new(local, 4000)).unwrap();
+        stack.sockets.get_mut::<udp::Socket>(receiver).bind(IpEndpoint::new(local, 4001)).unwrap();
+        stack.sockets.get_mut::<udp::Socket>(sender)
+            .send_slice(b"ping", IpEndpoint::new(local, 4001))
+            .unwrap();
+        assert!(!stack.flush_stream_egress(now));
+        assert!(stack.loopback_pending(), "reflected frame waits for ingress");
+        assert!(!stack.sockets.get_mut::<udp::Socket>(receiver).can_recv());
+        stack.poll_owner_budget_at(64, wall, now);
+        assert!(!stack.loopback_pending());
+        let (bytes, meta) = stack.sockets.get_mut::<udp::Socket>(receiver).recv().unwrap();
+        assert_eq!(bytes, b"ping");
+        assert_eq!(meta.endpoint, IpEndpoint::new(local, 4000));
     }
 
     #[test]

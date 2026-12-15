@@ -27,7 +27,7 @@
 //!   errno the real ioctl returned; an unavailable channel is `ENODEV`.
 //! - **Not supported (refused, not emulated):** blob resources, in-fence
 //!   fds, syncobjs, `NUM_RINGS` contexts.
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -45,7 +45,13 @@ use crate::user::handles::KernelHandle;
 use crate::user::linux as linux_abi;
 use rustos_user_abi::ioctl::{iow, iowr};
 
+mod exec_sync;
+mod profile;
 mod shadow_delta;
+
+fn now_ns() -> u64 {
+    crate::arch::rtc::monotonic_nanos()
+}
 
 const ESRCH: i64 = 3;
 const E2BIG: i64 = 7;
@@ -298,6 +304,17 @@ impl ShadowScratch {
 /// Exact outbound payload, kept only until this submit's fenced readback.
 /// Each allocation is at most one transport slot, and the sum of the payloads
 /// is bounded by the visible-memory grant (each mapped handle appears once).
+/// One published channel call of this file and when it was published.
+struct PendingRpc {
+    call: gpu_rpc::GpuRpcCall,
+    started_ns: u64,
+    payload_bytes: usize,
+}
+
+/// Copy-only shadow uploads of one submission kept in flight at once, so the
+/// next chunk's copy into the transport overlaps the worker's copy of the last.
+const EXEC_UPLOAD_DEPTH: usize = 4;
+
 struct ExecShadowChunk {
     shadow: Shadow,
     args: [u64; 12],
@@ -307,6 +324,8 @@ struct ExecShadowChunk {
 #[derive(Clone)]
 struct BufferObject {
     res_handle: u32,
+    /// `VIRGL_BIND_*` from creation; `None` for an imported object.
+    bind: Option<u32>,
     map_offset: u64,
     size: u64,
     target: u32,
@@ -387,6 +406,7 @@ pub(crate) struct RenderFile {
     context: u32,
     busy: AtomicBool,
     inner: spin::Mutex<Inner>,
+    profile: spin::Mutex<profile::Profile>,
 }
 
 struct DeadRenderContext {
@@ -439,6 +459,7 @@ impl RenderFile {
                 next_map_offset: PAGE,
                 objects: BTreeMap::new(),
             }),
+            profile: spin::Mutex::new(profile::Profile::default()),
         }
     }
 }
@@ -520,7 +541,9 @@ pub(super) fn ioctl(file: &RenderFile, process_id: u64, request: u64, arg: u64) 
     }
     // A logical operation can span multiple RPCs. Context and GEM custody
     // cover the whole operation, including mapped-shadow upload/readback.
+    let requested_ns = now_ns();
     let _operation = Busy::acquire(&file.busy);
+    let started_ns = now_ns();
     if file.inner.lock().lost && request != DRM_IOCTL_GEM_CLOSE {
         return Err(errno(EIO));
     }
@@ -542,6 +565,32 @@ pub(super) fn ioctl(file: &RenderFile, process_id: u64, request: u64, arg: u64) 
         _ => Err(errno(ENOTTY)),
     };
     drop(_operation);
+    let finished_ns = now_ns();
+    let op = match request {
+        DRM_IOCTL_VIRTGPU_EXECBUFFER => profile::Op::Exec,
+        DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST => profile::Op::TransferUp,
+        DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST => profile::Op::TransferDown,
+        DRM_IOCTL_VIRTGPU_MAP => profile::Op::Map,
+        DRM_IOCTL_VIRTGPU_WAIT => profile::Op::Wait,
+        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => profile::Op::Create,
+        DRM_IOCTL_GEM_CLOSE => profile::Op::Close,
+        DRM_IOCTL_PRIME_HANDLE_TO_FD => profile::Op::PrimeExport,
+        DRM_IOCTL_PRIME_FD_TO_HANDLE => profile::Op::PrimeImport,
+        _ => profile::Op::Other,
+    };
+    let line = {
+        let mut profile = file.profile.lock();
+        profile.record_op(
+            op,
+            process_id,
+            started_ns.saturating_sub(requested_ns),
+            finished_ns.saturating_sub(started_ns),
+        );
+        profile.take_due(file.context, finished_ns)
+    };
+    if let Some(line) = line {
+        nucleus_core::debug::write_debugcon_only_line(line.as_bytes());
+    }
     if let Err(err) = result {
         // Keep capability probes from crowding out actual frame failures.
         if matches!(request,
@@ -654,6 +703,18 @@ impl RenderFile {
         payload: &[u8],
         response: &mut [u8],
     ) -> Result<gpu_rpc::GpuRpcReply, DeviceSysopError> {
+        let pending = self.rpc_submit(op, args, payload, response.len())?;
+        self.rpc_finish(op, pending, response)
+    }
+
+    /// Publish one channel call; [`Self::rpc_finish`] settles it.
+    fn rpc_submit(
+        &self,
+        op: u16,
+        args: [u64; 12],
+        payload: &[u8],
+        response_capacity: usize,
+    ) -> Result<PendingRpc, DeviceSysopError> {
         let expected_generation = {
             let inner = self.inner.lock();
             if inner.lost {
@@ -661,20 +722,29 @@ impl RenderFile {
             }
             inner.provider_generation.unwrap_or(0)
         };
-        let (reply, observed_generation) =
-            match gpu_rpc::call_for_generation(expected_generation, self.context, op, args, payload, response) {
-                Ok(result) => result,
-                Err(error) => {
-                    // Timeout/protocol loss counts as a client fault strike;
-                    // DVM unavailability/restart does not strike the client.
-                    match error {
-                        gpu_rpc::GpuRpcError::Invalid | gpu_rpc::GpuRpcError::NoFenceCredit => {}
-                        gpu_rpc::GpuRpcError::Unavailable => self.lose(false),
-                        gpu_rpc::GpuRpcError::Timeout | gpu_rpc::GpuRpcError::Protocol => self.lose(true),
-                    }
-                    return Err(rpc_error(error));
-                }
-            };
+        let started_ns = now_ns();
+        match gpu_rpc::submit_for_generation(expected_generation, self.context, op, args, payload, response_capacity) {
+            Ok(call) => Ok(PendingRpc { call, started_ns, payload_bytes: payload.len() }),
+            Err(error) => {
+                self.profile.lock().record_rpc(now_ns().saturating_sub(started_ns), payload.len(), 0);
+                Err(self.rpc_failed(error))
+            }
+        }
+    }
+
+    fn rpc_finish(
+        &self,
+        op: u16,
+        pending: PendingRpc,
+        response: &mut [u8],
+    ) -> Result<gpu_rpc::GpuRpcReply, DeviceSysopError> {
+        let called = gpu_rpc::wait_for_generation(pending.call, response);
+        self.profile.lock().record_rpc(
+            now_ns().saturating_sub(pending.started_ns),
+            pending.payload_bytes,
+            called.as_ref().map_or(0, |(reply, _)| reply.payload_bytes),
+        );
+        let (reply, observed_generation) = called.map_err(|error| self.rpc_failed(error))?;
         {
             let mut inner = self.inner.lock();
             match inner.provider_generation {
@@ -698,6 +768,31 @@ impl RenderFile {
             return Err(errno(i64::from(reply.status).saturating_abs()));
         }
         Ok(reply)
+    }
+
+    fn rpc_failed(&self, error: gpu_rpc::GpuRpcError) -> DeviceSysopError {
+        // Timeout/protocol loss counts as a client fault strike;
+        // DVM unavailability/restart does not strike the client.
+        match error {
+            gpu_rpc::GpuRpcError::Invalid | gpu_rpc::GpuRpcError::NoFenceCredit => {}
+            gpu_rpc::GpuRpcError::Unavailable => self.lose(false),
+            gpu_rpc::GpuRpcError::Timeout | gpu_rpc::GpuRpcError::Protocol => self.lose(true),
+        }
+        rpc_error(error)
+    }
+
+    /// Settle every outstanding upload, oldest first, and report the first
+    /// failure. Never returns with an upload still in flight: a later
+    /// submission must not race a stale copy into the same range.
+    fn drain_uploads(&self, in_flight: &mut VecDeque<PendingRpc>) -> Result<(), DeviceSysopError> {
+        let mut result = Ok(());
+        while let Some(pending) = in_flight.pop_front() {
+            let settled = self.rpc_finish(wire::DVM_GPU_RPC_OP_TRANSFER_TO_HOST, pending, &mut []);
+            if result.is_ok() {
+                result = settled.map(|_| ());
+            }
+        }
+        result
     }
 
     fn getparam(&self, arg: u64) -> Result<u64, DeviceSysopError> {
@@ -814,6 +909,7 @@ impl RenderFile {
         }
         let object = BufferObject {
             res_handle,
+            bind: Some(create.bind),
             map_offset,
             size: u64::from(create.size),
             target: create.target,
@@ -1006,6 +1102,7 @@ impl RenderFile {
             };
             inner.objects.insert(bo_handle, BufferObject {
                 res_handle,
+                bind: None,
                 map_offset,
                 size: prime.size_bytes(),
                 target: 2,
@@ -1060,6 +1157,7 @@ impl RenderFile {
             let shadow = Shadow { backing, len };
             // A failed download must not publish a successful zero-filled MAP.
             self.sync_shadow(handle, &shadow)?;
+            self.profile.lock().record_shadow_sync(len);
             Ok(shadow)
         })();
         let mut inner = self.inner.lock();
@@ -1085,30 +1183,60 @@ impl RenderFile {
         Ok(())
     }
 
-    /// Virgl commands can read or update the real backing without an explicit
-    /// transfer ioctl. Record the exact upload, not a second read of CPU memory.
+    /// Publish the bytes the host will read while running this submission
+    /// ([`exec_sync`]). Chunks that may also be written by the host are kept,
+    /// with their exact uploaded bytes, for the fenced readback. Uploads stay
+    /// in `in_flight` (disjoint, copy-only, so their order is irrelevant);
+    /// the caller drains them before submitting.
     fn stage_exec_shadow(
         &self,
         handle: u32,
+        shadow: &Shadow,
+        sync: &exec_sync::Sync,
+        scratch: &mut ShadowScratch,
         staged: &mut Vec<ExecShadowChunk>,
-    ) -> Result<(), DeviceSysopError> {
-        let Some(shadow) = self.inner.lock().objects.get(&handle).and_then(|object| object.shadow.clone()) else {
-            return Ok(());
-        };
+        in_flight: &mut VecDeque<PendingRpc>,
+    ) -> Result<usize, DeviceSysopError> {
         let chunk = wire::DVM_GPU_RPC_TRANSPORT_SLOT_BYTES as usize;
-        staged.try_reserve_exact(shadow.len.div_ceil(chunk)).map_err(|_| errno(ENOMEM))?;
-        for (start, count) in shadow_chunks(shadow.len) {
-            let mut uploaded = Vec::<u8>::new();
-            uploaded.try_reserve_exact(count).map_err(|_| errno(ENOMEM))?;
-            uploaded.resize(count, 0);
-            if !shadow.backing.read_exact_at(start, &mut uploaded) {
-                return Err(errno(EIO));
+        let mut uploaded_bytes = 0;
+        for &(range_start, range_end) in &sync.upload {
+            let range_start = usize::try_from(range_start).map_err(|_| errno(EINVAL))?;
+            let range_end = usize::try_from(range_end).map_err(|_| errno(EINVAL))?.min(shadow.len);
+            let mut start = range_start;
+            while start < range_end {
+                let count = (range_end - start).min(chunk);
+                let args = shadow_copy_args(handle, start, count);
+                let keep = sync.readback.iter().any(|&(begin, end)| {
+                    begin < (start + count) as u64 && end > start as u64
+                });
+                if in_flight.len() == EXEC_UPLOAD_DEPTH {
+                    let oldest = in_flight.pop_front().ok_or(errno(EIO))?;
+                    self.rpc_finish(wire::DVM_GPU_RPC_OP_TRANSFER_TO_HOST, oldest, &mut [])?;
+                }
+                in_flight.try_reserve(1).map_err(|_| errno(ENOMEM))?;
+                if keep {
+                    let mut uploaded = Vec::<u8>::new();
+                    uploaded.try_reserve_exact(count).map_err(|_| errno(ENOMEM))?;
+                    uploaded.resize(count, 0);
+                    if !shadow.backing.read_exact_at(start, &mut uploaded) {
+                        return Err(errno(EIO));
+                    }
+                    staged.try_reserve(1).map_err(|_| errno(ENOMEM))?;
+                    in_flight.push_back(self.rpc_submit(wire::DVM_GPU_RPC_OP_TRANSFER_TO_HOST, args, &uploaded, 0)?);
+                    staged.push(ExecShadowChunk { shadow: shadow.clone(), args, uploaded });
+                } else {
+                    let buffer = scratch.prefix(count)?;
+                    if !shadow.backing.read_exact_at(start, buffer) {
+                        return Err(errno(EIO));
+                    }
+                    // The payload is in the transport slot once submitted.
+                    in_flight.push_back(self.rpc_submit(wire::DVM_GPU_RPC_OP_TRANSFER_TO_HOST, args, buffer, 0)?);
+                }
+                uploaded_bytes += count;
+                start += count;
             }
-            let args = shadow_copy_args(handle, start, count);
-            self.rpc(wire::DVM_GPU_RPC_OP_TRANSFER_TO_HOST, args, &uploaded, &mut [])?;
-            staged.push(ExecShadowChunk { shadow: shadow.clone(), args, uploaded });
         }
-        Ok(())
+        Ok(uploaded_bytes)
     }
 
     /// Transfers an exact wire slice, never a Rust slice aliased by the caller's mapping.
@@ -1260,11 +1388,59 @@ impl RenderFile {
             payload.extend_from_slice(&handles);
         }
         self.inner.lock().admit_submit(crate::arch::rtc::monotonic_nanos())?;
-        // The host may read any listed object's guest pages while it runs the
-        // commands (staging uploads), so it must see the application's bytes.
+        // The host reads (and for a few commands writes) a listed object's
+        // guest pages while it runs the commands, so it must see the
+        // application's bytes for exactly those ranges.
+        let mut mapped: Vec<(u32, Shadow, exec_sync::Listed)> = Vec::new();
+        let mut known: Vec<exec_sync::Known> = Vec::new();
+        {
+            let inner = self.inner.lock();
+            for &handle in &listed {
+                let Some(object) = inner.objects.get(&handle) else { continue };
+                let Some(shadow) = object.shadow.clone() else { continue };
+                mapped.try_reserve(1).map_err(|_| errno(ENOMEM))?;
+                mapped.push((handle, shadow.clone(), exec_sync::Listed {
+                    res_handle: object.res_handle,
+                    bind: object.bind,
+                    size: shadow.len as u64,
+                    mapped: true,
+                }));
+            }
+            if !mapped.is_empty() {
+                known.try_reserve_exact(inner.objects.len()).map_err(|_| errno(ENOMEM))?;
+                known.extend(inner.objects.values().map(|object| exec_sync::Known {
+                    res_handle: object.res_handle,
+                    target: object.target,
+                    bytes_per_element: virgl_format_bytes(object.format),
+                }));
+            }
+        }
         let mut staged = Vec::new();
-        for handle in listed {
-            self.stage_exec_shadow(handle, &mut staged)?;
+        if !mapped.is_empty() {
+            let listed_meta: Vec<exec_sync::Listed> = mapped.iter().map(|(_, _, meta)| *meta).collect();
+            let plan = exec_sync::plan(&payload[..exec.size as usize], &listed_meta, &known);
+            let mut scratch = ShadowScratch::default();
+            let mut uploaded = 0;
+            let mut whole = 0;
+            let mut in_flight = VecDeque::new();
+            let mut staging = Ok(());
+            for ((handle, shadow, meta), sync) in mapped.iter().zip(plan.iter()) {
+                if sync.readback.first() == Some(&(0, meta.size)) {
+                    whole += 1;
+                }
+                match self.stage_exec_shadow(*handle, shadow, sync, &mut scratch, &mut staged, &mut in_flight) {
+                    Ok(bytes) => uploaded += bytes,
+                    Err(error) => {
+                        staging = Err(error);
+                        break;
+                    }
+                }
+            }
+            let drained = self.drain_uploads(&mut in_flight);
+            staging?;
+            drained?;
+            let kept = staged.iter().map(|entry| entry.uploaded.len()).sum::<usize>();
+            self.profile.lock().record_exec_shadow(mapped.len(), whole, uploaded, kept);
         }
         let mut shadow_scratch = ShadowScratch::default();
         if let Some(first) = staged.iter().map(|entry| entry.uploaded.len()).max() {
@@ -1282,6 +1458,7 @@ impl RenderFile {
         args[2] = u64::from((exec.flags & !VIRTGPU_EXECBUF_FENCE_FD_IN) | VIRTGPU_EXECBUF_FENCE_FD_OUT);
         args[3] = u64::from(exec.ring_idx);
         let reply = self.rpc(wire::DVM_GPU_RPC_OP_EXECBUFFER, args, &payload, &mut [])?;
+        let fence_started_ns = now_ns();
         if reply.results[0] != 1 {
             self.lose(true);
             return Err(errno(EIO));
@@ -1304,7 +1481,8 @@ impl RenderFile {
                 return Err(rpc_error(error));
             }
         }
-        let fence_timestamp_ns = crate::arch::rtc::monotonic_nanos();
+        let fence_timestamp_ns = now_ns();
+        self.profile.lock().record_fence(fence_timestamp_ns.saturating_sub(fence_started_ns));
         // Publish actual provider changes, not the original upload. An
         // independent CPU write after staging belongs to the next submission.
         for entry in staged {
@@ -1486,6 +1664,7 @@ mod tests {
     fn texture(format: u32, width: u32, height: u32) -> BufferObject {
         BufferObject {
             res_handle: 1,
+            bind: None,
             map_offset: PAGE,
             size: u64::from(width) * u64::from(height) * 4,
             target: 2,
@@ -1533,6 +1712,7 @@ mod tests {
     fn huge_transfer_dimensions_do_not_overflow() {
         let object = BufferObject {
             res_handle: 1,
+            bind: None,
             map_offset: PAGE,
             size: 4096,
             target: 2,
@@ -1552,6 +1732,7 @@ mod tests {
     fn buffer_transfer_is_a_byte_range() {
         let object = BufferObject {
             res_handle: 1,
+            bind: None,
             map_offset: PAGE,
             size: 8192,
             target: PIPE_BUFFER,

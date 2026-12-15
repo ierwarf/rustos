@@ -48,8 +48,11 @@ fn validate_launch_desktop_id(id: &str) -> Result<()> {
 /// guest boots; runtimed re-checks against its own loaded catalog.
 fn validate_launch_desktop_registered(applications_dir: &Path, id: &str) -> Result<()> {
     validate_launch_desktop_id(id)?;
-    if applications_dir.join(id).is_file() {
-        return Ok(());
+    let path = applications_dir.join(id);
+    if path.is_file() {
+        let entry = fs::read_to_string(&path)
+            .with_context(|| format!("--launch-desktop {id}: cannot read {}", path.display()))?;
+        return validate_launch_desktop_launchable(id, &entry);
     }
     let mut known = fs::read_dir(applications_dir)
         .map(|entries| {
@@ -69,6 +72,32 @@ fn validate_launch_desktop_registered(applications_dir: &Path, id: &str) -> Resu
             known.join(", ")
         }
     );
+}
+
+/// runtimed registers only `X-RustOS-Startup=none` entries that are neither
+/// `Hidden` nor `NoDisplay` as launchable programs
+/// (`services/runtimed/src/catalog.rs` `register_manual_programs`); any other
+/// staged entry would boot only to end in `unknown-desktop-id`.
+fn validate_launch_desktop_launchable(id: &str, entry: &str) -> Result<()> {
+    let value = |key: &str| {
+        entry
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    for key in ["NoDisplay", "Hidden"] {
+        if value(key) == Some("true") {
+            bail!(
+                "--launch-desktop {id}: the entry is {key}=true, which runtimed does not register as a launchable program"
+            );
+        }
+    }
+    if let Some(startup) = value("X-RustOS-Startup").filter(|startup| *startup != "none") {
+        bail!(
+            "--launch-desktop {id}: the entry has X-RustOS-Startup={startup}; runtimed launches only startup=none programs"
+        );
+    }
+    Ok(())
 }
 
 fn render_launch_desktop_contract(id: &str) -> String {
@@ -133,6 +162,21 @@ mod launch_desktop_tests {
             .to_string();
         assert!(err.contains("chrome.desktop") && err.contains("shell.desktop"), "{err}");
         assert!(validate_launch_desktop_registered(&dir, "../x.desktop").is_err());
+        fs::write(
+            dir.join("probe.desktop"),
+            b"[Desktop Entry]\nNoDisplay=true\nX-RustOS-Startup=none\n",
+        )
+        .unwrap();
+        let err = validate_launch_desktop_registered(&dir, "probe.desktop")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NoDisplay=true"), "{err}");
+        fs::write(
+            dir.join("session.desktop"),
+            b"[Desktop Entry]\nX-RustOS-Startup=session\n",
+        )
+        .unwrap();
+        assert!(validate_launch_desktop_registered(&dir, "session.desktop").is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

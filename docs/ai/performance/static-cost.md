@@ -58,6 +58,12 @@ for correctness.
 
 ## First structural changes
 
+- Fused TCP adds an alternative copy from the writer into the peer RX ring.
+  `net-stream-send` counts both copy sites syntactically, even though the
+  direct and queued actions are mutually exclusive. `net-stream-fused-pump`
+  separately accounts for the queued TX-to-RX copy and the unbounded-in-syntax
+  retry loop. Each successful claim is bounded by queued TX bytes and free
+  peer RX space; the inventory makes no bound on claim repetitions.
 - NT IOCP packet operations were taking one global queue lock and scanning
   the port table to prune dead entries and find the target port. Port-owned
   queues remove both global scans and the global queue lock on post, remove,

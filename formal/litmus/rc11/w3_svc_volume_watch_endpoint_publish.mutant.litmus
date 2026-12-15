@@ -1,0 +1,18 @@
+C W3SvcVolumeWatchEndpointPublishMutant
+"Mutant: Relaxed WATCH_ENDPOINT store/load allows signal_endpoint to observe the handle before endpoint setup is visible"
+{ ep=0; init=0; }
+
+P0(atomic_int *ep, int *init) {
+    *init = 1;
+    atomic_store_explicit(ep, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *ep, int *init) {
+    int handle = atomic_load_explicit(ep, memory_order_relaxed);
+    int seen = -1;
+    if (handle != 0) {
+        seen = *init;
+    }
+}
+
+exists (1:handle=1 /\ 1:seen=0)

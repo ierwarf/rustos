@@ -4,12 +4,12 @@
 //! Failure: busy reports refuse/drop; forbidden: execution/billing/lifetime grants.
 //! Evidence: native window/custody witnesses; no hardware/guard-deletion proof.
 use super::*;
-use core::cell::UnsafeCell;
 use core::panic::Location;
-use core::sync::atomic::{AtomicU8, Ordering};
 mod local_shadow;
 mod lock_census;
+mod pending_slot;
 mod report;
+use pending_slot::PendingSlot;
 use report::project_window;
 use lock_census::{acquire_site_is_reportable, fnv1a32};
 
@@ -17,9 +17,6 @@ pub(in crate::multitask) mod owner;
 const PROFILE_TOP_TASKS: usize = 4;
 pub(super) const SCHEDULER_ENTRY_CAUSE_COUNT: usize = 4;
 pub(super) const SCHEDULER_PHASE_COUNT: usize = 24;
-const PROFILE_EMPTY: u8 = 0;
-const PROFILE_BUSY: u8 = 1;
-const PROFILE_READY: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::multitask) enum SchedulerEntryCause {
@@ -211,65 +208,7 @@ pub(in crate::multitask) struct SchedulerRuntimeProfile {
     pub(in crate::multitask) top: [SchedulerRuntimeProfileEntry; PROFILE_TOP_TASKS],
 }
 
-struct PendingSchedulerRuntimeProfile {
-    state: AtomicU8,
-    profile: UnsafeCell<Option<SchedulerRuntimeProfile>>,
-}
-
-// SAFETY: `state` grants exclusive access to `profile`. A producer owns BUSY
-// after EMPTY->BUSY and release-publishes READY only after the write. The
-// consumer owns BUSY after READY->BUSY with Acquire before reading and clears
-// to EMPTY only after the read completes.
-unsafe impl Sync for PendingSchedulerRuntimeProfile {}
-
-impl PendingSchedulerRuntimeProfile {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(PROFILE_EMPTY),
-            profile: UnsafeCell::new(None),
-        }
-    }
-
-    fn publish(&self, profile: SchedulerRuntimeProfile) -> bool {
-        if self
-            .state
-            .compare_exchange(
-                PROFILE_EMPTY,
-                PROFILE_BUSY,
-                // ORDERING: claim exclusive producer custody after prior consumer release.
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        // SAFETY: the successful transition above gives this producer
-        // exclusive ownership until READY is release-published.
-        unsafe { *self.profile.get() = Some(profile) };
-        // ORDERING: publish the complete non-atomic payload to the consumer.
-        self.state.store(PROFILE_READY, Ordering::Release);
-        true
-    }
-
-    fn take(&self) -> Option<SchedulerRuntimeProfile> {
-        self.state
-            .compare_exchange(
-                PROFILE_READY,
-                PROFILE_BUSY,
-                // ORDERING: observe READY payload while excluding another consumer.
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .ok()?;
-        // SAFETY: Acquire above observes the complete producer write and BUSY
-        // excludes another producer until the consumer clears EMPTY.
-        let profile = unsafe { (*self.profile.get()).take() };
-        // ORDERING: payload removal precedes reopening exclusive producer custody.
-        self.state.store(PROFILE_EMPTY, Ordering::Release);
-        profile
-    }
-}
+type PendingSchedulerRuntimeProfile = PendingSlot<SchedulerRuntimeProfile>;
 
 static PENDING_RUNTIME_PROFILE: PendingSchedulerRuntimeProfile =
     PendingSchedulerRuntimeProfile::new();

@@ -111,9 +111,13 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for WaylandState {
                     callback.done(state.event_time_ms());
                     return;
                 }
+                let requested_at = Instant::now();
+                if let Some(done) = surface.last_frame_done_at.take() {
+                    state.record_client_frame(requested_at.duration_since(done));
+                }
                 surface.pending_callbacks.push(PendingFrameCallback {
                     callback,
-                    requested_at: Instant::now(),
+                    requested_at,
                 });
             }
             wl_surface::Request::Damage {

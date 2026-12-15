@@ -410,21 +410,24 @@ impl BudgetState {
         }
         let charged_ns = elapsed_ns.min(self.available_ns);
         let overrun_ns = elapsed_ns - charged_ns;
-        self.available_ns -= charged_ns;
-        self.consumed_ns = self.consumed_ns.checked_add(charged_ns)?;
-        if charged_ns != 0 {
+        let next_consumed_ns = self.consumed_ns.checked_add(charged_ns)?;
+        let refill = if charged_ns != 0 {
             // Sporadic-server rule: consumed time returns one period after the
             // consumption BEGAN. Charges settle at scheduler turns, and a
             // synchronous IPC handoff chain makes one interval span many
             // milliseconds; dating the refill from the settlement instead made
             // every such interval wait an extra interval, a full period of
             // forced idleness after each exhaustion.
-            let refill = Refill {
+            Some(Refill {
                 eligible_ns: now_ns
                     .saturating_sub(elapsed_ns)
                     .checked_add(self.policy.period_ns)?,
                 amount_ns: charged_ns,
-            };
+            })
+        } else {
+            None
+        };
+        if let Some(refill) = refill {
             let was_full = self.refills.len == self.refills.capacity;
             if !self.refills.push_conservative(refill) {
                 return None;
@@ -436,6 +439,8 @@ impl BudgetState {
                 }
             }
         }
+        self.available_ns -= charged_ns;
+        self.consumed_ns = next_consumed_ns;
         let exhausted = self.available_ns == 0;
         if exhausted && charged_ns != 0 {
             self.exhaustion_count = self.exhaustion_count.saturating_add(1);
@@ -714,6 +719,8 @@ impl SchedulingContext {
         self.bound_task == task_id
     }
 }
+
+const _SCHEDULING_CONTEXT_NON_TEST_END: () = ();
 
 #[cfg(test)]
 mod exhaustion_latch_tests {
@@ -1252,5 +1259,19 @@ mod tests {
         }
         assert_eq!(state.exhaustion_count, 0);
         assert_eq!(state.overflow_merge_count, 0);
+    }
+
+    #[test]
+    fn failed_charge_on_refill_overflow_preserves_budget_conservation() {
+        let pol = policy(4);
+        let mut state =
+            BudgetState::admitted(pol, BudgetCounterScope::Context).expect("valid policy");
+        let before = state;
+        // `now_ns - elapsed_ns + period_ns` overflows u64, so the charge must fail
+        // without debiting `available_ns` or leaking conserved budget.
+        assert!(state.charge(u64::MAX, 100).is_none());
+        assert_eq!(state.available_ns, before.available_ns);
+        assert_eq!(state.consumed_ns, before.consumed_ns);
+        assert_eq!(state.conserved_ns(), Some(pol.budget_ns));
     }
 }

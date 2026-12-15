@@ -97,6 +97,17 @@ const fn cpu_memory_type_features_are_admissible(cpuid1_edx: u32) -> bool {
     cpuid1_edx & (CPUID_FEATURE_MTRR | CPUID_FEATURE_PAT) == CPUID_FEATURE_MTRR | CPUID_FEATURE_PAT
 }
 
+const fn physical_address_limit_for_width(width: u64) -> u64 {
+    let clamped = if width < MINIMUM_PHYSICAL_ADDRESS_BITS {
+        MINIMUM_PHYSICAL_ADDRESS_BITS
+    } else if width > ARCHITECTURAL_PHYSICAL_ADDRESS_BITS {
+        ARCHITECTURAL_PHYSICAL_ADDRESS_BITS
+    } else {
+        width
+    };
+    1_u64 << clamped
+}
+
 /// Highest physical address this CPU can address, exclusive.
 ///
 /// A PCI BAR, an ivshmem aperture, and every other device-derived range is
@@ -119,11 +130,7 @@ pub(super) fn max_physical_address() -> u64 {
     } else {
         0
     };
-    let width = width.clamp(
-        MINIMUM_PHYSICAL_ADDRESS_BITS,
-        ARCHITECTURAL_PHYSICAL_ADDRESS_BITS,
-    );
-    let limit = 1_u64 << width;
+    let limit = physical_address_limit_for_width(width);
     MAX_PHYSICAL_ADDRESS.store(limit, Ordering::Relaxed);
     limit
 }
@@ -149,6 +156,10 @@ const fn cache_is_enabled(cr0: u64) -> bool {
 
 const fn no_fill_cache_state(cr0: u64) -> u64 {
     (cr0 | CR0_CACHE_DISABLE) & !CR0_NOT_WRITE_THROUGH
+}
+
+fn read_cpuid1_edx() -> u32 {
+    __cpuid(1).edx
 }
 
 fn read_msr(index: u32) -> u64 {
@@ -233,7 +244,7 @@ pub(super) fn capture_boot_cpu_cache_attributes() -> bool {
         return false;
     }
 
-    let features = __cpuid(1).edx;
+    let features = read_cpuid1_edx();
     if !cpu_memory_type_features_are_admissible(features) || !cache_is_enabled(read_cr0()) {
         return reject_capture();
     }
@@ -338,7 +349,7 @@ pub(super) fn initialize_application_processor_cache_attributes() -> bool {
     if BASELINE_STATE.load(Ordering::Acquire) != BASELINE_READY {
         return false;
     }
-    let features = __cpuid(1).edx;
+    let features = read_cpuid1_edx();
     let cap = read_msr(IA32_MTRR_CAP_MSR);
     if !cpu_memory_type_features_are_admissible(features)
         || cap != BSP_MTRR_CAP.load(Ordering::Relaxed)

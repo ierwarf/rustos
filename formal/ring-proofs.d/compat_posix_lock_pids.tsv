@@ -1,0 +1,11 @@
+# Lock-free POSIX record-lock pid set (kernel compat file_lock_ops): CAS slot claim/clear.
+source	compat_posix_lock_pids	root	0	loom,shuttle	kernel/compat/src/user/syscall/linux/file_lock_ops/posix_lock_pids.rs	POSIX record-lock pid set: AcqRel CAS slot claim, idempotent insert, full-set refusal, remove clears duplicates
+rule	compat_posix_lock_pids	pub(super)	pub(crate)
+rule	compat_posix_lock_pids	pub(crate) const POSIX_LOCK_PID_SLOTS: usize = 256;	pub(crate) const POSIX_LOCK_PID_SLOTS: usize = 2;
+rule	compat_posix_lock_pids	[const { AtomicU64::new(0) }; POSIX_LOCK_PID_SLOTS]	core::array::from_fn(|_| AtomicU64::new(0))
+mirror	compat_posix_lock_pids	kernel/compat/src/user/syscall/linux/file_lock_ops.rs	if !POSIX_LOCK_PIDS.insert(pid) {
+mirror	compat_posix_lock_pids	kernel/compat/src/user/syscall/linux/file_lock_ops.rs	if !POSIX_LOCK_PIDS.contains(pid) {
+mirror	compat_posix_lock_pids	kernel/compat/src/user/syscall/linux/file_lock_ops.rs	POSIX_LOCK_PIDS.remove(process_id);
+proof	compat-posix-pids-capacity	loom+shuttle	compat_posix_lock_pids	posix_lock_pids_distinct_inserts_claim_distinct_slots_and_refuse_when_full	three racing distinct inserts into a 2-slot set: exactly two succeed, each success is contained, the refused pid is not, and a remove frees the slot for a retry
+proof	compat-posix-pids-same-pid	loom+shuttle	compat_posix_lock_pids	posix_lock_pids_same_pid_race_is_idempotent_and_remove_clears_every_copy	two racing inserts of one pid both succeed, never exhaust a 2-slot set for a third pid, and one remove leaves no copy
+proof	compat-posix-pids-remove-isolation	loom+shuttle	compat_posix_lock_pids	posix_lock_pids_remove_never_clears_another_pid_and_insert_is_visible_before_return	a remove racing an insert of another pid never loses it; a returned insert is visible to a later contains

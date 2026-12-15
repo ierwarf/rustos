@@ -52,7 +52,8 @@ use pager_fault_mapping::{
 };
 pub use pager_fault_mapping::{
     ANON_FOLIO_BYTES, CowWriteResult, current_user_leaf_flags_at, ensure_current_fault_directory_at,
-    ensure_current_fault_tables_at, map_current_prepared_pager_fault_frame_at,
+    ensure_current_fault_tables_at, map_current_prepared_cached_file_cow_at,
+    map_current_prepared_pager_fault_frame_at,
     resolve_current_cow_write_at, try_clear_current_guard_leaf_at,
     try_map_current_prepared_anon_folio,
 };

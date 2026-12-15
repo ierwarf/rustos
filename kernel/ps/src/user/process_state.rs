@@ -35,6 +35,7 @@ use crate::user::linux::{
     SIG_IGN,
 };
 use crate::user::memfd::MemfdMappingHold;
+use crate::user::mapping_range::{end_of, overlap_segment, split_around};
 use crate::user::memlock::MemlockLedger;
 use crate::user::vma_map::{UserVma, UserVmaKind, UserVmaMap};
 use kernel_ipc_runtime::api::KernelSharedRegionMappingHold;
@@ -813,7 +814,7 @@ struct DeviceBufferMapping {
 
 impl DeviceBufferMapping {
     fn end(&self) -> u64 {
-        self.start.saturating_add(self.len)
+        end_of(self.start, self.len)
     }
 }
 
@@ -830,7 +831,7 @@ struct PoolMapping {
 
 impl PoolMapping {
     fn end(&self) -> u64 {
-        self.start.saturating_add(self.len)
+        end_of(self.start, self.len)
     }
 }
 
@@ -853,28 +854,14 @@ pub enum SharedFutexBackingKey {
 
 impl SharedMemfdMapping {
     fn end(&self) -> u64 {
-        self.start.saturating_add(self.len)
+        end_of(self.start, self.len)
     }
 }
 
 impl SharedRegionMapping {
     fn end(&self) -> u64 {
-        self.start.saturating_add(self.len)
+        end_of(self.start, self.len)
     }
-}
-
-fn overlap_segment(
-    mapping_start: u64,
-    mapping_end: u64,
-    requested_start: u64,
-    requested_end: u64,
-) -> Option<(u64, u64)> {
-    let overlap_start = mapping_start.max(requested_start);
-    let overlap_end = mapping_end.min(requested_end);
-    if overlap_start >= overlap_end {
-        return None;
-    }
-    Some((overlap_start, overlap_end - overlap_start))
 }
 
 /// Visits all disjoint `[k, end_of(k, v))` entries in `map` that overlap
@@ -1159,7 +1146,7 @@ impl UserProcessState {
         if len == 0 {
             return;
         }
-        let end = start.saturating_add(len);
+        let end = end_of(start, len);
         self.release_shared_memfd_mappings_in_range(start, end);
         self.mm.shared_memfd_mappings.insert(
             start,
@@ -1236,21 +1223,10 @@ impl UserProcessState {
         Ok(())
     }
 
-    pub fn shared_memfd_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, usize)> {
-        let mut overlaps = Vec::new();
-        for (_, mapping) in overlapping_entries(
-            &self.mm.shared_memfd_mappings,
-            start,
-            end,
-            |_, m| m.end(),
-        ) {
-            if let Some((overlap_start, overlap_len)) =
-                overlap_segment(mapping.start, mapping.end(), start, end)
-            {
-                overlaps.push((overlap_start, overlap_len as usize));
-            }
-        }
-        overlaps
+    pub fn shared_memfd_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        overlapping_entries(&self.mm.shared_memfd_mappings, start, end, |_, m| m.end())
+            .filter_map(|(_, mapping)| overlap_segment(mapping.start, mapping.end(), start, end))
+            .collect()
     }
 
     /// Whether any part of `[start, end)` is a shared memfd mapping that was
@@ -1271,28 +1247,31 @@ impl UserProcessState {
             let Some(mapping) = self.mm.shared_memfd_mappings.remove(&key) else {
                 continue;
             };
-            let mapping_end = mapping.end();
-            if start > mapping.start {
+            let Some(split) = split_around(mapping.start, mapping.end(), start, end) else {
+                self.mm.shared_memfd_mappings.insert(key, mapping);
+                continue;
+            };
+            if let Some(left_len) = split.left_len {
                 self.mm.shared_memfd_mappings.insert(
                     mapping.start,
                     SharedMemfdMapping {
                         start: mapping.start,
-                        len: start - mapping.start,
+                        len: left_len,
                         backing_offset: mapping.backing_offset,
                         page_flags: mapping.page_flags,
                         hold: mapping.hold.clone(),
                     },
                 );
             }
-            if end < mapping_end {
+            if let Some((len, delta)) = split.right {
                 self.mm.shared_memfd_mappings.insert(
                     end,
                     SharedMemfdMapping {
                         start: end,
-                        len: mapping_end - end,
+                        len,
                         backing_offset: mapping
                             .backing_offset
-                            .checked_add(end - mapping.start)
+                            .checked_add(delta)
                             .expect("shared memfd split offset overflow"),
                         page_flags: mapping.page_flags,
                         hold: mapping.hold.clone(),
@@ -1317,43 +1296,45 @@ impl UserProcessState {
             let Some(mapping) = self.mm.shared_memfd_mappings.remove(&key) else {
                 continue;
             };
-            let mapping_end = mapping.end();
-            if start > mapping.start {
+            let Some(split) = split_around(mapping.start, mapping.end(), start, end) else {
+                self.mm.shared_memfd_mappings.insert(key, mapping);
+                continue;
+            };
+            if let Some(left_len) = split.left_len {
                 self.mm.shared_memfd_mappings.insert(
                     mapping.start,
                     SharedMemfdMapping {
                         start: mapping.start,
-                        len: start - mapping.start,
+                        len: left_len,
                         backing_offset: mapping.backing_offset,
                         page_flags: mapping.page_flags,
                         hold: mapping.hold.clone(),
                     },
                 );
             }
-            let overlap_start = start.max(mapping.start);
-            let overlap_end = end.min(mapping_end);
+            let (mid_start, mid_len, mid_delta) = split.middle;
             self.mm.shared_memfd_mappings.insert(
-                overlap_start,
+                mid_start,
                 SharedMemfdMapping {
-                    start: overlap_start,
-                    len: overlap_end - overlap_start,
+                    start: mid_start,
+                    len: mid_len,
                     backing_offset: mapping
                         .backing_offset
-                        .checked_add(overlap_start - mapping.start)
+                        .checked_add(mid_delta)
                         .expect("shared memfd protect offset overflow"),
                     page_flags,
                     hold: mapping.hold.clone(),
                 },
             );
-            if end < mapping_end {
+            if let Some((len, delta)) = split.right {
                 self.mm.shared_memfd_mappings.insert(
                     end,
                     SharedMemfdMapping {
                         start: end,
-                        len: mapping_end - end,
+                        len,
                         backing_offset: mapping
                             .backing_offset
-                            .checked_add(end - mapping.start)
+                            .checked_add(delta)
                             .expect("shared memfd protect offset overflow"),
                         page_flags: mapping.page_flags,
                         hold: mapping.hold.clone(),
@@ -1373,7 +1354,7 @@ impl UserProcessState {
         if len == 0 {
             return;
         }
-        let end = start.saturating_add(len);
+        let end = end_of(start, len);
         self.release_shared_region_mappings_in_range(start, end);
         self.mm.shared_region_mappings.insert(
             start,
@@ -1399,7 +1380,7 @@ impl UserProcessState {
         if len == 0 {
             return;
         }
-        let end = start.saturating_add(len);
+        let end = end_of(start, len);
         self.release_device_buffer_mappings_in_range(start, end);
         self.mm.device_buffer_mappings.insert(
             start,
@@ -1424,7 +1405,7 @@ impl UserProcessState {
         if len == 0 {
             return;
         }
-        let end = start.saturating_add(len);
+        let end = end_of(start, len);
         self.release_pool_mappings_in_range(start, end);
         self.mm.pool_mappings.insert(
             start,
@@ -1435,10 +1416,7 @@ impl UserProcessState {
 
     pub fn pool_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         overlapping_entries(&self.mm.pool_mappings, start, end, |_, m| m.end())
-            .filter_map(|(_, mapping)| {
-                overlap_segment(mapping.start, mapping.end(), start, end)
-                    .map(|(seg_start, len)| (seg_start, seg_start.saturating_add(len)))
-            })
+            .filter_map(|(_, mapping)| overlap_segment(mapping.start, mapping.end(), start, end))
             .collect()
     }
 
@@ -1461,17 +1439,20 @@ impl UserProcessState {
             let Some(mapping) = self.mm.pool_mappings.remove(&key) else {
                 continue;
             };
-            let mapping_end = mapping.end();
-            if start > mapping.start {
+            let Some(split) = split_around(mapping.start, mapping.end(), start, end) else {
+                self.mm.pool_mappings.insert(key, mapping);
+                continue;
+            };
+            if let Some(left_len) = split.left_len {
                 self.mm.pool_mappings.insert(
                     mapping.start,
-                    PoolMapping { start: mapping.start, len: start - mapping.start, hold: mapping.hold.clone() },
+                    PoolMapping { start: mapping.start, len: left_len, hold: mapping.hold.clone() },
                 );
             }
-            if end < mapping_end {
+            if let Some((len, _)) = split.right {
                 self.mm.pool_mappings.insert(
                     end,
-                    PoolMapping { start: end, len: mapping_end - end, hold: mapping.hold.clone() },
+                    PoolMapping { start: end, len, hold: mapping.hold.clone() },
                 );
             }
         }
@@ -1480,10 +1461,7 @@ impl UserProcessState {
 
     pub fn device_buffer_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         overlapping_entries(&self.mm.device_buffer_mappings, start, end, |_, m| m.end())
-            .filter_map(|(_, mapping)| {
-                overlap_segment(mapping.start, mapping.end(), start, end)
-                    .map(|(seg_start, len)| (seg_start, seg_start.saturating_add(len)))
-            })
+            .filter_map(|(_, mapping)| overlap_segment(mapping.start, mapping.end(), start, end))
             .collect()
     }
 
@@ -1496,25 +1474,24 @@ impl UserProcessState {
             let Some(mapping) = self.mm.device_buffer_mappings.remove(&key) else {
                 continue;
             };
-            let mapping_end = mapping.end();
-            if start > mapping.start {
+            let Some(split) = split_around(mapping.start, mapping.end(), start, end) else {
+                self.mm.device_buffer_mappings.insert(key, mapping);
+                continue;
+            };
+            if let Some(left_len) = split.left_len {
                 self.mm.device_buffer_mappings.insert(
                     mapping.start,
                     DeviceBufferMapping {
                         start: mapping.start,
-                        len: start - mapping.start,
+                        len: left_len,
                         hold: mapping.hold.clone(),
                     },
                 );
             }
-            if end < mapping_end {
+            if let Some((len, _)) = split.right {
                 self.mm.device_buffer_mappings.insert(
                     end,
-                    DeviceBufferMapping {
-                        start: end,
-                        len: mapping_end - end,
-                        hold: mapping.hold.clone(),
-                    },
+                    DeviceBufferMapping { start: end, len, hold: mapping.hold.clone() },
                 );
             }
         }
@@ -1525,7 +1502,7 @@ impl UserProcessState {
         if len == 0 {
             return;
         }
-        let end = start.saturating_add(len);
+        let end = end_of(start, len);
         self.release_external_physical_mappings_in_range(start, end);
         self.mm.external_physical_mappings.insert(start, len);
         self.sync_mapping_kmem();
@@ -1536,10 +1513,10 @@ impl UserProcessState {
             &self.mm.external_physical_mappings,
             start,
             end,
-            |k, &len| k.saturating_add(len),
+            |k, &len| end_of(k, len),
         )
         .filter_map(|(map_start, &map_len)| {
-            overlap_segment(map_start, map_start.saturating_add(map_len), start, end)
+            overlap_segment(map_start, end_of(map_start, map_len), start, end)
         })
         .collect()
     }
@@ -1549,7 +1526,7 @@ impl UserProcessState {
             &self.mm.external_physical_mappings,
             start,
             end,
-            |k, &len| k.saturating_add(len),
+            |k, &len| end_of(k, len),
         );
         if keys.is_empty() {
             return;
@@ -1558,17 +1535,15 @@ impl UserProcessState {
             let Some(map_len) = self.mm.external_physical_mappings.remove(&key) else {
                 continue;
             };
-            let map_start = key;
-            let map_end = map_start.saturating_add(map_len);
-            if start > map_start {
-                self.mm
-                    .external_physical_mappings
-                    .insert(map_start, start - map_start);
+            let Some(split) = split_around(key, end_of(key, map_len), start, end) else {
+                self.mm.external_physical_mappings.insert(key, map_len);
+                continue;
+            };
+            if let Some(left_len) = split.left_len {
+                self.mm.external_physical_mappings.insert(key, left_len);
             }
-            if end < map_end {
-                self.mm
-                    .external_physical_mappings
-                    .insert(end, map_end - end);
+            if let Some((len, _)) = split.right {
+                self.mm.external_physical_mappings.insert(end, len);
             }
         }
         self.sync_mapping_kmem();
@@ -1589,27 +1564,30 @@ impl UserProcessState {
             let Some(mapping) = self.mm.shared_region_mappings.remove(&key) else {
                 continue;
             };
-            let mapping_end = mapping.end();
-            if start > mapping.start {
+            let Some(split) = split_around(mapping.start, mapping.end(), start, end) else {
+                self.mm.shared_region_mappings.insert(key, mapping);
+                continue;
+            };
+            if let Some(left_len) = split.left_len {
                 self.mm.shared_region_mappings.insert(
                     mapping.start,
                     SharedRegionMapping {
                         start: mapping.start,
-                        len: start - mapping.start,
+                        len: left_len,
                         backing_offset: mapping.backing_offset,
                         hold: mapping.hold.clone(),
                     },
                 );
             }
-            if end < mapping_end {
+            if let Some((len, delta)) = split.right {
                 self.mm.shared_region_mappings.insert(
                     end,
                     SharedRegionMapping {
                         start: end,
-                        len: mapping_end - end,
+                        len,
                         backing_offset: mapping
                             .backing_offset
-                            .checked_add(end - mapping.start)
+                            .checked_add(delta)
                             .expect("shared region split offset overflow"),
                         hold: mapping.hold.clone(),
                     },
@@ -1693,7 +1671,7 @@ impl UserProcessState {
                 &self.mm.external_physical_mappings,
                 start,
                 end,
-                |k, &len| k.saturating_add(len),
+                |k, &len| end_of(k, len),
             )
             || !self.handles().surface_overlap_segments(start, end).is_empty()
     }
@@ -2162,7 +2140,7 @@ mod tests {
         assert_eq!(overlap_segment(0x3000, 0x4000, 0x1000, 0x2000), None);
         assert_eq!(
             overlap_segment(0x1000, 0x3000, 0x2000, 0x4000),
-            Some((0x2000, 0x1000))
+            Some((0x2000, 0x3000))
         );
     }
 
@@ -2402,13 +2380,13 @@ mod tests {
         assert!(state.has_external_backing_in(0x12000, 0x13000));
         assert_eq!(
             state.external_physical_overlap_segments(0x11000, 0x51000),
-            vec![(0x11000, 0x2000), (0x30000, 0x2000), (0x50000, 0x1000)]
+            vec![(0x11000, 0x13000), (0x30000, 0x32000), (0x50000, 0x51000)]
         );
         // Punch a hole in the middle of [0x50000, 0x54000) -> splits into [0x50000, 0x51000) and [0x53000, 0x54000).
         state.release_external_physical_mappings_in_range(0x51000, 0x53000);
         assert_eq!(
             state.external_physical_overlap_segments(0x50000, 0x54000),
-            vec![(0x50000, 0x1000), (0x53000, 0x1000)]
+            vec![(0x50000, 0x51000), (0x53000, 0x54000)]
         );
         // Unmapping an unmapped gap changes nothing.
         state.release_external_physical_mappings_in_range(0x51000, 0x53000);
@@ -2417,7 +2395,7 @@ mod tests {
         state.release_external_physical_mappings_in_range(0x12000, 0x50800);
         assert_eq!(
             state.external_physical_overlap_segments(0x0, 0x60000),
-            vec![(0x10000, 0x2000), (0x50800, 0x800), (0x53000, 0x1000)]
+            vec![(0x10000, 0x12000), (0x50800, 0x51000), (0x53000, 0x54000)]
         );
 
         // Shared memfd mappings: read-only write-upgrade guard + partial release.

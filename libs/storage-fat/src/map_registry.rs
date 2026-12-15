@@ -118,6 +118,22 @@ impl MapRegistry {
         self.remove(object).map(|(_, generation)| generation)
     }
 
+    pub(crate) fn clear_into(&mut self, mut out: Option<&mut Vec<(u64, u64)>>) {
+        if let Some(ref mut removed) = out {
+            for (&object, entry) in &self.entries {
+                removed.push((object, entry.generation));
+            }
+        }
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    pub(crate) fn allocate_generation(&mut self) -> u64 {
+        let current = self.next_generation;
+        self.next_generation = current.saturating_add(1);
+        current
+    }
+
     /// Registers `deps` (normalized) for `object` under `generation`, which
     /// must be the value `expected_generation` returned. A live registration
     /// with different dependencies means the media changed behind the

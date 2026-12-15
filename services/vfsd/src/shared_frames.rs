@@ -17,6 +17,10 @@ use rustos_svc_runtime::syscall::{syscall1, syscall2, syscall4};
 use rustos_user_abi::linux as linux_abi;
 use storage_core::fs::FsError;
 use storage_core::StorageError;
+use vfsd::shared_frames_io::{
+    advance_transfer, checked_errno_from_status, decode_stat_ino, next_transfer_chunk,
+    validate_fd_status, validate_transfer_window, TransferError, TransferStep, STAT_SIZE,
+};
 use vfsd::tmpfs::SharedFrames;
 
 const EBUSY: i64 = 16;
@@ -27,17 +31,22 @@ const ENFILE: i64 = 23;
 const EMFILE: i64 = 24;
 const ENOSPC: i64 = 28;
 const EDQUOT: i64 = 122;
-/// Offset of `st_ino` in the x86-64 `struct stat` (144 bytes).
-const STAT_INO_OFFSET: usize = 8;
-const STAT_SIZE: usize = 144;
 
 fn fs_error(status: i64) -> FsError {
-    match status.checked_neg().unwrap_or(0) {
+    match checked_errno_from_status(status) {
         EBUSY => FsError::Busy,
         EINVAL => FsError::InvalidInput,
         EFBIG => FsError::TooBig,
         ENOMEM | ENFILE | EMFILE | ENOSPC | EDQUOT => FsError::NoSpace,
         _ => FsError::Io(StorageError::DeviceFault),
+    }
+}
+
+fn map_transfer_error(error: TransferError) -> FsError {
+    match error {
+        TransferError::TooBig => FsError::TooBig,
+        TransferError::InvalidStatus => FsError::Io(StorageError::DeviceFault),
+        TransferError::Syscall(status) => fs_error(status),
     }
 }
 
@@ -54,10 +63,7 @@ impl MemfdFrames {
         let status = unsafe {
             syscall2(linux_abi::SYS_MEMFD_CREATE, name.as_ptr() as u64, linux_abi::MFD_CLOEXEC)
         };
-        if status < 0 {
-            return Err(fs_error(status));
-        }
-        let fd = i32::try_from(status).map_err(|_| FsError::Io(StorageError::DeviceFault))?;
+        let fd = validate_fd_status(status).map_err(map_transfer_error)?;
         // `frames` closes the descriptor on every early return below.
         let mut frames = Self { fd, object: 0 };
         frames.set_len(len)?;
@@ -68,12 +74,7 @@ impl MemfdFrames {
         if status < 0 {
             return Err(fs_error(status));
         }
-        let mut ino = [0u8; 8];
-        ino.copy_from_slice(&stat[STAT_INO_OFFSET..STAT_INO_OFFSET + 8]);
-        frames.object = u64::from_le_bytes(ino);
-        if frames.object == 0 {
-            return Err(FsError::Io(StorageError::DeviceFault));
-        }
+        frames.object = decode_stat_ino(&stat).ok_or(FsError::Io(StorageError::DeviceFault))?;
         Ok(frames)
     }
 }
@@ -84,9 +85,11 @@ impl SharedFrames for MemfdFrames {
     }
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        validate_transfer_window(offset, out.len()).map_err(map_transfer_error)?;
         let mut done = 0usize;
         while done < out.len() {
-            let position = offset.checked_add(done as u64).ok_or(FsError::TooBig)?;
+            let (position, remaining) =
+                next_transfer_chunk(offset, done, out.len()).map_err(map_transfer_error)?;
             // SAFETY: `out[done..]` is a live writable range of the stated
             // length for the duration of the call.
             let status = unsafe {
@@ -94,25 +97,24 @@ impl SharedFrames for MemfdFrames {
                     linux_abi::SYS_PREAD64,
                     self.fd as u64,
                     out[done..].as_mut_ptr() as u64,
-                    (out.len() - done) as u64,
+                    remaining as u64,
                     position,
                 )
             };
-            if status < 0 {
-                return Err(fs_error(status));
+            match advance_transfer(done, out.len(), status).map_err(map_transfer_error)? {
+                TransferStep::Zero => break,
+                TransferStep::Advanced(next) => done = next,
             }
-            if status == 0 {
-                break;
-            }
-            done += status as usize;
         }
         Ok(done)
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        validate_transfer_window(offset, data.len()).map_err(map_transfer_error)?;
         let mut done = 0usize;
         while done < data.len() {
-            let position = offset.checked_add(done as u64).ok_or(FsError::TooBig)?;
+            let (position, remaining) =
+                next_transfer_chunk(offset, done, data.len()).map_err(map_transfer_error)?;
             // SAFETY: `data[done..]` is a live readable range of the stated
             // length for the duration of the call.
             let status = unsafe {
@@ -120,17 +122,14 @@ impl SharedFrames for MemfdFrames {
                     linux_abi::SYS_PWRITE64,
                     self.fd as u64,
                     data[done..].as_ptr() as u64,
-                    (data.len() - done) as u64,
+                    remaining as u64,
                     position,
                 )
             };
-            if status < 0 {
-                return Err(fs_error(status));
+            match advance_transfer(done, data.len(), status).map_err(map_transfer_error)? {
+                TransferStep::Zero => return Err(FsError::NoSpace),
+                TransferStep::Advanced(next) => done = next,
             }
-            if status == 0 {
-                return Err(FsError::NoSpace);
-            }
-            done += status as usize;
         }
         Ok(done)
     }

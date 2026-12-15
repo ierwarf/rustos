@@ -3,14 +3,10 @@
 // mapping, write-combine setup, and present copy substrate.
 use boot_protocol::FramebufferInfo;
 
-use super::framebuffer::{Framebuffer, FramebufferRect, build_framebuffer};
-use super::{GuiDisplayInfo, GuiPresentOutcome};
+use super::framebuffer::{Framebuffer, build_framebuffer};
+use super::{GuiDamageRect, GuiDisplayInfo, GuiPresentOutcome};
 use crate::sync::KernelWaitLock;
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the framebuffer and fixed dirty-tile map live in one static kernel object so provider installation never allocates"
-)]
 enum BackendInstance {
     Unavailable,
     Framebuffer(FramebufferDisplayBackend),
@@ -43,19 +39,17 @@ impl DisplayBackend {
         if !framebuffer_info_is_valid(info) || !scanout_provenance_is_admissible(info) {
             return false;
         }
+        let Some(framebuffer) = build_framebuffer(info) else {
+            return false;
+        };
         self.generation = next_display_generation(self.generation);
-        self.instance = BackendInstance::Framebuffer(FramebufferDisplayBackend {
-            framebuffer: build_framebuffer(info),
-            flags,
-        });
+        self.instance =
+            BackendInstance::Framebuffer(FramebufferDisplayBackend { framebuffer, flags });
         true
     }
 
-    fn with_framebuffer<R>(&mut self, f: impl FnOnce(&mut Framebuffer) -> R) -> Option<R> {
-        match &mut self.instance {
-            BackendInstance::Unavailable => None,
-            BackendInstance::Framebuffer(backend) => Some(f(&mut backend.framebuffer)),
-        }
+    fn is_installed(&self) -> bool {
+        matches!(self.instance, BackendInstance::Framebuffer(_))
     }
 
     fn display_info(&self) -> Option<GuiDisplayInfo> {
@@ -90,13 +84,11 @@ pub(crate) fn install_driver_framebuffer(info: FramebufferInfo, flags: u32) -> b
 /// `Err(())` means the backend lock is contended.  A syscall present must
 /// preserve its damage and retry; it must not wait while the entry path may
 /// have interrupts masked.
-fn try_with_framebuffer_nonblocking<R>(
-    f: impl FnOnce(&mut Framebuffer) -> R,
-) -> Result<Option<R>, ()> {
-    let Some(mut backend) = DISPLAY_BACKEND.try_lock() else {
+fn try_with_installed_backend_nonblocking<R>(f: impl FnOnce() -> R) -> Result<Option<R>, ()> {
+    let Some(backend) = DISPLAY_BACKEND.try_lock() else {
         return Err(());
     };
-    Ok(backend.with_framebuffer(f))
+    Ok(backend.is_installed().then(f))
 }
 
 pub(crate) fn display_info() -> Option<GuiDisplayInfo> {
@@ -118,7 +110,7 @@ pub(crate) fn present_bgra8888_from_kernel(
         // Presentation must never turn that into a spurious device removal or wait
         // on a contended backend lock.  A busy compositor has an explicit
         // non-blocking drop outcome; the next damage update will repaint it.
-        let dvm_published = match try_with_framebuffer_nonblocking(|_| {
+        let dvm_published = match try_with_installed_backend_nonblocking(|| {
             crate::io::dvm_display::try_publish_full(src_ptr, width, height, stride_bytes)
         }) {
             Ok(value) => value,
@@ -140,19 +132,11 @@ pub(crate) fn present_bgra8888_from_kernel(
 
 pub(crate) fn present_bgra8888_rect_from_kernel(
     frame: super::KernelBgraFrame,
-    rect: FramebufferRect,
+    rect: GuiDamageRect,
 ) -> GuiPresentOutcome {
     with_display_present_fault_gate(display_present_faulted(), || {
-        let dvm_published = match try_with_framebuffer_nonblocking(|_| {
-            crate::io::dvm_display::try_publish_rect(
-                frame,
-                super::GuiDamageRect {
-                    x: rect.x,
-                    y: rect.y,
-                    width: rect.width,
-                    height: rect.height,
-                },
-            )
+        let dvm_published = match try_with_installed_backend_nonblocking(|| {
+            crate::io::dvm_display::try_publish_rect(frame, rect)
         }) {
             Ok(value) => value,
             Err(()) => return GuiPresentOutcome::Backpressured,

@@ -1575,6 +1575,24 @@ static void fdkind_sendfile_copy(void) {
     case_end();
 }
 
+static void stat_directory_tail(void) {
+    case_begin("fileops.stat-directory-tail");
+    struct stat st;
+    struct statx sx;
+    const char *device = "/dev/dri/renderD128";
+    const char *not_dir = "/dev/dri/renderD128/";
+    CHECK(syscall(SYS_newfstatat, AT_FDCWD, device, &st, 0) == 0 && S_ISCHR(st.st_mode));
+    CHECK(syscall(SYS_statx, AT_FDCWD, device, 0, STATX_TYPE, &sx) == 0 && S_ISCHR(sx.stx_mode));
+    CHECK_ERRNO(syscall(SYS_newfstatat, AT_FDCWD, not_dir, &st, AT_SYMLINK_NOFOLLOW), ENOTDIR);
+    CHECK_ERRNO(syscall(SYS_statx, AT_FDCWD, not_dir, AT_SYMLINK_NOFOLLOW, STATX_TYPE, &sx), ENOTDIR);
+    CHECK_ERRNO(syscall(SYS_newfstatat, AT_FDCWD, "/dev/dri/renderD128/.", &st, 0), ENOTDIR);
+    CHECK(syscall(SYS_newfstatat, AT_FDCWD, "/dev/dri/", &st, 0) == 0 && S_ISDIR(st.st_mode));
+    CHECK(syscall(SYS_statx, AT_FDCWD, "/dev/dri/", 0, STATX_TYPE, &sx) == 0 && S_ISDIR(sx.stx_mode));
+    CHECK_ERRNO(syscall(SYS_newfstatat, AT_FDCWD, "/dev/null/", &st, 0), ENOTDIR);
+    CHECK_ERRNO(syscall(SYS_statx, AT_FDCWD, "/dev/null/", 0, STATX_TYPE, &sx), ENOTDIR);
+    case_end();
+}
+
 static void fileops_extended(void) {
     case_begin("fileops.extended");
     const char *reg = "/tmp/chromeprobe.fops.reg";
@@ -1819,6 +1837,7 @@ int main(int argc, char **argv) {
     fdkind_opath_tmpfile();
     fdkind_sendfile_copy();
     fileops_extended();
+    stat_directory_tail();
 
     if (failures == 0) {
         say("chromeprobe: PASS (%d checks, 0 failures)", checks);

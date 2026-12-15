@@ -44,7 +44,11 @@ def main() -> int:
     for manifest in sorted(ROOT.glob("**/Cargo.toml")):
         # Only cache directories inside this checkout are excluded. A valid
         # worktree may itself live below an ancestor named build or target.
-        if SKIP_DIR_NAMES & set(manifest.relative_to(ROOT).parts):
+        parts = manifest.relative_to(ROOT).parts
+        if SKIP_DIR_NAMES & set(parts):
+            continue
+        # Linked agent worktrees are other checkouts, not sources of this tree.
+        if parts[:2] == (".claude", "worktrees"):
             continue
         data = tomllib.loads(manifest.read_text())
         for bin_entry in data.get("bin", []):

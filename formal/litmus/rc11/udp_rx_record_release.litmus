@@ -1,0 +1,15 @@
+C UdpRxRecordRelease
+"A producer acquiring UDP tail observes the prior record-copy completion"
+{ done=0; tail=0; }
+
+P0(atomic_int *done, atomic_int *tail) {
+    atomic_store_explicit(done, 1, memory_order_relaxed);
+    atomic_store_explicit(tail, 1, memory_order_release);
+}
+
+P1(atomic_int *done, atomic_int *tail) {
+    int credit = atomic_load_explicit(tail, memory_order_acquire);
+    int complete = atomic_load_explicit(done, memory_order_relaxed);
+}
+
+exists (1:credit=1 /\ 1:complete=0)

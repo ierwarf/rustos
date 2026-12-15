@@ -183,7 +183,10 @@ pub(super) fn handle_close(request: &NetdIpcRequest, response: &mut NetdIpcRespo
         let token = request.socket_token;
         let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
         let transport = socket.transport;
-        let NetState { inet, stream_tx, inet_sockets, .. } = &mut *state;
+        let NetState { inet, stream_tx, udp_rx, inet_sockets, .. } = &mut *state;
+        if matches!(transport, InetTransport::Udp(_)) {
+            udp_rx.retire(token)?;
+        }
         let pending_tx = if let (false, Some(stack), InetTransport::Tcp(handle)) =
             (immediate_abort, inet.as_mut(), transport)
         {

@@ -844,6 +844,12 @@ pub struct LinuxSignalStack {
     pub size: u64,
 }
 
+/// A slash or a final dot makes pathname stat require a directory even
+/// when the final non-dot name would otherwise be looked up without links.
+pub fn stat_path_requires_directory(path: &str) -> bool {
+    path.ends_with('/') || matches!(path.rsplit('/').next(), Some("." | ".."))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinuxStat {
@@ -1398,6 +1404,7 @@ impl LinuxProcessImageInfo {
             signal_mask: 0,
             pending_signals: 0,
             pending_sigchld_events: 0,
+            sigwait_set: 0,
             comm: [0; LINUX_TASK_COMM_LEN],
             signal_stack: LinuxSignalStack {
                 sp: 0,
@@ -1683,6 +1690,11 @@ pub struct LinuxThreadState {
     /// pending SIGCHLD bit. These bits let procd apply SA_NOCLDSTOP without
     /// suppressing an exit notification that coalesced with stop/continue.
     pub pending_sigchld_events: u32,
+    /// Signals this thread is waiting for synchronously in `rt_sigtimedwait`
+    /// (zero otherwise). They stay blocked in `signal_mask`, but queueing one
+    /// of them must still wake the thread, as Linux does by unblocking the
+    /// waited set for the duration of the wait. Never inherited.
+    pub sigwait_set: u64,
     /// `PR_SET_NAME` thread name (NUL-padded, at most 15 bytes plus NUL). All
     /// zero means "never set": readers derive the exec-path basename, like
     /// Linux's comm after exec. Copied to clone/fork children with the rest

@@ -1,0 +1,16 @@
+winlat: start cpus=16 qpc_hz=10000000
+winlat: case=qpc n=20000 p50_ns=100 p90_ns=100 p99_ns=100 max_ns=1044500 mean_ns=133
+winlat: case=sleep_0 n=2000 p50_ns=1600 p90_ns=2300 p99_ns=588400 max_ns=3953000 mean_ns=24694 early=0
+winlat: case=sleep_1ms n=300 p50_ns=60600 p90_ns=1358800 p99_ns=2984700 max_ns=3140300 mean_ns=315971 early=7
+winlat: case=sleep_10ms n=50 p50_ns=64300 p90_ns=78600 p99_ns=84700 max_ns=84700 mean_ns=65568 early=1
+winlat: case=wait_event_timeout_1ms n=300 p50_ns=6600 p90_ns=11000 p99_ns=42700 max_ns=188100 mean_ns=8637 early=0
+winlat: case=waitable_timer_periodic_1ms n=500 p50_ns=0 p90_ns=0 p99_ns=83800 max_ns=454100 mean_ns=2828 missed=4
+winlat: case=event_pingpong_threads n=3000 p50_ns=11000 p90_ns=11300 p99_ns=24700 max_ns=87900 mean_ns=11378
+winlat: case=srw_condvar_pingpong_threads n=3000 p50_ns=10500 p90_ns=12600 p99_ns=28300 max_ns=89700 mean_ns=11641
+winlat: case=thread_create_join n=300 p50_ns=451200 p90_ns=731300 p99_ns=979900 max_ns=1182700 mean_ns=509950
+winlat: case=event_pingpong_processes n=3000 p50_ns=12300 p90_ns=23300 p99_ns=39900 max_ns=123800 mean_ns=14878
+winlat: case=process_create_wait n=30 p50_ns=12554700 p90_ns=14346300 p99_ns=14474200 max_ns=14474200 mean_ns=12554740
+winlat: case=file_write_64k n=300 p50_ns=4600 p90_ns=5300 p99_ns=16100 max_ns=18400 mean_ns=5297
+winlat: case=file_read_64k n=300 p50_ns=3900 p90_ns=4000 p99_ns=23900 max_ns=80500 mean_ns=4555
+winlat: case=file_open_close n=300 p50_ns=44200 p90_ns=64400 p99_ns=120400 max_ns=143800 mean_ns=50559
+winlat: done cases=14 failed=0

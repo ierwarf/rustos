@@ -53,11 +53,13 @@ impl PollEffects {
 
 fn query_revents(state: &mut NetState, token: u64, events: u32, effects: &mut PollEffects) -> Result<u32, i32> {
     if let Some(socket) = state.inet_sockets.get(&token) {
-        // Listener replenishment, datagram staging and lazy installation
-        // can create work or change the state the stack owner should see.
-        // Plain TCP level evaluation does not; settling its established
-        // timeout may only push an already scheduled protocol timer later.
-        effects.stack_work |= socket.tcp_listener.is_some() || socket.transport.is_datagram() || state.inet.is_none();
+        // Listener replenishment and lazy installation can create work or
+        // change the state the stack owner should see. Plain TCP level
+        // evaluation does not; settling its established timeout may only push
+        // an already scheduled protocol timer later. Datagram staging moves a
+        // received packet (or an ICMP error) out of the stack's queue: UDP and
+        // ICMP have no window or acknowledgement, so it emits nothing.
+        effects.stack_work |= socket.tcp_listener.is_some() || state.inet.is_none();
         inet_socket_revents(state, token, events)
     } else {
         if !effects.interfaces_refreshed {

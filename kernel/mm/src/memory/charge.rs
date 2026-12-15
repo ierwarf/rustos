@@ -423,8 +423,8 @@ mod admission_wiring_tests {
             .collect();
         assert_eq!(
             sites.len(),
-            3,
-            "first touch, prepared frame and shared alias"
+            4,
+            "first touch, prepared frame, shared alias, and cached-file COW fast path"
         );
         for (at, _) in sites {
             let body = &mapping[at..at + 140];

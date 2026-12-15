@@ -1,0 +1,17 @@
+C PsIrqDeferredIpi
+"A flusher that claims the deferred notification bit must find the request the publisher made durable before deferring"
+{ request=0; mask=0; }
+
+P0(atomic_int *request, atomic_int *mask) {
+    // request_target_reschedule: publish_request, then deferred_ipi::defer.
+    atomic_store_explicit(request, 1, memory_order_relaxed);
+    atomic_fetch_or_explicit(mask, 2, memory_order_release);
+}
+
+P1(atomic_int *request, atomic_int *mask) {
+    // deferred_ipi::flush: AcqRel claim, then the pending-sequence probe.
+    int claimed = atomic_exchange_explicit(mask, 0, memory_order_acq_rel);
+    int seen = atomic_load_explicit(request, memory_order_relaxed);
+}
+
+exists (1:claimed=2 /\ 1:seen=0)

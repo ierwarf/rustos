@@ -1,0 +1,10 @@
+X86_64 DvmDisplayGpuCompletionBodyMutant
+"Reading the body before the sequence word (a hoisted body read, which a missing volatile or program-order dependency would allow) lets the sequence be seen with a stale body"
+{
+uint64_t body=0; uint64_t seq=0;
+uint64_t 1:rax; uint64_t 1:rbx;
+}
+P0                | P1                ;
+movq $1,(body)    | movq (body),%rbx  ;
+movq $1,(seq)     | movq (seq),%rax   ;
+exists (1:rax=1 /\ 1:rbx=0)

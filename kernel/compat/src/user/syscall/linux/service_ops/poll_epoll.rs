@@ -595,10 +595,14 @@ fn route_one_poll_fd(
     match handle {
         multitask::KernelHandle::InetSocket(socket) => {
             let token = socket.token_id();
-            if super::super::stream_tx::enabled()
-                && let Some((revents, generation)) =
+            let ring_ready = match socket.type_() {
+                linux_abi::SOCK_DGRAM => super::super::stream_tx::udp::poll_read(token, events),
+                linux_abi::SOCK_STREAM if super::super::stream_tx::enabled() => {
                     super::super::stream_tx::poll_attached(token, events)
-            {
+                }
+                _ => None,
+            };
+            if let Some((revents, generation)) = ring_ready {
                 note_poll_observation(state, WAITSET_PROVIDER_NETD, token, generation);
                 return Ok(PollRoute::Done(revents));
             }

@@ -6,6 +6,7 @@ use super::marshal::LINUX_EPROTO;
 use super::*;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{Ordering, fence};
+use rustos_user_abi::stream_fuse::{self, FuseEnd};
 use rustos_user_abi::stream_wait;
 use rustos_user_abi::syscall::{
     NET_BROKER_BATCH_REGION_BYTES, NET_STREAM_DETACH_PAUSE_RX, NET_STREAM_DETACH_PAUSE_TX,
@@ -14,6 +15,8 @@ use rustos_user_abi::syscall::{
     STREAM_RX_FLAG_EOF, STREAM_RX_FLAG_RESET, STREAM_RX_FLAG_RETIRED, STREAM_TX_FLAG_CLOSED,
     STREAM_TX_FLAG_RESET, STREAM_TX_FLAG_RETIRED, StreamRingHeader,
 };
+
+pub(super) mod udp;
 
 pub(super) fn enabled() -> bool {
     option_env!("RUSTOS_NETD_STREAM_RING") != Some("0")
@@ -47,6 +50,8 @@ struct Slot {
     tx_paused: bool,
     rx_tail_shadow: u32,
     tx_head_shadow: u32,
+    /// Local-connection fusion with another slot; see `stream_fuse`.
+    fuse: FuseEnd,
 }
 
 struct Registry {
@@ -71,6 +76,16 @@ impl Registry {
         self.slots
             .iter()
             .position(|s| s.as_ref().is_some_and(|slot| slot.token == token))
+    }
+
+    /// Both live slots of a pair, mutably. `None` for equal or empty indices.
+    fn pair_mut(&mut self, a: usize, b: usize) -> Option<(&mut Slot, &mut Slot)> {
+        if a == b || a >= STREAM_RING_SLOTS || b >= STREAM_RING_SLOTS {
+            return None;
+        }
+        let (low, high) = self.slots.split_at_mut(a.max(b));
+        let (first, second) = (low[a.min(b)].as_mut()?, high[0].as_mut()?);
+        Some(if a < b { (first, second) } else { (second, first) })
     }
 }
 
@@ -102,6 +117,7 @@ fn owned_publication() -> Result<Binding, i64> {
 }
 
 pub(super) fn retire_unpublished() {
+    udp::retire_unpublished();
     for i in 0..STREAM_RING_SLOTS {
         let old = with_publication(|current| {
             let mut reg = STREAM.lock();
@@ -208,6 +224,7 @@ pub(super) fn slot_map(slot_idx: usize, fd: u64) -> Result<u64, i64> {
             tx_paused: false,
             rx_tail_shadow: 0,
             tx_head_shadow: 0,
+            fuse: FuseEnd::UNFUSED,
         });
         Ok(())
     })??;
@@ -231,7 +248,7 @@ pub(super) fn attach(slot_idx: usize, token: u64) -> Result<u64, i64> {
             return Err(LINUX_EEXIST);
         }
         let slot = reg.slots[slot_idx].as_mut().ok_or(LINUX_ENOENT)?;
-        if slot.token != 0 || slot.rx_busy || slot.tx_busy {
+        if slot.token != 0 || slot.rx_busy || slot.tx_busy || slot.fuse != FuseEnd::UNFUSED {
             return Err(LINUX_EBUSY);
         }
         // Reset header atomics cleanly before publishing the token.
@@ -271,6 +288,11 @@ pub(super) fn detach(slot_idx: usize, token: u64, mode: u64) -> Result<u64, i64>
             let slot = reg.slots[slot_idx].as_mut().ok_or(LINUX_ENOENT)?;
             if slot.token != token {
                 return Err(LINUX_ENOENT);
+            }
+            // netd unfuses before it pauses or retires an end: a fused ring's
+            // cursors belong to Ring 0 transfers until then.
+            if slot.fuse.is_fused() {
+                return Err(LINUX_EBUSY);
             }
             match mode {
                 NET_STREAM_DETACH_PAUSE_TX => {
@@ -317,7 +339,10 @@ pub(super) fn detach(slot_idx: usize, token: u64, mode: u64) -> Result<u64, i64>
                 if spins > 4096 {
                     return Err(LINUX_EBUSY);
                 }
-                multitask::cond_resched();
+                // The other party holds the slot only for one bounded copy; give it
+                // the CPU (a conditional reschedule spins out the whole time slice
+                // on a single vCPU when that party was preempted mid-copy).
+                multitask::yield_now();
             }
         }
     };
@@ -336,14 +361,246 @@ pub(super) fn wake(token: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
+fn rx_terminal(flags: u32) -> bool {
+    flags & (STREAM_RX_FLAG_EOF | STREAM_RX_FLAG_RESET | STREAM_RX_FLAG_RETIRED) != 0
+}
+
+fn tx_terminal(flags: u32) -> bool {
+    flags & (STREAM_TX_FLAG_CLOSED | STREAM_TX_FLAG_RESET | STREAM_TX_FLAG_RETIRED) != 0
+}
+
+/// Fuses the slots of both ends of one local TCP connection (netd policy).
+/// netd has stopped consuming both TX rings and delivered everything it took
+/// from them; Ring 0 continues from the current TX cursors, behind the bytes
+/// already in either RX ring. Both ends must be live and unpaused with no
+/// copy in flight and no terminal flag. Queued bytes are pumped at once: the
+/// writer and the reader may both be parked when fusion happens.
+pub(super) fn fuse(slot_a: usize, token_a: u64, slot_b: usize, token_b: u64) -> Result<u64, i64> {
+    let binding = owned_publication()?;
+    if token_a == 0 || token_b == 0 || token_a == token_b {
+        return Err(LINUX_EINVAL);
+    }
+    with_binding(binding, |reg| {
+        if reg.epoch != binding.2 {
+            return Err(LINUX_ESTALE);
+        }
+        let (a, b) = reg.pair_mut(slot_a, slot_b).ok_or(LINUX_EINVAL)?;
+        if a.token != token_a || b.token != token_b {
+            return Err(LINUX_ENOENT);
+        }
+        let quiescent = |slot: &Slot| {
+            let hdr = slot.backing.header();
+            !slot.rx_busy
+                && !slot.tx_busy
+                && !slot.rx_paused
+                && !slot.tx_paused
+                && !rx_terminal(hdr.rx_flags.load(Ordering::Acquire))
+                && !tx_terminal(hdr.tx_flags.load(Ordering::Acquire))
+        };
+        if !quiescent(a) || !quiescent(b) || !stream_fuse::fuse(&mut a.fuse, slot_a, &mut b.fuse, slot_b) {
+            return Err(LINUX_EBUSY);
+        }
+        Ok(())
+    })??;
+    pump(binding, slot_a);
+    pump(binding, slot_b);
+    Ok(0)
+}
+
+/// Unlinks a fused pair once no Ring 0 transfer holds either end's cursors.
+/// On success netd owns both rings' netd-side cursors again.
+pub(super) fn unfuse(slot_a: usize, token_a: u64, slot_b: usize, token_b: u64) -> Result<u64, i64> {
+    let binding = owned_publication()?;
+    let mut spins = 0_usize;
+    let mut started = false;
+    loop {
+        let done = with_binding(binding, |reg| {
+            if reg.epoch != binding.2 {
+                return Err(LINUX_ESTALE);
+            }
+            let (a, b) = reg.pair_mut(slot_a, slot_b).ok_or(LINUX_EINVAL)?;
+            if a.token != token_a || b.token != token_b || a.fuse.peer != Some(slot_b) {
+                return Err(LINUX_ENOENT);
+            }
+            // Refuse new transfers first; only the one already copying can
+            // still hold a claim, and it releases after one bounded copy.
+            if !started {
+                stream_fuse::begin_unfuse(&mut a.fuse, slot_a, &mut b.fuse, slot_b);
+                started = true;
+            }
+            if stream_fuse::unfuse(&mut a.fuse, slot_a, &mut b.fuse, slot_b) {
+                return Ok(true);
+            }
+            spins += 1;
+            if spins > 4096 {
+                stream_fuse::abort_unfuse(&mut a.fuse, &mut b.fuse);
+                return Err(LINUX_EBUSY);
+            }
+            Ok(false)
+        })??;
+        if done {
+            return Ok(0);
+        }
+        // The other party holds the slot only for one bounded copy; give it
+        // the CPU (a conditional reschedule spins out the whole time slice
+        // on a single vCPU when that party was preempted mid-copy).
+        multitask::yield_now();
+    }
+}
+
+/// One claimed `src -> dst` transfer, planned under the registry lock.
+struct Transfer {
+    src: usize,
+    dst: usize,
+    src_backing: Arc<SlotBacking>,
+    dst_backing: Arc<SlotBacking>,
+    tx_tail: u32,
+    rx_head: u32,
+    len: usize,
+}
+
+/// Plans and claims the next transfer from `src`'s TX ring into its fused
+/// peer's RX ring. Must run in the same critical section that published the
+/// progress (bytes written, space freed) which makes the transfer possible, so
+/// a transfer already holding the claim re-plans after it and moves them.
+fn plan_transfer(reg: &mut Registry, src: usize) -> Option<Transfer> {
+    let dst = reg.slots.get(src)?.as_ref()?.fuse.peer?;
+    let (s, d) = reg.pair_mut(src, dst)?;
+    if s.tx_paused || d.rx_paused {
+        return None;
+    }
+    let (s_hdr, d_hdr) = (s.backing.header(), d.backing.header());
+    if rx_terminal(d_hdr.rx_flags.load(Ordering::Acquire)) {
+        return None;
+    }
+    let tx_tail = s_hdr.tx_tail.load(Ordering::Acquire);
+    let available = s.tx_head_shadow.wrapping_sub(tx_tail) as usize;
+    let rx_head = d_hdr.rx_head.load(Ordering::Acquire);
+    let used = rx_head.wrapping_sub(d.rx_tail_shadow) as usize;
+    let len = stream_fuse::transfer_len(available.min(STREAM_RING_TX_BYTES), used, STREAM_RING_RX_BYTES);
+    if len == 0 || !stream_fuse::claim(&mut s.fuse, src, &mut d.fuse, dst) {
+        return None;
+    }
+    Some(Transfer {
+        src,
+        dst,
+        src_backing: s.backing.clone(),
+        dst_backing: d.backing.clone(),
+        tx_tail,
+        rx_head,
+        len,
+    })
+}
+
+/// Publishes a finished transfer, returns its claim, and names the tokens whose
+/// waiters must be woken (destination readers, source writers).
+fn finish_transfer(reg: &mut Registry, t: &Transfer) -> [Option<u64>; 2] {
+    let Some((s, d)) = reg.pair_mut(t.src, t.dst) else {
+        return [None, None];
+    };
+    if !Arc::ptr_eq(&s.backing, &t.src_backing) || !Arc::ptr_eq(&d.backing, &t.dst_backing) {
+        return [None, None];
+    }
+    stream_fuse::release(&mut s.fuse, &mut d.fuse);
+    let (s_hdr, d_hdr) = (s.backing.header(), d.backing.header());
+    // An app may drain RX or fill TX while the copy owns only its range.
+    // Compute the edges at commit, under the lock that updates the shadows.
+    let dst_was_empty = d.rx_tail_shadow == t.rx_head;
+    let src_was_full = s.tx_head_shadow.wrapping_sub(t.tx_tail) as usize == STREAM_RING_TX_BYTES;
+    d_hdr.rx_head.store(t.rx_head.wrapping_add(t.len as u32), Ordering::Release);
+    s_hdr.tx_tail.store(t.tx_tail.wrapping_add(t.len as u32), Ordering::Release);
+    stream_wait::publication_barrier();
+    let wake_reader = stream_wait::take(&d_hdr.rx_wait_armed) | dst_was_empty;
+    let wake_writer = stream_wait::take(&s_hdr.tx_wait_armed) | src_was_full;
+    [wake_reader.then_some(d.token), wake_writer.then_some(s.token)]
+}
+
+/// Moves `src`'s TX bytes into its fused peer until nothing more fits or
+/// another transfer owns the direction (that one re-plans after releasing).
+fn pump(binding: Binding, src: usize) {
+    let Ok(mut next) = with_binding(binding, |reg| plan_transfer(reg, src)) else {
+        return;
+    };
+    while let Some(t) = next {
+        // SAFETY: the claim gives this transfer exclusive use of the source TX
+        // range `[tx_tail, tx_tail + len)` and the destination RX range
+        // `[rx_head, rx_head + len)`; both backings are pinned by `Arc`.
+        unsafe {
+            copy_tx_to_rx(&t.src_backing.pages, t.tx_tail, &t.dst_backing.pages, t.rx_head, t.len);
+        }
+        let Ok((wakes, again)) = with_binding(binding, |reg| {
+            let wakes = finish_transfer(reg, &t);
+            (wakes, plan_transfer(reg, src))
+        }) else {
+            return;
+        };
+        for token in wakes.into_iter().flatten() {
+            broker_ops::waitset_broker_ops::wake_netd_credit_waiters(token);
+        }
+        next = again;
+    }
+}
+
+/// A writer's claimed copy straight into its fused peer's RX ring.
+struct Direct {
+    dst: usize,
+    dst_backing: Arc<SlotBacking>,
+    rx_head: u32,
+    len: usize,
+}
+
+/// Claims the `src -> dst` direction for a writer whose own TX ring is empty,
+/// and the writer slot itself (`tx_busy`), for up to `len` bytes.
+fn plan_direct(reg: &mut Registry, src: usize, dst: usize, len: usize) -> Option<Direct> {
+    let (s, d) = reg.pair_mut(src, dst)?;
+    if s.tx_busy || s.tx_paused || d.rx_paused {
+        return None;
+    }
+    let d_hdr = d.backing.header();
+    if rx_terminal(d_hdr.rx_flags.load(Ordering::Acquire)) {
+        return None;
+    }
+    let rx_head = d_hdr.rx_head.load(Ordering::Acquire);
+    let used = rx_head.wrapping_sub(d.rx_tail_shadow) as usize;
+    let len = stream_fuse::transfer_len(len, used, STREAM_RING_RX_BYTES);
+    if len == 0 || !stream_fuse::claim(&mut s.fuse, src, &mut d.fuse, dst) {
+        return None;
+    }
+    s.tx_busy = true;
+    Some(Direct { dst, dst_backing: d.backing.clone(), rx_head, len })
+}
+
+/// Returns the writer and transfer claims of a direct copy, publishing the
+/// bytes when the copy succeeded. Yields the peer token to wake, if any.
+fn finish_direct(reg: &mut Registry, src: usize, direct: &Direct, copied: bool) -> Option<u64> {
+    let (s, d) = reg.pair_mut(src, direct.dst)?;
+    if !Arc::ptr_eq(&d.backing, &direct.dst_backing) {
+        return None;
+    }
+    s.tx_busy = false;
+    stream_fuse::release(&mut s.fuse, &mut d.fuse);
+    if !copied {
+        return None;
+    }
+    let d_hdr = d.backing.header();
+    let dst_was_empty = d.rx_tail_shadow == direct.rx_head;
+    d_hdr.rx_head.store(direct.rx_head.wrapping_add(direct.len as u32), Ordering::Release);
+    stream_wait::publication_barrier();
+    (stream_wait::take(&d_hdr.rx_wait_armed) | dst_was_empty).then_some(d.token)
+}
+
 /// Level check used before parking netd on `SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED`.
 pub(super) fn has_ready_for(epoch: u64) -> bool {
+    if udp::enabled() && udp::space_ready(epoch) {
+        return true;
+    }
     let reg = STREAM.lock();
     if reg.epoch != epoch {
         return false;
     }
     for slot in reg.slots.iter().flatten() {
-        if slot.token == 0 {
+        // A fused ring is moved by Ring 0, never by netd.
+        if slot.token == 0 || slot.fuse.is_fused() {
             continue;
         }
         let hdr = slot.backing.header();
@@ -434,10 +691,13 @@ fn attached_readiness(token: u64, events: u32, epoll_epoch: Option<u64>) -> Opti
         }
         let hdr = slot.backing.header();
         let compute = || {
+            // Flags before cursors, as in `try_recv`.
+            let (rx_flags, tx_flags) =
+                (hdr.rx_flags.load(Ordering::Acquire), hdr.tx_flags.load(Ordering::Acquire));
             let rx_head = hdr.rx_head.load(Ordering::Acquire);
             let tx_tail = hdr.tx_tail.load(Ordering::Acquire);
             ring_data_readiness(
-                events, hdr.rx_flags.load(Ordering::Acquire), hdr.tx_flags.load(Ordering::Acquire),
+                events, rx_flags, tx_flags,
                 rx_head.wrapping_sub(slot.rx_tail_shadow) as usize,
                 slot.tx_head_shadow.wrapping_sub(tx_tail) as usize,
             )
@@ -505,6 +765,65 @@ unsafe fn copy_rx_to_user(
         ring_off = (ring_off + chunk) & (STREAM_RING_RX_BYTES - 1);
     }
     Ok(())
+}
+
+/// SAFETY: the caller owns `[start_pos, start_pos + len)` of the RX ring as its
+/// producer (a fused transfer claim), so no reader observes it before publication.
+unsafe fn copy_rx_from_user(
+    pages: &[*mut u8],
+    start_pos: u32,
+    len: usize,
+    user_ptr: u64,
+) -> LinuxResult<()> {
+    let mut done = 0_usize;
+    let mut ring_off = (start_pos as usize) & (STREAM_RING_RX_BYTES - 1);
+    while done < len {
+        let page_idx = 1 + (ring_off >> 12);
+        let page_off = ring_off & 4095;
+        let chunk = (len - done)
+            .min(4096 - page_off)
+            .min(STREAM_RING_RX_BYTES - ring_off);
+        // SAFETY: `pages` holds `STREAM_RING_PAGES` sealed direct-map pages.
+        let dst = unsafe { core::slice::from_raw_parts_mut(pages[page_idx].add(page_off), chunk) };
+        read_user_bytes(user_ptr + done as u64, dst)?;
+        done += chunk;
+        ring_off = (ring_off + chunk) & (STREAM_RING_RX_BYTES - 1);
+    }
+    Ok(())
+}
+
+/// SAFETY: the caller holds the fused transfer claim for both ranges:
+/// `[tx_pos, tx_pos + len)` is published TX data nobody else consumes, and
+/// `[rx_pos, rx_pos + len)` is free RX space nobody else fills or reads.
+unsafe fn copy_tx_to_rx(
+    src_pages: &[*mut u8],
+    tx_pos: u32,
+    dst_pages: &[*mut u8],
+    rx_pos: u32,
+    len: usize,
+) {
+    let mut done = 0_usize;
+    let mut tx_off = (tx_pos as usize) & (STREAM_RING_TX_BYTES - 1);
+    let mut rx_off = (rx_pos as usize) & (STREAM_RING_RX_BYTES - 1);
+    while done < len {
+        let chunk = (len - done)
+            .min(4096 - (tx_off & 4095))
+            .min(4096 - (rx_off & 4095))
+            .min(STREAM_RING_TX_BYTES - tx_off)
+            .min(STREAM_RING_RX_BYTES - rx_off);
+        // SAFETY: both page indices lie within the ring pages of live backings;
+        // the source and destination are different slots' memfds.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src_pages[129 + (tx_off >> 12)].add(tx_off & 4095),
+                dst_pages[1 + (rx_off >> 12)].add(rx_off & 4095),
+                chunk,
+            );
+        }
+        done += chunk;
+        tx_off = (tx_off + chunk) & (STREAM_RING_TX_BYTES - 1);
+        rx_off = (rx_off + chunk) & (STREAM_RING_RX_BYTES - 1);
+    }
 }
 
 unsafe fn copy_tx_from_user(
@@ -672,8 +991,12 @@ pub(super) fn try_recv(
                 return Ok(Action::Yield);
             }
             let hdr = slot.backing.header();
-            let rx_head = hdr.rx_head.load(Ordering::Acquire);
+            // ORDERING: the producer publishes the final `rx_head` before EOF
+            // or RESET (both Release). Acquire the flags first so an observed
+            // terminal flag carries the final head; reading the head first
+            // could pair a stale head with EOF and drop the last bytes.
             let rx_flags = hdr.rx_flags.load(Ordering::Acquire);
+            let rx_head = hdr.rx_head.load(Ordering::Acquire);
             if rx_flags & STREAM_RX_FLAG_RETIRED != 0 {
                 return Ok(Action::Fallback);
             }
@@ -710,7 +1033,10 @@ pub(super) fn try_recv(
                 if current_wait_interrupted() {
                     return Some(Err(LINUX_EINTR));
                 }
-                multitask::cond_resched();
+                // The other party holds the slot only for one bounded copy; give it
+                // the CPU (a conditional reschedule spins out the whole time slice
+                // on a single vCPU when that party was preempted mid-copy).
+                multitask::yield_now();
             }
             Action::Eof => {
                 if addr_ptr != 0 && addrlen_ptr != 0 {
@@ -729,6 +1055,7 @@ pub(super) fn try_recv(
                     let _ = write_user_struct(addrlen_ptr, &0_u32);
                 }
                 let mut wake_netd = false;
+                let mut refill_from = None;
                 let _ = with_binding(binding, |reg| {
                     if let Some(slot) = reg.slots[idx].as_mut()
                         && Arc::ptr_eq(&slot.backing, &backing)
@@ -740,12 +1067,20 @@ pub(super) fn try_recv(
                             let hdr = slot.backing.header();
                             hdr.rx_tail.store(new_tail, Ordering::Release);
                             stream_wait::publication_barrier();
-                            wake_netd = stream_wait::take(&hdr.rx_space_armed);
+                            // A fused ring is refilled from the peer's TX ring
+                            // by Ring 0, not by netd.
+                            refill_from = slot.fuse.peer;
+                            if refill_from.is_none() {
+                                wake_netd = stream_wait::take(&hdr.rx_space_armed);
+                            }
                         }
                     }
                 });
                 if wake_netd {
                     let _ = ipc_ops::notify_owned_endpoint(binding.0, binding.1);
+                }
+                if let Some(peer) = refill_from {
+                    pump(binding, peer);
                 }
                 return Some(copied.map(|()| take as u64));
             }
@@ -785,6 +1120,10 @@ pub(super) fn try_send(
                 head: u32,
                 put: usize,
             },
+            Direct {
+                idx: usize,
+                direct: Direct,
+            },
         }
         let action = with_binding(binding, |reg| {
             if reg.epoch != binding.2 {
@@ -812,6 +1151,15 @@ pub(super) fn try_send(
             if used > STREAM_RING_TX_BYTES {
                 return Err(LINUX_EPROTO);
             }
+            // A fused end with nothing queued writes straight into its peer's
+            // RX ring: no earlier byte can be overtaken.
+            if used == 0
+                && let Some(peer) = slot.fuse.peer
+                && let Some(direct) = plan_direct(reg, idx, peer, len)
+            {
+                return Ok(Action::Direct { idx, direct });
+            }
+            let slot = reg.slots[idx].as_mut().unwrap();
             let free = STREAM_RING_TX_BYTES - used;
             if free > 0 {
                 let put = free.min(len);
@@ -836,7 +1184,10 @@ pub(super) fn try_send(
                 if current_wait_interrupted() {
                     return Some(Err(LINUX_EINTR));
                 }
-                multitask::cond_resched();
+                // The other party holds the slot only for one bounded copy; give it
+                // the CPU (a conditional reschedule spins out the whole time slice
+                // on a single vCPU when that party was preempted mid-copy).
+                multitask::yield_now();
             }
             Action::Copy {
                 idx,
@@ -846,6 +1197,7 @@ pub(super) fn try_send(
             } => {
                 let copied = unsafe { copy_tx_from_user(&backing.pages, head, put, ptr) };
                 let mut wake_netd = false;
+                let mut fused = false;
                 let _ = with_binding(binding, |reg| {
                     if let Some(slot) = reg.slots[idx].as_mut()
                         && Arc::ptr_eq(&slot.backing, &backing)
@@ -857,16 +1209,35 @@ pub(super) fn try_send(
                             let hdr = slot.backing.header();
                             hdr.tx_head.store(new_head, Ordering::Release);
                             stream_wait::publication_barrier();
-                            let cur_tail = hdr.tx_tail.load(Ordering::Acquire);
-                            wake_netd =
-                                cur_tail == head || stream_wait::take(&hdr.tx_work_armed);
+                            fused = slot.fuse.is_fused();
+                            if !fused {
+                                let cur_tail = hdr.tx_tail.load(Ordering::Acquire);
+                                wake_netd =
+                                    cur_tail == head || stream_wait::take(&hdr.tx_work_armed);
+                            }
                         }
                     }
                 });
                 if wake_netd {
                     let _ = ipc_ops::notify_owned_endpoint(binding.0, binding.1);
                 }
+                if fused {
+                    pump(binding, idx);
+                }
                 return Some(copied.map(|()| put as u64));
+            }
+            Action::Direct { idx, direct } => {
+                // SAFETY: the claim owns the peer RX range `[rx_head, +len)`.
+                let copied = unsafe {
+                    copy_rx_from_user(&direct.dst_backing.pages, direct.rx_head, direct.len, ptr)
+                };
+                let wake = with_binding(binding, |reg| finish_direct(reg, idx, &direct, copied.is_ok()))
+                    .ok()
+                    .flatten();
+                if let Some(peer_token) = wake {
+                    broker_ops::waitset_broker_ops::wake_netd_credit_waiters(peer_token);
+                }
+                return Some(copied.map(|()| direct.len as u64));
             }
             Action::Wait => {
                 if nonblocking {

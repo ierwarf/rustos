@@ -1,0 +1,23 @@
+id = "waitprobe"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "c-demo"
+source = "waitprobe.c"
+extra_args = ["-O2", "-pthread"]
+
+[install]
+path = "apps/waitprobe/waitprobe.elf"
+
+# Wait/wake latency probe (timer precision, blocking wakeups, signal delivery).
+# Run in KVM with `cargo xtask kvm-smoke --launch-desktop waitprobe.desktop
+# --expect 'waitprobe: done'`; on a Linux host, build the same source with
+# `gcc -O2 -pthread` and run `waitprobe stdout`. Reports one `waitprobe:
+# case=...` line per case (docs/ai/performance/wait-latency.md).
+[[desktop.entries]]
+display_name = "Wait latency probe"
+weight_micros = 100
+logical_admin = false
+console_hosted = false

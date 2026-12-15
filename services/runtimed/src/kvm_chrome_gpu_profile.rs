@@ -1,8 +1,8 @@
 //! Fixed argv for the offline KVM-only Chrome startup diagnostic. The private
 //! request selects this profile, not arbitrary arguments or an executable.
 
-pub(super) fn args() -> Vec<String> {
-    [
+pub(super) fn args(video_threads: Option<u8>) -> Vec<String> {
+    let mut argv: Vec<String> = [
         "/apps/chrome/chrome",
         "--ozone-platform=wayland",
         "--no-sandbox", // existing compatibility limit; xtask removes all network devices
@@ -16,11 +16,16 @@ pub(super) fn args() -> Vec<String> {
         "--user-data-dir=/tmp/chrome-gpu-launch-diagnostic",
         "--enable-logging=stderr",
         "--log-level=0",
-        "file:///system/registry/system/chrome-gpu-probe-v1.html",
     ]
     .into_iter()
     .map(str::to_owned)
-    .collect()
+    .collect();
+    if let Some(count) = video_threads {
+        argv.push(format!("--video-threads={count}"));
+
+    }
+    argv.push("file:///system/registry/system/chrome-gpu-probe-v1.html".to_owned());
+    argv
 }
 
 pub(super) fn env() -> Vec<String> {
@@ -44,7 +49,8 @@ mod tests {
 
     #[test]
     fn diagnostic_uses_local_content_and_does_not_force_software_gpu() {
-        let args = args();
+        let args = args(Some(16));
+        assert!(args.iter().any(|arg| arg == "--video-threads=16"));
         assert_eq!(args[0], "/apps/chrome/chrome");
         assert_eq!(args.last().unwrap(), "file:///system/registry/system/chrome-gpu-probe-v1.html");
         assert!(

@@ -259,13 +259,18 @@ fn virgl_release_waits_for_every_attachment_and_in_flight_snapshot() {
     let gpu_slot = Arc::clone(&first_attachment);
     let second_attachment = spec.acquire_lease(buffer.clone());
     assert!(Arc::ptr_eq(&first_attachment, &second_attachment));
+    use super::super::VIRGL_RELEASE_PENDING;
+    VIRGL_RELEASE_PENDING.with(|pending| pending.set(false));
     drop(first_attachment);
     drop(second_attachment);
+    assert!(!VIRGL_RELEASE_PENDING.with(std::cell::Cell::get));
     assert!(!is_event(&f.events(), id, 0));
     drop(gpu_slot);
+    assert!(VIRGL_RELEASE_PENDING.with(|pending| pending.replace(false)));
     assert_eq!(f.events().iter().filter(|(object, op, _)| (*object, *op) == (id, 0)).count(), 1);
     // Re-attaching after release starts a new custody interval.
     drop(spec.acquire_lease(buffer.clone()));
+    assert!(VIRGL_RELEASE_PENDING.with(|pending| pending.replace(false)));
     assert!(is_event(&f.events(), id, 0));
 }
 

@@ -139,7 +139,7 @@ mod util;
 mod volume_watch;
 
 use block::BootBlockDevice;
-use devmgrd::{devmgrd_dir_entries, devmgrd_lookup};
+use devmgrd::devmgrd_dir_entries;
 use vfsd::linux_types::{
     validate_linux_request, validate_vfs_request, LinuxSyscallOffloadRequest,
     LinuxSyscallOffloadResponse,

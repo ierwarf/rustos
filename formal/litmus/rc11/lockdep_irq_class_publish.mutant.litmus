@@ -1,0 +1,15 @@
+C LockdepIrqClassPublishMutant
+"Acquire/Release publication lets both classifiers miss the opposite set"
+{ safe=0; unsafe=0; }
+
+P0(atomic_int *safe, atomic_int *unsafe) {
+    atomic_fetch_or_explicit(safe, 1, memory_order_acq_rel);
+    int opposite = atomic_load_explicit(unsafe, memory_order_acquire);
+}
+
+P1(atomic_int *safe, atomic_int *unsafe) {
+    atomic_fetch_or_explicit(unsafe, 1, memory_order_acq_rel);
+    int opposite = atomic_load_explicit(safe, memory_order_acquire);
+}
+
+exists (0:opposite=0 /\ 1:opposite=0)

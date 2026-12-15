@@ -32,13 +32,16 @@ pub struct FatReadSource<D: BlockDevice> {
     map: Arc<FileReadMap>,
 }
 
-fn map_is_current_in(identity: u64, maps: &map_registry::MapRegistry, map: &FileReadMap) -> bool {
-    let id = map.identity();
-    id.volume == identity && maps.is_current(id.object, id.generation)
-}
-
 fn map_is_current<D>(dev: &SharedDevice<D>, map: &FileReadMap) -> bool {
-    map_is_current_in(dev.identity, &dev.maps, map)
+    let id = map.identity();
+    if id.volume != dev.identity {
+        return false;
+    }
+    if dev.read_only {
+        id.generation == dev.immutable_generation
+    } else {
+        dev.maps.is_current(id.object, id.generation)
+    }
 }
 
 struct SharedDeviceOverlay<'a, D: BlockDevice> {
@@ -83,7 +86,7 @@ fn read_mapped<D: BlockDevice>(
 fn read_mapped_tracked<D: BlockDevice>(
     dev: &mut SharedDevice<D>, map: &FileReadMap, offset: u64, out: &mut [u8],
 ) -> Result<MappedReadOutcome, RangeError> {
-    if !map_is_current_in(dev.identity, &dev.maps, map) { return Err(RangeError::Stale); }
+    if !map_is_current(dev, map) { return Err(RangeError::Stale); }
     let want = out.len().min(usize::try_from(map.len().saturating_sub(offset)).unwrap_or(usize::MAX));
     let page = file_pages::PAGE_BYTES as u64;
     let cacheable_shape = want > 0
@@ -288,6 +291,8 @@ impl<D: BlockDevice> FatVolume<D> {
             let dev = self.device.lock();
             let gen_num = if for_write {
                 dev.write_maps.expected_generation(object)
+            } else if dev.read_only {
+                dev.immutable_generation
             } else {
                 dev.maps.expected_generation(object)
             };
@@ -331,6 +336,9 @@ impl<D: BlockDevice> FatVolume<D> {
     pub fn plan_read(&self, path: &str, metadata_budget: usize) -> Result<FileReadMap, RangeError> {
         let (map, physical, entry_offset, geometry) =
             self.build_extent_map(path, metadata_budget, false)?;
+        if self.read_only {
+            return Ok(map);
+        }
         let object = map.identity().object;
         let generation = map.identity().generation;
         let deps = geometry.dependencies(&physical, entry_offset)?;
@@ -859,5 +867,38 @@ mod tests {
         assert_eq!(vol.read_at("big.bin", 0, &mut read_back).unwrap(), 4096);
         assert_eq!(&read_back[..128], &[0x77; 128]);
         assert_eq!(&read_back[128..], &[0x11; 4096 - 128]);
+    }
+
+    #[test]
+    fn read_only_volume_keeps_map_identities_stable_past_registry_cap() {
+        use crate::map_registry::MAX_REGISTERED_MAPS;
+        use storage_core::fs::FsVolume;
+        let mut vol = FatVolume::new(format_disk(512, 32768, 0x51a8_1e)).unwrap();
+        let total = MAX_REGISTERED_MAPS + 32;
+        vol.mkdir("many").unwrap();
+        for i in 0..total {
+            let path = alloc::format!("many/f{i:04}.bin");
+            vol.create_file(&path).unwrap().write(&[(i & 0xff) as u8; 16]).unwrap();
+        }
+        vol.set_read_only(true);
+        let first = vol.plan_read("many/f0000.bin", 4096).unwrap();
+        for i in 1..total {
+            let path = alloc::format!("many/f{i:04}.bin");
+            let map = vol.plan_read(&path, 4096).unwrap();
+            assert_eq!(map.identity().generation, first.identity().generation);
+        }
+        assert!(vol.read_map_is_current(&first));
+        let first_again = vol.plan_read("many/f0000.bin", 4096).unwrap();
+        assert_eq!(first_again.identity(), first.identity());
+        let mut out = [0_u8; 16];
+        let outcome = vol.read_mapped_at_tracked(&first, 0, &mut out).unwrap();
+        assert_eq!(outcome.bytes, 16);
+        assert_eq!(out, [0_u8; 16]);
+
+        // Leaving read-only mode invalidates prior immutable maps and advances generation.
+        vol.set_read_only(false);
+        assert!(!vol.read_map_is_current(&first));
+        let mutable_first = vol.plan_read("many/f0000.bin", 4096).unwrap();
+        assert_ne!(mutable_first.identity().generation, first.identity().generation);
     }
 }

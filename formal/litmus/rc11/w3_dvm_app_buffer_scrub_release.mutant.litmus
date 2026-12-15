@@ -1,0 +1,15 @@
+C W3DvmAppBufferScrubReleaseMutant
+"Mutant: dropping the SeqCst scrub_commit_fence lets a re-allocator observe pre-scrub bytes after custody release"
+{ buf=1; free_flag=0; }
+
+P0(atomic_int *buf, atomic_int *free_flag) {
+    atomic_store_explicit(buf, 0, memory_order_relaxed);
+    atomic_store_explicit(free_flag, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *buf, atomic_int *free_flag) {
+    int ok = atomic_load_explicit(free_flag, memory_order_acquire);
+    int data = atomic_load_explicit(buf, memory_order_relaxed);
+}
+
+exists (1:ok=1 /\ 1:data=1)

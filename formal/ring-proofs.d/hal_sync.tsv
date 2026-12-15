@@ -1,3 +1,6 @@
+source	hal_registry_edge	lane_hal_sync	0	loom,shuttle	kernel/hal/src/arch/timer/registry_edge.rs	BSP registry deadline rearm handshake
+rule	hal_registry_edge	pub(super) fn	pub fn
+proof	hal-registry-edge-rearm	loom+shuttle	hal_registry_edge	hal_registry_earlier_deadline_seen_or_kicked	Concurrent earlier registration cannot miss a BSP edge replacement
 # LocalDescription source is retained; unrelated global registry and token singleton are disabled in the model.
 source	hal_local_wait	lane_hal_sync	0	kani,loom,shuttle	kernel/ps/src/user/local_wait.rs	LocalDescription reference and close authority
 rule	hal_local_wait	use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};	// The registry-only lock is not part of this witness.

@@ -1,0 +1,10 @@
+# Kernel higher-half / direct-map / image address translation and one-time BSP publication (`kernel/lowlevel/src/address_mapping.rs`).
+source	w3_hal_address	root	0	kani,loom,shuttle	kernel/lowlevel/src/address_mapping.rs	kernel image mapping one-time publication and higher-half/lower-half address translation arithmetic
+mirror	w3_hal_address	kernel/lowlevel/src/address.rs	static KERNEL_IMAGE_MAPPING: KernelImageMapping = KernelImageMapping::new();
+mirror	w3_hal_address	kernel/lowlevel/src/address.rs	KERNEL_IMAGE_MAPPING.try_publish(base, size).is_ok()
+mirror	w3_hal_address	kernel/lowlevel/src/address.rs	KERNEL_IMAGE_MAPPING.kernel_image_addr(physical)
+mirror	w3_hal_address	kernel/lowlevel/src/address.rs	KERNEL_IMAGE_MAPPING.lower_half_addr(addr)
+proof	w3-hal-address-publish	loom+shuttle	w3_hal_address	w3_hal_address_publish_exposes_complete_base_and_size	Acquire readers of KERNEL_IMAGE_BASE never observe base != 0 with stale size 0
+proof	w3-hal-address-two-publishers	loom+shuttle	w3_hal_address	w3_hal_address_two_publishers_never_tear_base_and_size	two racing publishers elect exactly one winner and readers never observe a mixed (base1, size2) pair
+proof	w3-hal-address-direct-map-roundtrip	kani	w3_hal_address	w3_hal_address_direct_map_disjoint_and_roundtrips	for ANY direct-map physical address < 1 TiB and ANY valid image mapping, higher_half_addr never wraps, stays disjoint from the image window, and lower_half_addr recovers the exact physical address
+proof	w3-hal-address-image-roundtrip	kani	w3_hal_address	w3_hal_address_image_window_disjoint_idempotent_and_roundtrips	for ANY valid (base, size) and ANY image offset, kernel_image_addr stays inside [base, base+size), is idempotent, disjoint from direct-map, and lower_half_addr recovers exact physical address

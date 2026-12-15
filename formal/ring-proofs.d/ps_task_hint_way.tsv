@@ -1,0 +1,5 @@
+# Task-id hint table way (task_directory/hint_way.rs): per-way sequence lock with writer claim.
+source	ps_task_hint_way	root	0	loom,shuttle	kernel/ps/src/multitask/scheduler/task_directory/hint_way.rs	task-id hint way: odd-claim CAS, Release fence before payload stores, even-sequence publication
+rule	ps_task_hint_way	pub(super)	pub
+proof	ps-task-hint-way-never-torn	loom+shuttle	ps_task_hint_way	task_hint_way_reader_never_sees_a_torn_pair	a reader racing two writers of one way sees no pair or exactly one published (task_id, slot) pair, never one id with another's slot
+proof	ps-task-hint-way-writer-exclusion	loom+shuttle	ps_task_hint_way	task_hint_way_racing_writers_publish_one_coherent_pair	two writers racing for one way leave a coherent pair behind and a refused writer changes nothing

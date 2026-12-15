@@ -1,0 +1,22 @@
+# Peer-written ring cursor and record-offset arithmetic shared by dvm_block, dvm_gpu_rpc, dvm_network and the input dvm_ring.
+# Harnesses live in src/dvm_cursor_kani.rs. The cursors are untrusted, so every harness quantifies over ALL values.
+source	dvm_cursor	root	0	kani	kernel/io-manager/src/io/dvm_cursor.rs	DVM ring cursor distance, space, entry-offset and input drain-window arithmetic
+rule	dvm_cursor	pub(crate)	pub
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_block.rs	ring_has_space_u64(self.request_producer, consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH))
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_block.rs	outstanding_u64(producer, self.completion_consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH))
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_block.rs	let start = ring_entry_start(
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_gpu_rpc.rs	ring_has_space_u64(self.request_producer, consumer, u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH))
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_gpu_rpc.rs	outstanding_u64(producer, self.completion_consumer, u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH))
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	outstanding_wrapping_u32(producer, state.rx_consumer, state.header.slot_count)
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	ring_has_space_wrapping_u32(producer, consumer, slots)
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	let start = ring_entry_start(
+mirror	dvm_cursor	kernel/io-manager/src/input/dvm_ring.rs	input_cursor_mismatch(
+mirror	dvm_cursor	kernel/io-manager/src/input/dvm_ring.rs	let count = drain_count(available, MAX_RECORDS_PER_BROKER_TURN, capacity);
+mirror	dvm_cursor	kernel/io-manager/src/input/dvm_ring.rs	DvmInputRingHeader::records_offset(),
+proof	dvm-cursor-outstanding	kani	dvm_cursor	outstanding_u64_is_exact_for_any_cursor_pair	for ANY producer/consumer/depth outstanding_u64 is Some exactly when consumer <= producer and the distance <= depth, and consumer + distance == producer
+proof	dvm-cursor-space	kani	dvm_cursor	ring_has_space_u64_never_admits_a_forged_cursor	for ANY cursors ring_has_space_u64 admits only consumer <= producer < MAX with distance < depth, so the next producer value cannot wrap or exceed depth
+proof	dvm-cursor-wrapping	kani	dvm_cursor	wrapping_u32_cursors_bound_the_distance	for ANY u32 cursors the wrapping distance helpers admit only distance <= slots (resp. < slots) and the advanced cursor stays within slots
+proof	dvm-cursor-entry-bounded	kani	dvm_cursor	entry_span_never_returns_an_entry_outside_the_region	for ANY 64-bit ring offset, index, entry size and region size entry_span never wraps and a returned entry lies wholly inside the region
+proof	dvm-cursor-entry-exact	kani	dvm_cursor	entry_span_is_exact_for_ring_geometry	for ANY 64-bit ring offset, index and region size across production and edge entry sizes entry_span is Some iff the entry fits at ring_offset + index * entry_bytes
+proof	dvm-cursor-entry-index	kani	dvm_cursor	ring_entry_start_reduces_the_sequence_modulo_the_depth	ring_entry_start refuses depth 0 and addresses entry (sequence % depth) for any 64-bit sequence across all production power-of-two DVM ring depths (1, 64, 256, 1024, 2048)
+proof	dvm-cursor-input-drain	kani	dvm_cursor	input_ring_drain_window_is_bounded_for_any_peer_header	for ANY peer header and cursors a zero mismatch implies producer >= consumer, outstanding <= ring, count <= min(outstanding, 256, room), no cursor overflow and every record offset inside the aperture; each failed check is refused

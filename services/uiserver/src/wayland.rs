@@ -287,6 +287,12 @@ impl VirglDmabufSpec {
     }
 }
 
+thread_local! {
+    // The UI owner takes every attach/scene/slot hold and retires it on this
+    // thread. This is an outbound flush hint, not buffer lifetime authority.
+    static VIRGL_RELEASE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Debug)]
 struct VirglBufferLease(wl_buffer::WlBuffer);
 
@@ -294,6 +300,7 @@ impl Drop for VirglBufferLease {
     fn drop(&mut self) {
         if self.0.is_alive() {
             self.0.release();
+            VIRGL_RELEASE_PENDING.with(|pending| pending.set(true));
         }
     }
 }
@@ -770,7 +777,12 @@ impl WaylandCompositor {
         crate::note_wayland_step(crate::WAYLAND_STEP_NONE);
     }
 
+    pub(crate) fn has_queued_render_releases(&self) -> bool {
+        VIRGL_RELEASE_PENDING.with(std::cell::Cell::get)
+    }
+
     pub(crate) fn flush_clients(&mut self) {
+        VIRGL_RELEASE_PENDING.with(|pending| pending.set(false));
         if let Err(err) = self.display.flush_clients() {
             diag_line(format!("uiserver: wayland flush failed: {err}"));
         }
@@ -1518,6 +1530,11 @@ struct WaylandState {
     callback_profile_count: u64,
     callback_profile_wait_micros: u64,
     callback_profile_max_wait_micros: u64,
+    /// Callback `done` to the same surface's next `frame` request.
+    client_frame_profile_count: u64,
+    client_frame_profile_micros: u64,
+    client_frame_profile_max_micros: u64,
+    client_frame_profile_late: u64,
     buffer_copy_profile_count: u64,
     buffer_copy_profile_bytes: u64,
     buffer_copy_profile_micros: u64,
@@ -1632,6 +1649,9 @@ struct WaylandSurfaceState {
     pending_buffer_damage: Rect,
     last_damage: Rect,
     pending_callbacks: Vec<PendingFrameCallback>,
+    /// When this surface's last frame callback was answered. The next
+    /// `wl_surface.frame` request measures the client's frame production time.
+    last_frame_done_at: Option<Instant>,
     pending_buffer_releases: Vec<wl_buffer::WlBuffer>,
     /// The commit whose pixels are being read off-thread, and the one queued
     /// behind it (`wayland/commit.rs`).

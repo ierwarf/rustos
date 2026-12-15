@@ -1,0 +1,13 @@
+# Untrusted display device ioctl geometry, present-rect bounds, mapping coverage, external PRIME source spans, and scanout formats.
+source	w3_dvm_device_display	root	0	kani	kernel/io-manager/src/io/device/display_bounds.rs	Display device framebuffer geometry, present-rect containment, user mapping, external PRIME source byte-span, and format checks
+rule	w3_dvm_device_display	pub(super)	pub
+mirror	w3_dvm_device_display	kernel/io-manager/src/io/device/display.rs	bounds::surface_frame_and_mapping_len(
+mirror	w3_dvm_device_display	kernel/io-manager/src/io/device/display.rs	bounds::user_mapping_covers_surface(
+mirror	w3_dvm_device_display	kernel/io-manager/src/io/device/display.rs	bounds::validate_present_rect(x, y, width, height, surface.width(), surface.height())
+mirror	w3_dvm_device_display	kernel/io-manager/src/io/device/display.rs	bounds::user_array_byte_len(
+mirror	w3_dvm_device_display	kernel/io-manager/src/io/device/display.rs	bounds::external_source_required_bytes(
+mirror	w3_dvm_device_display	kernel/io-manager/src/io/device/display.rs	bounds::external_source_batch_span(
+mirror	w3_dvm_device_display	kernel/io-manager/src/io/device/display.rs	bounds::prime_scanout_format_matches(virgl_format, pixel_format)
+proof	w3-dvm-device-display-surface-geom	kani	w3_dvm_device_display	w3_dvm_device_display_surface_geometry_and_mapping_bounds	for ANY width, height, stride, bpp, region start, and page count, surface_frame_and_mapping_len and user_mapping_covers_surface never overflow, guarantee stride >= width*bpp, page-aligned non-zero mapping >= frame_len, and full region containment
+proof	w3-dvm-device-display-present-rect	kani	w3_dvm_device_display	w3_dvm_device_display_present_rect_fits_inside_framebuffer_bytes	for ANY rect and valid framebuffer geometry, validate_present_rect admits only rects strictly inside (surface_width, surface_height) whose entire byte span lies inside [0, frame_len] <= mapping_len without overflow
+proof	w3-dvm-device-display-ext-source	kani	w3_dvm_device_display	w3_dvm_device_display_external_source_and_format_isolation	for ANY external source dimensions, batch layout, user array pointer/count, and virgl/pixel format pair, required bytes, batch slice spans, and array spans never overflow or alias the header, and BGR/RGB/alpha rules never weaken

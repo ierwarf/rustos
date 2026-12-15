@@ -22,10 +22,17 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use spin::Mutex;
 
-const SOURCE_UNINITIALIZED: u8 = 0;
-const SOURCE_HPET: u8 = 1;
-const SOURCE_INVARIANT_TSC: u8 = 2;
-const SOURCE_KVM_PVCLOCK: u8 = 3;
+use super::clock_protocol::{
+    self, FEMTOSECONDS_PER_NANOSECOND, FEMTOSECONDS_PER_SECOND, MAX_TSC_HZ, MIN_TSC_HZ,
+    SOURCE_HPET, SOURCE_INVARIANT_TSC, SOURCE_KVM_PVCLOCK, SOURCE_UNINITIALIZED, TSC_SYNC_NO_CPU,
+    TscWarpRendezvous, hpet_frequency_hz, nanos_mult_from_hz, nanos_mult_from_period_fs,
+    pvclock_freq_from_raw, pvclock_nanos_from_raw, ticks_from_nanos, try_qpc_mult_from_hz,
+    warp_nanos_for_admission,
+};
+use super::pvclock_seqlock;
+
+pub(crate) use super::clock_protocol::{NANOS_SHIFT, scale_by_nanos_mult};
+pub use super::clock_protocol::{QPC_FREQUENCY_HZ, qpc_mult_from_hz, qpc_ticks_from_delta};
 
 const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
 const KVM_SIGNATURE_LEAF: u32 = 0x4000_0000;
@@ -41,14 +48,10 @@ const HPET_CONFIGURATION_OFFSET: usize = 0x010;
 const HPET_MAIN_COUNTER_OFFSET: usize = 0x0f0;
 const HPET_ENABLE: u64 = 1;
 const HPET_COUNTER_64_BIT_CAPABLE: u64 = 1 << 13;
-const FEMTOSECONDS_PER_SECOND: u128 = 1_000_000_000_000_000;
-const FEMTOSECONDS_PER_NANOSECOND: u128 = 1_000_000;
 const TSC_CALIBRATION_NANOS: u64 = 20_000_000;
 // This is a failure bound, not a clock: exhausting it never admits a rate.
 // A stalled HPET must not hang boot indefinitely.
 const HPET_CALIBRATION_POLL_LIMIT: usize = 10_000_000;
-const MIN_TSC_HZ: u64 = 1_000_000;
-const MAX_TSC_HZ: u64 = 10_000_000_000;
 
 static SOURCE: AtomicU8 = AtomicU8::new(SOURCE_UNINITIALIZED);
 static HPET_BASE: AtomicU64 = AtomicU64::new(0);
@@ -105,19 +108,6 @@ static PVCLOCK_SLOTS: [PvClockSlot; super::acpi::MAX_SUPPORTED_CPUS] =
 static PVCLOCK_REGISTERED: [AtomicBool; super::acpi::MAX_SUPPORTED_CPUS] =
     [const { AtomicBool::new(false) }; super::acpi::MAX_SUPPORTED_CPUS];
 
-/// Fixed-point scale for every counter-to-nanosecond conversion:
-/// `nanos = (delta * mult) >> NANOS_SHIFT`.
-///
-/// A `u128` division is a call into `__udivti3`, and LLVM does not strength
-/// reduce one even when the divisor is a literal -- checked against the
-/// generated assembly, not assumed. Reading the clock went through two of them:
-/// `monotonic_nanos` divided by the rate, and `rtc::ticks` divided the result
-/// again. There are 55 call sites of the first and about 90 of the second.
-///
-/// The multiplier is derived once, when the rate is admitted. 48 bits keeps it
-/// inside a `u64` across the whole admitted rate range and bounds the truncation
-/// at `delta / 2^48` -- under a nanosecond per hour of uptime at 4 GHz.
-pub(crate) const NANOS_SHIFT: u32 = 48;
 static TSC_NANOS_MULT: AtomicU64 = AtomicU64::new(0);
 static HPET_NANOS_MULT: AtomicU64 = AtomicU64::new(0);
 
@@ -133,15 +123,10 @@ static HPET_NANOS_MULT: AtomicU64 = AtomicU64::new(0);
 // hardware-virtualized product topology that is a VM exit serialized against
 // the other virtual CPUs, so scheduler, timeout, and IPC paths pay a
 // cross-CPU-serialized exit for each timestamp.
-const TSC_SYNC_NO_CPU: u32 = u32::MAX;
 const TSC_SYNC_WINDOW_NANOS: u64 = 2_000_000;
 const TSC_SYNC_RENDEZVOUS_TIMEOUT_NANOS: u64 = 200_000_000;
 const TSC_SYNC_DEADLINE_POLL_SPINS: u32 = 1_024;
-static TSC_SYNC_ACTIVE_CPU: AtomicU32 = AtomicU32::new(TSC_SYNC_NO_CPU);
-static TSC_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
-static TSC_SYNC_TARGET_PRESENT: AtomicBool = AtomicBool::new(false);
-static TSC_SYNC_LAST: AtomicU64 = AtomicU64::new(0);
-static TSC_SYNC_MAX_WARP: AtomicU64 = AtomicU64::new(0);
+static TSC_SYNC: TscWarpRendezvous = TscWarpRendezvous::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockSourceInfo {
@@ -220,10 +205,7 @@ pub fn init() -> Option<ClockSourceInfo> {
         // `promote_smp_tsc_clocksource` once every application processor has
         // completed the bounded zero-warp rendezvous.
         if tsc_clocksource_admitted(super::smp::cpu_count()) {
-            TSC_BASE.store(read_tsc_ordered(), Ordering::Relaxed);
-            // ORDERING: Release publishes TSC_HZ, TSC_NANOS_MULT and TSC_BASE
-            // (all stored Relaxed above) to every reader that Acquires SOURCE.
-            SOURCE.store(SOURCE_INVARIANT_TSC, Ordering::Release);
+            clock_protocol::publish_tsc_source(&SOURCE, &TSC_BASE, read_tsc_ordered());
             return Some(ClockSourceInfo {
                 name: "invariant-tsc",
                 frequency_hz: tsc_hz,
@@ -232,13 +214,16 @@ pub fn init() -> Option<ClockSourceInfo> {
     }
 
     if let Some((base, period_fs, counter)) = hpet {
-        HPET_BASE.store(base, Ordering::Relaxed);
-        HPET_PERIOD_FS.store(period_fs, Ordering::Relaxed);
-        HPET_NANOS_MULT.store(nanos_mult_from_period_fs(period_fs), Ordering::Relaxed);
-        HPET_BASE_COUNTER.store(counter, Ordering::Relaxed);
-        // ORDERING: Release publishes the HPET base, period, multiplier and
-        // base counter (all stored Relaxed above) to Acquire readers of SOURCE.
-        SOURCE.store(SOURCE_HPET, Ordering::Release);
+        clock_protocol::publish_hpet_source(
+            &SOURCE,
+            &HPET_BASE,
+            &HPET_PERIOD_FS,
+            &HPET_NANOS_MULT,
+            &HPET_BASE_COUNTER,
+            base,
+            period_fs,
+            counter,
+        );
         return Some(ClockSourceInfo {
             name: "hpet",
             frequency_hz: hpet_frequency_hz(period_fs),
@@ -316,17 +301,13 @@ pub fn current_source() -> Option<ClockSourceInfo> {
 /// instructions before it. Cross-CPU warp admission and the boot calibration
 /// keep `read_tsc_ordered`.
 pub(crate) fn tsc_views() -> Option<(u64, u64)> {
-    // ORDERING: Acquire pairs with the clocksource promotion, as `monotonic_nanos`.
-    if SOURCE.load(Ordering::Acquire) != SOURCE_INVARIANT_TSC {
-        return None;
-    }
-    let hz = TSC_HZ.load(Ordering::Relaxed);
-    if hz == 0 {
-        return None;
-    }
+    let snap = clock_protocol::read_tsc_snapshot(&SOURCE, &TSC_HZ, &TSC_NANOS_MULT, &TSC_BASE)?;
     let tsc = read_tsc_unordered();
-    let delta = tsc.saturating_sub(TSC_BASE.load(Ordering::Relaxed));
-    Some((nanos_from_tsc_delta(delta, hz), nanos_from_tsc_delta(tsc, hz)))
+    let delta = tsc.saturating_sub(snap.base);
+    Some((
+        scale_by_nanos_mult(delta, snap.mult),
+        scale_by_nanos_mult(tsc, snap.mult),
+    ))
 }
 
 pub fn scheduler_local_nanos() -> Option<u64> {
@@ -342,26 +323,6 @@ pub fn invariant_tsc_frequency_hz() -> Option<u64> {
     Some(TSC_HZ.load(Ordering::Acquire)).filter(|frequency| *frequency != 0)
 }
 
-/// One lock-free cross-CPU warp observation.
-///
-/// `TSC_SYNC_LAST` only ever advances, so it holds the largest timestamp any
-/// participating CPU has published so far. Observing a local timestamp below
-/// that published value proves this CPU's counter genuinely trails another
-/// CPU's; a delay between the two reads can only make the local sample larger,
-/// so the test has no false positives.
-fn tsc_sync_step() {
-    // ORDERING: Acquire observes the peer's published sample before this CPU
-    // takes the timestamp it will compare against.
-    let published = TSC_SYNC_LAST.load(Ordering::Acquire);
-    let local = read_tsc_ordered();
-    if local < published {
-        TSC_SYNC_MAX_WARP.fetch_max(published - local, Ordering::Relaxed);
-    }
-    // ORDERING: AcqRel keeps the shared publication monotone and makes this
-    // sample visible to the peer's next acquire load.
-    TSC_SYNC_LAST.fetch_max(local, Ordering::AcqRel);
-}
-
 /// Application-processor participation in the bounded TSC warp rendezvous.
 ///
 /// The caller is parked in its `OnlineParked` admission loop and owns no lock,
@@ -369,20 +330,7 @@ fn tsc_sync_step() {
 /// processor closes the window, so a rejected or absent rendezvous cannot
 /// delay CPU admission beyond the boot processor's own bounded deadline.
 pub fn tsc_sync_participate(logical_index: u32) {
-    // ORDERING: Acquire pairs with the boot processor's target publication.
-    if TSC_SYNC_ACTIVE_CPU.load(Ordering::Acquire) != logical_index {
-        return;
-    }
-    // ORDERING: Release tells the boot processor this exact CPU joined before
-    // any sample is contributed.
-    TSC_SYNC_TARGET_PRESENT.store(true, Ordering::Release);
-    // ORDERING: Acquire observes the window close published by the source.
-    while TSC_SYNC_RUNNING.load(Ordering::Acquire) {
-        tsc_sync_step();
-    }
-    // ORDERING: Release lets the source prove the target left the window
-    // before the shared rendezvous state is reused for the next CPU.
-    TSC_SYNC_TARGET_PRESENT.store(false, Ordering::Release);
+    let _ = TSC_SYNC.participate(logical_index, read_tsc_ordered);
 }
 
 /// Boot-processor side of the bounded TSC warp rendezvous with one exact
@@ -399,49 +347,30 @@ pub fn measure_ap_tsc_warp_nanos(logical_index: u32) -> Option<u64> {
     if hz == 0 || logical_index == TSC_SYNC_NO_CPU {
         return None;
     }
-    TSC_SYNC_MAX_WARP.store(0, Ordering::Relaxed);
-    TSC_SYNC_LAST.store(read_tsc_ordered(), Ordering::Relaxed);
-    TSC_SYNC_TARGET_PRESENT.store(false, Ordering::Relaxed);
-    // ORDERING: Release opens the window before the target is named, so a CPU
-    // that observes its own index never sees a stale closed window.
-    TSC_SYNC_RUNNING.store(true, Ordering::Release);
-    TSC_SYNC_ACTIVE_CPU.store(logical_index, Ordering::Release);
-
-    let joined = wait_for_tsc_sync_target(true);
-    if joined {
-        let window_ticks = ticks_from_nanos(TSC_SYNC_WINDOW_NANOS, hz);
-        let started_ticks = read_tsc_ordered();
-        while read_tsc_ordered().saturating_sub(started_ticks) < window_ticks {
-            tsc_sync_step();
-        }
-    }
-    // ORDERING: Release closes the window before the target publication is
-    // withdrawn, so the target always observes a terminating condition.
-    TSC_SYNC_RUNNING.store(false, Ordering::Release);
-    let left = wait_for_tsc_sync_target(false);
-    TSC_SYNC_ACTIVE_CPU.store(TSC_SYNC_NO_CPU, Ordering::Release);
-    if !joined || !left {
-        return None;
-    }
-    Some(warp_nanos_for_admission(TSC_SYNC_MAX_WARP.load(Ordering::Relaxed), hz))
+    let window_ticks = ticks_from_nanos(TSC_SYNC_WINDOW_NANOS, hz);
+    let max_warp_ticks = TSC_SYNC.measure_with(
+        logical_index,
+        read_tsc_ordered,
+        wait_for_tsc_sync_state,
+        |rendezvous, read_tsc| {
+            let started_ticks = read_tsc();
+            while read_tsc().saturating_sub(started_ticks) < window_ticks {
+                rendezvous.step(&mut *read_tsc);
+            }
+        },
+    )?;
+    Some(warp_nanos_for_admission(max_warp_ticks, hz))
 }
 
-// The public diagnostic is in nanoseconds, but zero is also the admission
-// predicate. Flooring a one-tick warp at GHz rates to zero would incorrectly
-// admit a backwards sample; round every nonzero observation away from zero.
-fn warp_nanos_for_admission(warp_ticks: u64, hz: u64) -> u64 {
-    if warp_ticks == 0 { 0 } else { nanos_from_tsc_delta(warp_ticks, hz).max(1) }
-}
-
-/// Waits for the rendezvous target to reach `expected` presence within the
-/// bounded rendezvous deadline. The deadline is sampled once per fixed spin
-/// batch because the current monotonic source is still the MMIO counter this
+/// Waits for the rendezvous state word to reach `expected` within the bounded
+/// rendezvous deadline. The deadline is sampled once per fixed spin batch
+/// because the current monotonic source is still the MMIO counter this
 /// admission exists to retire.
-fn wait_for_tsc_sync_target(expected: bool) -> bool {
+fn wait_for_tsc_sync_state(state: &AtomicU64, expected: u64) -> bool {
     let started_at = monotonic_nanos();
     let mut spins: u32 = 0;
-    // ORDERING: Acquire pairs with the target's presence publication.
-    while TSC_SYNC_TARGET_PRESENT.load(Ordering::Acquire) != expected {
+    // ORDERING: Acquire pairs with the target's state transition.
+    while state.load(Ordering::Acquire) != expected {
         spins = spins.wrapping_add(1);
         if spins.is_multiple_of(TSC_SYNC_DEADLINE_POLL_SPINS)
             && monotonic_nanos().saturating_sub(started_at) >= TSC_SYNC_RENDEZVOUS_TIMEOUT_NANOS
@@ -461,25 +390,14 @@ fn wait_for_tsc_sync_target(expected: bool) -> bool {
 /// observe the two time domains out of order. The new origin is chosen so the
 /// first TSC-derived reading is not earlier than the last HPET-derived one.
 pub fn promote_smp_tsc_clocksource(worst_warp_nanos: u64) -> Option<ClockSourceInfo> {
-    if worst_warp_nanos != 0 {
-        return None;
-    }
-    // ORDERING: Acquire observes the calibrated rate and the current source
-    // publication. The upgrade is one-way and only ever replaces the validated
-    // MMIO fallback, so a repeated promotion is rejected rather than retried.
-    let hz = TSC_HZ.load(Ordering::Acquire);
-    if hz == 0 || SOURCE.load(Ordering::Acquire) != SOURCE_HPET {
-        return None;
-    }
-    let continuation_nanos = monotonic_nanos();
-    let now = read_tsc_ordered();
-    TSC_BASE.store(
-        now.saturating_sub(ticks_from_nanos(continuation_nanos, hz)),
-        Ordering::Relaxed,
-    );
-    // ORDERING: Release publishes the new origin before the source switch that
-    // makes readers use it.
-    SOURCE.store(SOURCE_INVARIANT_TSC, Ordering::Release);
+    let hz = clock_protocol::promote_hpet_to_tsc(
+        &SOURCE,
+        &TSC_HZ,
+        &TSC_BASE,
+        worst_warp_nanos,
+        monotonic_nanos,
+        read_tsc_ordered,
+    )?;
     Some(ClockSourceInfo {
         name: "invariant-tsc",
         frequency_hz: hz,
@@ -532,30 +450,14 @@ impl SpinDeadline {
     }
 }
 
-fn ticks_from_nanos(nanos: u64, hz: u64) -> u64 {
-    u64::try_from(
-        u128::from(nanos)
-            .saturating_mul(u128::from(hz))
-            .checked_div(1_000_000_000)
-            .unwrap_or(u128::MAX),
-    )
-    .unwrap_or(u64::MAX)
-}
-
 /// [`monotonic_nanos`] for tick-resolution consumers: identical source,
 /// base and scaling, with an unordered TSC read on the invariant-TSC source.
 pub fn monotonic_nanos_coarse() -> u64 {
-    // ORDERING: Acquire pairs with the clocksource promotion exactly as in
-    // `monotonic_nanos`; the rate and base below were stored before it.
-    if SOURCE.load(Ordering::Acquire) == SOURCE_INVARIANT_TSC {
-        // ORDERING: Relaxed; published before the source (see above).
-        let hz = TSC_HZ.load(Ordering::Relaxed);
-        if hz == 0 {
-            return 0;
-        }
-        // ORDERING: Relaxed; published before the source (see above).
-        let delta = read_tsc_unordered().saturating_sub(TSC_BASE.load(Ordering::Relaxed));
-        return nanos_from_tsc_delta(delta, hz);
+    if let Some(snap) =
+        clock_protocol::read_tsc_snapshot(&SOURCE, &TSC_HZ, &TSC_NANOS_MULT, &TSC_BASE)
+    {
+        let delta = read_tsc_unordered().saturating_sub(snap.base);
+        return scale_by_nanos_mult(delta, snap.mult);
     }
     monotonic_nanos()
 }
@@ -572,30 +474,10 @@ pub struct QpcParams {
     pub mult: u64,
 }
 
-/// QPC frequency every Windows process observes.
-pub const QPC_FREQUENCY_HZ: u64 = 10_000_000;
-
-/// Fixed-point multiplier turning TSC ticks into 10 MHz ticks (`>> 64`).
-pub const fn qpc_mult_from_hz(tsc_hz: u64) -> u64 {
-    (((QPC_FREQUENCY_HZ as u128) << 64) / tsc_hz as u128) as u64
-}
-
-/// QPC ticks for a TSC delta under `mult`.
-pub const fn qpc_ticks_from_delta(delta: u64, mult: u64) -> u64 {
-    ((delta as u128 * mult as u128) >> 64) as u64
-}
-
 pub fn qpc_params() -> Option<QpcParams> {
-    // ORDERING: Acquire pairs with the clocksource promotion; the base and rate
-    // were stored before the source was published.
-    if SOURCE.load(Ordering::Acquire) != SOURCE_INVARIANT_TSC {
-        return None;
-    }
-    let hz = TSC_HZ.load(Ordering::Relaxed);
-    if hz == 0 {
-        return None;
-    }
-    Some(QpcParams { tsc_base: TSC_BASE.load(Ordering::Relaxed), mult: qpc_mult_from_hz(hz) })
+    let snap = clock_protocol::read_tsc_snapshot(&SOURCE, &TSC_HZ, &TSC_NANOS_MULT, &TSC_BASE)?;
+    let mult = try_qpc_mult_from_hz(snap.hz)?;
+    Some(QpcParams { tsc_base: snap.base, mult })
 }
 
 /// The QPC counter as the shared-data fast path computes it, so the system
@@ -643,7 +525,7 @@ fn init_hpet() -> Option<(u64, u64, u64)> {
     // The HPET specification requires a period no greater than 100 ns. A
     // zero/oversized value or a 32-bit-only counter cannot provide our
     // long-lived monotonic contract without an additional wrap interrupt.
-    if capabilities & HPET_COUNTER_64_BIT_CAPABLE == 0 || period_fs == 0 || period_fs > 100_000_000
+    if capabilities & HPET_COUNTER_64_BIT_CAPABLE == 0 || period_fs == 0 || period_fs > clock_protocol::HPET_MAX_PERIOD_FS
     {
         return None;
     }
@@ -762,75 +644,33 @@ fn kvm_pvclock_supported_from_cpuid(cpuid: impl Fn(u32) -> CpuidResult) -> bool 
     (cpuid(KVM_FEATURES_LEAF).eax & required) == required
 }
 
-fn pvclock_nanos_from_raw(
-    system_time: u64,
-    tsc_timestamp: u64,
-    tsc_to_system_mul: u32,
-    tsc_shift: i8,
-    tsc: u64,
-) -> u64 {
-    let delta = u128::from(tsc.saturating_sub(tsc_timestamp));
-    let shift_mag = u32::from(tsc_shift.unsigned_abs()).min(31);
-    let shifted = if tsc_shift >= 0 {
-        delta << shift_mag
-    } else {
-        delta >> shift_mag
-    };
-    let offset = u64::try_from((shifted.saturating_mul(u128::from(tsc_to_system_mul))) >> 32)
-        .unwrap_or(u64::MAX);
-    system_time.saturating_add(offset)
-}
-
-fn pvclock_freq_from_raw(tsc_to_system_mul: u32, tsc_shift: i8) -> Option<u64> {
-    if tsc_to_system_mul == 0 {
-        return None;
-    }
-    // ns_per_tick = mul * 2^(tsc_shift - 32), so hz = 1e9 * 2^(32 - tsc_shift) / mul
-    let shift = 32_i32 - i32::from(tsc_shift);
-    let numerator = if shift >= 0 {
-        1_000_000_000_u128.checked_shl(shift as u32)?
-    } else {
-        1_000_000_000_u128 >> ((-shift) as u32)
-    };
-    let hz = u64::try_from(numerator / u128::from(tsc_to_system_mul)).ok()?;
-    (MIN_TSC_HZ..=MAX_TSC_HZ).contains(&hz).then_some(hz)
-}
-
 fn pvclock_sample_slot(slot: &PvClockSlot) -> Option<(u64, u8, u32, i8)> {
     for _ in 0..PVCLOCK_INIT_POLL_LIMIT {
         let info_ptr = slot.0.get();
         // SAFETY: `info_ptr` points to a 64-byte-aligned static `PvClockVcpuTimeInfo` page;
-        // `version` uses atomic Acquire loads and payload fields use volatile reads while
-        // `version` is even and verified unchanged after reading the TSC.
-        unsafe {
-            // ORDERING: Acquire reads the even seqlock version before loading pvclock fields.
-            let v1 = (*info_ptr).version.load(Ordering::Acquire);
-            if v1 == 0 || (v1 & 1) != 0 {
-                spin_loop();
-                continue;
-            }
+        // `version` is an atomic and the payload fields are read volatile only between the
+        // seqlock's even-version check and its unchanged-version re-check.
+        let sample = pvclock_seqlock::read_validated(unsafe { &(*info_ptr).version }, || unsafe {
             let tsc_timestamp = read_volatile(&(*info_ptr).tsc_timestamp);
             let system_time = read_volatile(&(*info_ptr).system_time);
             let tsc_to_system_mul = read_volatile(&(*info_ptr).tsc_to_system_mul);
             let tsc_shift = read_volatile(&(*info_ptr).tsc_shift);
             let flags = read_volatile(&(*info_ptr).flags);
             let tsc = read_tsc_ordered();
-            // ORDERING: Acquire orders all payload volatile reads + rdtsc before the re-read of `version`.
-            fence(Ordering::Acquire);
-            let v2 = (*info_ptr).version.load(Ordering::Acquire);
-            if v1 != v2 || tsc_to_system_mul == 0 {
-                spin_loop();
-                continue;
-            }
-            let nanos = pvclock_nanos_from_raw(
-                system_time,
-                tsc_timestamp,
-                tsc_to_system_mul,
-                tsc_shift,
-                tsc,
-            );
-            return Some((nanos, flags, tsc_to_system_mul, tsc_shift));
+            (tsc_timestamp, system_time, tsc_to_system_mul, tsc_shift, flags, tsc)
+        });
+        let Some((tsc_timestamp, system_time, tsc_to_system_mul, tsc_shift, flags, tsc)) = sample
+        else {
+            spin_loop();
+            continue;
+        };
+        if tsc_to_system_mul == 0 {
+            spin_loop();
+            continue;
         }
+        let nanos =
+            pvclock_nanos_from_raw(system_time, tsc_timestamp, tsc_to_system_mul, tsc_shift, tsc);
+        return Some((nanos, flags, tsc_to_system_mul, tsc_shift));
     }
     None
 }
@@ -961,32 +801,6 @@ fn read_tsc_ordered() -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
-/// `1e9 / hz` in `NANOS_SHIFT` fixed point, rounded up.
-///
-/// Rounding up is the whole reason the conversions still round-trip. The
-/// product is truncated by the shift, so a multiplier rounded *down* truncates
-/// twice: at 2.5 GHz, one millisecond of counter came back as 999,999 ns and
-/// the promotion-continuity witness caught it. A multiplier at or above the
-/// true ratio makes the result at or above the division's, and the shift can
-/// then only bring it back down to it.
-fn nanos_mult_from_hz(hz: u64) -> u64 {
-    let hz = u128::from(hz.max(1));
-    u64::try_from((1_000_000_000_u128 << NANOS_SHIFT).div_ceil(hz)).unwrap_or(u64::MAX)
-}
-
-/// `period_fs / 1e6` in `NANOS_SHIFT` fixed point, rounded up for the same
-/// reason as [`nanos_mult_from_hz`].
-fn nanos_mult_from_period_fs(period_fs: u64) -> u64 {
-    u64::try_from((u128::from(period_fs) << NANOS_SHIFT).div_ceil(FEMTOSECONDS_PER_NANOSECOND))
-        .unwrap_or(u64::MAX)
-}
-
-/// One `mul` and one shift, where a division used to be a libcall.
-#[inline]
-pub(crate) fn scale_by_nanos_mult(delta: u64, mult: u64) -> u64 {
-    u64::try_from((u128::from(delta) * u128::from(mult)) >> NANOS_SHIFT).unwrap_or(u64::MAX)
-}
-
 fn nanos_from_tsc_delta(delta: u64, hz: u64) -> u64 {
     // The multiplier is published with the rate, so a zero here means a caller
     // reached this before admission. Deriving it now keeps the answer exact
@@ -1017,14 +831,6 @@ fn nanos_from_hpet_delta_by_division(delta: u64, period_fs: u64) -> u64 {
             .unwrap_or(u128::MAX),
     )
     .unwrap_or(u64::MAX)
-}
-
-fn hpet_frequency_hz(period_fs: u64) -> u64 {
-    if period_fs == 0 {
-        0
-    } else {
-        u64::try_from(FEMTOSECONDS_PER_SECOND / u128::from(period_fs)).unwrap_or(u64::MAX)
-    }
 }
 
 #[cfg(test)]
@@ -1240,5 +1046,19 @@ mod tests {
                 assert!(fast <= exact && exact - fast <= 1, "hz={hz} delta={delta}");
             }
         }
+    }
+
+    #[test]
+    fn qpc_multiplier_rejects_unrepresentable_low_tsc_rates() {
+        assert_eq!(try_qpc_mult_from_hz(0), None);
+        assert_eq!(try_qpc_mult_from_hz(MIN_TSC_HZ), None);
+        assert_eq!(try_qpc_mult_from_hz(QPC_FREQUENCY_HZ), None);
+        assert!(try_qpc_mult_from_hz(QPC_FREQUENCY_HZ + 1).is_some());
+    }
+
+    #[test]
+    fn pvclock_freq_rejects_overflowing_left_shift() {
+        assert_eq!(pvclock_freq_from_raw(1, -67), None);
+        assert_eq!(pvclock_freq_from_raw(1, i8::MIN), None);
     }
 }

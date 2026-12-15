@@ -1,0 +1,5 @@
+# Deferred target-reschedule IPI mask (irq/deferred_ipi.rs): publisher Release defer vs flusher AcqRel claim.
+source	ps_irq_deferred_ipi	root	0	loom,shuttle	kernel/ps/src/multitask/irq/deferred_ipi.rs	deferred target-reschedule bit: Release defer, Acquire probe, AcqRel claim, exact-target IPI decision
+rule	ps_irq_deferred_ipi	pub(super)	pub
+proof	ps-irq-deferred-ipi-no-lost-notification	loom+shuttle	ps_irq_deferred_ipi	deferred_target_ipi_never_loses_a_pending_request	a request published before defer is, after both flushes, either consumed by its CPU or notified by the flush that claimed its bit, even when another CPU claims the bit first
+proof	ps-irq-deferred-ipi-local-target	loom+shuttle	ps_irq_deferred_ipi	deferred_target_ipi_never_notifies_the_flushing_cpu	a flush on the target CPU claims the bit without sending a self-IPI and leaves the mask clear

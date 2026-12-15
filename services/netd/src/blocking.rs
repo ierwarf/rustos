@@ -117,6 +117,20 @@ pub(super) fn is_blocking_request(request: &NetdIpcRequest) -> bool {
     }
 }
 
+/// Blocking data-path operations whose first attempt is safe to make on the
+/// receiving thread: one attempt is exactly the nonblocking operation, and a
+/// worker's first attempt after `EAGAIN` repeats it with no side effect lost.
+/// CONNECT is not: a second `connect` reports `EALREADY` instead of waiting.
+pub(super) fn blocking_request_tries_inline(request: &NetdIpcRequest) -> bool {
+    matches!(
+        request.op,
+        SYSCALL_OFFLOAD_OP_LINUX_SENDTO
+            | SYSCALL_OFFLOAD_OP_LINUX_SENDMSG
+            | SYSCALL_OFFLOAD_OP_LINUX_RECVFROM
+            | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG
+    )
+}
+
 pub(super) fn blocking_request_queue() -> &'static BlockingRequestQueue {
     static QUEUE: OnceLock<BlockingRequestQueue> = OnceLock::new();
     QUEUE.get_or_init(BlockingRequestQueue::new)

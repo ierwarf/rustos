@@ -114,3 +114,49 @@ DVM의 raw 링을 앱에 노출하자는 뜻은 아니다.
   집행한다. 새 경로가 실제 왕복과 복사를 줄였는지는 호출·바이트·CPU로 검증한다.
 - 호출당 32 KiB 확대, 요청 worker 증설, 전역 즉시 ACK, GRO/TSO나 링 확대부터
   하지 않는다. 각각이 해당 구간을 줄인다는 용량/드롭/CPU 증거가 먼저다.
+
+## 5. 2026-12-14 로컬(127.0.0.1) 경로 측정과 수정
+
+`--net-bench`(`docs/ai/commands.md`)로 TCP/UDP 로컬 경로를 잰다. 결과와 미검증 범위는
+[세션 기록](../session-handoff.md#tcpudp-local-path-lost-loopback-wake-and-udp-round-trips-2026-12-14)에 있다.
+
+- TCP: 스택 패스 **뒤의** 송신(스트림 TX 배출, 창이 다시 열린 뒤의 갱신)이 루프백 큐에
+  남긴 세그먼트를 소유자가 "남은 일"로 보지 않아 100 ms 유휴 백스톱까지 잤다. 루프백
+  큐가 비지 않았으면 곧바로 다음 턴을 소유한다. 1 vCPU 16 MiB 스트림 42 → 약 400 MiB/s.
+- UDP: blocking 요청을 수신 스레드에서 한 번 먼저 시도하고, `EAGAIN`일 때만 worker로
+  넘긴다(worker는 epoch를 먼저 읽고 다시 시도한 뒤 기다린다). UDP/ICMP 조회·수신은 패킷을
+  만들지 않으므로 소유자 턴을 요구하지 않는다.
+- 남은 병목: netd 호출 하나가 20–40 µs이고 poll 기반 UDP 왕복에 약 10번이 든다. 일반
+  `IPC_REPLY` + bounded 수신이라 resident IPC lane을 타지 않는다. 다음 후보는 TCP 스트림
+  링과 같은 UDP 데이터그램 링, 또는 lane이 받는 bounded netd 수신이다(새 ABI 결정 필요).
+
+## 6. 네이티브 비교 후속: 단계별 완료 조건
+
+- **1 — TCP 로컬 융합.** 바이트 패턴을 검사하는 16 MiB `poll`/blocking 경로와 FIN 이후
+  EOF를 모두 통과해야 한다. 이번 수정은 `SHUT_WR`의 RX 보존, 마지막 데이터 ACK 이후
+  FIN, attach와 IPC 수신 사이의 byte-free handoff, 융합 복사 완료 시점의 wake 판정을
+  포함한다. 반쪽 종료 정확성과 처리량/지연은 별도로 판정한다.
+- **2 — UDP 데이터그램 수신 링.** bound UDP 소켓에만 고정 크기 레코드 링을 붙인다.
+  0바이트 데이터그램, 주소를 포함한 `recvmsg`, `MSG_PEEK`/`MSG_TRUNC`, 배치 수신은
+  같은 소비 커서를 쓴다. 오류 큐가 활성화됐을 때는 netd가 그 커서를 잠시 가져와
+  ICMP 오류 우선순위를 유지하고, 재연결 시 이미 큐에 든 레코드도 새 피어로 필터링한다.
+  `sendto`/`sendmsg`의 동기 라우팅·오류는 netd에 남는다. 빈 수신과 읽기 poll의 IPC
+  제거와 전체 UDP 왕복 개선은 별도로 판정한다.
+- **3 — DVM 대형 세그먼트.** 현 BAR 슬롯은 2048 B, 프레임은 1514 B 고정이며 DVM relay는
+  AF_PACKET으로 일반 프레임을 냈다 받는다. 단순히 MTU나 슬롯을 늘려서는 TSO가 되지 않는다.
+  `--dvm-net-bench`는 호스트 루프백 피어와 DVM을 경유하는 8 MiB 양방향 TCP 기준선을
+  분리한다. 이 기준선에 프레임 수와 CPU 측정을 붙인 뒤, 협상된 세션 기능으로만 GSO
+  descriptor를 허용한다. Linux DVM 6.12의 AF_PACKET은 `PACKET_VNET_HDR` 송신을
+  지원하지만, 현재 relay는 이를 켜지 않는다. 첫 후보는 협상된 TX 전용 묶음 레코드와
+  순차 TCP 세그먼트 병합이다. 레코드 전체의 크기·세그먼트 수·체크섬 오프셋을 검증하고
+  수락/회수도 전체 단위로 한다. 미지원 피어와 RX는 기존 프레임 경로를 유지한다.
+- **4 — netd bounded IPC.** 현재 direct resident register rail은 16 B이고 netd 요청
+  헤더만 136 B다. syscall 번호만 허용 목록에 더하면 RPC가 resident rail을 타는 것이 아니다.
+  메모리형 continuation을 별도 설계하거나, 고정 슬롯 ID를 쓰는 별도 소형 제어 메시지를
+  설계한다. 양쪽 모두 요청/응답 custody와 DVM/stream/deadline 동시 wake를 보존해야 한다.
+  작은 readiness RPC의 p50/p99와 lane admission 원인을 전후 비교한다.
+- **5 — 멀티코어 스택.** 현재 stack owner와 `NetState` 락을 공유하는 worker 증설은
+  스택 분할이 아니다. 여러 동시 flow로 단일 소유자가 병목인지 먼저 확인한다. 첫 분할은
+  ingress 분배와 연결별 고정 소유권을 분리하고, listen/accept·ephemeral 포트·ARP/ND·ICMP와
+  DVM lease 교체는 단일 명시적 소유권을 유지한다. 1/다수 vCPU에서 동일 flow workload의
+  합산 처리량과 flow별 p99, 공정성, 종료/재연결 정확성까지 비교한다.

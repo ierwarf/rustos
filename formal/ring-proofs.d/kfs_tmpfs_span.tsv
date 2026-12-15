@@ -1,0 +1,8 @@
+# vfsd tmpfs data-path arithmetic (services/vfsd/src/tmpfs_span.rs): page walk, read window,
+# shared-frame short-write quota plan, fallocate page span. Core-only, used verbatim by tmpfs.rs.
+source	kfs_tmpfs_span	root	3	kani	services/vfsd/src/tmpfs_span.rs	vfsd tmpfs page walk, read window and shared-frame write quota plan
+proof	kfs-tmpfs-page-step	kani	kfs_tmpfs_span	tmpfs_page_step_is_in_page_covers_progress_and_reconstructs_pos	one page step is non-empty, stays inside one page and the remaining bytes, rebuilds pos exactly without overflow, and ends page-aligned unless the walk is done
+proof	kfs-tmpfs-read-window	kani	kfs_tmpfs_span	tmpfs_read_count_stays_inside_eof_and_buffer	read_count is 0 at/after EOF, never exceeds the buffer or the bytes left before EOF, and is maximal otherwise
+proof	kfs-tmpfs-shared-write-plan	kani	kfs_tmpfs_span	tmpfs_shared_write_plan_never_exceeds_quota_or_request	a shared-frame write is cut to the page quota: count in 1..=data_len, no overflow, new_len covers the write, charged pages fit the spare quota, and a cut write ends exactly on the quota page boundary
+proof	kfs-tmpfs-short-write	kani	kfs_tmpfs_span	tmpfs_short_write_landed_shrinks_only_between_old_and_planned_len	a short frame write shrinks back to a length in old_len..new_len holding every landed byte, and only when the planned extension did not fully land
+proof	kfs-tmpfs-fallocate-span	kani	kfs_tmpfs_span	tmpfs_fallocate_pages_cover_exactly_the_range	fallocate's first/last page cover exactly [offset, end) for any non-empty in-range request

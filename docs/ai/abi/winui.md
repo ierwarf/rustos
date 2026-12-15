@@ -105,6 +105,8 @@ Shipped default: Korean (LCID `0412`, ACP/OEMCP 949), KST, 200% display.
   - *Z order:* an owned window is painted right above its owner; raising or focusing either raises the whole owner
     chain (`WindowStack::visit_draw_order`, owner groups).
   - *Minimize:* it is hidden while an owner is minimized (`owner_minimized`, applied in the window snapshot).
+    Copy the dialog snapshot and release its surface mutex **before** scanning the owner chain. Focusing the
+    owner can place the dialog earlier in the scan and a second lock of the dialog would stall input.
   - *Taskbar:* it has no taskbar button (`WaylandWindowSnapshot::has_taskbar_slot`).
   - *Destruction:* owned windows are destroyed with their owner by win32u itself.
   A parent cycle is `xdg_toplevel.invalid_parent`. A surface that takes a new toplevel role starts unmapped, so stale

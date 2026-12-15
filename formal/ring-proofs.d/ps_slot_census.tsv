@@ -1,0 +1,7 @@
+# Task-table fresh-slot reservation and live-slot census (task_table/slot_census.rs).
+source	ps_slot_census	root	0	loom,shuttle	kernel/ps/src/multitask/task_table/slot_census.rs	task-table fresh-slot CAS reservation and signed live-slot census
+rule	ps_slot_census	pub(super)	pub
+proof	ps-slot-census-no-wrap	loom+shuttle	ps_slot_census	ps_slot_census_never_wraps_when_a_clear_overtakes_its_set	a clear that overtakes its set never makes the census exceed the slot population (old unsigned counter wrapped to usize::MAX); final count equals mask popcount
+proof	ps-slot-census-one-transition	loom+shuttle	ps_slot_census	ps_slot_census_counts_one_transition_per_bit	two CPUs setting one active bit adjust the census once
+proof	ps-fresh-slot-unique	loom+shuttle	ps_slot_census	ps_fresh_slot_reservation_is_unique_bounded_and_built	three claimants for two fresh slots: distinct, in range, built before returned, no burned index
+proof	ps-fresh-slot-failed-build	loom+shuttle	ps_slot_census	ps_fresh_slot_failed_build_burns_no_index	a failing materializer never consumes a fresh index

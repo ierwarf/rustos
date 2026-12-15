@@ -270,7 +270,7 @@ enum OS2_FSSELECTION
     OS2_FSSELECTION_OBLIQUE          = 1 << 9
 };
 
-static BOOL opentype_get_table_ptr( const void *data, size_t size, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
+static BOOL opentype_get_table_ptr( const struct opentype_source *src, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
                                     UINT32 table_tag, const void **table_ptr, UINT32 *table_size )
 {
     const struct tt_tablerecord *table_record;
@@ -286,10 +286,15 @@ static BOOL opentype_get_table_ptr( const void *data, size_t size, const struct 
         if (table_record->tag != table_tag) continue;
         offset = GET_BE_DWORD( table_record->offset );
         length = GET_BE_DWORD( table_record->length );
-        if (size < offset + length) return FALSE;
+        if (offset > src->file_size || length > src->file_size - offset) return FALSE;
         if (table_size && length < *table_size) return FALSE;
 
-        if (table_ptr) *table_ptr = (const char *)data + offset;
+        if (table_ptr)
+        {
+            if (src->read_table) *table_ptr = src->read_table( src, offset, length );
+            else *table_ptr = (const char *)src->directory + offset;
+            if (!*table_ptr) return FALSE;
+        }
         if (table_size) *table_size = length;
         return TRUE;
     }
@@ -297,18 +302,18 @@ static BOOL opentype_get_table_ptr( const void *data, size_t size, const struct 
     return FALSE;
 }
 
-static BOOL opentype_get_tt_os2_v1( const void *data, size_t size, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
+static BOOL opentype_get_tt_os2_v1( const struct opentype_source *src, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
                                     const struct tt_os2_v1 **tt_os2_v1 )
 {
     UINT32 table_size = sizeof(**tt_os2_v1);
-    return opentype_get_table_ptr( data, size, ttc_sfnt_v1, MS_OS_2_TAG, (const void **)tt_os2_v1, &table_size );
+    return opentype_get_table_ptr( src, ttc_sfnt_v1, MS_OS_2_TAG, (const void **)tt_os2_v1, &table_size );
 }
 
-static BOOL opentype_get_tt_head( const void *data, size_t size, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
+static BOOL opentype_get_tt_head( const struct opentype_source *src, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
                                   const struct tt_head **tt_head )
 {
     UINT32 table_size = sizeof(**tt_head);
-    return opentype_get_table_ptr( data, size, ttc_sfnt_v1, MS_HEAD_TAG, (const void **)tt_head, &table_size );
+    return opentype_get_table_ptr( src, ttc_sfnt_v1, MS_HEAD_TAG, (const void **)tt_head, &table_size );
 }
 
 static UINT get_name_record_codepage( enum OPENTYPE_PLATFORM_ID platform, USHORT encoding )
@@ -612,8 +617,10 @@ static BOOL opentype_enum_font_names( const struct tt_name_v0 *header, enum OPEN
     return ret;
 }
 
-BOOL opentype_get_ttc_sfnt_v1( const void *data, size_t size, DWORD index, DWORD *count, const struct ttc_sfnt_v1 **ttc_sfnt_v1 )
+BOOL opentype_get_ttc_sfnt_v1( const struct opentype_source *src, DWORD index, DWORD *count, const struct ttc_sfnt_v1 **ttc_sfnt_v1 )
 {
+    const void *data = src->directory;
+    size_t size = src->directory_size;
     const struct ttc_header_v1 *ttc_header_v1 = data;
     const struct tt_os2_v1 *tt_os2_v1;
     UINT32 offset, fourcc;
@@ -630,8 +637,10 @@ BOOL opentype_get_ttc_sfnt_v1( const void *data, size_t size, DWORD index, DWORD
         WARN( "unsupported font format %x\n", fourcc );
         return FALSE;
     case MS_TTCF_TAG:
-        if (size < sizeof(ttc_header_v1)) return FALSE;
-        if (index >= (*count = GET_BE_DWORD( ttc_header_v1->numFonts ))) return FALSE;
+        if (size < sizeof(*ttc_header_v1)) return FALSE;
+        *count = GET_BE_DWORD( ttc_header_v1->numFonts );
+        if (*count > (size - offsetof(struct ttc_header_v1, OffsetTable)) / sizeof(DWORD) || index >= *count)
+            return FALSE;
         offset = GET_BE_DWORD( ttc_header_v1->OffsetTable[index] );
         break;
     case 0x00000100:
@@ -640,22 +649,24 @@ BOOL opentype_get_ttc_sfnt_v1( const void *data, size_t size, DWORD index, DWORD
         break;
     }
 
-    if (size < offset + sizeof(**ttc_sfnt_v1)) return FALSE;
+    if (offset > size || size - offset < sizeof(**ttc_sfnt_v1)) return FALSE;
     *ttc_sfnt_v1 = (const struct ttc_sfnt_v1 *)((const char *)data + offset);
+    if (GET_BE_WORD( (*ttc_sfnt_v1)->numTables ) >
+        (size - offset - sizeof(**ttc_sfnt_v1)) / sizeof(struct tt_tablerecord)) return FALSE;
 
-    if (!opentype_get_table_ptr( data, size, *ttc_sfnt_v1, MS_HEAD_TAG, NULL, NULL ))
+    if (!opentype_get_table_ptr( src, *ttc_sfnt_v1, MS_HEAD_TAG, NULL, NULL ))
     {
         WARN( "unsupported sfnt font: missing head table.\n" );
         return FALSE;
     }
 
-    if (!opentype_get_table_ptr( data, size, *ttc_sfnt_v1, MS_HHEA_TAG, NULL, NULL ))
+    if (!opentype_get_table_ptr( src, *ttc_sfnt_v1, MS_HHEA_TAG, NULL, NULL ))
     {
         WARN( "unsupported sfnt font: missing hhea table.\n" );
         return FALSE;
     }
 
-    if (!opentype_get_tt_os2_v1( data, size, *ttc_sfnt_v1, &tt_os2_v1 ))
+    if (!opentype_get_tt_os2_v1( src, *ttc_sfnt_v1, &tt_os2_v1 ))
     {
         WARN( "unsupported sfnt font: missing OS/2 table.\n" );
         return FALSE;
@@ -664,14 +675,14 @@ BOOL opentype_get_ttc_sfnt_v1( const void *data, size_t size, DWORD index, DWORD
     /* Wine uses ttfs as an intermediate step in building its bitmap fonts;
        we don't want to load these. */
     if (!memcmp( tt_os2_v1->achVendID, "Wine", sizeof(tt_os2_v1->achVendID) ) &&
-        opentype_get_table_ptr( data, size, *ttc_sfnt_v1, MS_EBSC_TAG, NULL, NULL ))
+        opentype_get_table_ptr( src, *ttc_sfnt_v1, MS_EBSC_TAG, NULL, NULL ))
     {
         TRACE( "ignoring wine bitmap-only sfnt font.\n" );
         return FALSE;
     }
 
-    if (opentype_get_table_ptr( data, size, *ttc_sfnt_v1, MS_EBDT_TAG, NULL, NULL ) ||
-        opentype_get_table_ptr( data, size, *ttc_sfnt_v1, MS_CBDT_TAG, NULL, NULL ))
+    if (opentype_get_table_ptr( src, *ttc_sfnt_v1, MS_EBDT_TAG, NULL, NULL ) ||
+        opentype_get_table_ptr( src, *ttc_sfnt_v1, MS_CBDT_TAG, NULL, NULL ))
     {
         WARN( "unsupported sfnt font: embedded bitmap data.\n" );
         return FALSE;
@@ -680,11 +691,24 @@ BOOL opentype_get_ttc_sfnt_v1( const void *data, size_t size, DWORD index, DWORD
     return TRUE;
 }
 
-BOOL opentype_get_tt_name_v0( const void *data, size_t size, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
+BOOL opentype_get_tt_name_v0( const struct opentype_source *src, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
                               const struct tt_name_v0 **tt_name_v0 )
 {
-    UINT32 table_size = sizeof(**tt_name_v0);
-    return opentype_get_table_ptr( data, size, ttc_sfnt_v1, MS_NAME_TAG, (const void **)tt_name_v0, &table_size );
+    UINT32 table_size = sizeof(**tt_name_v0), count, strings, i;
+    const struct tt_name_v0 *names;
+    if (!opentype_get_table_ptr( src, ttc_sfnt_v1, MS_NAME_TAG, (const void **)&names, &table_size ))
+        return FALSE;
+    count = GET_BE_WORD( names->count );
+    strings = GET_BE_WORD( names->stringOffset );
+    if (count > (table_size - offsetof(struct tt_name_v0, nameRecord)) / sizeof(struct tt_namerecord) ||
+        strings > table_size) return FALSE;
+    for (i = 0; i < count; ++i)
+    {
+        const struct tt_namerecord *rec = &names->nameRecord[i];
+        if (GET_BE_WORD( rec->offset ) + GET_BE_WORD( rec->length ) > table_size - strings) return FALSE;
+    }
+    *tt_name_v0 = names;
+    return TRUE;
 }
 
 BOOL opentype_enum_family_names( const struct tt_name_v0 *header, opentype_enum_names_cb callback, void *user )
@@ -720,18 +744,16 @@ BOOL opentype_enum_full_names( const struct tt_name_v0 *header, opentype_enum_na
     return FALSE;
 }
 
-BOOL opentype_get_properties( const void *data, size_t size, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
+BOOL opentype_get_properties( const struct opentype_source *src, const struct ttc_sfnt_v1 *ttc_sfnt_v1,
                               DWORD *version, FONTSIGNATURE *fs, DWORD *ntm_flags, UINT *weight )
 {
     const struct tt_os2_v1 *tt_os2_v1;
     const struct tt_head *tt_head;
-    const void *cff_header;
-    UINT32 table_size = 0;
     USHORT idx, selection;
     DWORD flags = 0;
 
-    if (!opentype_get_tt_head( data, size, ttc_sfnt_v1, &tt_head )) return FALSE;
-    if (!opentype_get_tt_os2_v1( data, size, ttc_sfnt_v1, &tt_os2_v1 )) return FALSE;
+    if (!opentype_get_tt_head( src, ttc_sfnt_v1, &tt_head )) return FALSE;
+    if (!opentype_get_tt_os2_v1( src, ttc_sfnt_v1, &tt_os2_v1 )) return FALSE;
 
     *version = GET_BE_DWORD( tt_head->revision );
 
@@ -761,7 +783,7 @@ BOOL opentype_get_properties( const void *data, size_t size, const struct ttc_sf
     if (flags == 0) flags = NTM_REGULAR;
     *weight = GET_BE_WORD( tt_os2_v1->usWeightClass );
 
-    if (opentype_get_table_ptr( data, size, ttc_sfnt_v1, MS_CFF__TAG, &cff_header, &table_size ))
+    if (opentype_get_table_ptr( src, ttc_sfnt_v1, MS_CFF__TAG, NULL, NULL ))
         flags |= NTM_PS_OPENTYPE;
 
     *ntm_flags = flags;

@@ -1,0 +1,15 @@
+C W3DvmAppBufferBeginEpochOrderMutant
+"Mutant: reading PEER_READY before GPU_CONTEXT_EPOCH (or relaxing orderings) lets admit_begin pair stale readiness with unready epoch 2"
+{ peer_ready=1; gpu_epoch=1; }
+
+P0(atomic_int *peer_ready, atomic_int *gpu_epoch) {
+    atomic_store_explicit(peer_ready, 0, memory_order_release);
+    atomic_store_explicit(gpu_epoch, 2, memory_order_release);
+}
+
+P1(atomic_int *peer_ready, atomic_int *gpu_epoch) {
+    int rdy = atomic_load_explicit(peer_ready, memory_order_acquire);
+    int ep = atomic_load_explicit(gpu_epoch, memory_order_acquire);
+}
+
+exists (1:ep=2 /\ 1:rdy=1)

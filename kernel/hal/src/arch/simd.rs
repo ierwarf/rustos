@@ -1,9 +1,19 @@
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{__cpuid, __cpuid_count};
+
+use super::simd_profile::{
+    ApCpuidPre, ApPreDecision, CPUID_EXT_FEATURE_AVX2, CPUID_FEATURE_XSAVE, CPUID_XGETBV1,
+    CPUID_XSAVEOPT, FXSAVE_STATE_BYTES, RestoreDispatch, SIMD_STATE_BYTES, SaveDispatch,
+    SimdProfileTable, XFEATURE_SSE, XFEATURE_WIDE, XFEATURE_YMM, XsaveProfileConfig, select_xstate_mask,
+};
+#[cfg(test)]
+use super::simd_profile::{
+    CPUID_EXT_FEATURE_AVX512F, CPUID_FEATURE_AVX, XFEATURE_AVX512, XFEATURE_BASE, XFEATURE_OPMASK,
+};
 
 const CR0_MONITOR_COPROCESSOR: u64 = 1 << 1;
 const CR0_EMULATION: u64 = 1 << 2;
@@ -11,30 +21,6 @@ const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
 const CR4_OSXSAVE: u64 = 1 << 18;
 
-const CPUID_FEATURE_XSAVE: u32 = 1 << 26;
-const CPUID_FEATURE_AVX: u32 = 1 << 28;
-const CPUID_EXT_FEATURE_AVX2: u32 = 1 << 5;
-const CPUID_EXT_FEATURE_AVX512F: u32 = 1 << 16;
-const CPUID_XSAVEOPT: u32 = 1 << 0;
-
-const XFEATURE_X87: u64 = 1 << 0;
-const XFEATURE_SSE: u64 = 1 << 1;
-const XFEATURE_YMM: u64 = 1 << 2;
-const XFEATURE_OPMASK: u64 = 1 << 5;
-const XFEATURE_ZMM_HI256: u64 = 1 << 6;
-const XFEATURE_HI16_ZMM: u64 = 1 << 7;
-const XFEATURE_BASE: u64 = XFEATURE_X87 | XFEATURE_SSE;
-const XFEATURE_AVX512: u64 = XFEATURE_OPMASK | XFEATURE_ZMM_HI256 | XFEATURE_HI16_ZMM;
-const XFEATURE_WIDE: u64 = XFEATURE_YMM | XFEATURE_AVX512;
-
-const SIMD_MODE_FXSAVE: u8 = 1;
-const SIMD_MODE_XSAVE: u8 = 2;
-
-const SIMD_PROFILE_UNINITIALIZED: u8 = 0;
-const SIMD_PROFILE_READY: u8 = 2;
-
-const SIMD_STATE_BYTES: usize = 4096;
-const FXSAVE_STATE_BYTES: usize = 512;
 const XMM_COPY_THRESHOLD_BYTES: usize = 256;
 /// A wide copy has to move enough to pay for its own custody.
 ///
@@ -48,17 +34,7 @@ const YMM_COPY_THRESHOLD_BYTES: usize = 4096;
 /// Bytes of `ymm` upper-half state a wide-SIMD section takes custody of.
 const YMM_UPPER_HALF_BYTES: usize = 16 * 16;
 
-static SIMD_MODE: AtomicU8 = AtomicU8::new(SIMD_MODE_FXSAVE);
-static SIMD_PROFILE_STATE: AtomicU8 = AtomicU8::new(SIMD_PROFILE_UNINITIALIZED);
-static XSTATE_MASK: AtomicU64 = AtomicU64::new(XFEATURE_BASE);
-static SIMD_STATE_REQUIRED_BYTES: AtomicUsize = AtomicUsize::new(FXSAVE_STATE_BYTES);
-static XSTATE_LAYOUT_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
-static AVX_ENABLED: AtomicBool = AtomicBool::new(false);
-static AVX2_ENABLED: AtomicBool = AtomicBool::new(false);
-static XSAVEOPT_ENABLED: AtomicBool = AtomicBool::new(false);
-/// `XGETBV` with `ECX = 1` (the XINUSE init-state bitmap) is usable on every CPU.
-static XGETBV1_ENABLED: AtomicBool = AtomicBool::new(false);
-const CPUID_XGETBV1: u32 = 1 << 2;
+static SIMD_PROFILE: SimdProfileTable = SimdProfileTable::new();
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -85,7 +61,9 @@ impl SimdState {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", rustos_boot_image))]
 const DEFAULT_DR6: u64 = 0xffff_0ff0;
+#[cfg(all(target_arch = "x86_64", rustos_boot_image))]
 const DEFAULT_DR7: u64 = 0x0400;
 static LAST_ACTIVE_DR7: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
@@ -138,26 +116,6 @@ impl Default for SimdState {
     }
 }
 
-fn select_xstate_mask(leaf1_ecx: u32, leaf7_ebx: u32, supported: u64) -> Option<u64> {
-    let has_base = supported & XFEATURE_BASE == XFEATURE_BASE;
-    let has_avx = has_base && leaf1_ecx & CPUID_FEATURE_AVX != 0 && supported & XFEATURE_YMM != 0;
-    // CPUID.7 is readable at CPL3. Don't silently publish an AVX2 profile on
-    // a broken CPU model that advertises AVX512F but can't enable its state.
-    let has_avx512 = leaf7_ebx & CPUID_EXT_FEATURE_AVX512F != 0;
-    assert!(
-        !has_avx512 || (has_avx && supported & XFEATURE_AVX512 == XFEATURE_AVX512),
-        "SIMD invariant: CPUID advertises AVX512F without its required XSTATE components"
-    );
-    let mut mask = XFEATURE_BASE;
-    if has_avx {
-        mask |= XFEATURE_YMM;
-    }
-    if has_avx512 {
-        mask |= XFEATURE_AVX512;
-    }
-    has_base.then_some(mask)
-}
-
 #[cfg(target_arch = "x86_64")]
 fn cpuid7_ebx(max_leaf: u32) -> u32 {
     if max_leaf >= 7 {
@@ -176,9 +134,7 @@ pub fn init() {
         // configure exactly that profile or fail closed; changing process-
         // global mode atomics from an AP would let a task be saved with one
         // instruction/layout and restored with another after migration.
-        if nucleus_core::util::lockdep::current_cpu_index() != 0
-            || SIMD_PROFILE_STATE.load(Ordering::Acquire) == SIMD_PROFILE_READY
-        {
+        if nucleus_core::util::lockdep::current_cpu_index() != 0 || SIMD_PROFILE.is_ready() {
             configure_published_profile();
             return;
         }
@@ -217,121 +173,70 @@ pub fn init() {
         let xgetbv1_enabled = (xsave_leaf1.eax & CPUID_XGETBV1) != 0;
         let layout_fingerprint = xstate_layout_fingerprint(requested_mask);
 
-        XSTATE_MASK.store(requested_mask, Ordering::Relaxed);
-        SIMD_STATE_REQUIRED_BYTES.store(required_bytes, Ordering::Relaxed);
-        XSTATE_LAYOUT_FINGERPRINT.store(layout_fingerprint, Ordering::Relaxed);
-        AVX_ENABLED.store(avx_enabled, Ordering::Relaxed);
-        AVX2_ENABLED.store(avx2_enabled, Ordering::Relaxed);
-        XSAVEOPT_ENABLED.store(xsaveopt_enabled, Ordering::Relaxed);
-        XGETBV1_ENABLED.store(xgetbv1_enabled, Ordering::Relaxed);
-        SIMD_MODE.store(SIMD_MODE_XSAVE, Ordering::Relaxed);
-        // ORDERING: release publishes the complete immutable SIMD migration
-        // contract before any AP may enable scheduling.
-        SIMD_PROFILE_STATE.store(SIMD_PROFILE_READY, Ordering::Release);
+        if let Err(err) = SIMD_PROFILE.try_publish_xsave(XsaveProfileConfig {
+            xstate_mask: requested_mask,
+            required_bytes,
+            layout_fingerprint,
+            avx_enabled,
+            avx2_enabled,
+            xsaveopt_enabled,
+            xgetbv1_enabled,
+        }) {
+            panic!("{}", err.message());
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn publish_fxsave_profile() {
-    XSTATE_MASK.store(XFEATURE_BASE, Ordering::Relaxed);
-    SIMD_STATE_REQUIRED_BYTES.store(FXSAVE_STATE_BYTES, Ordering::Relaxed);
-    XSTATE_LAYOUT_FINGERPRINT.store(0, Ordering::Relaxed);
-    AVX_ENABLED.store(false, Ordering::Relaxed);
-    AVX2_ENABLED.store(false, Ordering::Relaxed);
-    XSAVEOPT_ENABLED.store(false, Ordering::Relaxed);
-    XGETBV1_ENABLED.store(false, Ordering::Relaxed);
-    SIMD_MODE.store(SIMD_MODE_FXSAVE, Ordering::Relaxed);
-    SIMD_PROFILE_STATE.store(SIMD_PROFILE_READY, Ordering::Release);
+    if let Err(err) = SIMD_PROFILE.try_publish_fxsave() {
+        panic!("{}", err.message());
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn configure_published_profile() {
-    assert_eq!(
-        SIMD_PROFILE_STATE.load(Ordering::Acquire),
-        SIMD_PROFILE_READY,
-        "SIMD invariant: AP initialized before BSP profile publication"
-    );
     let max_leaf = __cpuid(0).eax;
-    let leaf7_ebx = cpuid7_ebx(max_leaf);
-    let required_mask = XSTATE_MASK.load(Ordering::Acquire);
-    // Reject a CPU that would change the userspace-visible AVX512F contract
-    // in either direction, even when the BSP chose FXSAVE or AVX2.
-    assert_eq!(
-        leaf7_ebx & CPUID_EXT_FEATURE_AVX512F != 0,
-        required_mask & XFEATURE_AVX512 == XFEATURE_AVX512,
-        "SIMD invariant: CPU AVX512F advertisement differs from BSP"
-    );
-    let mode = SIMD_MODE.load(Ordering::Acquire);
-    if mode == SIMD_MODE_FXSAVE {
-        assert_eq!(
-            SIMD_STATE_REQUIRED_BYTES.load(Ordering::Acquire),
-            FXSAVE_STATE_BYTES,
-            "SIMD invariant: malformed FXSAVE profile"
-        );
-        return;
-    }
-    assert_eq!(
-        mode, SIMD_MODE_XSAVE,
-        "SIMD invariant: unknown published state mode"
-    );
-
     let leaf1 = __cpuid(1);
-    assert!(
-        max_leaf >= 0xD && (leaf1.ecx & CPUID_FEATURE_XSAVE) != 0,
-        "SIMD invariant: CPU lacks BSP-required XSAVE"
-    );
-    let xsave_leaf = __cpuid_count(0xD, 0);
-    let supported_xcr0 = u64::from(xsave_leaf.eax) | (u64::from(xsave_leaf.edx) << 32);
-    assert_eq!(
-        supported_xcr0 & required_mask,
-        required_mask,
-        "SIMD invariant: CPU lacks BSP-required XCR0 components"
-    );
-    assert!(
-        !AVX_ENABLED.load(Ordering::Acquire) || (leaf1.ecx & CPUID_FEATURE_AVX) != 0,
-        "SIMD invariant: CPU lacks BSP-required AVX"
-    );
-    if AVX2_ENABLED.load(Ordering::Acquire) {
-        assert!(
-            leaf7_ebx & CPUID_EXT_FEATURE_AVX2 != 0,
-            "SIMD invariant: CPU lacks BSP-required AVX2"
-        );
-    }
-    if XSAVEOPT_ENABLED.load(Ordering::Acquire) {
-        assert_ne!(
-            __cpuid_count(0xD, 1).eax & CPUID_XSAVEOPT,
-            0,
-            "SIMD invariant: CPU lacks BSP-required XSAVEOPT"
-        );
-    }
-    if XGETBV1_ENABLED.load(Ordering::Acquire) {
-        assert_ne!(
-            __cpuid_count(0xD, 1).eax & CPUID_XGETBV1,
-            0,
-            "SIMD invariant: CPU lacks BSP-required XGETBV1"
-        );
-    }
+    let leaf7_ebx = cpuid7_ebx(max_leaf);
+    let (supported_xcr0, leafd1_eax) = if max_leaf >= 0xD && (leaf1.ecx & CPUID_FEATURE_XSAVE) != 0
+    {
+        let xsave_leaf = __cpuid_count(0xD, 0);
+        let xsave_leaf1 = __cpuid_count(0xD, 1);
+        (
+            u64::from(xsave_leaf.eax) | (u64::from(xsave_leaf.edx) << 32),
+            xsave_leaf1.eax,
+        )
+    } else {
+        (0, 0)
+    };
+    let decision = match SIMD_PROFILE.validate_ap_pre_xsetbv(ApCpuidPre {
+        max_leaf,
+        leaf1_ecx: leaf1.ecx,
+        leaf7_ebx,
+        supported_xcr0,
+        leafd1_eax,
+    }) {
+        Ok(decision) => decision,
+        Err(err) => panic!("{}", err.message()),
+    };
+    let published = match decision {
+        ApPreDecision::Fxsave => return,
+        ApPreDecision::EnableXsave(profile) => profile,
+    };
 
     unsafe {
         write_cr4(read_cr4() | CR4_OSXSAVE);
-        xsetbv0(required_mask);
+        xsetbv0(published.xstate_mask);
     }
     let enabled_leaf = __cpuid_count(0xD, 0);
     let required_bytes = (enabled_leaf.ebx as usize).max(FXSAVE_STATE_BYTES);
-    assert!(
-        required_bytes <= SIMD_STATE_BYTES,
-        "SIMD invariant: CPU XSAVE state exceeds fixed task buffer"
-    );
-    assert_eq!(
-        required_bytes,
-        SIMD_STATE_REQUIRED_BYTES.load(Ordering::Acquire),
-        "SIMD invariant: CPU XSAVE byte layout differs from BSP"
-    );
-    assert_eq!(
-        unsafe { xstate_layout_fingerprint(required_mask) },
-        XSTATE_LAYOUT_FINGERPRINT.load(Ordering::Acquire),
-        "SIMD invariant: CPU XSTATE component layout differs from BSP"
-    );
+    let layout_fingerprint = unsafe { xstate_layout_fingerprint(published.xstate_mask) };
+    if let Err(err) =
+        SimdProfileTable::validate_ap_post_xsetbv(&published, required_bytes, layout_fingerprint)
+    {
+        panic!("{}", err.message());
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -355,13 +260,7 @@ unsafe fn xstate_layout_fingerprint(mask: u64) -> u64 {
 }
 
 pub fn mode_name() -> &'static str {
-    match SIMD_MODE.load(Ordering::Acquire) {
-        SIMD_MODE_XSAVE if avx512_enabled() => "xsave-avx512",
-        SIMD_MODE_XSAVE if avx2_enabled() => "xsave-avx2",
-        SIMD_MODE_XSAVE if avx_enabled() => "xsave-avx",
-        SIMD_MODE_XSAVE => "xsave-sse",
-        _ => "fxsave-sse",
-    }
+    SIMD_PROFILE.mode_name()
 }
 
 /// Enabled AVX, AVX2, XSAVEOPT and AVX-512 (bits 0..=3), and the raw
@@ -369,7 +268,7 @@ pub fn mode_name() -> &'static str {
 pub fn feature_summary() -> (u64, u64) {
     let bits = u64::from(avx_enabled())
         | (u64::from(avx2_enabled()) << 1)
-        | (u64::from(XSAVEOPT_ENABLED.load(Ordering::Acquire)) << 2)
+        | (u64::from(SIMD_PROFILE.xsaveopt_enabled()) << 2)
         | (u64::from(avx512_enabled()) << 3);
     #[cfg(target_arch = "x86_64")]
     let leaf7_ebx = u64::from(cpuid7_ebx(__cpuid(0).eax));
@@ -379,15 +278,15 @@ pub fn feature_summary() -> (u64, u64) {
 }
 
 pub fn avx_enabled() -> bool {
-    AVX_ENABLED.load(Ordering::Acquire)
+    SIMD_PROFILE.avx_enabled()
 }
 
 pub fn avx2_enabled() -> bool {
-    AVX2_ENABLED.load(Ordering::Acquire)
+    SIMD_PROFILE.avx2_enabled()
 }
 
 fn avx512_enabled() -> bool {
-    XSTATE_MASK.load(Ordering::Acquire) & XFEATURE_AVX512 == XFEATURE_AVX512
+    SIMD_PROFILE.avx512_enabled()
 }
 
 #[inline]
@@ -395,12 +294,10 @@ fn avx512_enabled() -> bool {
 ///
 /// `area` must be writable, 64-byte aligned storage for the active SIMD mode.
 pub unsafe fn save_state(area: &mut SimdState) {
-    match SIMD_MODE.load(Ordering::Acquire) {
-        SIMD_MODE_XSAVE if XSAVEOPT_ENABLED.load(Ordering::Acquire) => unsafe {
-            xsaveopt(area, XSTATE_MASK.load(Ordering::Acquire))
-        },
-        SIMD_MODE_XSAVE => unsafe { xsave(area, XSTATE_MASK.load(Ordering::Acquire)) },
-        _ => unsafe { fxsave(area) },
+    match SIMD_PROFILE.save_dispatch() {
+        SaveDispatch::XsaveOpt(mask) => unsafe { xsaveopt(area, mask) },
+        SaveDispatch::Xsave(mask) => unsafe { xsave(area, mask) },
+        SaveDispatch::Fxsave => unsafe { fxsave(area) },
     }
 }
 
@@ -409,9 +306,9 @@ pub unsafe fn save_state(area: &mut SimdState) {
 ///
 /// `area` must contain state saved for the active SIMD mode on this CPU.
 pub unsafe fn restore_state(area: &SimdState) {
-    match SIMD_MODE.load(Ordering::Acquire) {
-        SIMD_MODE_XSAVE => unsafe { xrstor(area, XSTATE_MASK.load(Ordering::Acquire)) },
-        _ => unsafe { fxrstor(area) },
+    match SIMD_PROFILE.restore_dispatch() {
+        RestoreDispatch::Xrstor(mask) => unsafe { xrstor(area, mask) },
+        RestoreDispatch::Fxrstor => unsafe { fxrstor(area) },
     }
 }
 
@@ -429,7 +326,7 @@ pub unsafe extern "C" fn clear_ipc_registers() {
         // bitmap (`XGETBV`, ECX = 1) clears bit 0 exactly then, and what `FNINIT`
         // would write is what is already there. A set bit (or no XGETBV1) takes the
         // full overwrite below; the bitmap is conservative, never wrongly clear.
-        if XGETBV1_ENABLED.load(Ordering::Relaxed) {
+        if SIMD_PROFILE.xgetbv1_enabled() {
             let inuse: u32;
             core::arch::asm!(
                 "xgetbv",

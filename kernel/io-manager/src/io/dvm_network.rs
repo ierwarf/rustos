@@ -25,6 +25,9 @@ use driver_domain_protocol::{
     DVM_NET_TX_WAIT_ARMED_OFFSET, DvmNetHeader, validate_dvm_ethernet_frame_prefix,
 };
 
+use super::dvm_cursor::{
+    outstanding_wrapping_u32, ring_entry_start, ring_has_space_wrapping_u32,
+};
 use crate::input::ingestion_waiter::IngestionWaiter;
 use crate::network::{PacketError, PacketReceiveMode, PacketTransportStatus};
 use crate::sync::{KernelWaitGuard, KernelWaitLock};
@@ -189,7 +192,7 @@ pub(crate) fn try_install() -> bool {
         let initial_rx_consumer = read_u32(mapped, RX_CONSUMER_OFFSET);
         let initial_rx_producer = read_u32(mapped, RX_PRODUCER_OFFSET);
         let rx_consumer =
-            if initial_rx_producer.wrapping_sub(initial_rx_consumer) <= header.slot_count {
+            if outstanding_wrapping_u32(initial_rx_producer, initial_rx_consumer, header.slot_count).is_some() {
                 // The host may map the aperture after the DVM is already running.
                 // A bounded backlog from before this kernel control lease is not
                 // delivered into netd. A forged producer cannot advance the
@@ -349,11 +352,11 @@ pub struct EndpointNetWait {
 }
 
 fn rx_level_valid(producer: u32, consumer: u32, slots: u32) -> bool {
-    matches!(producer.wrapping_sub(consumer), available if available != 0 && available <= slots)
+    matches!(outstanding_wrapping_u32(producer, consumer, slots), Some(available) if available != 0)
 }
 
 fn tx_space_available(producer: u32, consumer: u32, slots: u32) -> bool {
-    producer.wrapping_sub(consumer) < slots
+    ring_has_space_wrapping_u32(producer, consumer, slots)
 }
 
 impl EndpointNetWait {
@@ -725,10 +728,9 @@ fn receive_batch_into(
     let mut state = STATE.lock();
     let state = state.as_mut().ok_or(PacketError::NoDevice)?;
     let producer = read_u32(state.base, RX_PRODUCER_OFFSET);
-    let available = producer.wrapping_sub(state.rx_consumer);
-    if available > state.header.slot_count {
+    let Some(available) = outstanding_wrapping_u32(producer, state.rx_consumer, state.header.slot_count) else {
         return Err(PacketError::Invalid);
-    }
+    };
     if available == 0 {
         return Err(PacketError::WouldBlock);
     }
@@ -894,8 +896,7 @@ pub(crate) fn reset_transport_lease(authorize: impl FnOnce() -> bool) -> bool {
 impl DvmNetworkState {
     fn discard_retired_receive_backlog(&mut self) -> bool {
         let producer = read_u32(self.base, RX_PRODUCER_OFFSET);
-        let available = producer.wrapping_sub(self.rx_consumer);
-        if available > self.header.slot_count {
+        if outstanding_wrapping_u32(producer, self.rx_consumer, self.header.slot_count).is_none() {
             return false;
         }
         self.rx_consumer = producer;
@@ -913,12 +914,13 @@ fn rx_slot(state: &DvmNetworkState, sequence: u32) -> Option<*mut u8> {
 }
 
 fn slot_at(state: &DvmNetworkState, offset: u64, sequence: u32) -> Option<*mut u8> {
-    let index = u64::from(sequence % state.header.slot_count);
-    let start = offset.checked_add(index.checked_mul(u64::from(DVM_NET_SLOT_BYTES))?)?;
-    let end = start.checked_add(u64::from(DVM_NET_SLOT_BYTES))?;
-    if end > state.header.region_bytes {
-        return None;
-    }
+    let start = ring_entry_start(
+        offset,
+        u64::from(sequence),
+        u64::from(state.header.slot_count),
+        u64::from(DVM_NET_SLOT_BYTES),
+        state.header.region_bytes,
+    )?;
     let start = usize::try_from(start).ok()?;
     // SAFETY: pointer arithmetic only. `start + DVM_NET_SLOT_BYTES <=
     // region_bytes` was checked above, and region_bytes equals the fixed

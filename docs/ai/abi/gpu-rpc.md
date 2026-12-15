@@ -85,6 +85,12 @@ The C copies of every constant are checked against the crate by
 * A render fd serializes whole ioctls, including multi-request staging and
   fence waits. The worker serializes operations of one context; transport
   clients must not overlap requests on a context outside a defined wait path.
+  The one defined overlap is `EXECBUFFER` staging: up to four copy-only
+  `TRANSFER_TO_HOST` chunks of disjoint shadow ranges may be outstanding
+  (`submit_for_generation`/`wait_for_generation`). The worker may run them in
+  any order; Ring0 settles every one of them, success or not, before the
+  submit or any error return. An unwaited `GpuRpcCall` abandons its entry
+  exactly like a timed-out call.
 
 Per-operation words are in the module documentation of `gpu_rpc.rs`.
 
@@ -124,7 +130,13 @@ Per-operation words are in the module documentation of `gpu_rpc.rs`.
   the next ioctl. Reused GEM handles receive new mmap offsets; an mmap pins
   the shadow while the object table lock still excludes `GEM_CLOSE`.
 * Buffer objects live in the DVM. A guest "shadow" (a shared region) is created
-  on `MAP` or the first transfer and is what `mmap` maps. A transfer copies the
+  on `MAP` or the first transfer and is what `mmap` maps. The worker keeps one
+  whole-object mapping per table handle (sized by `RESOURCE_INFO`) for
+  `TRANSFER_COPY` and unmaps it when the handle leaves the table or the context
+  closes; a handle the table does not name uses a temporary prefix mapping.
+* Every render file emits one `virtgpu-profile:` debugcon line per active
+  second: per-ioctl counts/time, request-slot wait, channel calls and bytes,
+  fence time, and exec shadow objects/whole/up/down bytes. A transfer copies the
   touched byte range across the channel (`TRANSFER_COPY`) around the real ioctl.
   The range is computed from the virgl format table so that it covers both
   readings of how the host applies the box origin; unknown or block-compressed
@@ -224,9 +236,18 @@ DVM or RustOS restart. Interactive `kvm-run` (and VS Code F5) attaches
   initial download publishes no mapping; the first successful `MAP`/transfer
   installs the initialized backing. `GEM_CLOSE` invalidates the render token,
   but mapped pages remain charged and accessible until the last mapping drops.
-- EXECBUFFER snapshots the exact bytes sent for each distinct mapped BO and
-  keeps those bytes until the fenced readback (at most the visible-byte grant,
-  in chunks of at most one slot). The single receive scratch buffer is at most
+- EXECBUFFER synchronizes only the shadow bytes the host can touch while
+  running the stream (`virtgpu_render/exec_sync.rs`, audited against
+  virglrenderer 1.3.0): the source range of each `COPY_TRANSFER3D` is
+  uploaded, and read back only for `READ_FROM_HOST`. `TRANSFER3D`,
+  `RESOURCE_COPY_REGION` operands, inline writes into staging/custom objects,
+  `VIRGL_BIND_CUSTOM` (query results) and imported objects are synchronized
+  whole; any command outside the audited table, or a malformed stream,
+  synchronizes every listed mapped object whole. Before this, every mapped
+  listed BO was copied both ways on every submit (~920 MB/s, 85% of Chrome's
+  GPU thread, for 3840x2160 VP9). Read-back chunks keep the exact bytes sent
+  until the fenced readback (at most the visible-byte grant, in chunks of at
+  most one slot). The single receive scratch buffer is at most
   one additional slot. Readback requires an exact reply and copies only runs
   that differ from the original upload. CPU changes to other bytes, including
   neighbors in the same cache line, are not overwritten. The submit fence is

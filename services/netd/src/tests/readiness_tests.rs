@@ -272,8 +272,11 @@ fn bench_state(inet: usize, netlink_sockets: u64) -> NetState {
     state
 }
 
+/// Staging moves a received datagram into the socket's peek slot. UDP has no
+/// window to reopen, so the query owes the stack owner no turn; readiness
+/// generations are still recorded and published on guard drop.
 #[test]
-fn poll_batch_with_datagram_staging_preserves_stack_owner_notification() {
+fn poll_batch_with_datagram_staging_owes_no_stack_turn() {
     let lock = Mutex::new(bench_state(1, 0));
     let mut state = NetStateGuard::new(lock.lock().unwrap());
     let mut query = [0; size_of::<NetdPollQueryWire>()];
@@ -282,7 +285,7 @@ fn poll_batch_with_datagram_staging_preserves_stack_owner_notification() {
     query[8..12].copy_from_slice(&(linux_abi::POLLIN as u32).to_le_bytes());
     crate::poll::evaluate_poll_batch(&mut state, &query, &mut result);
     assert_eq!(result[12..], [0; 4]);
-    assert!(state.will_publish_local_work());
+    assert!(!state.will_publish_local_work());
 }
 
 /// Manual: `cargo test -p netd --release readiness_bench -- --ignored --nocapture`.

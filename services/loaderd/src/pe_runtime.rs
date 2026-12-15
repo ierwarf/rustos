@@ -311,11 +311,12 @@ fn build_windows_runtime_blob(
     }
     builder.push_u64(0);
 
-    if builder.bytes.len() > WINDOWS_RUNTIME_STRING_LIMIT {
-        return Err(ENOEXEC);
-    }
-    let runtime_base = align_up(runtime_base_hint, 4096)?;
-    let runtime_size = align_up(builder.bytes.len() as u64, 4096)?;
+    let (runtime_base, runtime_size) = loaderd::pe_runtime_bounds::runtime_blob_window(
+        runtime_base_hint,
+        builder.bytes.len(),
+        WINDOWS_RUNTIME_STRING_LIMIT,
+    )
+    .map_err(pe_runtime_errno)?;
     let module_path_a_ptr = runtime_base + module_path_a_offset as u64;
     let module_path_w_ptr = runtime_base + module_path_w_offset as u64;
     let module_directory_a_ptr = runtime_base + module_directory_a_offset as u64;
@@ -531,17 +532,13 @@ fn build_windows_runtime_blob(
         bootstrap_entry_point,
         kuser_shared_data_address,
     ) = if let Some(bootstrap_entry) = wine_bootstrap_entry {
-        let mut cursor = runtime_base.checked_add(runtime_size).ok_or(EOVERFLOW)?;
-        let wine_peb_addr = cursor;
-        cursor = cursor.checked_add(4096).ok_or(EOVERFLOW)?;
-        let wine_teb_addr = cursor;
-        cursor = cursor.checked_add(4 * 4096).ok_or(EOVERFLOW)?;
-        let wine_kusd_addr = cursor;
-        // Keep one unmapped guard page before ProcessParameters so
-        // init_user_process_params -> NtFreeVirtualMemory(MEM_RELEASE)
-        // isolates and releases ProcessParameters safely.
-        cursor = cursor.checked_add(2 * 4096).ok_or(EOVERFLOW)?;
-        let wine_params_addr = cursor;
+        let wine_addrs =
+            loaderd::pe_runtime_bounds::wine_runtime_addresses(runtime_base, runtime_size)
+                .map_err(pe_runtime_errno)?;
+        let wine_peb_addr = wine_addrs.peb_addr;
+        let wine_teb_addr = wine_addrs.teb_addr;
+        let wine_kusd_addr = wine_addrs.kusd_addr;
+        let wine_params_addr = wine_addrs.params_addr;
 
         let wine_dos_exec_path = windows_dos_path_for_exec(exec_path);
         let wine_dos_cmd = loaderd::windows_strings::command_line(
@@ -657,9 +654,24 @@ fn windows_dos_path_for_exec(exec_path: &str) -> String {
     format!("Z:{}", exec_path.replace('/', "\\"))
 }
 
-fn write_unicode_string(buf: &mut [u8], struct_off: usize, target_va: u64, text: &str, data_off: &mut usize) {
+fn pe_runtime_errno(error: loaderd::pe_runtime_bounds::PeRuntimeError) -> i32 {
+    match error {
+        loaderd::pe_runtime_bounds::PeRuntimeError::Malformed => ENOEXEC,
+        loaderd::pe_runtime_bounds::PeRuntimeError::Overflow => EOVERFLOW,
+    }
+}
+
+fn write_unicode_string(
+    buf: &mut [u8],
+    struct_off: usize,
+    target_va: u64,
+    text: &str,
+    data_off: &mut usize,
+) -> Result<(), i32> {
     *data_off = (*data_off + 1) & !1;
-    let str_va = target_va + *data_off as u64;
+    let str_va = target_va
+        .checked_add(*data_off as u64)
+        .ok_or(EOVERFLOW)?;
     let mut unit_count = 0usize;
     for u in text.encode_utf16() {
         buf[*data_off..*data_off + 2].copy_from_slice(&u.to_le_bytes());
@@ -668,11 +680,12 @@ fn write_unicode_string(buf: &mut [u8], struct_off: usize, target_va: u64, text:
     }
     buf[*data_off..*data_off + 2].copy_from_slice(&0_u16.to_le_bytes());
     *data_off += 2;
-    let byte_len = (unit_count * 2) as u16;
-    let max_len = byte_len.saturating_add(2);
+    let (byte_len, max_len) =
+        loaderd::pe_runtime_bounds::unicode_string_lengths(unit_count).map_err(pe_runtime_errno)?;
     buf[struct_off..struct_off + 2].copy_from_slice(&byte_len.to_le_bytes());
     buf[struct_off + 2..struct_off + 4].copy_from_slice(&max_len.to_le_bytes());
     buf[struct_off + 8..struct_off + 16].copy_from_slice(&str_va.to_le_bytes());
+    Ok(())
 }
 
 fn build_and_map_wine_process_parameters(
@@ -691,21 +704,25 @@ fn build_and_map_wine_process_parameters(
         _ => "C:\\windows\\system32".to_string(),
     };
     let dll_path = dll_path.as_str();
-    let needed = 1040
-        + (cur_dir.len() + dll_path.len() + dos_image_path.len() + dos_command_line.len() + 8) * 2
-        + env_w_bytes.len()
-        + 16;
-    let alloc_size = align_up(needed as u64, 4096)?;
+    let alloc_size = loaderd::pe_runtime_bounds::wine_process_params_alloc_size(
+        params_addr,
+        cur_dir.len(),
+        dll_path.len(),
+        dos_image_path.len(),
+        dos_command_line.len(),
+        env_w_bytes.len(),
+    )
+    .map_err(pe_runtime_errno)?;
     let mut buf = vec![0_u8; alloc_size as usize];
-    let mut data_off = 1040_usize;
+    let mut data_off = loaderd::pe_runtime_bounds::WINE_PARAMS_HEADER_BYTES;
 
-    write_unicode_string(&mut buf, 56, params_addr, cur_dir, &mut data_off);
-    write_unicode_string(&mut buf, 80, params_addr, dll_path, &mut data_off);
-    write_unicode_string(&mut buf, 96, params_addr, dos_image_path, &mut data_off);
-    write_unicode_string(&mut buf, 112, params_addr, dos_command_line, &mut data_off);
+    write_unicode_string(&mut buf, 56, params_addr, cur_dir, &mut data_off)?;
+    write_unicode_string(&mut buf, 80, params_addr, dll_path, &mut data_off)?;
+    write_unicode_string(&mut buf, 96, params_addr, dos_image_path, &mut data_off)?;
+    write_unicode_string(&mut buf, 112, params_addr, dos_command_line, &mut data_off)?;
 
     data_off = (data_off + 7) & !7;
-    let env_va = params_addr + data_off as u64;
+    let env_va = params_addr.checked_add(data_off as u64).ok_or(EOVERFLOW)?;
     buf[data_off..data_off + env_w_bytes.len()].copy_from_slice(env_w_bytes);
 
     buf[0..4].copy_from_slice(&(alloc_size as u32).to_le_bytes()); // AllocationSize
@@ -834,13 +851,15 @@ fn as_bytes<T>(value: &T) -> &[u8] {
 }
 
 fn read_c_string_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
-    let start = rva as usize;
-    if start >= image.len() {
-        return Err(ENOEXEC);
-    }
     // Bounded scan: the untrusted table may point thousands of entries at one
     // long unterminated run, so an unbounded scan multiplies into a CPU DoS.
-    let window = &image[start..image.len().min(start + PE_MAX_C_STRING_BYTES + 1)];
+    let (start, end) = loaderd::pe_runtime_bounds::rva_c_string_window(
+        image.len(),
+        rva,
+        PE_MAX_C_STRING_BYTES,
+    )
+    .ok_or(ENOEXEC)?;
+    let window = &image[start..end];
     match window.iter().position(|byte| *byte == 0) {
         Some(len) => Ok(&window[..len]),
         None => Err(ENOEXEC),
@@ -848,19 +867,15 @@ fn read_c_string_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
 }
 
 fn read_import_name_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
-    let offset = rva as usize;
-    if offset + 2 > image.len() {
-        return Err(ENOEXEC);
-    }
-    read_c_string_at_rva(image, rva.checked_add(2).ok_or(EOVERFLOW)?)
+    let name_rva =
+        loaderd::pe_runtime_bounds::rva_import_name_rva(image.len(), rva).map_err(pe_runtime_errno)?;
+    read_c_string_at_rva(image, name_rva)
 }
 
 fn write_u64_at_rva(image: &mut [u8], rva: u32, value: u64) -> Result<(), i32> {
-    let offset = rva as usize;
-    if offset + 8 > image.len() {
-        return Err(ENOEXEC);
-    }
-    image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    let (offset, end) =
+        loaderd::pe_runtime_bounds::rva_u64_span(image.len(), rva).ok_or(ENOEXEC)?;
+    image[offset..end].copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
@@ -953,18 +968,21 @@ fn map_data_pages_from_image(
     let mut zero_run: Option<(u64, u64)> = None;
     let mut cursor = 0_u64;
     while cursor < mem_len {
-        let page_len = (mem_len - cursor).min(PROC_BROKER_DATA_PAYLOAD_CAPACITY as u64);
-        let source = image_offset.checked_add(cursor).ok_or(EOVERFLOW)?;
-        let initialized = if source < image.len() as u64 {
-            let available = (image.len() as u64 - source).min(page_len);
-            let start = usize::try_from(source).map_err(|_| EOVERFLOW)?;
-            let end = usize::try_from(source + available).map_err(|_| EOVERFLOW)?;
-            Some(&image[start..end]).filter(|bytes| bytes.iter().any(|byte| *byte != 0))
-        } else {
-            None
-        };
-        let page_addr = target_addr.checked_add(cursor).ok_or(EOVERFLOW)?;
-        let page_span = align_up(page_len, 4096)?;
+        let plan = loaderd::pe_runtime_bounds::map_data_chunk_plan(
+            image.len(),
+            image_offset,
+            target_addr,
+            mem_len,
+            cursor,
+            PROC_BROKER_DATA_PAYLOAD_CAPACITY as u64,
+        )
+        .map_err(pe_runtime_errno)?;
+        let initialized = plan
+            .image_slice
+            .map(|(start, end)| &image[start..end])
+            .filter(|bytes| bytes.iter().any(|byte| *byte != 0));
+        let page_addr = plan.page_addr;
+        let page_span = plan.page_span;
         match initialized {
             None => {
                 zero_run = Some(match zero_run {
@@ -995,7 +1013,7 @@ fn map_data_pages_from_image(
                 }
             }
         }
-        cursor = cursor.checked_add(page_len).ok_or(EOVERFLOW)?;
+        cursor = plan.next_cursor;
     }
     if let Some((start, len)) = zero_run {
         map_zeroed_pages(prepare_handle, start, len, flags)?;

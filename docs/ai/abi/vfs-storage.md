@@ -132,6 +132,14 @@
   an actual `KernelHandle::Console`, so a closed/reused ordinary file fd
   receives `ENOTTY` and cannot read or mutate the caller's console policy.
 - `LinuxSyscallOffloadRequest.arg0..arg3` carry 64-bit fd-control args (target fd, cmd, arg, flags). **Do not pack pointer/flag values into the 32-bit `mask` field.**
+- `STATX` and `NEWFSTATAT` carry the pathname directory-tail requirement
+  in `arg2` (0/1) after compat normalizes the pathname. A directory tail
+  forces final link traversal even with `AT_SYMLINK_NOFOLLOW`, and an
+  ordinary final node that is not a directory returns `ENOTDIR`. Raw clients
+  can also send the trailing slash. Device metadata queries classify the
+  devmgrd route under the storage gate, then release it before calling the
+  device owner. Memory mount overlays such as `/dev/shm` stay authoritative
+  under the gate; compound namespace mutation paths are unchanged.
 - `mount`/`umount2` route to vfsd and currently return `EOPNOTSUPP` when
   no actual dynamic mount operation is available. Do not return false success
   by changing only cache epochs, or reintroduce generic-app ring0 mount policy.
@@ -410,8 +418,9 @@ the read-only accelerator; TmpFs has it (next section).
   count, including one-shot/deletion/instance retirement, making no-watch
   event admission constant-time without weakening event or readiness rules.
 - **Ordinary bulk reads.** `bulk_read_worker` selects a 128-KiB window for
-  TmpFs/path sources that hold storage and a 512-KiB window for mapped or
-  early-system sources. A source's full admitted chunk must not be mistaken
+  TmpFs/path sources that hold storage and a 1-MiB window for detached mapped
+  or early-system sources. A full 1-MiB demand run exceeds the 512-KiB
+  small-read cache cutoff; the parallel threshold remains 512 KiB. A source's full admitted chunk must not be mistaken
   for EOF merely because a larger outer buffer was offered. The storage-hold
   bound, exact returned prefix, cancellation and reply ownership are unchanged.
   Compat can try this transport at 128 KiB for regular files. Below the

@@ -46,9 +46,11 @@ fn timespec_nanos(ts: LinuxTimespecWire) -> Result<u64, i64> {
 /// `rt_sigtimedwait(set, info, timeout, sigsetsize)`.
 ///
 /// A pending signal of `set` is consumed whether or not it is blocked; any
-/// other deliverable signal ends the wait with `EINTR`. The wait polls the
-/// pending bits at 1 ms granularity: a blocked signal has no waiter to wake, so
-/// the latency to notice one is up to a millisecond. `siginfo` carries
+/// other deliverable signal ends the wait with `EINTR`. The wait blocks: the
+/// thread publishes `set` as its `sigwait_set` for the duration, and queueing
+/// one of those signals wakes it although `signal_mask` still blocks it (the
+/// arm/recheck of `sleep_nanos_unless_with_post_arm` closes the gap between
+/// the pending check and the block). `siginfo` carries
 /// `si_signo` and `si_code = SI_USER`; the sender's pid/uid are not recorded
 /// with a pending bit and read as zero.
 pub(super) fn syscall_linux_rt_sigtimedwait(
@@ -69,26 +71,65 @@ pub(super) fn syscall_linux_rt_sigtimedwait(
             validate_user_write(info_ptr, SIGINFO_SIZE)?;
         }
         let deadline = timeout_ns.map(|ns| crate::arch::rtc::monotonic_nanos().saturating_add(ns));
-        loop {
-            let state = multitask::current_linux_thread_state().ok_or(LINUX_EINVAL)?;
-            if let Some(signal) = first_wanted_signal(state.pending_signals, wanted) {
-                clear_current_pending_signal(signal, state.pending_sigchld_events);
-                if info_ptr != 0 {
-                    let mut info = [0_u8; SIGINFO_SIZE];
-                    info[0..4].copy_from_slice(&(signal as i32).to_le_bytes());
-                    write_user_bytes(info_ptr, &info)?;
-                }
-                return Ok(signal);
-            }
-            if current_wait_interrupted() {
-                return Err(LINUX_EINTR);
-            }
-            if deadline.is_some_and(|deadline| crate::arch::rtc::monotonic_nanos() >= deadline) {
-                return Err(LINUX_EAGAIN);
-            }
-            crate::arch::rtc::sleep(1);
+        set_current_sigwait_set(wanted)?;
+        let signal = wait_for_wanted_signal(wanted, deadline);
+        let _ = set_current_sigwait_set(0);
+        let signal = signal?;
+        if info_ptr != 0 {
+            let mut info = [0_u8; SIGINFO_SIZE];
+            info[0..4].copy_from_slice(&(signal as i32).to_le_bytes());
+            write_user_bytes(info_ptr, &info)?;
         }
+        Ok(signal)
     })())
+}
+
+/// Publishes the current thread's `rt_sigtimedwait` set (zero ends the wait).
+fn set_current_sigwait_set(set: u64) -> Result<(), i64> {
+    multitask::with_current_user_linux_state_mut(|_, _, _, _, _, thread_state| {
+        thread_state.as_mut().map(|state| state.sigwait_set = set)
+    })
+    .flatten()
+    .ok_or(LINUX_EINVAL)
+}
+
+/// Consumes the lowest pending signal of `wanted`, blocking until one is
+/// queued, another deliverable signal interrupts (`EINTR`) or `deadline`
+/// passes (`EAGAIN`). The caller has published `wanted` as `sigwait_set`.
+fn wait_for_wanted_signal(wanted: u64, deadline: Option<u64>) -> Result<u64, i64> {
+    // An untimed wait re-arms its sleep at this bound; every wake that ends it
+    // early is event-driven, so the bound never adds latency.
+    const UNTIMED_REARM_NS: u64 = 1_000_000_000;
+    loop {
+        let state = multitask::current_linux_thread_state().ok_or(LINUX_EINVAL)?;
+        if let Some(signal) = first_wanted_signal(state.pending_signals, wanted) {
+            clear_current_pending_signal(signal, state.pending_sigchld_events);
+            return Ok(signal);
+        }
+        if current_wait_interrupted() {
+            return Err(LINUX_EINTR);
+        }
+        let now = crate::arch::rtc::monotonic_nanos();
+        let sleep_ns = match deadline {
+            Some(deadline) if now >= deadline => return Err(LINUX_EAGAIN),
+            Some(deadline) => deadline - now,
+            None => UNTIMED_REARM_NS,
+        };
+        // Both checks must see a waited signal: the sleep loop leaves only
+        // through `abort`, and `post_arm` alone would spin until the deadline.
+        let wanted_pending = || {
+            multitask::current_linux_thread_state()
+                .is_some_and(|state| state.pending_signals & wanted != 0)
+        };
+        crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+            sleep_ns,
+            || wanted_pending() || current_wait_interrupted(),
+            || {
+                multitask::current_linux_thread_state()
+                    .is_some_and(|state| state.pending_signals & (wanted | !state.signal_mask) != 0)
+            },
+        );
+    }
 }
 
 // ---- getrlimit / setrlimit -------------------------------------------------------

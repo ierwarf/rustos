@@ -61,6 +61,18 @@ impl WindowDigest for NoDigest {
     fn update(&mut self, _: &[u8]) {}
 }
 
+/// How a started helper task is invoked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageStart {
+    /// The helper thread is ready: run the stage.
+    Run,
+    /// The helper thread could not be made fit to run the stage (for example
+    /// its scheduling demotion failed). It must not run the stage; the task
+    /// only hands the stage back to the caller so the transfer neither hangs
+    /// nor loses the stage.
+    Refused,
+}
+
 /// Handle to a started helper task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StageToken(pub usize);
@@ -69,13 +81,16 @@ pub struct StageToken(pub usize);
 ///
 /// # Safety
 /// `start` may run `task` on another thread with its lifetime erased. The
-/// implementation must run it at most once, only between `start` and the
-/// matching `join` returning, and `join` must not return before the task has
-/// returned and will never touch it again. [`run`] joins every token it
+/// implementation must run it exactly once after `start` returned a token (with
+/// [`StageStart::Run`], or [`StageStart::Refused`] when the thread could not
+/// take the stage), only between `start` and the matching `join` returning, and
+/// `join` must not return before the task has returned and will never touch it
+/// again. A helper thread that ends without running it would leave `join`
+/// waiting for ever. [`run`] joins every token it
 /// started before the borrowed task is dropped.
 pub unsafe trait StageHost: Sync {
     /// Runs `task` on a free helper thread, or `None` when none is free.
-    unsafe fn start(&self, task: &(dyn Fn() + Sync)) -> Option<StageToken>;
+    unsafe fn start(&self, task: &(dyn Fn(StageStart) + Sync)) -> Option<StageToken>;
     fn join(&self, token: StageToken);
     /// Parks while `word == expected`; may return early or on a timeout.
     fn wait(&self, word: &AtomicU32, expected: u32);
@@ -123,6 +138,10 @@ struct Shared<'a, 'b, RE, W: WriteAt, D, C, H> {
     hasher: Option<Mutex<HasherRole<'a, 'b, D>>>,
     writer_done: AtomicBool,
     hasher_done: AtomicBool,
+    /// The helper started for this stage was refused ([`StageStart::Refused`]):
+    /// the caller drives the stage itself from then on.
+    writer_refused: AtomicBool,
+    hasher_refused: AtomicBool,
     writer_stall_ns: AtomicU64,
     hasher_stall_ns: AtomicU64,
 }
@@ -134,8 +153,20 @@ where
     C: PipelineControl,
     H: StageHost,
 {
+    /// Every caller changed state a parked stage or the caller re-checks after
+    /// sampling `events`. The word is bumped so a park armed with the old
+    /// sample is refused; the wake only ends parks already in progress.
     fn signal(&self) {
+        self.ring.notify();
         self.host.wake(self.ring.events());
+    }
+
+    /// A helper handed its stage back: the caller's loop drives it. The flag is
+    /// set before the event bump, so a caller that sampled `events` before
+    /// reading the flag cannot park on that sample.
+    fn refuse(&self, refused: &AtomicBool) {
+        refused.store(true, Ordering::Release);
+        self.signal();
     }
 
     /// Records the first error and stops every stage.
@@ -313,6 +344,8 @@ where
         },
         writer_done: AtomicBool::new(false),
         hasher_done: AtomicBool::new(false),
+        writer_refused: AtomicBool::new(false),
+        hasher_refused: AtomicBool::new(false),
         writer_stall_ns: AtomicU64::new(0),
         hasher_stall_ns: AtomicU64::new(0),
     };
@@ -322,8 +355,14 @@ where
     }
 
     // Declared before the guards, so they are dropped (joined) first.
-    let writer_task = || shared.drive(|| shared.writer_step(), &shared.writer_stall_ns);
-    let hasher_task = || shared.drive(|| shared.hasher_step(), &shared.hasher_stall_ns);
+    let writer_task = |start: StageStart| match start {
+        StageStart::Run => shared.drive(|| shared.writer_step(), &shared.writer_stall_ns),
+        StageStart::Refused => shared.refuse(&shared.writer_refused),
+    };
+    let hasher_task = |start: StageStart| match start {
+        StageStart::Run => shared.drive(|| shared.hasher_step(), &shared.hasher_stall_ns),
+        StageStart::Refused => shared.refuse(&shared.hasher_refused),
+    };
     let (mut writer_helper, mut hasher_helper) = (
         StartedStage { host, token: None },
         StartedStage { host, token: None },
@@ -356,10 +395,14 @@ where
                 Step::Idle => {}
             }
         }
-        if writer_inline && !shared.writer_done.load(Ordering::Acquire) {
+        if (writer_inline || shared.writer_refused.load(Ordering::Acquire))
+            && !shared.writer_done.load(Ordering::Acquire)
+        {
             progressed |= !matches!(shared.writer_step(), Step::Idle);
         }
-        if hasher_inline && !shared.hasher_done.load(Ordering::Acquire) {
+        if (hasher_inline || shared.hasher_refused.load(Ordering::Acquire))
+            && !shared.hasher_done.load(Ordering::Acquire)
+        {
             progressed |= !matches!(shared.hasher_step(), Step::Idle);
         }
         if reader_done
@@ -394,7 +437,9 @@ where
         .map_err(|error| failure(completed, TransferError::Control(error)))?;
     Ok(PipelineStats {
         windows: geometry.windows(),
-        helper_stages,
+        helper_stages: helper_stages
+            - u32::from(shared.writer_refused.load(Ordering::Acquire))
+            - u32::from(shared.hasher_refused.load(Ordering::Acquire)),
         reader_stall_ns,
         writer_stall_ns: shared.writer_stall_ns.load(Ordering::Relaxed),
         hasher_stall_ns: shared.hasher_stall_ns.load(Ordering::Relaxed),
@@ -472,6 +517,8 @@ mod tests {
     /// Threaded host: up to `helpers` concurrently started tasks.
     struct TestHost {
         helpers: usize,
+        /// How every started helper invokes its task.
+        start_mode: StageStart,
         started: AtomicUsize,
         joined: AtomicUsize,
         threads: Mutex<Vec<Option<JoinHandle<()>>>>,
@@ -479,8 +526,12 @@ mod tests {
     }
     impl TestHost {
         fn new(helpers: usize) -> Self {
+            Self::with_mode(helpers, StageStart::Run)
+        }
+        fn with_mode(helpers: usize, start_mode: StageStart) -> Self {
             Self {
                 helpers,
+                start_mode,
                 started: AtomicUsize::new(0),
                 joined: AtomicUsize::new(0),
                 threads: Mutex::new(Vec::new()),
@@ -491,23 +542,25 @@ mod tests {
     // SAFETY: the task runs on a std thread that `join` waits for before
     // returning; `run` joins before the borrowed task is dropped.
     unsafe impl StageHost for TestHost {
-        unsafe fn start(&self, task: &(dyn Fn() + Sync)) -> Option<StageToken> {
+        unsafe fn start(&self, task: &(dyn Fn(StageStart) + Sync)) -> Option<StageToken> {
             if self.started.load(Ordering::Acquire) >= self.helpers {
                 return None;
             }
             self.started.fetch_add(1, Ordering::AcqRel);
-            struct Erased(*const (dyn Fn() + Sync));
+            struct Erased(*const (dyn Fn(StageStart) + Sync));
             // SAFETY: only used by the spawned thread under the host contract.
             unsafe impl Send for Erased {}
             let erased = Erased(unsafe {
-                core::mem::transmute::<&(dyn Fn() + Sync), *const (dyn Fn() + Sync + 'static)>(
-                    task,
-                )
+                core::mem::transmute::<
+                    &(dyn Fn(StageStart) + Sync),
+                    *const (dyn Fn(StageStart) + Sync + 'static),
+                >(task)
             });
+            let start = self.start_mode;
             let handle = std::thread::spawn(move || {
                 let erased = erased;
                 // SAFETY: valid until `join` returns.
-                unsafe { (*erased.0)() };
+                unsafe { (*erased.0)(start) };
             });
             let mut threads = self.threads.lock();
             threads.push(Some(handle));
@@ -809,6 +862,102 @@ mod tests {
         assert_eq!(host.started.load(Ordering::Acquire), host.joined.load(Ordering::Acquire));
         let expected_helpers = if g.windows() > 1 { helpers.min(1 + usize::from(hash)) } else { 0 };
         assert_eq!(stats.helper_stages as usize, expected_helpers);
+    }
+
+    /// A helper thread that cannot take its stage (its scheduling demotion
+    /// failed) hands it back instead of exiting: the caller drives both stages,
+    /// every byte arrives once and in order, and `join` returns.
+    #[test]
+    fn refused_helpers_hand_their_stages_back_to_the_caller() {
+        for hash in [false, true] {
+            let len = 64 * 7 + 5;
+            let confirmed = leak_counter();
+            let g = RingGeometry::new(len, 64, 3).unwrap();
+            let mut source = Source::new(len);
+            source.lead = Some((confirmed, g.window_bytes() as u64, g.slots()));
+            let mut sink = Sink {
+                data: Vec::new(),
+                max_write: usize::MAX,
+                fail_at: None,
+                zero_at: None,
+                confirmed,
+                delay: false,
+            };
+            let mut digest = Sum::default();
+            let mut buffer = alloc::vec![0u8; g.buffer_bytes().unwrap()];
+            let control = Control::never();
+            let host = TestHost::with_mode(2, StageStart::Refused);
+            let stats = run(
+                &mut source,
+                &mut sink,
+                hash.then_some(&mut digest),
+                &mut buffer,
+                g,
+                &control,
+                &host,
+            )
+            .unwrap();
+            assert_eq!(stats.helper_stages, 0, "refused helpers are not helpers");
+            assert_eq!(sink.data.len() as u64, len);
+            assert!(sink.data.iter().enumerate().all(|(i, b)| *b == pattern(i as u64)));
+            if hash {
+                assert_eq!(digest.sum, expected_sum(len));
+            }
+            assert_eq!(host.started.load(Ordering::Acquire), 1 + usize::from(hash));
+            assert_eq!(host.started.load(Ordering::Acquire), host.joined.load(Ordering::Acquire));
+        }
+    }
+
+    /// Single-threaded host that records the event word at every wake.
+    struct WakeLog(Mutex<Vec<u32>>);
+    // SAFETY: never starts a helper, so nothing outlives `run`.
+    unsafe impl StageHost for WakeLog {
+        unsafe fn start(&self, _: &(dyn Fn(StageStart) + Sync)) -> Option<StageToken> {
+            None
+        }
+        fn join(&self, _: StageToken) {
+            unreachable!("no helper was started");
+        }
+        fn wait(&self, _: &AtomicU32, _: u32) {}
+        fn wake(&self, word: &AtomicU32) {
+            self.0.lock().push(word.load(Ordering::Acquire));
+        }
+        fn now_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    /// A stage's done flag is not a ring counter move. A stage or the caller
+    /// that sampled the event word and then read the flag as unset parks on
+    /// that sample; a wake that does not change the word is lost when it lands
+    /// before the park. So every wake must be preceded by a bump, observable
+    /// as strictly increasing event values at consecutive wakes.
+    #[test]
+    fn every_wake_follows_a_bump_of_the_event_word() {
+        let g = RingGeometry::new(64 * 3, 64, 2).unwrap();
+        let confirmed = leak_counter();
+        let mut source = Source::new(64 * 3);
+        let mut sink = Sink {
+            data: Vec::new(),
+            max_write: usize::MAX,
+            fail_at: None,
+            zero_at: None,
+            confirmed,
+            delay: false,
+        };
+        let mut digest = Sum::default();
+        let mut buffer = alloc::vec![0u8; g.buffer_bytes().unwrap()];
+        let control = Control::never();
+        let host = WakeLog(Mutex::new(Vec::new()));
+        run(&mut source, &mut sink, Some(&mut digest), &mut buffer, g, &control, &host)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let wakes = host.0.lock();
+        assert!(wakes.len() >= 3, "the run signalled at least once per window");
+        assert!(
+            wakes.windows(2).all(|pair| pair[0] < pair[1]),
+            "a wake without a preceding bump can be lost: {:?}",
+            *wakes
+        );
     }
 
     #[test]

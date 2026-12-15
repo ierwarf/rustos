@@ -1,0 +1,17 @@
+C LockdepIrqClassPublish
+"A class cannot be published as both IRQ-safe and IRQ-unsafe with both publishers missing the other"
+{ safe=0; unsafe=0; }
+
+P0(atomic_int *safe, atomic_int *unsafe) {
+    // publish_irq_usage(IRQ_SAFE, IRQ_UNSAFE, bit)
+    atomic_fetch_or_explicit(safe, 1, memory_order_seq_cst);
+    int opposite = atomic_load_explicit(unsafe, memory_order_seq_cst);
+}
+
+P1(atomic_int *safe, atomic_int *unsafe) {
+    // publish_irq_usage(IRQ_UNSAFE, IRQ_SAFE, bit)
+    atomic_fetch_or_explicit(unsafe, 1, memory_order_seq_cst);
+    int opposite = atomic_load_explicit(safe, memory_order_seq_cst);
+}
+
+exists (0:opposite=0 /\ 1:opposite=0)

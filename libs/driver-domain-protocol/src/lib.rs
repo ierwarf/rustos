@@ -16,6 +16,7 @@ mod gpu;
 mod gpu_context;
 mod gpu_pool;
 mod gpu_rpc;
+pub mod gpu_watchdog;
 mod block;
 mod input;
 mod net;
@@ -35,6 +36,8 @@ pub use net::*;
 mod abi_registry_tests;
 #[cfg(kani)]
 mod verification;
+#[cfg(kani)]
+mod verification_gpu;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -1,0 +1,15 @@
+C LockdepEdgeInsertSearchMutant
+"Acquire/Release insert and search lets both CPUs miss the opposite edge"
+{ dep_a=0; dep_b=0; }
+
+P0(atomic_int *dep_a, atomic_int *dep_b) {
+    atomic_fetch_or_explicit(dep_a, 2, memory_order_acq_rel);
+    int seen = atomic_load_explicit(dep_b, memory_order_acquire);
+}
+
+P1(atomic_int *dep_a, atomic_int *dep_b) {
+    atomic_fetch_or_explicit(dep_b, 1, memory_order_acq_rel);
+    int seen = atomic_load_explicit(dep_a, memory_order_acquire);
+}
+
+exists (0:seen=0 /\ 1:seen=0)

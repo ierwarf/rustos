@@ -1,0 +1,14 @@
+# Uncovered DVM GPU wire descriptors, cross-record batch admission, completion soundness, atlas constructor, and timeline state machine.
+source	w3_dvm_gpu	lane_w3_dvm_gpu	0	kani	libs/driver-domain-protocol/src/gpu.rs	DVM GPU render source, cross-record batch, atlas submit/completion, pool constructor, and timeline state machine
+rule	w3_dvm_gpu	use crate::*;	use super::*;
+mirror	w3_dvm_gpu	libs/driver-domain-protocol/src/gui.rs	pub const DVM_GUI_SURFACE_SLOT_COUNT: u32 = 3;
+mirror	w3_dvm_gpu	libs/driver-domain-protocol/src/gui.rs	pub const DVM_GUI_SURFACE_SLOT_ALIGNMENT: u32 = 4096;
+mirror	w3_dvm_gpu	libs/driver-domain-protocol/src/gui.rs	pub const DVM_GUI_SURFACE_POOL_HEADER_BYTES: u32 = 4096;
+mirror	w3_dvm_gpu	libs/driver-domain-protocol/src/gpu.rs	&& self.render.is_valid()
+mirror	w3_dvm_gpu	libs/driver-domain-protocol/src/gpu.rs	&& self.present.is_valid()
+proof	w3-dvm-gpu-render-source	kani	w3_dvm_gpu	w3_dvm_gpu_render_source_admission_and_roundtrip	for ANY DvmGpuRenderSource, is_valid bounds dimensions, stride, total source bytes <= 256 MiB, flags, and internal/external split, and decode of encoded valid sources preserves token and stride while rejecting non-zero tail bytes
+proof	w3-dvm-gpu-render-batch	kani	w3_dvm_gpu	w3_dvm_gpu_render_batch_cross_record_admission	for symbolic headers, up to 3 single-row BGRA sources and 4 origin-aligned commands with fixed transforms, dvm_gpu_render_batch_is_valid enforces leading-only Clear, source-0 atlas vs external virgl, unique tokens, aggregate source bytes <= 256 MiB, and full source usage
+proof	w3-dvm-gpu-atlas-submit	kani	w3_dvm_gpu	w3_dvm_gpu_atlas_submit_and_source_binding	for symbolic submits, headers and a single-row BGRA source, is_valid and matches_atlas_source prevent command-slot overflow and enforce exact slot, generation, epoch, and acquire binding
+proof	w3-dvm-gpu-atlas-completion	kani	w3_dvm_gpu	w3_dvm_gpu_atlas_and_prime_completion_soundness	for ANY DvmGpuAtlasCompletion and DvmGpuPrimeCompletion, is_valid requires valid inner render and present records, bounded output_index, status-specific timing and decoder acceptance of valid encodings
+proof	w3-dvm-gpu-atlas-constructor	kani	w3_dvm_gpu	w3_dvm_gpu_atlas_pool_constructor_aligns_and_separates_slots	for symbolic region_bytes and atlas_width, a 1600x900 GUI layout and ten representative atlas heights, DvmGpuAtlasPoolHeader::new yields a valid page-aligned atlas strictly after all GUI slots
+proof	w3-dvm-gpu-timeline	kani	w3_dvm_gpu	w3_dvm_gpu_timeline_state_machine_invariants	for ANY symbolic timeline inputs, dvm_gpu_effective_budget_us and DvmGpuTimeline enforce prime gating, FIFO submission/completion, deadline/busy-output invalidation, oldest-ready presentation, and monotonic epoch reset

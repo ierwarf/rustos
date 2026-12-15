@@ -1,0 +1,18 @@
+C PsTaskHintWaySeqlockMutant
+"A Release store of the odd value orders only earlier operations; the payload store may be visible before it (the pre-fix task_directory writer)"
+{ seq=2; payload=0; }
+
+P0(atomic_int *seq, atomic_int *payload) {
+    atomic_store_explicit(seq, 3, memory_order_release);
+    atomic_store_explicit(payload, 1, memory_order_relaxed);
+    atomic_store_explicit(seq, 4, memory_order_release);
+}
+
+P1(atomic_int *seq, atomic_int *payload) {
+    int before = atomic_load_explicit(seq, memory_order_acquire);
+    int field = atomic_load_explicit(payload, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    int after = atomic_load_explicit(seq, memory_order_acquire);
+}
+
+exists (1:before=2 /\ 1:field=1 /\ 1:after=2)

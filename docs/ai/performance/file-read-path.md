@@ -40,9 +40,12 @@
    file_len, vfsd_epoch)`. Cache hits copy pinned frames directly in Ring 0
    after revalidating live `vfsd` epoch, `storaged` lease, proof serial, and
    signed DVM generation (`verify_live_clean_cache`), avoiding the `vfsd` IPC
-   hop when `inotify` has no active watches; cold sequential misses of
-   pages for `>= 32 KiB` page-aligned mapped reads in `vfsd` read ahead up to `512 KiB`
-   into the Ring 0 clean pool (`OP_SUPPLY`). The same proof admits clean pages
+   hop when `inotify` has no active watches. For `>= 32 KiB` page-aligned
+   mapped reads, immutable cursor-hinted streams may read ahead up to `512 KiB`
+   into the Ring 0 clean pool (`OP_SUPPLY`). Positioned reads only round the
+   demand up to the next page. ELF inline mapping reads keep whole-page
+   boundaries and recheck the live cache proof between replies. Adjacent
+   demand-fill runs reuse initialized staging; only an exact read is supplied. The same proof admits clean pages
    on read-only FAT. `PREAD64` with `arg2=VFS_PREAD_HINT_SEQUENTIAL` marks a read
    from the kernel's live cursor without changing positioned wire semantics.
    For an immutable FAT file, a nonzero-offset hinted read of at most 4 KiB
@@ -107,6 +110,159 @@ separately; the debug log itself affects timing. Diagnostic builds can set
 no file pages). The untimed suite checks MAP_PRIVATE COW, MAP_SHARED writes
 in both directions, `msync`, and truncate. Native tests cover same-generation
 reproof, overlap and slot reuse, and losing the proof during a staged copy.
+
+### Desktop startup follow-up (2026-12-14)
+
+[Individual observations](../../benchmarks/evidence/wait-latency-2026-12-14/recheck/startup.tsv)
+are fresh 8-vCPU KVM boots. `b` = control, `c` = mapping/transport and timer
+changes, `f`/`g`/`h` = also Wine collection enumeration (`g` also updates the
+unrelated waitprobe; `h` also serializes the DVM GPU ready line). No syscall
+tracing during these samples. All have
+exit 0 and the parallel boot acceptance line. The two `P` rows add
+`--host-cpu-pressure 50` (8 of 16 allowed host cores); they are stress
+observations, not paired speedups. No persisted OS disk.
+
+- `cargo xtask kvm-smoke --no-build --rustos-vcpus 8 --timeout 90` plus
+  `--launch-desktop kakaotalk.desktop --writable-storage --hold-seconds 12`:
+  `runtimed` launch to next Wayland client acceptance (guest `ts=`) was
+  1.499–2.702 s before, 2.129–2.665 s with transport alone, 0.753–0.886 s
+  with the Wine change. The first non-desktop xdg configure was observed at
+  8.431–9.945 s before vs 7.618–8.212 s after (median 9.188 → 7.948 s).
+  The first **logged slow** partial present was 8.884–10.246 vs 7.869–8.648 s;
+  this is a guest cross-check, not necessarily the first frame. The remaining
+  interval includes an observed ~2 s `NtWaitForMultipleObjects`; no application
+  wait or watchdog was shortened. A separate host Wine comparison linked the
+  staged parser object: the four CJK collections gave identical name bytes,
+  version, signatures, flags and weight for 30 faces. Metadata reads including
+  directories totaled 90,664 bytes vs 93,116,792 bytes of files. Real glyph
+  selection can still require a full view.
+- Same base command plus `--chrome-gpu-launch-probe`: from guest `runtimed`
+  launch to the browser console's UTC `rustos-chrome-webgl: pass` (8 fenced
+  frames, readback and scanout independently required), 5.020–5.352 s before,
+  3.172–5.452 s over all six runs with the new mapping path (median 5.186 →
+  3.837 s). Includes a slower run. These are small sequential cohorts with
+  changing host conditions, not a guaranteed speedup or a test of online
+  browsing. The Wine change does not apply to Chrome.
+
+`host_configure_ms` is the host log-arrival delta from `kvm launch-desktop
+launched` to `xdg first configure sent` (excluding surface 1), sampled every
+5 ms with split lines reassembled. Debug output batches; it is not a guest
+clock or a visible-window guarantee. Neither launch metric includes the
+prior executable snapshot (`snapshot_us` = vfsd guest `total_us`), system
+boot, a completed login or user interaction. Do not add host and guest deltas.
+
+### File-backed demand paging (`VM_OBJECT_FILE_PRIVATE`, 2026-12-15)
+
+Private immutable file mappings (Linux `MAP_PRIVATE` via `mm_broker_ops` and
+Win32 `NtMapViewOfSection` via `nt_dispatch`, lowered to
+`LIBRARY_DEMAND_MIN_MAP_BYTES = 4096`) now publish a lazy
+`VM_OBJECT_FILE_PRIVATE` pager VMA pinned against `library_cache` eviction via
+`FileVmaPins` without pre-reading file bytes or installing PTEs at map time.
+First touch (user page fault or syscall `usermem` / `mlock` / `MADV_POPULATE_*`
+copy) faults through `pagerd` (`LIBRARY_OBJECT_OP_FAULT_QUERY` /
+`LIBRARY_OBJECT_OP_FAULT_SUPPLY` + `VFS_IPC_OP_LIBRARY_READ` up to
+`VFS_LIBRARY_READ_MAX_BYTES = 60 KiB`), pins the maximal contiguous resident
+prefix (`pin_resident_prefix`), and batch-maps the maximal unmapped VMA prefix
+COW. `FatVolume` keeps a stable `immutable_generation` on read-only volumes so
+`MapRegistry` eviction (>1,024 planned files) never breaks `pagerd` identity
+re-attestation; `kernel/compat/src/pager.rs` tracks explicit `PAGER_ACTION_DENY`
+by generation-bound fault token so transient `PAGER_ACTION_RETRY_AFTER` wakes
+never misdeliver SIGSEGV; `library_cache` allows manifest `State::Sealed`
+objects to supersede early-boot `State::Demand` objects without breaking
+existing demand handles and raises capacity to `1024` total / `896` demand
+objects.
+
+Signed KVM evidence (`build/lazy/`, unsealed 8 vCPU idle unless noted;
+controls `bch`/`bch2` and `bka`/`bka2` precede lazy mapping, candidates
+`dch1`–`dch3` and `dka1` share one signed build; all exit 0 with parallel KVM
+acceptance and zero `pager-file-refusal`):
+
+- `1 vCPU --library-map-probe` (`dlib`): passed (`shared frames=45 cow-isolated
+  eof-zero exit-clean leaves=1376 free-drift=14`).
+- `1 vCPU --mmap-cost-probe --mmap-cost-sizes-mib 4,16` (`dmap`): passed with
+  rejoined split `user-debug` parser; `4 MiB`: `mmap_us=133`, `free_before=343079`
+  → `free_after_mmap=343079` (`resident_after_mmap_MiB=0`), `full_ms=18.46`,
+  post-close split + fork COW write isolation + SHA-256 verified; `16 MiB`:
+  `mmap_us=143`, `free_before=341034` → `free_after_mmap=341034` (`0 MiB`),
+  `full_ms=51.39` (down from `87.20 ms` before `60 KiB` reads + prefix pinning).
+- `8 vCPU --chrome-gpu-launch-probe` idle (`bch`/`bch2` vs `dch1`/`dch2`/`dch3`):
+  `snapshot_us` 1,536 / 1,796 ms → 478 / 570 / 589 ms (median 570 ms);
+  `connect_ms` 1,604 / 1,385 ms → 409 / 443 / 443 ms (median 443 ms);
+  `host_configure_ms` 4,045 / 4,422 ms → 1,360 / 1,614 / 1,769 ms (median
+  1,614 ms); `WebGL_ms` 4,978 / 5,082 ms → 2,030 / 2,668 / 2,738 ms (median
+  2,668 ms). Last checkpoint: `faults=3072 mapped_pages=244408` (~955 MiB) with
+  `supplied_bytes≈47.0 MB` (~4.9% read).
+- `8 vCPU kakaotalk.desktop --writable-storage --hold-seconds 12` idle
+  (`bka`/`bka2` vs `dka1`, single post-fix run): `snapshot_us` 220 / 208 ms →
+  82.5 ms; `connect_ms` 1,674 / 1,658 ms → 827 ms; `host_configure_ms`
+  9,842 / 9,993 ms → 7,879 ms; `slow_present_ms` 9,916 / 10,095 ms → 8,323 ms.
+  Last checkpoint: `faults=2560 mapped_pages=51485` (~201 MiB) with
+  `supplied_bytes=101.1 MB`.
+- Not run on the final build (stopped at user request): 50% host CPU pressure
+  candidates (`dchp`/`dkap`), KakaoTalk repeat runs (`dka2`/`dka3`),
+  `waitprobe`/`win-latency-probe` reruns, and the full formal PR seal.
+
+### Ring 0 cached-file hit fast path, multi-worker `pagerd`, and `exec-verity` evaluation (2026-12-15, follow-up)
+
+- **Kept — Ring 0 cache-hit fast path + 4-worker `pagerd` + read-only `clean_cache::bind` + 4 real kernel bug fixes**:
+  - `kernel/mm` (`map_current_prepared_cached_file_cow_at`), `kernel/compat`
+    (`try_pin_resident_prefix_stack` + `try_serve_cached_file_hit_fast`) serve
+    resident `VM_OBJECT_FILE_PRIVATE` cache hits directly at page-fault entry
+    without context-switching to `pagerd` (Chrome `pager-file` dispatches
+    halved from `3,072` in `dch2` to `1,536` in `hch1` for the same
+    `244,408` mapped pages / `46.5 MB` supplied).
+  - `services/pagerd/src/main.rs` runs 4 concurrent fault workers with
+    exclusive `FAULT_IO[0..4]` buffers sharing `CONTROL_ENDPOINT` +
+    `PAGER_LOCK`-guarded `SHARED_PAGER`.
+  - `services/vfsd/src/state_storage.rs` fixed the dead-code condition in
+    `note_open_node_and_bind` (`allow_clean_bind || allow_writable_bind`) so
+    read-only files with a live read map bind to Ring 0 `clean_cache` at `OPEN`
+    time. (Detaching `read_source` in `VFS_IPC_OP_LIBRARY_READ` and routing
+    `cacheable_len` through `read_mapped_file_on` were both tested and removed
+    because they bypassed `file_bytes_cache` / `block_page_cache` and inflated
+    `storaged` readahead stalls.)
+  - Fixed 4 real bugs uncovered during testing:
+    1. `libs/rustos-user-abi/src/pager/region_edit.rs`: `VM_OBJECT_FILE_PRIVATE`
+       may now toggle protections within its admitted `object.rights` ceiling
+       (e.g. `RW -> R -> RW` for Chrome `ProtectedMemory`), still denying any
+       widening past `object.rights` and all W+X.
+    2. `kernel/compat/src/user/syscall/linux/library_object_ops.rs`: `fault_op`
+       now releases `SERVICE_ENDPOINT_REGISTRY_MUTATION` (`class=21`) before
+       acquiring `REGISTRY.lock()` and allocating/copying pages, fixing the
+       multi-worker spinlock contention panic observed at `ipc_ops/subject.rs:28`.
+    3. `kernel/compat/src/pager.rs`: concurrent VMA generation changes
+       (`PagerVmaError::Stale` / `PagerFaultSlotError::Stale`) in
+       `try_serve_cached_file_hit_fast` and `dispatch_file_fault` now return
+       `PopulateOutcome::Retry` instead of misdelivering SIGSEGV.
+    4. `kernel/compat/src/user/syscall/linux/{mm_query_ops.rs,mm_direct_ops.rs}`:
+       switched `RetainedCurrentUserProcessState::with_process_state_mut` sites
+       to `try_with_process_state_mut`, fixing the `kernel/ps/src/multitask/mod.rs:338`
+       panic when a sibling thread crosses an exec/exit boundary.
+- **Evaluated and removed — `exec-verity.bin` 32 KiB lazy executable demand paging**:
+  - Implemented and booted end-to-end (`ech1`, passed Chrome WebGL acceptance):
+    `/apps/chrome/chrome` `snapshot_us` dropped from `570 ms` to `3.5 ms`
+    (156x), while preserving `product-executable-snapshot-sealed` with the
+    bootloader-signed whole-file SHA-256 and per-chunk 32 KiB SHA-256
+    verification in `pagerd`.
+  - **Why removed**: Chrome touches ~211 MB (69%) of its 306.8 MB binary at
+    scattered offsets before first WebGL frame, turning one sequential 567 ms
+    pipelined bulk read (541 MB/s, cached at 0 ms for all child spawns) into
+    `7,680` random 32 KiB faults (`storaged stall_us=4,890 ms`, `depth_cap`
+    collapsed `48 -> 4`), regressing `WebGL_ms` from `2,668 ms` to `8,344 ms`
+    (3.1x slower). Reverted cleanly.
+- **Single-run KVM verification on final build (`build/lazy/`, unsealed)**:
+  - `flib` (`2 vCPU --library-map-probe`) & `fmap` (`2 vCPU --mmap-cost-probe 4,16`,
+    `16 MiB mmap_us=171, sparse_us=29915, full_us=72267, fork_us=1593`): passed.
+  - `hch1` (`8 vCPU --chrome-gpu-launch-probe`, 1 run): passed (`snapshot_us=887 ms`,
+    `connect_ms=1,539 ms`, `host_configure_ms=3,916 ms`, `WebGL_ms=4,921 ms`;
+    `pager-file faults=1,536` vs `3,072` in `dch2`; 0 panics, 0 user faults;
+    host I/O load was elevated on this single run as reflected in `snapshot_us`
+    `887 ms` vs `543 ms` in `fch2`).
+  - `hka1` (`8 vCPU kakaotalk.desktop --writable-storage --hold-seconds 12`, 1 run):
+    passed (`snapshot_us=86.5 ms`, `connect_ms=859 ms`, `host_configure_ms=8,423 ms`,
+    `slow_present_ms=8,883 ms`; 0 `pager-file-refusal`, 0 user faults, 0 panics).
+  - Not run: repeated-run variance cohorts (single run per app per user
+    request) and full formal PR seal.
 
 ### KakaoTalk startup: small reads on read-only FAT
 

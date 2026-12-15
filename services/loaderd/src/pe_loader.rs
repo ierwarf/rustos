@@ -349,40 +349,31 @@ fn materialize_pe_section(
     let raw_size = read_u32(section, 16) as u64;
     let raw_offset = read_u32(section, 20) as u64;
     let characteristics = read_u32(section, 36);
-    let section_size = virtual_size.max(raw_size);
-    if section_size == 0 {
+    let Some(layout) = loaderd::pe_layout::section_layout(
+        virtual_size,
+        virtual_address,
+        raw_size,
+        raw_offset,
+        section_alignment,
+        file_alignment,
+        minimum_section_rva,
+        image.len() as u64,
+        load_base,
+    )
+    .map_err(pe_layout_errno)?
+    else {
         return Ok(());
-    }
-    if virtual_address < minimum_section_rva
-        || !virtual_address.is_multiple_of(section_alignment)
-        || (raw_size != 0 && !raw_offset.is_multiple_of(file_alignment))
-    {
-        return Err(ENOEXEC);
-    }
-    let section_end = virtual_address.checked_add(section_size).ok_or(EOVERFLOW)?;
-    if section_end > image.len() as u64 {
-        return Err(ENOEXEC);
-    }
-    if raw_size != 0 {
-        let raw_end = virtual_address.checked_add(raw_size).ok_or(EOVERFLOW)?;
-        if raw_end > image.len() as u64 {
-            return Err(ENOEXEC);
-        }
-        let start = usize::try_from(virtual_address).map_err(|_| EOVERFLOW)?;
-        let end = usize::try_from(raw_end).map_err(|_| EOVERFLOW)?;
+    };
+    if let Some((copy_start, copy_end)) = layout.copy {
+        let start = usize::try_from(copy_start).map_err(|_| EOVERFLOW)?;
+        let end = usize::try_from(copy_end).map_err(|_| EOVERFLOW)?;
         read_exact_at(fd, raw_offset, &mut image[start..end])?;
     }
-
-    let target_addr = load_base.checked_add(virtual_address).ok_or(EOVERFLOW)?;
-    let page_base = align_down(target_addr, 4096);
-    let page_delta = target_addr.checked_sub(page_base).ok_or(EOVERFLOW)?;
-    let mem_len = align_up(page_delta.checked_add(section_size).ok_or(EOVERFLOW)?, 4096)?;
     let flags = pe_map_flags(characteristics)?;
-    let image_offset = page_base.checked_sub(load_base).ok_or(EOVERFLOW)?;
     sections.push(PeMappedSection {
-        image_offset,
-        target_addr: page_base,
-        mem_len,
+        image_offset: layout.image_offset,
+        target_addr: layout.target_page_base,
+        mem_len: layout.mem_len,
         flags,
     });
     Ok(())
@@ -561,6 +552,13 @@ fn collect_imports(module: &LoadedPeModule) -> Result<Vec<ImportDescriptorGroup>
     Ok(groups)
 }
 
+fn pe_layout_errno(error: loaderd::pe_layout::PeLayoutError) -> i32 {
+    match error {
+        loaderd::pe_layout::PeLayoutError::Malformed => ENOEXEC,
+        loaderd::pe_layout::PeLayoutError::Overflow => EOVERFLOW,
+    }
+}
+
 fn byte_admission_errno(error: ByteAdmissionError) -> i32 {
     match error {
         ByteAdmissionError::AddressOverflow => EOVERFLOW,
@@ -724,13 +722,14 @@ fn build_export_cache(
     let _ = read_c_string_at_rva(image, name_rva)?;
     // The counts are attacker-controlled u32s: prove the tables fit in the
     // image before sizing any allocation from them.
-    let functions_end = (address_of_functions as u64) + u64::from(function_count) * 4;
-    let names_end = (address_of_names as u64) + u64::from(name_count) * 4;
-    let ordinals_end = (address_of_name_ordinals as u64) + u64::from(name_count) * 2;
-    let image_len = image.len() as u64;
-    if functions_end > image_len
-        || (name_count != 0 && (names_end > image_len || ordinals_end > image_len))
-    {
+    if !loaderd::pe_layout::export_tables_fit(
+        address_of_functions,
+        function_count,
+        address_of_names,
+        name_count,
+        address_of_name_ordinals,
+        image.len() as u64,
+    ) {
         return Err(ENOEXEC);
     }
     let mut string_budget = PE_MAX_NAME_TABLE_BYTES;
@@ -790,8 +789,9 @@ fn classify_export_target(
     if rva == 0 {
         return Ok(ExportTarget::Address(0));
     }
-    let export_end = directory.rva.checked_add(directory.size).ok_or(EOVERFLOW)?;
-    if rva >= directory.rva && rva < export_end {
+    if loaderd::pe_layout::export_is_forwarder(rva, directory.rva, directory.size)
+        .map_err(pe_layout_errno)?
+    {
         let forwarder = read_c_string_at_rva(image, rva)?;
         let Some(separator) = forwarder.iter().rposition(|byte| *byte == b'.') else {
             return Err(ENOEXEC);
@@ -821,10 +821,12 @@ fn lookup_export_by_name<'a>(cache: &'a ExportCache, name: &[u8]) -> Option<&'a 
 }
 
 fn lookup_export_by_ordinal(cache: &ExportCache, ordinal: u32) -> Option<&ExportTarget> {
-    if ordinal < cache.ordinal_base {
-        return None;
-    }
-    cache.functions.get((ordinal - cache.ordinal_base) as usize)
+    let index = loaderd::pe_layout::export_ordinal_index(
+        ordinal,
+        cache.ordinal_base,
+        cache.functions.len(),
+    )?;
+    cache.functions.get(index)
 }
 
 fn patch_crt_runtime_exports(

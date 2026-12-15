@@ -1,0 +1,40 @@
+# Scheduling context ExhaustionLatch (Loom+Shuttle) and BoundedRefillQueue (Kani), anchored directly to scheduling_context.rs.
+source	w3_kern_scheduling_context	root	0	kani,loom,shuttle	kernel/ps/src/multitask/scheduler/scheduling_context.rs	ExhaustionLatch single-writer/single-reader slot protocol and BoundedRefillQueue sorted sporadic-server replenishment queue
+rule	w3_kern_scheduling_context	use kernel_object::api::identity::{ObjectIdentity, ObjectKind, ObjectOwner};	// Kernel object identity excluded from latch/refill proofs.
+rule	w3_kern_scheduling_context	pub(super) mod dispatch;	#[cfg(any())] mod runtime_counters_excluded { use super::*;
+rule	w3_kern_scheduling_context	/// A writer reserves the latch before filling either field; a reader reserves	} /// A writer reserves the latch before filling either field; a reader reserves
+rule	w3_kern_scheduling_context	struct ExhaustionLatch {	pub struct ExhaustionLatch {
+rule	w3_kern_scheduling_context	    state: AtomicU8,	    pub state: AtomicU8,
+rule	w3_kern_scheduling_context	const LATCH_EMPTY: u8 = 0;	pub const LATCH_EMPTY: u8 = 0;
+rule	w3_kern_scheduling_context	const LATCH_WRITING: u8 = 1;	pub const LATCH_WRITING: u8 = 1;
+rule	w3_kern_scheduling_context	const LATCH_READY: u8 = 2;	pub const LATCH_READY: u8 = 2;
+rule	w3_kern_scheduling_context	const LATCH_READING: u8 = 3;	pub const LATCH_READING: u8 = 3;
+rule	w3_kern_scheduling_context	    const fn new() -> Self {	    pub const fn new() -> Self {
+rule	w3_kern_scheduling_context	    fn publish(&self, owner: u64, charged_ns: u64) {	    pub fn publish(&self, owner: u64, charged_ns: u64) {
+rule	w3_kern_scheduling_context	    fn take(&self) -> Option<(u64, u64)> {	    pub fn take(&self) -> Option<(u64, u64)> {
+rule	w3_kern_scheduling_context	static EXHAUSTION_LATCH: ExhaustionLatch = ExhaustionLatch::new();	#[cfg(any())] mod latch_static_excluded { use super::*; static EXHAUSTION_LATCH: ExhaustionLatch = ExhaustionLatch::new();
+rule	w3_kern_scheduling_context	/// A fixed upper bound keeps accounting allocation-free on the interrupt path.	} /// A fixed upper bound keeps accounting allocation-free on the interrupt path.
+rule	w3_kern_scheduling_context	pub(super) const MAX_SCHEDULING_CONTEXT_REFILLS: usize = 8;	pub const MAX_SCHEDULING_CONTEXT_REFILLS: usize = 8;
+rule	w3_kern_scheduling_context	struct Refill {	pub struct Refill {
+rule	w3_kern_scheduling_context	    eligible_ns: u64,	    pub eligible_ns: u64,
+rule	w3_kern_scheduling_context	    amount_ns: u64,	    pub amount_ns: u64,
+rule	w3_kern_scheduling_context	struct BoundedRefillQueue {	pub struct BoundedRefillQueue {
+rule	w3_kern_scheduling_context	    entries: [Refill; MAX_SCHEDULING_CONTEXT_REFILLS],	    pub entries: [Refill; MAX_SCHEDULING_CONTEXT_REFILLS],
+rule	w3_kern_scheduling_context	    len: u8,	    pub len: u8,
+rule	w3_kern_scheduling_context	    capacity: u8,	    pub capacity: u8,
+rule	w3_kern_scheduling_context	pub(super) enum BudgetCounterScope {	#[cfg(any())] mod scope_excluded { use super::*; pub enum BudgetCounterScope {
+rule	w3_kern_scheduling_context	impl BoundedRefillQueue {	} impl BoundedRefillQueue {
+rule	w3_kern_scheduling_context	    fn new(capacity: u8) -> Option<Self> {	    pub fn new(capacity: u8) -> Option<Self> {
+rule	w3_kern_scheduling_context	    fn total_ns(&self) -> Option<u64> {	    pub fn total_ns(&self) -> Option<u64> {
+rule	w3_kern_scheduling_context	    fn push_conservative(&mut self, refill: Refill) -> bool {	    pub fn push_conservative(&mut self, refill: Refill) -> bool {
+rule	w3_kern_scheduling_context	    fn pop_eligible(&mut self, now_ns: u64) -> Option<Refill> {	    pub fn pop_eligible(&mut self, now_ns: u64) -> Option<Refill> {
+rule	w3_kern_scheduling_context	    fn next_eligible_ns(&self) -> Option<u64> {	    pub fn next_eligible_ns(&self) -> Option<u64> {
+rule	w3_kern_scheduling_context	pub(super) struct SchedulingContextPolicy {	#[cfg(any())] mod context_excluded { use super::*; pub struct SchedulingContextPolicy {
+rule	w3_kern_scheduling_context	const _SCHEDULING_CONTEXT_NON_TEST_END: () = ();	}
+
+proof	w3-kern-exhaustion-latch-untorn	loom+shuttle	w3_kern_scheduling_context	w3_kern_exhaustion_latch_concurrent_writers_and_reader_yield_untorn_pair	competing publishers and a reader never observe a torn (owner, charged_ns) pair and leave the latch cleanly drained
+proof	w3-kern-exhaustion-latch-recycle	loom+shuttle	w3_kern_scheduling_context	w3_kern_exhaustion_latch_recycle_prevents_write_overtaking_read	a second writer racing a reader's take cannot overwrite owner or charged_ns until the reader releases LATCH_EMPTY
+proof	w3-kern-exhaustion-latch-two-readers	loom+shuttle	w3_kern_scheduling_context	w3_kern_exhaustion_latch_two_readers_consume_once	two concurrent readers racing one publisher consume the latched pair at most once and leave LATCH_EMPTY
+proof	w3-kern-refill-queue-push	kani	w3_kern_scheduling_context	w3_kern_refill_queue_push_preserves_sortedness_conservation_and_merge_rule	for valid sorted queues of capacity 1..3 and any u64 Refill, push_conservative preserves sortedness, exact u128 conservation (no time created or dropped), merge-at-later-eligibility on gaps, and unchanged state on u64 overflow
+proof	w3-kern-refill-queue-pop	kani	w3_kern_scheduling_context	w3_kern_refill_queue_pop_eligible_is_monotone_and_conserving	for valid sorted queues of capacity 1..4 and any u64 now_ns, pop_eligible pops the earliest entry iff eligible_ns <= now_ns, keeps sortedness and zeroed tail, and conserves total_ns
+proof	w3-kern-refill-queue-sequence	kani	w3_kern_scheduling_context	w3_kern_refill_queue_multi_step_sequence_conserves_budget	for three positive u32 pushes then a drain at one u32 timestamp from a fresh capacity-two queue, sortedness, capacity bounds, and exact budget conservation always hold

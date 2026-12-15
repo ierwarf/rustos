@@ -1,0 +1,15 @@
+C UdpRxRecordPublication
+"A visible UDP head carries the initialized record"
+{ cell=0; head=0; }
+
+P0(atomic_int *cell, atomic_int *head) {
+    atomic_store_explicit(cell, 1, memory_order_relaxed);
+    atomic_store_explicit(head, 1, memory_order_release);
+}
+
+P1(atomic_int *cell, atomic_int *head) {
+    int h = atomic_load_explicit(head, memory_order_acquire);
+    int payload = atomic_load_explicit(cell, memory_order_relaxed);
+}
+
+exists (1:h=1 /\ 1:payload=0)

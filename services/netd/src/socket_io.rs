@@ -79,7 +79,11 @@ pub(super) fn handle_recv(request: &NetdIpcRequest, response: &mut NetdIpcRespon
     let mut state = lock_net_state();
     if let Some(inet) = state.inet_sockets.get(&request.socket_token) {
         if inet.transport.is_datagram() {
-            return inet_datagram::recv_in_state(&mut state, request, response);
+            // Dequeuing a datagram frees receive space but sends nothing:
+            // UDP and ICMP advertise no window, so no owner turn is owed.
+            let status = inet_datagram::recv_in_state(&mut state, request, response);
+            state.suppress_local_work_wake();
+            return status;
         }
         // Draining TCP bytes only needs an owner turn when it opens the
         // advertised receive window enough for smoltcp to emit a window update.

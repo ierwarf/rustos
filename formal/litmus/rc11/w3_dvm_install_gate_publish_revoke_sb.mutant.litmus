@@ -1,0 +1,15 @@
+C W3DvmInstallGatePublishRevokeSbMutant
+"Mutant: dropping the SeqCst fence and weakening INSTALLED=0 to Release lets publish_installed miss REVOKED=1 while leaving INSTALLED=1"
+{ installed=0; revoked=0; }
+
+P0(atomic_int *installed, atomic_int *revoked) {
+    atomic_store_explicit(installed, 1, memory_order_release);
+    int seen_revoked = atomic_load_explicit(revoked, memory_order_acquire);
+}
+
+P1(atomic_int *installed, atomic_int *revoked) {
+    atomic_store_explicit(revoked, 1, memory_order_release);
+    atomic_store_explicit(installed, 0, memory_order_release);
+}
+
+exists (0:seen_revoked=0 /\ installed=1)

@@ -742,8 +742,10 @@ fn socket_poll_owns_a_unique_offload_operation() {
 }
 
 #[test]
-fn netd_v10_reference_ack_batch_keeps_the_fixed_header_layout() {
-    assert_eq!(NETD_IPC_ABI_VERSION, 10);
+fn netd_v11_reference_ack_batch_keeps_the_fixed_header_layout() {
+    assert_eq!(NETD_IPC_ABI_VERSION, 11);
+    assert_eq!(super::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF, 1);
+    assert_eq!(super::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF, 2);
     assert_eq!(NETD_IPC_OP_REF_ACK_BATCH, 0x8007);
     assert_eq!(NETD_REF_ACK_BATCH_MAX, 32);
     assert_eq!(size_of::<NetdRefAckWire>(), 32);

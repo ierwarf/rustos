@@ -121,8 +121,8 @@ pub enum PagerRegionEdit {
     /// A replica must fail the whole transaction rather than install part of
     /// it.
     Malformed,
-    /// The edit widens rights the region does not already hold. Rejected
-    /// before any fragment is produced.
+    /// The replacement exceeds the mapping's authority or violates delegated
+    /// W^X. Rejected before any fragment is produced.
     Denied,
 }
 
@@ -255,16 +255,27 @@ pub const fn apply_region_edit(region: PagerVmRegionWire, edit: PagerRangeEdit) 
     if !edit.overlaps(region) {
         return PagerRegionEdit::Untouched(region);
     }
-    // Attenuation only for every delegated object. A replica may narrow the
-    // rights of a span it already owns; it may never hand back more than the
-    // region carried. The one exception is a ring0-owned private anonymous
-    // object: it has no source, provider or delegated rights to exceed, so its
-    // protection is the process's own choice (`RW -> RX` for JIT code, a guard
-    // reopened after `PROT_NONE`). Only owned private anonymous memory may
-    // represent W+X; the kernel separately checks the target MM policy.
+    // Attenuation against the object's delegated ceiling for every delegated
+    // object. A private file mapping (`VM_OBJECT_FILE_PRIVATE`) may toggle
+    // protection within its admitted `object.rights` ceiling (e.g. Chrome
+    // `ProtectedMemory`: `RW -> R -> RW`), never exceeding `object.rights` and
+    // never admitting W+X. Every other delegated object is strictly monotone
+    // narrowing (`prot <= region.prot`). The one exception is a ring0-owned
+    // private anonymous object: it has no source, provider or delegated rights
+    // to exceed, so its protection is the process's own choice (`RW -> RX` for
+    // JIT code, a guard reopened after `PROT_NONE`). Only owned private
+    // anonymous memory may represent W+X; the kernel separately checks the
+    // target MM policy.
     if let Some(prot) = edit.replacement_prot {
-        if (prot & !region.prot != 0 || prot & VM_PROT_WRITE != 0 && prot & VM_PROT_EXECUTE != 0)
-            && !is_owned_private_anonymous(region) {
+        // The old protection is not authority: even a narrowing request
+        // must fit the delegated ceiling if the input replica is inconsistent.
+        let private_file = region.object.object_type == super::VM_OBJECT_FILE_PRIVATE
+            && region.sharing == super::VM_SHARING_PRIVATE;
+        let allowed = is_owned_private_anonymous(region)
+            || (prot & !region.object.rights == 0
+                && !(prot & VM_PROT_WRITE != 0 && prot & VM_PROT_EXECUTE != 0)
+                && (private_file || prot & !region.prot == 0));
+        if !allowed {
             return PagerRegionEdit::Denied;
         }
     }
@@ -376,9 +387,9 @@ const fn editable(region: PagerVmRegionWire) -> bool {
 
 /// Applies the replacement protection to an already-geometry-checked fragment.
 ///
-/// `trimmed` has proved the fragment canonical at the region's original
-/// rights, so the only field changing here is `prot`. It is set without a
-/// second canonicality check on purpose: `PROT_NONE` is a legitimate ring0
+/// `trimmed` checked the original shape and `apply_region_edit` authorized
+/// the replacement. Do not recheck wire canonicality after setting `prot`:
+/// `PROT_NONE` is a legitimate ring0
 /// outcome and is not a canonical wire region, which is precisely why
 /// [`PagerRegionEdit::pager_fragments`] filters it out instead.
 const fn reprotected(fragment: Option<PagerVmRegionWire>, prot: u32) -> Option<PagerVmRegionWire> {
@@ -386,10 +397,8 @@ const fn reprotected(fragment: Option<PagerVmRegionWire>, prot: u32) -> Option<P
         return None;
     };
     fragment.prot = prot;
-    // A ring0-owned anonymous object carries no delegated ceiling. A narrowing
-    // edit leaves its object identity untouched; only a widening edit moves
-    // `object.rights` to the new protection (canonical regions require `prot`
-    // to stay within `object.rights`).
+    // Only an owned anonymous object has no delegated ceiling. Preserve its
+    // identity when the existing rights already cover the replacement.
     if prot & !fragment.object.rights != 0 && is_owned_private_anonymous(fragment) {
         fragment.object.rights = prot;
     }
@@ -707,29 +716,36 @@ mod verification {
             index += 1;
         }
         assert!(tiled == len(&region));
-        // Rights never grow for a delegated object; only an owned private
-        // anonymous object (no provider ceiling) may widen or hold W+X.
+        // Rights never exceed the delegated ceiling; only an owned private
+        // anonymous object (no provider ceiling) may widen past `object.rights`
+        // or hold W+X. Private file mappings may restore protection within
+        // their admitted `object.rights` ceiling (never W+X); all other
+        // delegated objects are strictly monotone narrowing.
         let owned = region.is_owned_private_anonymous();
+        let private_file = region.object.object_type == crate::pager::VM_OBJECT_FILE_PRIVATE
+            && region.sharing == crate::pager::VM_SHARING_PRIVATE;
         let widened = prot & !region.prot != 0 || prot & VM_PROT_WRITE != 0 && prot & VM_PROT_EXECUTE != 0;
         kani::cover!(owned && widened);
         kani::cover!(!owned && !widened);
         if !owned {
-            assert!(!widened);
-            assert!(prot & !region.prot == 0);
+            assert!(!(prot & VM_PROT_WRITE != 0 && prot & VM_PROT_EXECUTE != 0));
+            assert!(prot & !region.object.rights == 0);
+            kani::cover!(private_file && widened);
+            if !private_file {
+                assert!(!widened);
+                assert!(prot & !region.prot == 0);
+            }
         }
-        // The object ceiling still covers the new protection. An owned
-        // anonymous object lifts its own ceiling to the request; a delegated
-        // one is unchanged, and ring0 publishes regions with `prot` inside
-        // `object.rights` (`pager_vma::template_is_canonical`), so a
-        // narrowing edit stays inside the delegated ceiling.
-        let ceiling_holds = region.prot & !region.object.rights == 0;
-        kani::cover!(!owned && ceiling_holds);
+        // The edited fragment must fit its ceiling even for inconsistent
+        // input. Only an owned anonymous object may change the ceiling.
+        kani::cover!(!owned && region.prot & !region.object.rights != 0);
         let mut index = 0;
         while index < count {
             let fragment = fragments[index];
             if fragment.start == covered_lo && fragment.end == covered_hi {
-                if owned || ceiling_holds {
-                    assert!(fragment.prot & !fragment.object.rights == 0);
+                assert!(fragment.prot & !fragment.object.rights == 0);
+                if !owned {
+                    assert!(fragment.object.rights == region.object.rights);
                 }
             }
             index += 1;
@@ -935,6 +951,72 @@ mod tests {
             apply_region_edit(
                 region,
                 PagerRangeEdit::protect(0x10_000, 0x18_000, VM_PROT_READ | VM_PROT_WRITE)
+            ),
+            PagerRegionEdit::Denied
+        );
+    }
+
+    #[test]
+    fn narrowing_cannot_retain_rights_outside_the_delegated_ceiling() {
+        let mut input = region(0x10_000, 0x18_000);
+        input.object.object_type = crate::pager::VM_OBJECT_FILE_PRIVATE;
+        input.object.backing_service = 2;
+        input.object.rights = VM_PROT_READ;
+        for sharing in [VM_SHARING_PRIVATE, crate::pager::VM_SHARING_SHARED] {
+            input.sharing = sharing;
+            assert!(input.is_canonical());
+            let edit = PagerRangeEdit::protect(input.start, input.end, VM_PROT_WRITE);
+            assert_eq!(apply_region_edit(input, edit), PagerRegionEdit::Denied);
+            let repair = PagerRangeEdit::protect(input.start, input.end, VM_PROT_READ);
+            assert!(matches!(
+                apply_region_edit(input, repair),
+                PagerRegionEdit::Replaced(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn private_file_mapping_may_toggle_within_object_ceiling_but_never_exceed_or_rwx() {
+        let mut region = region(0x10_000, 0x18_000);
+        region.object.object_type = crate::pager::VM_OBJECT_FILE_PRIVATE;
+        region.object.backing_service = 2;
+        region.prot = VM_PROT_READ | VM_PROT_WRITE;
+        region.object.rights = VM_PROT_READ | VM_PROT_WRITE;
+
+        // Narrow RW -> R, then restore R -> RW within the admitted RW ceiling.
+        let PagerRegionEdit::Replaced(ro) = apply_region_edit(
+            region,
+            PagerRangeEdit::protect(0x10_000, 0x18_000, VM_PROT_READ),
+        ) else {
+            panic!("private file RW -> R must succeed");
+        };
+        assert_eq!(ro.prot, VM_PROT_READ);
+        assert_eq!(ro.object.rights, VM_PROT_READ | VM_PROT_WRITE);
+        let PagerRegionEdit::Replaced(rw) = apply_region_edit(
+            ro,
+            PagerRangeEdit::protect(0x10_000, 0x18_000, VM_PROT_READ | VM_PROT_WRITE),
+        ) else {
+            panic!("private file R -> RW within ceiling must succeed");
+        };
+        assert_eq!(rw.prot, VM_PROT_READ | VM_PROT_WRITE);
+        assert_eq!(rw.object.rights, VM_PROT_READ | VM_PROT_WRITE);
+
+        // Exceeding ceiling (adding EXEC) or W+X stays denied.
+        assert_eq!(
+            apply_region_edit(
+                ro,
+                PagerRangeEdit::protect(0x10_000, 0x18_000, VM_PROT_READ | VM_PROT_EXECUTE)
+            ),
+            PagerRegionEdit::Denied
+        );
+        assert_eq!(
+            apply_region_edit(
+                ro,
+                PagerRangeEdit::protect(
+                    0x10_000,
+                    0x18_000,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE
+                )
             ),
             PagerRegionEdit::Denied
         );

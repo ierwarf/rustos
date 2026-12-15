@@ -280,14 +280,14 @@ mod tests {
              seq=9 msg=\"milestone name=product-display-ready arg0=0x1 arg1=0x1\"",
             geometry,
         ));
-        assert!(dvm_display_relay_ready(
-            "rustos-dvm-display: peer readiness sent event=ivshmem-msix-uio\n\
-             rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio\n\
-             rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate\n\
-             rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=1 source-path=staged-copy zero-copy=0 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=1",
-            false,
-            geometry,
-        ));
+        let confirmed = "rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio";
+        let admitted = "rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate";
+        let active = "rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=1 source-path=staged-copy zero-copy=0 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=1";
+        assert!(dvm_display_relay_ready(&format!("{confirmed}\n{admitted} scope=completion-worker\n{active}"), false, geometry));
+        assert!(!dvm_display_relay_ready(&format!("{confirmed}\n{admitted}\n{active}"), false, geometry));
+        assert!(!dvm_display_relay_ready(&format!("{confirmed}\n{active}\n{admitted} scope=completion-worker"), false, geometry));
+        let bound = "rustos-dvm-display: recovery v=1 generation=2 attempt=1";
+        assert!(!dvm_display_relay_ready(&format!("{confirmed}\n{admitted} scope=completion-worker\n{bound} state=starting cause=invitation errno=0\n{active}\n{bound} state=ready cause=frame-presented errno=0 frames=1 sequence=1"), false, geometry));
         assert!(!dvm_display_relay_ready(
             "rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 dmabuf-direct-scanout",
             false,
@@ -302,7 +302,7 @@ mod tests {
         ));
         assert!(dvm_display_relay_ready(
             "rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio\n\
-             rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate\n\
+             rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate scope=completion-worker\n\
              rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=1 source-path=dmabuf zero-copy=1 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=0",
             true,
             geometry,
@@ -371,6 +371,10 @@ mod tests {
     fn dvm_gpu_compositor_requires_real_virgl_fences_and_bounded_latency() {
         let ready = "rustos-dvm-gpu: ready contract=1 driver=virtio_gpu renderer=virgl_(AMD_Radeon_780M) backend-class=virtual-staged certification=registered commands=3 gpu-fence=1 acquire-fence=1 prime_us=12000 frames=120 fps_milli=60001 avg_us=400 max_us=900 wall_max_us=1000 frame_hash_a=ac8906df9029660b frame_hash_b=bc8906df9029660b hash-stable=1 hash-dynamic=1 negative=5 software=0 scheduler=rr priority=8 rttime-soft-us=50000 rttime-hard-us=100000 rttime-hard-action=terminate scheduler-restored=normal performance-target=1 scope-public-abi=0 scope-ui-connected=0 scope-scanout=0\nrustos-dvm-gpu: health sequence=1 completion_us=900 acquire-fence=1\nrustos-dvm-gpu: health sequence=2 completion_us=900 acquire-fence=1\nrustos-dvm-gpu: health sequence=3 completion_us=900 acquire-fence=1";
         assert!(dvm_gpu_compositor_ready(ready, VIRTUAL_GPU_EVIDENCE));
+        let kernel_record = format!("[    1.027657] {ready}");
+        assert!(dvm_gpu_compositor_ready(&kernel_record, VIRTUAL_GPU_EVIDENCE));
+        let torn = ready.replace(" avg_us=", "rustos-dvm-block: ready abi=2\n avg_us=");
+        assert!(!dvm_gpu_compositor_ready(&torn, VIRTUAL_GPU_EVIDENCE));
         let options = parse_smoke_options(Vec::<String>::new().into_iter()).unwrap();
         let display_ready = format!("{ready}\nrustos-dvm-display: recovery v=1 generation=7 attempt=1 state=starting cause=invitation errno=0\nrustos-dvm-display: recovery v=1 generation=7 attempt=1 state=ready cause=frame-presented errno=0 frames=1 sequence=1\n");
         assert!(required_dvm_gpu_ready(&options, &display_ready, VIRTUAL_GPU_EVIDENCE),
@@ -1436,7 +1440,7 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         assert!(source.contains("setrlimit(RLIMIT_RTTIME, &bounded_rttime)"));
         assert!(source.contains("guard->saved_policy != SCHED_OTHER"));
         assert!(source.contains("observed_rttime.rlim_cur != guard->saved_rttime.rlim_cur"));
-        assert!(source.contains("return scheduler.fatal ? DISPLAY_SERVE_FATAL"));
+        assert!(source.contains("return completion_worker.restore_errno != 0 ? DISPLAY_SERVE_FATAL"));
         assert!(source.contains("result == DISPLAY_SERVE_FATAL"));
         assert!(source.contains("host_confirmed_peer_ready(shared)"));
         assert!(source.contains("display_scheduler_leave(&scheduler)"));
@@ -1456,13 +1460,18 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         let revoke = source
             .find("fail:\n    if (ready_lock >= 0) {")
             .expect("display failure must revoke readiness");
-        let restore = source[revoke..]
-            .find("display_scheduler_leave(&scheduler)")
-            .expect("display failure must restore its scheduler");
-        assert!(
-            restore > 0,
-            "readiness must be revoked before scheduler restore"
-        );
+        let failure = &source[revoke..];
+        let close_ready = failure.find("close(ready_lock)").unwrap();
+        let stop_worker = failure.find("gpu_completion_stop(&completion_worker)").unwrap();
+        assert!(close_ready < stop_worker);
+        let worker = source.split_once("static void *gpu_completion_main").unwrap().1
+            .split_once("static int gpu_completion_start").unwrap().0;
+        let receive = worker.find("completion_recv(").unwrap();
+        let admit = worker.find("display_scheduler_enter(&scheduler)").unwrap();
+        let write = worker.find("write(request.fd,").unwrap();
+        let reply = worker.find("completion_send(").unwrap();
+        let leave = worker.find("display_scheduler_leave(&scheduler)").unwrap();
+        assert!(receive < admit && admit < write && write < reply && reply < leave);
         assert!(!source.contains("ftruncate(fd, 0)"));
         assert!(!source.contains("unlink(RUSTOS_DVM_DISPLAY_READY_LOCK)"));
         assert!(init.contains("mkdir -p \"$run_dir\" && chmod 0700 \"$run_dir\" || return 1"));

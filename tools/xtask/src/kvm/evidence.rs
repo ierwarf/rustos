@@ -258,6 +258,13 @@ mod display_recovery_tests {
     }
 
     #[test]
+    fn display_rr_overrun_invalidates_an_earlier_ready_record() {
+        let ready = "rustos-dvm-display: recovery v=1 generation=2 attempt=1 state=ready cause=frame-presented errno=0 frames=1 sequence=1";
+        let overrun = "rustos-dvm-display: SIGXCPU RLIMIT_RTTIME soft limit exceeded; hard limit kills the relay";
+        assert_eq!(dvm_display_failure(&format!("{ready}\n{overrun}"), false), Some(overrun.into()));
+    }
+
+    #[test]
     fn linux_oom_kill_invalidates_an_earlier_display_ready_record() {
         let ready = "rustos-dvm-display: recovery v=1 generation=2 attempt=1 state=ready cause=frame-presented errno=0 frames=1 sequence=1";
         let health = "rustos-dvm-gpu: health sequence=308 completion_us=3143 acquire-fence=1";
@@ -315,6 +322,14 @@ fn gpu_compositor_offline_is_transient(line: &str) -> bool {
 }
 
 fn dvm_display_failure(log: &str, physical_gpu: bool) -> Option<String> {
+    // A scheduler overrun invalidates the hold even if it didn't reach the
+    // hard limit. A render-probe success can't attest relay progress.
+    if let Some(line) = log.lines().find(|line| {
+        line.contains("rustos-dvm-display: SIGXCPU RLIMIT_RTTIME soft limit exceeded")
+            || line.contains("rustos-dvm-display: scheduler restore failed")
+    }) {
+        return Some(line.trim().to_owned());
+    }
     // A Linux OOM kill can remove the relay without its normal offline or
     // recovery record. A stale ready record and the separate health-probe
     // process continuing to render are not proof of live desktop scanout.
@@ -476,7 +491,17 @@ fn dvm_display_relay_ready(log: &str, physical_amdgpu: bool, geometry: DisplayGe
         let Some(current) = current_display_attempt_log(log) else { return false; };
         current
     } else { log };
-    let active = current.lines().any(|line| {
+    let mut current = current.lines();
+    // Witness the ordering on the same attempt: confirmed peer, first fenced
+    // present reported by the RR completion worker, then active evidence.
+    if !current.any(|line| line.contains(
+        "rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio",
+    )) || !current.any(|line| line.contains(
+        "rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate scope=completion-worker",
+    )) {
+        return false;
+    }
+    current.any(|line| {
         let has_interrupt = line
             .split_whitespace()
             .find_map(|field| field.strip_prefix("irq_count="))
@@ -503,18 +528,7 @@ fn dvm_display_relay_ready(log: &str, physical_amdgpu: bool, geometry: DisplayGe
             && line.contains("explicit-fence=1")
             && line.contains("scanout_buffers=3")
             && line.contains("cpu-final-compose=0")
-    });
-    active
-        && log.lines().any(|line| {
-            line.contains(
-                "rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio",
-            )
-        })
-        && log.lines().any(|line| {
-            line.contains(
-                "rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate",
-            )
-        })
+    })
 }
 
 /// Guest consoles carry raw bytes (debugcon port 0xe9, Linux serial), so a log
@@ -1638,6 +1652,35 @@ fn stop_guest(guest: &mut Child) {
         let _ = guest.kill();
     }
     let _ = guest.wait();
+}
+
+/// The `netprobe: bench ...` result lines of a `--net-bench` run, in log order,
+/// without the escaped record terminator of rejoined debug-syscall records.
+/// netprobe writes each line to debugcon and to stdout, which the console
+/// also forwards there, so an adjacent repeat is one result.
+fn net_bench_lines(log: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in log.lines() {
+        let Some(start) = line.find("netprobe: bench ") else { continue };
+        let line = &line[start..];
+        let line = line
+            .strip_suffix("\\r\\n")
+            .or_else(|| line.strip_suffix("\\n"))
+            .unwrap_or(line);
+        if lines.last().is_none_or(|last| last != line) {
+            lines.push(line.to_owned());
+        }
+    }
+    lines
+}
+
+fn verify_net_bench_result(lines: &[String]) -> Result<()> {
+    let outcome = lines.iter().rev().find(|line| line.starts_with("netprobe: bench end "));
+    match outcome.map(String::as_str) {
+        Some("netprobe: bench end tcp=ok udp=ok") => Ok(()),
+        Some(status) => bail!("--net-bench: {status}"),
+        None => bail!("--net-bench: netprobe did not report `netprobe: bench end`"),
+    }
 }
 
 // Public-network evidence is separate from the deterministic gateway/ring proof.

@@ -1,0 +1,20 @@
+C CompatServicePublicationSeqlock
+"A validated two-service read must not combine a field of the next publication with the unchanged even sequence"
+{ sequence=0; field=0; }
+
+P0(atomic_int *sequence, atomic_int *field) {
+    // PublicationSeq::begin (odd store, Release fence), Release field store, guard Drop (even store).
+    atomic_store_explicit(sequence, 1, memory_order_release);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(field, 1, memory_order_release);
+    atomic_store_explicit(sequence, 2, memory_order_release);
+}
+
+P1(atomic_int *sequence, atomic_int *field) {
+    // read_begin, PublicationWords::load_raw (Acquire), read_validate (Acquire).
+    int before = atomic_load_explicit(sequence, memory_order_acquire);
+    int seen = atomic_load_explicit(field, memory_order_acquire);
+    int after = atomic_load_explicit(sequence, memory_order_acquire);
+}
+
+exists (1:before=0 /\ 1:seen=1 /\ 1:after=0)

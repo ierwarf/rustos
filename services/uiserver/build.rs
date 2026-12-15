@@ -11,6 +11,8 @@ mod glyph_atlas;
 #[allow(dead_code)]
 #[path = "src/ui_config.rs"]
 mod ui_config;
+#[path = "src/cursor_sprites.rs"]
+mod cursor_sprites;
 
 mod shared {
     include!("../../tools/build_log_cfg.rs");
@@ -32,6 +34,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let logging = shared::read_project_config(&logging_path)?;
     shared::emit_log_cfgs(&logging);
     build_bundled_atlases(&repo_root.join("assets/ui/bundle"))?;
+    println!("cargo:rerun-if-changed=src/cursor_sprites.rs");
+    println!("cargo:rerun-if-changed=assets/cursor/cursor_motion_alpha.bin");
+    let bounds = cursor_sprites::build_texel_bounds().ok_or("empty cursor sprite")?;
+    std::fs::write(PathBuf::from(env::var("OUT_DIR")?).join("cursor_texel_bounds.rs"), format!("{bounds:?}\n"))?;
     Ok(())
 }
 

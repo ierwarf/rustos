@@ -493,7 +493,6 @@ impl PagerFaultDispatchWire {
                 VM_OBJECT_ANONYMOUS => self.zeroed_frame_capability != 0,
                 VM_OBJECT_FILE_PRIVATE | VM_OBJECT_IMAGE_SECTION => {
                     self.zeroed_frame_capability == 0
-                        && self.map_run_pages_offered == 1
                         && self.request.fault_flags == 0
                 }
                 _ => false,
@@ -605,7 +604,7 @@ impl PagerFaultReplyWire {
                 dispatch.request.object.object_type,
                 VM_OBJECT_FILE_PRIVATE | VM_OBJECT_IMAGE_SECTION
             )
-            && self.map_run_pages == 1
+            && self.map_run_pages <= dispatch.map_run_pages_offered as u64
             && self.frame_rights != 0
             && self.frame_rights & !dispatch.granted_frame_rights == 0
             && self.frame_rights & dispatch.request.access as u32 == dispatch.request.access as u32
@@ -867,7 +866,7 @@ mod tests {
         );
         assert!(
             !PagerFaultDispatchWire {
-                map_run_pages_offered: 2,
+                map_run_pages_offered: PAGER_FAULT_RUN_PAGES_MAX + 1,
                 ..dispatch
             }
             .is_canonical()

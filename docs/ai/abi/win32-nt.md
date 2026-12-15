@@ -34,6 +34,23 @@ families to the Korean face of the CJK collection (`fonts::CJK_SANS_LINK`) becau
 GDI has no per-glyph fallback otherwise. Add a value to the table, never to
 `registry.rs`.
 
+### System collection enumeration
+
+Wine win32u reads the directory and `OS/2`, `head` and `name` tables of large
+system `.ttc` files under `Z:\usr\share\fonts` using positioned NT reads.
+`hhea`, bitmap and CFF presence checks require directory entries, not glyph
+bytes. The same OpenType parser handles full images and a bounded reader
+(4 KiB directory, 64 KiB scratch per face reused across at most 32 faces).
+Validate directory, table and name extents before dereferencing; decode all
+faces before registering any. On an unsupported layout or short metadata read
+retry ordinary whole-file enumeration, never pass partial data to FreeType.
+Selection still maps the original file and uses the original face index.
+
+Win32 file-view streaming stages up to 1 MiB at once. The address-space lock
+still covers at most 64 KiB per copy/protect step. Join positive short reads
+at the next exact offset; only a zero read ends the window. Newly mapped pages
+stay zero beyond the valid prefix.
+
 ## Waits, alerts and user APCs
 
 - Waits (`sync.rs`): `wait_attempt` evaluates the objects and the APC queue under
@@ -77,8 +94,18 @@ GDI has no per-glyph fallback otherwise. Add a value to the table, never to
   thread started at creation and `CREATE_SUSPENDED` was not honored.
 - A thread created suspended has suspend count 1; every Windows thread uses `ThreadStopWord` (`kernel/ps/src/multitask/scheduler/thread_stop_protocol.rs`), a linearizable `0..=127` state machine (`STATUS_SUSPEND_COUNT_EXCEEDED` past 127) verified in `formal/ring-proofs.d/win32_stop.tsv`. `NtSuspendThread` raises the count, parks unstarted, ready, running (via reschedule IPI), self, or blocked threads off-CPU, and `NtResumeThread` lowers it, starting/waking the thread when the count hits 0. `NtGetContextThread` and `NtSetContextThread` read and mutate stopped Ring3 `SavedContext` or syscall-blocked `SyscallFrame` registers (GPRs, Control, Segments, FloatingPoint XMM/x87, DebugRegisters) for both self and remote threads (`nt-probe` `suspend.*`, `context.*`).
 - `NtTerminateThread` records its exit status (`thread_exit_codes`); `NtQueryInformationThread`
-  `ThreadBasicInformation` reports it after the thread ended and `STILL_ACTIVE` while it runs.
+  `ThreadBasicInformation` reports it once recorded and `STILL_ACTIVE` while it runs.
   A thread that ended any other way reports 0. The record is dropped with the last handle.
+  `ProcessBasicInformation` of another process likewise prefers the status recorded by
+  `NtTerminateProcess` over liveness.
+- Exit waits: `NtTerminateThread`/`NtTerminateProcess` call `notify_task_exited` *before* the
+  task retires, so the target still reads alive for a short span. `notify_task_exited`
+  records the exit in `WaiterTable::announced_exits` (ring of 64) in the same critical
+  section that collects the waiters, and a thread/process wait probe counts an announced
+  exit as signaled under that lock. Before 2026-12-14 a waiter that sampled "alive" inside
+  that span slept to its timeout: on 8 vCPU `WaitForSingleObject(thread, 10 s)` returned
+  after exactly 10 s (`win-latency-probe` `thread_create_join`). Threads killed by a
+  process exit are announced only as the process exit (tid 0), not per thread.
 
 ## Processes, Jobs, Directory Notification, and Virtual Memory
 

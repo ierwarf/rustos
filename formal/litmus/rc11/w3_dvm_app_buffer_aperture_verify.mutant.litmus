@@ -1,0 +1,15 @@
+C W3DvmAppBufferApertureVerifyMutant
+"Mutant: relaxing Release/Acquire on APERTURE_VERIFIED lets a reader observe verified=1 with an uninitialized base"
+{ base=0; verified=0; }
+
+P0(atomic_int *base, atomic_int *verified) {
+    atomic_store_explicit(base, 1, memory_order_relaxed);
+    atomic_store_explicit(verified, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *base, atomic_int *verified) {
+    int ok = atomic_load_explicit(verified, memory_order_relaxed);
+    int addr = atomic_load_explicit(base, memory_order_relaxed);
+}
+
+exists (1:ok=1 /\ 1:addr=0)

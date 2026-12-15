@@ -22,6 +22,8 @@ extern crate alloc;
 pub mod application_grant;
 pub mod application_jobs;
 pub mod aslr;
+pub mod pe_layout;
+pub mod pe_runtime_bounds;
 pub mod personality_gate;
 pub mod placement;
 pub mod release_attestation;

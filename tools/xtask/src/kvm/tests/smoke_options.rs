@@ -136,7 +136,7 @@
             .find("crate::build::build(config, false)?")
             .expect("smoke lane refreshes the boot image");
         let layout = smoke
-            .find("let layout = prepare_layout(config, &options)?;")
+            .find("let layout = prepare_layout(")
             .expect("smoke lane layout");
         assert!(build < layout);
 

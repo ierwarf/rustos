@@ -1,0 +1,15 @@
+# The actual allocation-free parser emits effects to plan; Kani covers it and the in-place fold, native tests include Vec and sorting.
+source	w3_kern_exec_sync	root	0	kani	kernel/compat/src/user/sysops/virtgpu_render/exec_sync.rs	Virgl EXECBUFFER upload/readback range planner, copy_extent overflow arithmetic, and range merger
+rule	w3_kern_exec_sync	pub(super)	pub
+rule	w3_kern_exec_sync	fn copy_extent(	pub fn copy_extent(
+rule	w3_kern_exec_sync	fn merge(	pub fn merge(
+rule	w3_kern_exec_sync	fn coalesce_sorted(	pub fn coalesce_sorted(
+rule	w3_kern_exec_sync	fn visit_transfers(	pub fn visit_transfers(
+mirror	w3_kern_exec_sync	kernel/compat/src/user/sysops/virtgpu_render/exec_sync.rs	let valid = visit_transfers(commands, listed, known,
+mirror	w3_kern_exec_sync	kernel/compat/src/user/sysops/virtgpu_render/exec_sync.rs	let used = coalesce_sorted(&mut ranges);
+proof	w3-kern-exec-sync-copy-extent	kani	w3_kern_exec_sync	w3_kern_exec_sync_copy_extent_total_and_exact	all u32 targets, widths and strides; representative heights, depths and element sizes including zero and u32::MAX; buffer exactness, texture lower bounds and overflow safety
+proof	w3-kern-exec-sync-merge	kani	w3_kern_exec_sync	w3_kern_exec_sync_merge_sorts_disjoints_and_preserves_coverage	all relative orders of four start-sorted intervals and a probe (4-bit ranks at both u64 boundaries); fold preserves pointwise coverage and emits strictly disjoint nonempty intervals
+proof	w3-kern-exec-sync-plan-arbitrary	kani	w3_kern_exec_sync	w3_kern_exec_sync_plan_arbitrary_small_stream_is_total_and_safe	any byte stream up to 12 bytes and two listed resources; unaligned streams refused and no partial-range effect possible
+proof	w3-kern-exec-sync-plan-transfers	kani	w3_kern_exec_sync	w3_kern_exec_sync_plan_transfer_commands_are_total_and_safe	one full or truncated TRANSFER3D or COPY_TRANSFER3D with symbolic offsets and widths and height/depth 0..3 over two objects; exact refusal, in-bounds ranges and readback direction
+proof	w3-kern-exec-sync-composition	exhaustive	w3_kern_exec_sync	w3_exec_sync_full_planner_and_sort	end-to-end planner on all two-transfer sequences over four offsets and widths, both directions, both mapping states and malformed tails; all four-range orders over four endpoints
+proof	w3-kern-exec-sync-layout	exhaustive	w3_kern_exec_sync	w3_exec_sync_strides_and_overflow	compare copy_extent against a wide reference including every small stride/extent combination and upper-boundary cases

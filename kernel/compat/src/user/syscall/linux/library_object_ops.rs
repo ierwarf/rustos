@@ -45,6 +45,9 @@ pub(super) fn control(args_ptr: u64) -> u64 {
         if !args.is_canonical() {
             return Err(LINUX_EINVAL);
         }
+        if matches!(args.op, rustos_user_abi::syscall::LIBRARY_OBJECT_OP_FAULT_QUERY | rustos_user_abi::syscall::LIBRARY_OBJECT_OP_FAULT_SUPPLY) {
+            return fault_control(pid, &args);
+        }
         if args.op == LIBRARY_OBJECT_OP_PRESSURE {
             // Read-only counters for the pager's retention policy; no registry
             // mutation and no lease closure, so nothing to unwind.
@@ -81,6 +84,104 @@ pub(super) fn control(args_ptr: u64) -> u64 {
         }
         control_op(pid, &args, &[])
     })())
+}
+
+/// The token names one live worker assignment, not a free-standing right to
+/// add pages to any file. No cache lock spans a copy or the pager's VFS call.
+fn fault_control(pid: u64, args: &RustosLibraryObjectArgs) -> LinuxResult<u64> {
+    use rustos_user_abi::syscall::{LibraryFaultReadWire, LIBRARY_OBJECT_OP_FAULT_QUERY, VFS_IPC_PATH_CAPACITY};
+    use crate::library_cache::GapClaim;
+    let fault = multitask::pager_fault_snapshot(args.object).map_err(|_| LINUX_ESTALE)?;
+    if fault.state != multitask::PagerFaultState::DispatchedToPager
+        || Some(fault.dispatch_owner_task_id) != multitask::current_task_id() {
+        return Err(LINUX_EPERM);
+    }
+    let req = fault.request;
+    let group = multitask::fault_charge_group(req).ok_or(LINUX_ESTALE)?;
+    let query = args.op == LIBRARY_OBJECT_OP_FAULT_QUERY;
+    let mut plan = LibraryFaultReadWire {
+        file: Default::default(), path_len: 0, path: [0; VFS_IPC_PATH_CAPACITY],
+    };
+    let mut bytes = alloc::vec::Vec::new();
+    if !query {
+        let count = args.payload_len as usize;
+        bytes.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM)?;
+        bytes.resize(count, 0);
+        read_user_bytes(args.payload_ptr, &mut bytes)?;
+        frame_source::reclaim_frame_sources(32);
+    }
+    // Snapshot the live pager lease briefly, then drop the global service
+    // registry lock before acquiring `REGISTRY` and allocating/copying pages so
+    // concurrent pagerd workers never stall unrelated IPC callers on class=21.
+    let owner = ipc_ops::with_owned_service_lease(pid, IPC_SERVICE_PAGERD, |slot, generation| {
+        FrameSourceOwner { service_slot: slot, service_generation: generation }
+    })
+    .ok_or(LINUX_EPERM)?;
+    let token = (|| {
+        let mut registry = REGISTRY.lock();
+        let (object, hit, file, path) = registry.fault_source(&req, owner)?;
+        if query {
+            if hit == 0 {
+                plan.file = file;
+                plan.path_len = path.len() as u64;
+                plan.path[..path.len()].copy_from_slice(path.as_bytes());
+            }
+            return Ok(hit);
+        }
+        let fault_page = req.object_offset / PAGE_BYTES;
+        let supply_first = args.page_index;
+        let start_offset = supply_first.checked_mul(PAGE_BYTES).ok_or(LibraryError::Invalid)?;
+        let end = start_offset.checked_add(args.payload_len).ok_or(LibraryError::Invalid)?;
+        let supply_pages = args.payload_len.div_ceil(PAGE_BYTES);
+        if args.identity.file != file
+            || end > file.len
+            || (end != file.len && end % PAGE_BYTES != 0)
+            || fault_page < supply_first
+            || fault_page >= supply_first.saturating_add(supply_pages)
+        {
+            return Err(LibraryError::Invalid);
+        }
+        if hit != 0 { return Ok(hit); }
+        let mut cursor = supply_first;
+        let limit = supply_first + supply_pages;
+        while cursor < limit {
+            match registry.claim_gap(&KernelSources, object, cursor, limit, limit - cursor)? {
+                GapClaim::Done => break,
+                GapClaim::Wait { .. } => break,
+                GapClaim::Run { start, pages, .. } => {
+                    let mut filled_all = true;
+                    for i in 0..pages {
+                        let rel_page = (start + i - supply_first) as usize;
+                        let byte_start = rel_page * PAGE_BYTES as usize;
+                        let byte_end = (byte_start + PAGE_BYTES as usize).min(bytes.len());
+                        let page = &bytes[byte_start..byte_end];
+                        match registry.supply_claimed(&KernelSources, object, owner, start + i, group, page) {
+                            Ok(_) => crate::library_cache::note_lazy_read(page.len()),
+                            Err(error) => {
+                                registry.unclaim(object, start + i, pages - i);
+                                if start + i <= fault_page {
+                                    return Err(error);
+                                }
+                                filled_all = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !filled_all {
+                        break;
+                    }
+                    cursor = start + pages;
+                }
+            }
+        }
+        let (_, resolved, _, _) = registry.fault_source(&req, owner)?;
+        if resolved == 0 {
+            return Err(LibraryError::Incomplete);
+        }
+        Ok(resolved)
+    })().map_err(library_errno)?;
+    if query && token == 0 { write_user_struct(args.payload_ptr, &plan)?; }
+    Ok(token)
 }
 
 fn control_op(pid: u64, args: &RustosLibraryObjectArgs, payload: &[u8]) -> LinuxResult<u64> {

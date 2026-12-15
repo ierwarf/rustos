@@ -1,0 +1,15 @@
+C W3DvmInstallGatePublishGeometry
+"Installer Release-stores pool geometry before Release-storing INSTALLED=1; any reader that Acquire-loads INSTALLED=1 observes the published geometry"
+{ geom=0; installed=0; }
+
+P0(atomic_int *geom, atomic_int *installed) {
+    atomic_store_explicit(geom, 1, memory_order_release);
+    atomic_store_explicit(installed, 1, memory_order_release);
+}
+
+P1(atomic_int *geom, atomic_int *installed) {
+    int ok = atomic_load_explicit(installed, memory_order_acquire);
+    int g = atomic_load_explicit(geom, memory_order_acquire);
+}
+
+exists (1:ok=1 /\ 1:g=0)

@@ -21,12 +21,13 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 #[cfg(not(test))]
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use region_admission::{RegionAdmission, RegionRefs};
 
 mod endpoint_priority;
 mod endpoint_receive;
 pub(crate) mod queued_timing;
 mod receiver_reservation;
+mod region_admission;
 mod reply_mirror;
 mod reply_publication;
 mod shared_region_hold;
@@ -578,7 +579,7 @@ struct SharedRegionObject {
     byte_len: usize,
     owner_process_id: Option<u64>,
     bytes: Vec<u8>,
-    references: AtomicUsize,
+    references: RegionRefs,
 }
 
 #[cfg(not(test))]
@@ -587,28 +588,16 @@ struct SharedRegionObject {
     owner_process_id: Option<u64>,
     phys_start: u64,
     page_count: usize,
-    references: AtomicUsize,
+    references: RegionRefs,
 }
 
 impl SharedRegionObject {
     fn try_retain(&self) -> bool {
-        self.references
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |references| {
-                (references != 0)
-                    .then(|| references.checked_add(1))
-                    .flatten()
-            })
-            .is_ok()
+        self.references.try_retain()
     }
 
     fn release(&self) -> bool {
-        // ORDERING: every retain/release runs inside `SHARED_REGIONS.with`, i.e. under
-        // the IpcRegion slab lock, and the last-reference teardown re-takes that lock in
-        // `remove`; the lock already orders all holders' accesses before the reclaim.
-        // Release is kept so the count stays correct if used outside the lock.
-        let previous = self.references.fetch_sub(1, Ordering::Release);
-        assert!(previous != 0, "shared-region reference underflow");
-        previous == 1
+        self.references.release()
     }
 }
 
@@ -1056,8 +1045,7 @@ static SHARED_REGION_RECLAIMS: TrackedSpinLock<
     SharedRegionReclaimQueue,
     { LockClass::IpcRegionReclaim as u8 },
 > = TrackedSpinLock::new(SharedRegionReclaimQueue::new());
-static SHARED_REGION_ADMITTED: AtomicUsize = AtomicUsize::new(0);
-static SHARED_REGION_BYTES_ADMITTED: AtomicUsize = AtomicUsize::new(0);
+static SHARED_REGION_ADMISSION: RegionAdmission = RegionAdmission::new();
 static SHARED_REGION_QUOTAS: TrackedSpinLock<
     SharedRegionQuotaTable,
     { LockClass::IpcRegionQuota as u8 },
@@ -1115,42 +1103,18 @@ fn reserve_shared_region_admission(
     owner_process_id: Option<u64>,
     byte_len: usize,
 ) -> Result<(), IpcError> {
-    if SHARED_REGION_ADMITTED
-        // ORDERING: AcqRel CAS-loop reserves one object slot against the hard cap. The
-        // counter only bounds admission; the object itself is published later by the
-        // slab insert under its lock, so no other data rides on this ordering.
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |admitted| {
-            if admitted >= MAX_SHARED_REGION_OBJECTS {
-                return None;
-            }
-            Some(admitted + 1)
-        })
-        .is_err()
-    {
-        return Err(IpcError::NoMemory);
-    }
-    if SHARED_REGION_BYTES_ADMITTED
-        // ORDERING: AcqRel CAS-loop reserves the byte budget against the global cap;
-        // admission accounting only, paired with the AcqRel decrement in release.
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |admitted| {
-            admitted
-                .checked_add(byte_len)
-                .filter(|bytes| *bytes <= MAX_SHARED_REGION_TOTAL_BYTES)
-        })
-        .is_err()
-    {
-        // ORDERING: AcqRel rollback of the object-slot reservation taken above when the
-        // byte budget is refused; undoes exactly this caller's increment.
-        SHARED_REGION_ADMITTED.fetch_sub(1, Ordering::AcqRel);
+    if !SHARED_REGION_ADMISSION.reserve(
+        MAX_SHARED_REGION_OBJECTS,
+        MAX_SHARED_REGION_TOTAL_BYTES,
+        byte_len,
+    ) {
         return Err(IpcError::NoMemory);
     }
     if let Some(process_id) = owner_process_id
         && let Err(error) = SHARED_REGION_QUOTAS.lock().reserve(process_id, byte_len)
     {
-        // ORDERING: AcqRel rollback of this caller's byte reservation when the
-        // per-process quota refuses; counters are admission-only accounting.
-        SHARED_REGION_BYTES_ADMITTED.fetch_sub(byte_len, Ordering::AcqRel);
-        SHARED_REGION_ADMITTED.fetch_sub(1, Ordering::AcqRel);
+        // The per-process quota refused: return this caller's reservation.
+        SHARED_REGION_ADMISSION.release(byte_len);
         return Err(error);
     }
     Ok(())
@@ -1160,17 +1124,7 @@ fn release_shared_region_admission(owner_process_id: Option<u64>, byte_len: usiz
     if let Some(process_id) = owner_process_id {
         SHARED_REGION_QUOTAS.lock().release(process_id, byte_len);
     }
-    // ORDERING: AcqRel decrement returns this region's byte budget; the previous
-    // value is only checked for underflow, and no data depends on it.
-    let previous_bytes = SHARED_REGION_BYTES_ADMITTED.fetch_sub(byte_len, Ordering::AcqRel);
-    assert!(
-        previous_bytes >= byte_len,
-        "shared-region admission byte count underflow"
-    );
-    // ORDERING: AcqRel decrement returns the object slot; checked for underflow
-    // only, and the freed capacity carries no other published state.
-    let previous = SHARED_REGION_ADMITTED.fetch_sub(1, Ordering::AcqRel);
-    assert!(previous != 0, "shared-region admission count underflow");
+    SHARED_REGION_ADMISSION.release(byte_len);
 }
 
 #[cfg(test)]
@@ -1199,7 +1153,7 @@ fn create_shared_region_with_owner(
         byte_len,
         owner_process_id,
         bytes: alloc::vec![0_u8; byte_len],
-        references: AtomicUsize::new(1),
+        references: RegionRefs::new(1),
     });
 
     #[cfg(not(test))]
@@ -1229,7 +1183,7 @@ fn create_shared_region_with_owner(
             owner_process_id,
             phys_start: phys_start.as_u64(),
             page_count,
-            references: AtomicUsize::new(1),
+            references: RegionRefs::new(1),
         })
     })();
 

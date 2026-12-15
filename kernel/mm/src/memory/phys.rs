@@ -1715,28 +1715,74 @@ fn boot_memory_map(boot_info: &BootInfo) -> &'static [BootMemoryRegion] {
 fn usable_region_spans<'a>(
     regions: &'a [BootMemoryRegion],
 ) -> impl Iterator<Item = (u64, usize)> + 'a {
-    regions.iter().filter_map(|region| {
-        if region.kind != BootMemoryKind::Usable || region.page_count == 0 {
-            return None;
-        }
+    regions
+        .iter()
+        .flat_map(move |region| usable_region_pieces(regions, usable_region_bounds(region)))
+}
 
-        // Physical zero is the absent-root / absent-frame sentinel used by
-        // page tables and the pager. Never place metadata or lend a frame there.
-        let start = align_up(region.phys_start, PAGE_SIZE)?
-            .clamp(PAGE_SIZE, DIRECT_MAP_PHYS_LIMIT);
-        let end = region
-            .page_count
-            .checked_mul(PAGE_SIZE)
-            .and_then(|bytes| region.phys_start.checked_add(bytes))
-            .map(|end| align_down(end, PAGE_SIZE))
-            .unwrap_or(0)
-            .min(DIRECT_MAP_PHYS_LIMIT);
-        if end <= start {
-            return None;
-        }
+/// Page-aligned bounds of one `Usable` entry, trimmed to the direct map.
+fn usable_region_bounds(region: &BootMemoryRegion) -> Option<(u64, u64)> {
+    if region.kind != BootMemoryKind::Usable || region.page_count == 0 {
+        return None;
+    }
 
-        let page_count = ((end - start) / PAGE_SIZE) as usize;
-        (page_count != 0).then_some((start, page_count))
+    // Physical zero is the absent-root / absent-frame sentinel used by
+    // page tables and the pager. Never place metadata or lend a frame there.
+    let start = align_up(region.phys_start, PAGE_SIZE)?.clamp(PAGE_SIZE, DIRECT_MAP_PHYS_LIMIT);
+    let end = region
+        .page_count
+        .checked_mul(PAGE_SIZE)
+        .and_then(|bytes| region.phys_start.checked_add(bytes))
+        .map(|end| align_down(end, PAGE_SIZE))
+        .unwrap_or(0)
+        .min(DIRECT_MAP_PHYS_LIMIT);
+    (end > start).then_some((start, end))
+}
+
+/// Splits one usable span around every non-usable entry that overlaps it.
+///
+/// Firmware maps are not guaranteed to be disjoint (BIOS e820 tables place
+/// ACPI and reserved ranges inside a usable entry), and the most restrictive
+/// claim must win: handing a reserved, ACPI or MMIO frame to the general
+/// allocator would let it be zeroed or reused while a device or the firmware
+/// still owns it. Pieces are produced in address order without allocating
+/// because this runs before the heap exists.
+fn usable_region_pieces<'a>(
+    regions: &'a [BootMemoryRegion],
+    bounds: Option<(u64, u64)>,
+) -> impl Iterator<Item = (u64, usize)> + 'a {
+    let (mut cursor, end) = bounds.unwrap_or((0, 0));
+    core::iter::from_fn(move || {
+        while cursor < end {
+            let blocker = regions
+                .iter()
+                .filter(|other| other.kind != BootMemoryKind::Usable && other.page_count != 0)
+                .filter_map(|other| {
+                    let blocker_start = align_down(other.phys_start, PAGE_SIZE);
+                    let blocker_end = other
+                        .page_count
+                        .checked_mul(PAGE_SIZE)
+                        .and_then(|bytes| other.phys_start.checked_add(bytes))
+                        .and_then(|end| align_up(end, PAGE_SIZE))
+                        .unwrap_or(u64::MAX);
+                    (blocker_start < end && blocker_end > cursor)
+                        .then_some((blocker_start.max(cursor), blocker_end))
+                })
+                .min_by_key(|&(blocker_start, _)| blocker_start);
+            let (piece_end, resume) = match blocker {
+                Some((blocker_start, blocker_end)) => (blocker_start, blocker_end),
+                None => (end, end),
+            };
+            let piece_start = cursor;
+            cursor = resume;
+            if piece_end > piece_start {
+                return Some((
+                    piece_start,
+                    ((piece_end - piece_start) / PAGE_SIZE) as usize,
+                ));
+            }
+        }
+        None
     })
 }
 
@@ -2013,7 +2059,7 @@ mod tests {
         let regions = [
             BootMemoryRegion {
                 phys_start: 0,
-                page_count: 4,
+                page_count: 2,
                 kind: BootMemoryKind::Reserved,
                 _reserved0: 0,
             },
@@ -2036,6 +2082,48 @@ mod tests {
             spans,
             alloc::vec![(0x2000, 3), (DIRECT_MAP_PHYS_LIMIT - PAGE_SIZE, 1)]
         );
+    }
+
+    #[test]
+    fn usable_region_spans_exclude_overlapping_withheld_ranges() {
+        let region = |phys_start, page_count, kind| BootMemoryRegion {
+            phys_start,
+            page_count,
+            kind,
+            _reserved0: 0,
+        };
+        let regions = [
+            region(0x10_000, 16, BootMemoryKind::Usable),
+            // Interior hole, a range reaching past the end, a range that
+            // starts before the usable entry, and an unsorted duplicate.
+            region(0x13_000, 2, BootMemoryKind::AcpiReclaim),
+            region(0x1e_000, 4, BootMemoryKind::Mmio),
+            region(0x0f_000, 2, BootMemoryKind::Reserved),
+            region(0x13_000, 1, BootMemoryKind::Reserved),
+            region(0x40_000, 0, BootMemoryKind::Reserved),
+        ];
+
+        let spans: alloc::vec::Vec<_> = usable_region_spans(&regions).collect();
+        assert_eq!(spans, alloc::vec![(0x11_000, 2), (0x15_000, 9)]);
+    }
+
+    #[test]
+    fn usable_region_spans_fully_covered_entry_yields_nothing() {
+        let regions = [
+            BootMemoryRegion {
+                phys_start: 0x20_000,
+                page_count: 4,
+                kind: BootMemoryKind::Usable,
+                _reserved0: 0,
+            },
+            BootMemoryRegion {
+                phys_start: 0x1f_000,
+                page_count: 8,
+                kind: BootMemoryKind::Reserved,
+                _reserved0: 0,
+            },
+        ];
+        assert_eq!(usable_region_spans(&regions).count(), 0);
     }
 
     #[test]

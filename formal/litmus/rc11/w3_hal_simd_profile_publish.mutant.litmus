@@ -1,0 +1,27 @@
+C W3HalSimdProfilePublishMutant
+"Weakening SIMD_MODE and SIMD_PROFILE_STATE stores to relaxed allows AP or direct save/restore reader to observe torn XSTATE_MASK or byte size"
+{ state=0; mode=1; mask=3; bytes=512; uninit=0; }
+
+P0(atomic_int *state, atomic_int *mode, atomic_int *mask, atomic_int *bytes, int *uninit) {
+    int claimed = atomic_compare_exchange_strong_explicit(state, uninit, 1, memory_order_acq_rel, memory_order_acquire);
+    if (claimed) {
+        atomic_store_explicit(mask, 231, memory_order_relaxed);
+        atomic_store_explicit(bytes, 2688, memory_order_relaxed);
+        atomic_store_explicit(mode, 2, memory_order_relaxed);
+        atomic_store_explicit(state, 2, memory_order_relaxed);
+    }
+}
+
+P1(atomic_int *state, atomic_int *mode, atomic_int *mask, atomic_int *bytes) {
+    int st = atomic_load_explicit(state, memory_order_acquire);
+    int m1 = atomic_load_explicit(mode, memory_order_relaxed);
+    int k1 = atomic_load_explicit(mask, memory_order_relaxed);
+    int b1 = atomic_load_explicit(bytes, memory_order_relaxed);
+}
+
+P2(atomic_int *mode, atomic_int *mask) {
+    int m2 = atomic_load_explicit(mode, memory_order_acquire);
+    int k2 = atomic_load_explicit(mask, memory_order_relaxed);
+}
+
+exists ((1:st=2 /\ (1:m1=1 \/ 1:k1=3 \/ 1:b1=512)) \/ (2:m2=2 /\ 2:k2=3))

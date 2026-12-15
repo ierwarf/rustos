@@ -1,0 +1,15 @@
+C W3SvcAdmissionRegisterPublishMutant
+"Mutant: Relaxed CAS and Relaxed slot load allow report_changes to observe a published class pointer with stale high_water=0"
+{ slot=0; high_water=0; expected=0; }
+
+P0(atomic_int *slot, atomic_int *high_water, int *expected) {
+    atomic_store_explicit(high_water, 1, memory_order_relaxed);
+    int won = atomic_compare_exchange_strong_explicit(slot, expected, 1, memory_order_relaxed, memory_order_relaxed);
+}
+
+P1(atomic_int *slot, atomic_int *high_water) {
+    int ptr = atomic_load_explicit(slot, memory_order_relaxed);
+    int hw = atomic_load_explicit(high_water, memory_order_relaxed);
+}
+
+exists (1:ptr=1 /\ 1:hw=0)

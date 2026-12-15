@@ -23,14 +23,20 @@
 //!   global TLB shootdown completes.
 //! - **Evidence:** Unit tests in `kernel_stack::tests` and KVM guard-fault runs.
 
-#[cfg(any(rustos_boot_image, test))]
-use alloc::boxed::Box;
 #[cfg(not(rustos_boot_image))]
 use alloc::vec::Vec;
-#[cfg(any(rustos_boot_image, test))]
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 #[cfg(rustos_boot_image)]
-use core::sync::atomic::AtomicPtr;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+
+// TEST-HARNESS: host tests use only part of the boot-image free list; the ring lane uses both.
+#[cfg(any(rustos_boot_image, test))]
+#[cfg_attr(not(rustos_boot_image), allow(dead_code))]
+mod protocol;
+#[cfg(rustos_boot_image)]
+use self::protocol::{
+    CHUNK_SIZE, EmergencyFrames, MetaChunk, NO_FREE_SLOT, SLOT_ACTIVE, SlotMeta, VslotPool, chunk,
+    demand_commit_pte, ensure_chunk, install_precommit_pte, take_pte,
+};
 
 #[cfg(rustos_boot_image)]
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
@@ -54,21 +60,10 @@ pub const KERNEL_STACK_PRECOMMIT_BYTES: usize = 32 * 1024;
 
 #[cfg(rustos_boot_image)]
 const MAX_USABLE_PAGES: usize = KERNEL_STACK_DEFAULT_USABLE_BYTES / KERNEL_STACK_PAGE_SIZE;
-#[cfg(any(rustos_boot_image, test))]
-const CHUNK_SIZE: usize = 256;
 #[cfg(rustos_boot_image)]
 const NUM_CHUNKS: usize = 1024;
 #[cfg(rustos_boot_image)]
 const MAX_STACK_SLOTS: usize = CHUNK_SIZE * NUM_CHUNKS;
-#[cfg(any(rustos_boot_image, test))]
-const NO_FREE_SLOT: u32 = u32::MAX;
-
-#[cfg(any(rustos_boot_image, test))]
-const SLOT_FREE: u8 = 0;
-#[cfg(rustos_boot_image)]
-const SLOT_ACTIVE: u8 = 1;
-#[cfg(rustos_boot_image)]
-const SLOT_RECLAIMING: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KernelStackFaultDiagnostic {
@@ -90,43 +85,6 @@ pub enum KernelStackFaultOutcome {
     NotKernelStack,
 }
 
-#[cfg(any(rustos_boot_image, test))]
-#[repr(C)]
-struct SlotMeta {
-    state: AtomicU8,
-    pt_phys: AtomicU64,
-    task_id: AtomicU64,
-    task_slot: AtomicU32,
-    usable_len: AtomicU32,
-    committed_pages: AtomicU32,
-    next_free: AtomicU32,
-}
-
-#[cfg(any(rustos_boot_image, test))]
-struct MetaChunk {
-    slots: [SlotMeta; CHUNK_SIZE],
-}
-
-#[cfg(any(rustos_boot_image, test))]
-impl MetaChunk {
-    fn boxed() -> Box<Self> {
-        let layout = alloc::alloc::Layout::new::<Self>();
-        // SAFETY: `MetaChunk` is an array of all-zero-valid atomics except
-        // `next_free = NO_FREE_SLOT` (`u32::MAX`), initialized in-place below.
-        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<Self>();
-        if raw.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-        // SAFETY: `raw` is a fresh unique allocation properly aligned for `MetaChunk`.
-        unsafe {
-            for slot in &(*raw).slots {
-                slot.next_free.store(NO_FREE_SLOT, Ordering::Relaxed);
-            }
-            Box::from_raw(raw)
-        }
-    }
-}
-
 #[cfg(rustos_boot_image)]
 static META_CHUNKS: [AtomicPtr<MetaChunk>; NUM_CHUNKS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; NUM_CHUNKS];
@@ -136,8 +94,7 @@ fn meta_for(vslot: usize) -> Option<&'static SlotMeta> {
     if vslot >= MAX_STACK_SLOTS {
         return None;
     }
-    // ORDERING: Acquire pairs with Release chunk publication in `ensure_meta_chunk`.
-    let ptr = META_CHUNKS[vslot / CHUNK_SIZE].load(Ordering::Acquire);
+    let ptr = chunk(&META_CHUNKS[vslot / CHUNK_SIZE]);
     if ptr.is_null() {
         return None;
     }
@@ -150,61 +107,21 @@ fn ensure_meta_chunk(vslot: usize) -> Option<&'static SlotMeta> {
     if vslot >= MAX_STACK_SLOTS {
         return None;
     }
-    let chunk_idx = vslot / CHUNK_SIZE;
-    // ORDERING: Acquire pairs with Release chunk publication below.
-    let existing = META_CHUNKS[chunk_idx].load(Ordering::Acquire);
-    let ptr = if !existing.is_null() {
-        existing
-    } else {
-        let candidate = Box::into_raw(MetaChunk::boxed());
-        // ORDERING: AcqRel publishes initialized chunk contents to lock-free readers.
-        match META_CHUNKS[chunk_idx].compare_exchange(
-            core::ptr::null_mut(),
-            candidate,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => candidate,
-            Err(winner) => {
-                // SAFETY: `candidate` lost publication race and is uniquely owned.
-                unsafe {
-                    drop(Box::from_raw(candidate));
-                }
-                winner
-            }
-        }
-    };
+    let ptr = ensure_chunk(&META_CHUNKS[vslot / CHUNK_SIZE], MetaChunk::boxed);
     // SAFETY: `ptr` points to a permanently published `MetaChunk`.
     Some(unsafe { &(*ptr).slots[vslot % CHUNK_SIZE] })
 }
 
 #[cfg(rustos_boot_image)]
-struct StackVmAllocator {
-    free_head: u32,
-    next_vslot: u32,
-}
-
-#[cfg(rustos_boot_image)]
-impl StackVmAllocator {
-    const fn new() -> Self {
-        Self {
-            free_head: NO_FREE_SLOT,
-            next_vslot: 0,
-        }
-    }
-}
-
-#[cfg(rustos_boot_image)]
-static STACK_VM_ALLOCATOR: TrackedSpinLock<StackVmAllocator, { LockClass::KernelStackVm as u8 }> =
-    TrackedSpinLock::new(StackVmAllocator::new());
+static STACK_VM_ALLOCATOR: TrackedSpinLock<VslotPool, { LockClass::KernelStackVm as u8 }> =
+    TrackedSpinLock::new(VslotPool::new());
 
 #[cfg(rustos_boot_image)]
 const EMERGENCY_RESERVE_SLOTS: usize = 64;
 #[cfg(rustos_boot_image)]
 const EMERGENCY_RESERVE_TARGET: usize = 24;
 #[cfg(rustos_boot_image)]
-static EMERGENCY_FRAMES: [AtomicU64; EMERGENCY_RESERVE_SLOTS] =
-    [const { AtomicU64::new(0) }; EMERGENCY_RESERVE_SLOTS];
+static EMERGENCY_FRAMES: EmergencyFrames<EMERGENCY_RESERVE_SLOTS> = EmergencyFrames::new();
 
 #[cfg(rustos_boot_image)]
 fn zero_phys_page(phys: PhysAddr) {
@@ -217,77 +134,37 @@ fn zero_phys_page(phys: PhysAddr) {
 
 #[cfg(rustos_boot_image)]
 fn replenish_emergency_frames() {
-    let mut current = 0usize;
-    for slot in &EMERGENCY_FRAMES {
-        if slot.load(Ordering::Relaxed) != 0 {
-            current += 1;
-        }
-    }
-    while current < EMERGENCY_RESERVE_TARGET {
-        let Some(phys) = crate::memory::phys::alloc_frame() else {
-            break;
-        };
-        zero_phys_page(phys);
-        let mut stored = false;
-        for slot in &EMERGENCY_FRAMES {
-            if slot.load(Ordering::Relaxed) == 0 {
-                // ORDERING: AcqRel publishes zeroed page contents before any #PF pops it.
-                if slot
-                    .compare_exchange(0, phys.as_u64(), Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    stored = true;
-                    current += 1;
-                    break;
-                }
-            }
-        }
-        if !stored {
-            crate::memory::phys::free_frame(phys);
-            break;
-        }
-    }
+    EMERGENCY_FRAMES.replenish(
+        EMERGENCY_RESERVE_TARGET,
+        || {
+            let phys = crate::memory::phys::alloc_frame()?;
+            zero_phys_page(phys);
+            Some(phys.as_u64())
+        },
+        |raw| crate::memory::phys::free_frame(PhysAddr::new(raw)),
+    );
 }
 
 #[cfg(rustos_boot_image)]
 fn pop_emergency_zeroed_frame() -> Option<PhysAddr> {
-    for slot in &EMERGENCY_FRAMES {
-        if slot.load(Ordering::Relaxed) != 0 {
-            // ORDERING: AcqRel claims unique ownership of the pre-zeroed frame.
-            let raw = slot.swap(0, Ordering::AcqRel);
-            if raw != 0 {
-                return Some(PhysAddr::new(raw));
-            }
-        }
-    }
-    None
+    EMERGENCY_FRAMES.pop().map(PhysAddr::new)
 }
 
 #[cfg(rustos_boot_image)]
 fn alloc_vslot() -> Option<usize> {
     let mut guard = STACK_VM_ALLOCATOR.lock();
-    if guard.free_head != NO_FREE_SLOT {
-        let vslot = guard.free_head as usize;
-        let next = meta_for(vslot)
+    guard.alloc(MAX_STACK_SLOTS, |vslot| {
+        meta_for(vslot)
             .map(|meta| meta.next_free.swap(NO_FREE_SLOT, Ordering::Relaxed))
-            .unwrap_or(NO_FREE_SLOT);
-        guard.free_head = next;
-        return Some(vslot);
-    }
-    let next = guard.next_vslot as usize;
-    if next >= MAX_STACK_SLOTS {
-        return None;
-    }
-    guard.next_vslot = (next + 1) as u32;
-    Some(next)
+            .unwrap_or(NO_FREE_SLOT)
+    })
 }
 
 #[cfg(rustos_boot_image)]
 fn free_vslot(vslot: usize) {
     let meta = meta_for(vslot).expect("freed stack vslot lacks metadata");
     let mut guard = STACK_VM_ALLOCATOR.lock();
-    meta.next_free.store(guard.free_head, Ordering::Relaxed);
-    guard.free_head = vslot as u32;
+    guard.free(vslot, |head| meta.next_free.store(head, Ordering::Relaxed));
 }
 
 #[cfg(rustos_boot_image)]
@@ -432,10 +309,7 @@ impl KernelStack {
                     let page_va = precommit_base + (rollback_idx * KERNEL_STACK_PAGE_SIZE) as u64;
                     // SAFETY: `pt_phys` is mapped and active for `vslot`.
                     let pte = unsafe { leaf_pte_atomic(pt_phys, page_va) };
-                    // ORDERING: AcqRel unmaps the rollback PTE before freeing the frame.
-                    let raw = pte.swap(0, Ordering::AcqRel);
-                    let phys = raw & 0x000f_ffff_ffff_f000;
-                    if phys != 0 {
+                    if let Some(phys) = take_pte(pte) {
                         x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
                         crate::memory::phys::free_frame(PhysAddr::new(phys));
                     }
@@ -447,19 +321,12 @@ impl KernelStack {
             let page_va = precommit_base + (page_idx * KERNEL_STACK_PAGE_SIZE) as u64;
             // SAFETY: `pt_phys` is the PT frame covering `vslot` and no other owner holds `vslot`.
             let pte = unsafe { leaf_pte_atomic(pt_phys, page_va) };
-            // ORDERING: Release ensures zeroed page contents are visible before PTE PRESENT.
-            pte.store(frame.as_u64() | leaf_flags, Ordering::Release);
+            install_precommit_pte(pte, frame.as_u64(), leaf_flags);
             x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
             mapped_pages += 1;
         }
 
-        meta.task_id.store(task_id, Ordering::Relaxed);
-        meta.task_slot.store(task_slot, Ordering::Relaxed);
-        meta.usable_len.store(usable_len as u32, Ordering::Relaxed);
-        meta.committed_pages
-            .store(precommit_pages as u32, Ordering::Relaxed);
-        // ORDERING: Release publishes task metadata & precommitted stack before SLOT_ACTIVE.
-        meta.state.store(SLOT_ACTIVE, Ordering::Release);
+        meta.publish_active(task_id, task_slot, usable_len as u32, precommit_pages as u32);
 
         Some(Self {
             vslot: vslot as u32,
@@ -570,8 +437,7 @@ impl KernelStack {
     #[cfg(rustos_boot_image)]
     pub fn update_task_binding(&self, task_id: u64, task_slot: u32) {
         if let Some(meta) = meta_for(self.vslot as usize) {
-            meta.task_id.store(task_id, Ordering::Relaxed);
-            meta.task_slot.store(task_slot, Ordering::Relaxed);
+            meta.rebind(task_id, task_slot);
         }
     }
 
@@ -584,28 +450,21 @@ impl Drop for KernelStack {
     fn drop(&mut self) {
         let vslot = self.vslot as usize;
         let meta = meta_for(vslot).expect("dropped stack lacks metadata");
-        // ORDERING: Release marks the slot reclaiming before tearing down PTEs.
-        meta.state.store(SLOT_RECLAIMING, Ordering::Release);
+        meta.begin_reclaim();
 
         let pt_phys = PhysAddr::new(self.pt_phys);
         let mut reclaimed = [PhysAddr::zero(); MAX_USABLE_PAGES];
         let mut reclaimed_count = 0usize;
         let pages = (self.usable_len / KERNEL_STACK_PAGE_SIZE).min(MAX_USABLE_PAGES);
-        let present_bit = PageTableFlags::PRESENT.bits();
 
         let mutation = kernel_hal::api::arch::tlb::begin_global_mapping_mutation();
         for page_idx in 0..pages {
             let page_va = self.usable_base + (page_idx * KERNEL_STACK_PAGE_SIZE) as u64;
             // SAFETY: `pt_phys` is permanently valid and owned exclusively during drop.
             let pte = unsafe { leaf_pte_atomic(pt_phys, page_va) };
-            // ORDERING: AcqRel unmaps the page before shootdown & physical free.
-            let raw = pte.swap(0, Ordering::AcqRel);
-            if raw & present_bit != 0 {
-                let phys = raw & 0x000f_ffff_ffff_f000;
-                if phys != 0 {
-                    reclaimed[reclaimed_count] = PhysAddr::new(phys);
-                    reclaimed_count += 1;
-                }
+            if let Some(phys) = take_pte(pte) {
+                reclaimed[reclaimed_count] = PhysAddr::new(phys);
+                reclaimed_count += 1;
             }
         }
         let flushed = mutation.flush_for_reclaim();
@@ -628,12 +487,7 @@ impl Drop for KernelStack {
             );
         }
 
-        meta.task_id.store(0, Ordering::Relaxed);
-        meta.task_slot.store(0, Ordering::Relaxed);
-        meta.usable_len.store(0, Ordering::Relaxed);
-        meta.committed_pages.store(0, Ordering::Relaxed);
-        // ORDERING: Release completes teardown before returning `vslot` to the free list.
-        meta.state.store(SLOT_FREE, Ordering::Release);
+        meta.finish_reclaim();
         free_vslot(vslot);
     }
 }
@@ -680,9 +534,8 @@ pub fn describe_fault_address(addr: u64) -> Option<KernelStackFaultDiagnostic> {
         let slot_base = slot_base_addr(vslot);
         let usable_top = slot_base + KERNEL_STACK_SLOT_STRIDE as u64;
         let meta = meta_for(vslot)?;
-        // ORDERING: Acquire pairs with Release state/binding stores.
-        let state = meta.state.load(Ordering::Acquire);
-        let usable_len = meta.usable_len.load(Ordering::Relaxed) as u64;
+        let snap = meta.snapshot();
+        let usable_len = u64::from(snap.usable_len);
         let usable_base = if usable_len != 0 && usable_len <= KERNEL_STACK_DEFAULT_USABLE_BYTES as u64 {
             usable_top - usable_len
         } else {
@@ -690,14 +543,14 @@ pub fn describe_fault_address(addr: u64) -> Option<KernelStackFaultDiagnostic> {
         };
         Some(KernelStackFaultDiagnostic {
             vslot: vslot as u32,
-            task_id: meta.task_id.load(Ordering::Relaxed),
-            task_slot: meta.task_slot.load(Ordering::Relaxed),
+            task_id: snap.task_id,
+            task_slot: snap.task_slot,
             guard_base: slot_base,
             usable_base,
             usable_top,
-            committed_pages: meta.committed_pages.load(Ordering::Relaxed),
+            committed_pages: snap.committed_pages,
             is_guard_page: addr >= slot_base && addr < usable_base,
-            active: state == SLOT_ACTIVE,
+            active: snap.state == SLOT_ACTIVE,
         })
     }
     #[cfg(not(rustos_boot_image))]
@@ -784,15 +637,19 @@ pub fn handle_page_fault(error_code: Option<u64>, cr2: u64) -> KernelStackFaultO
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_EXECUTE)
             .bits();
-        // ORDERING: AcqRel publishes zeroed page contents before PTE becomes present.
-        match pte.compare_exchange(0, frame.as_u64() | leaf_flags, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                meta.committed_pages.fetch_add(1, Ordering::Relaxed);
+        match demand_commit_pte(pte, frame.as_u64(), leaf_flags) {
+            Ok(()) => {
+                meta.count_commit();
                 x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
                 KernelStackFaultOutcome::Resumed
             }
             Err(_) => {
-                crate::memory::phys::free_frame(frame);
+                // Lost the race: a frame taken for an exception context that cannot
+                // lock the allocator (spin lock held / IRQ) goes back to the
+                // lock-free reserve; only an unconstrained or overflowing frame is freed.
+                if can_alloc_direct || !EMERGENCY_FRAMES.try_put(frame.as_u64()) {
+                    crate::memory::phys::free_frame(frame);
+                }
                 x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
                 KernelStackFaultOutcome::Resumed
             }
@@ -817,7 +674,9 @@ pub fn used_bytes_in_slice(slice: &[u8], guard_prefix_bytes: usize) -> Option<us
 
 #[cfg(test)]
 mod tests {
+    use super::protocol::{MetaChunk, NO_FREE_SLOT, SLOT_FREE};
     use super::*;
+    use core::sync::atomic::Ordering;
 
     #[test]
     fn protection_fault_never_becomes_a_demand_commit_after_pte_revoke() {

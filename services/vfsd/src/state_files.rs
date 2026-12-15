@@ -289,7 +289,7 @@ impl VfsState {
             && (request.arg0 & linux_abi::O_CREAT) != 0
             && !self.handles.contains_key(&request.arg3)
         {
-            Some(lock_vfs_storage().metadata(path).is_ok())
+            Some(path_metadata(path).is_ok())
         } else {
             None
         };
@@ -1427,62 +1427,53 @@ impl VfsState {
         response.value = settled;
     }
 
-    fn vfs_path_statx(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
-        let Some(path) = vfs_request_path(request) else {
+    fn vfs_path_stat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        let Some(raw) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
         };
-        let path = match self.resolve_path_follow(request, request.dirfd, path, request.flags & 0x100 == 0) {
-            Ok(path) => path,
-            Err(errno) => {
-                response.status = errno;
-                return;
-            }
-        };
-        if self.proc_path_stat(request, path.as_str(), true, response) {
+        if request.arg2 > 1 {
+            response.status = EINVAL;
             return;
         }
-        match lock_vfs_storage().metadata(path.as_str()) {
-            Ok(metadata) => {
-                let statx = build_linux_statx(metadata);
-                response.payload_len = LINUX_STATX_SIZE as u32;
-                response.payload[..LINUX_STATX_SIZE].copy_from_slice(&statx);
-                if request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0 {
-                    if let Some(fs) = metadata.fs {
-                        response.value = metadata.dev;
-                        response.aux = fs.node_id;
-                    }
+        // Compat normalizes its path before sending; arg2 preserves the
+        // directory requirement. Raw service clients can still send the tail.
+        let require_dir = request.arg2 == 1 || linux_abi::stat_path_requires_directory(raw);
+        let follow = require_dir || request.flags & linux_abi::AT_SYMLINK_NOFOLLOW as u32 == 0;
+        let statx = request.op == VFS_IPC_OP_STATX;
+        let path = match self.resolve_path_follow(request, request.dirfd, raw, follow) {
+            Ok(path) => path,
+            Err(errno) => { response.status = errno; return; }
+        };
+        if self.proc_path_stat(request, &path, statx, follow, response) {
+            if require_dir && response.status == 0 && response.payload_len != 0 {
+                let mode = if statx {
+                    u16::from_ne_bytes(response.payload[28..30].try_into().unwrap()) as u32
+                } else {
+                    u32::from_ne_bytes(response.payload[24..28].try_into().unwrap())
+                };
+                if mode & 0o170000 != 0o040000 {
+                    response.status = ENOTDIR;
+                    response.payload_len = 0;
                 }
             }
-            Err(errno) => response.status = errno,
-        }
-    }
-
-    fn vfs_path_stat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
-        let Some(path) = vfs_request_path(request) else {
-            response.status = EINVAL;
-            return;
-        };
-        let path = match self.resolve_path_follow(request, request.dirfd, path, request.flags & 0x100 == 0) {
-            Ok(path) => path,
-            Err(errno) => {
-                response.status = errno;
-                return;
-            }
-        };
-        if self.proc_path_stat(request, path.as_str(), false, response) {
             return;
         }
-        match lock_vfs_storage().metadata(path.as_str()) {
+        match path_metadata(&path) {
+            Ok(metadata) if require_dir && metadata.kind != RemoteKind::Directory => response.status = ENOTDIR,
             Ok(metadata) => {
-                let stat = build_linux_stat(metadata);
-                response.payload_len = LINUX_STAT_SIZE as u32;
-                response.payload[..LINUX_STAT_SIZE].copy_from_slice(&stat);
-                if request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0 {
-                    if let Some(fs) = metadata.fs {
-                        response.value = metadata.dev;
-                        response.aux = fs.node_id;
-                    }
+                if statx {
+                    response.payload_len = LINUX_STATX_SIZE as u32;
+                    response.payload[..LINUX_STATX_SIZE].copy_from_slice(&build_linux_statx(metadata));
+                } else {
+                    response.payload_len = LINUX_STAT_SIZE as u32;
+                    response.payload[..LINUX_STAT_SIZE].copy_from_slice(&build_linux_stat(metadata));
+                }
+                if let Some(fs) = metadata.fs.filter(|_| {
+                    request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0
+                }) {
+                    response.value = metadata.dev;
+                    response.aux = fs.node_id;
                 }
             }
             Err(errno) => response.status = errno,
@@ -1501,7 +1492,7 @@ impl VfsState {
             let path = self.resolve_path_follow(request, request.dirfd, raw, true)?;
             // Check kind, permission and identity from the same metadata.
             // Do not authorize one pathname observation and return another.
-            let metadata = lock_vfs_storage().metadata(&path)?;
+            let metadata = path_metadata(&path)?;
             if metadata.kind != RemoteKind::Socket {
                 return Err(ECONNREFUSED);
             }
@@ -1563,13 +1554,13 @@ impl VfsState {
         match vfsd::proc_fs::lookup(&path, request.pid) {
             Some(Ok(vfsd::proc_fs::ProcNode::ExeLink)) => {
                 response.status = self.resolve_proc_exe_target(request, vfsd::proc_fs::ProcNode::ExeLink)
-                    .and_then(|target| lock_vfs_storage().metadata(&target))
+                    .and_then(|target| path_metadata(&target))
                     .and_then(|m| check_metadata_permission(m, request, request.arg0 as u32, real))
                     .err().unwrap_or(0);
             }
             Some(Ok(node)) => { if let Some(aux) = vfsd::proc_fs::kernel_only_delegate(node) { response.aux = aux; } },
             Some(Err(errno)) => response.status = errno,
-            None => response.status = lock_vfs_storage().metadata(&path)
+            None => response.status = path_metadata(&path)
                 .and_then(|m| check_metadata_permission(m, request, request.arg0 as u32, real)).err().unwrap_or(0),
         }
     }
@@ -1581,10 +1572,10 @@ impl VfsState {
         request: &VfsIpcRequest,
         path: &str,
         statx: bool,
+        follow: bool,
         response: &mut VfsIpcResponse,
     ) -> bool {
         use vfsd::proc_fs::{self, ProcNode};
-        const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
         let node = match proc_fs::lookup(path, request.pid) {
             None => return false,
             Some(Err(errno)) => {
@@ -1598,7 +1589,6 @@ impl VfsState {
             return true;
         }
         let exec = proc_fs::attached_exec_path(&request.payload, request.payload_len as usize);
-        let follow = request.flags & AT_SYMLINK_NOFOLLOW == 0;
         if let (true, ProcNode::NsLink(index)) = (follow, node) {
             if statx {
                 response.payload_len = LINUX_STATX_SIZE as u32;
@@ -1620,7 +1610,7 @@ impl VfsState {
                     return true;
                 }
             };
-            match lock_vfs_storage().metadata(target.as_str()) {
+            match path_metadata(&target) {
                 Ok(metadata) if statx => {
                     response.payload_len = LINUX_STATX_SIZE as u32;
                     response.payload[..LINUX_STATX_SIZE]
@@ -1758,7 +1748,7 @@ impl VfsState {
                 return;
             }
         };
-        let result = lock_vfs_storage().metadata(&path).and_then(|m| check_metadata_permission(m, request, 1, false));
+        let result = path_metadata(&path).and_then(|m| check_metadata_permission(m, request, 1, false));
         if let Err(errno) = result { response.status = errno; return; }
         response.status = self.chdir(request.pid, path.as_str());
     }

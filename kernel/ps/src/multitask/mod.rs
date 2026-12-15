@@ -130,6 +130,7 @@ pub use self::guard_pages::{
     mark_current_process_write_watch, update_guard_pages_for_process,
 };
 pub use self::pager_vma::{
+    FileVmaPins, fault_charge_group,
     commit_and_protect_for_process_with_ceiling as commit_and_protect_pager_vma_for_process_with_ceiling,
     first_mapping_conflict as first_user_mapping_conflict,
     move_for_process_with_ceiling as move_pager_vma_range_for_process_with_ceiling,
@@ -194,7 +195,7 @@ pub use self::irq::{
     commit_block_current_task_and_yield, commit_block_current_task_direct,
     commit_block_current_task_with_fast_reply_and_yield,
     commit_block_current_task_with_fast_reply_direct, commit_fast_ipc_call_handoff_and_yield,
-    commit_fast_ipc_call_handoff_direct, commit_pager_fault_block_and_yield,
+    commit_fast_ipc_call_handoff_direct, commit_pager_fault_block_and_yield, PagerContinuation,
     rtc_interrupt_handler_addr, software_schedule_interrupt_handler_addr,
     timer_interrupt_handler_addr, yield_now,
 };

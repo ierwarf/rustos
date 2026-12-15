@@ -178,9 +178,9 @@ fn installation_invites_the_gpu_peer_before_publication_without_a_cpu_frame() {
     );
     assert_eq!(PUBLISHED_GENERATION.load(Ordering::Acquire), 0);
     assert!(
-        SLOT_STATE
+        GUI_SLOTS
             .iter()
-            .all(|state| state.load(Ordering::Acquire) == GUI_SLOT_FREE)
+            .all(|slot| slot.state() == gui_slot::FREE)
     );
     assert_eq!(read_u64(DVM_GUI_SURFACE_POOL_READY_CONFIRMATION_OFFSET), 0);
 
@@ -235,8 +235,7 @@ fn offline_epoch_reset_clears_logged_invitation_when_reinviting_same_generation(
             GUI_DVM_CONTROL_IRQ_PENDING.store(false, Ordering::Release);
             GPU_EPOCH_RESET_PENDING.store(false, Ordering::Release);
             GPU_CONTEXT_EPOCH.store(GPU_INITIAL_CONTEXT_EPOCH, Ordering::Release);
-            SLOT_STATE[0].store(GUI_SLOT_FREE, Ordering::Release);
-            SLOT_GENERATION[0].store(0, Ordering::Release);
+            GUI_SLOTS[0].reset();
             let _ = GPU_LIFECYCLE.finish_drain();
             let _ = GPU_LIFECYCLE.activate(u64::from(GPU_INITIAL_CONTEXT_EPOCH));
         }
@@ -249,8 +248,7 @@ fn offline_epoch_reset_clears_logged_invitation_when_reinviting_same_generation(
     let _ = GPU_LIFECYCLE.finish_drain();
     assert!(GPU_LIFECYCLE.activate(1));
     GPU_CONTEXT_EPOCH.store(1, Ordering::Release);
-    SLOT_STATE[0].store(GUI_SLOT_READY, Ordering::Release);
-    SLOT_GENERATION[0].store(2, Ordering::Release);
+    GUI_SLOTS[0].publish_ready(2);
     GUI_DVM_PEER_READY.store(true, Ordering::Release);
     GUI_DVM_EXPECTED_INVITATION.store(2, Ordering::Release);
     GUI_DVM_LOGGED_INVITATION.store(2, Ordering::Release);

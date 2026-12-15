@@ -5,7 +5,9 @@
 //! Failure: partial/abandoned effects quarantine both rows; no vacancy-based completion.
 //! Forbidden: user-stack external loans or constructor rollback as retired authority.
 //! Evidence: actual terminal/resource seals remain held through external detach.
-use core::sync::atomic::{AtomicU64, Ordering};
+mod retired_map;
+
+use retired_map::RetiredMap;
 use super::{
     FIRST_DYNAMIC_TASK_SLOT, TaskContext, TaskRetireReason, current_identity,
     dispatch_policy, donation_ledger, frame_publication, linux_thread_state,
@@ -22,103 +24,26 @@ use crate::multitask::current_identity::execution::kernel_executor::Executor;
 const RETIRED_L1_WORDS: usize = crate::multitask::task_table::MAX_TASK_SLOTS / 64;
 const RETIRED_L0_WORDS: usize = RETIRED_L1_WORDS / 64;
 
-static RETIRED_ROOT: AtomicU64 = AtomicU64::new(0);
-static RETIRED_L0: [AtomicU64; RETIRED_L0_WORDS] = [const { AtomicU64::new(0) }; RETIRED_L0_WORDS];
-static RETIRED_L1: [AtomicU64; RETIRED_L1_WORDS] = [const { AtomicU64::new(0) }; RETIRED_L1_WORDS];
+static RETIRED: RetiredMap<RETIRED_L1_WORDS, RETIRED_L0_WORDS> = RetiredMap::new();
 
 /// Updates whether `slot` is a candidate for `reaper::claim_next`.
 /// Called from `retirement_cleanup::busy::StateGuard::drop` while the row's
 /// `Cleanup50` lock is still held; concurrent updates to sibling slots in the
-/// same 64-slot word are synchronized via SeqCst Dekker re-check on clear.
+/// same 64-slot word are synchronized via SeqCst Dekker re-check on clear
+/// (`reaper/retired_map.rs`).
 pub(super) fn set_retired_candidate(slot: usize, candidate: bool) {
     if slot < FIRST_DYNAMIC_TASK_SLOT || slot >= crate::multitask::task_table::MAX_TASK_SLOTS {
         return;
     }
-    let l1_idx = slot >> 6;
-    let l1_bit = 1_u64 << (slot & 63);
-    let l0_idx = l1_idx >> 6;
-    let l0_bit = 1_u64 << (l1_idx & 63);
-    let root_bit = 1_u64 << l0_idx;
-    if candidate {
-        // ORDERING: SeqCst bottom-up pairs with SeqCst clear + re-check below.
-        RETIRED_L1[l1_idx].fetch_or(l1_bit, Ordering::SeqCst);
-        // ORDERING: SeqCst ensures L0 summary is visible before root summary.
-        RETIRED_L0[l0_idx].fetch_or(l0_bit, Ordering::SeqCst);
-        // ORDERING: SeqCst publishes root bit after lower levels are populated.
-        RETIRED_ROOT.fetch_or(root_bit, Ordering::SeqCst);
-    } else {
-        // ORDERING: SeqCst clears leaf bit before Dekker re-check of parent summary.
-        let prev_l1 = RETIRED_L1[l1_idx].fetch_and(!l1_bit, Ordering::SeqCst);
-        if (prev_l1 & !l1_bit) == 0 {
-            // ORDERING: SeqCst clears L0 bit before re-reading L1 for concurrent sets.
-            let prev_l0 = RETIRED_L0[l0_idx].fetch_and(!l0_bit, Ordering::SeqCst);
-            // ORDERING: SeqCst Dekker re-check observes any sibling set racing with L0 clear.
-            if RETIRED_L1[l1_idx].load(Ordering::SeqCst) != 0 {
-                // ORDERING: SeqCst restores L0 summary bit for the racing sibling.
-                RETIRED_L0[l0_idx].fetch_or(l0_bit, Ordering::SeqCst);
-                // ORDERING: SeqCst restores root summary bit after L0 restore.
-                RETIRED_ROOT.fetch_or(root_bit, Ordering::SeqCst);
-            } else if (prev_l0 & !l0_bit) == 0 {
-                // ORDERING: SeqCst clears root bit before Dekker re-check of L0.
-                RETIRED_ROOT.fetch_and(!root_bit, Ordering::SeqCst);
-                // ORDERING: SeqCst Dekker re-check observes any sibling L0 set racing with root clear.
-                if RETIRED_L0[l0_idx].load(Ordering::SeqCst) != 0 {
-                    // ORDERING: SeqCst restores root summary bit for the racing sibling L0 word.
-                    RETIRED_ROOT.fetch_or(root_bit, Ordering::SeqCst);
-                }
-            }
-        }
-    }
+    RETIRED.set(slot, candidate);
 }
 
 /// Iterates retired candidate slots in ascending slot order, O(1) per candidate.
-struct RetiredCandidates {
-    root: u64,
-    l0_idx: usize,
-    l0: u64,
-    l1_idx: usize,
-    l1: u64,
-}
+struct RetiredCandidates;
 
 impl RetiredCandidates {
-    fn snapshot() -> Self {
-        Self {
-            // ORDERING: Acquire pairs with SeqCst root publication to observe L0/L1 updates.
-            root: RETIRED_ROOT.load(Ordering::Acquire),
-            l0_idx: 0,
-            l0: 0,
-            l1_idx: 0,
-            l1: 0,
-        }
-    }
-}
-
-impl Iterator for RetiredCandidates {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.l1 != 0 {
-                let bit = self.l1.trailing_zeros() as usize;
-                self.l1 &= self.l1 - 1;
-                return Some(self.l1_idx * 64 + bit);
-            }
-            if self.l0 != 0 {
-                let off = self.l0.trailing_zeros() as usize;
-                self.l0 &= self.l0 - 1;
-                self.l1_idx = self.l0_idx * 64 + off;
-                // ORDERING: Acquire pairs with SeqCst leaf publication before candidate capture.
-                self.l1 = RETIRED_L1[self.l1_idx].load(Ordering::Acquire);
-                continue;
-            }
-            if self.root == 0 {
-                return None;
-            }
-            self.l0_idx = self.root.trailing_zeros() as usize;
-            self.root &= self.root - 1;
-            // ORDERING: Acquire pairs with SeqCst L0 publication before reading L1 words.
-            self.l0 = RETIRED_L0[self.l0_idx].load(Ordering::Acquire);
-        }
+    fn snapshot() -> retired_map::Candidates<'static, RETIRED_L1_WORDS, RETIRED_L0_WORDS> {
+        RETIRED.snapshot()
     }
 }
 

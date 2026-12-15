@@ -9,8 +9,11 @@
 //!   `RUSTOS_READY`; each call owns one heap slot and one pending entry until
 //!   its completion (or, after a timeout, until the late completion) arrives.
 //! - **Concurrency:** one spin lock guards cursors, slots and tables with no
-//!   sleeping or copying of payload under it; the interrupt only counts and
-//!   wakes registered waiters. Completions are drained by the waiting tasks.
+//!   sleeping under it. The request payload and response copies (at most one
+//!   1 MiB slot each) are done under it, so admission and publication stay one
+//!   critical section; the interrupt only counts and wakes registered waiters.
+//!   Completions are drained by the waiting tasks. A submitter may keep several
+//!   calls outstanding (`submit_for_generation`/`wait_for_generation`).
 //! - **Failure:** a timed-out call keeps its slot reserved so a late worker
 //!   write can never land in a reused slot; malformed or unmatched completions
 //!   are dropped and counted, never trusted.
@@ -38,6 +41,7 @@ use spin::Mutex;
 
 mod custody;
 mod wait;
+use super::dvm_cursor::{outstanding_u64, ring_has_space_u64};
 use custody::{FenceEntry, FenceState, PendingState, ReplyKey, observe_cursor, publish_cursor};
 use wait::{FenceWaiters, publish_irq, with_irq_recheck};
 
@@ -260,9 +264,7 @@ impl Inner {
         let consumer = observe_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET));
         // A forged consumer outside [producer - depth, producer] reads as "no
         // space"; it can stall calls but never rewind RustOS-owned state.
-        consumer <= self.request_producer
-            && self.request_producer < u64::MAX
-            && self.request_producer - consumer < u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH)
+        ring_has_space_u64(self.request_producer, consumer, u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH))
     }
 
     fn take_slot(&mut self) -> Option<u32> {
@@ -300,9 +302,7 @@ impl Inner {
     /// Consume every published completion. Returns tasks to wake.
     fn drain_completions(&mut self, mut wake: impl FnMut(usize)) -> Result<(), GpuRpcError> {
         let producer = observe_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET));
-        if producer < self.completion_consumer
-            || producer - self.completion_consumer > u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH)
-        {
+        if outstanding_u64(producer, self.completion_consumer, u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH)).is_none() {
             return Err(GpuRpcError::Protocol);
         }
         while self.completion_consumer != producer {
@@ -807,12 +807,68 @@ pub(crate) fn call_for_generation(
     payload: &[u8],
     response: &mut [u8],
 ) -> Result<(GpuRpcReply, u64), GpuRpcError> {
+    let call = submit_for_generation(expected_generation, context, op, args, payload, response.len())?;
+    wait_for_generation(call, response)
+}
+
+/// A published request whose completion its submitter still owns. Waiting
+/// consumes it; dropping it unwaited abandons the entry, which keeps its slot
+/// until the exact late completion, as for a timed-out call.
+#[must_use]
+pub struct GpuRpcCall {
+    index: usize,
+    ticket: u64,
+    slot: u32,
+    op: u16,
+    generation: u64,
+    deadline: crate::arch::rtc::Deadline,
+    owned: bool,
+}
+
+impl Drop for GpuRpcCall {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        WAITERS[self.index].store(0, Ordering::Release);
+        let mut guard = STATE.lock();
+        let Some(inner) = guard.as_mut() else { return };
+        let entry = inner.pending[self.index];
+        if entry.ticket != self.ticket {
+            return;
+        }
+        match entry.state {
+            PendingState::Done => {
+                if self.op == DVM_GPU_RPC_OP_EXECBUFFER {
+                    inner.retire_fence(self.ticket);
+                }
+                inner.finish_call(self.index, self.slot);
+            }
+            PendingState::Waiting => inner.abandon(self.index),
+            _ => {}
+        }
+    }
+}
+
+/// Publish one operation bound to a provider generation without waiting for
+/// it. The payload is in the request's slot on return, so the caller may
+/// reuse its buffer. Several calls of one render context may be outstanding
+/// only where the operations commute (copy-only shadow uploads of disjoint
+/// ranges): the worker serializes them in an unspecified order.
+pub(crate) fn submit_for_generation(
+    expected_generation: u64,
+    context: u32,
+    op: u16,
+    args: [u64; 12],
+    payload: &[u8],
+    response_capacity: usize,
+) -> Result<GpuRpcCall, GpuRpcError> {
     flush_prime_releases();
     let slot_bytes = DVM_GPU_RPC_TRANSPORT_SLOT_BYTES as usize;
-    if context == 0 || payload.len() > slot_bytes || response.len() > slot_bytes {
+    if context == 0 || payload.len() > slot_bytes || response_capacity > slot_bytes {
         return Err(GpuRpcError::Invalid);
     }
-    let needs_slot = !payload.is_empty() || !response.is_empty();
+    let needs_slot = !payload.is_empty() || response_capacity != 0;
     let task = crate::multitask::current_task_id().unwrap_or(0);
     let deadline = deadline_after(CALL_TIMEOUT_NANOS);
 
@@ -837,7 +893,7 @@ pub(crate) fn call_for_generation(
                 let request = DvmGpuRpcRequest {
                     op, flags: 0, context, ticket, slot,
                     payload_bytes: payload.len() as u32,
-                    response_capacity: response.len() as u32,
+                    response_capacity: response_capacity as u32,
                     args,
                 };
                 let Some(record) = request.encode() else {
@@ -878,7 +934,17 @@ pub(crate) fn call_for_generation(
         }
         sleep_slice(|| false);
     };
+    Ok(GpuRpcCall { index, ticket, slot, op, generation: active_generation, deadline, owned: true })
+}
 
+/// Wait for a submitted operation and copy its response.
+pub(crate) fn wait_for_generation(
+    mut call: GpuRpcCall,
+    response: &mut [u8],
+) -> Result<(GpuRpcReply, u64), GpuRpcError> {
+    // Every path below settles the entry itself.
+    call.owned = false;
+    let GpuRpcCall { index, ticket, slot, op, generation: active_generation, deadline, .. } = call;
     let completion = loop {
         {
             let mut guard = STATE.lock();

@@ -471,7 +471,12 @@ fn run_one_smoke_unarchived(
     phase("smoke-dvm-artifacts-verified");
     let guest_display = smoke_guest_display(&options)?;
     let bins = require_cloud_hypervisor(config, guest_display)?;
-    let layout = prepare_layout(config, &options)?;
+    let dvm_tcp = if options.dvm_net_bench && !options.dry_run {
+        Some(DvmTcpBench::start(options.timeout.saturating_add(Duration::from_secs(30)))?)
+    } else {
+        None
+    };
+    let layout = prepare_layout(config, &options, dvm_tcp.as_ref().map(|peer| peer.peer))?;
     phase("smoke-layout-prepared");
 
     if options.physical_gpu_bdf.is_some() {
@@ -618,7 +623,7 @@ fn run_one_smoke_unarchived(
     });
     // The SHM web probe uses uiserver pixel reports; PRIME never maps
     // the browser's pixels into uiserver, so verify the actual DVM scanout.
-    let result = if result.is_ok() && options.chrome_gpu_launch_probe {
+    let result = if result.is_ok() && options.chrome_gpu_launch_probe && options.chrome_4k_probe.is_none() {
         let ppm_path = options.screendump.clone().unwrap_or_else(|| {
             layout.dvm_gpu_screendump_socket.with_file_name("chrome-gpu-scanout.ppm")
         });
@@ -648,6 +653,20 @@ fn run_one_smoke_unarchived(
     } else {
         result
     };
+    let result = result.and_then(|probe| {
+        // Readback shares the virtio-GPU worker with live submits. A good
+        // screenshot does not excuse a relay failure during capture. Check
+        // while both guests are still alive, before teardown can emit faults.
+        if options.screendump.is_some() || (options.chrome_gpu_launch_probe && options.chrome_4k_probe.is_none()) {
+            check_guest_running(&mut rustos, "RustOS", &layout.rustos_stderr_log)?;
+            check_guest_running(&mut dvm, "Linux DVM", &layout.dvm_stderr_log)?;
+            let dvm_log = read_log_lossy(&layout.dvm_serial_log)?;
+            if let Some(error) = dvm_display_failure(&dvm_log, false) {
+                bail!("display relay failed during scanout capture: {error}");
+            }
+        }
+        Ok(probe)
+    });
     phase("smoke-probe-ended");
     stop_guest(&mut rustos);
     stop_guest(&mut dvm);
@@ -700,8 +719,16 @@ fn run_one_smoke_unarchived(
     }
     if options.chrome_gpu_launch_probe {
         let log = rejoin_user_debug_records(&read_log_lossy(&layout.debugcon_log)?);
-        verify_chrome_gpu_launch(&log)?;
-        println!("xtask: Chrome offline WebGL2: 8 fenced virgl frames, exact readback and PRIME scanout pixels; no DRM submission errors");
+        if options.chrome_4k_probe.is_some() {
+            chrome_browser_lifetime(&log)?.context("offline video diagnostic missing its Chrome launch")?;
+            println!("xtask: Chrome decoder threads={}", options.chrome_video_threads.map_or_else(|| "auto".to_owned(), |n| n.to_string()));
+            for line in chrome_4k_results(&log)? {
+                println!("xtask: {line}");
+            }
+        } else {
+            verify_chrome_gpu_launch(&log)?;
+            println!("xtask: Chrome offline WebGL2: 8 fenced virgl frames, exact readback and PRIME scanout pixels; no DRM submission errors");
+        }
     }
     validate_ui_fps_proof(&layout, &options)?;
     if let (Some(shared_display), Some(shared_pixels)) = (
@@ -715,7 +742,29 @@ fn run_one_smoke_unarchived(
             .dvm_network_shmem
             .as_deref()
             .context("network exercise lost its shared DVM network aperture")?;
-        verify_dvm_network_round_trip(shared_network)?;
+        let counters = verify_dvm_network_round_trip(shared_network)?;
+        if options.dvm_net_bench {
+            println!("xtask: DVM network ring run totals tx={}/{} rx={}/{} (produced/consumed)",
+                counters.tx_producer, counters.tx_consumer, counters.rx_producer, counters.rx_consumer);
+        }
+    }
+    if options.net_bench {
+        let rustos_log = rejoin_user_debug_records(
+            &read_log_lossy(&layout.debugcon_log)
+                .with_context(|| format!("read {}", layout.debugcon_log.display()))?,
+        );
+        let results = net_bench_lines(&rustos_log);
+        for line in &results {
+            println!("xtask: {line}");
+        }
+        verify_net_bench_result(&results)?;
+        if let Some(peer) = dvm_tcp {
+            let marker = format!("netprobe: bench dvm_tcp verified=1 bytes={DVM_TCP_BENCH_BYTES} ");
+            if !results.iter().any(|line| line.starts_with(&marker)) {
+                bail!("--dvm-net-bench: guest did not verify the offline TCP exchange");
+            }
+            peer.verify()?;
+        }
     }
     if options.exercise_google_ping {
         let rustos_log = read_log_lossy(&layout.debugcon_log)
@@ -994,6 +1043,8 @@ pub(crate) fn kvm_run_command(
         exercise_input: false,
         exercise_network: false,
         exercise_google_ping: false,
+        net_bench: false,
+        dvm_net_bench: false,
         gui_dvm_surfaces: true,
         dvm_network_shmem: true,
         dvm_gpu_rpc,
@@ -1015,6 +1066,8 @@ pub(crate) fn kvm_run_command(
         screendump: None,
         chrome_web_probe: false,
         chrome_gpu_launch_probe: false,
+        chrome_4k_probe: None,
+        chrome_video_threads: None,
         host_cpu_pressure: None,
         smp_formal_profile_override: None,
         smp_ring3_qualification: false,
@@ -1084,7 +1137,7 @@ pub(crate) fn kvm_run_command(
             log_kvm_start_phase("checked-formal-evidence", started_at);
         }
     }
-    let layout = prepare_layout(config, &options)?;
+    let layout = prepare_layout(config, &options, None)?;
     log_kvm_start_phase("prepared-kvm-layout", started_at);
     let host_render_node = require_host_render_node()?;
     log_kvm_start_phase("verified-render-node", started_at);

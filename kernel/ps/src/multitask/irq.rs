@@ -26,7 +26,10 @@ use super::{
     scheduler_initialized,
 };
 
+mod deferred_ipi;
 mod fast_ipc;
+
+use deferred_ipi::remote_notification_required;
 
 #[cfg(test)]
 mod test_support;
@@ -133,10 +136,6 @@ fn set_local_deferred_reschedule() {
 /// lifecycle snapshot), hence legal under raw leaves and in IRQ context.
 pub(super) fn request_local_reschedule_on(cpu: usize) {
     let _ = super::reschedule_observation::publish_request(cpu, cpu_lifecycle_generation(cpu));
-}
-
-const fn remote_notification_required(target: usize, current: usize) -> bool {
-    target != current
 }
 
 const fn periodic_user_continuation_is_local(
@@ -740,10 +739,7 @@ pub(super) fn request_target_reschedule(target: usize) {
         return;
     }
     if nucleus_core::util::lockdep::preemption_disabled() {
-        // ORDERING: Release transfers notification custody to the scheduler
-        // unlock safe point. The target request bit and mailbox payload were
-        // both published before this bit becomes visible.
-        TARGET_RESCHEDULE_IPI_PENDING.fetch_or(1_u64 << target, Ordering::Release);
+        deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING, target);
         return;
     }
     send_target_reschedule_ipi(target, snapshot.generation, publication.sequence);
@@ -770,44 +766,21 @@ fn send_target_reschedule_ipi(target: usize, generation: u64, sequence: u64) {
     });
 }
 
-/// Emit exact target notification edges after the scheduler raw lock has
-/// actually been released. Multiple flushers are safe: each target bit
-/// coalesces IPIs and a racing publication remains for the next safe point.
 fn flush_deferred_target_reschedules_with(
     scheduler_ready: bool,
     current_cpu: usize,
-    mut online_generation: impl FnMut(usize) -> Option<u64>,
-    mut pending_sequence: impl FnMut(usize) -> Option<u64>,
-    mut send: impl FnMut(usize, u64, u64),
+    online_generation: impl FnMut(usize) -> Option<u64>,
+    pending_sequence: impl FnMut(usize) -> Option<u64>,
+    send: impl FnMut(usize, u64, u64),
 ) {
-    if !scheduler_ready {
-        return;
-    }
-    // ORDERING: Acquire observes prior notification publication. A racing
-    // publisher retains its bit for its own unlock safe point. The common
-    // empty path must not issue a locked exchange on the global cache line.
-    if TARGET_RESCHEDULE_IPI_PENDING.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    // ORDERING: AcqRel claims every target whose mailbox/request became
-    // durable while a raw scheduler owner disabled preemption. New target bits
-    // racing this swap remain for the next safe point.
-    let targeted = TARGET_RESCHEDULE_IPI_PENDING.swap(0, Ordering::AcqRel);
-    let mut remaining = targeted;
-    while remaining != 0 {
-        let target = remaining.trailing_zeros() as usize;
-        remaining &= remaining - 1;
-        if !remote_notification_required(target, current_cpu) {
-            // The durable local request is enough. xAPIC fixed self-IPIs are
-            // forbidden and the return path is already a safe point.
-            continue;
-        }
-        let generation = online_generation(target)
-            .unwrap_or_else(|| panic!("scheduler deferred target is not Online: {target}"));
-        if let Some(sequence) = pending_sequence(target) {
-            send(target, generation, sequence);
-        }
-    }
+    deferred_ipi::flush(
+        &TARGET_RESCHEDULE_IPI_PENDING,
+        scheduler_ready,
+        current_cpu,
+        online_generation,
+        pending_sequence,
+        send,
+    );
 }
 
 #[cfg(not(test))]
@@ -1403,11 +1376,16 @@ pub unsafe fn commit_block_current_task_with_fast_reply_direct(
     })
 }
 
+/// A user exception returns directly by IRET; syscall copies still owe the
+/// syscall exit's SWAPGS and must resume with the kernel GS pair installed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PagerContinuation { UserException, Syscall }
+
 /// Fuse exact Current pager commit, fixed fault publication and worker handoff.
 /// Original masked Current loan survives the worker's LAST effect, but MUST
 /// drop before the trap can reschedule. Resume borrows the then-actual Current
 /// MM/stack custody, not a saved-frame or a newly manufactured execution claim.
-pub fn commit_pager_fault_block_and_yield(token: u64) -> Option<bool> {
+pub fn commit_pager_fault_block_and_yield(token: u64, continuation: PagerContinuation) -> Option<bool> {
     if token == 0 { return Some(false); }
     let raw = nucleus_core::util::lockdep::preemption_snapshot();
     assert_eq!(raw.depth, 0, "pager fault blocked during raw lock acquisition or ownership");
@@ -1434,6 +1412,10 @@ pub fn commit_pager_fault_block_and_yield(token: u64) -> Option<bool> {
         // when fault-slot cancellation restored the exact wait intent.
         crate::lowlevel::interrupts::trigger_software_schedule();
 
+        if continuation == PagerContinuation::Syscall {
+            // Same continuation contract as commit_block_current_task_and_yield.
+            return Some(published);
+        }
         // Earlier dispatch/RSP already installed this actual Current. Borrow
         // its ORIGINAL allocation/context MM through CR3/TSS/FS/GS effects;
         // same-task dispatch may have left the kernel GS pair in place.

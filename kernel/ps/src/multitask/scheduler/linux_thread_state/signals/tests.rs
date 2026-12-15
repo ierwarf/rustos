@@ -168,3 +168,39 @@ fn actual_signal_retained_target_delays_terminal_effect_and_reuse_until_original
         None
     });
 }
+
+#[test]
+fn a_committed_signal_with_a_pending_typed_wake_does_not_report_esrch() {
+    fixture::current(|slot, scope| {
+        use super::super::super::wake_retry;
+        let kind = runqueue::wait::REASON_ENDPOINT_REPLY;
+        runqueue::wait::publish_arm(slot, kind, 42);
+        let binding = wake_publication::Binding::capture(slot, ID).unwrap();
+        let loan = runqueue::wait::TypedWake::capture(&binding, kind, 42).unwrap();
+        // Inject the immediate-wake refusal; generic Current wake itself
+        // can clear an arm even while a typed producer has a loan.
+        let accepted = Recipient::defer_signal_wake(scope, slot, ID);
+        let queued = wake_retry::pending_on(scope);
+        drop(loan);
+        drop(binding);
+        let serviced = wake_retry::service_with(scope, &|_| 1);
+        assert!(accepted);
+        assert_eq!((queued, serviced), (1, 1));
+        assert!(!runqueue::wait::armed(slot));
+        assert!(Recipient::defer_signal_wake(scope, slot, ID));
+        assert!(!Recipient::defer_signal_wake(scope, slot, ID + 1));
+    });
+}
+
+#[test]
+fn a_blocked_signal_wakes_only_a_thread_waiting_for_it() {
+    let bit = 1_u64 << 9; // SIGUSR1
+    let mut state = super::super::LinuxThreadState { signal_mask: bit, ..Default::default() };
+    assert!(!super::queue_wakes(&state, bit));
+    state.sigwait_set = bit;
+    assert!(super::queue_wakes(&state, bit));
+    state.sigwait_set = bit << 1;
+    assert!(!super::queue_wakes(&state, bit));
+    state.signal_mask = 0;
+    assert!(super::queue_wakes(&state, bit));
+}

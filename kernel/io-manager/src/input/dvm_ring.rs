@@ -31,6 +31,7 @@ use driver_domain_protocol::{
     DVM_INPUT_RING_FLAG_RUSTOS_READY, DVM_INPUT_RING_FLAGS_OFFSET, DVM_INPUT_RING_PRODUCER_OFFSET,
     DVM_INPUT_RING_RECORD_BYTES, DVM_INPUT_RING_SLOT_COUNT, DvmInputRingHeader,
 };
+use crate::io::dvm_cursor::{drain_count, input_cursor_mismatch, outstanding_u64, ring_entry_start};
 use rustos_user_abi::syscall::{
     INPUTD_DVM_RECORD_BYTES, INPUTD_DVM_RECORD_FLAG_RESET, InputDvmRecordWire,
 };
@@ -658,20 +659,26 @@ pub(crate) fn service_pending(dest: &mut [InputDvmRecordWire]) -> usize {
     // ORDERING: the Acquire producer-cursor load in `read_header` pairs with
     // L0's Release cursor publication. No record bytes may be observed before
     // the validated cursor becomes visible.
-    let available = header.producer - consumer;
+    // `cursor_generation_mismatch` returned 0, so the producer is not behind the
+    // consumer and at most one full ring is outstanding.
+    let Some(available) = outstanding_u64(header.producer, consumer, u64::from(DVM_INPUT_RING_SLOT_COUNT))
+    else {
+        revoke("cursor-or-generation-invalid");
+        RECORDS_COPIED.fetch_add(reset_written as u64, Ordering::Relaxed);
+        return reset_written;
+    };
     record_outstanding_high_water(available);
     let capacity = (dest.len() - written) as u64;
-    let count = available.min(MAX_RECORDS_PER_BROKER_TURN).min(capacity);
+    let count = drain_count(available, MAX_RECORDS_PER_BROKER_TURN, capacity);
     for _ in 0..count {
-        let Some(offset) = DvmInputRingHeader::record_offset(consumer)
-            .try_into()
-            .ok()
-            .filter(|offset: &usize| {
-                offset
-                    .checked_add(DVM_INPUT_RING_RECORD_BYTES)
-                    .is_some_and(|end| end <= DVM_INPUT_RING_APERTURE_BYTES as usize)
-            })
-        else {
+        let Some(offset) = ring_entry_start(
+            DvmInputRingHeader::records_offset(),
+            consumer,
+            u64::from(DVM_INPUT_RING_SLOT_COUNT),
+            DVM_INPUT_RING_RECORD_BYTES as u64,
+            DVM_INPUT_RING_APERTURE_BYTES,
+        )
+        .and_then(|offset| usize::try_from(offset).ok()) else {
             revoke("record-offset-invalid");
             RECORDS_COPIED.fetch_add(reset_written as u64, Ordering::Relaxed);
             return reset_written;
@@ -915,10 +922,6 @@ fn revoke_reason_code(reason: &str) -> u64 {
     }
 }
 
-const CURSOR_MISMATCH_GENERATION: u64 = 1 << 0;
-const CURSOR_MISMATCH_CONSUMER: u64 = 1 << 1;
-const CURSOR_MISMATCH_PRODUCER_BEHIND: u64 = 1 << 2;
-const CURSOR_MISMATCH_OUTSTANDING: u64 = 1 << 3;
 
 /// Which of the four cursor/generation admission checks reject this snapshot.
 ///
@@ -928,20 +931,14 @@ const CURSOR_MISMATCH_OUTSTANDING: u64 = 1 << 3;
 /// installed one, while a consumer mismatch means the shared snapshot and this
 /// CPU's cursor were read at different instants.
 fn cursor_generation_mismatch(header: &DvmInputRingHeader, generation: u64, consumer: u64) -> u64 {
-    let mut mismatch = 0;
-    if header.generation != generation {
-        mismatch |= CURSOR_MISMATCH_GENERATION;
-    }
-    if header.consumer != consumer {
-        mismatch |= CURSOR_MISMATCH_CONSUMER;
-    }
-    if header.producer < consumer {
-        mismatch |= CURSOR_MISMATCH_PRODUCER_BEHIND;
-    }
-    if header.producer.saturating_sub(consumer) > u64::from(DVM_INPUT_RING_SLOT_COUNT) {
-        mismatch |= CURSOR_MISMATCH_OUTSTANDING;
-    }
-    mismatch
+    input_cursor_mismatch(
+        header.generation,
+        header.consumer,
+        header.producer,
+        generation,
+        consumer,
+        u64::from(DVM_INPUT_RING_SLOT_COUNT),
+    )
 }
 
 /// Publishes the exact check and the exact cursors behind one revocation.
@@ -1703,6 +1700,29 @@ fn read_immutable_u64(base: *const u8, offset: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `service_pending` addresses records through `ring_entry_start` (the Kani-proved
+    /// `io::dvm_cursor` arithmetic); it must agree with the protocol's own record offset
+    /// for every sequence, and the ring geometry must keep the power-of-two slot count
+    /// the old mask-based offset relied on.
+    #[test]
+    fn drained_record_offset_matches_the_protocol_record_offset() {
+        assert!(DVM_INPUT_RING_SLOT_COUNT.is_power_of_two());
+        let slots = u64::from(DVM_INPUT_RING_SLOT_COUNT);
+        for sequence in (0..3 * slots).chain([u64::MAX - 1, u64::MAX, 1 << 63, (1 << 32) - 1, 1 << 32]) {
+            assert_eq!(
+                ring_entry_start(
+                    DvmInputRingHeader::records_offset(),
+                    sequence,
+                    slots,
+                    DVM_INPUT_RING_RECORD_BYTES as u64,
+                    DVM_INPUT_RING_APERTURE_BYTES,
+                ),
+                Some(DvmInputRingHeader::record_offset(sequence)),
+                "sequence {sequence}"
+            );
+        }
+    }
 
     #[test]
     fn admission_change_advances_epoch_and_drains_registered_waiters() {

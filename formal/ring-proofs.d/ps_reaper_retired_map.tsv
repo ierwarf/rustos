@@ -1,0 +1,8 @@
+# Retired-slot reap candidate bitmap (scheduler/reaper/retired_map.rs): bottom-up set vs Dekker re-check clear.
+source	ps_reaper_retired_map	root	0	shuttle	kernel/ps/src/multitask/scheduler/reaper/retired_map.rs	3-level radix-64 retired candidate bitmap: SeqCst bottom-up set, clear with Dekker summary re-check
+rule	ps_reaper_retired_map	pub(super)	pub
+rule	ps_reaper_retired_map	[const { AtomicU64::new(0) }; L0]	core::array::from_fn(|_| AtomicU64::new(0))
+rule	ps_reaper_retired_map	[const { AtomicU64::new(0) }; L1]	core::array::from_fn(|_| AtomicU64::new(0))
+proof	ps-reaper-retired-map-sibling-leaf	shuttle	ps_reaper_retired_map	retired_map_sibling_set_survives_a_racing_clear_of_the_last_other_bit	a slot set while its sibling in the same leaf word is cleared is never hidden from the iteration
+proof	ps-reaper-retired-map-sibling-leaf-word	shuttle	ps_reaper_retired_map	retired_map_set_survives_a_racing_clear_in_a_sibling_leaf_word	a slot set while the last candidate of a sibling leaf word under the same L0 word is cleared is never hidden from the iteration
+proof	ps-reaper-retired-map-exact-set	shuttle	ps_reaper_retired_map	retired_map_quiescent_iteration_is_exactly_the_set_slots_in_order	after racing sets and clears across two L0 words, quiescent iteration yields exactly the set slots in ascending order

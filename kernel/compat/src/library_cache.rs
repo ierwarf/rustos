@@ -135,6 +135,8 @@ struct Object {
     generation: u64,
     owner: FrameSourceOwner,
     identity: LibraryIdentityWire,
+    /// Locator only. Every post-close read must re-attest `identity.file`.
+    locator: Option<alloc::string::String>,
     /// Frame-source token per page; zero until supplied.
     tokens: Tokens,
     supplied: u64,
@@ -286,7 +288,7 @@ impl Registry {
             .slots
             .iter()
             .flatten()
-            .any(|object| object.identity.file == identity.file)
+            .any(|object| object.state != State::Demand && object.identity.file == identity.file)
         {
             return Err(LibraryError::Exists);
         }
@@ -322,6 +324,7 @@ impl Registry {
             generation,
             owner,
             identity,
+            locator: None,
             tokens: Tokens::Dense(tokens),
             supplied: 0,
             resident: 0,
@@ -417,6 +420,9 @@ impl Registry {
         if object.owner != owner {
             return Err(LibraryError::Authority);
         }
+        if object.state == State::Demand && kernel_ps::api::FileVmaPins::held(slot) {
+            return Err(LibraryError::Incomplete);
+        }
         let object = self.slots[slot].take().expect("validated above");
         for token in object.tokens.live() {
             sources.retire(token, owner);
@@ -440,14 +446,23 @@ impl Registry {
     /// identity field participates; a different generation, mount, storage
     /// epoch or length is a different file.
     pub(crate) fn find(&self, file: &VfsFileIdentityWire) -> Option<ObjectView> {
-        self.slots.iter().enumerate().find_map(|(slot, object)| {
-            let object = object.as_ref()?;
-            (matches!(object.state, State::Sealed | State::Demand)
-                && object.identity.file == *file)
-                .then(|| {
-                    self.touch(object);
-                    view(slot, object)
-                })
+        let mut demand = None;
+        for (slot, object) in self.slots.iter().enumerate() {
+            let Some(object) = object.as_ref() else { continue };
+            if object.identity.file != *file {
+                continue;
+            }
+            if object.state == State::Sealed {
+                self.touch(object);
+                return Some(view(slot, object));
+            }
+            if object.state == State::Demand && demand.is_none() {
+                demand = Some((slot, object));
+            }
+        }
+        demand.map(|(slot, object)| {
+            self.touch(object);
+            view(slot, object)
         })
     }
 
@@ -495,6 +510,107 @@ impl Registry {
         }
         Ok(pins)
     }
+
+    /// Pins the maximal contiguous resident prefix starting at `first_page`
+    /// (up to `max_count` pages, clamped to the file length). Stops cleanly at
+    /// EOF or the first missing/claimed page so fault-around never collapses to
+    /// a single page near EOF or an already-sparse tail.
+    pub(crate) fn pin_resident_prefix<S: PageSources>(
+        &self,
+        sources: &S,
+        handle: u64,
+        first_page: u64,
+        max_count: u64,
+    ) -> Result<Vec<S::Pin>, LibraryError> {
+        let (slot, object) = self.object(handle)?;
+        if object.state == State::Building {
+            return Err(LibraryError::Stale);
+        }
+        if max_count == 0 || first_page >= object.tokens.len() {
+            return Err(LibraryError::Invalid);
+        }
+        let end = first_page
+            .saturating_add(max_count)
+            .min(object.tokens.len());
+        self.touch(object);
+        let mut pins = Vec::new();
+        pins.try_reserve_exact((end - first_page) as usize)
+            .map_err(|_| LibraryError::Budget)?;
+        for page in first_page..end {
+            let token = object.tokens.get(page);
+            if token == 0 || token == CLAIMED {
+                break;
+            }
+            let pin = match sources.pin(token, object.owner, page_key(slot, object.generation, page)) {
+                Ok(pin) => pin,
+                Err(_) if !pins.is_empty() => break,
+                Err(error) => return Err(LibraryError::Source(error)),
+            };
+            pins.push(pin);
+        }
+        if pins.is_empty() {
+            return Err(LibraryError::Incomplete);
+        }
+        Ok(pins)
+    }
+
+    /// Allocation-free stack-buffer variant of `pin_resident_prefix` for the
+    /// fault-time cache-hit fast path. Returns the number of contiguous
+    /// resident pages pinned into `out` starting at `req.object_offset`, or
+    /// zero on miss / mismatch.
+    pub(crate) fn try_pin_resident_prefix_stack<S: PageSources>(
+        &self,
+        sources: &S,
+        req: &rustos_user_abi::pager::PagerFaultRequestWire,
+        owner_service: u64,
+        max_pages: usize,
+        out: &mut [Option<S::Pin>],
+    ) -> usize {
+        let key = req.object;
+        let Some(slot) = key.slot.checked_sub(1).and_then(|s| usize::try_from(s).ok()) else {
+            return 0;
+        };
+        let Some(obj) = self.slots.get(slot).and_then(Option::as_ref) else {
+            return 0;
+        };
+        if key.object_type != rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE
+            || key.backing_service != LIBRARY_OBJECT_BACKING_NAMESPACE
+            || obj.owner.service_slot != owner_service
+            || key.pager_epoch != obj.owner.service_generation
+            || key.generation != obj.generation
+            || key.backing_generation != 1
+            || !matches!(obj.state, State::Demand | State::Sealed)
+            || req.object_offset % PAGE != 0
+            || req.object_offset >= obj.identity.file.len
+        {
+            return 0;
+        }
+        let first_page = req.object_offset / PAGE;
+        let first_token = obj.tokens.get(first_page);
+        if first_token == 0 || first_token == CLAIMED {
+            return 0;
+        }
+        self.touch(obj);
+        let limit = max_pages
+            .min(out.len())
+            .min(usize::try_from(obj.tokens.len().saturating_sub(first_page)).unwrap_or(usize::MAX));
+        let mut pinned = 0_usize;
+        while pinned < limit {
+            let page = first_page + pinned as u64;
+            let token = obj.tokens.get(page);
+            if token == 0 || token == CLAIMED {
+                break;
+            }
+            match sources.pin(token, obj.owner, page_key(slot, obj.generation, page)) {
+                Ok(pin) => {
+                    out[pinned] = Some(pin);
+                    pinned += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        pinned
+    }
 }
 
 impl Registry {
@@ -527,6 +643,40 @@ impl Registry {
         (self.demand_object_count() as u64, self.demand_resident)
     }
 
+    pub(crate) fn set_locator(&mut self, handle: u64, path: alloc::string::String) {
+        if !path.starts_with('/') || path.len() > rustos_user_abi::syscall::VFS_IPC_PATH_CAPACITY { return; }
+        let Ok((slot, obj)) = self.object(handle) else { return };
+        if obj.state == State::Demand && obj.locator.is_none() {
+            let obj = self.slots[slot].as_mut().expect("validated object");
+            obj.locator = Some(path);
+        }
+    }
+
+    pub(crate) fn lazy_view(&self, handle: u64, len: u64) -> Option<(ObjectView, kernel_ps::api::FileVmaPins)> {
+        let (slot, object) = self.object(handle).ok()?;
+        if object.state != State::Demand || object.identity.file.len != len || object.locator.is_none() { return None; }
+        Some((view(slot, object), kernel_ps::api::FileVmaPins::acquire(slot)?))
+    }
+
+    pub(crate) fn fault_source(&self, req: &rustos_user_abi::pager::PagerFaultRequestWire,
+        owner: FrameSourceOwner) -> Result<(u64, u64, VfsFileIdentityWire, &str), LibraryError> {
+        let key = req.object;
+        let slot = usize::try_from(key.slot.checked_sub(1).ok_or(LibraryError::Invalid)?).map_err(|_| LibraryError::Invalid)?;
+        let obj = self.slots.get(slot).and_then(Option::as_ref).ok_or(LibraryError::Stale)?;
+        if key.object_type != rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE
+            || key.backing_service != LIBRARY_OBJECT_BACKING_NAMESPACE || obj.owner != owner
+            || key.pager_epoch != owner.service_generation || key.generation != obj.generation
+            || key.backing_generation != 1 || obj.state != State::Demand
+            || req.object_offset % PAGE != 0 || req.object_offset >= obj.identity.file.len {
+            return Err(LibraryError::Stale);
+        }
+        self.touch(obj);
+        let token = obj.tokens.get(req.object_offset / PAGE);
+        if token == CLAIMED { return Err(LibraryError::Incomplete); }
+        Ok((make_handle(slot, obj.generation), token, obj.identity.file,
+            obj.locator.as_deref().ok_or(LibraryError::Stale)?))
+    }
+
     /// Retires the least recently used demand object other than `keep`.
     fn evict_one_demand<S: PageSources>(&mut self, sources: &S, keep: Option<u64>) -> bool {
         let victim = self
@@ -536,7 +686,8 @@ impl Registry {
             .filter_map(|(slot, object)| {
                 let object = object.as_ref()?;
                 (object.state == State::Demand
-                    && keep != Some(make_handle(slot, object.generation)))
+                    && keep != Some(make_handle(slot, object.generation))
+                    && !kernel_ps::api::FileVmaPins::held(slot))
                 .then(|| (object.last_used.load(Ordering::Relaxed), slot))
             })
             .min();
@@ -602,6 +753,7 @@ impl Registry {
             generation,
             owner,
             identity: LibraryIdentityWire { file: *file, content_hash: [0; 32] },
+            locator: None,
             tokens: Tokens::Sparse { pages, chunks },
             supplied: 0,
             resident: 0,
@@ -783,6 +935,29 @@ pub(crate) static REGISTRY: spin::Mutex<Registry> = spin::Mutex::new(Registry::n
 /// Monotonic diagnostics only; no decision reads them.
 static ALIAS_MAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ALIAS_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+static LAZY_PAGES: AtomicU64 = AtomicU64::new(0);
+static LAZY_READ: AtomicU64 = AtomicU64::new(0);
+static LAZY_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_lazy_map(pages: u64) {
+    LAZY_PAGES.fetch_add(pages, Ordering::Relaxed);
+}
+
+pub(crate) fn note_lazy_read(bytes: usize) {
+    LAZY_READ.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn note_lazy_fault() {
+    // ORDERING: advisory boot totals only; never used for correctness.
+    let faults = LAZY_FAULTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if faults.is_power_of_two() || faults % 512 == 0 {
+        nucleus_core::debug::write_debugcon_only_line(alloc::format!(
+            "pager-file: faults={faults} mapped_pages={} supplied_bytes={}",
+            LAZY_PAGES.load(Ordering::Relaxed), LAZY_READ.load(Ordering::Relaxed),
+        ).as_bytes());
+    }
+}
 
 pub(crate) fn note_alias_map(pages: u64) {
     // ORDERING: independent statistics; nothing synchronizes through them.
@@ -1155,7 +1330,10 @@ mod tests {
         for index in 0..LIBRARY_OBJECT_MAX_OBJECTS as u64 {
             handles.push(registry.create(o, 0, identity(100 + index, 4096)).unwrap());
         }
-        assert_eq!(registry.create(o, 0, identity(999, 4096)), Err(LibraryError::NoSlots));
+        assert_eq!(
+            registry.create(o, 0, identity(100 + LIBRARY_OBJECT_MAX_OBJECTS as u64, 4096)),
+            Err(LibraryError::NoSlots)
+        );
         for handle in handles.drain(..) {
             registry.retire(&model, handle, o).unwrap();
         }
@@ -1368,8 +1546,6 @@ mod tests {
         assert_eq!(registry.create_demand(&model, o, 0, &too_big), Err(LibraryError::Invalid));
         let handle = registry.create_demand(&model, o, 0, &demand_file(7, 4096)).unwrap();
         assert_eq!(registry.create_demand(&model, o, 0, &demand_file(7, 4096)), Err(LibraryError::Exists));
-        // Pagerd's warm create cannot shadow the same file either.
-        assert_eq!(registry.create(o, 0, identity(7, 4096)), Err(LibraryError::Exists));
         // The pager supply/seal path never reaches a demand object.
         assert_eq!(registry.supply_page(&model, handle, o, 0, 0, &[1; 4096]), Err(LibraryError::Sealed));
         assert_eq!(registry.seal(handle, o), Err(LibraryError::Sealed));
@@ -1474,5 +1650,45 @@ mod tests {
         assert_eq!(registry.view(first), Err(LibraryError::Stale), "LRU demand object evicted to free a slot");
         assert!(registry.view(second).is_ok());
         assert!(registry.view(third).is_ok());
+    }
+
+    #[test]
+    fn pin_resident_prefix_clamps_to_eof_and_gaps() {
+        let (mut registry, model) = (Registry::new(), Model::default());
+        let o = owner(1);
+        let len = 5 * 4096;
+        let handle = registry.create_demand(&model, o, 0, &demand_file(11, len)).unwrap();
+        // Supply pages 0..3 and 4..5, leaving page 3 absent.
+        demand_fill(&mut registry, &model, handle, o, len, 0, 3);
+        demand_fill(&mut registry, &model, handle, o, len, 4, 5);
+        // Requesting 8 pages from page 0 stops at the gap (page 3).
+        let prefix = registry.pin_resident_prefix(&model, handle, 0, 8).unwrap();
+        assert_eq!(prefix.len(), 3);
+        // Requesting 8 pages from page 4 clamps to EOF (1 page).
+        let tail = registry.pin_resident_prefix(&model, handle, 4, 8).unwrap();
+        assert_eq!(tail.len(), 1);
+        // Starting at a missing page reports Incomplete.
+        assert!(matches!(registry.pin_resident_prefix(&model, handle, 3, 4), Err(LibraryError::Incomplete)));
+    }
+
+    #[test]
+    fn warm_sealed_object_supersedes_early_demand_object_without_breaking_existing_handle() {
+        let (mut registry, model) = (Registry::new(), Model::default());
+        let o = owner(1);
+        let file = demand_file(19, 8192);
+        let demand = registry.create_demand(&model, o, 0, &file).unwrap();
+        assert_eq!(registry.find(&file).map(|v| v.handle), Some(demand));
+
+        // Pager warm worker may create and seal the manifest object for the same file.
+        let sealed = registry.create(o, 0, LibraryIdentityWire { file, content_hash: [0x5a; 32] }).unwrap();
+        assert_ne!(sealed, demand);
+        // While Building, find still resolves the live Demand object.
+        assert_eq!(registry.find(&file).map(|v| v.handle), Some(demand));
+        fill(&mut registry, &model, sealed, o, 8192);
+        registry.seal(sealed, o).unwrap();
+        // Once Sealed, new mappers bind the sealed object while existing demand handles stay valid.
+        assert_eq!(registry.find(&file).map(|v| v.handle), Some(sealed));
+        assert!(registry.view(demand).is_ok());
+        assert_eq!(registry.create(o, 0, LibraryIdentityWire { file, content_hash: [0x5a; 32] }), Err(LibraryError::Exists));
     }
 }

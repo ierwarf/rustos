@@ -1941,6 +1941,25 @@ fn a_transient_toplevel_is_centered_over_its_parent_once() {
     super::WaylandState::apply_committed_buffer_frame(&mut dialog.lock().unwrap(), 120, 80, 1024, 768);
     assert_eq!(dialog.lock().unwrap().frame.x, 50);
 
+    // Reproduce the win-ui-test input path: clicking the owner raises it
+    // past its dialog. Owner lookup must not re-lock the dialog during a snapshot.
+    {
+        let mut dialog = dialog.lock().unwrap();
+        dialog.width = 1;
+        dialog.height = 1;
+        dialog.stride_pixels = 1;
+        dialog.pixels = Arc::new(vec![0xff00_0000]);
+    }
+    assert!(state.focus_surface(parent_id));
+    assert!(Arc::ptr_eq(&state.surfaces[0].shared, &dialog));
+    for minimized in [false, true, false] {
+        parent.lock().unwrap().minimized = minimized;
+        let snapshots = state.window_snapshots();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].surface_id, surface_id);
+        assert_eq!(snapshots[0].minimized, minimized);
+    }
+
     // The parent cannot be made a child of its own descendant.
     wire::send(&mut peer, &wire::message(7, 1, &wire::u32s(&[10])));
     pump(&mut display, &mut state);

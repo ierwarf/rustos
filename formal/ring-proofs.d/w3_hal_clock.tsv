@@ -1,0 +1,17 @@
+# Clocksource publication, cross-CPU TSC warp rendezvous, and fixed-point conversion protocol (`kernel/hal/src/arch/clock_protocol.rs`).
+source	w3_hal_clock	root	0	kani,loom,shuttle	kernel/hal/src/arch/clock_protocol.rs	cross-CPU TSC warp rendezvous, clocksource Release/Acquire publication, and fixed-point nanosecond/QPC/pvclock math
+rule	w3_hal_clock	pub(super)	pub
+mirror	w3_hal_clock	kernel/hal/src/arch/clock.rs	static TSC_SYNC: TscWarpRendezvous = TscWarpRendezvous::new();
+mirror	w3_hal_clock	kernel/hal/src/arch/clock.rs	let _ = TSC_SYNC.participate(logical_index, read_tsc_ordered);
+mirror	w3_hal_clock	kernel/hal/src/arch/clock.rs	let max_warp_ticks = TSC_SYNC.measure_with(
+mirror	w3_hal_clock	kernel/hal/src/arch/clock.rs	clock_protocol::publish_tsc_source(&SOURCE, &TSC_BASE, read_tsc_ordered());
+mirror	w3_hal_clock	kernel/hal/src/arch/clock.rs	clock_protocol::promote_hpet_to_tsc(
+mirror	w3_hal_clock	kernel/hal/src/arch/clock.rs	let mult = try_qpc_mult_from_hz(snap.hz)?;
+proof	w3-hal-clock-tsc-warp-handoff	loom+shuttle	w3_hal_clock	w3_hal_clock_tsc_warp_handoff_detects_skew_both_ways	rendezvous handoff observes both AP-behind-BSP and BSP-behind-AP warp with zero false positives on monotonic clocks
+proof	w3-hal-clock-tsc-warp-reentry	loom+shuttle	w3_hal_clock	w3_hal_clock_tsc_warp_blocks_ap_reentry_and_cross_ap_leak	rapid AP re-entry cannot claim a closing window or corrupt a subsequent AP's rendezvous
+proof	w3-hal-clock-tsc-warp-timeout	loom+shuttle	w3_hal_clock	w3_hal_clock_tsc_warp_timeout_cancel_is_fail_closed	join timeout cancels cleanly or drains a racing AP claim without leaving stale state for the next AP
+proof	w3-hal-clock-source-publish	loom+shuttle	w3_hal_clock	w3_hal_clock_source_publication_and_promotion_not_torn	Acquire readers of SOURCE never see a zero rate, base or multiplier across initial publish or HPET-to-TSC promotion
+proof	w3-hal-clock-nanos-mult-bounds	kani	w3_hal_clock	w3_hal_clock_nanos_mult_is_positive_and_never_below_division	six TSC/HPET rate rounding brackets plus exact scale and saturation for every u64 delta at 125 MHz, 4 GHz and 64 ns HPET
+proof	w3-hal-clock-scale-monotone	kani	w3_hal_clock	w3_hal_clock_scale_and_warp_admission_are_monotone	all u64 deltas monotone at 500 MHz and warp admission exact at 4 GHz; all u8 microseconds exact at 2.5 GHz
+proof	w3-hal-clock-qpc-pvclock-bounds	kani	w3_hal_clock	w3_hal_clock_qpc_and_pvclock_math_never_truncate_or_overflow	reject all rates <= 10 MHz, exact QPC at 2560 MHz; all pvclock shifts with multipliers 0,1,2^30,2^31 saturate and never admit a frequency after losing high bits
+proof	w3-hal-clock-exact-scaling	exhaustive	w3_hal_clock	w3_clock_exact_scaling_and_monotonicity	all u16 deltas shifted by 0 and 32 at six rates within [floor, floor+1] ns, monotone QPC at four rates and exact tick scaling at 2.5 GHz

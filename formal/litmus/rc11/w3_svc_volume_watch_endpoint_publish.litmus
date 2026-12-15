@@ -1,0 +1,20 @@
+C W3SvcVolumeWatchEndpointPublish
+"WatchLauncher::ensure_started initializes the watch endpoint then Release-stores WATCH_ENDPOINT; signal_endpoint Acquire-loads WATCH_ENDPOINT and must observe the endpoint initialization"
+{ ep=0; init=0; }
+
+P0(atomic_int *ep, int *init) {
+    // create_watch_endpoint configures endpoint (plain init=1), then Release-stores WATCH_ENDPOINT.
+    *init = 1;
+    atomic_store_explicit(ep, 1, memory_order_release);
+}
+
+P1(atomic_int *ep, int *init) {
+    // signal_endpoint Acquire-loads WATCH_ENDPOINT, then uses initialized endpoint.
+    int handle = atomic_load_explicit(ep, memory_order_acquire);
+    int seen = -1;
+    if (handle != 0) {
+        seen = *init;
+    }
+}
+
+exists (1:handle=1 /\ 1:seen=0)

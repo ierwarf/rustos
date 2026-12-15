@@ -36,7 +36,7 @@ use super::*;
 const PAGE_SIZE: u64 = 4096;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const MMAP_NEAR_ELF_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
-const LIBRARY_DEMAND_MIN_MAP_BYTES: u64 = 1 << 20;
+const LIBRARY_DEMAND_MIN_MAP_BYTES: u64 = PAGE_SIZE;
 const FILE_MAP_REPREPARE_LIMIT: usize = 2;
 
 struct MmOpGuard {
@@ -55,31 +55,33 @@ impl MmOpGuard {
         }
         let mut f = Some(f);
         loop {
-            let attempt = retained.with_process_state_mut(|state| {
-                if !state.try_begin_mm_op() {
-                    return Ok(None);
-                }
-                state.ensure_mmap_layout_initialized();
-                let Some((process_generation, mm_generation)) =
-                    retained.live_identity_generations()
-                else {
-                    state.finish_mm_op();
-                    return Err(LINUX_ESRCH);
-                };
-                let target = MmTarget {
-                    pid: retained.process_id(),
-                    process_generation,
-                    mm_generation,
-                };
-                let callback = f.take().expect("mm callback already consumed");
-                match callback(target, state) {
-                    Ok(value) => Ok(Some((target, value))),
-                    Err(errno) => {
-                        state.finish_mm_op();
-                        Err(errno)
+            let attempt = retained
+                .try_with_process_state_mut(|state| {
+                    if !state.try_begin_mm_op() {
+                        return Ok(None);
                     }
-                }
-            })?;
+                    state.ensure_mmap_layout_initialized();
+                    let Some((process_generation, mm_generation)) =
+                        retained.live_identity_generations()
+                    else {
+                        state.finish_mm_op();
+                        return Err(LINUX_ESRCH);
+                    };
+                    let target = MmTarget {
+                        pid: retained.process_id(),
+                        process_generation,
+                        mm_generation,
+                    };
+                    let callback = f.take().expect("mm callback already consumed");
+                    match callback(target, state) {
+                        Ok(value) => Ok(Some((target, value))),
+                        Err(errno) => {
+                            state.finish_mm_op();
+                            Err(errno)
+                        }
+                    }
+                })
+                .ok_or(LINUX_ESRCH)??;
             if let Some((target, value)) = attempt {
                 return Ok((
                     Self {
@@ -116,13 +118,12 @@ impl MmOpGuard {
             .with_process_state_mut(f)
     }
 
-    fn finish_with<R>(mut self, f: impl FnOnce(&mut multitask::UserProcessState) -> R) -> R {
+    fn finish_with(mut self, f: impl FnOnce(&mut multitask::UserProcessState)) {
         let retained = self.retained.take().expect("mm guard consumed");
-        retained.with_process_state_mut(|state| {
-            let value = f(state);
+        let _ = retained.try_with_process_state_mut(|state| {
+            f(state);
             state.finish_mm_op();
-            value
-        })
+        });
     }
 }
 

@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+mod civil_date;
 mod dirty_cache;
 mod file_pages;
 mod fs_volume;
@@ -186,6 +187,8 @@ struct SharedDevice<D> {
     scratch: Vec<u8>,
     clean_cache_retire: Option<fn(u64, u64, u64)>,
     use_local_file_pages: bool,
+    read_only: bool,
+    immutable_generation: u64,
 }
 
 impl<D: BlockDevice> SharedDevice<D> {
@@ -487,6 +490,8 @@ impl<D: BlockDevice> FatDisk<D> {
                     scratch: vec![0_u8; block_size],
                     clean_cache_retire: None,
                     use_local_file_pages: true,
+                    read_only: false,
+                    immutable_generation: 0,
                 }, park),
                 park,
             }),
@@ -605,6 +610,9 @@ impl<D: BlockDevice> Write for FatDisk<D> {
             Some(READ_WINDOW_BYTES.max(self.block_size))
         };
         let mut dev = self.dev.lock();
+        if dev.read_only {
+            return Err(StorageError::Unsupported);
+        }
         dev.append_cursor = None;
         dev.write_maps.revoke_into(self.pos, self.pos + max_write as u64, None);
         let hook = dev.clean_cache_retire;
@@ -714,12 +722,34 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+        self.set_read_only(read_only);
         self
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
+        if self.read_only == read_only {
+            return;
+        }
         self.read_only = read_only;
+        let (identity, hook, retired) = {
+            let mut dev = self.device.lock();
+            let hook = dev.clean_cache_retire;
+            let mut retired = Vec::new();
+            dev.maps.clear_into(hook.is_some().then_some(&mut retired));
+            dev.write_maps.clear_into(None);
+            dev.read_only = read_only;
+            if read_only {
+                dev.immutable_generation = dev.maps.allocate_generation();
+            } else {
+                let _ = dev.maps.allocate_generation();
+            }
+            (dev.identity, hook, retired)
+        };
+        if let Some(hook) = hook {
+            for (obj, generation) in retired {
+                hook(identity, obj, generation);
+            }
+        }
     }
 
     pub fn is_read_only(&self) -> bool {

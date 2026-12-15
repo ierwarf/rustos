@@ -1,0 +1,24 @@
+waitprobe: start pid=150 cpus=8
+waitprobe: case=clock_gettime n=20000 p50_ns=180 p90_ns=190 p99_ns=491 max_ns=1777152 mean_ns=442
+waitprobe: case=nanosleep_1us n=1000 p50_ns=382 p90_ns=412 p99_ns=1184 max_ns=1426607 mean_ns=1994 early=0
+waitprobe: case=nanosleep_50us n=1000 p50_ns=13128 p90_ns=26303 p99_ns=696540 max_ns=2192916 mean_ns=32452 early=0
+waitprobe: case=nanosleep_1ms n=300 p50_ns=49869 p90_ns=107266 p99_ns=1599535 max_ns=2348409 mean_ns=91419 early=0
+waitprobe: case=nanosleep_10ms n=50 p50_ns=86214 p90_ns=175992 p99_ns=629663 max_ns=629663 mean_ns=106391 early=0
+waitprobe: case=clock_nanosleep_abs_1ms n=500 p50_ns=49266 p90_ns=83674 p99_ns=395492 max_ns=1963016 mean_ns=65458 early=0
+waitprobe: case=poll_timeout_1ms n=300 p50_ns=51252 p90_ns=80436 p99_ns=519529 max_ns=1545083 mean_ns=66577 early=0
+waitprobe: case=epoll_wait_timeout_1ms n=300 p50_ns=56381 p90_ns=117876 p99_ns=648842 max_ns=1840817 mean_ns=84012 early=0
+waitprobe: case=futex_wait_timeout_1ms n=300 p50_ns=43096 p90_ns=82309 p99_ns=769799 max_ns=1070633 mean_ns=64009 early=0
+waitprobe: case=timerfd_periodic_1ms n=500 p50_ns=46271 p90_ns=73246 p99_ns=436310 max_ns=472045 mean_ns=53528 missed=2 early=0
+waitprobe: case=futex_pingpong_threads n=5000 p50_ns=27071 p90_ns=37290 p99_ns=93866 max_ns=1986365 mean_ns=32611
+waitprobe: case=condvar_pingpong_threads n=5000 p50_ns=18965 p90_ns=24536 p99_ns=62477 max_ns=2872456 mean_ns=23709
+waitprobe: case=eventfd_epoll_pingpong_threads n=5000 p50_ns=26259 p90_ns=28313 p99_ns=71935 max_ns=988484 mean_ns=27069
+waitprobe: case=pipe_pingpong_processes n=5000 p50_ns=23524 p90_ns=24306 p99_ns=45546 max_ns=740769 mean_ns=23285
+waitprobe: case=unix_poll_pingpong_processes n=5000 p50_ns=24746 p90_ns=25999 p99_ns=62347 max_ns=639730 mean_ns=24817
+waitprobe: case=signal_self_to_handler n=5000 p50_ns=1293 p90_ns=1373 p99_ns=2064 max_ns=48712 mean_ns=1344
+waitprobe: case=signal_self_roundtrip n=5000 p50_ns=1834 p90_ns=1924 p99_ns=2996 max_ns=80100 mean_ns=1908
+waitprobe: case=signal_sigwait_pingpong_threads n=5000 p50_ns=31799 p90_ns=35607 p99_ns=102532 max_ns=2176201 mean_ns=34412
+waitprobe: case=signal_kill_pingpong_processes n=5000 p50_ns=32471 p90_ns=34084 p99_ns=66154 max_ns=1823600 mean_ns=34184
+waitprobe: case=signal_interrupts_blocking_read n=2000 p50_ns=21561 p90_ns=39544 p99_ns=118202 max_ns=2439255 mean_ns=28942
+waitprobe: done cases=20 failed=0
+xtask: timing profile host-cpu-pressure=50% workers=8 of 16 allowed host cores (pinned to cores [0, 2, 4, 6, 8, 10, 12, 14])
+trace source_tree_sha256 does not match current input

@@ -6,8 +6,9 @@
 //!   complete interrupt frame publishes a resumable continuation.
 //! - **Lifecycle:** BSP publication precedes `SchedulerReady`; each AP proves
 //!   its slot and stack before publishing `Online`.
-//! - **Concurrency:** the global scheduler lock serializes idle-slot creation
-//!   and each AP touches only its previously published current slot.
+//! - **Concurrency:** the one-shot bootstrap image (`bootstrap`) publishes each
+//!   idle slot before its AP can enter, and each AP touches only its own
+//!   previously published current slot.
 //! - **Failure:** identity, stack, lifecycle, or slot mismatches are fatal
 //!   scheduler invariants.
 //! - **Forbidden:** no shared idle slot, cross-CPU idle selection, or AP

@@ -1282,7 +1282,10 @@ pub const VFS_CHOWN_FLAG_NOFOLLOW: u32 = 1;
 /// `VfsIpcRequest::flags` bit of `VFS_IPC_OP_LINKAT`: link the open description.
 pub const VFS_LINKAT_FLAG_SOURCE_DESCRIPTION: u32 = 1;
 // ---- END vfsd ownership and hard-link ops ----
-pub const VFS_LIBRARY_READ_MAX_BYTES: usize = 8 * 4096;
+/// Maximum bytes a single `VFS_IPC_OP_LIBRARY_READ` reply may carry.
+/// Fits 15 pages (60 KiB) plus `VfsFileIdentityWire` inside
+/// `VFS_IPC_PAYLOAD_CAPACITY` (65,496 B) and within `PAGER_FAULT_RUN_PAGES_MAX`.
+pub const VFS_LIBRARY_READ_MAX_BYTES: usize = 15 * 4096;
 pub const VFS_CURSOR_SETTLE_COMMIT: u64 = 1;
 pub const VFS_CURSOR_SETTLE_CANCEL: u64 = 2;
 /// Reconcile a kernel-owned regular-file `RemoteVfsOpenDescription` cursor to
@@ -1672,11 +1675,11 @@ pub const ROOTD_LEASE_STATE_RUNNING: u16 = 1;
 pub const ROOTD_LEASE_STATE_EXITED: u16 = 2;
 pub const ROOTD_LEASE_STATE_RESTART_PENDING: u16 = 3;
 pub const ROOTD_LEASE_STATE_FAILED: u16 = 4;
-pub const NETD_IPC_ABI_VERSION: u16 = 10;
+pub const NETD_IPC_ABI_VERSION: u16 = 11;
 pub mod netd_message;
 pub const NETD_IPC_PAYLOAD_CAPACITY: usize = 32 * 1024;
-/// Netd v10 adds exact batched reference acknowledgements and authenticated
-/// kernel maintenance identities `(pid = 0, tid = live kernel task ID)`.
+/// Netd v11 adds the opt-in stream RX ring handoff; v10 added exact batched
+/// reference acknowledgements and authenticated kernel maintenance identities.
 /// Only the header plus `payload_len` is sent; the unused tail of
 /// the in-memory transport buffer is not copied through the kernel IPC path.
 pub const NETD_IPC_REQUEST_HEADER_SIZE: usize =
@@ -1687,6 +1690,10 @@ pub const NETD_IPC_RESPONSE_HEADER_SIZE: usize =
 /// wait or a successful local-socket data transfer. The kernel may grant the
 /// awakened caller one bounded cross-class turn to finish the causal chain.
 pub const NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF: u32 = 1 << 0;
+/// A receive that already tried the fast path can accept a byte-free handoff
+/// if netd attached its ring before the IPC request was handled.
+pub const NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF: u32 = 1 << 0;
+pub const NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF: u32 = 1 << 1;
 /// Query readiness without waiting. This is the compatible default for the
 /// previously reserved `NetdIpcRequest::arg2` field on socket-poll requests.
 pub const NETD_POLL_MODE_QUERY: u64 = 0;
@@ -1781,6 +1788,22 @@ pub const NET_BROKER_OP_STREAM_SLOT_MAP: u16 = 0x8015;
 pub const NET_BROKER_OP_STREAM_ATTACH: u16 = 0x8016;
 pub const NET_BROKER_OP_STREAM_DETACH: u16 = 0x8017;
 pub const NET_BROKER_OP_STREAM_WAKE: u16 = 0x8018;
+/// Fuses two attached stream slots of one local TCP connection (`arg0` slot A,
+/// `arg1` token A, `arg2` slot B, `arg3` token B). Ring 0 then moves A's TX
+/// bytes into B's RX ring and B's into A's; netd neither drains nor fills them.
+/// Refused with `EBUSY` unless both TX rings are empty, no copy is in flight and
+/// no terminal flag is set. See `stream_fuse`.
+pub const NET_BROKER_OP_STREAM_FUSE: u16 = 0x801a;
+/// Unfuses the pair (same arguments as FUSE). Returns once no Ring 0 transfer
+/// can still advance either end's cursors; `DETACH` refuses a fused slot.
+pub const NET_BROKER_OP_STREAM_UNFUSE: u16 = 0x801b;
+/// Separate bounded UDP RX arena. Slots never alias TCP byte rings.
+pub const NET_BROKER_OP_UDP_RX_MAP: u16 = 0x801c;
+pub const NET_BROKER_OP_UDP_RX_ATTACH: u16 = 0x801d;
+pub const NET_BROKER_OP_UDP_RX_CONTROL: u16 = 0x801e;
+pub const UDP_RX_FREEZE: u64 = 0;
+pub const UDP_RX_THAW: u64 = 1;
+pub const UDP_RX_RETIRE: u64 = 2;
 /// Registers a pinned sealed memfd of `NET_BROKER_BATCH_REGION_BYTES` for
 /// direct-map RX/TX packet batch copies (`arg0 = fd`, remaining args zero).
 /// Subsequent `NET_BROKER_OP_PACKET_RX_BATCH`/`TX_BATCH` calls with `arg0 == 0`

@@ -448,6 +448,11 @@ pub(super) fn handle_inet_recv_with_wake(
     if let Err(errno) = state.inet_stack() { return (errno, false); }
     let NetState { inet, stream_tx, inet_sockets, .. } = state;
     let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
+    let ring_handoff = request.flags & rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF != 0;
+    if ring_handoff && stream_tx.accepts_rx_handoff(request.socket_token) {
+        response.reserved1 |= rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF;
+        return (0, false);
+    }
     if socket.can_recv() {
         let flags = request_msg_flags(request);
         if tcp_waitall_must_wait(flags, request.status_flags, socket, limit) {
@@ -500,6 +505,12 @@ pub(super) fn handle_inet_recv_with_wake(
         stream_tx.try_attach(request.socket_token, socket, tcp_handle, &options);
         if stream_tx.contains(request.socket_token) {
             inet_sockets.mark_dirty(request.socket_token);
+        }
+        if ring_handoff && stream_tx.accepts_rx_handoff(request.socket_token) {
+            // The IPC caller must join the ring wait, not park a worker on
+            // smoltcp after the receive queue has moved to the ring.
+            response.reserved1 |= rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF;
+            return (0, false);
         }
         (libc::EAGAIN, false)
     }
@@ -574,11 +585,8 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
     let attached = state.stream_tx.contains(token);
     let stack = state.inet.as_mut().unwrap();
     let socket = stack.sockets.get::<tcp::Socket>(tcp_handle);
-    let writable = requested & linux_abi::POLLOUT as u32 != 0 && if attached {
-        socket.may_send() && state.stream_tx.tx_has_space(token, socket)
-    } else {
-        socket.can_send()
-    };
+    let writable = requested & linux_abi::POLLOUT as u32 != 0
+        && socket.may_send() && state.stream_tx.tx_has_space(token, socket);
     let rx_closed = tcp_receive_closed(socket);
     let mut revents = 0_u32;
     if requested & linux_abi::POLLIN as u32 != 0
@@ -599,7 +607,10 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
         revents |= linux_abi::POLLHUP as u32;
     }
     if attached && (requested & linux_abi::POLLOUT as u32 != 0
-        || requested & linux_abi::POLLIN as u32 != 0 && revents & linux_abi::POLLIN as u32 == 0)
+        || requested & linux_abi::POLLIN as u32 != 0 && revents & linux_abi::POLLIN as u32 == 0
+        // Ring 0 moves a fused stream's bytes and space without netd, so
+        // any level here may be newer than the last observation.
+        || state.stream_tx.is_fused(token))
     {
         // Kernel RX consumption and TX production can remove readiness
         // without a stack mutation. Record that observation before exposing

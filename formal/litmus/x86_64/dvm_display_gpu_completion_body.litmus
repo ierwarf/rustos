@@ -1,0 +1,10 @@
+X86_64 DvmDisplayGpuCompletionBody
+"The DVM stores the completion body before the sequence word; RustOS reads the sequence word first and the body second, so a seen sequence implies a seen body (x86-TSO keeps store-store and load-load order)"
+{
+uint64_t body=0; uint64_t seq=0;
+uint64_t 1:rax; uint64_t 1:rbx;
+}
+P0                | P1                ;
+movq $1,(body)    | movq (seq),%rax   ;
+movq $1,(seq)     | movq (body),%rbx  ;
+exists (1:rax=1 /\ 1:rbx=0)

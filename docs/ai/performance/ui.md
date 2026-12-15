@@ -2,6 +2,22 @@
 
 [Contract index](../performance-hardening.md).
 
+Cursor sprite support is derived from the May 2026 alpha atlas in the build
+script. Both texture raster and GPU damage use each sprite's conservative
+bilinear support; they no longer scan the 1,220,000-byte atlas on first use.
+Eight fresh native release processes per revision measured a median first
+bounds lookup of 1.14 ms before and 9.4 µs after. A fixed 512-motion uncached
+raster workload measured 108.2 vs 110.0 µs per raster; no steady-state win was
+established. This is not a measurement of display or input latency.
+
+Chrome 4K60 VP9 (`kvm-smoke --chrome-4k-probe`) is bounded by the forwarded
+virgl path, not by the compositor or DVM: Chromium paces viz on swap acks, so
+Chrome's GPU thread time inside `EXECBUFFER` sets the frame rate. Read it from
+`virtgpu-profile:` (per render file, per second) and from the callback
+profile's `client_avg_us`/`client_late`. Range-precise shadow sync, persistent
+DVM transfer maps and pipelined uploads took the probe from 216/482 to 1/480
+dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
+
 ## UI Runtime
 
 - Rootd's early and steady-state supervisor loops and runtimed's session-owner
@@ -207,7 +223,11 @@
 - A Wayland client publishes its initial registry request before entering the
   first blocking dispatch. It must not depend on an incoming event to flush
   the request that creates that event; later callback batches retain the same
-  explicit post-dispatch flush ordering.
+  explicit post-dispatch flush ordering. Retirement of the final virgl buffer
+  hold may queue a release outside protocol dispatch. The UI owner flushes
+  that batch before sleeping without waiting for a new request, frame callback,
+  or input event. This changes delivery only: all attachment, retained scene,
+  and in-flight fence holds must still end before release.
 - Uiserver's Wayland listener blocks on its registered epoll readiness edge;
   it does not probe `accept4` on a fixed cadence. The accept worker publishes
   bounded-queue ownership before signaling the coalesced UI wake, and the UI

@@ -26,7 +26,7 @@ requires five fresh authenticated samples of direct zero-copy page flips,
 nominal-60-Hz throughput, and bounded page-flip/atomic-commit latency. The
 current active boot GPU cannot be used to collect that evidence safely.
 
-GPU render budget: each submission carries `budget_us` (at most 50 ms,
+GPU render budget: each submission carries `budget_us` (at most 500 ms,
 `DVM_GPU_RENDER_MAX_BUDGET_US`), measured on the DVM's `CLOCK_MONOTONIC`, so a
 descheduled DVM vCPU on a loaded host counts against it. The first
 `DVM_GPU_COLD_SUBMIT_COUNT` (2) submissions of a context epoch (shader

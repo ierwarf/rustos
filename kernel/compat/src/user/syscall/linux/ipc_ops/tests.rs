@@ -200,9 +200,23 @@ fn service_endpoint_waiter_table_scales_dynamically_past_legacy_slot_limits() {
 
 #[test]
 fn service_endpoint_epoch_changes_on_every_publication_boundary() {
-    assert_eq!(next_service_endpoint_epoch(0), Some(1));
-    assert_eq!(next_service_endpoint_epoch(1), Some(2));
-    assert_eq!(next_service_endpoint_epoch(u64::MAX), None);
+    let words = |epoch: u64| {
+        let slot = [const { AtomicU64::new(0) }; 4];
+        slot[3].store(epoch, Ordering::Relaxed);
+        slot
+    };
+    for (epoch, expected) in [(0, Some((0, 1))), (1, Some((1, 2))), (u64::MAX, None)] {
+        let slot = words(epoch);
+        let publication = service_publication::PublicationWords {
+            endpoint: &slot[0],
+            owner: &slot[1],
+            caps: &slot[2],
+            epoch: &slot[3],
+        };
+        assert_eq!(publication.advance_epoch(), expected);
+        let after = slot[3].load(Ordering::Relaxed);
+        assert_eq!(after, expected.map_or(epoch, |(_, next)| next), "a refused advance stores nothing");
+    }
 }
 
 #[test]

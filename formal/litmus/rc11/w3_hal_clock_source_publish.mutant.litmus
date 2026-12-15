@@ -1,0 +1,17 @@
+C W3HalClockSourcePublishMutant
+"Weakening SOURCE publication/read to relaxed allows observing SOURCE=2 with stale zero hz or base"
+{ source=0; hz=0; base=0; }
+
+P0(atomic_int *source, atomic_int *hz, atomic_int *base) {
+    atomic_store_explicit(hz, 1, memory_order_relaxed);
+    atomic_store_explicit(base, 1, memory_order_relaxed);
+    atomic_store_explicit(source, 2, memory_order_relaxed);
+}
+
+P1(atomic_int *source, atomic_int *hz, atomic_int *base) {
+    int s = atomic_load_explicit(source, memory_order_relaxed);
+    int h = atomic_load_explicit(hz, memory_order_relaxed);
+    int b = atomic_load_explicit(base, memory_order_relaxed);
+}
+
+exists (1:s=2 /\ (1:h=0 \/ 1:b=0))

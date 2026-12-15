@@ -9,10 +9,23 @@ use rustos_user_abi::syscall::{
     DEVMGRD_NODE_KIND_DIR, IPC_SERVICE_DEVMGRD, VFS_IPC_PATH_CAPACITY,
 };
 
-use super::{DirEntry, RemoteKind};
+use super::{DirEntry, Metadata, RemoteKind};
 use super::{EINVAL, ENODEV};
 
-pub(super) fn devmgrd_lookup(path: &str) -> Result<RemoteKind, i32> {
+pub(super) fn owns_virtual_path(path: &str) -> bool {
+    path == "/dev" || path.starts_with("/dev/")
+}
+
+pub(super) fn metadata(path: &str) -> Result<Metadata, i32> {
+    let kind = devmgrd_lookup(path)?;
+    let mut metadata = Metadata::plain(kind, 0, super::path_inode(path.as_bytes()));
+    if kind == RemoteKind::Device {
+        metadata.rdev = super::device_rdev_for_path(path);
+    }
+    Ok(metadata)
+}
+
+fn devmgrd_lookup(path: &str) -> Result<RemoteKind, i32> {
     let mut request = devmgrd_request(DEVMGRD_IPC_OP_LOOKUP, path)?;
     let response = call_devmgrd(&mut request)?;
     devmgrd_kind_to_remote(response.kind)

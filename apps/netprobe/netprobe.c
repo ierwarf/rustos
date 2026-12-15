@@ -3,13 +3,16 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <netdb.h>
+#include <pthread.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
@@ -83,8 +86,8 @@ static int wait_socket(int fd, short events, int64_t deadline) {
         if (result < 0 && errno == EINTR) continue;
         if (result == 0) { errno = ETIMEDOUT; return -1; }
         if (result < 0) return -1;
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) { errno = EIO; return -1; }
         if (pfd.revents & events) return 0;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) { errno = EIO; return -1; }
     }
 }
 
@@ -189,9 +192,557 @@ fail:
     return 1;
 }
 
-int main(void) {
+// Loopback benchmark: exercises the whole local INET path (compat syscall,
+// netd IPC/stream ring, smoltcp, loopback reflection) without depending on
+// the external network. Results are measurements, not acceptance markers.
+#define BENCH_DEADLINE_US 20000000LL
+#define BENCH_TCP_STREAM_BYTES (16u << 20)
+#define BENCH_TCP_CHUNK (64u << 10)
+#define BENCH_RR_ROUNDS 400
+#define BENCH_RR_BYTES 64
+#define BENCH_UDP_BURST 2000
+#define BENCH_UDP_DATAGRAM 1200
+
+struct bench_peer {
+    int fd;
+    int ok;
+    int error;
+    int64_t deadline;
+    int64_t wrote_us;
+    int64_t shutdown_us;
+};
+
+static int bench_write_all(int fd, const unsigned char *data, size_t len, int64_t deadline) {
+    while (len != 0) {
+        ssize_t sent = send(fd, data, len, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent < 0 && errno == EAGAIN) {
+            if (wait_socket(fd, POLLOUT, deadline) != 0) return -1;
+            continue;
+        }
+        if (sent <= 0) { if (sent == 0) errno = EIO; return -1; }
+        data += sent;
+        len -= (size_t)sent;
+    }
+    return 0;
+}
+
+static int bench_read_exact(int fd, unsigned char *data, size_t len, int64_t deadline) {
+    while (len != 0) {
+        if (wait_socket(fd, POLLIN, deadline) != 0) return -1;
+        ssize_t got = recv(fd, data, len, 0);
+        if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (got <= 0) { if (got == 0) errno = ECONNRESET; return -1; }
+        data += got;
+        len -= (size_t)got;
+    }
+    return 0;
+}
+
+static int bench_listener(struct sockaddr_in *bound) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0 ||
+        getsockname(fd, (struct sockaddr *)bound, &len) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+static int bench_connect(const struct sockaddr_in *peer) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (const struct sockaddr *)peer, sizeof(*peer)) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+/* Position-dependent stream content: a lost, duplicated or reordered byte
+ * shows up as the first mismatching offset. */
+static unsigned char bench_pattern(size_t offset) {
+    return (unsigned char)(offset ^ (offset >> 8) ^ (offset >> 16) ^ (offset >> 24));
+}
+
+static void *bench_tcp_stream_sender(void *opaque) {
+    struct bench_peer *peer = opaque;
+    static unsigned char chunk[BENCH_TCP_CHUNK];
+    for (size_t sent = 0; sent < BENCH_TCP_STREAM_BYTES; sent += sizeof(chunk)) {
+        for (size_t i = 0; i < sizeof(chunk); i++) chunk[i] = bench_pattern(sent + i);
+        if (bench_write_all(peer->fd, chunk, sizeof(chunk), peer->deadline) != 0) {
+            peer->error = errno;
+            return NULL;
+        }
+    }
+    peer->wrote_us = monotonic_us();
+    if (shutdown(peer->fd, SHUT_WR) != 0) {
+        peer->error = errno;
+        return NULL;
+    }
+    peer->shutdown_us = monotonic_us();
+    peer->ok = 1;
+    return NULL;
+}
+
+static void *bench_rr_echo(void *opaque) {
+    struct bench_peer *peer = opaque;
+    unsigned char message[BENCH_RR_BYTES];
+    for (int round = 0; round < BENCH_RR_ROUNDS; round++) {
+        if (bench_read_exact(peer->fd, message, sizeof(message), peer->deadline) != 0 ||
+            bench_write_all(peer->fd, message, sizeof(message), peer->deadline) != 0) {
+            peer->error = errno;
+            return NULL;
+        }
+    }
+    peer->ok = 1;
+    return NULL;
+}
+
+static int compare_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void bench_report_rr(const char *name, int64_t *samples, int count) {
+    qsort(samples, (size_t)count, sizeof(samples[0]), compare_i64);
+    int64_t total = 0;
+    for (int i = 0; i < count; i++) total += samples[i];
+    char message[200];
+    snprintf(message, sizeof(message),
+             "netprobe: bench %s rounds=%d bytes=%d mean_us=%lld p50_us=%lld p99_us=%lld max_us=%lld",
+             name, count, BENCH_RR_BYTES, (long long)(total / count),
+             (long long)samples[count / 2], (long long)samples[(count * 99) / 100],
+             (long long)samples[count - 1]);
+    log_line(message);
+}
+
+static int bench_tcp(int64_t deadline) {
+    struct sockaddr_in addr = {0};
+    int listener = bench_listener(&addr);
+    if (listener < 0) { log_errno_line("bench tcp listen", errno); return 1; }
+    int status = 1;
+    pthread_t thread;
+    struct bench_peer peer = {.fd = -1, .deadline = deadline};
+    int server;
+
+    // Stream throughput, read through poll()+recv() and then through
+    // blocking recv() alone; receive gaps of 0.9 ms or more are counted so a
+    // timer-paced stall shows up as such instead of as low bandwidth.
+    for (int variant = 0; variant < 2; variant++) {
+        peer = (struct bench_peer){.fd = bench_connect(&addr), .deadline = deadline};
+        if (peer.fd < 0) { log_errno_line("bench tcp connect", errno); goto out; }
+        int server = accept(listener, NULL, NULL);
+        if (server < 0) { log_errno_line("bench tcp accept", errno); close(peer.fd); goto out; }
+        int64_t start = monotonic_us();
+        if (pthread_create(&thread, NULL, bench_tcp_stream_sender, &peer) != 0) {
+            log_line("netprobe: bench tcp thread failed");
+            close(server);
+            close(peer.fd);
+            goto out;
+        }
+        static unsigned char sink[BENCH_TCP_CHUNK];
+        size_t received = 0;
+        int read_error = 0, calls = 0, slow_gaps = 0;
+        long long first_bad = -1;
+        int64_t last = start, max_gap = 0;
+        int max_gap_call = 0;
+        for (;;) {
+            if (variant == 0 && wait_socket(server, POLLIN, deadline) != 0) { read_error = errno; break; }
+            ssize_t got = recv(server, sink, sizeof(sink), 0);
+            if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (got < 0) { read_error = errno; break; }
+            int64_t now = monotonic_us();
+            int64_t gap = now - last;
+            last = now;
+            if (gap > max_gap) { max_gap = gap; max_gap_call = calls; }
+            if (gap >= 900) slow_gaps++;
+            calls++;
+            if (got == 0) break;
+            for (ssize_t i = 0; first_bad < 0 && i < got; i++)
+                if (sink[i] != bench_pattern(received + (size_t)i)) first_bad = (long long)(received + (size_t)i);
+            received += (size_t)got;
+        }
+        int64_t elapsed = monotonic_us() - start;
+        pthread_join(thread, NULL);
+        close(server);
+        close(peer.fd);
+        const char *name = variant == 0 ? "tcp_stream" : "tcp_stream_blocking";
+        char message[244];
+        if (!peer.ok || read_error != 0 || received != BENCH_TCP_STREAM_BYTES || first_bad >= 0) {
+            snprintf(message, sizeof(message),
+                     "netprobe: bench %s failed received=%zu sender_errno=%d reader_errno=%d first_bad=%lld",
+                     name, received, peer.error, read_error, first_bad);
+            log_line(message);
+            goto out;
+        }
+        snprintf(message, sizeof(message),
+                 "netprobe: bench %s bytes=%zu us=%lld mib_per_s=%lld recv_calls=%d gaps_ge_900us=%d max_gap_us=%lld max_gap_call=%d wrote_at_us=%lld shutdown_us=%lld",
+                 name, received, (long long)elapsed,
+                 (long long)(elapsed > 0 ? ((int64_t)received * 1000000 / elapsed) >> 20 : 0),
+                 calls, slow_gaps, (long long)max_gap, max_gap_call,
+                 (long long)(peer.wrote_us - start), (long long)(peer.shutdown_us - peer.wrote_us));
+        log_line(message);
+    }
+
+    // Request/response latency.
+    peer = (struct bench_peer){.fd = bench_connect(&addr), .deadline = deadline};
+    if (peer.fd < 0) { log_errno_line("bench tcp rr connect", errno); goto out; }
+    server = accept(listener, NULL, NULL);
+    if (server < 0) { log_errno_line("bench tcp rr accept", errno); close(peer.fd); goto out; }
+    int one = 1;
+    (void)setsockopt(server, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(peer.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (pthread_create(&thread, NULL, bench_rr_echo, &peer) != 0) {
+        close(server);
+        close(peer.fd);
+        goto out;
+    }
+    static int64_t samples[BENCH_RR_ROUNDS];
+    unsigned char ping[BENCH_RR_BYTES];
+    memset(ping, 0xa5, sizeof(ping));
+    int rounds = 0;
+    for (; rounds < BENCH_RR_ROUNDS; rounds++) {
+        int64_t sent_at = monotonic_us();
+        if (bench_write_all(server, ping, sizeof(ping), deadline) != 0 ||
+            bench_read_exact(server, ping, sizeof(ping), deadline) != 0) break;
+        samples[rounds] = monotonic_us() - sent_at;
+    }
+    int rr_error = errno;
+    if (rounds < BENCH_RR_ROUNDS) shutdown(server, SHUT_RDWR);
+    pthread_join(thread, NULL);
+    close(server);
+    close(peer.fd);
+    if (rounds < BENCH_RR_ROUNDS) { log_errno_line("bench tcp_rr", rr_error); goto out; }
+    bench_report_rr("tcp_rr", samples, rounds);
+    status = 0;
+out:
+    close(listener);
+    return status;
+}
+
+static int bench_udp_socket(struct sockaddr_in *bound) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        getsockname(fd, (struct sockaddr *)bound, &len) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+/* Exercise the record queue before timing. This also runs natively, using
+ * the exact same Linux syscall shapes as the guest. */
+static int bench_udp_records(int a, int b, const struct sockaddr_in *a_addr,
+                             const struct sockaddr_in *b_addr, int64_t deadline) {
+    struct sockaddr_in from = {0};
+    char bytes[3] = {0};
+    struct iovec iov[] = {{.iov_base = bytes, .iov_len = 2}, {.iov_base = bytes + 2, .iov_len = 1}};
+    struct msghdr msg = {.msg_name = &from, .msg_namelen = sizeof(from), .msg_iov = iov, .msg_iovlen = 2};
+    int available = -1;
+    if (sendto(a, "abcdef", 6, 0, (const struct sockaddr *)b_addr, sizeof(*b_addr)) != 6 ||
+        wait_socket(b, POLLIN, deadline) != 0 || ioctl(b, FIONREAD, &available) != 0 || available != 6) return 1;
+    if (recvmsg(b, &msg, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) != 6 ||
+        !(msg.msg_flags & MSG_TRUNC) || msg.msg_namelen != sizeof(from) ||
+        from.sin_port != a_addr->sin_port || from.sin_addr.s_addr != a_addr->sin_addr.s_addr ||
+        memcmp(bytes, "abc", sizeof(bytes)) != 0) return 2;
+    memset(bytes, 0, sizeof(bytes));
+    if (recv(b, bytes, sizeof(bytes), MSG_DONTWAIT) != 3 || memcmp(bytes, "abc", 3) != 0) return 3;
+    if (sendto(a, "", 0, 0, (const struct sockaddr *)b_addr, sizeof(*b_addr)) != 0 ||
+        wait_socket(b, POLLIN, deadline) != 0 || ioctl(b, FIONREAD, &available) != 0 ||
+        available != 0 || recv(b, bytes, 0, MSG_DONTWAIT) != 0 ||
+        recv(b, bytes, sizeof(bytes), MSG_DONTWAIT) != -1 || errno != EAGAIN) return 4;
+    // Enabling ICMP reporting forces IPC for normal data as well. The oldest
+    // record must survive that cutover and be read exactly once.
+    if (sendto(a, "ipc", 3, 0, (const struct sockaddr *)b_addr, sizeof(*b_addr)) != 3 ||
+        wait_socket(b, POLLIN, deadline) != 0) return 5;
+    int on = 1, off = 0;
+    if (setsockopt(b, IPPROTO_IP, IP_RECVERR, &on, sizeof(on)) != 0 ||
+        recv(b, bytes, sizeof(bytes), MSG_DONTWAIT) != 3 || memcmp(bytes, "ipc", 3) != 0 ||
+        setsockopt(b, IPPROTO_IP, IP_RECVERR, &off, sizeof(off)) != 0 ||
+        recv(b, bytes, sizeof(bytes), MSG_DONTWAIT) != -1 || errno != EAGAIN) return 6;
+
+    // More records than the shared ring can hold: consuming one batch must
+    // give netd credit to pull the remaining FIFO suffix out of smoltcp.
+    enum { BURST = 40, BATCH = 8 };
+    for (uint32_t seq = 0; seq < BURST; seq++) {
+        if (sendto(a, &seq, sizeof(seq), 0, (const struct sockaddr *)b_addr, sizeof(*b_addr)) != sizeof(seq)) return 7;
+    }
+    for (uint32_t next = 0; next < BURST;) {
+        struct mmsghdr messages[BATCH] = {0};
+        struct iovec vectors[BATCH];
+        uint32_t received[BATCH];
+        for (int i = 0; i < BATCH; i++) {
+            vectors[i] = (struct iovec){.iov_base = &received[i], .iov_len = sizeof(received[i])};
+            messages[i].msg_hdr.msg_iov = &vectors[i];
+            messages[i].msg_hdr.msg_iovlen = 1;
+        }
+        if (wait_socket(b, POLLIN, deadline) != 0) return 8;
+        int count = recvmmsg(b, messages, BATCH, MSG_DONTWAIT, NULL);
+        if (count == -1 && errno == EAGAIN) continue;
+        if (count <= 0) return 8;
+        for (int i = 0; i < count; i++, next++) {
+            if (messages[i].msg_len != sizeof(received[i]) || received[i] != next || next >= BURST) return 9;
+        }
+    }
+    return 0;
+}
+
+struct bench_udp_echo {
+    int fd;
+    int rounds;
+    int64_t deadline;
+};
+
+static void *bench_udp_echo(void *opaque) {
+    struct bench_udp_echo *echo = opaque;
+    unsigned char message[BENCH_RR_BYTES];
+    for (int round = 0; round < BENCH_RR_ROUNDS; round++) {
+        struct sockaddr_in from = {0};
+        socklen_t from_len = sizeof(from);
+        if (wait_socket(echo->fd, POLLIN, echo->deadline) != 0) return NULL;
+        ssize_t got = recvfrom(echo->fd, message, sizeof(message), 0, (struct sockaddr *)&from, &from_len);
+        if (got < 0 && (errno == EINTR || errno == EAGAIN)) { round--; continue; }
+        if (got <= 0) return NULL;
+        if (sendto(echo->fd, message, (size_t)got, 0, (struct sockaddr *)&from, from_len) != got) return NULL;
+        echo->rounds = round + 1;
+    }
+    return NULL;
+}
+
+struct bench_udp_sink {
+    int fd;
+    int received;
+    int64_t last_us;
+    int64_t deadline;
+};
+
+static void *bench_udp_drain(void *opaque) {
+    struct bench_udp_sink *sink = opaque;
+    unsigned char datagram[BENCH_UDP_DATAGRAM];
+    while (sink->received < BENCH_UDP_BURST) {
+        // The drain ends 200 ms after the last datagram it saw.
+        int64_t wait_until = monotonic_us() + 200000;
+        if (wait_until > sink->deadline) wait_until = sink->deadline;
+        if (wait_socket(sink->fd, POLLIN, wait_until) != 0) break;
+        ssize_t n = recv(sink->fd, datagram, sizeof(datagram), MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n != (ssize_t)sizeof(datagram)) break;
+        sink->received++;
+        sink->last_us = monotonic_us();
+    }
+    return NULL;
+}
+
+static int bench_udp(int64_t deadline) {
+    struct sockaddr_in a_addr = {0}, b_addr = {0};
+    int a = bench_udp_socket(&a_addr);
+    if (a < 0) { log_errno_line("bench udp socket", errno); return 1; }
+    int b = bench_udp_socket(&b_addr);
+    if (b < 0) { log_errno_line("bench udp socket", errno); close(a); return 1; }
+    int status = 1;
+
+    int records = bench_udp_records(a, b, &a_addr, &b_addr, deadline);
+    if (records != 0) {
+        char message[128];
+        snprintf(message, sizeof(message), "netprobe: bench udp_records failed case=%d errno=%d", records, errno);
+        log_line(message);
+        goto out;
+    }
+    log_line("netprobe: bench udp_records ok");
+
+    // Per-call costs on an idle socket: no data moves and the attached
+    // ring can answer empty reads and polls without a netd round trip.
+    {
+        unsigned char scratch[16];
+        int64_t t0 = monotonic_us();
+        for (int i = 0; i < BENCH_RR_ROUNDS; i++)
+            (void)recv(b, scratch, sizeof(scratch), MSG_DONTWAIT);
+        int64_t t1 = monotonic_us();
+        for (int i = 0; i < BENCH_RR_ROUNDS; i++) {
+            struct pollfd pfd = {.fd = b, .events = POLLIN};
+            (void)poll(&pfd, 1, 0);
+        }
+        int64_t t2 = monotonic_us();
+        char message[160];
+        snprintf(message, sizeof(message),
+                 "netprobe: bench udp_call calls=%d recv_eagain_ns=%lld poll0_ns=%lld",
+                 BENCH_RR_ROUNDS, (long long)((t1 - t0) * 1000 / BENCH_RR_ROUNDS),
+                 (long long)((t2 - t1) * 1000 / BENCH_RR_ROUNDS));
+        log_line(message);
+    }
+
+    // Request/response latency.
+    struct bench_udp_echo echo = {.fd = b, .deadline = deadline};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, bench_udp_echo, &echo) != 0) goto out;
+    static int64_t samples[BENCH_RR_ROUNDS];
+    unsigned char ping[BENCH_RR_BYTES];
+    memset(ping, 0x3c, sizeof(ping));
+    int rounds = 0;
+    for (; rounds < BENCH_RR_ROUNDS; rounds++) {
+        int64_t sent_at = monotonic_us();
+        if (sendto(a, ping, sizeof(ping), 0, (struct sockaddr *)&b_addr, sizeof(b_addr)) !=
+            (ssize_t)sizeof(ping)) break;
+        // A 1 s per-round bound turns a lost loopback datagram into a
+        // reported failure instead of a stall of the whole benchmark.
+        int64_t round_deadline = sent_at + 1000000;
+        if (round_deadline > deadline) round_deadline = deadline;
+        if (wait_socket(a, POLLIN, round_deadline) != 0) break;
+        if (recv(a, ping, sizeof(ping), 0) != (ssize_t)sizeof(ping)) break;
+        samples[rounds] = monotonic_us() - sent_at;
+    }
+    int rr_error = errno;
+    if (rounds < BENCH_RR_ROUNDS) {
+        // Unblock the echo thread: one datagram per missing round.
+        for (int i = echo.rounds; i < BENCH_RR_ROUNDS; i++)
+            (void)sendto(a, ping, 1, MSG_DONTWAIT, (struct sockaddr *)&b_addr, sizeof(b_addr));
+    }
+    pthread_join(thread, NULL);
+    if (rounds < BENCH_RR_ROUNDS) {
+        char message[128];
+        snprintf(message, sizeof(message), "netprobe: bench udp_rr failed rounds=%d errno=%d", rounds, rr_error);
+        log_line(message);
+        goto out;
+    }
+    bench_report_rr("udp_rr", samples, rounds);
+
+    // Burst throughput: a receiver thread drains while blocking sends run;
+    // loss is reported, not hidden.
+    struct bench_udp_sink sink = {.fd = b, .deadline = deadline};
+    if (pthread_create(&thread, NULL, bench_udp_drain, &sink) != 0) goto out;
+    static unsigned char datagram[BENCH_UDP_DATAGRAM];
+    memset(datagram, 0x77, sizeof(datagram));
+    int64_t start = monotonic_us();
+    int sent = 0;
+    for (; sent < BENCH_UDP_BURST; sent++) {
+        if (sendto(a, datagram, sizeof(datagram), 0, (struct sockaddr *)&b_addr, sizeof(b_addr)) !=
+            (ssize_t)sizeof(datagram)) break;
+    }
+    int64_t send_done = monotonic_us();
+    pthread_join(thread, NULL);
+    int64_t elapsed = sink.last_us > start ? sink.last_us - start : 0;
+    char message[220];
+    snprintf(message, sizeof(message),
+             "netprobe: bench udp_burst sent=%d received=%d bytes=%d send_us=%lld drain_us=%lld",
+             sent, sink.received, BENCH_UDP_DATAGRAM, (long long)(send_done - start), (long long)elapsed);
+    log_line(message);
+    status = sent == BENCH_UDP_BURST ? 0 : 1;
+out:
+    close(a);
+    close(b);
+    return status;
+}
+
+static int bench_loopback(void) {
+    int64_t start = monotonic_us();
+    if (start < 0) return 1;
+    log_line("netprobe: bench begin");
+    int tcp = bench_tcp(start + BENCH_DEADLINE_US);
+    int udp = bench_udp(monotonic_us() + BENCH_DEADLINE_US);
+    char message[96];
+    snprintf(message, sizeof(message), "netprobe: bench end tcp=%s udp=%s",
+             tcp == 0 ? "ok" : "failed", udp == 0 ? "ok" : "failed");
+    log_line(message);
+    return tcp != 0 || udp != 0;
+}
+
+/* A separate offline control: passt maps the DVM gateway to a listener bound
+ * by xtask on the host's loopback. This crosses the actual Ethernet aperture. */
+static int bench_dvm_tcp(const char *peer) {
+    enum { BYTES = 8 << 20 };
+    char *end = NULL;
+    unsigned long port = strtoul(peer, &end, 10);
+    if (end == peer || *end != ':' || port == 0 || port > 65535 || strlen(end + 1) != 16) {
+        log_errno_line("bench dvm_tcp contract", EINVAL);
+        return 1;
+    }
+    const char *hex = end + 1;
+    uint64_t cookie = strtoull(hex, &end, 16);
+    if (*end || end != hex + 16 || cookie == 0) {
+        log_errno_line("bench dvm_tcp contract", EINVAL);
+        return 1;
+    }
+    int64_t started = monotonic_us();
+    if (started < 0) { log_errno_line("bench dvm_tcp clock", errno); return 1; }
+    int64_t deadline = started + BENCH_DEADLINE_US;
+    const char *step = "bench dvm_tcp connect";
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) goto fail;
+    struct sockaddr_in remote = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+    if (inet_pton(AF_INET, "10.0.2.2", &remote.sin_addr) != 1) { errno = EINVAL; goto fail; }
+    if (connect(fd, (struct sockaddr *)&remote, sizeof(remote)) != 0) {
+        if (errno != EINPROGRESS || wait_socket(fd, POLLOUT, deadline) != 0) goto fail;
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0) goto fail;
+        if (error != 0) { errno = error; goto fail; }
+    }
+    unsigned char nonce[8];
+    for (unsigned i = 0; i < sizeof(nonce); i++) nonce[i] = (unsigned char)(cookie >> (i * 8));
+    if (bench_write_all(fd, nonce, sizeof(nonce), deadline) != 0) goto fail;
+    static unsigned char chunk[BENCH_TCP_CHUNK];
+    step = "bench dvm_tcp upload";
+    int64_t start = monotonic_us();
+    if (start < 0) goto fail;
+    for (size_t sent = 0; sent < BYTES; sent += sizeof(chunk)) {
+        for (size_t i = 0; i < sizeof(chunk); i++) chunk[i] = bench_pattern(sent + i);
+        if (bench_write_all(fd, chunk, sizeof(chunk), deadline) != 0) goto fail;
+    }
+    unsigned char ack = 0;
+    if (shutdown(fd, SHUT_WR) != 0 || bench_read_exact(fd, &ack, 1, deadline) != 0) goto fail;
+    if (ack != 'K') { errno = EPROTO; goto fail; }
+    int64_t received_ack = monotonic_us();
+    if (received_ack < 0) goto fail;
+    step = "bench dvm_tcp download";
+    for (size_t received = 0; received < BYTES; received += sizeof(chunk)) {
+        if (bench_read_exact(fd, chunk, sizeof(chunk), deadline) != 0) goto fail;
+        for (size_t i = 0; i < sizeof(chunk); i++) {
+            if (chunk[i] != bench_pattern(received + i)) { errno = EPROTO; goto fail; }
+        }
+    }
+    // A hangup can be the readable EOF after the verified byte count.
+    if (wait_socket(fd, POLLIN, deadline) != 0 && errno != EIO) goto fail;
+    if (recv(fd, &ack, 1, MSG_DONTWAIT) != 0) { errno = EPROTO; goto fail; }
+    int64_t finish = monotonic_us();
+    if (finish < 0) goto fail;
+    char message[180];
+    snprintf(message, sizeof(message), "netprobe: bench dvm_tcp verified=1 bytes=%d upload_us=%lld download_us=%lld",
+             BYTES, (long long)(received_ack - start), (long long)(finish - received_ack));
+    log_line(message);
+    close(fd);
+    return 0;
+fail:
+    log_errno_line(step, errno);
+    if (fd >= 0) close(fd);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--bench-only") == 0) return bench_loopback();
+    int bench_status = 0;
+    const char *bench_mode = getenv("RUSTOS_NETPROBE_BENCH");
+    if (bench_mode != NULL && strcmp(bench_mode, "1") == 0) bench_status = bench_loopback();
     const char *qemu_mode = getenv("RUSTOS_NETPROBE_QEMU");
     int qemu_gateway = qemu_mode != NULL && strcmp(qemu_mode, "1") == 0;
+    const char *dvm_tcp_peer = getenv("RUSTOS_NETPROBE_DVM_PEER");
+    if (qemu_gateway && dvm_tcp_peer != NULL) bench_status |= bench_dvm_tcp(dvm_tcp_peer);
     const char *google_mode = getenv("RUSTOS_NETPROBE_GOOGLE");
     int exercise_google = google_mode != NULL && strcmp(google_mode, "1") == 0;
     if (exercise_google && !qemu_gateway) return google_ping();
@@ -219,7 +770,7 @@ int main(void) {
         if (qemu_gateway && errno == ECONNREFUSED) {
             log_line("netprobe: qemu gateway reachable");
             close(fd);
-            return exercise_google ? google_ping() : 0;
+            return (exercise_google && google_ping() != 0) || bench_status;
         }
         log_errno_line("connect", errno);
         close(fd);
@@ -228,7 +779,7 @@ int main(void) {
     if (qemu_gateway) {
         log_line("netprobe: qemu gateway reachable");
         close(fd);
-        return exercise_google ? google_ping() : 0;
+        return (exercise_google && google_ping() != 0) || bench_status;
     }
     log_line("netprobe: connect ok");
 
@@ -259,5 +810,5 @@ int main(void) {
     fflush(stdout);
 
     close(fd);
-    return 0;
+    return bench_status;
 }

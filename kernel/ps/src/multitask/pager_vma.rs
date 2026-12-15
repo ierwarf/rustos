@@ -34,6 +34,8 @@ use kernel_mm::api::address_space::ExecMemoryPolicy;
 use super::slot_dir::AtomicDir;
 use super::process_table::{ProcessHandle, ProcessIdentity};
 
+mod file_refs;
+pub use file_refs::FileVmaPins;
 mod fork_hold;
 mod rewrite_epoch;
 mod slot;
@@ -1550,6 +1552,14 @@ pub fn validate_fault_request(
     })
 }
 
+/// Account a cache miss to the exact faulting process, not the pager worker.
+pub fn fault_charge_group(request: rustos_user_abi::pager::PagerFaultRequestWire) -> Option<usize> {
+    let handle = ProcessHandle::new(usize::try_from(request.process_handle.checked_sub(1)?).ok()?, u32::try_from(request.process_generation).ok()?);
+    let job = super::process_table::published_process_job(handle)?;
+    validate_fault_request(request).ok()?;
+    (super::process_table::published_process_job(handle) == Some(job)).then(|| job.charge_group())
+}
+
 /// Executes one address-space mutation while process, MM, VMA, object, and
 /// access authority are all revalidated under the exact process-state lock.
 pub fn with_validated_fault_address_space<R>(
@@ -1830,6 +1840,7 @@ where
     // or replacement publications so fault-time misses are restartable.
     let _rewrite = RangeRewrite::begin(handle)?;
 
+    let _file_pins = FileVmaPins::capture(overlapping.iter().map(|(_, r)| r));
     // Withdrawal is all-or-nothing across the overlapping slots.
     //
     // `publish(None)` can fail after this writer has already withdrawn an
@@ -2535,6 +2546,7 @@ where
     // Whole-set odd interval: fault-time misses are restartable until every
     // publication below (or the rollback) is committed.
     let _move_rewrite = RangeRewrite::begin(handle)?;
+    let _file_pins = FileVmaPins::capture(overlapping.iter().map(|(_, r)| r));
     for (position, (slot_index, _)) in overlapping.iter().copied().enumerate() {
         let Err(error) = slots[slot_index].publish(None) else {
             continue;

@@ -892,12 +892,13 @@ struct unix_face
 };
 
 static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr, UINT data_size,
-                                           UINT face_index, UINT flags )
+                                           UINT face_index, UINT flags, const struct opentype_source *src )
 {
     static const WCHAR space_w[] = {' ',0};
 
     const struct ttc_sfnt_v1 *ttc_sfnt_v1;
     const struct tt_name_v0 *tt_name_v0;
+    struct opentype_source memory;
     struct unix_face *This;
     struct stat st;
     DWORD face_count;
@@ -924,9 +925,11 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
 
     if (!(This = calloc( 1, sizeof(*This) ))) goto done;
 
-    if (opentype_get_ttc_sfnt_v1( data_ptr, data_size, face_index, &face_count, &ttc_sfnt_v1 ) &&
-        opentype_get_tt_name_v0( data_ptr, data_size, ttc_sfnt_v1, &tt_name_v0 ) &&
-        opentype_get_properties( data_ptr, data_size, ttc_sfnt_v1, &This->font_version,
+    memory = (struct opentype_source){ data_ptr, data_size, data_size, NULL };
+    if (!src) src = &memory;
+    if (opentype_get_ttc_sfnt_v1( src, face_index, &face_count, &ttc_sfnt_v1 ) &&
+        opentype_get_tt_name_v0( src, ttc_sfnt_v1, &tt_name_v0 ) &&
+        opentype_get_properties( src, ttc_sfnt_v1, &This->font_version,
                                  &This->fs, &This->ntm_flags, &This->weight ))
     {
         struct family_names_data family_names;
@@ -969,7 +972,7 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
             WARN( "full name not found, using %s instead\n", debugstr_w(This->full_name) );
         }
     }
-    else if ((This->ft_face = new_ft_face( unix_name, data_ptr, data_size, face_index, flags & ADDFONT_ALLOW_BITMAP )))
+    else if (src == &memory && (This->ft_face = new_ft_face( unix_name, data_ptr, data_size, face_index, flags & ADDFONT_ALLOW_BITMAP )))
     {
         TT_OS2 *os2;
 
@@ -1026,17 +1029,13 @@ static void unix_face_destroy( struct unix_face *This )
     free( This );
 }
 
-static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_ptr, SIZE_T data_size,
-                          DWORD face_index, DWORD flags, DWORD *num_faces )
+static int register_unix_face( struct unix_face *unix_face, const char *unix_name, const WCHAR *file,
+                               void *data_ptr, SIZE_T data_size, DWORD face_index, DWORD flags, DWORD *num_faces )
 {
-    struct unix_face *unix_face;
     int ret;
 
     if (num_faces) *num_faces = 0;
-
-    if (!(unix_face = unix_face_create( unix_name, data_ptr, data_size, face_index, flags )))
-        return 0;
-
+    if (!unix_face) return 0;
     if (unix_face->family_name[0] == '.') /* Ignore fonts with names beginning with a dot */
     {
         TRACE("Ignoring %s since its family name begins with a dot\n", debugstr_a(unix_name));
@@ -1059,6 +1058,13 @@ static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_p
     if (num_faces) *num_faces = unix_face->num_faces;
     unix_face_destroy( unix_face );
     return ret;
+}
+
+static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_ptr, SIZE_T data_size,
+                          DWORD face_index, DWORD flags, DWORD *num_faces )
+{
+    struct unix_face *face = unix_face_create( unix_name, data_ptr, data_size, face_index, flags, NULL );
+    return register_unix_face( face, unix_name, file, data_ptr, data_size, face_index, flags, num_faces );
 }
 
 static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *font_data_ptr,
@@ -1092,11 +1098,95 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
 static struct font_mapping *map_font_file( const char *name );
 static void unmap_font_file( struct font_mapping *mapping );
 
+#ifdef __RUSTOS__
+/* System collections share large glyph tables. Decode only the directory,
+ * names and metrics here; freetype_load_font maps the original file if a
+ * face is selected. No partial view ever goes to FreeType or the map cache. */
+struct collection_reader
+{
+    struct opentype_source source;
+    HANDLE file;
+    BYTE directory[4096];
+    BYTE tables[65536];
+    UINT used;
+};
+
+static BOOL read_font_range( HANDLE file, UINT32 offset, void *data, UINT32 length )
+{
+    LARGE_INTEGER pos;
+    IO_STATUS_BLOCK io;
+    pos.QuadPart = offset;
+    return !NtReadFile( file, NULL, NULL, NULL, &io, data, length, &pos, NULL ) && io.Information == length;
+}
+
+static const void *read_collection_table( const struct opentype_source *src, UINT32 offset, UINT32 length )
+{
+    struct collection_reader *reader = CONTAINING_RECORD( src, struct collection_reader, source );
+    UINT start = (reader->used + 3) & ~3u;
+    if (length > sizeof(reader->tables) - start ||
+        !read_font_range( reader->file, offset, reader->tables + start, length )) return NULL;
+    reader->used = start + length;
+    return reader->tables + start;
+}
+
+static BOOL add_system_collection( const WCHAR *path, UINT flags, int *ret )
+{
+    static const WCHAR prefix[] = L"\\??\\Z:\\usr\\share\\fonts\\";
+    struct unix_face *faces[32] = {0};
+    struct collection_reader *reader;
+    OBJECT_ATTRIBUTES attr;
+    FILE_STANDARD_INFORMATION info;
+    IO_STATUS_BLOCK io;
+    UNICODE_STRING name;
+    DWORD count = 1, i, len = lstrlenW( path );
+    BOOL success = FALSE;
+    HANDLE file;
+
+    if (len < ARRAY_SIZE(prefix) + 3 || ntdll_wcsicmp( path + len - 4, L".ttc" ) ||
+        wcsnicmp( path, prefix, ARRAY_SIZE(prefix) - 1 )) return FALSE;
+    RtlInitUnicodeString( &name, path );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    if (NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ,
+                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE )) return FALSE;
+    reader = malloc( sizeof(*reader) );
+    if (!reader || NtQueryInformationFile( file, &io, &info, sizeof(info), FileStandardInformation ) ||
+        info.EndOfFile.QuadPart < 1024 * 1024 || info.EndOfFile.QuadPart > 64 * 1024 * 1024 ||
+        !read_font_range( file, 0, reader->directory, sizeof(reader->directory) ) ||
+        memcmp( reader->directory, "ttcf", 4 )) goto done;
+    reader->file = file;
+    reader->source = (struct opentype_source){ reader->directory, sizeof(reader->directory),
+                                               info.EndOfFile.QuadPart, read_collection_table };
+    /* Decode every face before registering any. On a short read, an oversized
+     * directory or an unsupported format retry the whole original mapping. */
+    for (i = 0; i < count; ++i)
+    {
+        reader->used = 0;
+        faces[i] = unix_face_create( NULL, NULL, 0, i, flags, &reader->source );
+        if (!faces[i] || !faces[i]->family_name || !faces[i]->style_name || !faces[i]->full_name ||
+            faces[i]->family_name[0] == '.' || faces[i]->num_faces > ARRAY_SIZE(faces)) goto done;
+        count = faces[i]->num_faces;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        *ret += register_unix_face( faces[i], NULL, path, NULL, 0, i, flags, NULL );
+        faces[i] = NULL;
+    }
+    success = TRUE;
+done:
+    for (i = 0; i < ARRAY_SIZE(faces); ++i) if (faces[i]) unix_face_destroy( faces[i] );
+    free( reader );
+    NtClose( file );
+    return success;
+}
+#endif
+
 static INT freetype_add_font( const WCHAR *file, UINT flags )
 {
     int ret = 0;
 #ifdef __RUSTOS__
-    struct font_mapping *mapping = map_font_file( (const char *)file );
+    struct font_mapping *mapping;
+    if (add_system_collection( file, flags, &ret )) return ret;
+    mapping = map_font_file( (const char *)file );
     if (mapping)
     {
         ret = AddFontToList( file, NULL, mapping->data, mapping->size, flags );

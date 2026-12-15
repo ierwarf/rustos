@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 mod page_cache;
 pub mod library_custody;
 pub mod library_warm;
+pub mod worker_gate;
 
 pub use page_cache::{
     CacheAdmission, CacheError, CachePage, PageCache, PageCacheKey, PAGER_MAX_CACHE_ENTRIES,

@@ -1,0 +1,21 @@
+C PsTaskHintWaySeqlock
+"A hint reader that saw the old even sequence, a payload word from the next publication and the old even sequence again would accept a torn (task id, slot) pair"
+{ seq=2; payload=0; }
+
+P0(atomic_int *seq, atomic_int *payload) {
+    // HintWay::store: claim the way odd, Release fence, payload, even commit.
+    atomic_store_explicit(seq, 3, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(payload, 1, memory_order_relaxed);
+    atomic_store_explicit(seq, 4, memory_order_release);
+}
+
+P1(atomic_int *seq, atomic_int *payload) {
+    // HintWay::load: acquire, relaxed payload, acquire fence, re-read.
+    int before = atomic_load_explicit(seq, memory_order_acquire);
+    int field = atomic_load_explicit(payload, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    int after = atomic_load_explicit(seq, memory_order_acquire);
+}
+
+exists (1:before=2 /\ 1:field=1 /\ 1:after=2)

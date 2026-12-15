@@ -1,0 +1,7 @@
+# netd shared-memory stream ring: cursor distance clamp and wrap split, extracted from services/netd/src/stream_tx.rs.
+source	svc_stream_cursor	root	3	kani	services/netd/src/stream_cursor.rs	producer-written head/tail distance clamp and ring wrap split
+mirror	svc_stream_cursor	services/netd/src/stream_tx.rs	let (off, first, rest) = stream_cursor::split(start_pos, len, STREAM_RING_TX_BYTES);
+mirror	svc_stream_cursor	services/netd/src/stream_tx.rs	let avail = stream_cursor::pending(tx_head, tx_tail, STREAM_RING_TX_BYTES);
+mirror	svc_stream_cursor	services/netd/src/stream_tx.rs	let mut avail = stream_cursor::pending(tx_head, tx_tail, STREAM_RING_TX_BYTES);
+proof	svc-stream-cursor-pending	kani	svc_stream_cursor	stream_cursor_pending_never_exceeds_the_ring	for every head and tail word the readable distance is at most one ring, and equals the wrapping distance whenever that fits
+proof	svc-stream-cursor-split	kani	svc_stream_cursor	stream_cursor_split_stays_inside_the_ring	for every start position and length the two spans lie inside the ring, do not overlap and cover min(len, ring) bytes; a clamped producer cursor cannot yield an out-of-ring slice

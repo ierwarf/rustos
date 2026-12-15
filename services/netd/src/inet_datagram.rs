@@ -36,11 +36,12 @@ const PACKET_BYTES: usize = 16 * 1024;
 /// queue held 13 of them and dropped the rest, which loss-based congestion
 /// control reads as a congested path.
 const UDP_DEFAULT_RX_BYTES: usize = 208 * 1024;
+const UDP_MAX_RX_SLOTS: usize = 1024;
 
 fn udp_rx_buffer(bytes: usize) -> udp::PacketBuffer<'static> {
     // One metadata slot per KiB: a full-size datagram never needs more than
     // one slot per KiB of payload space, and small ones (DNS) fill slots first.
-    let slots = (bytes / 1024).clamp(PACKET_SLOTS, 1024);
+    let slots = (bytes / 1024).clamp(PACKET_SLOTS, UDP_MAX_RX_SLOTS);
     udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; slots], vec![0; bytes])
 }
 
@@ -49,7 +50,7 @@ fn udp_rx_buffer(bytes: usize) -> udp::PacketBuffer<'static> {
 /// lost by the swap; a socket with queued data keeps its current queue.
 pub(super) fn resize_udp_receive_buffer(stack: &mut InetStack, handle: SocketHandle, bytes: usize) -> bool {
     let socket = stack.sockets.get_mut::<udp::Socket>(handle);
-    if socket.recv_queue() != 0 || socket.send_queue() != 0 {
+    if socket.can_recv() || socket.send_queue() != 0 {
         return false;
     }
     let endpoint = socket.endpoint();
@@ -132,38 +133,46 @@ fn eligible(socket: &InetSocket, source: IpEndpoint, bytes: &[u8]) -> bool {
     }
 }
 
-pub(super) fn stage_socket(stack: &mut InetStack, socket: &mut InetSocket) {
+/// Return the first eligible record length, including `Some(0)` for an
+/// empty datagram. UDP retains that record in smoltcp, without staging a
+/// copy. ICMP has no peek and keeps one staged record.
+pub(super) fn stage_socket(stack: &mut InetStack, socket: &mut InetSocket) -> Option<usize> {
     if let Some(packet) = socket.received.as_ref() {
         if eligible(socket, packet.source, &packet.bytes) {
-            return;
+            return Some(packet.bytes.len());
         }
         socket.received = None;
     }
-    if !socket.transport.is_datagram() {
-        return;
-    }
-    // One staged packet per socket gives both UDP and ICMP non-consuming peek.
-    // Drain only the bounded smoltcp receive queue, filtering before readiness.
-    for _ in 0..PACKET_SLOTS {
-        let (bytes, source) = match socket.transport {
-            InetTransport::Udp(h) => match stack.sockets.get_mut::<udp::Socket>(h).recv() {
-                Ok((bytes, meta)) => (bytes, meta.endpoint),
-                Err(_) => return,
-            },
-            InetTransport::Icmp(h) => match stack.sockets.get_mut::<icmp::Socket>(h).recv() {
-                Ok((bytes, addr)) => (bytes, IpEndpoint::new(addr, 0)),
-                Err(_) => return,
-            },
-            InetTransport::Tcp(_) => return,
-        };
-        if eligible(socket, source, bytes) {
-            socket.received = Some(ReceivedPacket {
-                source,
-                bytes: bytes.to_vec(),
-            });
-            return;
+    match socket.transport {
+        InetTransport::Udp(h) => udp_front(stack.sockets.get_mut::<udp::Socket>(h), socket),
+        InetTransport::Tcp(_) => None,
+        InetTransport::Icmp(h) => {
+            let icmp = stack.sockets.get_mut::<icmp::Socket>(h);
+            for _ in 0..PACKET_SLOTS {
+                let (bytes, addr) = icmp.recv().ok()?;
+                let source = IpEndpoint::new(addr, 0);
+                if eligible(socket, source, bytes) {
+                    socket.received = Some(ReceivedPacket { source, bytes: bytes.to_vec() });
+                    return Some(bytes.len());
+                }
+            }
+            None
         }
     }
+}
+
+pub(super) fn udp_front(queue: &mut udp::Socket, socket: &InetSocket) -> Option<usize> {
+    // Filtering cannot see new ingress under the stack owner lock. Inspect
+    // up to the maximum configured number of records, not a partial prefix
+    // that could leave an eligible packet asleep behind an ineligible one.
+    for _ in 0..UDP_MAX_RX_SLOTS {
+        let (bytes, meta) = queue.peek().ok()?;
+        if eligible(socket, meta.endpoint, bytes) {
+            return Some(bytes.len());
+        }
+        queue.recv().ok()?;
+    }
+    None
 }
 
 /// Routes raw ICMP errors captured by the device to their owning sockets.
@@ -173,15 +182,14 @@ pub(super) fn stage_errors(stack: &mut InetStack, sockets: &mut SocketTable<Inet
     error_queue::stage_all(stack, sockets);
 }
 
-pub(super) fn stage_one(state: &mut NetState, token: u64) -> Result<(), i32> {
+pub(super) fn stage_one(state: &mut NetState, token: u64) -> Result<Option<usize>, i32> {
     let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
     error_queue::stage_all(stack, &mut state.inet_sockets);
     let socket = state.inet_sockets.get_mut(&token).ok_or(libc::EBADF)?;
-    stage_socket(stack, socket);
-    Ok(())
+    Ok(state.udp_rx.front_len(token).or_else(|| stage_socket(stack, socket)))
 }
 
-pub(super) fn readiness(stack: &InetStack, socket: &InetSocket) -> InetReadiness {
+pub(super) fn readiness(stack: &InetStack, socket: &InetSocket, datagram_ready: bool) -> InetReadiness {
     let (can_recv, can_send, open, rx_closed) = match socket.transport {
         InetTransport::Tcp(h) => {
             let s = stack.sockets.get::<tcp::Socket>(h);
@@ -195,11 +203,11 @@ pub(super) fn readiness(stack: &InetStack, socket: &InetSocket) -> InetReadiness
         InetTransport::Udp(h) => {
             let s = stack.sockets.get::<udp::Socket>(h);
             // An unbound datagram socket can autobind on its first send.
-            (socket.received.is_some(), s.can_send(), true, false)
+            (datagram_ready, s.can_send(), true, false)
         }
         InetTransport::Icmp(h) => {
             let s = stack.sockets.get::<icmp::Socket>(h);
-            (socket.received.is_some(), s.can_send(), true, false)
+            (datagram_ready, s.can_send(), true, false)
         }
     };
     InetReadiness {
@@ -208,14 +216,15 @@ pub(super) fn readiness(stack: &InetStack, socket: &InetSocket) -> InetReadiness
         open,
         rx_closed,
         error: socket.errors.as_ref().is_some_and(ErrorState::has_error),
+        fused_progress: 0,
     }
 }
 
 pub(super) fn revents(state: &mut NetState, token: u64, requested: u32) -> Result<u32, i32> {
-    stage_one(state, token)?;
+    let datagram_ready = stage_one(state, token)?.is_some();
     let socket = state.inet_sockets.get(&token).ok_or(libc::EBADF)?;
     let stack = state.inet.as_ref().ok_or(libc::ENODEV)?;
-    let ready = readiness(stack, socket);
+    let ready = readiness(stack, socket, datagram_ready);
     let mut events = 0;
     if ready.can_recv {
         events |= requested & libc::POLLIN as u32;
@@ -473,6 +482,9 @@ fn bind_in_state(state: &mut NetState, token: u64, mut local: IpEndpoint) -> Res
     }
     let socket = state.inet_sockets.get_mut(&token).ok_or(libc::EBADF)?;
     socket.local = Some(local);
+    if matches!(transport, InetTransport::Udp(_)) {
+        state.udp_rx.try_attach(token, socket.errors.is_some());
+    }
     Ok(())
 }
 
@@ -582,11 +594,13 @@ pub(super) fn connect_in_state(state: &mut NetState, request: &NetdIpcRequest) -
     if let Err(e) = autobind(state, request.socket_token) {
         return e;
     }
-    state
-        .inet_sockets
-        .get_mut(&request.socket_token)
-        .unwrap()
-        .peer = Some(peer);
+    let token = request.socket_token;
+    let domain = state.inet_sockets[&token].domain;
+    let address = encode_inet_endpoint(peer, domain);
+    if let Err(errno) = state.udp_rx.keep_peer(token, address.as_slice()) {
+        return errno;
+    }
+    state.inet_sockets.get_mut(&token).unwrap().peer = Some(peer);
     0
 }
 
@@ -806,16 +820,25 @@ fn encode_received(
     limit: usize,
     flags: u64,
 ) -> i32 {
-    let copied = data.len().min(limit);
-    let truncated = copied != data.len();
     let address = encode_inet_endpoint(source, domain);
-    let output_flags = if truncated { libc::MSG_TRUNC as u32 } else { 0 };
+    encode_received_address(response, data, address.as_slice(), limit, flags)
+}
+
+fn encode_received_address(
+    response: &mut NetdIpcResponse,
+    data: &[u8],
+    address: &[u8],
+    limit: usize,
+    flags: u64,
+) -> i32 {
+    let copied = data.len().min(limit);
+    let output_flags = if copied < data.len() { libc::MSG_TRUNC as u32 } else { 0 };
     let Some(len) = netd_message::encode(
         &mut response.payload,
         &data[..copied],
         &[],
         output_flags,
-        address.as_slice(),
+        address,
     ) else {
         return libc::EMSGSIZE;
     };
@@ -861,7 +884,7 @@ pub(super) fn recv_in_state(
     };
     let limit = requested.min(NETD_IPC_PAYLOAD_CAPACITY - netd_message::HEADER_SIZE - addr_reserve);
     let NetState {
-        inet, inet_sockets, ..
+        inet, inet_sockets, udp_rx, ..
     } = state;
     let Some(stack) = inet.as_mut() else {
         return libc::ENODEV;
@@ -884,31 +907,52 @@ pub(super) fn recv_in_state(
             socket.received = None;
         }
     }
-    if socket.received.is_some() || flags & libc::MSG_PEEK as u64 != 0 {
+    if socket.received.is_some() {
+        return receive_staged(socket, response, limit, flags);
+    }
+    if let InetTransport::Udp(h) = socket.transport {
+        if let Some(status) = udp_rx.receive(request.socket_token, flags & libc::MSG_PEEK as u64 != 0,
+            |bytes, address| encode_received_address(response, bytes, address, limit, flags)) {
+            return status;
+        }
+        let queue = stack.sockets.get_mut::<udp::Socket>(h);
+        if udp_front(queue, socket).is_none() {
+            return libc::EAGAIN;
+        }
+        // Both operations borrow the same packet buffer under NetState.
+        // Peek does not consume it; a short read still consumes the record.
+        let packet = if flags & libc::MSG_PEEK as u64 != 0 {
+            queue.peek().map(|(bytes, meta)| (bytes, *meta))
+        } else {
+            queue.recv()
+        };
+        return match packet {
+            Ok((bytes, meta)) => encode_received(response, bytes, meta.endpoint, socket.domain, limit, flags),
+            Err(_) => libc::EAGAIN,
+        };
+    }
+    if flags & libc::MSG_PEEK as u64 != 0 {
         stage_socket(stack, socket);
         return receive_staged(socket, response, limit, flags);
     }
-    recv_direct(stack, socket, response, limit, flags)
+    recv_direct_icmp(stack, socket, response, limit, flags)
 }
 
-fn recv_direct(
+fn recv_direct_icmp(
     stack: &mut InetStack,
     socket: &InetSocket,
     response: &mut NetdIpcResponse,
     limit: usize,
     flags: u64,
 ) -> i32 {
+    let InetTransport::Icmp(h) = socket.transport else {
+        return libc::EOPNOTSUPP;
+    };
+    let queue = stack.sockets.get_mut::<icmp::Socket>(h);
     for _ in 0..PACKET_SLOTS {
-        let (bytes, source) = match socket.transport {
-            InetTransport::Udp(h) => match stack.sockets.get_mut::<udp::Socket>(h).recv() {
-                Ok((bytes, meta)) => (bytes, meta.endpoint),
-                Err(_) => return libc::EAGAIN,
-            },
-            InetTransport::Icmp(h) => match stack.sockets.get_mut::<icmp::Socket>(h).recv() {
-                Ok((bytes, addr)) => (bytes, IpEndpoint::new(addr, 0)),
-                Err(_) => return libc::EAGAIN,
-            },
-            InetTransport::Tcp(_) => return libc::EOPNOTSUPP,
+        let (bytes, source) = match queue.recv() {
+            Ok((bytes, addr)) => (bytes, IpEndpoint::new(addr, 0)),
+            Err(_) => return libc::EAGAIN,
         };
         if eligible(socket, source, bytes) {
             return encode_received(response, bytes, source, socket.domain, limit, flags);
@@ -1117,6 +1161,52 @@ mod connect_tests {
             InetTransport::Udp(handle) => handle,
             _ => unreachable!("state_with_udp creates a UDP socket"),
         }
+    }
+
+    #[test]
+    fn udp_poll_peek_and_fionread_keep_the_original_queue_record() {
+        let mut state = state_with_udp();
+        let handle = udp_handle(&state);
+        let ip = IpAddress::Ipv4(Ipv4Address::LOCALHOST);
+        let destination = IpEndpoint::new(ip, 5000);
+        let peer = IpEndpoint::new(ip, 5001);
+        state.inet_sockets.get_mut(&7).unwrap().peer = Some(peer);
+        let stack = state.inet.as_mut().unwrap();
+        stack.iface.update_ip_addrs(|addresses| addresses.push(IpCidr::new(ip, 8)).unwrap());
+        crate::inet_stack::seed_loopback_neighbors(&mut stack.device);
+        stack.sockets.get_mut::<udp::Socket>(handle).bind(destination).unwrap();
+        for (source, data) in [(5002, &b"wrong peer"[..]), (5001, &b""[..]), (5001, &b"hello"[..])] {
+            let sender = add_socket(stack, linux_abi::SOCK_DGRAM, 17).handle();
+            let socket = stack.sockets.get_mut::<udp::Socket>(sender);
+            socket.bind(source).unwrap();
+            socket.send_slice(data, destination).unwrap();
+            stack.settle_local(16);
+            stack.sockets.remove(sender);
+        }
+        assert_eq!(stage_one(&mut state, 7), Ok(Some(0)));
+        assert!(!resize_udp_receive_buffer(state.inet.as_mut().unwrap(), handle, 1024 * 1024));
+        assert_ne!(revents(&mut state, 7, libc::POLLIN as u32).unwrap(), 0);
+        let mut request = NetdIpcRequest {
+            op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
+            socket_token: 7,
+            arg2: 2,
+            ..Default::default()
+        };
+        let mut response = NetdIpcResponse::default();
+        assert_eq!(recv_in_state(&mut state, &request, &mut response), 0);
+        assert_eq!(response.value, 0);
+        assert_eq!(stage_one(&mut state, 7), Ok(Some(5)));
+        request.arg3 = (libc::MSG_PEEK | libc::MSG_TRUNC) as u64;
+        assert_eq!(recv_in_state(&mut state, &request, &mut response), 0);
+        let record = netd_message::decode(&response.payload[..response.payload_len as usize]).unwrap();
+        assert_eq!(record.data, b"he");
+        assert_eq!(response.value, 5);
+        assert!(state.inet_sockets[&7].received.is_none(), "poll and peek did not stage a copy");
+        assert_eq!(stage_one(&mut state, 7), Ok(Some(5)));
+        request.arg3 = 0;
+        assert_eq!(recv_in_state(&mut state, &request, &mut response), 0);
+        assert_eq!(response.value, 2);
+        assert_eq!(stage_one(&mut state, 7), Ok(None));
     }
 
     #[test]

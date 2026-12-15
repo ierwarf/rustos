@@ -1,0 +1,15 @@
+C DvmDisplayGpuSlotReleaseMutant
+"Retirer clears the capability words then releases FREE; a new submitter that claims FREE must not read the old words"
+{ state=1; words=5; }
+
+P0(atomic_int *state, atomic_int *words) {
+    atomic_store_explicit(words, 0, memory_order_relaxed);
+    atomic_store_explicit(state, 0, memory_order_relaxed);
+}
+
+P1(atomic_int *state, atomic_int *words) {
+    int claimed = atomic_load_explicit(state, memory_order_relaxed);
+    int value = atomic_load_explicit(words, memory_order_relaxed);
+}
+
+exists (1:claimed=0 /\ 1:value=5)

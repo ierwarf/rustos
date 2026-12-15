@@ -1,0 +1,24 @@
+waitprobe: start pid=150 cpus=8
+waitprobe: case=clock_gettime n=20000 p50_ns=170 p90_ns=301 p99_ns=460 max_ns=32140 mean_ns=210
+waitprobe: case=nanosleep_1us n=1000 p50_ns=353 p90_ns=363 p99_ns=724 max_ns=6464 mean_ns=379 early=0
+waitprobe: case=nanosleep_50us n=1000 p50_ns=10443 p90_ns=19921 p99_ns=99029 max_ns=2031753 mean_ns=27043 early=0
+waitprobe: case=nanosleep_1ms n=300 p50_ns=23289 p90_ns=46763 p99_ns=129959 max_ns=727720 mean_ns=32318 early=0
+waitprobe: case=nanosleep_10ms n=50 p50_ns=45839 p90_ns=78700 p99_ns=365207 max_ns=365207 mean_ns=56411 early=0
+waitprobe: case=clock_nanosleep_abs_1ms n=500 p50_ns=37443 p90_ns=60543 p99_ns=128370 max_ns=289621 mean_ns=41022 early=0
+waitprobe: case=poll_timeout_1ms n=300 p50_ns=40692 p90_ns=64366 p99_ns=212464 max_ns=289028 mean_ns=45774 early=0
+waitprobe: case=epoll_wait_timeout_1ms n=300 p50_ns=38628 p90_ns=65869 p99_ns=277095 max_ns=549786 mean_ns=49068 early=0
+waitprobe: case=futex_wait_timeout_1ms n=300 p50_ns=38397 p90_ns=68584 p99_ns=297944 max_ns=437135 mean_ns=47187 early=0
+waitprobe: case=timerfd_periodic_1ms n=500 p50_ns=35630 p90_ns=58256 p99_ns=206428 max_ns=558018 mean_ns=41085 missed=0 early=0
+waitprobe: case=futex_pingpong_threads n=5000 p50_ns=27291 p90_ns=33542 p99_ns=53911 max_ns=1970195 mean_ns=29386
+waitprobe: case=condvar_pingpong_threads n=5000 p50_ns=23043 p90_ns=28804 p99_ns=41027 max_ns=1534578 mean_ns=25004
+waitprobe: case=eventfd_epoll_pingpong_threads n=5000 p50_ns=24677 p90_ns=25658 p99_ns=53982 max_ns=483436 mean_ns=24639
+waitprobe: case=pipe_pingpong_processes n=5000 p50_ns=18625 p90_ns=23123 p99_ns=47650 max_ns=313688 mean_ns=20194
+waitprobe: case=unix_poll_pingpong_processes n=5000 p50_ns=18234 p90_ns=20058 p99_ns=46687 max_ns=1558373 mean_ns=20560
+waitprobe: case=signal_self_to_handler n=5000 p50_ns=1322 p90_ns=1402 p99_ns=1553 max_ns=12603 mean_ns=1341
+waitprobe: case=signal_self_roundtrip n=5000 p50_ns=1863 p90_ns=1944 p99_ns=2194 max_ns=16210 mean_ns=1885
+waitprobe: case=signal_sigwait_pingpong_threads n=5000 p50_ns=31239 p90_ns=33442 p99_ns=60534 max_ns=2087475 mean_ns=33091
+waitprobe: case=signal_kill_pingpong_processes n=5000 p50_ns=25979 p90_ns=30267 p99_ns=77215 max_ns=2340700 mean_ns=29165
+waitprobe: case=signal_interrupts_blocking_read n=2000 p50_ns=21931 p90_ns=33573 p99_ns=63109 max_ns=430156 mean_ns=24918
+waitprobe: done cases=20 failed=0
+xtask: timing profile host-cpu-pressure=50% workers=8 of 16 allowed host cores (pinned to cores [0, 2, 4, 6, 8, 10, 12, 14])
+xtask: parallel KVM boot passed (RustOS + Linux DVM)

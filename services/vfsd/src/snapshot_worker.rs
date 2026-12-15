@@ -84,7 +84,9 @@ static SNAPSHOT_JOB: [SnapshotJobSlot; SNAPSHOT_WORKERS] =
 static mut SNAPSHOT_WORKER_STACKS: [SnapshotWorkerStack; SNAPSHOT_WORKERS] =
     [const { SnapshotWorkerStack([0; SNAPSHOT_WORKER_STACK_BYTES]) }; SNAPSHOT_WORKERS];
 
-pub(super) fn demote_current_thread_or_exit(role: &str) {
+/// Demotes the calling thread to the user scheduling class. `false` leaves the
+/// thread in its service class; the caller decides what that means for its role.
+pub(super) fn demote_current_thread(role: &str) -> bool {
     // SAFETY: the syscall takes no pointers and changes only the calling
     // thread's scheduler class.
     let status = unsafe {
@@ -94,6 +96,16 @@ pub(super) fn demote_current_thread_or_exit(role: &str) {
     };
     if status == 0 {
         ipc::debug_line(&format!("vfsd: role={role} scheduling-class=user"));
+        return true;
+    }
+    ipc::debug_line(&format!("vfsd: role={role} scheduling demotion failed"));
+    false
+}
+
+/// For a role whose thread is the service itself (receive owner, snapshot
+/// worker, lane helpers): a failed demotion ends the thread.
+pub(super) fn demote_current_thread_or_exit(role: &str) {
+    if demote_current_thread(role) {
         return;
     }
     ipc::debug_line(&format!(

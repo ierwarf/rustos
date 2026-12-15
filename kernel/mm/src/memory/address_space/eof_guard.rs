@@ -27,12 +27,13 @@
 //! - **Forbidden:** treating a guard leaf as data (copying, ledger claims,
 //!   `mprotect` widening) or freeing the guard frame.
 //! - **Evidence:** `memory-map`, `tlb-shootdown-lifecycle`.
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use super::*;
 
-/// Physical address of the one shared guard frame, or zero before first use.
-static EOF_GUARD_FRAME: AtomicU64 = AtomicU64::new(0);
+mod frame_cell;
+use self::frame_cell::GuardFrameCell;
+
+/// The one shared guard frame, or zero before first use.
+static EOF_GUARD_FRAME: GuardFrameCell = GuardFrameCell::new();
 
 /// Flags of every guard leaf: present, inaccessible to ring 3, never executable.
 fn guard_leaf_flags() -> PageTableFlags {
@@ -43,37 +44,24 @@ fn guard_leaf_flags() -> PageTableFlags {
 /// means the allocator refused; callers fail the mapping, never fall back to
 /// an accessible page.
 pub(crate) fn eof_guard_frame() -> Option<u64> {
-    // ORDERING: Acquire pairs with the Release publication below so the zeroed
-    // frame contents are visible to any CPU that reads the address.
-    let existing = EOF_GUARD_FRAME.load(Ordering::Acquire);
-    if existing != 0 {
-        return Some(existing);
-    }
-    let frame = phys::alloc_frame_user()?;
-    // SAFETY: a freshly allocated, exclusively owned, direct-mapped 4 KiB frame.
-    unsafe {
-        ptr::write_bytes(higher_half_ptr(frame) as *mut u8, 0, PAGE_4KIB);
-    }
-    match EOF_GUARD_FRAME.compare_exchange(
-        0,
-        frame.as_u64(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => Some(frame.as_u64()),
-        Err(winner) => {
-            // Lost the publication race; our frame was never published.
-            phys::free_frame(frame);
-            Some(winner)
-        }
-    }
+    EOF_GUARD_FRAME.get_or_publish(
+        || {
+            let frame = phys::alloc_frame_user()?;
+            // SAFETY: a freshly allocated, exclusively owned, direct-mapped 4 KiB frame.
+            unsafe {
+                ptr::write_bytes(higher_half_ptr(frame) as *mut u8, 0, PAGE_4KIB);
+            }
+            Some(frame.as_u64())
+        },
+        |raw| phys::free_frame(PhysAddr::new(raw)),
+    )
 }
 
 /// Whether `flags`/`frame` describe a guard leaf. A leaf is a guard only if it
 /// names the guard frame, so a `PROT_NONE` page of real file data never
 /// matches.
 pub(crate) fn is_guard_leaf(frame: u64, flags: PageTableFlags) -> bool {
-    let guard = EOF_GUARD_FRAME.load(Ordering::Acquire);
+    let guard = EOF_GUARD_FRAME.get();
     guard != 0
         && frame == guard
         && flags.contains(PageTableFlags::PRESENT | USER_INACCESSIBLE_LEAF)
@@ -85,7 +73,7 @@ pub(crate) fn is_guard_leaf(frame: u64, flags: PageTableFlags) -> bool {
 /// (the access was beyond the end of a mapped file) instead of a segmentation
 /// fault. Reads only; a concurrent rewrite is observed as either leaf.
 pub fn current_user_leaf_is_eof_guard(virt: u64) -> bool {
-    if EOF_GUARD_FRAME.load(Ordering::Acquire) == 0 || !is_user_addr(virt) {
+    if EOF_GUARD_FRAME.get() == 0 || !is_user_addr(virt) {
         return false;
     }
     let virt = VirtAddr::new(virt & !(PAGE_4KIB_U64 - 1));
@@ -177,10 +165,7 @@ impl ProcessAddressSpace {
         let guard_frame = if frames.len() < page_count {
             Some(eof_guard_frame().ok_or(AddressSpaceError::OutOfFrames)?)
         } else {
-            EOF_GUARD_FRAME
-                .load(Ordering::Acquire)
-                .ne(&0)
-                .then(|| EOF_GUARD_FRAME.load(Ordering::Acquire))
+            Some(EOF_GUARD_FRAME.get()).filter(|&frame| frame != 0)
         };
         let guard_flags = normalize_user_page_flags(guard_leaf_flags())?;
         let mut touched: Vec<VirtAddr> = Vec::new();
@@ -245,7 +230,7 @@ mod tests {
 
     #[test]
     fn only_the_guard_frame_with_inaccessible_flags_is_a_guard_leaf() {
-        EOF_GUARD_FRAME.store(0x7000, Ordering::Release);
+        EOF_GUARD_FRAME.set_for_test(0x7000);
         let guard = guard_leaf_flags();
         assert!(is_guard_leaf(0x7000, guard));
         // PROT_NONE of real file data shares the flags but not the frame.
@@ -255,7 +240,7 @@ mod tests {
             0x7000,
             PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
         ));
-        EOF_GUARD_FRAME.store(0, Ordering::Release);
+        EOF_GUARD_FRAME.set_for_test(0);
         assert!(!is_guard_leaf(0x7000, guard));
     }
 

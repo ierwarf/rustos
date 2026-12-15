@@ -1,0 +1,16 @@
+# GUI snapshot slot protocol of the DVM display pool: FREE/WRITING/READY claim word, live and retained content generations,
+# the preferred-predecessor reservation and the single-host-writer published-generation CAS, against the real transitions.
+source	dvm_display_gui_slot	root	0	loom,shuttle	kernel/io-manager/src/io/dvm_display/gui_slot.rs	GUI snapshot slot reserve, publish, validated DVM release, abandon and single-writer generation CAS
+rule	dvm_display_gui_slot	pub(super)	pub
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display.rs	gui_slot::reserve(&GUI_SLOTS, preferred_generation)
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display.rs	gui_slot::advance_published(&PUBLISHED_GENERATION, preferred_generation, generation)
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display.rs	GUI_SLOTS[slot].publish_ready(generation);
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display.rs	GUI_SLOTS[slot].abandon();
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display/peer.rs	GUI_SLOTS[slot].matches_ready(message.generation)
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display/peer.rs	GUI_SLOTS[slot].release_ready();
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display/peer.rs	gui_slot::newest_ready_generation(&GUI_SLOTS)
+mirror	dvm_display_gui_slot	kernel/io-manager/src/io/dvm_display/installation.rs	slot.reset();
+proof	dvm-display-gui-slot-publish	loom+shuttle	dvm_display_gui_slot	dvm_gui_slot_publication_exposes_complete_pixels	a DVM release that validates READY and the generation observes the complete pixels the host wrote
+proof	dvm-display-gui-slot-reuse	loom+shuttle	dvm_display_gui_slot	dvm_gui_slot_reclaim_cannot_overtake_dvm_release	the host reclaims a slot only after the validated release and its pixel read; the reclaimed slot is never double-claimed
+proof	dvm-display-gui-slot-two-writers	loom+shuttle	dvm_display_gui_slot	dvm_gui_slot_second_writer_loses_and_abandons_cleanly	two host writers get distinct slots, at most one wins the published-generation CAS, and the loser's slot is FREE and not an incremental base
+proof	dvm-display-gui-slot-stale-release	loom+shuttle	dvm_display_gui_slot	dvm_gui_slot_stale_release_cannot_free_republished_slot	a replayed DVM release for an old generation never frees or wipes a republished slot

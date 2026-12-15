@@ -50,6 +50,10 @@ impl WaylandState {
             callback_profile_count: 0,
             callback_profile_wait_micros: 0,
             callback_profile_max_wait_micros: 0,
+            client_frame_profile_count: 0,
+            client_frame_profile_micros: 0,
+            client_frame_profile_max_micros: 0,
+            client_frame_profile_late: 0,
             buffer_copy_profile_count: 0,
             buffer_copy_profile_bytes: 0,
             buffer_copy_profile_micros: 0,
@@ -298,11 +302,11 @@ impl WaylandState {
                     surface.last_damage,
                 )
             };
-            snapshots.push(WaylandWindowSnapshot {
+            let mut snapshot = WaylandWindowSnapshot {
                 surface_id: surface.surface_id,
                 title: surface.title.clone(),
                 frame,
-                minimized: surface.minimized || self.owner_minimized(&surface),
+                minimized: surface.minimized,
                 server_decoration: surface.decoration_server && !surface.fullscreen,
                 drag_icon: surface.drag_icon_active,
                 popup: surface.is_child(),
@@ -315,7 +319,14 @@ impl WaylandState {
                 width,
                 height,
                 stride_pixels,
-            });
+            };
+            // Looking up an owner scans the z-order and may lock this very
+            // dialog first (e.g. after clicking its owner to raise it).
+            drop(surface);
+            if !snapshot.minimized && snapshot.parent_surface_id.is_some() {
+                snapshot.minimized = self.owner_minimized(&snapshot);
+            }
+            snapshots.push(snapshot);
         }
         snapshots
     }
@@ -439,6 +450,7 @@ impl WaylandState {
                 pending.callback.done(time);
             }
             if let Ok(mut state) = surface.shared.lock() {
+                state.last_frame_done_at = Some(completed_at);
                 if state.pending_callbacks.is_empty()
                     && state.pending_callbacks.capacity() < callbacks.capacity()
                 {
@@ -457,13 +469,17 @@ impl WaylandState {
                 .unwrap_or(u64::MAX)
                 .max(1);
             crate::sys::profile_line(&format!(
-                "uiserver wayland callback profile: elapsed_ms={} callback_hz_milli={} avg_wait_ms={} max_wait_ms={} shm_copies={} shm_copy_bytes={} shm_copy_avg_us={} shm_copy_max_us={}",
+                "uiserver wayland callback profile: elapsed_ms={} callback_hz_milli={} avg_wait_ms={} max_wait_ms={} client_frames={} client_avg_us={} client_max_us={} client_late={} shm_copies={} shm_copy_bytes={} shm_copy_avg_us={} shm_copy_max_us={}",
                 elapsed_micros / 1_000,
                 self.callback_profile_count
                     .saturating_mul(1_000_000_000)
                     .saturating_div(elapsed_micros),
                 self.callback_profile_wait_micros / self.callback_profile_count.max(1) / 1_000,
                 self.callback_profile_max_wait_micros / 1_000,
+                self.client_frame_profile_count,
+                self.client_frame_profile_micros / self.client_frame_profile_count.max(1),
+                self.client_frame_profile_max_micros,
+                self.client_frame_profile_late,
                 self.buffer_copy_profile_count,
                 self.buffer_copy_profile_bytes,
                 self.buffer_copy_profile_micros / self.buffer_copy_profile_count.max(1),
@@ -473,10 +489,27 @@ impl WaylandState {
             self.callback_profile_count = 0;
             self.callback_profile_wait_micros = 0;
             self.callback_profile_max_wait_micros = 0;
+            self.client_frame_profile_count = 0;
+            self.client_frame_profile_micros = 0;
+            self.client_frame_profile_max_micros = 0;
+            self.client_frame_profile_late = 0;
             self.buffer_copy_profile_count = 0;
             self.buffer_copy_profile_bytes = 0;
             self.buffer_copy_profile_micros = 0;
             self.buffer_copy_profile_max_micros = 0;
+        }
+    }
+
+    /// A client answered its previous frame callback with a new frame request
+    /// after `elapsed`: its own frame production time plus protocol transit.
+    pub(super) fn record_client_frame(&mut self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.client_frame_profile_count = self.client_frame_profile_count.saturating_add(1);
+        self.client_frame_profile_micros = self.client_frame_profile_micros.saturating_add(micros);
+        self.client_frame_profile_max_micros = self.client_frame_profile_max_micros.max(micros);
+        // Longer than one 60 Hz period on the client side alone.
+        if micros > 16_667 {
+            self.client_frame_profile_late = self.client_frame_profile_late.saturating_add(1);
         }
     }
 

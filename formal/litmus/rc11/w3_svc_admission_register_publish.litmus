@@ -1,0 +1,15 @@
+C W3SvcAdmissionRegisterPublish
+"Registry::register publishes a class pointer via AcqRel CAS after class occupancy updates; report_changes Acquire-loads the slot pointer and must observe the prior high_water update"
+{ slot=0; high_water=0; expected=0; }
+
+P0(atomic_int *slot, atomic_int *high_water, int *expected) {
+    atomic_store_explicit(high_water, 1, memory_order_relaxed);
+    int won = atomic_compare_exchange_strong_explicit(slot, expected, 1, memory_order_acq_rel, memory_order_acquire);
+}
+
+P1(atomic_int *slot, atomic_int *high_water) {
+    int ptr = atomic_load_explicit(slot, memory_order_acquire);
+    int hw = atomic_load_explicit(high_water, memory_order_relaxed);
+}
+
+exists (1:ptr=1 /\ 1:hw=0)

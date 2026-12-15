@@ -1,0 +1,15 @@
+C W3KernExhaustionLatchRecycle
+"Reader finishes reading (owner, charged_ns) (modeled by done=1) then Release-stores LATCH_EMPTY; a recycled writer Acquire-claiming LATCH_EMPTY->LATCH_WRITING must observe the completed read"
+{ state=3; done=0; empty=0; }
+
+P0(atomic_int *state, atomic_int *done) {
+    atomic_store_explicit(done, 1, memory_order_relaxed);
+    atomic_store_explicit(state, 0, memory_order_release);
+}
+
+P1(atomic_int *state, atomic_int *done, int *empty) {
+    int claimed = atomic_compare_exchange_strong_explicit(state, empty, 1, memory_order_acquire, memory_order_relaxed);
+    int complete = atomic_load_explicit(done, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:complete=0)

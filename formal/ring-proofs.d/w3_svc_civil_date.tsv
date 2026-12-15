@@ -1,0 +1,10 @@
+# FAT32 Gregorian civil_date bijection, totality, and timestamp clamping (libs/storage-fat/src/civil_date.rs).
+source	w3_svc_civil_date	root	3	kani	libs/storage-fat/src/civil_date.rs	FAT32 civil_date conversion (1970..=2107 / FAT32 1980..=2107) and epoch clamping
+mirror	w3_svc_civil_date	libs/storage-fat/src/fs_volume.rs	crate::civil_date::fat_date_to_epoch_secs(date.year, date.month, date.day)
+mirror	w3_svc_civil_date	libs/storage-fat/src/fs_volume.rs	crate::civil_date::fat_datetime_to_epoch(
+mirror	w3_svc_civil_date	libs/storage-fat/src/fs_volume.rs	crate::civil_date::epoch_secs_to_fat_date(ts.secs)
+mirror	w3_svc_civil_date	libs/storage-fat/src/fs_volume.rs	crate::civil_date::epoch_to_fat_datetime(ts.secs, ts.nanos)
+proof	w3-svc-civil-date-roundtrip	kani	w3_svc_civil_date	w3_svc_civil_date_from_civil_roundtrips_1970_to_2107	for EVERY valid Gregorian date (y, m, d) with y in 1970..=2107, days_from_civil produces z in 0..=FAT_MAX_DAYS and civil_from_days(z) recovers (y, m, d) exactly
+proof	w3-svc-civil-days-roundtrip	kani	w3_svc_civil_date	w3_svc_civil_date_from_days_roundtrips_1970_to_2107	for EVERY day count z in 0..=FAT_MAX_DAYS, civil_from_days(z) yields a valid Gregorian date in 1970..=2107 whose days_from_civil equals z
+proof	w3-svc-civil-fat-forward	kani	w3_svc_civil_date	w3_svc_civil_date_fat_date_forward_validation	invalid FAT dates return zero, valid timestamps stay in range, milliseconds clamp exactly, and every time-of-day remainder decomposes exactly
+proof	w3-svc-civil-fat-clamp-split	kani	w3_svc_civil_date	w3_svc_civil_date_fat_epoch_clamp_and_split	split_fat_epoch_days clamps all out-of-range i64 seconds and decomposes each in-range timestamp into exact days and seconds in the day

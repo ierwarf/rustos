@@ -586,10 +586,11 @@ impl PublishedIdentity {
 /// The hint is allowed to read `true` when nothing is pending, which costs one
 /// locked recheck. It can never read `false` while something is pending: the
 /// only site that raises a pending signal and the only site that lowers this
-/// hint both run under the scheduler lock, so they are serialized against each
-/// other, and the raise stores the hint after the state it describes.
+/// hint both run under the Linux-thread leaf lock (`linux_thread_state`), so
+/// they are serialized against each other, and the raise stores the hint after
+/// the state it describes.
 
-/// Raises the hint for `slot`. Callers must hold the scheduler lock and must
+/// Raises the hint for `slot`. Callers must hold the Linux-thread leaf lock and must
 /// already have written the pending state this advertises.
 pub(super) fn raise_signal_pending(slot: usize) {
     if let Some(flag) = task_table::try_get(slot).map(|task| &task.signal_pending) {

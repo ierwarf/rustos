@@ -1,0 +1,5 @@
+# Kernel VFS lock-range resolution (kernel_vfs/lock_range.rs), core-only extraction of the old
+# `locks::normalize_lock_range`. The harness also checks it against vfsd's `locks::resolve_range`
+# (registry id `locks`), the Ring 3 table it must stay equivalent to.
+source	kfs_lock_range	root	0	kani	kernel/compat/src/user/syscall/linux/kernel_vfs/lock_range.rs	kernel VFS struct-flock range resolution
+proof	kfs-lock-range-exact	kani	kfs_lock_range	kernel_lock_range_is_exact_and_matches_vfsd_resolve_range	for every whence/start/len/cursor/size the kernel resolver returns an exact inclusive range inside 0..=i64::MAX or a typed refusal, and equals vfsd resolve_range on success and on the error class

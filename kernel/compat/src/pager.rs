@@ -98,9 +98,6 @@ fn frame_supply_recovered() {
 fn offered_run_pages(request: PagerFaultRequestWire) -> u32 {
     use rustos_user_abi::pager::PAGER_PAGE_BYTES;
 
-    if request.object.object_type != rustos_user_abi::pager::VM_OBJECT_ANONYMOUS {
-        return 1;
-    }
     let Ok(snapshot) = ps_api::validate_fault_request(request) else {
         return 1;
     };
@@ -344,6 +341,8 @@ pub fn populate_current_anonymous_page(page: u64, write: bool) -> PopulateOutcom
 
     let page = page & !(PAGER_PAGE_BYTES - 1);
     let access = if write { VM_ACCESS_WRITE } else { VM_ACCESS_READ };
+    let can_park = x86_64::instructions::interrupts::are_enabled()
+        && !nucleus_core::util::lockdep::preemption_disabled();
     x86_64::instructions::interrupts::without_interrupts(|| {
         match ps_api::current_has_guard_page(page) {
             Some(true) => return PopulateOutcome::NotPopulatable,
@@ -355,7 +354,8 @@ pub fn populate_current_anonymous_page(page: u64, write: bool) -> PopulateOutcom
             Err(ps_api::PagerVmaError::Unstable) => return PopulateOutcome::Retry,
             Err(_) => return PopulateOutcome::NotPopulatable,
         };
-        if vma.task_id == 0 || vma.region.object.object_type != VM_OBJECT_ANONYMOUS {
+        let file = vma.region.object.object_type == rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE;
+        if vma.task_id == 0 || !(vma.region.object.object_type == VM_OBJECT_ANONYMOUS || file && can_park) {
             return PopulateOutcome::NotPopulatable;
         }
         let Some(task_generation) = vma.task_id.checked_add(1) else {
@@ -387,12 +387,150 @@ pub fn populate_current_anonymous_page(page: u64, write: bool) -> PopulateOutcom
             object: vma.region.object,
             reserved1: [0; 2],
         };
+        if file {
+            return dispatch_file_fault(request, vma.region, ps_api::PagerContinuation::Syscall);
+        }
         match serve_anonymous_first_touch_enabled(request, vma.region.prot) {
             AnonymousFaultOutcome::Mapped => PopulateOutcome::Resident,
             AnonymousFaultOutcome::Retry => PopulateOutcome::Retry,
             AnonymousFaultOutcome::Refused => PopulateOutcome::NoMemory,
         }
     })
+}
+
+static DENIED_FILE_FAULT_TOKENS: denial::FileFaultDenialTable =
+    denial::FileFaultDenialTable::new();
+
+fn note_file_fault_denied(token: u64) {
+    DENIED_FILE_FAULT_TOKENS.note_denied(token);
+}
+
+fn file_fault_was_denied(token: u64) -> bool {
+    DENIED_FILE_FAULT_TOKENS.was_denied(token)
+}
+
+/// Identical first touch for user instructions and syscall copies. Called
+/// with interrupts masked and no locks. Only the fixed wait crosses the
+/// scheduler trap. All I/O runs in the worker, never on this stack.
+pub fn serve_private_file_fault(request: PagerFaultRequestWire, region: PagerVmRegionWire) -> PopulateOutcome {
+    dispatch_file_fault(request, region, ps_api::PagerContinuation::UserException)
+}
+
+fn try_serve_cached_file_hit_fast(
+    request: PagerFaultRequestWire,
+) -> Option<PopulateOutcome> {
+    let max_run = offered_run_pages(request).min(16) as usize;
+    let mut pins: [Option<mm_api::frame_source::FrameSourcePin>; 16] = [const { None }; 16];
+    let pinned = {
+        let registry = crate::library_cache::REGISTRY.try_lock()?;
+        registry.try_pin_resident_prefix_stack(
+            &crate::library_cache::KernelSources,
+            &request,
+            rustos_user_abi::syscall::IPC_SERVICE_PAGERD,
+            max_run,
+            &mut pins,
+        )
+    };
+    if pinned == 0 {
+        return None;
+    }
+    let (permit, live_region) = match ps_api::current_pager_fault_install_permit(request) {
+        Ok(held) => held,
+        Err(ps_api::PagerVmaError::Unstable | ps_api::PagerVmaError::Stale) => {
+            return Some(PopulateOutcome::Retry);
+        }
+        Err(_) => return Some(PopulateOutcome::NotPopulatable),
+    };
+    let flags = page_flags(live_region.prot);
+    let exec_policy = anonymous_fault_exec_policy(live_region);
+    let mut page0_resident = false;
+    for (index, slot) in pins.iter().take(pinned).enumerate() {
+        let Some(va) = request.virtual_address.checked_add(index as u64 * 4096) else {
+            break;
+        };
+        if va >= live_region.end {
+            break;
+        }
+        let page_req = PagerFaultRequestWire {
+            virtual_address: va,
+            ..request
+        };
+        if ensure_fault_tables(page_req, false).is_err() {
+            if index == 0 {
+                drop(permit);
+                return None;
+            }
+            break;
+        }
+        let Some(pin) = slot.as_ref() else { break };
+        match mm_api::paging::map_current_prepared_cached_file_cow_at(
+            VirtAddr::new(va),
+            flags,
+            exec_policy,
+            pin,
+        ) {
+            Ok(true) => {
+                if index == 0 {
+                    page0_resident = true;
+                }
+            }
+            Ok(false) => {
+                if index == 0 {
+                    page0_resident = true;
+                } else {
+                    break;
+                }
+            }
+            Err(_) => {
+                if index == 0 {
+                    drop(permit);
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    drop(permit);
+    page0_resident.then_some(PopulateOutcome::Resident)
+}
+
+fn dispatch_file_fault(mut request: PagerFaultRequestWire, region: PagerVmRegionWire, continuation: ps_api::PagerContinuation) -> PopulateOutcome {
+    let page = VirtAddr::new(request.virtual_address);
+    if mm_api::paging::current_user_leaf_flags_at(page).is_some() {
+        return PopulateOutcome::Resident;
+    }
+    if let Some(outcome) = try_serve_cached_file_hit_fast(request) {
+        return outcome;
+    }
+    let Some(charge) = ps_api::current_pager_charge_snapshot() else { return PopulateOutcome::NotPopulatable };
+    request.deadline_ns = crate::arch::clock::monotonic_nanos().saturating_add(charge.period_ns);
+    request.scheduling_domain = charge.scheduling_domain;
+    request.charge_token = charge.charge_token;
+    let res = match ps_api::reserve_pager_fault_with_dispatch_grant(request, region.fault_endpoint, |_, _| Ok((0, region.prot))) {
+        Ok(res) => res,
+        Err(ps_api::PagerFaultSlotError::Pressure | ps_api::PagerFaultSlotError::Stale) => {
+            return PopulateOutcome::Retry;
+        }
+        Err(_) => return PopulateOutcome::NotPopulatable,
+    };
+    if !ps_api::arm_block_current_task_on_pager_fault(res.token)
+        || ps_api::commit_pager_fault_block_and_yield(res.token, continuation) != Some(true) {
+        let _ = ps_api::cancel_block_current_task();
+        let _ = ps_api::cancel_pager_fault(res.token, ps_api::PagerFaultState::FaultPending);
+        return PopulateOutcome::NotPopulatable;
+    }
+    // Waking is not proof of supply. Only an explicit pager denial on an
+    // unchanged live VMA reaches the fault policy; `RETRY_AFTER`, cancellation,
+    // deadline expiry, and concurrent VMA rewrites remain restartable.
+    if mm_api::paging::current_user_leaf_flags_at(page).is_some() {
+        PopulateOutcome::Resident
+    } else if ps_api::validate_fault_request(res.request).is_err() {
+        PopulateOutcome::Retry
+    } else if file_fault_was_denied(res.token) {
+        PopulateOutcome::NotPopulatable
+    } else {
+        PopulateOutcome::Retry
+    }
 }
 
 /// Resolves one exact private COW write without leaving exception context.
@@ -1179,8 +1317,31 @@ pub(crate) fn adopt_rendezvous_reply(
         let claimed = ps_api::claim_pager_fault_reply_from_pager(reservation.token, pager_task_id)?;
         return complete_cached_file_reply(claimed, reply);
     }
+    if dispatch.request.object.object_type == rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE
+        && reply.is_canonical_for(dispatch.request)
+        && matches!(
+            reply.action,
+            rustos_user_abi::pager::PAGER_ACTION_DENY | rustos_user_abi::pager::PAGER_ACTION_RETRY_AFTER
+        )
+    {
+        let claimed = ps_api::claim_pager_fault_reply_from_pager(reservation.token, pager_task_id)?;
+        if reply.action == rustos_user_abi::pager::PAGER_ACTION_DENY {
+            nucleus_core::debug::record_milestone(
+                nucleus_core::debug::LogCategory::Compat,
+                "pager-file-refusal",
+                reservation.request.virtual_address,
+                reply.disposition,
+            );
+            note_file_fault_denied(reservation.token);
+        }
+        finish_without_mapping(claimed);
+        return Ok(());
+    }
     if !reply.is_canonical_zeroed_for(dispatch) {
         let claimed = ps_api::claim_pager_fault_reply_from_pager(reservation.token, pager_task_id)?;
+        if dispatch.request.object.object_type == rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE {
+            note_file_fault_denied(reservation.token);
+        }
         finish_without_mapping(claimed);
         return Err(ps_api::PagerFaultSlotError::Malformed);
     }
@@ -1201,6 +1362,8 @@ pub(crate) fn reject_rendezvous_dispatch(
     Ok(())
 }
 
+#[path = "pager/denial.rs"]
+mod denial;
 #[path = "pager/file_source.rs"]
 mod file_source;
 mod geometry;
@@ -1642,5 +1805,18 @@ mod tests {
         // Landing exactly on the boundary reports once, not twice.
         assert!(crosses_report_boundary(255, 256, 256));
         assert!(!crosses_report_boundary(256, 258, 256));
+    }
+
+    #[test]
+    fn denied_file_fault_tokens_are_generation_exact() {
+        let slot_bits = rustos_user_abi::pager::PAGER_FAULT_TOKEN_SLOT_BITS;
+        let gen1 = (1_u64 << slot_bits) | 1;
+        let gen2 = (2_u64 << slot_bits) | 1;
+        super::note_file_fault_denied(gen1);
+        assert!(super::file_fault_was_denied(gen1));
+        assert!(!super::file_fault_was_denied(gen2));
+        super::note_file_fault_denied(gen2);
+        assert!(!super::file_fault_was_denied(gen1));
+        assert!(super::file_fault_was_denied(gen2));
     }
 }

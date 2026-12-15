@@ -1,5 +1,6 @@
 // RING3-MIGRATION-REFERENCE START: decode exception: syscalld owns Win32
 // syscall routing policy. Ring0 keeps module dispatch substrate.
+mod afd_args;
 mod api;
 mod dir_notify;
 mod drive_map;
@@ -13,6 +14,7 @@ mod process_thread;
 mod registry;
 mod sync;
 mod token;
+mod va_search;
 
 pub use api::Api;
 pub(crate) use dispatch::dispatch_syscall;

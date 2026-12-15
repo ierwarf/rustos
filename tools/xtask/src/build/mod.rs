@@ -269,12 +269,9 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
             "observed_rttime.rlim_cur != guard->saved_rttime.rlim_cur ||",
         )?;
     }
-    require_contract_token(
-        &relay,
-        &relay_path,
-        "return scheduler.fatal ? DISPLAY_SERVE_FATAL : DISPLAY_SERVE_RETRY;",
-    )?;
     for token in [
+        "return completion_worker.restore_errno != 0 ? DISPLAY_SERVE_FATAL : DISPLAY_SERVE_RETRY;",
+        "ssize_t n = write(request.fd, request.bytes, sizeof(request.bytes));",
         "#define RUSTOS_DVM_DISPLAY_OWNER_NAME \"display-owner.lock\"",
         "#define RUSTOS_DVM_DISPLAY_READY_CANDIDATE \".display-ready.next\"",
         "#define RUSTOS_DVM_DMABUF_DEVICE \"/dev/rustos-dvm-display-dmabuf\"",

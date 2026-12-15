@@ -1,0 +1,16 @@
+C ProcdExecutorRetireMutant
+"Without the fence after leaving the live count, the re-read of the queue can miss a job whose producer still read the old count"
+{ live=1; queued=0; }
+
+P0(atomic_int *live, atomic_int *queued) {
+    atomic_fetch_sub_explicit(live, 1, memory_order_seq_cst);
+    int pending = atomic_load_explicit(queued, memory_order_acquire);
+}
+
+P1(atomic_int *live, atomic_int *queued) {
+    atomic_store_explicit(queued, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    int count = atomic_load_explicit(live, memory_order_seq_cst);
+}
+
+exists (0:pending=0 /\ 1:count=1)

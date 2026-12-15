@@ -1,0 +1,16 @@
+C W3DvmAppBufferScrubRelease
+"scrub_range zeroes plain aperture bytes then executes a SeqCst fence before custody marks the range reusable; a subsequent Acquire allocator cannot observe pre-scrub data"
+{ buf=1; free_flag=0; }
+
+P0(atomic_int *buf, atomic_int *free_flag) {
+    atomic_store_explicit(buf, 0, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_store_explicit(free_flag, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *buf, atomic_int *free_flag) {
+    int ok = atomic_load_explicit(free_flag, memory_order_acquire);
+    int data = atomic_load_explicit(buf, memory_order_relaxed);
+}
+
+exists (1:ok=1 /\ 1:data=1)

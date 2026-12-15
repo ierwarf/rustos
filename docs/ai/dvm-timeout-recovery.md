@@ -94,16 +94,22 @@ framebuffer backend lock. This is kernel-side claim/custody evidence, not a
 proof of device or DMA quiescence.
 
 The cold/steady submission budget starts before source acquisition and covers
-upload and render together; present has a separate 100 ms phase cap, bounded by
-the original operation deadline. Prime uses one deadline across its existing
-pipeline phases. Performance measurements remain distinct from the hard
-watchdog. A separate normal-priority watchdog stops the entire display process
-after withdrawing peer readiness when a deadline expires even if Mesa/DRM is
-blocked. A frame failure with potentially outstanding work is terminal and
-parks the relay without destroying or reusing its GPU/KMS resources. Neither
-parking nor SIGSTOP proves DMA quiescence. Hostd must not SIGCONT, restart, or
-reassign the GPU until independent quiescence is established. Supervisor loss
-must also be treated as terminal.
+upload and render together (bounded up to `DVM_GPU_RENDER_MAX_BUDGET_US = 500_000`
+µs, distinct from the 16,667 µs 60 Hz frame target and the 50,000 µs UI
+input-to-present performance gate); present has a separate 100 ms phase cap
+started once the render fence completes, bounded by the original operation
+deadline. Prime uses one deadline across its existing pipeline phases.
+Performance measurements remain distinct from the hard watchdog (`1_000` ms
+outer frame bound, atomically tightened to the operation deadline via an
+`AcqRel` CAS that ignores the terminal `UINT64_MAX` fired sentinel). A separate
+normal-priority watchdog transitions `deadline_ns` to the terminal fired state
+before reading metadata and stops the entire display process after withdrawing
+peer readiness when a deadline expires even if Mesa/DRM is blocked. A frame
+failure with potentially outstanding work is terminal and parks the relay
+without destroying or reusing its GPU/KMS resources. Neither parking nor
+SIGSTOP proves DMA quiescence. Hostd must not SIGCONT, restart, or reassign
+the GPU until independent quiescence is established. Supervisor loss must also
+be treated as terminal.
 
 Recovery markers use `rustos-dvm-display: recovery v=1 generation=<GUI pool
 invitation> attempt=<n> state=<starting|recovering|ready|failed> cause=<stage>

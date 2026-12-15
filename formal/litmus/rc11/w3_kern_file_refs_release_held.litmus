@@ -1,0 +1,15 @@
+C W3KernFileRefsReleaseHeld
+"VMA holder finishes teardown writes before AcqRel fetch_sub(1) on REFS; an evictor observing held==false (Acquire load 0) must see the teardown state"
+{ refs=1; torn_down=0; }
+
+P0(atomic_int *refs, atomic_int *torn_down) {
+    atomic_store_explicit(torn_down, 1, memory_order_relaxed);
+    int prev = atomic_fetch_sub_explicit(refs, 1, memory_order_acq_rel);
+}
+
+P1(atomic_int *refs, atomic_int *torn_down) {
+    int r = atomic_load_explicit(refs, memory_order_acquire);
+    int td = atomic_load_explicit(torn_down, memory_order_relaxed);
+}
+
+exists (1:r=0 /\ 1:td=0)

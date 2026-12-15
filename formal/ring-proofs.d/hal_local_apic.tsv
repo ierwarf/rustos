@@ -1,0 +1,7 @@
+# Local-APIC mode CAS and one-time MMIO binding (hal/src/arch/local_apic_state.rs).
+source	hal_local_apic	root	0	loom,shuttle	kernel/hal/src/arch/local_apic_state.rs	system-wide APIC register-interface CAS and the physical-claim/virtual-publication MMIO binding
+rule	hal_local_apic	pub(super)	pub
+proof	hal-local-apic-mode-one-choice	loom+shuttle	hal_local_apic	hal_local_apic_mode_is_one_system_wide_choice	two CPUs selecting xAPIC/x2APIC concurrently: one final mode, each CPU follows it or fails closed, first never refused
+proof	hal-local-apic-mmio-identical	loom+shuttle	hal_local_apic	hal_local_apic_mmio_identical_binders_both_succeed	identical concurrent MMIO bindings both succeed (old code refused the second between claim and publish)
+proof	hal-local-apic-mmio-conflict	loom+shuttle	hal_local_apic	hal_local_apic_mmio_conflicting_binders_admit_one	conflicting physical or virtual requests: exactly one admitted, loser changes nothing
+proof	hal-local-apic-mmio-publication	loom+shuttle	hal_local_apic	hal_local_apic_mmio_virtual_publication_implies_physical_claim	observing the Release-published virtual base implies the physical claim is visible

@@ -244,9 +244,15 @@ keep their existing directed notification; the device path never broadcasts.
 
 Timeouts and sleeps are `rtc::Deadline` values: monotonic clocksource
 nanoseconds, not ticks. The sleeper registry orders them exactly, the BSP
-clockevent is programmed for the earliest due instant (never earlier than its
-50 us minimum edge), and an expired waiter is re-notified every 8 ms until its
-task acknowledges. `rtc::ticks()` (1024 Hz) remains only the coarse accounting
+clockevent targets the earliest due instant (2 µs minimum for a new registry
+edge; 50 µs backoff when still overdue after service), and an expired waiter is
+re-notified every 8 ms until its task acknowledges. Before sampling the registry
+the BSP invalidates the published edge. Paired StoreLoad fences ensure that an
+AP adding an earlier deadline either sees the need to kick or has its publication
+observed by the BSP (`hal_registry_earlier_deadline_seen_or_kicked`). A Linux
+nanosleep with at most 2 µs remaining can finish in at most 64 pause/clock
+checks after checking signals, otherwise it uses the armed wait. This is not an
+idle poll or a change to the scheduler quantum. `rtc::ticks()` (1024 Hz) remains only the coarse accounting
 stamp of the scheduler and the profilers; a deadline and a tick are different
 types so the two units cannot be compared by accident.
 
@@ -263,6 +269,13 @@ about hypervisor or firmware synchronization, and it cannot produce a false
 positive: a delay between reading the published value and taking the local
 timestamp can only make the local sample larger. This is the admission test
 used by Linux (`check_tsc_warp`) and FreeBSD (`comp_smp_tsc`).
+
+The BSP is the sole initiator. `TscWarpRendezvous` packs the epoch, phase and
+AP index into one word. An AP claims an invitation once and samples at least
+once. The BSP cancels only an unclaimed invitation; after a claim, it closes
+the window and requires the AP's idle acknowledgement before accepting a
+measurement. A stuck closing phase prevents later windows from reusing the
+sample words. The final BSP sample also checks the AP's last publication.
 
 Admission is fail-closed and exact. Only a measured warp of zero on every
 application processor admits the upgrade; a nonzero warp, an uncalibrated rate,

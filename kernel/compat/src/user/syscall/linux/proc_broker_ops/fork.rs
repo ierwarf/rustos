@@ -237,6 +237,7 @@ fn build_fork_bootstrap(
     child_thread_state.rseq_signature = 0;
     child_thread_state.pending_signals = 0;
     child_thread_state.pending_sigchld_events = 0;
+    child_thread_state.sigwait_set = 0;
 
     let mut bootstrap = multitask::UserTaskBootstrap::new(
         // abi(identity): fork and clone create Linux tasks
@@ -365,7 +366,8 @@ fn spawn_cow_fork_child(
         let mut child_state = parent.fork_clone(address_space, None);
         child_state.inherit_linux_posix_group_from_parent(args.source_pid);
         parent.begin_fork_handle_pin();
-        Ok::<_, crate::memory::paging::AddressSpaceError>((child_state, inherited_regions))
+        let pins = multitask::FileVmaPins::capture(regions.iter());
+        Ok::<_, crate::memory::paging::AddressSpaceError>((child_state, inherited_regions, pins))
         });
     // No fork locks or reference to the failed child are held here.
     // Replenish alias metadata separately from physical frames; neither a
@@ -392,7 +394,7 @@ fn spawn_cow_fork_child(
     if retry { continue; }
     break attempt;
     };
-    let (child_state, inherited_regions) =
+    let (child_state, inherited_regions, _file_pins) =
         match unpack_fork_parent_result(forked, spawn_reservation) {
             Ok(result) => result,
             Err(ret) => return ret,

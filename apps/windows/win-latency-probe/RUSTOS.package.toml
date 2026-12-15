@@ -1,0 +1,22 @@
+id = "win-latency-probe"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "mingw-c-exe"
+source = "main.c"
+extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows"]
+
+[install]
+path = "apps/windows/win-latency-probe/win-latency-probe.exe"
+
+# Win32 wait/wake, creation and small-file latency probe. Run in KVM with
+# `cargo xtask kvm-smoke --launch-desktop win-latency-probe.desktop --expect
+# 'winlat: done'`; on a Linux host build the same source without
+# RUSTOS_UI_TEST (console, stdout) and run it under Wine for comparison
+# (docs/ai/performance/wait-latency.md).
+[[desktop.entries]]
+display_name = "win latency probe"
+console_hosted = false
+weight_micros = 100

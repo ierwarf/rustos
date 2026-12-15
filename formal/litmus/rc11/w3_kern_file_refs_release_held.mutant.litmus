@@ -1,0 +1,15 @@
+C W3KernFileRefsReleaseHeldMutant
+"Weakening REFS fetch_sub/load to Relaxed allows an evictor observing refcount 0 to miss the holder's prior teardown write"
+{ refs=1; torn_down=0; }
+
+P0(atomic_int *refs, atomic_int *torn_down) {
+    atomic_store_explicit(torn_down, 1, memory_order_relaxed);
+    int prev = atomic_fetch_sub_explicit(refs, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *refs, atomic_int *torn_down) {
+    int r = atomic_load_explicit(refs, memory_order_relaxed);
+    int td = atomic_load_explicit(torn_down, memory_order_relaxed);
+}
+
+exists (1:r=0 /\ 1:td=0)

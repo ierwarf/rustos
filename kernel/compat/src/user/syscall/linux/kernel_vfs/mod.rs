@@ -6,6 +6,7 @@
 //! and block isolation stay in Ring 3.
 
 pub mod early_image;
+pub mod lock_range;
 pub mod locks;
 pub mod tmpfs;
 pub mod types;

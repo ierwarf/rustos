@@ -1,0 +1,19 @@
+# syscalld SLOW executor lane tracked-UnsafeCell Loom, Shuttle, and herd7 RC11 proofs
+# (services/syscalld/src/slow_lane.rs). Complements p2_slow_lane by tracking job-cell
+# accesses under loom::cell::UnsafeCell across launch/take/release reuse and spawn-failure rollback.
+source	w3_svc_slow_lane_loom	lane_p2	3	loom	services/syscalld/src/slow_lane.rs	syscalld SLOW lane with tracked loom::cell::UnsafeCell on job/stack slots
+rule	w3_svc_slow_lane_loom	use core::cell::UnsafeCell;	use loom::cell::UnsafeCell;
+rule	w3_svc_slow_lane_loom	use rustos_svc_runtime::admission::{ClassLimit, Permit};	use super::p2_class_limit::{ClassLimit, Permit};
+rule	w3_svc_slow_lane_loom	state: [const { AtomicU32::new(SLOT_FREE) }; SLOTS],	state: core::array::from_fn(|_| AtomicU32::new(SLOT_FREE)),
+rule	w3_svc_slow_lane_loom	jobs: [const { Cell(UnsafeCell::new(None)) }; SLOTS],	jobs: core::array::from_fn(|_| Cell(UnsafeCell::new(None))),
+rule	w3_svc_slow_lane_loom	stacks: [const { Stack(UnsafeCell::new([0; STACK])) }; SLOTS],	stacks: core::array::from_fn(|_| Stack(UnsafeCell::new([0; STACK]))),
+rule	w3_svc_slow_lane_loom	unsafe { *self.jobs[slot].0.get() = Some((job, permit)) };	self.jobs[slot].0.with_mut(|ptr| unsafe { *ptr = Some((job, permit)) });
+rule	w3_svc_slow_lane_loom	let (job, permit) = unsafe { (*self.jobs[slot].0.get()).take() }	let (job, permit) = self.jobs[slot].0.with_mut(|ptr| unsafe { (*ptr).take() })
+rule	w3_svc_slow_lane_loom	unsafe { (*self.jobs[slot].0.get()).take() }	self.jobs[slot].0.with_mut(|ptr| unsafe { (*ptr).take() })
+rule	w3_svc_slow_lane_loom	(self.stacks[slot].0.get() as *mut u8 as u64) + STACK as u64	self.stacks[slot].0.with(|ptr| ptr as *const [u8; STACK] as u64) + STACK as u64
+source	w3_svc_slow_lane_shuttle	lane_p2	3	shuttle	services/syscalld/src/slow_lane.rs	syscalld SLOW lane under Shuttle randomized interleavings
+rule	w3_svc_slow_lane_shuttle	use rustos_svc_runtime::admission::{ClassLimit, Permit};	use super::p2_class_limit::{ClassLimit, Permit};
+rule	w3_svc_slow_lane_shuttle	state: [const { AtomicU32::new(SLOT_FREE) }; SLOTS],	state: core::array::from_fn(|_| AtomicU32::new(SLOT_FREE)),
+proof	w3-svc-slow-lane-cell-reuse-loom	loom	w3_svc_slow_lane_loom	w3_svc_slow_lane_tracked_cell_reuse_loom	with tracked loom::cell::UnsafeCell on job and stack slots, executor take+release racing a second admit+launch never causes a data race or double claim and conserves capacity
+proof	w3-svc-slow-lane-spawn-rollback-loom	loom	w3_svc_slow_lane_loom	w3_svc_slow_lane_spawn_failure_rollback_race_loom	with tracked loom::cell::UnsafeCell, a spawn-failure rollback releasing permit and SLOT_FREE races safely with a concurrent admit+launch without data race or capacity leak
+proof	w3-svc-slow-lane-two-slot-shuttle	shuttle	w3_svc_slow_lane_shuttle	w3_svc_slow_lane_two_slot_lifecycle_shuttle	under Shuttle across two slots, concurrent admit/launch/spawn-failure/drop-admission/take/release never double-claims a slot, runs each launched job once, and restores exact capacity

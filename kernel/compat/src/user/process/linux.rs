@@ -5,7 +5,6 @@
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp;
 use core::convert::TryFrom;
 use core::ptr;
 
@@ -40,9 +39,7 @@ const ELF_RELOC_X86_64_RELATIVE: u32 = 8;
 const ELF_RELOC_X86_64_IRELATIVE: u32 = 37;
 const LINUX_STACK_RANDOM_BYTES: usize = 16;
 const LINUX_STACK_CLOCK_TICKS: u64 = 100;
-const INITIAL_TLS_TCB_ALIGN: u64 = 16;
-const INITIAL_TLS_TCB_SIZE: u64 = 64;
-const INITIAL_TLS_DTV_SIZE: u64 = 32;
+use super::image_layout::{self, INITIAL_TLS_TCB_SIZE};
 const ELF64_HEADER_SIZE: usize = 64;
 const ELF64_PROGRAM_HEADER_SIZE: u64 = 56;
 const ELF_ENDIAN: LittleEndian = LittleEndian;
@@ -298,19 +295,15 @@ fn choose_elf_load_bias(
             if alignment > (1 << 30) {
                 return Err(ProcessLoadError::InvalidElf("ELF load alignment too large"));
             }
-            let slots = (1_u64 << 36) / alignment;
+            let slots = image_layout::static_pie_slots(alignment).ok_or(
+                ProcessLoadError::InvalidElf("ELF load alignment too large"),
+            )?;
             let slot = nucleus_core::util::random::Random::new().randint(0, slots as i64) as u64;
-            let base = align_up(preferred_base, alignment)
-                .and_then(|base| base.checked_add(slot * alignment))
-                .and_then(|base| base.checked_add(min_load_addr & (alignment - 1)))
-                .ok_or(ProcessLoadError::InvalidElf(
-                    "static PIE randomized base overflow",
-                ))?;
-            let load_bias = base
-                .checked_sub(min_load_addr)
-                .ok_or(ProcessLoadError::InvalidElf(
-                    "static PIE load bias underflow",
-                ))?;
+            let load_bias =
+                image_layout::static_pie_load_bias(preferred_base, min_load_addr, alignment, slot)
+                    .ok_or(ProcessLoadError::InvalidElf(
+                        "static PIE randomized base overflow",
+                    ))?;
             Ok(load_bias)
         }
     }
@@ -479,85 +472,25 @@ fn validated_segment_bounds(
     load_bias: u64,
 ) -> Result<SegmentLoadInfo, ProcessLoadError> {
     validate_segment_alignment(ph)?;
-
-    let file_size = usize::try_from(ph.file_size())
-        .map_err(|_| ProcessLoadError::InvalidElf("segment file size out of range"))?;
-    let mem_size = usize::try_from(ph.mem_size())
-        .map_err(|_| ProcessLoadError::InvalidElf("segment memory size out of range"))?;
-    let file_offset = usize::try_from(ph.offset())
-        .map_err(|_| ProcessLoadError::InvalidElf("segment file offset out of range"))?;
-
-    if mem_size == 0 {
-        return Err(ProcessLoadError::InvalidElf(
-            "PT_LOAD segment has zero memory size",
-        ));
-    }
-    if file_size > mem_size {
-        return Err(ProcessLoadError::InvalidElf(
-            "segment file size exceeds memory size",
-        ));
-    }
-
-    let file_end = file_offset
-        .checked_add(file_size)
-        .ok_or(ProcessLoadError::InvalidElf("segment file bounds overflow"))?;
-    if file_end > image.len() {
-        return Err(ProcessLoadError::InvalidElf(
-            "segment file range is outside ELF image",
-        ));
-    }
-
-    let addr = ph
-        .virtual_addr()
-        .checked_add(load_bias)
-        .ok_or(ProcessLoadError::InvalidElf("segment address overflow"))?;
-    if !(paging::USER_SPACE_BASE..paging::USER_SPACE_END_EXCLUSIVE).contains(&addr) {
-        return Err(ProcessLoadError::InvalidElf(
-            "segment address is outside the supported user range",
-        ));
-    }
-
-    let end = addr
-        .checked_add(mem_size as u64)
-        .ok_or(ProcessLoadError::InvalidElf("segment address overflow"))?;
-    if end > paging::USER_SPACE_END_EXCLUSIVE {
-        return Err(ProcessLoadError::InvalidElf(
-            "segment address exceeds the supported user range",
-        ));
-    }
-
-    let page_base = align_down(addr, PAGE_SIZE);
-    let page_end = align_up(end, PAGE_SIZE).ok_or(ProcessLoadError::InvalidElf(
-        "segment page alignment overflow",
-    ))?;
-    let (page_file_offset, page_file_end) = segment_page_file_copy_range(file_offset, file_size)?;
-
+    let bounds = image_layout::segment_bounds(
+        ph.virtual_addr(),
+        load_bias,
+        ph.offset(),
+        ph.file_size(),
+        ph.mem_size(),
+        image.len(),
+        paging::USER_SPACE_BASE,
+        paging::USER_SPACE_END_EXCLUSIVE,
+    )
+    .map_err(ProcessLoadError::InvalidElf)?;
     Ok(SegmentLoadInfo {
-        addr,
-        end,
-        page_base,
-        page_end,
-        page_file_offset,
-        page_file_end,
+        addr: bounds.addr,
+        end: bounds.end,
+        page_base: bounds.page_base,
+        page_end: bounds.page_end,
+        page_file_offset: bounds.page_file_offset,
+        page_file_end: bounds.page_file_end,
     })
-}
-
-fn segment_page_file_copy_range(
-    file_offset: usize,
-    file_size: usize,
-) -> Result<(usize, usize), ProcessLoadError> {
-    let page_file_offset = usize::try_from(align_down(file_offset as u64, PAGE_SIZE))
-        .map_err(|_| ProcessLoadError::InvalidElf("segment page file offset out of range"))?;
-    let page_file_end = if file_size == 0 {
-        page_file_offset
-    } else {
-        file_offset
-            .checked_add(file_size)
-            .ok_or(ProcessLoadError::InvalidElf(
-                "segment page-backed file bounds overflow",
-            ))?
-    };
-    Ok((page_file_offset, page_file_end))
 }
 
 #[allow(
@@ -760,32 +693,23 @@ fn elf_initial_tls_info_from_template(
     template: ElfTlsTemplateInfo,
     max_loaded_end: u64,
 ) -> Option<LinuxInitialTlsInfo> {
-    let mapping_base = align_up(max_loaded_end, PAGE_SIZE)?;
-    let tls_align = template.align.max(1);
-    let tls_block_size = align_up(template.mem_size, tls_align)?;
-    let thread_pointer_align = cmp::max(tls_align, INITIAL_TLS_TCB_ALIGN);
-    let tls_end_hint = mapping_base.checked_add(tls_block_size)?;
-    let thread_pointer = align_up(tls_end_hint, thread_pointer_align)?;
-    let tls_block_base = thread_pointer.checked_sub(tls_block_size)?;
-    let tcb_base = thread_pointer;
-    let dtv_base = tcb_base.checked_add(INITIAL_TLS_TCB_SIZE)?;
-    let mapping_end_hint = dtv_base.checked_add(INITIAL_TLS_DTV_SIZE)?;
-    let mapping_end = align_up(mapping_end_hint, PAGE_SIZE)?;
-    if mapping_end > paging::USER_SPACE_END_EXCLUSIVE {
-        return None;
-    }
-
+    let layout = image_layout::initial_tls_layout(
+        template.mem_size,
+        template.align,
+        max_loaded_end,
+        paging::USER_SPACE_END_EXCLUSIVE,
+    )?;
     Some(LinuxInitialTlsInfo {
         template_addr: template.template_addr,
         template_size: template.template_size,
         mem_size: template.mem_size,
-        align: tls_align,
-        mapping_base,
-        mapping_size: mapping_end - mapping_base,
-        tls_block_base,
-        thread_pointer,
-        tcb_base,
-        dtv_base,
+        align: layout.align,
+        mapping_base: layout.mapping_base,
+        mapping_size: layout.mapping_size,
+        tls_block_base: layout.tls_block_base,
+        thread_pointer: layout.thread_pointer,
+        tcb_base: layout.tcb_base,
+        dtv_base: layout.dtv_base,
     })
 }
 
@@ -995,13 +919,15 @@ fn apply_elf_dynamic_relocations(
             ));
         }
 
-        let target_addr =
-            relocation
-                .offset
-                .checked_add(load_bias)
-                .ok_or(ProcessLoadError::InvalidElf(
-                    "relocation target address overflow",
-                ))?;
+        let target_addr = image_layout::relocation_target(
+            relocation.offset,
+            load_bias,
+            paging::USER_SPACE_BASE,
+            paging::USER_SPACE_END_EXCLUSIVE,
+        )
+        .ok_or(ProcessLoadError::InvalidElf(
+            "relocation target is outside the supported user range",
+        ))?;
         let relocated = add_signed_u64(load_bias, relocation.addend)
             .ok_or(ProcessLoadError::InvalidElf("relocation value overflow"))?;
         address_space
@@ -1321,8 +1247,7 @@ fn validate_segment_alignment(ph: &ProgramHeader<'_>) -> Result<(), ProcessLoadE
 /// `offset` at `vaddr`, so congruence modulo the page size is required even
 /// when p_align is 0/1 or smaller than a page.
 fn segment_vaddr_offset_congruent(vaddr: u64, offset: u64, align: u64) -> bool {
-    let congruence_mask = cmp::max(align, PAGE_SIZE) - 1;
-    (vaddr ^ offset) & congruence_mask == 0
+    image_layout::segment_vaddr_offset_congruent(vaddr, offset, align)
 }
 
 fn segment_page_flags(ph: &ProgramHeader<'_>) -> PageTableFlags {
@@ -1610,10 +1535,10 @@ mod tests {
 
     use super::{
         build_linux_initial_stack_words, build_runtime_profile, elf_initial_tls_info_from_template,
-        expand_runtime_search_entry, segment_page_file_copy_range, ElfTlsTemplateInfo,
-        ELF_DYN_LOAD_BASE, INITIAL_TLS_TCB_ALIGN, INITIAL_TLS_TCB_SIZE, LINUX_AUX_HWCAP,
-        LINUX_AUX_HWCAP2,
+        expand_runtime_search_entry, ElfTlsTemplateInfo,
+        ELF_DYN_LOAD_BASE, INITIAL_TLS_TCB_SIZE, LINUX_AUX_HWCAP, LINUX_AUX_HWCAP2,
     };
+    use crate::user::process::image_layout::INITIAL_TLS_TCB_ALIGN;
     use crate::memory::paging::USER_SPACE_BASE;
     use crate::user::linux as linux_abi;
     use crate::user::linux::LinuxProcessImageInfo;
@@ -1753,14 +1678,22 @@ mod tests {
 
     #[test]
     fn segment_page_copy_range_preserves_prefix_without_copying_bss_tail() {
-        assert_eq!(
-            segment_page_file_copy_range(0x123, 0x2000).expect("copy range"),
-            (0x0, 0x2123)
-        );
-        assert_eq!(
-            segment_page_file_copy_range(0x1123, 0).expect("empty copy range"),
-            (0x1000, 0x1000)
-        );
+        let copy = |offset: u64, size: u64| {
+            let b = super::image_layout::segment_bounds(
+                USER_SPACE_BASE + (offset & 0xfff),
+                0,
+                offset,
+                size,
+                size.max(1),
+                usize::MAX,
+                USER_SPACE_BASE,
+                crate::memory::paging::USER_SPACE_END_EXCLUSIVE,
+            )
+            .expect("bounds");
+            (b.page_file_offset, b.page_file_end)
+        };
+        assert_eq!(copy(0x123, 0x2000), (0x0, 0x2123));
+        assert_eq!(copy(0x1123, 0), (0x1000, 0x1000));
     }
 
     #[test]

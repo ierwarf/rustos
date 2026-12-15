@@ -1,0 +1,6 @@
+# Win32 AFD ioctl argument arithmetic (windows/afd_args.rs), core-only extraction from net_socket.rs.
+# Every input is attacker (Win32 process) controlled: signed sockaddr length, ioctl input length, record count, user base pointer.
+source	kfs_win32_afd_args	root	0	kani	kernel/compat/src/user/syscall/windows/afd_args.rs	Win32 AFD ioctl length/pointer arithmetic
+proof	kfs-afd-connect-len	kani	kfs_win32_afd_args	afd_connect_addr_len_refuses_negative_zero_and_oversized	connect_addr_len returns exactly the positive header length that fits the input buffer; a negative or zero length, or one that overflows past in_len, is refused (no sign-extension to a huge usize)
+proof	kfs-afd-bind-addr	kani	kfs_win32_afd_args	afd_bind_addr_never_wraps_the_user_pointer	bind_addr returns in_buf+4 without wrapping and a non-empty length in_len-4, and refuses null, short and wrapping inputs
+proof	kfs-afd-poll-records	kani	kfs_win32_afd_args	afd_poll_layout_and_record_pointers_never_overflow	poll_bytes admits only 1..=64 records that fit both buffers, and every admitted record pointer is exact base+16+16*i with no wrap whenever the whole request does not wrap

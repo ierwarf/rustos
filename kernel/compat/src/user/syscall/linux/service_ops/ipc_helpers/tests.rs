@@ -122,6 +122,34 @@ fn netd_accept_never_relies_on_an_error_reply_for_ancillary_release() {
 }
 
 #[test]
+fn netd_rx_ring_handoff_requires_a_receive_opt_in_and_no_transferred_data() {
+    use rustos_user_abi::syscall::{NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF, NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF};
+    let mut request = NetdIpcRequest {
+        op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
+        flags: NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF,
+        ..NetdIpcRequest::default()
+    };
+    let mut response = NetdIpcResponse {
+        version: NETD_IPC_ABI_VERSION,
+        op: request.op,
+        reserved1: NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF,
+        ..NetdIpcResponse::default()
+    };
+    let decode = |request: &NetdIpcRequest, response: &NetdIpcResponse| {
+        decode_netd_ipc_response(request, &as_bytes(response)[..NETD_IPC_RESPONSE_HEADER_SIZE + response.payload_len as usize])
+    };
+    assert!(decode(&request, &response).is_ok());
+    response.payload_len = 1;
+    assert!(matches!(decode(&request, &response), Err(LINUX_EINVAL)));
+    response.payload_len = 0;
+    response.value = 1;
+    assert!(matches!(decode(&request, &response), Err(LINUX_EINVAL)));
+    response.value = 0;
+    request.flags = 0;
+    assert!(matches!(decode(&request, &response), Err(LINUX_EINVAL)));
+}
+
+#[test]
 fn netd_invalid_cleanup_cannot_be_hidden_by_an_operation_error() {
     let response = alloc::boxed::Box::new(NetdIpcResponse {
         status: LINUX_EAGAIN as i32,

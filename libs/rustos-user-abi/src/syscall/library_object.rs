@@ -12,7 +12,7 @@ pub const SYS_RUSTOS_LIBRARY_OBJECT: u64 = 0x5255_0064;
 pub const LIBRARY_OBJECT_ABI_VERSION: u16 = 1;
 /// Mechanical registry envelope; which libraries are worth caching is pagerd
 /// policy (`rustos-library-cache-policy`), not a ring0 decision.
-pub const LIBRARY_OBJECT_MAX_OBJECTS: usize = 512;
+pub const LIBRARY_OBJECT_MAX_OBJECTS: usize = 1024;
 /// 4 MiB, the policy's per-file ceiling. Larger files stay on the lazy path.
 pub const LIBRARY_OBJECT_MAX_PAGES: u64 = 1024;
 /// Backing namespace stamped into every VMA that maps a library object.
@@ -35,7 +35,7 @@ pub const LIBRARY_DEMAND_MAX_OBJECT_PAGES: u64 = 131_072;
 /// own frame references.
 pub const LIBRARY_DEMAND_MAX_RESIDENT_PAGES: u64 = 65_536;
 /// Demand objects that may exist at once.
-pub const LIBRARY_DEMAND_MAX_OBJECTS: usize = 384;
+pub const LIBRARY_DEMAND_MAX_OBJECTS: usize = 896;
 
 /// CREATE registers an identity and reserves `identity.len` bytes of pages.
 /// Returns the object handle (`generation << 16 | slot`).
@@ -62,6 +62,21 @@ pub const LIBRARY_OBJECT_OP_PRESSURE: u16 = 5;
 /// The kernel never wakes from allocator context: a normal-context task
 /// observes the counters and notifies. Re-read PRESSURE on notify.
 pub const LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE: u16 = 6;
+/// `object` is the worker-bound fault token, not a cache handle. Query
+/// returns a source token on hit, or zero and an exact read plan on miss.
+pub const LIBRARY_OBJECT_OP_FAULT_QUERY: u16 = 7;
+pub const LIBRARY_OBJECT_OP_FAULT_SUPPLY: u16 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LibraryFaultReadWire {
+    pub file: VfsFileIdentityWire,
+    pub path_len: u64,
+    pub path: [u8; super::VFS_IPC_PATH_CAPACITY],
+}
+crate::user_wire!(LibraryFaultReadWire {
+    file: VfsFileIdentityWire, path_len: u64, path: [u8; super::VFS_IPC_PATH_CAPACITY]
+});
 
 /// vfsd reports this for files that live on the read-only DVM volume mount.
 pub const VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME: u64 = 1 << 0;
@@ -223,6 +238,16 @@ impl RustosLibraryObjectArgs {
                     && no_identity
                     && self.payload_ptr != 0
                     && self.payload_len == core::mem::size_of::<LibraryPressureWire>() as u64
+            }
+            LIBRARY_OBJECT_OP_FAULT_QUERY => {
+                self.object != 0 && self.page_index == 0 && no_identity && self.payload_ptr != 0
+                    && self.payload_len == core::mem::size_of::<LibraryFaultReadWire>() as u64
+            }
+            LIBRARY_OBJECT_OP_FAULT_SUPPLY => {
+                self.object != 0 && self.identity.file.is_immutable()
+                    && self.identity.file.is_canonical() && self.identity.content_hash == [0; 32]
+                    && self.payload_ptr != 0 && self.payload_len != 0
+                    && self.payload_len <= super::VFS_LIBRARY_READ_MAX_BYTES as u64
             }
             LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE => {
                 self.object != 0 && self.page_index != 0 && no_identity && no_payload

@@ -1,0 +1,10 @@
+# Userspace display mode word (kernel/io-manager/src/io/gui/display_mode.rs): BOOT_CONSOLE/USER_TRANSITION/USER_ACTIVE claim,
+# activation and failed-claimant revert, against the real transitions the present paths call.
+source	gui_display_mode	root	0	loom,shuttle	kernel/io-manager/src/io/gui/display_mode.rs	userspace display mode claim, activation and failed-claim revert
+rule	gui_display_mode	pub(super)	pub
+mirror	gui_display_mode	kernel/io-manager/src/io/gui.rs	USERSPACE_DISPLAY_MODE.abort();
+mirror	gui_display_mode	kernel/io-manager/src/io/gui.rs	if USERSPACE_DISPLAY_MODE.finish() {
+mirror	gui_display_mode	kernel/io-manager/src/io/gui.rs	USERSPACE_DISPLAY_MODE.begin()
+proof	gui-display-mode-no-rollback	loom+shuttle	gui_display_mode	gui_display_mode_failed_claimant_cannot_roll_back_activation	a presenter that claimed the transition and then failed never reverts a display another presenter activated
+proof	gui-display-mode-single-claim	loom+shuttle	gui_display_mode	gui_display_mode_has_one_claimant_and_one_activation_report	two presenters claim BOOT_CONSOLE -> USER_TRANSITION at most once and only one finish reports the activation
+proof	gui-display-mode-failed-claim	loom+shuttle	gui_display_mode	gui_display_mode_failed_sole_claimant_returns_to_boot_console	a lone failed claimant restores BOOT_CONSOLE so a later presenter can claim again

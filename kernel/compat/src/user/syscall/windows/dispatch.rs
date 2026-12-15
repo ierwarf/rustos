@@ -289,7 +289,7 @@ fn as_bytes<T>(value: &T) -> &[u8] {
 }
 
 fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
-    debug_assert!(bytes.len() >= size_of::<T>());
+    assert!(bytes.len() >= size_of::<T>());
     // SAFETY: the length assertion proves a complete `T` representation is
     // readable and `read_unaligned` imposes no alignment precondition.
     unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }

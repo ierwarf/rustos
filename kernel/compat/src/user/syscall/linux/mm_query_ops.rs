@@ -93,6 +93,9 @@ pub(super) struct Span {
     /// Anonymous, process-private memory: the only kind whose contents can be
     /// reproduced by copying resident pages.
     pub anonymous_private: bool,
+    /// Lazy private file-backed memory (`VM_OBJECT_FILE_PRIVATE`): demand-paged
+    /// through the shared library cache and privatized on write.
+    pub file_private: bool,
 }
 
 fn span_of(region: &PagerVmRegionWire) -> Span {
@@ -101,6 +104,8 @@ fn span_of(region: &PagerVmRegionWire) -> Span {
         end: region.end,
         prot: region.prot,
         anonymous_private: region.object.object_type == VM_OBJECT_ANONYMOUS
+            && region.sharing == VM_SHARING_PRIVATE,
+        file_private: region.object.object_type == rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE
             && region.sharing == VM_SHARING_PRIVATE,
     }
 }
@@ -422,7 +427,7 @@ fn populate_resident(
             page += PAGE;
             continue;
         };
-        if !span.anonymous_private {
+        if !span.anonymous_private && !span.file_private {
             page = span.end.min(end);
             continue;
         }
@@ -444,6 +449,13 @@ fn populate_resident(
                 // A concurrent unmap or protection change removed the right to
                 // populate this page; it is no longer something to make resident.
                 PopulateOutcome::NotPopulatable => break,
+            }
+        }
+        if write && span.file_private {
+            match usermem::validate_current_user_write_buffer(page, 1) {
+                Ok(()) => {}
+                Err(paging::AddressSpaceError::OutOfFrames) => return Err(LINUX_ENOMEM),
+                Err(_) => {}
             }
         }
         page += PAGE;
@@ -590,6 +602,7 @@ fn madvise_discard_range(
             end: 0,
             prot: 0,
             anonymous_private: false,
+            file_private: false,
         });
         retained
             .visit_pager_vma_regions_in_range(start, end, |region| spans.push(span_of(region)))
@@ -600,23 +613,25 @@ fn madvise_discard_range(
         }
         let pieces = anonymous_private_pieces(spans, start, end);
         let pieces = pieces.as_slice();
-        retained.with_process_state_mut(|process_state| {
-            if !allow_locked && process_state.memlock().locked_bytes_in(start, end) > 0 {
-                return Err(LINUX_EINVAL);
-            }
-            for &(piece_start, piece_end) in pieces {
-                let page_count =
-                    usize::try_from((piece_end - piece_start) / PAGE).map_err(|_| LINUX_EINVAL)?;
-                process_state
-                    .address_space_mut()
-                    .unmap_present_user_pages_at(VirtAddr::new(piece_start), page_count)
-                    .map_err(address_space_error_to_linux_errno)?;
-            }
-            if !pieces.is_empty() {
-                process_state.sync_mapping_kmem();
-            }
-            Ok(())
-        })?;
+        retained
+            .try_with_process_state_mut(|process_state| {
+                if !allow_locked && process_state.memlock().locked_bytes_in(start, end) > 0 {
+                    return Err(LINUX_EINVAL);
+                }
+                for &(piece_start, piece_end) in pieces {
+                    let page_count =
+                        usize::try_from((piece_end - piece_start) / PAGE).map_err(|_| LINUX_EINVAL)?;
+                    process_state
+                        .address_space_mut()
+                        .unmap_present_user_pages_at(VirtAddr::new(piece_start), page_count)
+                        .map_err(address_space_error_to_linux_errno)?;
+                }
+                if !pieces.is_empty() {
+                    process_state.sync_mapping_kmem();
+                }
+                Ok(())
+            })
+            .ok_or(LINUX_ESRCH)??;
         // Fast path: if published Ring0 `pager_vma` spans alone already cover
         // `[start, end)`, every page is mapped and we avoid scanning `ps.vmas`
         // or the page table for unmapped holes.
@@ -885,6 +900,10 @@ pub(super) fn validate_mremap(
         }
         Some(new_addr)
     } else {
+        // No placement can satisfy a size that wraps the address space (Linux:
+        // ENOMEM). The planner computes `old_addr + new_len` to probe the
+        // in-place extension, so it must not overflow there.
+        old_addr.checked_add(new_len).ok_or(LINUX_ENOMEM)?;
         None
     };
     Ok(MremapRequest {
@@ -982,6 +1001,7 @@ mod tests {
             end,
             prot,
             anonymous_private: anon,
+            file_private: false,
         }
     }
 
@@ -1076,6 +1096,9 @@ mod tests {
         assert_eq!(far.fixed, Some(A + 8 * PAGE));
         assert!(far.may_move);
         assert_eq!(ok(u64::MAX - PAGE + 1, 4 * PAGE, PAGE, 0, 0), Err(LINUX_EFAULT));
+        // Regression: `old_addr + new_len` wrapped in the extension probe.
+        assert_eq!(ok(A, PAGE, u64::MAX - PAGE + 1, 0, 0), Err(LINUX_ENOMEM));
+        assert_eq!(ok(A, PAGE, u64::MAX - PAGE + 1, maymove, 0), Err(LINUX_ENOMEM));
     }
 
     #[test]

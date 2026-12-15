@@ -1,0 +1,22 @@
+waitprobe: start pid=548651 cpus=16
+waitprobe: case=clock_gettime n=20000 p50_ns=30 p90_ns=40 p99_ns=41 max_ns=7343 mean_ns=36
+waitprobe: case=nanosleep_1us n=1000 p50_ns=55496 p90_ns=55886 p99_ns=57139 max_ns=63722 mean_ns=54546 early=0
+waitprobe: case=nanosleep_50us n=1000 p50_ns=55117 p90_ns=55788 p99_ns=59295 max_ns=364036 mean_ns=55589 early=0
+waitprobe: case=nanosleep_1ms n=300 p50_ns=55879 p90_ns=58895 p99_ns=95834 max_ns=466799 mean_ns=57883 early=0
+waitprobe: case=nanosleep_10ms n=50 p50_ns=141982 p90_ns=372253 p99_ns=624917 max_ns=624917 mean_ns=211289 early=0
+waitprobe: case=clock_nanosleep_abs_1ms n=500 p50_ns=55973 p90_ns=64185 p99_ns=394774 max_ns=1409652 mean_ns=65992 early=0
+waitprobe: case=poll_timeout_1ms n=300 p50_ns=55568 p90_ns=56350 p99_ns=59906 max_ns=60408 mean_ns=55391 early=0
+waitprobe: case=epoll_wait_timeout_1ms n=300 p50_ns=55588 p90_ns=56460 p99_ns=60628 max_ns=63163 mean_ns=55475 early=0
+waitprobe: case=futex_wait_timeout_1ms n=300 p50_ns=55890 p90_ns=59035 p99_ns=89172 max_ns=303133 mean_ns=56620 early=0
+waitprobe: case=timerfd_periodic_1ms n=500 p50_ns=6164 p90_ns=10347 p99_ns=39830 max_ns=385853 mean_ns=8795 missed=0 early=0
+waitprobe: case=futex_pingpong_threads n=5000 p50_ns=14408 p90_ns=14968 p99_ns=20208 max_ns=31970 mean_ns=13240
+waitprobe: case=condvar_pingpong_threads n=5000 p50_ns=14518 p90_ns=15499 p99_ns=20488 max_ns=35316 mean_ns=14625
+waitprobe: case=eventfd_epoll_pingpong_threads n=5000 p50_ns=14227 p90_ns=15058 p99_ns=19536 max_ns=39584 mean_ns=14399
+waitprobe: case=pipe_pingpong_processes n=5000 p50_ns=11311 p90_ns=11892 p99_ns=16041 max_ns=153087 mean_ns=11459
+waitprobe: case=unix_poll_pingpong_processes n=5000 p50_ns=15008 p90_ns=15670 p99_ns=19286 max_ns=228578 mean_ns=15190
+waitprobe: case=signal_self_to_handler n=5000 p50_ns=2185 p90_ns=2235 p99_ns=2715 max_ns=18284 mean_ns=2220
+waitprobe: case=signal_self_roundtrip n=5000 p50_ns=3297 p90_ns=3357 p99_ns=4187 max_ns=19497 mean_ns=3338
+waitprobe: case=signal_sigwait_pingpong_threads n=5000 p50_ns=10079 p90_ns=10399 p99_ns=13525 max_ns=34465 mean_ns=10131
+waitprobe: case=signal_kill_pingpong_processes n=5000 p50_ns=9037 p90_ns=9228 p99_ns=12123 max_ns=112140 mean_ns=9103
+waitprobe: case=signal_interrupts_blocking_read n=2000 p50_ns=9478 p90_ns=9959 p99_ns=20548 max_ns=50274 mean_ns=9940
+waitprobe: done cases=20 failed=0

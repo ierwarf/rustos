@@ -1,0 +1,15 @@
+C W3HalClockTscWarpHandoffMutant
+"Weakening AP exit CAS and BSP idle load to relaxed allows BSP to observe IDLE(0) while missing AP's recorded warp"
+{ state=3; max_warp=0; closing=3; }
+
+P0(atomic_int *state, atomic_int *max_warp, int *closing) {
+    atomic_store_explicit(max_warp, 1, memory_order_relaxed);
+    int left = atomic_compare_exchange_strong_explicit(state, closing, 0, memory_order_relaxed, memory_order_relaxed);
+}
+
+P1(atomic_int *state, atomic_int *max_warp) {
+    int s = atomic_load_explicit(state, memory_order_relaxed);
+    int w = atomic_load_explicit(max_warp, memory_order_relaxed);
+}
+
+exists (1:s=0 /\ 1:w=0)

@@ -1,0 +1,15 @@
+C DvmGpuWatchdogPublishMutant
+"Arming the deadline without release lets the watchdog observe stale generation metadata"
+{ generation=0; deadline=0; }
+
+P0(atomic_int *generation, atomic_int *deadline) {
+    atomic_store_explicit(generation, 2, memory_order_relaxed);
+    atomic_store_explicit(deadline, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *generation, atomic_int *deadline) {
+    int d = atomic_load_explicit(deadline, memory_order_acquire);
+    int g = atomic_load_explicit(generation, memory_order_relaxed);
+}
+
+exists (1:d=1 /\ 1:g=0)

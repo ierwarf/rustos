@@ -1,0 +1,17 @@
+C W3HalCensusPublishBeforeCountMutant
+"Weakening count fetch_add and swap to relaxed (original bug) allows take_raw to see count=1 with null caller=0"
+{ caller=0; count=0; expected=0; }
+
+P0(atomic_int *caller, atomic_int *count, int *expected) {
+    int claimed = atomic_compare_exchange_strong_explicit(caller, expected, 1, memory_order_release, memory_order_acquire);
+    if (claimed) {
+        atomic_fetch_add_explicit(count, 1, memory_order_relaxed);
+    }
+}
+
+P1(atomic_int *caller, atomic_int *count) {
+    int taken = atomic_exchange_explicit(count, 0, memory_order_relaxed);
+    int c = atomic_load_explicit(caller, memory_order_acquire);
+}
+
+exists (1:taken=1 /\ 1:c=0)

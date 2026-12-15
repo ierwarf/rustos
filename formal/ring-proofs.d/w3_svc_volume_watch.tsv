@@ -1,0 +1,9 @@
+# vfsd boot-volume watcher startup, endpoint publication, and single-stack custody
+# (services/vfsd/src/volume_watch_state.rs, wired by services/vfsd/src/volume_watch.rs).
+source	w3_svc_volume_watch	root	3	loom,shuttle	services/vfsd/src/volume_watch_state.rs	vfsd volume watcher STARTED CAS, WATCH_ENDPOINT publication, and single-stack custody
+rule	w3_svc_volume_watch	const RETRY_STRIDE: u32 = 32;	const RETRY_STRIDE: u32 = 1;
+mirror	w3_svc_volume_watch	services/vfsd/src/volume_watch.rs	LAUNCHER.ensure_started(create_watch_endpoint, |_| spawn_watcher())
+mirror	w3_svc_volume_watch	services/vfsd/src/volume_watch.rs	LAUNCHER.signal_endpoint()
+mirror	w3_svc_volume_watch	services/vfsd/src/volume_watch.rs	run(LAUNCHER.watcher_endpoint())
+proof	w3-svc-volume-watch-single-stack	loom+shuttle	w3_svc_volume_watch	w3_svc_volume_watch_concurrent_start_preserves_single_stack_and_endpoint	concurrent ensure_started calls create at most one endpoint, run spawn exclusively with zero data race on WATCH_STACK, and start the watcher at most once
+proof	w3-svc-volume-watch-retry-reuse	loom+shuttle	w3_svc_volume_watch	w3_svc_volume_watch_retry_after_spawn_failure_reuses_endpoint	after a spawn failure resets STARTED, a retrying thread observes the published endpoint, never creates a duplicate endpoint, and signals always observe initialized endpoint state

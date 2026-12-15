@@ -1,0 +1,17 @@
+C W3HalAddressPublishMutant
+"Weakening KERNEL_IMAGE_BASE publication/read to relaxed allows observing base=1 with stale size=0"
+{ base=0; size=0; zero_s=0; zero_b=0; }
+
+P0(atomic_int *base, atomic_int *size, int *zero_s, int *zero_b) {
+    int claimed = atomic_compare_exchange_strong_explicit(size, zero_s, 1, memory_order_relaxed, memory_order_relaxed);
+    if (claimed) {
+        int published = atomic_compare_exchange_strong_explicit(base, zero_b, 1, memory_order_relaxed, memory_order_relaxed);
+    }
+}
+
+P1(atomic_int *base, atomic_int *size) {
+    int b = atomic_load_explicit(base, memory_order_relaxed);
+    int s = atomic_load_explicit(size, memory_order_relaxed);
+}
+
+exists (1:b=1 /\ 1:s=0)

@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>RustOS Chrome 4K probe</title>
+<style>
+html, body { background: #17191e; color: white; margin: 0; height: 100%; font: 16px sans-serif; }
+video { width: 100%; height: calc(100% - 40px); object-fit: contain; display: block; }
+p { margin: 8px; }
+</style>
+<video muted playsinline preload="auto" src="chrome-4k-probe.webm"></video>
+<p>Measuring 3840 × 2160 video playback</p>
+<script>
+'use strict';
+const video = document.querySelector('video');
+const status = document.querySelector('p');
+const percentile = (values, q) => {
+  if (!values.length) return 'na';
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.ceil(q * sorted.length) - 1].toFixed(2);
+};
+const bufferedAhead = () => {
+  const t = video.currentTime;
+  const ranges = video.buffered;
+  for (let i = 0; i < ranges.length; i++) {
+    if (ranges.start(i) <= t && ranges.end(i) > t) return ranges.end(i) - t;
+  }
+  return 0;
+};
+async function measure() {
+  let state;
+  let frameId;
+  let waiting = 0;
+  let waitingSince;
+  let waitingMs = 0;
+  const nowMs = () => performance.now();
+  const onWaiting = () => {
+    if (state && waitingSince === undefined) { waiting++; waitingSince = nowMs(); }
+  };
+  const onPlaying = () => {
+    if (waitingSince !== undefined) { waitingMs += nowMs() - waitingSince; waitingSince = undefined; }
+  };
+  video.addEventListener('waiting', onWaiting);
+  video.addEventListener('playing', onPlaying);
+  let watchdog;
+  try {
+    await Promise.race([
+      (async () => {
+        await video.play();
+        if (video.videoWidth !== 3840 || video.videoHeight !== 2160 || video.duration < 11) {
+          throw Error(`fixture must be >=11s 3840x2160; got ${video.videoWidth}x${video.videoHeight} duration=${video.duration}`);
+        }
+        const delays = [], gaps = [];
+        let previous;
+        let minBuffer = Infinity;
+        await new Promise((resolve, reject) => {
+          function frame(now, m) {
+            if (document.visibilityState !== 'visible' || m.width !== 3840 || m.height !== 2160) {
+              reject(Error('hidden tab or unexpected decoded frame geometry'));
+              return;
+            }
+            if (!state && m.mediaTime >= 2) {
+              state = {now, media: m.mediaTime, frames: m.presentedFrames, quality: video.getVideoPlaybackQuality()};
+              console.log('rustos-chrome-4k: start width=3840 height=2160 viewport=' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio + ' logical_cpus=' + navigator.hardwareConcurrency);
+            }
+            if (state) {
+              if (previous !== undefined) gaps.push(m.presentationTime - previous);
+              previous = m.presentationTime;
+              if (Number.isFinite(m.processingDuration)) delays.push(m.processingDuration * 1000);
+              minBuffer = Math.min(minBuffer, bufferedAhead());
+              if (m.mediaTime >= state.media + 8) {
+                const wall = now - state.now;
+                const quality = video.getVideoPlaybackQuality();
+                const total = quality.totalVideoFrames - state.quality.totalVideoFrames;
+                const dropped = quality.droppedVideoFrames - state.quality.droppedVideoFrames;
+                const presented = m.presentedFrames - state.frames;
+                if (wall <= 0 || presented <= 0 || total < dropped || total === 0 || gaps.length === 0) {
+                  reject(Error('invalid frame accounting'));
+                  return;
+                }
+                onPlaying();
+                const fields = `media_ms=${Math.round((m.mediaTime-state.media)*1000)} wall_ms=${Math.round(wall)} total=${total} dropped=${dropped} presented=${presented} fps=${(1000*presented/wall).toFixed(2)} gap_p95_ms=${percentile(gaps,.95)} processing_p50_ms=${percentile(delays,.50)} processing_p95_ms=${percentile(delays,.95)} processing_samples=${delays.length} waiting=${waiting} waiting_ms=${Math.round(waitingMs)} min_buffer_s=${minBuffer.toFixed(2)}`;
+                console.log(`rustos-chrome-4k: pass ${fields}`);
+                status.textContent = fields;
+                resolve();
+                return;
+              }
+            }
+            frameId = video.requestVideoFrameCallback(frame);
+          }
+          video.addEventListener('ended', () => reject(Error('clip ended before measurement')), {once: true});
+          video.addEventListener('error', () => reject(Error(`media error ${video.error?.code}`)), {once: true});
+          frameId = video.requestVideoFrameCallback(frame);
+        });
+      })(),
+      new Promise((_, reject) => { watchdog = setTimeout(() => reject(Error('playback deadline')), 30000); }),
+    ]);
+  } finally {
+    clearTimeout(watchdog);
+    video.cancelVideoFrameCallback(frameId);
+    video.pause();
+    video.removeEventListener('waiting', onWaiting);
+    video.removeEventListener('playing', onPlaying);
+  }
+}
+measure().catch(error => {
+  status.textContent = error.message;
+  console.error(`rustos-chrome-4k: fail ${error.message}`);
+});
+</script>

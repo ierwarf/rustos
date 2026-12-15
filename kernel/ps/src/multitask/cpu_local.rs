@@ -372,7 +372,7 @@ pub(super) fn current_cpu_task_slot() -> Option<usize> {
 
 /// Reports whether the calling CPU may safely enter current-task snapshot
 /// paths. Early AP boot and panic/log formatting use this as a non-blocking
-/// authority check before touching the scheduler lock.
+/// authority check before touching scheduler-owned state.
 pub(super) fn current_cpu_task_slot_admitted() -> bool {
     cpu_task_slot_admitted(nucleus_core::util::lockdep::current_cpu_index())
 }

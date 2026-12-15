@@ -13,7 +13,10 @@ use crate::user::process_state::{
 };
 use crate::vfs;
 
+mod image_layout;
 mod linux;
+
+use image_layout::{align_down, align_up};
 
 const PAGE_SIZE: u64 = 4096;
 const MAX_LOAD_SEGMENTS: usize = 32;
@@ -639,18 +642,6 @@ fn initial_user_stack_top(stack_end: VirtAddr) -> Result<VirtAddr, ProcessLoadEr
             "user stack top calculation underflow",
         ))?;
     Ok(VirtAddr::new(user_stack_top))
-}
-
-fn align_down(value: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
-    value & !(align - 1)
-}
-
-fn align_up(value: u64, align: u64) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
-    value
-        .checked_add(align - 1)
-        .map(|aligned| align_down(aligned, align))
 }
 
 #[cfg(test)]

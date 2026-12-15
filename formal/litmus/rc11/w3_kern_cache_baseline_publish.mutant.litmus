@@ -1,0 +1,17 @@
+C W3KernCacheBaselinePublishMutant
+"Weakening BASELINE_STATE Release/Acquire to Relaxed allows an AP observing READY to read stale zero baseline words"
+{ state=1; cap=0; pat=0; }
+
+P0(atomic_int *state, atomic_int *cap, atomic_int *pat) {
+    atomic_store_explicit(cap, 1, memory_order_relaxed);
+    atomic_store_explicit(pat, 1, memory_order_relaxed);
+    atomic_store_explicit(state, 2, memory_order_relaxed);
+}
+
+P1(atomic_int *state, atomic_int *cap, atomic_int *pat) {
+    int st = atomic_load_explicit(state, memory_order_relaxed);
+    int c = atomic_load_explicit(cap, memory_order_relaxed);
+    int p = atomic_load_explicit(pat, memory_order_relaxed);
+}
+
+exists (1:st=2 /\ (1:c=0 \/ 1:p=0))

@@ -123,6 +123,30 @@ fn library_control(
     }
 }
 
+/// Only the worker currently holding this dispatch may request the backing.
+pub fn library_fault_query(token: u64, plan: &mut rustos_user_abi::syscall::LibraryFaultReadWire) -> Result<u64, i64> {
+    use rustos_user_abi::syscall::*;
+    library_control(RustosLibraryObjectArgs {
+        abi_version: LIBRARY_OBJECT_ABI_VERSION,
+        op: LIBRARY_OBJECT_OP_FAULT_QUERY, object: token,
+        payload_ptr: (plan as *mut LibraryFaultReadWire) as u64,
+        payload_len: core::mem::size_of::<LibraryFaultReadWire>() as u64,
+        ..Default::default()
+    })
+}
+
+pub fn library_fault_supply(token: u64, start_page: u64, file: rustos_user_abi::syscall::VfsFileIdentityWire, bytes: &[u8]) -> Result<u64, i64> {
+    use rustos_user_abi::syscall::*;
+    library_control(RustosLibraryObjectArgs {
+        abi_version: LIBRARY_OBJECT_ABI_VERSION,
+        op: LIBRARY_OBJECT_OP_FAULT_SUPPLY, object: token,
+        page_index: start_page,
+        identity: LibraryIdentityWire { file, content_hash: [0; 32] },
+        payload_ptr: bytes.as_ptr() as u64, payload_len: bytes.len() as u64,
+        ..Default::default()
+    })
+}
+
 /// Start an unsealed shared-library cache object for one attested immutable
 /// file identity. Invisible to guests until `library_seal`.
 pub fn library_create(

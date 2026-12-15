@@ -1,0 +1,16 @@
+C CompatServiceSlotDoubleReadMutant
+"A Relaxed owner load does not synchronize with registration, so the second epoch read may still be stale"
+{ epoch=1; owner=100; }
+
+P0(atomic_int *epoch, atomic_int *owner) {
+    atomic_store_explicit(epoch, 3, memory_order_release);
+    atomic_store_explicit(owner, 200, memory_order_release);
+}
+
+P1(atomic_int *epoch, atomic_int *owner) {
+    int e1 = atomic_load_explicit(epoch, memory_order_acquire);
+    int o = atomic_load_explicit(owner, memory_order_relaxed);
+    int e2 = atomic_load_explicit(epoch, memory_order_acquire);
+}
+
+exists (1:e1=1 /\ 1:o=200 /\ 1:e2=1)

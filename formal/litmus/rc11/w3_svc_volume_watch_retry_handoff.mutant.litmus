@@ -1,0 +1,18 @@
+C W3SvcVolumeWatchRetryHandoffMutant
+"Mutant: Relaxed started=0 rollback breaks handoff to the retrying starter, allowing it to observe ep=0 and create a duplicate endpoint"
+{ started=1; ep=0; expected=0; }
+
+P0(atomic_int *started, atomic_int *ep) {
+    atomic_store_explicit(ep, 1, memory_order_release);
+    atomic_store_explicit(started, 0, memory_order_relaxed);
+}
+
+P1(atomic_int *started, atomic_int *ep, int *expected) {
+    int won = atomic_compare_exchange_strong_explicit(started, expected, 1, memory_order_acq_rel, memory_order_acquire);
+    int seen_ep = 2;
+    if (won) {
+        seen_ep = atomic_load_explicit(ep, memory_order_acquire);
+    }
+}
+
+exists (1:won=1 /\ 1:seen_ep=0)

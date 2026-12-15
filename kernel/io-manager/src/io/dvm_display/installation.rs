@@ -13,14 +13,10 @@
 use super::*;
 
 pub(super) fn try_install_serialized() -> bool {
-    // ORDERING: Acquire pairs with the Release store of INSTALLED below; the SeqCst REVOKED load pairs with the SeqCst
-    // stores in revoke_transport/on_framebuffer_installed; INSTALL_REJECTED is the sticky Release flag of reject_install.
-    if INSTALLED.load(Ordering::Acquire) {
-        return !TRANSPORT_REVOKED.load(Ordering::SeqCst);
-    }
-    // ORDERING: Acquire pairs with the Release store in reject_install; sticky, no other data depends on it.
-    if INSTALL_REJECTED.load(Ordering::Acquire) {
-        return false;
+    match install_gate::recheck_serialized(&INSTALLED, &INSTALL_REJECTED, &TRANSPORT_REVOKED) {
+        install_gate::SerializedCheck::AlreadyInstalled(active) => return active,
+        install_gate::SerializedCheck::Refused => return false,
+        install_gate::SerializedCheck::Proceed => {}
     }
     let Some(pool) = find_ivshmem_gui_pool() else {
         crate::debug::warn!(
@@ -96,14 +92,8 @@ pub(super) fn try_install_serialized() -> bool {
     for slot in 0..DVM_GPU_RENDER_MAX_IN_FLIGHT as usize {
         // ORDERING: per-slot GPU state reset, part of the same install publication; no submit/query can run
         // before INSTALLED is stored.
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
-        GPU_SLOT_GENERATION[slot].store(0, Ordering::Release);
-        GPU_SLOT_SEQUENCE[slot].store(0, Ordering::Release);
-        // ORDERING: slot capability word reset, part of the same install publication.
-        GPU_SLOT_CONTEXT_ID[slot].store(0, Ordering::Release);
-        // ORDERING: remaining slot capability words reset, part of the same install publication.
-        GPU_SLOT_CONTEXT_EPOCH[slot].store(0, Ordering::Release);
-        GPU_SLOT_SUBMIT_VALUE[slot].store(0, Ordering::Release);
+        GPU_SLOTS[slot].clear_capability();
+        GPU_SLOTS[slot].release();
         if let Some(offset) = dvm_gpu_atlas_invitation_offset(slot as u32) {
             write_u64(offset, 0);
         }
@@ -129,18 +119,9 @@ pub(super) fn try_install_serialized() -> bool {
     // ORDERING: Release clears rebind log state for the freshly installed pool.
     GUI_DVM_LOGGED_INVITATION.store(0, Ordering::Release);
     GUI_DVM_ACKED_CONTROL_SEQUENCE.store(0, Ordering::Release);
-    TRANSPORT_REVOKED.store(false, Ordering::Release);
-    // ORDERING: GUI slot tables reset, part of the same install publication.
-    for state in &SLOT_STATE {
-        state.store(GUI_SLOT_FREE, Ordering::Release);
-    }
-    // ORDERING: slot generations (live capability tokens) cleared, part of the same install publication.
-    for generation in &SLOT_GENERATION {
-        generation.store(0, Ordering::Release);
-    }
-    // ORDERING: retained content generations cleared, part of the same install publication.
-    for generation in &SLOT_CONTENT_GENERATION {
-        generation.store(0, Ordering::Release);
+    // ORDERING: GUI slot words (claim state, live and retained content generations) reset, part of the same install publication.
+    for slot in &GUI_SLOTS {
+        slot.reset();
     }
     // ORDERING: source pointer hint cleared, part of the same install publication.
     LAST_SOURCE_PTR.store(0, Ordering::Release);
@@ -171,9 +152,14 @@ pub(super) fn try_install_serialized() -> bool {
     // Advertise under the exclusive install transaction BEFORE publication;
     // a GET_INFO check/use pair could overwrite a newer frame invitation.
     signal_gui_dvm(2);
-    // ORDERING: Release makes the complete context and initial invitation
-    // visible before any present/discovery consumer can use this transport.
-    INSTALLED.store(true, Ordering::Release);
+    if !install_gate::publish_installed(&INSTALLED, &TRANSPORT_REVOKED, || {
+        // ORDERING: Release makes the complete context and initial invitation
+        // visible before any present/discovery consumer can use this transport.
+        INSTALLED.store(true, Ordering::Release);
+    }) {
+        release_gui_pool(pool);
+        return false;
+    }
     // A replacement provider changes the completion identity; wake the GPU waiter to re-query.
     publish_gpu_wake();
     interrupt_install.retain_permanent();
@@ -502,8 +488,7 @@ pub(super) fn warn_rejected(reason: &str) {
 }
 
 pub(super) fn reject_install(reason: &str) {
-    // ORDERING: Release sets the sticky rejection that try_install/ensure_installed_before_present Acquire.
-    INSTALL_REJECTED.store(true, Ordering::Release);
+    install_gate::mark_rejected(&INSTALL_REJECTED);
     warn_rejected(reason);
 }
 

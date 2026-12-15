@@ -161,6 +161,11 @@ struct context_resource {
      * (GTT-only, CPU-accessible, within the BO limit). */
     uint64_t bytes;
     bool shareable;
+    /* Whole-object CPU mapping kept for TRANSFER_COPY until the handle leaves
+     * the table. Remapping per chunk cost a MAP ioctl, a fresh first-touch
+     * fault per page and an munmap shootdown on every 1 MiB of 4K video. */
+    void *map;
+    size_t map_len;
 };
 
 struct context {
@@ -416,10 +421,20 @@ static struct context *context_acquire(uint32_t id, bool create)
 
 /* context_lock held with zero refs: no worker can still update the stats or
  * use the serial mutex, even when the caller abandoned an ioctl. */
+static void resource_forget_map(struct context_resource *item)
+{
+    if (item->map_len != 0U)
+        munmap(item->map, item->map_len);
+    item->map = NULL;
+    item->map_len = 0U;
+}
+
 static void context_close_locked(struct context *context)
 {
     fprintf(stderr, TAG ": context %u closed execbuffers=%llu resources=%llu\n", context->id,
             (unsigned long long)context->execbuffers, (unsigned long long)context->resources);
+    for (size_t i = 0; i < context->res_count; ++i)
+        resource_forget_map(&context->res_table[i]);
     close(context->fd);
     free(context->res_table);
     pthread_mutex_destroy(&context->serial);
@@ -430,7 +445,10 @@ static int context_record_resource(struct context *ctx, const struct context_res
 {
     for (size_t i = 0; i < ctx->res_count; ++i) {
         if (ctx->res_table[i].bo_handle == item->bo_handle) {
+            resource_forget_map(&ctx->res_table[i]);
             ctx->res_table[i] = *item;
+            ctx->res_table[i].map = NULL;
+            ctx->res_table[i].map_len = 0U;
             return 0;
         }
     }
@@ -446,7 +464,10 @@ static int context_record_resource(struct context *ctx, const struct context_res
         ctx->res_table = next;
         ctx->res_cap = bounded_cap;
     }
-    ctx->res_table[ctx->res_count++] = *item;
+    ctx->res_table[ctx->res_count] = *item;
+    ctx->res_table[ctx->res_count].map = NULL;
+    ctx->res_table[ctx->res_count].map_len = 0U;
+    ctx->res_count++;
     return 0;
 }
 
@@ -466,6 +487,7 @@ static void context_remove_resource(struct context *ctx, uint32_t bo_handle)
 {
     for (size_t i = 0; i < ctx->res_count; ++i) {
         if (ctx->res_table[i].bo_handle == bo_handle) {
+            resource_forget_map(&ctx->res_table[i]);
             ctx->res_table[i] = ctx->res_table[ctx->res_count - 1U];
             ctx->res_count--;
             return;
@@ -873,6 +895,42 @@ static int map_object(struct context *context, uint32_t handle, size_t bytes, vo
     return *mapped == MAP_FAILED ? -errno : 0;
 }
 
+/* Under the context's serial mutex. Borrow the persistent whole-object map
+ * (sized by DRM's RESOURCE_INFO, not by request geometry); fall back to a
+ * temporary prefix map for a handle the table does not name. */
+static int borrow_transfer_map(struct context *context, uint32_t handle, size_t bytes, void **mapped,
+                               bool *temporary)
+{
+    for (size_t i = 0; i < context->res_count; ++i) {
+        struct context_resource *item = &context->res_table[i];
+        struct drm_virtgpu_resource_info info = { .bo_handle = handle };
+
+        if (item->bo_handle != handle)
+            continue;
+        if (item->map_len == 0U) {
+            int result = checked_ioctl(context->fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &info);
+
+            if (result != 0)
+                return result;
+            if (info.size == 0U)
+                break;
+            result = map_object(context, handle, info.size, &item->map);
+            if (result != 0) {
+                item->map = NULL;
+                return result;
+            }
+            item->map_len = info.size;
+        }
+        if (bytes > item->map_len)
+            return -EINVAL;
+        *mapped = item->map;
+        *temporary = false;
+        return 0;
+    }
+    *temporary = true;
+    return map_object(context, handle, bytes, mapped);
+}
+
 static int wait_object(struct context *context, uint32_t handle, uint32_t flags)
 {
     struct drm_virtgpu_3d_wait wait = { .handle = handle, .flags = flags };
@@ -889,6 +947,7 @@ static int op_transfer(struct context *context, const struct request *request, b
     const uint64_t flags = request->args[10];
     uint8_t *slot = request->slot == NO_SLOT ? NULL : slot_pointer(request->slot);
     void *mapped = NULL;
+    bool temporary = false;
     int result = 0;
 
     if (request->args[0] > UINT32_MAX || request->args[7] > UINT32_MAX || offset > UINT32_MAX ||
@@ -900,7 +959,7 @@ static int op_transfer(struct context *context, const struct request *request, b
     if (offset > SIZE_MAX - bytes || (bytes == 0U && (flags & TRANSFER_COPY) != 0U))
         return -EINVAL;
     if ((flags & TRANSFER_COPY) != 0U) {
-        result = map_object(context, handle, (size_t)(offset + bytes), &mapped);
+        result = borrow_transfer_map(context, handle, (size_t)(offset + bytes), &mapped, &temporary);
         if (result != 0)
             return result;
     }
@@ -936,7 +995,7 @@ static int op_transfer(struct context *context, const struct request *request, b
         memcpy(slot, (uint8_t *)mapped + offset, (size_t)bytes);
         *payload_bytes = (uint32_t)bytes;
     }
-    if (mapped != NULL)
+    if (temporary)
         munmap(mapped, (size_t)(offset + bytes));
     return result;
 }

@@ -1,0 +1,15 @@
+C W3DvmAppBufferBeginEpochOrder
+"Offline reset Release-clears PEER_READY before Release-advancing GPU_CONTEXT_EPOCH; admit_begin Acquire-loads GPU_CONTEXT_EPOCH before PEER_READY so it cannot stamp unready epoch 2 with stale readiness"
+{ peer_ready=1; gpu_epoch=1; }
+
+P0(atomic_int *peer_ready, atomic_int *gpu_epoch) {
+    atomic_store_explicit(peer_ready, 0, memory_order_release);
+    atomic_store_explicit(gpu_epoch, 2, memory_order_release);
+}
+
+P1(atomic_int *peer_ready, atomic_int *gpu_epoch) {
+    int ep = atomic_load_explicit(gpu_epoch, memory_order_acquire);
+    int rdy = atomic_load_explicit(peer_ready, memory_order_acquire);
+}
+
+exists (1:ep=2 /\ 1:rdy=1)

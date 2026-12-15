@@ -38,8 +38,6 @@
 //! - **Failure:** a conflict is `EAGAIN` for `F_SETLK` (Linux may also use
 //!   `EACCES`; RustOS always reports `EAGAIN`). Table overflow is `ENOLCK`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use rustos_user_abi::linux::LinuxFlock;
 use rustos_user_abi::syscall::{
     VfsFileLockWire, VFS_FILE_LOCK_CMD_CANCEL_WAIT, VFS_FILE_LOCK_CMD_GETLK,
@@ -61,49 +59,8 @@ const MAX_RETRY_SLEEP_MS: u64 = 32;
 
 // ---- processes that may hold POSIX locks ---------------------------------
 
-const POSIX_LOCK_PID_SLOTS: usize = 256;
-
-/// Lock-free set of pids that took a POSIX record lock. A false positive only
-/// costs one vfsd round trip on a close; a false negative would leak a lock,
-/// so a pid is inserted *before* the request that may create the lock.
-pub(super) struct PosixLockPids {
-    slots: [AtomicU64; POSIX_LOCK_PID_SLOTS],
-}
-
-impl PosixLockPids {
-    pub(super) const fn new() -> Self {
-        Self {
-            slots: [const { AtomicU64::new(0) }; POSIX_LOCK_PID_SLOTS],
-        }
-    }
-
-    /// `false` when the set is full (the caller reports `ENOLCK`).
-    pub(super) fn insert(&self, pid: u64) -> bool {
-        debug_assert!(pid != 0);
-        for slot in &self.slots {
-            // ORDERING: publish the PID before issuing a provider lock mutation.
-            match slot.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
-                Err(current) if current == pid => return true,
-                Err(_) => {}
-            }
-        }
-        false
-    }
-
-    pub(super) fn contains(&self, pid: u64) -> bool {
-        // ORDERING: observe the PID published before the potential mutation.
-        self.slots.iter().any(|slot| slot.load(Ordering::Acquire) == pid)
-    }
-
-    /// Clears every slot naming `pid` (a hole-reuse race can duplicate one).
-    pub(super) fn remove(&self, pid: u64) {
-        for slot in &self.slots {
-            // ORDERING: remove only the retiring subject's published PID.
-            let _ = slot.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
-    }
-}
+mod posix_lock_pids;
+use posix_lock_pids::{PosixLockPids, POSIX_LOCK_PID_SLOTS};
 
 static POSIX_LOCK_PIDS: PosixLockPids = PosixLockPids::new();
 
@@ -695,6 +652,7 @@ mod tests {
     #[test]
     fn posix_lock_pid_set_clears_duplicate_slots_from_hole_reuse() {
         let set = PosixLockPids::new();
+        use core::sync::atomic::Ordering;
         // ORDERING: Set up two published slots, as allowed by hole reuse.
         set.slots[0].store(42, Ordering::Release);
         set.slots[5].store(42, Ordering::Release);

@@ -50,7 +50,7 @@ impl Recipient {
             else if events != 0 { return Ok(false); }
             state.pending_signals |= bit;
             identity::raise_signal_pending(slot);
-            state.signal_mask & bit == 0
+            queue_wakes(state, bit)
         };
         if !wake { return Ok(true); }
         // Transfer the SAME original unit, never resolve a new PID/UID loan.
@@ -58,13 +58,30 @@ impl Recipient {
         let id = binding.id();
         // SAFETY: same masked CPU; owned binding covers Linux through final wake effects.
         let woken = unsafe { wake_publication::guarded_owned(binding, eligible_cpus) };
-        if !woken {
-            // The signal stays pending; a target parked without a deadline
-            // would otherwise never observe it.
-            let _ = super::super::wake_retry::record_in(scope, id, None);
-        }
-        Ok(woken)
+        Ok(woken || Self::defer_signal_wake(scope, slot, id))
     }
+
+    fn defer_signal_wake(scope: &DispatchPreemption<'_>, slot: usize, id: u64) -> bool {
+        // The signal is committed. A racing switch or typed wake can refuse
+        // immediate dispatch even after the recipient has consumed the bit.
+        // Do not turn a durable retry (or a live, no-longer-waiting target)
+        // into ESRCH: a ping-pong sender would exit after sending its reply.
+        if super::super::wake_retry::record_in(scope, id, None) {
+            #[cfg(not(test))]
+            crate::multitask::irq::request_local_reschedule_on(scope.cpu());
+            return true;
+        }
+        use super::super::runqueue::wait::{WaitInstance, wait_instance};
+        matches!(wait_instance(slot), WaitInstance::Idle)
+            && identity::observe_user_liveness(slot, id)
+    }
+}
+
+/// Whether queueing `bit` must wake the recipient: it is not blocked, or the
+/// thread waits for it in rt_sigtimedwait (which dequeues it instead of
+/// running a handler, so the mask stays as it is).
+fn queue_wakes(state: &super::LinuxThreadState, bit: u64) -> bool {
+    state.signal_mask & bit == 0 || state.sigwait_set & bit != 0
 }
 
 struct Group {

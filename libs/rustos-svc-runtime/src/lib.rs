@@ -4,6 +4,7 @@
 extern crate alloc;
 
 pub mod admission;
+mod admission_registry;
 pub mod class_limit;
 #[cfg(feature = "global-allocator")]
 mod alloc_lock;

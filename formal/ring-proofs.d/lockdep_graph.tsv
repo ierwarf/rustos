@@ -1,0 +1,22 @@
+# Lockdep dependency-edge admission (kernel/nucleus-core/src/util/lockdep/dependency_graph.rs).
+# The boot-image statics and IRQ-classification queries are cfg'd out; the proof runs the
+# real `admit_edge`, `edge_already_validated`, `publish_validated_edge`, `graph_reaches`
+# and `publish_irq_usage` over caller-provided word arrays.
+source	lockdep_graph	lane_lockdep_graph	0	kani,loom,shuttle	kernel/nucleus-core/src/util/lockdep/dependency_graph.rs	lockdep edge admission: SeqCst insert-then-search, validated-edge cache, IRQ classification publication
+rule	lockdep_graph	#[cfg(rustos_boot_image)]	#[cfg(any())]
+rule	lockdep_graph	#[cfg(any(rustos_boot_image, test))]	#[cfg(all())]
+rule	lockdep_graph	pub(super)	pub
+rule	lockdep_graph	fn publish_irq_usage	pub fn publish_irq_usage
+proof	lockdep-edge-cycle-detected	shuttle	lockdep_graph	lockdep_opposite_edges_cannot_both_be_admitted	two CPUs admitting A->B and B->A concurrently: at least one reports Cycle (no false negative)
+proof	lockdep-edge-cycle3-detected	shuttle	lockdep_graph	lockdep_three_edge_cycle_is_always_rejected	three concurrent admissions closing a 3-cycle: at least one reports Cycle
+proof	lockdep-edge-acyclic-admitted	loom+shuttle	lockdep_graph	lockdep_acyclic_edges_are_never_rejected	concurrent admission of an acyclic edge set never reports a Cycle (no false positive panic)
+proof	lockdep-edge-validated-visibility	loom+shuttle	lockdep_graph	lockdep_validated_edge_implies_published_dependency	observing the validated cache bit implies the dependency bit is visible even with a Relaxed read
+proof	lockdep-irq-class-exclusion	shuttle	lockdep_graph	lockdep_irq_classification_publishers_cannot_both_succeed	one class is never admitted both IRQ-safe and IRQ-unsafe by racing publishers
+proof	lockdep-reach-sound	kani	lockdep_graph	graph_reaches_is_reflexive_edge_complete_and_stepwise	reaches(s,t) holds exactly for s==t or via one successor; every direct edge reaches
+proof	lockdep-admit-sequential	kani	lockdep_graph	admit_edge_reports_cycle_exactly_and_caches_only_accepted_edges	admit_edge returns Cycle iff the inserted edge closes a path, caches only accepted edges, fast path leaves the graph untouched
+proof	lockdep-irq-record-exclusion	shuttle	lockdep_graph	lockdep_irq_and_process_acquisition_of_one_class_conflict	record_irq_usage_in: same class used in IRQ and with IRQs enabled on two CPUs is refused by at least one
+proof	lockdep-irq-transitive-classification	shuttle	lockdep_graph	lockdep_new_classifications_find_transitive_path	new IRQ-safe S and new IRQ-unsafe U with existing path S->X->U: one publisher reports it (SeqCst SB + two-hop search)
+proof	lockdep-irq-transitive-edge	shuttle	lockdep_graph	lockdep_new_edges_find_transitive_irq_conflict	irq_dependency_conflicts_in: S safe, U unsafe, edges S->X and X->U admitted concurrently: one reports IrqConflict
+proof	lockdep-irq-edge-vs-classification	shuttle	lockdep_graph	lockdep_edge_and_both_classifications_race	edge X->U vs concurrent safe(S)/unsafe(U) classification with S->X: never all admitted
+proof	lockdep-irq-conflict-oracle	kani	lockdep_graph	irq_dependency_conflict_matches_closure_oracle	irq_dependency_conflicts_in equals (safe reaches held) and (acquired reaches unsafe) against an independent Warshall closure
+proof	lockdep-irq-record-spec	kani	lockdep_graph	record_irq_usage_branches_match_spec	record_irq_usage_in: each branch reports exactly its violation, words only grow, safe/unsafe disjoint on Ok

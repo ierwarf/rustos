@@ -2,9 +2,11 @@ mod acceptance_profile;
 mod app;
 mod boot_volume;
 mod canvas;
+mod canvas_geometry;
 mod clock;
 mod cursor_sprites;
 mod diagnostics;
+mod display_policy_snapshot;
 mod font;
 mod glyph_atlas;
 mod gpu_runtime;
@@ -1065,6 +1067,17 @@ fn run() -> Result<(), i32> {
             max_input_gap_ms_window = 0;
         }
 
+        // Retiring a GPU slot or replacing the retained scene can drop the
+        // client's last buffer lease outside a Wayland dispatch turn. Do not
+        // make the client wait for the next callback or pointer event to
+        // receive wl_buffer.release and start its next swap.
+        if wayland.has_queued_render_releases() {
+            watchdog.enter(UI_PHASE_WAYLAND);
+            note_wayland_step(WAYLAND_STEP_FLUSH);
+            wayland.flush_clients();
+            note_wayland_step(WAYLAND_STEP_NONE);
+            watchdog.leave();
+        }
         let sleep_started = Instant::now();
         let now = sleep_started;
         let callback_permit_ready =

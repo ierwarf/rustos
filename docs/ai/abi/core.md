@@ -475,7 +475,10 @@ not extension points and must continue to return `ENOSYS`.
   76..79, Linux privilege and saved-id rules, `u32::MAX` = unchanged), `clone3` (size < 64 EINVAL, > 4096 E2BIG, a larger struct needs a
   zero tail), `kill` of a process group / broadcast (`pid <= 0`: ENOSYS, no
   group table in ring0), `tkill`/`tgkill` (non-positive ids EINVAL), `rt_sigtimedwait`
-  (1 ms polling of pending bits, siginfo has only `si_signo`), `getrlimit`/
+  (blocks: the waited set is published as `sigwait_set`, and queueing one of
+  those signals wakes the thread although its mask still blocks it; siginfo has
+  only `si_signo`. Until 2026-12-14 it polled every ~1 ms, so a sigwait round
+  trip cost ~1.02 ms; `waitprobe` `signal_*_pingpong_*` now measures ~10 µs), `getrlimit`/
   `setrlimit` (prlimit64 storage), `epoll_pwait2` (ms rounding), `sendmmsg`/
   `recvmmsg` (loops over sendmsg/recvmsg, vlen cap 1024), `sched_set*` (only
   SCHED_OTHER/0 plus `SCHED_RESET_ON_FORK`; other classes EPERM; NULL `param`
@@ -592,6 +595,14 @@ owning service identity. A page-cache key is the exact tuple of backing service,
 object slot/generation, backing generation, and page offset. Paths, frame
 numbers, or an object slot without generations are never cache authority.
 The bounded policy implementation is `services/pagerd/src/page_cache.rs`.
+
+For a protection edit, both replicas use `apply_region_edit`. The replacement
+protection of a delegated mapping must be a subset of `object.rights`, even
+if it narrows the current protection. A private `VM_OBJECT_FILE_PRIVATE`
+mapping can restore rights up to that ceiling; all other delegated mappings
+also require a subset of the current protection. None can combine write and
+execute. A denied edit emits no fragments. The exception for an owned private
+anonymous region does not delegate authority to a provider.
 For the anonymous Phase-7 path, `PagerFaultDispatchWire` carries the canonical
 fault request plus an opaque, one-shot pre-zeroed frame capability and its
 maximum W^X-safe rights. `pagerd` must return that exact capability only in a

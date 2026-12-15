@@ -1,0 +1,9 @@
+# 2026-12-14 wait and startup follow-up
+
+Per-boot debugcon probe lines (without the transport prefix and escaped newline), plus xtask profile and acceptance/failure extracts. `b` control, `c` mapping + timer + signal changes, `f` also Wine TTC enumeration, `g` also the blocked-state guard in waitprobe, `h` also the DVM GPU log publication fix. `w` Linux waitprobe, `win` Windows latency probe; `1`/`1b` = single CPU, otherwise 8; `p`/`P` = `--host-cpu-pressure 50`, otherwise idle-host profile. `host-8cpu-slack1.txt` is the native Linux rerun, not a VM. See `docs/ai/performance/{wait-latency,file-read-path}.md` for commands, workload differences and interpretation of `startup.tsv`.
+
+Failures retained (not included as passing samples): `bw` kill ESRCH and read watchdog; `fwp` read timeout before blocked-state guard; `cw1` and `gw1` GPU acceptance missing even though the probe completed; `cwp` trace source changed during the run. `torn-gpu-ready.txt` is from `gw1`, `intact-gpu-ready.txt` from `hw1`. Both the exact exit status 0 and final KVM line were required for success. No formal PR seal.
+
+`font-metadata.txt`: host Wine, staged win32u OpenType object, directory + table reads vs original file sizes. All 30 faces matched the ordinary memory parser for names and properties. The test also rejected an unavailable reader, a short directory and an invalid first offset. Not a glyph-rendering benchmark.
+
+`owner-click.txt`: original watchdog line, then a separate `cargo xtask kvm-run --rustos-vcpus 8` in a virtual Wayland session. The Cloud Hypervisor virtio tablet delivered pointer input via the Linux DVM (not the evdev self-test). Minimize WayClick and shell, launch win-ui-test, wait for both windows and click the exposed owner. SIGINT was sent after six subsequent UI ticks; the control connection closed on guest teardown. This is not a replay of the original multi-app session.

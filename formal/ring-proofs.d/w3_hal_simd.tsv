@@ -1,0 +1,14 @@
+# SIMD feature-mask selection, BSP one-time profile publication, and AP compatibility validation (`kernel/hal/src/arch/simd_profile.rs`).
+source	w3_hal_simd	root	0	kani,loom,shuttle	kernel/hal/src/arch/simd_profile.rs	SIMD XSTATE mask invariants, BSP one-time publication, AP compatibility checks, and direct mode dispatch
+rule	w3_hal_simd	pub(super)	pub
+mirror	w3_hal_simd	kernel/hal/src/arch/simd.rs	static SIMD_PROFILE: SimdProfileTable = SimdProfileTable::new();
+mirror	w3_hal_simd	kernel/hal/src/arch/simd.rs	SIMD_PROFILE.try_publish_xsave(XsaveProfileConfig {
+mirror	w3_hal_simd	kernel/hal/src/arch/simd.rs	SIMD_PROFILE.try_publish_fxsave()
+mirror	w3_hal_simd	kernel/hal/src/arch/simd.rs	SIMD_PROFILE.validate_ap_pre_xsetbv(ApCpuidPre {
+mirror	w3_hal_simd	kernel/hal/src/arch/simd.rs	SimdProfileTable::validate_ap_post_xsetbv(&published, required_bytes, layout_fingerprint)
+mirror	w3_hal_simd	kernel/hal/src/arch/simd.rs	match SIMD_PROFILE.save_dispatch() {
+proof	w3-hal-simd-profile-publish	loom+shuttle	w3_hal_simd	w3_hal_simd_profile_publish_never_exposes_torn_profile	AP acquiring READY observes the complete BSP XSTATE mask, byte size, layout fingerprint, and feature flags
+proof	w3-hal-simd-profile-single-publisher	loom+shuttle	w3_hal_simd	w3_hal_simd_profile_single_publisher_prevents_overwrite	at most one racing publisher claims UNINITIALIZED->PUBLISHING->READY and readers observe only the winner's coherent profile
+proof	w3-hal-simd-mode-direct-read	loom+shuttle	w3_hal_simd	w3_hal_simd_mode_direct_readers_observe_complete_xstate	direct save_dispatch, restore_dispatch and mode_name readers acquiring SIMD_MODE observe the published XSTATE mask and feature flags
+proof	w3-hal-simd-xstate-mask	kani	w3_hal_simd	w3_hal_simd_xstate_mask_invariants_for_any_cpuid	for ANY symbolic CPUID/XCR0 inputs try_select_xstate_mask enforces atomic AVX512 bits, AVX512->AVX->base, subset of supported, no unrelated bits, and rejects partial AVX512
+proof	w3-hal-simd-ap-validation	kani	w3_hal_simd	w3_hal_simd_ap_validation_rejects_every_incompatibility	for ANY symbolic AP CPUID, XCR0, byte size and fingerprint AP validation accepts iff AVX512 matches and all BSP-required features, size and fingerprint match

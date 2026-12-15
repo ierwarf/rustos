@@ -461,7 +461,7 @@ impl VfsState {
                 } else if !tmpfs_owned
                     && (path == "/" || path == "/proc" || path == "/dev" || path.starts_with("/dev/"))
                 {
-                    let meta = lock_vfs_storage().metadata(path).inspect_err(|&errno| {
+                    let meta = path_metadata(path).inspect_err(|&errno| {
                         if !open_metadata_errno_is_routine(errno) {
                             debug_line(&format!(
                                 "vfsd: open failed stage=metadata errno={errno} path={path}"
@@ -1590,6 +1590,18 @@ impl VfsState {
     }
 }
 
+/// Metadata-only callers can classify a delegated `/dev` path while holding
+/// storage, then release the gate before waiting for devmgrd. The tmpfs
+/// overlay (e.g. `/dev/shm`) keeps precedence and is observed under that gate.
+fn path_metadata(path: &str) -> Result<Metadata, i32> {
+    let mut storage = lock_vfs_storage();
+    if devmgrd::owns_virtual_path(path) && !storage.tmpfs_owns(path) {
+        drop(storage);
+        return devmgrd::metadata(path);
+    }
+    storage.metadata(path)
+}
+
 impl VfsStorage {
     /// Mounts the boot-time memory filesystems (`/tmp`, `/dev/shm`, `/run`).
     /// They need no storage device, so they exist before the boot disk does.
@@ -2182,7 +2194,7 @@ impl VfsStorage {
             if reset_len || entry.refs == 1 {
                 entry.live_len = len;
             }
-            if allow_writable_bind && clean_cache::is_enabled() && remote_id != 0 {
+            if (allow_clean_bind || allow_writable_bind) && clean_cache::is_enabled() && remote_id != 0 {
                 let in_shared = {
                     let mut shared = SHARED_PATH_FILES.lock();
                     shared.sync_generation(self.mount_generation);
@@ -3305,17 +3317,10 @@ impl VfsStorage {
                 _ => Err(ENOENT),
             };
         }
-        if path == "/dev" || path.starts_with("/dev/") {
-            match devmgrd_lookup(path) {
-                Ok(kind) => {
-                    let mut metadata = Metadata::plain(kind, 0, path_inode(path.as_bytes()));
-                    if kind == RemoteKind::Device {
-                        metadata.rdev = device_rdev_for_path(path);
-                    }
-                    return Ok(metadata);
-                }
-                Err(errno) => return Err(errno),
-            }
+        if devmgrd::owns_virtual_path(path) {
+            // Compound namespace mutations still use their storage-locked
+            // observation; metadata-only entry points use `path_metadata`.
+            return devmgrd::metadata(path);
         }
         self.invalidate_caches_if_remounted();
         if let Some(len) = early_system::file_len(path)? {

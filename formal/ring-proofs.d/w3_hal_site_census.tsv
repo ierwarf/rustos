@@ -1,0 +1,14 @@
+# Lockdep lock-free caller-site census table and wrapping budget delta math (`kernel/nucleus-core/src/util/lockdep/site_census.rs`).
+source	w3_hal_site_census	root	0	kani,loom,shuttle	kernel/nucleus-core/src/util/lockdep/site_census.rs	lock-free caller-site CAS deduplication, count publication, and wrapping budget delta arithmetic
+rule	w3_hal_site_census	pub const fn new()	pub fn new()
+rule	w3_hal_site_census	[const { AtomicPtr::new(core::ptr::null_mut()) }; SLOTS]	core::array::from_fn(|_| AtomicPtr::new(core::ptr::null_mut()))
+rule	w3_hal_site_census	[const { AtomicU64::new(0) }; SLOTS]	core::array::from_fn(|_| AtomicU64::new(0))
+mirror	w3_hal_site_census	kernel/nucleus-core/src/util/lockdep/work_budget.rs	static SITE_CENSUS: SiteCensusTable<Location<'static>, SITE_CENSUS_SLOTS> = SiteCensusTable::new();
+mirror	w3_hal_site_census	kernel/nucleus-core/src/util/lockdep/work_budget.rs	let _ = SITE_CENSUS.charge(key);
+mirror	w3_hal_site_census	kernel/nucleus-core/src/util/lockdep/work_budget.rs	let raw = SITE_CENSUS.take_raw();
+mirror	w3_hal_site_census	kernel/nucleus-core/src/util/lockdep/work_budget.rs	let _ = IDENTITY_SITE_CENSUS.charge(key);
+mirror	w3_hal_site_census	kernel/nucleus-core/src/util/lockdep/work_budget.rs	let raw = IDENTITY_SITE_CENSUS.take_raw();
+proof	w3-hal-census-unique-slot	loom+shuttle	w3_hal_site_census	w3_hal_census_same_caller_claims_unique_slot	two threads racing to register the same caller key claim exactly one slot and conserve total count
+proof	w3-hal-census-publish-before-count	loom+shuttle	w3_hal_site_census	w3_hal_census_take_never_sees_nonzero_count_with_null_caller	a concurrent take_raw observing count > 0 always observes the non-null published caller pointer and conserves total charges
+proof	w3-hal-census-bounded-collisions	loom+shuttle	w3_hal_site_census	w3_hal_census_colliding_callers_stay_disjoint_and_bounded	distinct colliding keys claim distinct slots within table capacity and excess keys drop cleanly without overwriting existing slots
+proof	w3-hal-census-budget-math	kani	w3_hal_site_census	w3_hal_census_hash_probe_and_budget_delta_invariants	site_hash_slot and probe_slot stay within power-of-two capacity without wrap and budget_delta handles arbitrary 32-bit wrap exactly

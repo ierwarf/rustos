@@ -31,7 +31,7 @@ const CHROME_PROBE_PERSIST_MARKERS: [&str; 2] = [
 ];
 /// One `chromeprobe: <case> ok` record per case, all required. Must match the
 /// case names in `apps/chromeprobe/chrome_probe.c`.
-const CHROME_PROBE_CASES: [&str; 48] = [
+const CHROME_PROBE_CASES: [&str; 49] = [
     "tmpfs.tmp",
     "tmpfs.devshm",
     "tmpfs.run",
@@ -80,6 +80,7 @@ const CHROME_PROBE_CASES: [&str; 48] = [
     "fdkind.opath-tmpfile",
     "fdkind.sendfile-copyrange",
     "fileops.extended",
+    "fileops.stat-directory-tail",
 ];
 
 fn chrome_probe_markers() -> Vec<String> {

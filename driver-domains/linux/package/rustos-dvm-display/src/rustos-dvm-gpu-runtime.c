@@ -43,7 +43,8 @@
 #define GPU_MAX_SOURCES 9U
 #define GPU_MAX_COMMANDS 512U
 #define GPU_MAX_BATCH_BYTES (GPU_HEADER_BYTES + GPU_MAX_SOURCES * GPU_SOURCE_BYTES + GPU_MAX_COMMANDS * GPU_COMMAND_BYTES)
-#define GPU_MAX_BUDGET_US 50000U
+#define GPU_MAX_BUDGET_US 500000U
+#define GPU_WATCHDOG_FIRED UINT64_MAX
 #define GPU_MAX_DIMENSION 8192U
 #define GPU_MAX_SOURCE_BYTES (256ULL * 1024ULL * 1024ULL)
 #define GPU_BATCH_FLAG_PRESENT 1U
@@ -1276,6 +1277,8 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
     bool external_source_drawn = false;
     int source_referenced = 0;
     uint64_t now_ns, remaining_ns;
+    uint64_t upload_render_deadline_ns = 0U;
+    uint64_t upload_operation_deadline_ns = 0U;
     if (runtime != NULL)
         runtime->stage = "gpu-batch-validate";
     if (runtime == NULL)
@@ -1363,18 +1366,21 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         header.budget_us = RUSTOS_GPU_COLD_RENDER_BUDGET_US;
     frame->budget_us = header.budget_us;
     if (gpu_deadline_after(operation_started_ns,
-                           (uint64_t)RUSTOS_GPU_COLD_RENDER_BUDGET_US * 1000ULL,
-                           &frame->render_deadline_ns) != 0 ||
-        gpu_deadline_after(frame->render_deadline_ns, 100000000ULL,
-                           &frame->operation_deadline_ns) != 0 ||
+                           (uint64_t)header.budget_us * 1000ULL,
+                           &upload_render_deadline_ns) != 0 ||
+        gpu_deadline_after(upload_render_deadline_ns, 100000000ULL,
+                           &upload_operation_deadline_ns) != 0 ||
         monotonic_ns(&now_ns) != 0 ||
-        gpu_deadline_remaining(now_ns, frame->render_deadline_ns, &remaining_ns) != 0)
+        gpu_deadline_remaining(now_ns, upload_render_deadline_ns, &remaining_ns) != 0)
         return reject_source_acquire_fence(source_acquire_fence_fd, errno);
+    frame->render_deadline_ns = upload_render_deadline_ns;
+    frame->operation_deadline_ns = upload_operation_deadline_ns;
     {
         uint64_t armed = atomic_load_explicit(watchdog_deadline_ns, memory_order_acquire);
-        while (armed != 0U && frame->operation_deadline_ns < armed &&
-               !atomic_compare_exchange_weak(watchdog_deadline_ns, &armed,
-                                             frame->operation_deadline_ns))
+        while (armed != 0U && armed != GPU_WATCHDOG_FIRED &&
+               frame->operation_deadline_ns < armed &&
+               !atomic_compare_exchange_weak_explicit(watchdog_deadline_ns, &armed,
+                   frame->operation_deadline_ns, memory_order_acq_rel, memory_order_acquire))
             ;
     }
     bound_textures[0] = runtime->dmabuf_sources_ready
@@ -1430,17 +1436,24 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
     runtime->stage = "gpu-batch-render-clock";
     if (monotonic_ns(&frame->render_started_ns) != 0 ||
         gpu_deadline_after(frame->render_started_ns, (uint64_t)header.budget_us * 1000ULL,
-                           &frame->render_deadline_ns) != 0 ||
-        gpu_deadline_after(frame->render_deadline_ns, 100000000ULL,
-                           &frame->operation_deadline_ns) != 0 ||
-        gpu_deadline_remaining(frame->render_started_ns, frame->render_deadline_ns,
+                           &frame->render_deadline_ns) != 0)
+        return -1;
+    if (upload_render_deadline_ns < frame->render_deadline_ns)
+        frame->render_deadline_ns = upload_render_deadline_ns;
+    if (gpu_deadline_after(frame->render_deadline_ns, 100000000ULL,
+                           &frame->operation_deadline_ns) != 0)
+        return -1;
+    if (upload_operation_deadline_ns < frame->operation_deadline_ns)
+        frame->operation_deadline_ns = upload_operation_deadline_ns;
+    if (gpu_deadline_remaining(frame->render_started_ns, frame->render_deadline_ns,
                                &remaining_ns) != 0)
         return -1;
     {
         uint64_t armed = atomic_load_explicit(watchdog_deadline_ns, memory_order_acquire);
-        while (armed != 0U && frame->operation_deadline_ns < armed &&
-               !atomic_compare_exchange_weak(watchdog_deadline_ns, &armed,
-                                             frame->operation_deadline_ns))
+        while (armed != 0U && armed != GPU_WATCHDOG_FIRED &&
+               frame->operation_deadline_ns < armed &&
+               !atomic_compare_exchange_weak_explicit(watchdog_deadline_ns, &armed,
+                   frame->operation_deadline_ns, memory_order_acq_rel, memory_order_acquire))
             ;
     }
     runtime->stage = "gpu-batch-command-draw";

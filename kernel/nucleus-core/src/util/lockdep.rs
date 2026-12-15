@@ -44,8 +44,8 @@ mod dependency_graph;
 use dependency_graph::graph_reaches;
 #[cfg(rustos_boot_image)]
 use dependency_graph::{
-    DEPENDENCIES, VALIDATED_RAW_EDGES, VALIDATED_TASK_EDGES, dependency_reaches,
-    edge_already_validated, irq_dependency_conflicts, publish_validated_edge, record_irq_usage,
+    DEPENDENCIES, EdgeRejection, VALIDATED_RAW_EDGES, VALIDATED_TASK_EDGES, admit_edge,
+    irq_dependency_conflicts, record_irq_usage,
 };
 pub(super) mod lock_profile;
 mod preemption;
@@ -540,19 +540,19 @@ pub fn record_sleepable_acquire_on(cpu: usize, owner: u64, class: u8) {
             );
             for held in &stack.classes[..stack.len] {
                 let held_index = usize::from(*held);
-                if edge_already_validated(&VALIDATED_TASK_EDGES, held_index, class_index) {
-                    continue;
-                }
-                // ORDERING: SeqCst publishes this edge in the same total order
-                // used by the following reverse-reachability check.
-                DEPENDENCIES[held_index].fetch_or(1_u64 << class_index, Ordering::SeqCst);
+                let admitted = admit_edge(
+                    &DEPENDENCIES,
+                    &VALIDATED_TASK_EDGES,
+                    held_index,
+                    class_index,
+                    || false,
+                );
                 assert!(
-                    !dependency_reaches(class_index, held_index),
+                    admitted != Err(EdgeRejection::Cycle),
                     "sleepable lock-class dependency cycle {} -> {}",
                     held,
                     class
                 );
-                publish_validated_edge(&VALIDATED_TASK_EDGES, held_index, class_index);
             }
             assert!(
                 stack.len < stack.classes.len(),
@@ -1029,21 +1029,21 @@ fn before_acquire_with_irq_tracking(
             with_task_stack(owner, false, |stack| {
                 for held in &stack.classes[..stack.len] {
                     let held_index = usize::from(*held);
-                    if edge_already_validated(&VALIDATED_TASK_EDGES, held_index, class_index) {
-                        continue;
-                    }
-                    // ORDERING: SeqCst publishes the edge before the reverse
-                    // reachability query in the global lock graph.
-                    DEPENDENCIES[held_index].fetch_or(1_u64 << class_index, Ordering::SeqCst);
+                    let admitted = admit_edge(
+                        &DEPENDENCIES,
+                        &VALIDATED_TASK_EDGES,
+                        held_index,
+                        class_index,
+                        || false,
+                    );
                     assert!(
-                        !dependency_reaches(class_index, held_index),
+                        admitted != Err(EdgeRejection::Cycle),
                         "sleepable-to-raw lock-class dependency cycle {} -> {} acquire={}:{}",
                         held,
                         class,
                         acquire_site.file(),
                         acquire_site.line(),
                     );
-                    publish_validated_edge(&VALIDATED_TASK_EDGES, held_index, class_index);
                 }
             });
         }
@@ -1059,25 +1059,25 @@ fn before_acquire_with_irq_tracking(
         );
         for held in &stack.classes[..stack.len] {
             let held_index = usize::from(*held);
-            if edge_already_validated(&VALIDATED_RAW_EDGES, held_index, class_index) {
-                continue;
-            }
-            // ORDERING: SeqCst publishes the raw dependency before conflict
-            // and cycle checks read the globally ordered graph.
-            DEPENDENCIES[held_index].fetch_or(1_u64 << class_index, Ordering::SeqCst);
+            let admitted = admit_edge(
+                &DEPENDENCIES,
+                &VALIDATED_RAW_EDGES,
+                held_index,
+                class_index,
+                || irq_dependency_conflicts(held_index, class_index),
+            );
             assert!(
-                !irq_dependency_conflicts(held_index, class_index),
+                admitted != Err(EdgeRejection::IrqConflict),
                 "lock-class IRQ dependency conflict {} -> {}",
                 held,
                 class
             );
             assert!(
-                !dependency_reaches(class_index, held_index),
+                admitted != Err(EdgeRejection::Cycle),
                 "lock-class dependency cycle {} -> {}",
                 held,
                 class
             );
-            publish_validated_edge(&VALIDATED_RAW_EDGES, held_index, class_index);
         }
     });
     lock_profile::charge(lock_profile::LockPhase::BeforeRawEdges, profile_task);

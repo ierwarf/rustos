@@ -1,0 +1,15 @@
+C W3HalClockTscWarpHandoff
+"AP records detected warp into max_warp then AcqRel-CASes state CLOSING(3)->IDLE(0); BSP Acquire-loading IDLE(0) must see max_warp=1"
+{ state=3; max_warp=0; closing=3; }
+
+P0(atomic_int *state, atomic_int *max_warp, int *closing) {
+    atomic_store_explicit(max_warp, 1, memory_order_relaxed);
+    int left = atomic_compare_exchange_strong_explicit(state, closing, 0, memory_order_acq_rel, memory_order_acquire);
+}
+
+P1(atomic_int *state, atomic_int *max_warp) {
+    int s = atomic_load_explicit(state, memory_order_acquire);
+    int w = atomic_load_explicit(max_warp, memory_order_relaxed);
+}
+
+exists (1:s=0 /\ 1:w=0)

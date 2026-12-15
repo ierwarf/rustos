@@ -803,7 +803,7 @@ fn copy_label(label: &str, target: &mut [u8], len: &mut u16) {
 }
 
 fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
-    debug_assert!(bytes.len() >= size_of::<T>());
+    assert!(bytes.len() >= size_of::<T>());
     unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }
 }
 

@@ -1,3 +1,4 @@
+// GENERATED: this build script uses only the phase-profile portion of the shared cfg emitter.
 #[allow(dead_code)]
 mod shared {
     include!("../../tools/build_log_cfg.rs");

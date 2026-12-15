@@ -51,9 +51,10 @@ use super::{
 /// Maximum concurrent bulk-read workers (zero resident once idle past grace).
 const BULK_READ_WORKERS: usize = 2;
 const BULK_READ_STACK_BYTES: usize = 128 * 1024;
-/// Transfer window for detached DVM/FAT and early-system reads (512 KiB so
-/// `BootBlockDevice` fans out across parallel `bulk_lanes`).
-const BULK_READ_WINDOW_BYTES: usize = 512 * 1024;
+/// A full demand-fill run. Above the 512 KiB small-cache cutoff, large
+/// streaming reads use parallel lanes without evicting hot file/block pages
+/// or copying an entire library into both the clean and demand caches.
+const BULK_READ_WINDOW_BYTES: usize = 1024 * 1024;
 /// Bounded per-lock chunk for sources that briefly acquire `VFS_STORAGE`.
 const BULK_READ_LOCKED_CHUNK_BYTES: usize = 128 * 1024;
 /// How long an idle worker stays parked for warm reuse before exiting cleanly.

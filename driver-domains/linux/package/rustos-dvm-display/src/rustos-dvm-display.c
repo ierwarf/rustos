@@ -27,6 +27,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -318,8 +319,13 @@ static int display_scheduler_leave(struct display_scheduler_guard *guard) {
     int observed_policy;
     int saved_errno = 0;
 
-    if (!guard->active)
-        return guard->fatal ? -1 : 0;
+    if (!guard->active) {
+        if (guard->fatal) {
+            errno = EIO;
+            return -1;
+        }
+        return 0;
+    }
     if (sched_setscheduler(0, guard->saved_policy, &guard->saved_param) != 0) {
         saved_errno = errno;
     }
@@ -345,11 +351,10 @@ static int display_scheduler_leave(struct display_scheduler_guard *guard) {
 }
 
 /*
- * The authenticated display relay is the only latency-critical thread in this
- * process. Admit it below the input relay's priority and bound continuous CPU
- * time so a wedged Mesa/DRM path cannot starve DVM recovery or control work.
- * Linux terminates the process at the hard limit; ordinary exits restore the
- * saved scheduler policy through display_scheduler_leave().
+ * Only the authenticated fence-completion write needs low dispatch latency.
+ * Keep it below input priority and bound its continuous RT CPU time. Mesa,
+ * KMS, and all other relay work stay under SCHED_OTHER and their existing
+ * watchdogs: an already-ready fence need not block or reset RLIMIT_RTTIME.
  */
 static int display_scheduler_enter(struct display_scheduler_guard *guard) {
     struct rlimit bounded_rttime = {
@@ -404,6 +409,8 @@ static int display_scheduler_enter(struct display_scheduler_guard *guard) {
     return 0;
 }
 #define DISPLAY_PAGEFLIP_TIMEOUT_MS 100
+#define DISPLAY_FRAME_HARD_WATCHDOG_NS 1000000000ULL
+#define GPU_WATCHDOG_FIRED UINT64_MAX
 /* A doorbell is an edge with no retained state. While serving, also rescan the
  * invitation words on a bounded timer so a lost or coalesced edge delays a
  * frame by at most this long instead of wedging the relay until the next
@@ -1178,12 +1185,15 @@ static void *gpu_watchdog_main(void *argument) {
     while (!atomic_load_explicit(&watchdog->stopping, memory_order_acquire)) {
         uint64_t deadline = atomic_load_explicit(&watchdog->deadline_ns, memory_order_acquire);
         struct timespec now;
-        if (deadline && clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+        if (deadline != 0U && deadline != GPU_WATCHDOG_FIRED &&
+            clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
             (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec >= deadline &&
-            atomic_compare_exchange_strong(&watchdog->deadline_ns, &deadline, 0U)) {
+            atomic_compare_exchange_strong_explicit(&watchdog->deadline_ns, &deadline,
+                GPU_WATCHDOG_FIRED, memory_order_acq_rel, memory_order_acquire)) {
             char line[320];
-            uint64_t generation = atomic_load(&watchdog->generation);
-            unsigned int attempt = atomic_load(&watchdog->attempt);
+            uint64_t generation = atomic_load_explicit(&watchdog->generation, memory_order_relaxed);
+            unsigned int attempt = atomic_load_explicit(&watchdog->attempt, memory_order_relaxed);
+            uint64_t started_ms = atomic_load_explicit(&watchdog->started_ms, memory_order_relaxed);
             int fd, length;
             (void)notify_host_offline(watchdog->shared);
             length = snprintf(line, sizeof(line),
@@ -1191,7 +1201,7 @@ static void *gpu_watchdog_main(void *argument) {
                 generation ? "recovery" : "bootstrap", (unsigned long long)generation,
                 attempt, ETIMEDOUT,
                 (unsigned long long)(((uint64_t)now.tv_sec * 1000U +
-                    (uint64_t)now.tv_nsec / 1000000U) - atomic_load(&watchdog->started_ms)));
+                    (uint64_t)now.tv_nsec / 1000000U) - started_ms));
             fd = open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_APPEND);
             if (fd >= 0) {
                 if (length > 0 && (size_t)length < sizeof(line))
@@ -1209,17 +1219,39 @@ static void *gpu_watchdog_main(void *argument) {
     return NULL;
 }
 
+static int gpu_watchdog_disarm_locked(struct gpu_watchdog *watchdog) {
+    uint64_t armed = atomic_load_explicit(&watchdog->deadline_ns, memory_order_acquire);
+    while (armed != 0U) {
+        if (armed == GPU_WATCHDOG_FIRED)
+            return 0;
+        if (atomic_compare_exchange_weak_explicit(&watchdog->deadline_ns, &armed, 0U,
+                memory_order_acq_rel, memory_order_acquire))
+            return 1;
+    }
+    return 1;
+}
+
 static void gpu_watchdog_arm(uint64_t deadline) {
     if (active_watchdog != NULL) {
-        atomic_store(&active_watchdog->generation, recovery_generation);
-        atomic_store(&active_watchdog->attempt, recovery_attempt);
-        atomic_store(&active_watchdog->started_ms, recovery_started_ms);
-        atomic_store_explicit(&active_watchdog->deadline_ns, deadline, memory_order_release);
+        if (deadline == 0U) {
+            (void)gpu_watchdog_disarm_locked(active_watchdog);
+            return;
+        }
+        if (deadline == GPU_WATCHDOG_FIRED || !gpu_watchdog_disarm_locked(active_watchdog))
+            return;
+        atomic_store_explicit(&active_watchdog->generation, recovery_generation, memory_order_relaxed);
+        atomic_store_explicit(&active_watchdog->attempt, recovery_attempt, memory_order_relaxed);
+        atomic_store_explicit(&active_watchdog->started_ms, recovery_started_ms, memory_order_relaxed);
+        {
+            uint64_t expected = 0U;
+            (void)atomic_compare_exchange_strong_explicit(&active_watchdog->deadline_ns, &expected,
+                deadline, memory_order_release, memory_order_acquire);
+        }
     }
 }
 
 static void gpu_watchdog_stop(struct gpu_watchdog *watchdog) {
-    atomic_store(&watchdog->deadline_ns, 0U);
+    (void)gpu_watchdog_disarm_locked(watchdog);
     atomic_store_explicit(&watchdog->stopping, 1, memory_order_release);
     (void)pthread_join(watchdog->thread, NULL);
     active_watchdog = NULL;
@@ -2107,16 +2139,13 @@ static int atomic_gpu_page_flip(struct kms_display *display,
         frame->in_fence_fd = -1;
         return -1;
     }
-    if (UINT64_MAX - commit_started_ns <
-        (uint64_t)DISPLAY_PAGEFLIP_TIMEOUT_MS * 1000000ULL) {
-        close(out_fence_fd);
-        close(frame->in_fence_fd);
-        frame->in_fence_fd = -1;
-        errno = EOVERFLOW;
-        return -1;
-    }
-    deadline_ns = gpu_deadline_min(frame->operation_deadline_ns,
-                  commit_started_ns + (uint64_t)DISPLAY_PAGEFLIP_TIMEOUT_MS * 1000000ULL);
+    /* Render phase gets the submission's full render_deadline_ns (bounded by
+     * operation_deadline_ns); once the GPU render fence signals, KMS scanout
+     * gets a separate DISPLAY_PAGEFLIP_TIMEOUT_MS cap still bounded by
+     * operation_deadline_ns. Clamping render_fence to commit_started_ns + 100ms
+     * would prematurely abort valid 500 ms render budgets because NONBLOCK KMS
+     * cannot flip before IN_FENCE_FD signals. */
+    deadline_ns = frame->operation_deadline_ns;
     display->setup_stage = "gpu-frame-present-fences";
     while (!wait.page_flip_complete || !out_complete || !render_complete) {
         uint64_t now_ns;
@@ -2127,7 +2156,7 @@ static int atomic_gpu_page_flip(struct kms_display *display,
             goto fail_fences;
         }
         active_deadline_ns = render_complete ? deadline_ns :
-            gpu_deadline_min(deadline_ns, frame->render_deadline_ns);
+            gpu_deadline_min(frame->operation_deadline_ns, frame->render_deadline_ns);
         if (now_ns >= active_deadline_ns) {
             timeout_ms = 0;
         } else {
@@ -2163,12 +2192,20 @@ static int atomic_gpu_page_flip(struct kms_display *display,
         if ((pollfds[1].revents & POLLIN) != 0)
             out_complete = 1;
         if ((pollfds[2].revents & POLLIN) != 0) {
+            uint64_t present_cap_ns = 0U;
             if (read_sync_fence_completed_ns(frame->in_fence_fd,
                                              frame->render_started_ns,
                                              &render_completed_ns) != 0) {
                 result = -1;
                 goto fail_fences;
             }
+            if (gpu_deadline_after(render_completed_ns,
+                                   (uint64_t)DISPLAY_PAGEFLIP_TIMEOUT_MS * 1000000ULL,
+                                   &present_cap_ns) != 0) {
+                result = -1;
+                goto fail_fences;
+            }
+            deadline_ns = gpu_deadline_min(frame->operation_deadline_ns, present_cap_ns);
             render_complete = 1;
         }
     }
@@ -2616,18 +2653,116 @@ static void rttime_soft_limit_exceeded(int signal_number) {
     errno = saved_errno;
 }
 
-static int publish_gpu_completion(const struct shared_display *shared,
+struct gpu_completion_request {
+    int fd;
+    uint8_t bytes[GPU_ATLAS_COMPLETION_BYTES];
+};
+
+struct gpu_completion_worker {
+    pthread_t thread;
+    int client_fd;
+    int server_fd;
+    int restore_errno; /* Read only after pthread_join. */
+};
+
+static ssize_t completion_recv(int fd, void *data, size_t len) {
+    ssize_t n;
+    do {
+        n = recv(fd, data, len, MSG_TRUNC);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static int completion_send(int fd, const void *data, size_t len) {
+    ssize_t n;
+    do {
+        n = send(fd, data, len, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n == (ssize_t)len)
+        return 0;
+    if (n >= 0)
+        errno = EIO;
+    return -1;
+}
+
+/* One synchronous handoff at a time; the caller owns the open sysfs fd until
+ * reply or join. This thread blocks in recv between completions, rather than
+ * relying on scheduling-class transitions to reset Linux's RT CPU counter. */
+static void *gpu_completion_main(void *arg) {
+    struct gpu_completion_worker *worker = arg;
+    struct display_scheduler_guard scheduler = {0};
+    struct gpu_completion_request request;
+    while (completion_recv(worker->server_fd, &request, sizeof(request)) ==
+           (ssize_t)sizeof(request)) {
+        int result = 0;
+        if (!scheduler.active && display_scheduler_enter(&scheduler) != 0) {
+            result = errno;
+        } else {
+            ssize_t n = write(request.fd, request.bytes, sizeof(request.bytes));
+            if (n != (ssize_t)sizeof(request.bytes))
+                result = n < 0 ? errno : EIO;
+        }
+        if (completion_send(worker->server_fd, &result, sizeof(result)) != 0 || result != 0)
+            break;
+    }
+    if (display_scheduler_leave(&scheduler) != 0)
+        worker->restore_errno = errno != 0 ? errno : EIO;
+    close(worker->server_fd);
+    return NULL;
+}
+
+static int gpu_completion_start(struct gpu_completion_worker *worker) {
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0)
+        return -1;
+    worker->server_fd = fds[1];
+    int error = pthread_create(&worker->thread, NULL, gpu_completion_main, worker);
+    if (error != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        errno = error;
+        return -1;
+    }
+    worker->client_fd = fds[0];
+    return 0;
+}
+
+static int gpu_completion_stop(struct gpu_completion_worker *worker) {
+    if (worker->client_fd < 0)
+        return worker->restore_errno;
+    /* shutdown also wakes the worker if a forked backing child briefly owns a
+     * copy of the client fd. The worker closes its own endpoint before join. */
+    (void)shutdown(worker->client_fd, SHUT_RDWR);
+    close(worker->client_fd);
+    worker->client_fd = -1;
+    int error = pthread_join(worker->thread, NULL);
+    if (error != 0) {
+        /* The worker borrows this stack object. Never continue if join did
+         * not establish that it has surrendered the borrow. */
+        _exit(EXIT_FAILURE);
+    }
+    return worker->restore_errno;
+}
+
+static int publish_gpu_completion(struct gpu_completion_worker *worker,
+                                  const struct shared_display *shared,
                                   const struct rustos_gpu_frame *frame,
+                                  int peer_confirmed,
                                   uint64_t render_time_ns, uint64_t presented_ns,
                                   uint64_t previous_submit_value) {
     char path[PATH_MAX];
-    uint8_t completion[GPU_ATLAS_COMPLETION_BYTES] = {0};
-    ssize_t bytes;
-    int fd;
+    struct gpu_completion_request request = {0};
+    uint8_t *completion = request.bytes;
+    int result;
+    int error = 0;
+    if (!peer_confirmed || presented_ns == 0U) {
+        errno = EPROTO;
+        return -1;
+    }
     if (shared == NULL || frame == NULL || frame->context_id == 0U ||
         frame->context_epoch == 0U || frame->submit_value == 0U ||
         frame->generation == 0U || frame->sequence == 0U || render_time_ns == 0U ||
-        presented_ns == 0U || previous_submit_value >= frame->submit_value ||
+        previous_submit_value >= frame->submit_value ||
         snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", shared->pci_bdf,
                  RUSTOS_DVM_GPU_COMPLETION_ATTRIBUTE) >= (int)sizeof(path)) {
         errno = EINVAL;
@@ -2667,14 +2802,28 @@ static int publish_gpu_completion(const struct shared_display *shared,
     write_le64(completion + 168U, frame->submit_value);
     write_le64(completion + 176U, previous_submit_value);
     write_le64(completion + 184U, presented_ns);
-    fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0)
+    if (worker->client_fd < 0 && gpu_completion_start(worker) != 0)
         return -1;
-    bytes = write(fd, completion, sizeof(completion));
-    close(fd);
-    if (bytes != (ssize_t)sizeof(completion)) {
-        if (bytes >= 0)
-            errno = EIO;
+    request.fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (request.fd < 0)
+        return -1;
+    if (completion_send(worker->client_fd, &request, sizeof(request)) != 0) {
+        error = errno;
+    } else {
+        ssize_t n = completion_recv(worker->client_fd, &result, sizeof(result));
+        if (n != (ssize_t)sizeof(result))
+            error = n < 0 ? errno : EIO;
+        else
+            error = result;
+    }
+    if (error != 0) {
+        int restore_errno = gpu_completion_stop(worker);
+        if (restore_errno != 0)
+            error = restore_errno;
+    }
+    close(request.fd);
+    if (error != 0) {
+        errno = error;
         return -1;
     }
     return 0;
@@ -2753,7 +2902,7 @@ static void bind_recovery_generation(const struct shared_display *shared) {
 
 static int serve_gpu_display(struct shared_display *shared) {
     struct kms_display display;
-    struct display_scheduler_guard scheduler = {0};
+    struct gpu_completion_worker completion_worker = {.client_fd = -1};
     struct rustos_gpu_runtime *runtime = NULL;
     uint64_t front_submit_value = 0U;
     uint64_t presented_frames = 0U;
@@ -2888,24 +3037,14 @@ static int serve_gpu_display(struct shared_display *shared) {
             }
         }
         if (!peer_ready_confirmed && host_confirmed_peer_ready(shared)) {
-            if (display_scheduler_enter(&scheduler) != 0) {
-                relay_log(
-                    "rustos-dvm-display: scheduler unavailable policy=rr priority=%u errno=%d\n",
-                    DISPLAY_RELAY_RR_PRIORITY, errno);
-                goto fail;
-            }
             peer_ready_confirmed = 1;
             relay_log(
                 "rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio\n");
-            relay_log(
-                "rustos-dvm-display: scheduler admitted policy=rr priority=%u rttime_soft_us=%u rttime_hard_us=%u rttime_hard_action=terminate\n",
-                DISPLAY_RELAY_RR_PRIORITY, DISPLAY_RELAY_RTTIME_SOFT_US,
-                DISPLAY_RELAY_RTTIME_HARD_US);
         }
-        if (peer_ready_confirmed) {
-            service_app_export(app_exporter, &app_exports);
-            service_app_backing(backing_mode, app_exports, &backing_worker);
-        }
+        if (!peer_ready_confirmed)
+            continue;
+        service_app_export(app_exporter, &app_exports);
+        service_app_backing(backing_mode, app_exports, &backing_worker);
         for (;;) {
             struct gpu_submission submission;
             struct rustos_gpu_frame frame;
@@ -2933,7 +3072,8 @@ static int serve_gpu_display(struct shared_display *shared) {
                 goto fail;
             {
                 uint64_t hard_deadline;
-                if (gpu_deadline_after(frame_started_ns, 600000000ULL, &hard_deadline) != 0)
+                if (gpu_deadline_after(frame_started_ns, DISPLAY_FRAME_HARD_WATCHDOG_NS,
+                                       &hard_deadline) != 0)
                     goto fail;
                 gpu_watchdog_arm(ready_marker_generation == recovery_generation &&
                                  recovery_generation != 0U ? hard_deadline :
@@ -2954,9 +3094,11 @@ static int serve_gpu_display(struct shared_display *shared) {
                     &watchdog.deadline_ns, &frame) != 0 ||
                 atomic_gpu_page_flip(&display, runtime, &frame, &presented_ns,
                                      &render_time_ns, &atomic_commit_time_ns,
-                                     &atomic_commit_measurements) != 0 ||
-                publish_gpu_completion(shared, &frame, render_time_ns, presented_ns,
-                                       front_submit_value) != 0)
+                                     &atomic_commit_measurements) != 0)
+                goto fail;
+            display.setup_stage = "gpu-completion-publish";
+            if (publish_gpu_completion(&completion_worker, shared, &frame, peer_ready_confirmed,
+                                       render_time_ns, presented_ns, front_submit_value) != 0)
                 goto fail;
             frame_in_flight = 0;
             gpu_watchdog_arm(ready_marker_generation == recovery_generation &&
@@ -2995,6 +3137,10 @@ static int serve_gpu_display(struct shared_display *shared) {
             }
             if (ready_lock >= 0 && (!active_logged ||
                 (recovery_generation != 0U && ready_marker_generation != recovery_generation))) {
+                relay_log(
+                    "rustos-dvm-display: scheduler admitted policy=rr priority=%u rttime_soft_us=%u rttime_hard_us=%u rttime_hard_action=terminate scope=completion-worker\n",
+                    DISPLAY_RELAY_RR_PRIORITY, DISPLAY_RELAY_RTTIME_SOFT_US,
+                    DISPLAY_RELAY_RTTIME_HARD_US);
                 relay_log(
                     "rustos-dvm-display: active width=%u height=%u stride=%u format=BGRA8888 event=ivshmem-msix-uio irq_count=%u source-path=%s zero-copy=%u gpu-composition=1 explicit-fence=1 scanout_buffers=%u cpu-final-compose=0 staged-damage-copy=%u\n",
                     shared->header.width, shared->header.height,
@@ -3064,8 +3210,10 @@ fail:
     }
     {
         int relay_errno = errno;
-        if (display_scheduler_leave(&scheduler) != 0)
-            relay_log("rustos-dvm-display: scheduler restore failed errno=%d\n", errno);
+        (void)gpu_completion_stop(&completion_worker);
+        if (completion_worker.restore_errno != 0)
+            relay_log("rustos-dvm-display: scheduler restore failed errno=%d\n",
+                      completion_worker.restore_errno);
         errno = relay_errno;
     }
     relay_log("rustos-dvm-display: gpu-compositor offline frames=%llu stage=%s "
@@ -3089,7 +3237,7 @@ fail:
     if (app_exporter >= 0)
         close(app_exporter);
     close_gpu_kms_display(&display, runtime);
-    return scheduler.fatal ? DISPLAY_SERVE_FATAL : DISPLAY_SERVE_RETRY;
+    return completion_worker.restore_errno != 0 ? DISPLAY_SERVE_FATAL : DISPLAY_SERVE_RETRY;
 }
 
 static int serve_display(void) {

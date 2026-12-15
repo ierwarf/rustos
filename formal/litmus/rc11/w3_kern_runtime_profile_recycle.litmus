@@ -1,0 +1,15 @@
+C W3KernRuntimeProfileRecycle
+"Consumer takes payload (clearing payload=0) then Release-stores PROFILE_EMPTY; next producer AcqRel-claiming PROFILE_EMPTY->PROFILE_BUSY must observe the cleared slot"
+{ state=1; payload=1; empty=0; }
+
+P0(atomic_int *state, atomic_int *payload) {
+    atomic_store_explicit(payload, 0, memory_order_relaxed);
+    atomic_store_explicit(state, 0, memory_order_release);
+}
+
+P1(atomic_int *state, atomic_int *payload, int *empty) {
+    int claimed = atomic_compare_exchange_strong_explicit(state, empty, 1, memory_order_acq_rel, memory_order_acquire);
+    int prev = atomic_load_explicit(payload, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:prev=1)

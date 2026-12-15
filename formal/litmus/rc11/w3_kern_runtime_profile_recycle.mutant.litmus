@@ -1,0 +1,15 @@
+C W3KernRuntimeProfileRecycleMutant
+"Weakening PROFILE_EMPTY Release/AcqRel to Relaxed allows the next producer claiming PROFILE_EMPTY to race with the outgoing consumer's Option::take"
+{ state=1; payload=1; empty=0; }
+
+P0(atomic_int *state, atomic_int *payload) {
+    atomic_store_explicit(payload, 0, memory_order_relaxed);
+    atomic_store_explicit(state, 0, memory_order_relaxed);
+}
+
+P1(atomic_int *state, atomic_int *payload, int *empty) {
+    int claimed = atomic_compare_exchange_strong_explicit(state, empty, 1, memory_order_relaxed, memory_order_relaxed);
+    int prev = atomic_load_explicit(payload, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:prev=1)

@@ -1,0 +1,17 @@
+C W3KernExhaustionLatchPublish
+"Writer stores owner and charged_ns (Relaxed) then LATCH_READY (Release); reader claiming LATCH_READY->LATCH_READING (Acquire) must observe both fields"
+{ state=1; owner=0; charged=0; ready=2; }
+
+P0(atomic_int *state, atomic_int *owner, atomic_int *charged) {
+    atomic_store_explicit(owner, 1, memory_order_relaxed);
+    atomic_store_explicit(charged, 1, memory_order_relaxed);
+    atomic_store_explicit(state, 2, memory_order_release);
+}
+
+P1(atomic_int *state, atomic_int *owner, atomic_int *charged, int *ready) {
+    int claimed = atomic_compare_exchange_strong_explicit(state, ready, 3, memory_order_acquire, memory_order_relaxed);
+    int o = atomic_load_explicit(owner, memory_order_relaxed);
+    int c = atomic_load_explicit(charged, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ (1:o=0 \/ 1:c=0))

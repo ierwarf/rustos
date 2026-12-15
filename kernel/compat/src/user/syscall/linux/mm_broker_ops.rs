@@ -56,7 +56,10 @@ use crate::user::memfd::{MemfdError, MemfdHandle};
 use super::mm_request_lease::{self, MmTarget};
 
 const PAGE_SIZE: u64 = 4096;
-const FILE_COPY_CHUNK: usize = VFS_IPC_PAYLOAD_CAPACITY;
+// Keep successive positioned reads page aligned, including fallback after
+// a busy bulk worker. The inline reply header occupies part of its last page.
+const FILE_COPY_CHUNK: usize = VFS_IPC_PAYLOAD_CAPACITY / PAGE_SIZE as usize * PAGE_SIZE as usize;
+const _: () = assert!(FILE_COPY_CHUNK != 0);
 /// Chunk size used by `copy_file_mapping` when the mapping is large enough for
 /// `VFS_IPC_OP_BULK_READ` (1 MiB -> 64 IPCs for a 64 MiB file instead of ~1,000).
 const FILE_COPY_BULK_CHUNK: usize = 1024 * 1024;
@@ -635,6 +638,7 @@ fn broker_bind_library_inner(
         remote_id: u64,
         len: u64,
         binding: LibraryBinding,
+        path: String,
         local_identity: Option<Option<rustos_user_abi::syscall::VfsFileIdentityWire>>,
     }
     let Some(snapshot) = multitask::with_process_state_by_generation_mut(
@@ -655,6 +659,7 @@ fn broker_bind_library_inner(
                         remote_id: 0,
                         len: kv.len(),
                         binding: desc.library_binding(),
+                        path: String::from(kv.path()),
                         local_identity: Some(desc.early_file_identity()),
                     })
                 }
@@ -664,6 +669,7 @@ fn broker_bind_library_inner(
                         remote_id: remote.remote_id(),
                         len: remote.len(),
                         binding: remote.library_binding(),
+                        path: remote.path(),
                         local_identity: None,
                     })
                 }
@@ -754,7 +760,10 @@ fn broker_bind_library_inner(
         );
     }
     let binding = match decision {
-        BindDecision::Bound(object) => LibraryBinding::Bound { object },
+        BindDecision::Bound(object) => {
+            REGISTRY.lock().set_locator(object, snapshot.path);
+            LibraryBinding::Bound { object }
+        },
         BindDecision::NotEligible { registry_epoch } => {
             LibraryBinding::Ineligible { registry_epoch }
         }
@@ -849,7 +858,16 @@ fn wants_no_storage_wait(args: &RustosMmBrokerArgs) -> bool {
 pub(in crate::user::syscall) struct PreparedLibraryMapping {
     pub(in crate::user::syscall) view: crate::library_cache::ObjectView,
     pub(in crate::user::syscall) pins: Vec<kernel_mm::api::frame_source::FrameSourcePin>,
-    pub(in crate::user::syscall) file_len: u64,
+    pub(in crate::user::syscall) pages: u64,
+    pub(in crate::user::syscall) lazy: Option<multitask::FileVmaPins>,
+}
+
+fn lazy_library_view(pid: u64, object: u64, len: u64) -> Option<(crate::library_cache::ObjectView, multitask::FileVmaPins)> {
+    if pager_admission::in_pager_control_graph(pid, crate::pager_policy::anonymous_policy()) {
+        return None;
+    }
+    let epoch = pager_frame_owner()?.service_generation;
+    REGISTRY.lock().lazy_view(object, len).filter(|(view, _)| view.owner_generation == epoch)
 }
 
 fn pin_library_range(
@@ -905,6 +923,9 @@ pub(in crate::user::syscall) fn prepare_shared_file_mapping(
     let Some((alias_pages, _)) = library_alias_page_split(first_page, requested_pages, file_len) else {
         return Ok(None);
     };
+    if let Some((view, hold)) = lazy_library_view(pid, object, file_len) {
+        return Ok(Some(PreparedLibraryMapping { view, pins: Vec::new(), pages: alias_pages, lazy: Some(hold) }));
+    }
     let source = file_mapping_source(t, fd)?;
     if REGISTRY.lock().is_demand(object)
         && !fill_demand_pages(
@@ -922,7 +943,7 @@ pub(in crate::user::syscall) fn prepare_shared_file_mapping(
     let Some((view, pins)) = pin_library_range(object, file_len, first_page, alias_pages) else {
         return Ok(None);
     };
-    Ok(Some(PreparedLibraryMapping { view, pins, file_len }))
+    Ok(Some(PreparedLibraryMapping { view, pins, pages: alias_pages, lazy: None }))
 }
 
 /// `MM_BROKER_OP_PREPARE_RESIDENT`: the PREPARE half of a file-backed `mmap`.
@@ -955,8 +976,9 @@ fn broker_prepare_resident(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(),
     let Some((alias_pages, _)) = library_alias_page_split(first_page, pages, file_len) else {
         return Err(not_accepted);
     };
-    if !REGISTRY.lock().is_demand(object) {
-        // A sealed object is fully resident by construction.
+    if lazy_library_view(t.pid, object, file_len).is_some() || !REGISTRY.lock().is_demand(object) {
+        // A faultable object needs no storage for COMMIT; a sealed object
+        // is already resident. COMMIT repeats the check under a fresh pin.
         return Ok(());
     }
     if fill_demand_pages(t, &source, object, file_len, first_page, alias_pages, deadline) {
@@ -1008,7 +1030,8 @@ fn map_library_alias(
         .checked_add(alias_pages.checked_mul(PAGE_SIZE).ok_or(LINUX_EOVERFLOW)?)
         .ok_or(LINUX_EOVERFLOW)?;
     let page_flags = protection_to_page_flags(args.prot)?;
-    if !wants_no_storage_wait(args)
+    let lazy = lazy_library_view(t.pid, object, file_len);
+    if lazy.is_none() && !wants_no_storage_wait(args)
         && REGISTRY.lock().is_demand(object)
         && !fill_demand_pages(
             t,
@@ -1022,7 +1045,11 @@ fn map_library_alias(
     {
         return Ok(None);
     }
-    let Some((view, pins)) = pin_library_range(object, file_len, first_page, alias_pages) else {
+    let (view, pins) = if let Some((view, _)) = &lazy {
+        (*view, Vec::new())
+    } else if let Some(resident) = pin_library_range(object, file_len, first_page, alias_pages) {
+        resident
+    } else {
         return Ok(None);
     };
 
@@ -1096,14 +1123,11 @@ fn map_library_alias(
             if !process_state.mapping_below_stack_guard(start, mapping_end) {
                 return Err(LINUX_ENOMEM);
             }
-            process_state
-                .address_space_mut()
-                .map_cached_private_file_cow_batch_at(
-                    VirtAddr::new(start),
-                    page_flags,
-                    &pins,
-                )
-                .map_err(address_space_error_to_linux_errno)?;
+            if lazy.is_none() {
+                process_state.address_space_mut().map_cached_private_file_cow_batch_at(
+                    VirtAddr::new(start), page_flags, &pins,
+                ).map_err(address_space_error_to_linux_errno)?;
+            }
             if tail_pages > 0 && eager_tail && args.prot != 0 {
                 if let Err(err) = process_state
                     .address_space_mut()
@@ -1128,7 +1152,11 @@ fn map_library_alias(
     };
     match mapped {
         Ok(result) => {
-            crate::library_cache::note_alias_map(alias_pages);
+            if lazy.is_some() {
+                crate::library_cache::note_lazy_map(alias_pages);
+            } else {
+                crate::library_cache::note_alias_map(alias_pages);
+            }
             Ok(Some(result))
         }
         Err(errno) => {
@@ -1290,7 +1318,9 @@ fn fill_demand_run(
 ) -> bool {
     let offset = start * PAGE_SIZE;
     let want = (run * PAGE_SIZE).min(file_len.saturating_sub(offset)) as usize;
-    buffer.clear();
+    // A successful read overwrites every supplied byte. Preserve capacity
+    // and initialized length across adjacent runs instead of zeroing 1 MiB
+    // before every read; a short fill never publishes any of this buffer.
     buffer.resize(want, 0);
     match read_source_range(t, source, offset, buffer, deadline) {
         Ok(read) if read == want => {}
@@ -2020,37 +2050,12 @@ fn unmap_process_range(
     }
     let mut external_segments = Vec::new();
     if process_state.has_external_backing_in(start, end) {
-        external_segments.extend(
-            process_state
-                .shared_memfd_overlap_segments(start, end)
-                .into_iter()
-                .map(|(segment_start, segment_len)| {
-                    (
-                        segment_start,
-                        segment_start.saturating_add(segment_len as u64),
-                    )
-                }),
-        );
-        external_segments.extend(
-            process_state
-                .shared_region_overlap_segments(start, end)
-                .into_iter()
-                .map(|(segment_start, segment_len)| {
-                    (segment_start, segment_start.saturating_add(segment_len))
-                }),
-        );
+        external_segments.extend(process_state.shared_memfd_overlap_segments(start, end));
+        external_segments.extend(process_state.shared_region_overlap_segments(start, end));
         external_segments.extend(process_state.external_physical_overlap_segments(start, end));
         external_segments.extend(process_state.device_buffer_overlap_segments(start, end));
         external_segments.extend(process_state.pool_overlap_segments(start, end));
-        external_segments.extend(
-            process_state
-                .handles()
-                .surface_overlap_segments(start, end)
-                .into_iter()
-                .map(|(segment_start, segment_len)| {
-                    (segment_start, segment_start.saturating_add(segment_len))
-                }),
-        );
+        external_segments.extend(process_state.handles().surface_overlap_segments(start, end));
     }
     // One preflight/commit over the ENTIRE range: per-segment mutation
     // could remove a pager prefix, then fail allocation/ownership checks
@@ -2250,7 +2255,9 @@ fn read_source_range(
                                 *remote_id,
                                 t.pid,
                                 file_offset,
-                                count,
+                                // Return to the cache/proof check after every inline
+                                // reply: a read-ahead fill may cover the next page.
+                                count.min(FILE_COPY_CHUNK),
                                 deadline,
                             )?;
                             let read = bytes.len().min(count);

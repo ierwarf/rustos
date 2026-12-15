@@ -12,8 +12,8 @@ mm_flush = ["method:flush_for_reclaim", "fn:tlb::flush_all", "fn:begin_address_s
 scalar_frame_draw = ["fn:phys::alloc_frame_user"]
 batch_frame_draw = ["fn:phys::alloc_frames_batch_user"]
 local_frame_take = ["method:batch.take"]
-copy = ["fn:ptr::copy_nonoverlapping", "fn:core::ptr::copy_nonoverlapping", "method:copy_from_slice", "method:copy_from_user", "method:copy_to_user", "fn:copy_exact_payload_to_user", "fn:copy_from_user", "fn:copy_to_user", "fn:copy_tx_from_user", "fn:copy_rx_to_user", "method:extend_from_slice", "fn:read_user_bytes_as", "fn:usermem::copy_from_current_user_to_vec", "fn:rep_movsb", "method:copy_from_shared"]
-service_roundtrip = ["fn:call_vfs_ipc_request_within", "fn:call_vfs_ipc_request", "method:control", "method:control_retry", "method:rpc", "fn:call_service_endpoint_with_class", "fn:call_service_endpoint_with_class_deadline", "fn:call_service_endpoint_at_epoch_with_deadline"]
+copy = ["fn:ptr::copy_nonoverlapping", "fn:core::ptr::copy_nonoverlapping", "method:copy_from_slice", "method:copy_from_user", "method:copy_to_user", "fn:copy_exact_payload_to_user", "fn:copy_from_user", "fn:copy_to_user", "fn:copy_tx_from_user", "fn:copy_rx_to_user", "fn:copy_rx_from_user", "fn:copy_tx_to_rx", "method:extend_from_slice", "fn:read_user_bytes_as", "fn:usermem::copy_from_current_user_to_vec", "fn:rep_movsb", "method:copy_from_shared"]
+service_roundtrip = ["fn:call_vfs_ipc_request_within", "fn:call_vfs_ipc_request", "method:control", "method:control_retry", "method:rpc", "method:rpc_submit", "method:rpc_finish", "fn:call_service_endpoint_with_class", "fn:call_service_endpoint_with_class_deadline", "fn:call_service_endpoint_at_epoch_with_deadline"]
 syscall = ["fn:syscall1"]
 block_read = ["fn:read_direct", "method:read_before"]
 runnable_scan = ["fn:runqueue::local_runnable_slots"]
@@ -40,6 +40,18 @@ unit = "elements"
 [quantities."fn:core::ptr::copy_nonoverlapping"]
 arg = 2
 unit = "elements"
+
+[quantities."fn:copy_tx_from_user"]
+arg = 2
+unit = "bytes"
+
+[quantities."fn:copy_rx_from_user"]
+arg = 2
+unit = "bytes"
+
+[quantities."fn:copy_tx_to_rx"]
+arg = 4
+unit = "bytes"
 
 [[scope]]
 id = "dispatch-local-pick"
@@ -109,7 +121,14 @@ id = "net-stream-send"
 domain = "network"
 path = "kernel/compat/src/user/syscall/linux/stream_tx.rs"
 symbol = "try_send"
-unit = "local stream send attempt"
+unit = "local stream send attempt, direct and queued copies are alternatives"
+
+[[scope]]
+id = "net-stream-fused-pump"
+domain = "network"
+path = "kernel/compat/src/user/syscall/linux/stream_tx.rs"
+symbol = "pump"
+unit = "fused stream transfer, per-claim copy with explicit retry loop"
 
 [[scope]]
 id = "input-ring-drain"
@@ -137,7 +156,7 @@ id = "gpu-shadow-stage"
 domain = "gpu"
 path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
 symbol = "RenderFile::stage_exec_shadow"
-unit = "one BO's exact submission snapshot and upload"
+unit = "one BO's planned host-read ranges, pipelined upload, readback chunks kept"
 
 [[scope]]
 id = "gpu-shadow-delta"

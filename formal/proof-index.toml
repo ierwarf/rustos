@@ -23,6 +23,23 @@ harnesses = [
 depends_on = []
 
 [[proof]]
+id = "driver-domain-gpu-atlas-wire"
+kind = "kani"
+package = "driver-domain-protocol"
+source = "libs/driver-domain-protocol/src/verification_gpu.rs"
+symbol = "DvmGpuAtlasPoolHeader::is_valid"
+formal_model = "dvm-gpu-atlas-transport/DvmGpuAtlasTransport"
+scope = "bounded private GPU atlas wire records: pool-header slot bounds, damage-rectangle admission, render-command output containment, batch length fit"
+harnesses = [
+  "gpu_atlas_control_page_slot_offsets_stay_inside_their_own_arrays",
+  "gpu_atlas_damage_admission_is_in_bounds_disjoint_and_initial_is_full",
+  "gpu_atlas_pool_header_validity_bounds_every_slot_inside_the_region",
+  "gpu_render_batch_header_length_fits_the_atlas_command_slot",
+  "gpu_render_quad_command_admission_stays_inside_the_output",
+]
+depends_on = []
+
+[[proof]]
 id = "driver-domain-input-frame"
 kind = "kani"
 package = "driver-domain-protocol"

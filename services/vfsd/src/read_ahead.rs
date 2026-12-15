@@ -26,7 +26,15 @@ impl ReadAheadWindow {
                 (offset & !(PAGE_BYTES as u64 - 1), SMALL_STREAM_BYTES)
             }
             SMALL_STREAM_BYTES.. if offset.is_multiple_of(PAGE_BYTES as u64) => {
-                (offset, VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES)
+                // A positioned mmap/PE tail has no sequential cursor hint.
+                // Complete its final cache page, but do not turn each sparse
+                // 32–64 KiB mapping into half a MiB of speculative I/O.
+                let budget = if small_immutable_stream {
+                    VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES
+                } else {
+                    want.checked_next_multiple_of(PAGE_BYTES)?.min(VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES)
+                };
+                (offset, budget)
             }
             _ => return None,
         };
@@ -86,8 +94,11 @@ mod tests {
     }
 
     #[test]
-    fn large_fills_keep_the_previous_bound() {
-        let window = ReadAheadWindow::plan(10_000_000, 4096, 65536, false).unwrap();
+    fn positioned_fills_round_to_one_page_but_streams_keep_their_window() {
+        assert!(ReadAheadWindow::plan(10_000_000, 4096, 65536, false).is_none());
+        let tail = ReadAheadWindow::plan(10_000_000, 4096, 65500, false).unwrap();
+        assert_eq!(tail.len, 65536);
+        let window = ReadAheadWindow::plan(10_000_000, 4096, 65536, true).unwrap();
         assert_eq!(
             (window.offset, window.len),
             (4096, VFS_CLEAN_CACHE_MAX_SUPPLY_BYTES)

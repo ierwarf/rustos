@@ -2,9 +2,10 @@
 // uiserver owns normal display mode and GUI presentation policy. Ring0 keeps
 // DVM framebuffer registration validation and the fast present substrate.
 mod backend;
+mod display_mode;
 mod framebuffer;
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use display_mode::DisplayMode;
 
 use crate::transport_types::{
     DISPLAY_FRAMEBUFFER_FLAG_DVM_SCANOUT, DISPLAY_FRAMEBUFFER_FLAG_PRIMARY_PROVIDER,
@@ -14,11 +15,7 @@ use boot_protocol::{BootInfo, FramebufferInfo};
 
 use crate::user::abi::device::{DISPLAY_INFO_FLAG_DVM_SCANOUT, DISPLAY_INFO_FLAG_PRIMARY_PROVIDER};
 
-static USERSPACE_DISPLAY_MODE: AtomicU8 = AtomicU8::new(DISPLAY_MODE_BOOT_CONSOLE);
-
-const DISPLAY_MODE_BOOT_CONSOLE: u8 = 0;
-const DISPLAY_MODE_USER_TRANSITION: u8 = 1;
-const DISPLAY_MODE_USER_ACTIVE: u8 = 2;
+static USERSPACE_DISPLAY_MODE: DisplayMode = DisplayMode::new();
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GuiDisplayInfo {
@@ -172,7 +169,7 @@ pub fn present_userspace_frame_from_kernel_bgra8888(
     if presented == GuiPresentOutcome::Presented {
         finish_userspace_display_transition();
     } else if claimed_boot_console {
-        USERSPACE_DISPLAY_MODE.store(DISPLAY_MODE_BOOT_CONSOLE, Ordering::Release);
+        USERSPACE_DISPLAY_MODE.abort();
     }
     presented
 }
@@ -182,42 +179,25 @@ pub fn present_userspace_frame_rect_from_kernel_bgra8888(
     damage: GuiDamageRect,
 ) -> GuiPresentOutcome {
     let claimed_boot_console = begin_userspace_display_transition();
-    let presented = backend::present_bgra8888_rect_from_kernel(
-        frame,
-        self::framebuffer::FramebufferRect {
-            x: damage.x,
-            y: damage.y,
-            width: damage.width,
-            height: damage.height,
-        },
-    );
+    let presented = backend::present_bgra8888_rect_from_kernel(frame, damage);
     if presented == GuiPresentOutcome::Presented {
         finish_userspace_display_transition();
     } else if claimed_boot_console {
-        USERSPACE_DISPLAY_MODE.store(DISPLAY_MODE_BOOT_CONSOLE, Ordering::Release);
+        USERSPACE_DISPLAY_MODE.abort();
     }
     presented
 }
 
 pub fn is_userspace_display_active() -> bool {
-    USERSPACE_DISPLAY_MODE.load(Ordering::Acquire) != DISPLAY_MODE_BOOT_CONSOLE
+    USERSPACE_DISPLAY_MODE.is_active()
 }
 
 fn begin_userspace_display_transition() -> bool {
-    USERSPACE_DISPLAY_MODE
-        .compare_exchange(
-            DISPLAY_MODE_BOOT_CONSOLE,
-            DISPLAY_MODE_USER_TRANSITION,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
+    USERSPACE_DISPLAY_MODE.begin()
 }
 
 fn finish_userspace_display_transition() {
-    if USERSPACE_DISPLAY_MODE.swap(DISPLAY_MODE_USER_ACTIVE, Ordering::AcqRel)
-        != DISPLAY_MODE_USER_ACTIVE
-    {
+    if USERSPACE_DISPLAY_MODE.finish() {
         crate::debug::println!("userspace display active");
     }
 }
@@ -242,6 +222,23 @@ mod tests {
             ),
             DISPLAY_INFO_FLAG_PRIMARY_PROVIDER | DISPLAY_INFO_FLAG_DVM_SCANOUT
         );
+    }
+
+    /// Regression: a presenter that claimed the transition and then failed used to store
+    /// BOOT_CONSOLE unconditionally, rolling back a display another (claim-losing)
+    /// presenter had already activated.
+    #[test]
+    fn failed_claimant_does_not_roll_back_an_activated_display() {
+        let mode = super::DisplayMode::new();
+        assert!(mode.begin(), "first presenter claims the transition");
+        assert!(!mode.begin(), "overlapping presenter loses the claim");
+        assert!(mode.finish(), "the overlapping presenter's frame activates the display");
+        mode.abort();
+        assert!(mode.is_active(), "the failed claimant must not revert an active display");
+        let lone = super::DisplayMode::new();
+        assert!(lone.begin());
+        lone.abort();
+        assert!(!lone.is_active(), "a lone failed claimant returns to the boot console");
     }
 
     #[test]

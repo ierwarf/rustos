@@ -7,7 +7,9 @@ use rustos_user_abi::syscall::{
     NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
     NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
     NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
-    NET_BROKER_OP_STREAM_WAKE, NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
+    NET_BROKER_OP_STREAM_FUSE, NET_BROKER_OP_STREAM_UNFUSE, NET_BROKER_OP_STREAM_WAKE,
+    NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL, NET_BROKER_OP_UDP_RX_MAP,
+    NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
     ServiceCapability, net_broker_socket_publication_shape_valid,
 };
 
@@ -25,6 +27,13 @@ pub(super) fn syscall_linux_rustos_net_broker(args_ptr: u64) -> u64 {
 fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     match args.op {
         NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION => broker_prepare_socket_publication(args),
+        NET_BROKER_OP_UDP_RX_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
+            super::stream_tx::udp::map(args.arg0 as usize, args.arg1),
+        NET_BROKER_OP_UDP_RX_ATTACH if [args.arg3, args.arg4, args.arg5] == [0; 3] =>
+            super::stream_tx::udp::attach(args.arg0 as usize, args.arg1,
+                u32::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?),
+        NET_BROKER_OP_UDP_RX_CONTROL if [args.arg4, args.arg5] == [0; 2] =>
+            super::stream_tx::udp::control(args.arg0 as usize, args.arg1, args.arg2, args.arg3),
         NET_BROKER_OP_STREAM_SLOT_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
             stream_tx::slot_map(args.arg0 as usize, args.arg1),
         NET_BROKER_OP_STREAM_ATTACH if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
@@ -33,6 +42,10 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
             stream_tx::detach(args.arg0 as usize, args.arg1, args.arg2),
         NET_BROKER_OP_STREAM_WAKE if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
             stream_tx::wake(args.arg0),
+        NET_BROKER_OP_STREAM_FUSE if [args.arg4, args.arg5] == [0; 2] =>
+            stream_tx::fuse(args.arg0 as usize, args.arg1, args.arg2 as usize, args.arg3),
+        NET_BROKER_OP_STREAM_UNFUSE if [args.arg4, args.arg5] == [0; 2] =>
+            stream_tx::unfuse(args.arg0 as usize, args.arg1, args.arg2 as usize, args.arg3),
         NET_BROKER_OP_PACKET_BATCH_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
             stream_tx::packet_batch_map(args.arg0),
         NET_BROKER_OP_PACKET_STATUS => broker_packet_status(),

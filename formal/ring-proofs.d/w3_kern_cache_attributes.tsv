@@ -1,0 +1,59 @@
+# Per-CPU x86 cache attributes (cache_attributes.rs):
+# - w3_kern_cache_math (Kani, verbatim production constants): PAT/MTRR/CR0/physical-width bitmath.
+# - w3_kern_cache_baseline (Loom+Shuttle, MAX_VARIABLE_MTRRS=2, 2 fixed MTRRs): BSP capture & AP readback publication.
+source	w3_kern_cache_math	root	0	kani	kernel/mm/src/memory/cache_attributes.rs	PAT/MTRR/CR0/physical-width bitmath with exact production constants
+rule	w3_kern_cache_math	use core::arch::{asm, x86_64::__cpuid};	// Hardware CPUID/MSR/CR0/CR4 ops are excluded from pure bitmath Kani proofs.
+rule	w3_kern_cache_math	use x86_64::registers::model_specific::Msr;	// Hardware MSR access excluded from Kani bitmath proofs.
+rule	w3_kern_cache_math	const PAT_SLOT0_SHIFT: u32 = 0;	pub const PAT_SLOT0_SHIFT: u32 = 0;
+rule	w3_kern_cache_math	const PAT_SLOT2_SHIFT: u32 = 16;	pub const PAT_SLOT2_SHIFT: u32 = 16;
+rule	w3_kern_cache_math	const PAT_SLOT4_SHIFT: u32 = 32;	pub const PAT_SLOT4_SHIFT: u32 = 32;
+rule	w3_kern_cache_math	const PAT_ENTRY_MASK: u64 = 0xff;	pub const PAT_ENTRY_MASK: u64 = 0xff;
+rule	w3_kern_cache_math	const PAT_WRITE_BACK: u64 = 0x06;	pub const PAT_WRITE_BACK: u64 = 0x06;
+rule	w3_kern_cache_math	const PAT_UNCACHEABLE: u64 = 0x00;	pub const PAT_UNCACHEABLE: u64 = 0x00;
+rule	w3_kern_cache_math	const PAT_WRITE_COMBINING: u64 = 0x01;	pub const PAT_WRITE_COMBINING: u64 = 0x01;
+rule	w3_kern_cache_math	const CR0_NOT_WRITE_THROUGH: u64 = 1 << 29;	pub const CR0_NOT_WRITE_THROUGH: u64 = 1 << 29;
+rule	w3_kern_cache_math	const CR0_CACHE_DISABLE: u64 = 1 << 30;	pub const CR0_CACHE_DISABLE: u64 = 1 << 30;
+rule	w3_kern_cache_math	const CR0_CACHE_CONTROL_MASK: u64 = CR0_NOT_WRITE_THROUGH | CR0_CACHE_DISABLE;	pub const CR0_CACHE_CONTROL_MASK: u64 = CR0_NOT_WRITE_THROUGH | CR0_CACHE_DISABLE;
+rule	w3_kern_cache_math	const CPUID_FEATURE_MTRR: u32 = 1 << 12;	pub const CPUID_FEATURE_MTRR: u32 = 1 << 12;
+rule	w3_kern_cache_math	const CPUID_FEATURE_PAT: u32 = 1 << 16;	pub const CPUID_FEATURE_PAT: u32 = 1 << 16;
+rule	w3_kern_cache_math	const MAX_VARIABLE_MTRRS: usize = 255;	pub const MAX_VARIABLE_MTRRS: usize = 255;
+rule	w3_kern_cache_math	const MINIMUM_PHYSICAL_ADDRESS_BITS: u64 = 36;	pub const MINIMUM_PHYSICAL_ADDRESS_BITS: u64 = 36;
+rule	w3_kern_cache_math	const ARCHITECTURAL_PHYSICAL_ADDRESS_BITS: u64 = 52;	pub const ARCHITECTURAL_PHYSICAL_ADDRESS_BITS: u64 = 52;
+rule	w3_kern_cache_math	const fn pat_with_kernel_cache_contract(	pub const fn pat_with_kernel_cache_contract(
+rule	w3_kern_cache_math	const fn pat_entry(	pub const fn pat_entry(
+rule	w3_kern_cache_math	const fn pat_kernel_cache_contract_is_exact(	pub const fn pat_kernel_cache_contract_is_exact(
+rule	w3_kern_cache_math	const fn pat_initial_write_back_selector_is_admissible(	pub const fn pat_initial_write_back_selector_is_admissible(
+rule	w3_kern_cache_math	const fn cpu_memory_type_features_are_admissible(	pub const fn cpu_memory_type_features_are_admissible(
+rule	w3_kern_cache_math	const fn physical_address_limit_for_width(	pub const fn physical_address_limit_for_width(
+rule	w3_kern_cache_math	const fn mtrr_variable_count(	pub const fn mtrr_variable_count(
+rule	w3_kern_cache_math	const fn mtrr_capacity_is_admissible(	pub const fn mtrr_capacity_is_admissible(
+rule	w3_kern_cache_math	const fn cache_is_enabled(	pub const fn cache_is_enabled(
+rule	w3_kern_cache_math	const fn no_fill_cache_state(	pub const fn no_fill_cache_state(
+rule	w3_kern_cache_math	pub(super) fn max_physical_address() -> u64 {	#[cfg(any())] pub fn max_physical_address() -> u64 {
+rule	w3_kern_cache_math	fn read_cpuid1_edx() -> u32 {	#[cfg(any())] mod hw_excluded { use super::*; fn read_cpuid1_edx() -> u32 {
+rule	w3_kern_cache_math	#[cfg(test)]	} #[cfg(any())]
+
+source	w3_kern_cache_baseline	w3_kern_cache	0	loom,shuttle	kernel/mm/src/memory/cache_attributes.rs	BSP capture (EMPTY->CAPTURING->READY|REJECTED) and AP readback publication protocol
+rule	w3_kern_cache_baseline	use core::arch::{asm, x86_64::__cpuid};	use super::{BASELINE_STATE, BSP_FIXED_MTRRS, BSP_MTRR_CAP, BSP_MTRR_DEF_TYPE, BSP_PAT, BSP_VARIABLE_MTRR_BASES, BSP_VARIABLE_MTRR_MASKS, flush_tlb_without_global_pages, read_cpuid1_edx, read_cr0, read_cr4, read_msr, write_cr0, write_msr, writeback_and_invalidate_caches};
+rule	w3_kern_cache_baseline	use x86_64::registers::model_specific::Msr;	// Hardware MSR access supplied by the per-thread CPU register model in the shim.
+rule	w3_kern_cache_baseline	const MAX_VARIABLE_MTRRS: usize = 255;	pub const MAX_VARIABLE_MTRRS: usize = 2;
+rule	w3_kern_cache_baseline	const FIXED_MTRR_MSRS: [u32; 11] = [	pub const FIXED_MTRR_MSRS: [u32; 2] = [
+rule	w3_kern_cache_baseline	0x250, 0x258, 0x259, 0x268, 0x269, 0x26a, 0x26b, 0x26c, 0x26d, 0x26e, 0x26f,	0x250, 0x258,
+rule	w3_kern_cache_baseline	const BASELINE_EMPTY: u8 = 0;	pub const BASELINE_EMPTY: u8 = 0;
+rule	w3_kern_cache_baseline	const BASELINE_CAPTURING: u8 = 1;	pub const BASELINE_CAPTURING: u8 = 1;
+rule	w3_kern_cache_baseline	const BASELINE_READY: u8 = 2;	pub const BASELINE_READY: u8 = 2;
+rule	w3_kern_cache_baseline	const BASELINE_REJECTED: u8 = 3;	pub const BASELINE_REJECTED: u8 = 3;
+rule	w3_kern_cache_baseline	static BASELINE_STATE: AtomicU8 = AtomicU8::new(BASELINE_EMPTY);	#[cfg(any())] mod real_statics { use super::*; static BASELINE_STATE: AtomicU8 = AtomicU8::new(BASELINE_EMPTY);
+rule	w3_kern_cache_baseline	const fn pat_with_kernel_cache_contract(	} pub const fn pat_with_kernel_cache_contract(
+rule	w3_kern_cache_baseline	pub(super) fn max_physical_address() -> u64 {	#[cfg(any())] pub fn max_physical_address() -> u64 {
+rule	w3_kern_cache_baseline	static MAX_PHYSICAL_ADDRESS: AtomicU64 = AtomicU64::new(0);	// Unused in baseline publication proofs.
+rule	w3_kern_cache_baseline	fn read_cpuid1_edx() -> u32 {	#[cfg(any())] mod real_hw { use super::*; fn read_cpuid1_edx() -> u32 {
+rule	w3_kern_cache_baseline	fn reject_capture() -> bool {	} fn reject_capture() -> bool {
+rule	w3_kern_cache_baseline	pub(super) fn capture_boot_cpu_cache_attributes(	pub fn capture_boot_cpu_cache_attributes(
+rule	w3_kern_cache_baseline	pub(super) fn initialize_application_processor_cache_attributes(	pub fn initialize_application_processor_cache_attributes(
+
+proof	w3-kern-cache-pat-contract	kani	w3_kern_cache_math	w3_kern_cache_pat_contract_is_exact_and_preserves_other_slots	for ANY 64-bit PAT, pat_with_kernel_cache_contract sets slots 0/2/4 to WB/UC/WC, leaves slots 1/3/5/6/7 untouched, is idempotent, and pat_kernel_cache_contract_is_exact accepts iff observed == expected and slots 0/2/4 match
+proof	w3-kern-cache-mtrr-cr0-width	kani	w3_kern_cache_math	w3_kern_cache_mtrr_cr0_and_width_math_are_exact	for ANY u64 cap/cr0/width and u32 cpuid, mtrr_variable_count <= MAX_VARIABLE_MTRRS (255), no_fill_cache_state sets CD=1/NW=0 while preserving all other CR0 bits, cache_is_enabled checks CD==0 && NW==0, and physical_address_limit_for_width is a power of two in [2^36, 2^52]
+proof	w3-kern-cache-bsp-ap-publish	loom+shuttle	w3_kern_cache_baseline	w3_kern_cache_bsp_capture_publishes_complete_baseline_to_ap	an AP whose initialize_application_processor_cache_attributes returns true observes and restores the complete BSP MTRR/PAT baseline (never half-written zero words)
+proof	w3-kern-cache-single-bsp-writer	loom+shuttle	w3_kern_cache_baseline	w3_kern_cache_two_bsp_captures_admit_only_one_writer	two concurrent BSP capture calls admit at most one writer and leave BASELINE_READY with the winner's complete baseline
+proof	w3-kern-cache-rejected-terminal	loom+shuttle	w3_kern_cache_baseline	w3_kern_cache_rejected_capture_is_terminal_for_ap_and_retry	a rejected BSP capture transitions to terminal BASELINE_REJECTED so neither an AP nor a retry BSP capture succeeds

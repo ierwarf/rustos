@@ -1,0 +1,8 @@
+# DVM GPU watchdog lock-free arm/tighten/disarm/expire protocol (mirrored in C).
+source	dvm_gpu_watchdog	root	3	loom,shuttle	libs/driver-domain-protocol/src/gpu_watchdog.rs	DVM display GPU watchdog terminal-fired CAS and metadata publication protocol
+mirror	dvm_gpu_watchdog	driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-display.c	#define GPU_WATCHDOG_FIRED UINT64_MAX
+mirror	dvm_gpu_watchdog	driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-display.c	atomic_compare_exchange_strong_explicit(&watchdog->deadline_ns, &deadline,\n                GPU_WATCHDOG_FIRED, memory_order_acq_rel, memory_order_acquire)
+mirror	dvm_gpu_watchdog	driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-runtime.c	while (armed != 0U && armed != GPU_WATCHDOG_FIRED &&
+proof	dvm-gpu-watchdog-tighten	loom+shuttle	dvm_gpu_watchdog	dvm_gpu_watchdog_tighten_never_loosens_or_resurrects	tighten CAS monotonically lowers an armed deadline and never resurrects a disarmed or fired watchdog
+proof	dvm-gpu-watchdog-disarm-expire	loom+shuttle	dvm_gpu_watchdog	dvm_gpu_watchdog_disarm_and_expire_have_one_winner	concurrent disarm and expire yield at most one winner and a fired watchdog stays terminally fired
+proof	dvm-gpu-watchdog-rearm-metadata	loom+shuttle	dvm_gpu_watchdog	dvm_gpu_watchdog_rearm_never_tears_expired_metadata	re-arming across generations disarms first so an expiring watchdog never observes torn metadata

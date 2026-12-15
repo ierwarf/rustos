@@ -76,17 +76,19 @@ rg -Fq 'const SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS: usize = 3;' "$ipc_ops" || {
     echo "service endpoint stable-read bound drifted" >&2
     exit 1
 }
-# The lookup predicates moved into `ipc_ops/service_ownership.rs`; the
-# stable-read bound stays with the registry arrays in `ipc_ops.rs`.
+# Check both the bounded lookup and the production double-read it invokes.
 service_ownership=kernel/compat/src/user/syscall/linux/ipc_ops/service_ownership.rs
+service_publication=kernel/compat/src/user/syscall/linux/ipc_ops/service_publication.rs
 service_lookup_body=$(sed -n \
     '/^pub(super) fn service_endpoint_raw(/,/^pub(super) fn stable_service_endpoint_snapshot(/p' \
     "$service_ownership")
-if grep -Fq 'SERVICE_ENDPOINT_REGISTRY_MUTATION.lock()' <<<"$service_lookup_body"; then
+stable_read_body=$(sed -n '/^    pub(super) fn read_stable(/,/^    }/p' "$service_publication")
+if grep -Fq 'SERVICE_ENDPOINT_REGISTRY_MUTATION.lock()' <<<"$service_lookup_body$stable_read_body"; then
     echo "stable service endpoint lookup reacquired the global mutation lock" >&2
     exit 1
 fi
-grep -Fq 'epoch_before == epoch_after' <<<"$service_lookup_body" || {
+grep -Fq 'service_publication_words(index).read_stable(SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS)?' <<<"$service_lookup_body" &&
+    grep -Fq 'endpoint_before == endpoint_after && epoch_before == epoch_after' <<<"$stable_read_body" || {
     echo "service endpoint lookup lost its epoch-stability recheck" >&2
     exit 1
 }
@@ -628,13 +630,26 @@ rg -Fq 'write_current_user_slice(args.out_records_ptr, &records[..count])' \
     echo "input ingestion regressed to per-record user-copy validation" >&2
     exit 1
 }
+inputd_main=services/inputd/src/main.rs
+inputd_handoff=services/inputd/src/queue_handoff.rs
 for witness in \
-    'handoff: Mutex<InputQueueHandoff>' \
-    'handoff_changed: Condvar' \
-    'lock_input_queue_for_ingestion' \
-    'queue.handoff_changed.wait(handoff)' \
-    'if !handoff.ingestion_waiting'; do
-    rg -Fq "$witness" services/inputd/src/main.rs || {
+    'queue_handoff::QueueHandoff<InputQueue>' \
+    'InputQueueGuard::new(queue.reader()' \
+    'InputQueueGuard::new(queue.ingress()'; do
+    rg -Fq "$witness" "$inputd_main" || {
+        echo "inputd no longer uses the verified queue handoff: $witness" >&2
+        exit 1
+    }
+done
+# Check the implementation that the Loom/Shuttle witnesses now import.
+for witness in \
+    'ingestion_waiting: Mutex<bool>' \
+    'changed: Condvar' \
+    'self.changed.wait(waiting)' \
+    'if !*self.ingestion_waiting.lock().ok()?' \
+    '*self.ingestion_waiting.lock().ok()? = true;' \
+    'self.changed.notify_all();'; do
+    rg -Fq "$witness" "$inputd_handoff" || {
         echo "inputd lost its worker-first queue handoff: $witness" >&2
         exit 1
     }

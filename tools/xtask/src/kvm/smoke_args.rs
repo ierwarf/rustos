@@ -26,6 +26,8 @@ struct SmokeOptions {
     exercise_input: bool,
     exercise_network: bool,
     exercise_google_ping: bool,
+    net_bench: bool,
+    dvm_net_bench: bool,
     gui_dvm_surfaces: bool,
     dvm_network_shmem: bool,
     dvm_block_shmem: bool,
@@ -52,6 +54,8 @@ struct SmokeOptions {
     /// Boot Chrome with DVM networking + capture & verify non-blank rendered PPM pixels.
     chrome_web_probe: bool,
     chrome_gpu_launch_probe: bool,
+    chrome_4k_probe: Option<PathBuf>,
+    chrome_video_threads: Option<u8>,
     /// Percent of the host cores the run may use that are kept busy for the
     /// whole run (`--host-cpu-pressure`, see `kvm/host_pressure.rs`). `None`
     /// is the idle-host profile; `Some` is a distinct timing profile.
@@ -170,6 +174,8 @@ where
         exercise_input: false,
         exercise_network: false,
         exercise_google_ping: false,
+        net_bench: false,
+        dvm_net_bench: false,
         gui_dvm_surfaces: false,
         dvm_network_shmem: false,
         dvm_block_shmem: false,
@@ -184,6 +190,8 @@ where
         screendump: None,
         chrome_web_probe: false,
         chrome_gpu_launch_probe: false,
+        chrome_4k_probe: None,
+        chrome_video_threads: None,
         host_cpu_pressure: None,
         smp_formal_profile_override: None,
         smp_ring3_qualification: false,
@@ -252,6 +260,8 @@ where
             "--exercise-input" => options.exercise_input = true,
             "--exercise-network" => options.exercise_network = true,
             "--exercise-google-ping" => options.exercise_google_ping = true,
+            "--net-bench" => options.net_bench = true,
+            "--dvm-net-bench" => options.dvm_net_bench = true,
             "--gui-dvm-surfaces" => options.gui_dvm_surfaces = true,
             "--dvm-network-shmem" => options.dvm_network_shmem = true,
             "--dvm-block-shmem" => options.dvm_block_shmem = true,
@@ -298,6 +308,19 @@ where
             }
             "--chrome-web-probe" => options.chrome_web_probe = true,
             "--chrome-gpu-launch-probe" => options.chrome_gpu_launch_probe = true,
+            "--chrome-4k-probe" => {
+                if options.chrome_4k_probe.is_some() {
+                    bail!("--chrome-4k-probe was supplied more than once");
+                }
+                options.chrome_4k_probe = Some(PathBuf::from(next_value(&mut args, "--chrome-4k-probe")?));
+                options.chrome_gpu_launch_probe = true;
+            }
+            "--chrome-video-threads" => {
+                let count = next_value(&mut args, "--chrome-video-threads")?.parse::<u8>()?;
+                if !(1..=16).contains(&count) || options.chrome_video_threads.replace(count).is_some() {
+                    bail!("--chrome-video-threads accepts one count in 1..=16");
+                }
+            }
             "--host-cpu-pressure" => {
                 if options.host_cpu_pressure.is_some() {
                     bail!("--host-cpu-pressure was supplied more than once");
@@ -516,6 +539,9 @@ where
             options.expected_markers.push(String::from(CHROME_WINDOW_MARKER));
         }
     }
+    if options.chrome_video_threads.is_some() && options.chrome_4k_probe.is_none() {
+        bail!("--chrome-video-threads requires --chrome-4k-probe");
+    }
     if options.chrome_gpu_launch_probe {
         if options.chrome_web_probe || options.dvm_network_shmem || options.exercise_network
             || options.physical_gpu_bdf.is_some() || options.physical_usb_bdf.is_some()
@@ -530,8 +556,15 @@ where
         }
         options.launch_desktop = Some("chrome.desktop".to_owned());
         options.dvm_gpu_rpc = true;
-        options.hold_seconds.get_or_insert(15);
-        options.expected_markers.push(CHROME_GPU_PASS.to_owned());
+        if options.chrome_4k_probe.is_some() {
+            if options.screendump.is_some() || options.min_ui_fps.is_some() {
+                bail!("--chrome-4k-probe cannot combine with live scanout capture or synthetic UI load");
+            }
+            options.expected_markers.push(CHROME_4K_PASS.to_owned());
+        } else {
+            options.hold_seconds.get_or_insert(15);
+            options.expected_markers.push(CHROME_GPU_PASS.to_owned());
+        }
         options.expected_dvm_markers.push(CHROME_GPU_EXTERNAL_DRAW.to_owned());
     }
     if options.screendump.is_some() {
@@ -902,6 +935,12 @@ where
     }
     if options.exercise_google_ping && !options.exercise_network {
         bail!("--exercise-google-ping requires --exercise-network");
+    }
+    if options.net_bench && !options.exercise_network {
+        bail!("--net-bench requires --exercise-network");
+    }
+    if options.dvm_net_bench && !options.net_bench {
+        bail!("--dvm-net-bench requires --net-bench");
     }
     if options.exercise_network && options.physical_gpu_bdf.is_some() {
         bail!("--exercise-network cannot use --physical-gpu: physical GPU topology has -net none");

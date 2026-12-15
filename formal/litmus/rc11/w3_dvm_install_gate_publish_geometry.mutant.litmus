@@ -1,0 +1,15 @@
+C W3DvmInstallGatePublishGeometryMutant
+"Mutant: relaxing Release/Acquire on INSTALLED lets a reader observe INSTALLED=1 with uninitialized geometry"
+{ geom=0; installed=0; }
+
+P0(atomic_int *geom, atomic_int *installed) {
+    atomic_store_explicit(geom, 1, memory_order_relaxed);
+    atomic_store_explicit(installed, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *geom, atomic_int *installed) {
+    int ok = atomic_load_explicit(installed, memory_order_relaxed);
+    int g = atomic_load_explicit(geom, memory_order_relaxed);
+}
+
+exists (1:ok=1 /\ 1:g=0)

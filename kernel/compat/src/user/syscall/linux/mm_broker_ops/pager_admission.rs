@@ -126,7 +126,7 @@ fn fault_endpoint() -> Option<PagerEndpointCapabilityWire> {
 /// service-endpoint registry lock, so every eligible anonymous `mmap` could
 /// acquire that lock up to five times and contend with service registration
 /// and lookup on a hot path.
-fn in_pager_control_graph(target_pid: u64, policy: PagerAnonymousPolicyWire) -> bool {
+pub(super) fn in_pager_control_graph(target_pid: u64, policy: PagerAnonymousPolicyWire) -> bool {
     // Which services stay wired is a judgement about boot-time memory
     // behaviour, not a mechanism, so the list comes from the published policy
     // rather than a ring0 constant. Ring0 answers anonymous faults itself now,

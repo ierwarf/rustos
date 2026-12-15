@@ -30,6 +30,7 @@ use super::nt_dispatch::{
     linux_errno_to_ntstatus, read_stack_arg, write_io_status, write_user_u32_checked,
     write_user_u64,
 };
+use super::afd_args;
 use super::sync;
 use crate::multitask;
 use crate::user::process_state::{Win32AfdSocketObject, Win32NsiHandleObject};
@@ -217,7 +218,9 @@ fn afd_map_wsabufs(buffers_ptr: u64, count: u32) -> Result<Vec<(u64, usize)>, u6
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as u64 {
         let mut raw = [0_u8; 16];
-        usermem::copy_from_current_user_exact(buffers_ptr + i * 16, &mut raw)
+        let record = afd_args::record_ptr(buffers_ptr, 0, i as usize)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        usermem::copy_from_current_user_exact(record, &mut raw)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
         let len = u32::from_le_bytes(raw[0..4].try_into().unwrap_or([0; 4])) as usize;
         let buf_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
@@ -368,11 +371,9 @@ fn afd_bind(
     let Some(fd) = sock.fd else {
         return STATUS_DEVICE_NOT_READY;
     };
-    if in_buf == 0 || in_len <= 4 {
+    let Some((addr_ptr, addr_len)) = afd_args::bind_addr(in_buf, in_len) else {
         return STATUS_INVALID_PARAMETER;
-    }
-    let addr_ptr = in_buf + 4;
-    let addr_len = (in_len - 4) as u64;
+    };
     let res = vfs_meta::syscall_linux_net6(
         SYSCALL_OFFLOAD_OP_LINUX_BIND,
         fd,
@@ -435,14 +436,17 @@ fn afd_connect(handle: u64, in_buf: u64, in_len: usize) -> u64 {
     if usermem::copy_from_current_user_exact(in_buf, &mut hdr).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
-    let addr_len = i32::from_le_bytes(hdr[0..4].try_into().unwrap_or([0; 4])) as usize;
-    if addr_len == 0 || 8 + addr_len > in_len {
+    let raw_len = i32::from_le_bytes(hdr[0..4].try_into().unwrap_or([0; 4]));
+    let Some(addr_len) = afd_args::connect_addr_len(raw_len, in_len) else {
         return STATUS_INVALID_PARAMETER;
-    }
+    };
+    let Some(addr_ptr) = in_buf.checked_add(afd_args::CONNECT_HEADER_BYTES as u64) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     let res = vfs_meta::syscall_linux_net6(
         SYSCALL_OFFLOAD_OP_LINUX_CONNECT,
         fd,
-        in_buf + 8,
+        addr_ptr,
         addr_len as u64,
         0,
         0,
@@ -773,9 +777,9 @@ fn afd_poll(
     }
     let timeout_100ns = i64::from_le_bytes(hdr[0..8].try_into().unwrap_or([0; 8]));
     let count = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4])) as usize;
-    if count == 0 || count > 64 || 16 + count * 16 > in_len || 16 + count * 16 > out_len {
+    let Some(reply_bytes) = afd_args::poll_bytes(count, in_len, out_len) else {
         return STATUS_INVALID_PARAMETER;
-    }
+    };
     let timeout_ms: u64 = if timeout_100ns == 0 {
         0
     } else if timeout_100ns < 0 {
@@ -784,13 +788,16 @@ fn afd_poll(
         16
     };
 
-    let mut out_entries = vec![0_u8; 16 + count * 16];
+    let mut out_entries = vec![0_u8; reply_bytes];
     out_entries[0..16].copy_from_slice(&hdr);
 
     for i in 0..count {
-        let off = 16 + i * 16;
+        let off = afd_args::POLL_HEADER_BYTES + i * afd_args::RECORD_BYTES;
         let mut ent = [0_u8; 16];
-        if usermem::copy_from_current_user_exact(in_buf + off as u64, &mut ent).is_err() {
+        let Some(record) = afd_args::record_ptr(in_buf, afd_args::POLL_HEADER_BYTES, i) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if usermem::copy_from_current_user_exact(record, &mut ent).is_err() {
             return STATUS_INVALID_PARAMETER;
         }
         let sock_handle = u64::from_le_bytes(ent[0..8].try_into().unwrap_or([0; 8]));

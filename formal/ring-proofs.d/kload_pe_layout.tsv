@@ -1,0 +1,5 @@
+# PE64 loader section placement and export-table bounds (services/loaderd/src/pe_layout.rs).
+source	kload_pe_layout	root	3	kani	services/loaderd/src/pe_layout.rs	PE section copy/map window and export-table bounds
+proof	kload-pe-section-layout	kani	kload_pe_layout	kload_pe_section_layout_stays_inside_the_image	an accepted section copy window and page-mapped window lie inside the page-aligned image and cover the section
+proof	kload-pe-export-tables	kani	kload_pe_layout	kload_pe_export_tables_fit_is_exact	export_tables_fit is true exactly when every table entry byte lies inside the image
+proof	kload-pe-export-index	kani	kload_pe_layout	kload_pe_export_forwarder_and_ordinal_index_are_exact	export_is_forwarder and export_ordinal_index match their u64 specification with no wrap

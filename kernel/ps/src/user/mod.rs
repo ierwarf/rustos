@@ -6,6 +6,7 @@ pub mod alarm;
 pub mod handles;
 pub mod linux;
 pub mod local_wait;
+pub(crate) mod mapping_range;
 pub mod memfd;
 pub mod memlock;
 pub mod page_lease;

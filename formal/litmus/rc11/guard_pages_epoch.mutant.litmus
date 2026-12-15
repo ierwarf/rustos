@@ -1,0 +1,15 @@
+C GuardPagesEpochMutant
+"An Acquire load of the reader count (the former begin_write) admits the missed registration"
+{ epoch=0; readers=0; }
+
+P0(atomic_int *epoch, atomic_int *readers) {
+    atomic_fetch_add_explicit(epoch, 1, memory_order_seq_cst);
+    int n = atomic_load_explicit(readers, memory_order_acquire);
+}
+
+P1(atomic_int *epoch, atomic_int *readers) {
+    atomic_fetch_add_explicit(readers, 1, memory_order_seq_cst);
+    int e = atomic_load_explicit(epoch, memory_order_seq_cst);
+}
+
+exists (0:n=0 /\ 1:e=0)

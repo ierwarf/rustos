@@ -197,7 +197,9 @@ pub(super) fn validate_request(received: usize, request: &NetdIpcRequest) -> Res
         || expected_len != Some(received)
         || received > size_of::<NetdIpcRequest>()
         || request.version != NETD_IPC_ABI_VERSION
-        || request.flags != 0
+        || (request.flags != 0
+            && (request.flags != rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF
+                || !matches!(request.op, SYSCALL_OFFLOAD_OP_LINUX_RECVFROM | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG)))
         || request.reserved1 != 0
         || request.deadline_ns == 0
         || request.tid == 0

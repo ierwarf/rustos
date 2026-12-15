@@ -1,0 +1,10 @@
+# pagerd multi-worker fault pool gate and PagerState spinlock.
+source	pagerd_worker_gate	root	3	loom,shuttle	services/pagerd/src/worker_gate.rs	pagerd worker-slot CAS claim, endpoint publication, and PagerState Acquire/Release lock
+rule	pagerd_worker_gate	pub const EXTRA_FAULT_WORKERS: usize = 3;	pub const EXTRA_FAULT_WORKERS: usize = 2;
+rule	pagerd_worker_gate	[const { AtomicBool::new(false) }; EXTRA_FAULT_WORKERS]	core::array::from_fn(|_| AtomicBool::new(false))
+mirror	pagerd_worker_gate	services/pagerd/src/main.rs	WORKER_GATE.publish_endpoint(endpoint);
+mirror	pagerd_worker_gate	services/pagerd/src/main.rs	PAGER_LOCK.with_lock(|| {
+mirror	pagerd_worker_gate	services/pagerd/src/main.rs	if !WORKER_GATE.try_claim_slot(idx) {
+proof	pagerd-worker-slot-claim	loom+shuttle	pagerd_worker_gate	pagerd_worker_slot_claim_is_exclusive_and_rolls_back_on_error	concurrent worker spawns claim each stack slot at most once and failed spawns cleanly release it for retry
+proof	pagerd-state-lock-exclusion	loom+shuttle	pagerd_worker_gate	pagerd_state_lock_enforces_mutual_exclusion_and_visibility	PagerStateLock enforces mutual exclusion and publishes shared state updates across concurrent fault workers
+proof	pagerd-endpoint-publish	loom+shuttle	pagerd_worker_gate	pagerd_endpoint_publication_is_visible_to_workers	initializing shared state before publish_endpoint makes both endpoint and state visible to workers

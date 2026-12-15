@@ -28,7 +28,16 @@ use driver_domain_protocol::{
 use kernel_ps::api::handles::{BufferCapability, app_buffer_pool};
 use spin::Mutex;
 
-static APERTURE_VERIFIED: AtomicBool = AtomicBool::new(false);
+#[path = "app_buffer_state.rs"]
+mod state;
+
+pub use state::AppBufferTransportError;
+use state::{ApertureLatch, MailboxState, next_scrub_chunk, scrub_commit_fence};
+
+const _: () = assert!(state::APP_BUFFER_APERTURE_BYTES == DVM_APP_BUFFER_APERTURE_BYTES);
+const _: () = assert!(state::APP_BUFFER_PAGE_BYTES == DVM_APP_BUFFER_PAGE_BYTES);
+
+static APERTURE: ApertureLatch = ApertureLatch::new();
 
 /// The app aperture begins exactly where the atlas pixel pool ends; both bases
 /// follow the end of guest RAM (see `gui_dvm_pixel_region_phys_addr`).
@@ -43,32 +52,24 @@ pub(super) fn verify_aperture() {
     let Some(aperture_base) = app_buffer_phys_addr() else {
         return;
     };
-    if aperture_base % DVM_APP_BUFFER_PAGE_BYTES != 0
-        || kernel_mm::api::phys::range_overlaps_boot_usable(
-            aperture_base,
-            DVM_APP_BUFFER_APERTURE_BYTES,
-        )
-    {
+    if !ApertureLatch::is_valid_base(aperture_base) {
         return;
     }
-    if super::pmem_config::has_exact_range(aperture_base, DVM_APP_BUFFER_APERTURE_BYTES) {
-        // ORDERING: Release publishes the one-way verified latch after the overlap and exact-range checks above;
-        // it is stored once under the display installation claim and never cleared, so an Acquire reader
-        // (aperture_phys, begin) that sees `true` may compute the physical base.
-        APERTURE_VERIFIED.store(true, Ordering::Release);
-    }
+    let overlaps = kernel_mm::api::phys::range_overlaps_boot_usable(
+        aperture_base,
+        DVM_APP_BUFFER_APERTURE_BYTES,
+    );
+    let exact = !overlaps
+        && super::pmem_config::has_exact_range(aperture_base, DVM_APP_BUFFER_APERTURE_BYTES);
+    let _ = APERTURE.try_verify(aperture_base, overlaps, exact);
 }
 
 /// Physical base for a verified aperture offset range, or `None`.
 pub fn aperture_phys(offset: u64, len: u64) -> Option<u64> {
-    // ORDERING: Acquire pairs with the Release store in verify_aperture; an unverified aperture yields no address.
-    if !APERTURE_VERIFIED.load(Ordering::Acquire) || len == 0 {
+    if !APERTURE.is_verified() {
         return None;
     }
-    let end = offset.checked_add(len)?;
-    (end <= DVM_APP_BUFFER_APERTURE_BYTES)
-        .then(|| app_buffer_phys_addr()?.checked_add(offset))
-        .flatten()
+    APERTURE.resolve_phys(app_buffer_phys_addr(), offset, len)
 }
 
 /// Bounded copy out of the verified aperture. The caller holds a mapping hold
@@ -96,56 +97,17 @@ pub fn scrub_range(offset: u64, len: u64) -> bool {
     };
     let base = crate::memory::higher_half_addr(phys) as *mut u8;
     let mut done = 0u64;
-    while done < len {
-        let chunk = (len - done).min(1 << 20) as usize;
+    while let Some(chunk) = next_scrub_chunk(done, len) {
         // SAFETY: the verified aperture is reserved WB memory outside the
         // allocator, and this range is exclusively quarantined by custody.
-        unsafe { ptr::write_bytes(base.add(done as usize), 0, chunk) };
-        done += chunk as u64;
+        unsafe { ptr::write_bytes(base.add(done as usize), 0, chunk as usize) };
+        done += chunk;
     }
-    // ORDERING: SeqCst fence completes the zeroing stores before the caller's later custody transition that
-    // returns the range to the pool, so no reuse can observe pre-scrub bytes.
-    fence(Ordering::SeqCst);
+    scrub_commit_fence();
     true
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AppBufferTransportError {
-    Unavailable,
-    Busy,
-    Invalid,
-    Stale,
-    Exhausted,
-    Provider(i64),
-}
-
-struct Pending {
-    sequence: u64,
-    kind: u64,
-    context_epoch: u32,
-    capability: BufferCapability,
-}
-
-struct Mailbox {
-    sequence: u64,
-    pending: Option<Pending>,
-}
-
-static MAILBOX: Mutex<Mailbox> = Mutex::new(Mailbox {
-    sequence: 0,
-    pending: None,
-});
-
-fn clear_stale_pending(mailbox: &mut Mailbox) {
-    // ORDERING: Acquire loads pair with the Release/SeqCst stores of TRANSPORT_REVOKED (revoke_transport, install) and the
-    // Release store of GPU_CONTEXT_EPOCH (epoch reset); the pending slot is dropped only under the MAILBOX lock.
-    if let Some(pending) = mailbox.pending.as_ref()
-        && (TRANSPORT_REVOKED.load(Ordering::Acquire)
-            || GPU_CONTEXT_EPOCH.load(Ordering::Acquire) != pending.context_epoch)
-    {
-        let _ = mailbox.pending.take();
-    }
-}
+static MAILBOX: Mutex<MailboxState<BufferCapability>> = Mutex::new(MailboxState::new());
 
 /// The caller holds the exact live service-publication lease until this
 /// operation has published. Geometry is policy-selected; range and identity
@@ -161,24 +123,13 @@ pub fn begin(
         drain_dvm_control();
     }
     let mut mailbox = MAILBOX.lock();
-    clear_stale_pending(&mut mailbox);
-    if mailbox.pending.is_some() {
-        return Err(AppBufferTransportError::Busy);
-    }
-    // ORDERING: Acquire loads pair with the Release stores of INSTALLED, TRANSPORT_REVOKED and
-    // GUI_DVM_PEER_READY (install, revoke_transport, drain_dvm_control); a revoked or unready peer gets no request.
-    if !INSTALLED.load(Ordering::Acquire)
-        || TRANSPORT_REVOKED.load(Ordering::Acquire)
-        || !GUI_DVM_PEER_READY.load(Ordering::Acquire)
-    {
-        return Err(AppBufferTransportError::Unavailable);
-    }
-    // ORDERING: Acquire pairs with the Release epoch store in the reset service; the epoch is recorded under the MAILBOX
-    // lock so take/pending can detect a reset that happened after publication. APERTURE_VERIFIED pairs with verify_aperture.
-    let context_epoch = GPU_CONTEXT_EPOCH.load(Ordering::Acquire);
-    if !APERTURE_VERIFIED.load(Ordering::Acquire) {
-        return Err(AppBufferTransportError::Unavailable);
-    }
+    let (sequence, context_epoch) = mailbox.admit_begin(
+        &INSTALLED,
+        &TRANSPORT_REVOKED,
+        &GUI_DVM_PEER_READY,
+        &GPU_CONTEXT_EPOCH,
+        &APERTURE,
+    )?;
     let id = capability.identity();
     if id.owner.generation != record.provider_generation || id.allocation != record.allocation {
         return Err(AppBufferTransportError::Invalid);
@@ -192,10 +143,6 @@ pub fn begin(
     let bytes = record.encode().ok_or(AppBufferTransportError::Invalid)?;
     // Every fallible step precedes the revoke so a failure never leaves the
     // capability revoked with no request published to the provider.
-    let sequence = mailbox
-        .sequence
-        .checked_add(1)
-        .ok_or(AppBufferTransportError::Exhausted)?;
     if revoke {
         pool.revoke(id)
             .map_err(|_| AppBufferTransportError::Stale)?;
@@ -206,13 +153,7 @@ pub fn begin(
     } else {
         DVM_APP_BUFFER_REQUEST_EXPORT
     };
-    mailbox.pending = Some(Pending {
-        sequence,
-        kind,
-        context_epoch,
-        capability: capability.clone(),
-    });
-    mailbox.sequence = sequence;
+    mailbox.commit_begin(sequence, kind, context_epoch, capability.clone());
     write_bytes(DVM_APP_BUFFER_REQUEST_RECORD_OFFSET, &bytes);
     write_u64(DVM_APP_BUFFER_REQUEST_KIND_OFFSET, kind);
     write_u64(DVM_APP_BUFFER_REQUEST_SEQUENCE_OFFSET, sequence);
@@ -237,18 +178,12 @@ pub fn pending(sequence: u64) -> Result<bool, AppBufferTransportError> {
     // ORDERING: Acquire pairs with the Release store of INSTALLED in install (see begin).
     if INSTALLED.load(Ordering::Acquire) { drain_dvm_control(); }
     let mailbox = MAILBOX.lock();
-    let pending = mailbox.pending.as_ref().ok_or(AppBufferTransportError::Stale)?;
-    if pending.sequence != sequence { return Err(AppBufferTransportError::Stale); }
-    // ORDERING: Acquire loads pair with the stores in revoke_transport/drain_dvm_control/the epoch reset (see take); this
-    // read-only observation consumes nothing, so a stale answer is retried by the caller's wait loop.
-    if TRANSPORT_REVOKED.load(Ordering::Acquire) || !GUI_DVM_PEER_READY.load(Ordering::Acquire) {
-        return Err(AppBufferTransportError::Unavailable);
-    }
-    // ORDERING: Acquire pairs with the Release epoch store in the reset service; a response read after an epoch change
-    // belongs to a retired provider session, so the caller sees Stale rather than a mixed-epoch answer.
-    if GPU_CONTEXT_EPOCH.load(Ordering::Acquire) != pending.context_epoch {
-        return Err(AppBufferTransportError::Stale);
-    }
+    mailbox.check_pending(
+        sequence,
+        &TRANSPORT_REVOKED,
+        &GUI_DVM_PEER_READY,
+        &GPU_CONTEXT_EPOCH,
+    )?;
     Ok(read_u64(DVM_APP_BUFFER_RESPONSE_SEQUENCE_OFFSET) != sequence)
 }
 
@@ -261,38 +196,17 @@ pub fn take(sequence: u64) -> Result<Option<BufferCapability>, AppBufferTranspor
         drain_dvm_control();
     }
     let mut mailbox = MAILBOX.lock();
-    let pending = mailbox
-        .pending
-        .as_ref()
-        .ok_or(AppBufferTransportError::Stale)?;
-    if pending.sequence != sequence {
-        return Err(AppBufferTransportError::Stale);
-    }
-    // ORDERING: Acquire loads pair with the Release stores in revoke_transport/drain_dvm_control; a response from a
-    // revoked or prior-epoch peer is never accepted and drops the stalled mailbox slot.
-    if TRANSPORT_REVOKED.load(Ordering::Acquire) {
-        let _ = mailbox.pending.take();
-        return Err(AppBufferTransportError::Unavailable);
-    }
-    // ORDERING: Acquire pairs with the Release epoch store in the reset service (see above); the epoch recorded at
-    // publication must still be current, otherwise the mailbox slot is dropped and the caller sees Stale.
-    if GPU_CONTEXT_EPOCH.load(Ordering::Acquire) != pending.context_epoch {
-        let _ = mailbox.pending.take();
-        return Err(AppBufferTransportError::Stale);
-    }
-    // ORDERING: Acquire pairs with the Release PEER_READY stores in drain_dvm_control/revoke_transport; an unready peer's
-    // response region is not read, and the request stays pending for the caller's timeout path.
-    if !GUI_DVM_PEER_READY.load(Ordering::Acquire) {
-        return Err(AppBufferTransportError::Unavailable);
-    }
-    if read_u64(DVM_APP_BUFFER_RESPONSE_SEQUENCE_OFFSET) != sequence {
+    let Some((pending, status)) = mailbox.try_take(
+        sequence,
+        &TRANSPORT_REVOKED,
+        &GUI_DVM_PEER_READY,
+        &GPU_CONTEXT_EPOCH,
+        || read_u64(DVM_APP_BUFFER_RESPONSE_SEQUENCE_OFFSET) == sequence,
+        || read_u64(DVM_APP_BUFFER_RESPONSE_STATUS_OFFSET) as i64,
+    )?
+    else {
         return Ok(None);
-    }
-    // ORDERING: Acquire fence between the response sequence read and the status read; pairs with the provider
-    // publishing the status word before its sequence word, so status is read only for a completed response.
-    fence(Ordering::Acquire);
-    let status = read_u64(DVM_APP_BUFFER_RESPONSE_STATUS_OFFSET) as i64;
-    let pending = mailbox.pending.take().expect("pending mailbox transaction");
+    };
     crate::debug::record_milestone(
         crate::debug::LogCategory::Display,
         if pending.kind == DVM_APP_BUFFER_REQUEST_REVOKE {
@@ -323,13 +237,12 @@ pub(super) fn insert_pending_for_test(
     capability: &BufferCapability,
 ) -> u64 {
     let mut mailbox = MAILBOX.lock();
-    mailbox.pending = Some(Pending {
+    mailbox.commit_begin(
         sequence,
-        kind: DVM_APP_BUFFER_REQUEST_EXPORT,
+        DVM_APP_BUFFER_REQUEST_EXPORT,
         context_epoch,
-        capability: capability.clone(),
-    });
-    mailbox.sequence = sequence;
+        capability.clone(),
+    );
     sequence
 }
 
@@ -341,7 +254,7 @@ pub(super) fn has_pending_for_test() -> bool {
 #[cfg(test)]
 pub(super) fn clear_stale_pending_for_test() {
     let mut mailbox = MAILBOX.lock();
-    clear_stale_pending(&mut mailbox);
+    mailbox.clear_stale_pending(&TRANSPORT_REVOKED, &GPU_CONTEXT_EPOCH);
 }
 
 #[cfg(test)]

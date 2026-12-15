@@ -36,7 +36,11 @@ pub const DVM_GPU_RENDER_MAX_IN_FLIGHT: u32 = 3;
 pub const DVM_GPU_FRAME_TARGET_US: u32 = 16_667;
 /// Hard upper bound for one private compositor submission. Only this bounded
 /// timeout (or an explicit device/context error) invalidates the epoch.
-pub const DVM_GPU_RENDER_MAX_BUDGET_US: u32 = 50_000;
+/// Kept distinct from `DVM_GPU_FRAME_TARGET_US` (16,667 us) and the UI
+/// input-to-present performance gate (50,000 us) so transient host GPU or
+/// virglrenderer contention spikes (e.g. WebGL2 execbuffers) do not kill the
+/// display compositor while genuine GPU hangs still terminate within 500 ms.
+pub const DVM_GPU_RENDER_MAX_BUDGET_US: u32 = 500_000;
 /// The first `DVM_GPU_COLD_SUBMIT_COUNT` submissions of a context epoch
 /// (`submit_value <= count`; submit values are strictly sequential from 1)
 /// compile host shaders and fault in host GPU state, and on a loaded host
@@ -44,7 +48,7 @@ pub const DVM_GPU_RENDER_MAX_BUDGET_US: u32 = 50_000;
 /// effective render budget is raised to `DVM_GPU_COLD_RENDER_BUDGET_US`.
 /// Both the Linux relay and `DvmGpuTimeline` derive it from the same
 /// `dvm_gpu_effective_budget_us`, so a cold frame is never accepted by one
-/// side and rejected by the other. Steady-state frames keep the 50 ms bound.
+/// side and rejected by the other.
 pub const DVM_GPU_COLD_SUBMIT_COUNT: u64 = 2;
 pub const DVM_GPU_COLD_RENDER_BUDGET_US: u32 = 500_000;
 pub const DVM_GPU_PIPELINE_PRIME_MAX_US: u32 = 500_000;
@@ -1245,6 +1249,8 @@ impl DvmGpuAtlasCompletion {
             && self.flags == DVM_GPU_ATLAS_COMPLETION_REQUIRED_FLAGS
             && self.generation != 0
             && self.sequence != 0
+            && self.render.is_valid()
+            && self.present.is_valid()
             && self.render.status == DvmGpuRenderCompletionStatus::Completed
             && self.render.context_id == self.present.context_id
             && self.render.context_epoch == self.present.context_epoch
@@ -1651,4 +1657,68 @@ pub(crate) fn align_up_gpu_u64(value: u64, alignment: u64) -> Option<u64> {
     value
         .checked_add(alignment - 1)
         .map(|rounded| rounded / alignment * alignment)
+}
+
+#[cfg(test)]
+mod gpu_completion_tests {
+    use super::*;
+
+    fn valid_atlas_completion() -> DvmGpuAtlasCompletion {
+        DvmGpuAtlasCompletion {
+            slot: 1,
+            flags: DVM_GPU_ATLAS_COMPLETION_REQUIRED_FLAGS,
+            generation: 2,
+            sequence: 3,
+            render: DvmGpuRenderCompletion {
+                context_id: 1,
+                context_epoch: 1,
+                status: DvmGpuRenderCompletionStatus::Completed,
+                output_index: 1,
+                submit_value: 4,
+                completion_value: 4,
+                render_time_ns: 1_000,
+                release_value: 4,
+            },
+            present: DvmGpuPresentCompletion {
+                context_id: 1,
+                context_epoch: 1,
+                output_index: 1,
+                submit_value: 4,
+                present_value: 4,
+                previous_submit_value: 3,
+                present_time_ns: 2_000,
+            },
+        }
+    }
+
+    #[test]
+    fn atlas_completion_is_valid_rejects_invalid_inner_render_and_present_records() {
+        let base = valid_atlas_completion();
+        assert!(base.is_valid());
+        assert_eq!(DvmGpuAtlasCompletion::decode(&base.encode()), Some(base));
+
+        let mut bad_output = base;
+        bad_output.render.output_index = DVM_GPU_RENDER_MAX_IN_FLIGHT;
+        bad_output.present.output_index = DVM_GPU_RENDER_MAX_IN_FLIGHT;
+        assert!(!bad_output.is_valid());
+
+        let mut zero_ctx = base;
+        zero_ctx.render.context_id = 0;
+        zero_ctx.present.context_id = 0;
+        assert!(!zero_ctx.is_valid());
+
+        let mut zero_render_ns = base;
+        zero_render_ns.render.render_time_ns = 0;
+        assert!(!zero_render_ns.is_valid());
+
+        let mut bad_prev = base;
+        bad_prev.present.previous_submit_value = bad_prev.present.submit_value;
+        assert!(!bad_prev.is_valid());
+
+        let mut mismatched_completion = base;
+        mismatched_completion.render.completion_value = 99;
+        mismatched_completion.render.release_value = 99;
+        mismatched_completion.present.present_value = 99;
+        assert!(!mismatched_completion.is_valid());
+    }
 }

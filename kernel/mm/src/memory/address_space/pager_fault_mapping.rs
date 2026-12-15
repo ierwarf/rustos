@@ -216,6 +216,74 @@ pub fn map_current_prepared_pager_fault_frame_at(
     result
 }
 
+/// Lock-free, allocation-free installation of an already-resident cached private
+/// file page (`FrameSourcePin`) as a read-only COW leaf under a held VMA
+/// install permit. Returns `Ok(true)` if this CPU installed the leaf,
+/// `Ok(false)` if another thread already installed a present leaf, or `Err`
+/// when the caller should fall back to normal context (e.g. mapping-pool
+/// growth or job quota limit).
+pub fn map_current_prepared_cached_file_cow_at(
+    start: VirtAddr,
+    flags: PageTableFlags,
+    policy: ExecMemoryPolicy,
+    source: &crate::memory::frame_source::FrameSourcePin,
+) -> Result<bool, AddressSpaceError> {
+    use crate::memory::frame_capability::{FRAME_RIGHT_EXECUTE, FRAME_RIGHT_READ};
+    validate_user_page_range(start, 1)?;
+    let frame_phys = source.frame_phys();
+    if frame_phys == 0 || !frame_phys.is_multiple_of(PAGE_4KIB_U64) {
+        return Err(AddressSpaceError::InvalidFrameOwnership);
+    }
+    let checked = normalize_user_page_flags_with_policy(flags, policy)?;
+    let mut needed = FRAME_RIGHT_READ;
+    if !checked.contains(PageTableFlags::NO_EXECUTE) {
+        needed |= FRAME_RIGHT_EXECUTE;
+    }
+    if !source.permits(needed) {
+        return Err(AddressSpaceError::ProtectionViolation);
+    }
+    let cow_flags = checked
+        .difference(PageTableFlags::WRITABLE)
+        .union(ROOT_OWNED_USER_LEAF | COW_USER_LEAF);
+    let root = kernel_vm::current_root_phys();
+    let root_phys = root.as_u64();
+    let backing = source.backing_identity();
+    with_prepared_user_leaf_atomic(root, start, |leaf| {
+        if !phys::root_admits(root_phys, 1) {
+            return Err(AddressSpaceError::OutOfFrames);
+        }
+        let Some(ticket) = phys::prepare_shared_alias(
+            0,
+            0,
+            root_phys,
+            start.as_u64(),
+            frame_phys,
+            phys::CowFrameKind::PrivateFileSection,
+            backing,
+        ) else {
+            return Err(AddressSpaceError::InvalidFrameOwnership);
+        };
+        let desired = frame_phys | cow_flags.bits();
+        // ORDERING: success releases shared-alias descriptor custody before
+        // publishing the present COW leaf; failure acquires any competing leaf.
+        let outcome = match leaf.compare_exchange(0, desired, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(true),
+            Err(observed) if observed & PageTableFlags::PRESENT.bits() != 0 => Ok(false),
+            Err(_) => Err(AddressSpaceError::AlreadyMapped),
+        };
+        match outcome {
+            Ok(true) => {
+                phys::publish_shared_alias(ticket);
+                Ok(true)
+            }
+            other => {
+                phys::cancel_shared_alias(ticket);
+                other
+            }
+        }
+    })
+}
+
 fn install_prepared_data_leaf(
     root: PhysAddr,
     start: VirtAddr,

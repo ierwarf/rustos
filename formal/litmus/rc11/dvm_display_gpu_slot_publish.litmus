@@ -1,0 +1,15 @@
+C DvmDisplayGpuSlotPublish
+"Submitter stages capability words under WRITING then publishes SUBMITTED; a retirer that claims SUBMITTED must read the staged words"
+{ state=0; words=0; }
+
+P0(atomic_int *state, atomic_int *words) {
+    atomic_store_explicit(words, 1, memory_order_release);
+    atomic_store_explicit(state, 2, memory_order_release);
+}
+
+P1(atomic_int *state, atomic_int *words) {
+    int claimed = atomic_load_explicit(state, memory_order_acquire);
+    int value = atomic_load_explicit(words, memory_order_acquire);
+}
+
+exists (1:claimed=2 /\ 1:value=0)

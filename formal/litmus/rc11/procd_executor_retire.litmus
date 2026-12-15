@@ -1,0 +1,20 @@
+C ProcdExecutorRetire
+"A retiring executor or a failed spawn that left the live count cannot miss a job whose producer still read the old count"
+{ live=1; queued=0; }
+
+P0(atomic_int *live, atomic_int *queued) {
+    // Executor retire (`retire_if_idle`) or failed spawn (`ensure`): leave the
+    // count, fence, then re-read the queue (or refuse unstarted jobs).
+    atomic_fetch_sub_explicit(live, 1, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst);
+    int pending = atomic_load_explicit(queued, memory_order_acquire);
+}
+
+P1(atomic_int *live, atomic_int *queued) {
+    // Producer: queue the job, fence, then read the executor count.
+    atomic_store_explicit(queued, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    int count = atomic_load_explicit(live, memory_order_seq_cst);
+}
+
+exists (0:pending=0 /\ 1:count=1)

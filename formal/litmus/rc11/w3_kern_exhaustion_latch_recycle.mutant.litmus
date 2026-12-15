@@ -1,0 +1,15 @@
+C W3KernExhaustionLatchRecycleMutant
+"Weakening LATCH_EMPTY Release/Acquire to Relaxed allows a recycled writer claiming LATCH_EMPTY to miss completion of the outgoing reader's load"
+{ state=3; done=0; empty=0; }
+
+P0(atomic_int *state, atomic_int *done) {
+    atomic_store_explicit(done, 1, memory_order_relaxed);
+    atomic_store_explicit(state, 0, memory_order_relaxed);
+}
+
+P1(atomic_int *state, atomic_int *done, int *empty) {
+    int claimed = atomic_compare_exchange_strong_explicit(state, empty, 1, memory_order_relaxed, memory_order_relaxed);
+    int complete = atomic_load_explicit(done, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:complete=0)

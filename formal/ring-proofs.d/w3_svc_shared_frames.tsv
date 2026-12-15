@@ -1,0 +1,11 @@
+# vfsd shared_frames memfd positional I/O bounds, status validation, stat decoding, and page count
+# (services/vfsd/src/shared_frames_io.rs, wired by services/vfsd/src/shared_frames.rs).
+source	w3_svc_shared_frames	root	3	kani	services/vfsd/src/shared_frames_io.rs	shared_frames transfer window, step advancement, fd/errno validation, stat st_ino decode, page count
+mirror	w3_svc_shared_frames	services/vfsd/src/shared_frames.rs	validate_transfer_window(offset, out.len())
+mirror	w3_svc_shared_frames	services/vfsd/src/shared_frames.rs	next_transfer_chunk(offset, done, out.len())
+mirror	w3_svc_shared_frames	services/vfsd/src/shared_frames.rs	advance_transfer(done, out.len(), status)
+mirror	w3_svc_shared_frames	services/vfsd/src/shared_frames.rs	validate_fd_status(status)
+mirror	w3_svc_shared_frames	services/vfsd/src/shared_frames.rs	decode_stat_ino(&stat)
+proof	w3-svc-shared-frames-window	kani	w3_svc_shared_frames	w3_svc_shared_frames_transfer_window_and_chunk_never_overflow	for ANY offset, done, and total_len, validate_transfer_window and next_transfer_chunk accept iff [offset, offset+total_len) fits in u64 without wrap and done <= total_len
+proof	w3-svc-shared-frames-advance	kani	w3_svc_shared_frames	w3_svc_shared_frames_advance_transfer_bounds_progress	for ANY done, total_len, and raw i64 syscall status, advance_transfer refuses negative errnos and over-reported counts (> remaining) and guarantees done < next <= total_len
+proof	w3-svc-shared-frames-fd-pages	kani	w3_svc_shared_frames	w3_svc_shared_frames_fd_errno_stat_and_pages_are_total	validate_fd_status, checked_errno_from_status, decode_stat_ino, and page_count_for_len never overflow or panic for any symbolic inputs and satisfy exact bounds

@@ -774,11 +774,14 @@ pub(super) fn handle_ioctl_in_state(
         return libc::ENOTTY;
     }
     if state.inet_sockets.contains_key(&request.socket_token) {
-        if state.inet_sockets[&request.socket_token].transport.is_datagram() {
-            if let Err(errno) = inet_datagram::stage_one(state, request.socket_token) {
-                return errno;
+        let datagram_len = if state.inet_sockets[&request.socket_token].transport.is_datagram() {
+            match inet_datagram::stage_one(state, request.socket_token) {
+                Ok(len) => len.unwrap_or(0),
+                Err(errno) => return errno,
             }
-        }
+        } else {
+            0
+        };
         let socket = &state.inet_sockets[&request.socket_token];
         if socket.tcp_listener.is_some() {
             return libc::EINVAL;
@@ -789,11 +792,7 @@ pub(super) fn handle_ioctl_in_state(
                 .as_ref()
                 .map(|s| s.sockets.get::<tcp::Socket>(h).recv_queue())
                 .unwrap_or(0),
-            // Staging moves the next eligible packet out of smoltcp, which
-            // is also what a following recv would consume first.
-            InetTransport::Udp(_) | InetTransport::Icmp(_) => {
-                socket.received.as_ref().map_or(0, |pkt| pkt.bytes.len())
-            }
+            InetTransport::Udp(_) | InetTransport::Icmp(_) => datagram_len,
         };
         return write_i32_opt(response, available.min(i32::MAX as usize) as i32);
     }
@@ -818,7 +817,7 @@ pub(super) fn handle_shutdown(request: &NetdIpcRequest) -> i32 {
         if how != linux_abi::SHUT_RD {
             // The FIN leaves on the owner's next turn (state was mutated).
             let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
-            let deferred = match stream_tx.fence_and_retire_for_shutdown(request.socket_token, socket) {
+            let deferred = match stream_tx.shutdown_write(request.socket_token, socket) {
                 Ok(deferred) => deferred,
                 Err(errno) => return errno,
             };

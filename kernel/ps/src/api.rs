@@ -29,7 +29,7 @@ pub use crate::multitask::{
     commit_block_current_task_direct,
     commit_block_current_task_with_fast_reply_and_yield,
     commit_block_current_task_with_fast_reply_direct, commit_fast_ipc_call_handoff_and_yield,
-    commit_fast_ipc_call_handoff_direct, commit_ipc_call_handoff, commit_pager_fault_block_and_yield,
+    commit_fast_ipc_call_handoff_direct, commit_ipc_call_handoff, commit_pager_fault_block_and_yield, PagerContinuation,
     complete_fast_ipc_reply_wake_handoff_with_custody, complete_ipc_reply_wake_handoff,
     fast_ipc_reply_deferred, publish_fast_ipc_reply, publish_ipc_reply, settle_deferred_fast_ipc_reply,
     take_deferred_fast_ipc_reply,
@@ -89,7 +89,7 @@ pub use crate::multitask::{diag_switch_call_once, diag_switch_server_loop, diag_
 pub use crate::multitask::{
     AffinityCommit, AffinityError, CurrentUserSnapshot, FastIpcCallHandoffOutcome,
     PagerChargeSnapshot, PagerFaultReservation, PagerFaultSlotError, PagerFaultState,
-    ExpectedMm, PagerVmaError, PagerVmaSnapshot, ProcessAffinitySnapshot, RetainedCurrentUserAddressSpace,
+    ExpectedMm, FileVmaPins, fault_charge_group, PagerVmaError, PagerVmaSnapshot, ProcessAffinitySnapshot, RetainedCurrentUserAddressSpace,
     RetainedCurrentUserProcessState, RetiredTaskCleanup, SchedulingContextAdmission,
     SpawnTaskError, Thread, UserFaultDisposition, UserStackState, UserTaskBootstrap,
     UserTaskRegisters, WaitChildResult, DEFAULT_USER_TASK_WEIGHT_MICROS,

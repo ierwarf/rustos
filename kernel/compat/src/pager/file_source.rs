@@ -57,15 +57,55 @@ pub(super) fn complete_cached_file_reply(
             _ => ps_api::PagerFaultSlotError::Stale,
         })
         .and_then(|source| {
+            // Adjacent pages each require an independent source pin. The
+            // primary capability never grants access to a neighbouring page.
+            let mut pins = alloc::vec::Vec::new();
+            if reply.map_run_pages > 1 {
+                use crate::library_cache::{REGISTRY, KernelSources};
+                let registry = REGISTRY.lock();
+                if let Ok((handle, token, _, _)) = registry.fault_source(&claimed.request, owner)
+                    && token == reply.frame_capability
+                    && let Ok(run) = registry.pin_resident_prefix(
+                        &KernelSources,
+                        handle,
+                        claimed.request.object_offset / 4096,
+                        reply.map_run_pages,
+                    )
+                {
+                    pins = run;
+                }
+            }
             // Normal syscall context: process/MM/VMA and access are checked
             // under the exact retained process state, not a PID-only lookup.
             // Keep `source` borrowed until the leaf has independent custody.
-            ps_api::with_validated_fault_address_space(claimed.request, |_, _, address_space| {
-                address_space.map_cached_private_file_cow_at(
-                    VirtAddr::new(claimed.request.virtual_address),
-                    page_flags(reply.frame_rights),
-                    &source,
-                )
+            ps_api::with_validated_fault_address_space(claimed.request, |_, extent, address_space| {
+                let va = VirtAddr::new(claimed.request.virtual_address);
+                if crate::arch::clock::monotonic_nanos() >= claimed.request.deadline_ns {
+                    return Err(mm_api::paging::AddressSpaceError::ProtectionViolation);
+                }
+                let flags = page_flags(reply.frame_rights);
+                let end = extent.start.as_u64() + extent.page_count as u64 * 4096;
+                let max_pages = usize::try_from((end.saturating_sub(va.as_u64())) / 4096).unwrap_or(0);
+                let cap = pins.len().min(max_pages);
+                let mut batch_len = 0_usize;
+                while batch_len < cap {
+                    let probe = VirtAddr::new(va.as_u64() + batch_len as u64 * 4096);
+                    if address_space.user_range_is_unmapped(probe, 1) != Ok(true) {
+                        break;
+                    }
+                    batch_len += 1;
+                }
+                if batch_len > 1
+                    && address_space
+                        .map_cached_private_file_cow_batch_at(va, flags, &pins[..batch_len])
+                        .is_ok()
+                {
+                    return Ok(());
+                }
+                if !address_space.user_range_is_unmapped(va, 1)? {
+                    return Ok(());
+                }
+                address_space.map_cached_private_file_cow_at(va, flags, &source)
             })
             .map_err(|_| ps_api::PagerFaultSlotError::Stale)?
             .map_err(|error| match error {
@@ -78,6 +118,7 @@ pub(super) fn complete_cached_file_reply(
                 _ => ps_api::PagerFaultSlotError::Stale,
             })
         });
+    if result.is_ok() { crate::library_cache::note_lazy_fault(); }
     cancel_grant(claimed);
     let _ = ps_api::consume_pager_fault_reply(claimed.token);
     let _ = wake_fault_owner(claimed.token, claimed.request.task_id);

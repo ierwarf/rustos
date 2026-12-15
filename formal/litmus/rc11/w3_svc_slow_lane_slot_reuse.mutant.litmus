@@ -1,0 +1,18 @@
+C W3SvcSlowLaneSlotReuseMutant
+"Mutant: Relaxed SLOT_FREE store breaks Release-Acquire synchronization with the next admitter's CAS"
+{ state=1; job=1; expected=0; }
+
+P0(atomic_int *state, atomic_int *job) {
+    atomic_store_explicit(job, 0, memory_order_relaxed);
+    atomic_store_explicit(state, 0, memory_order_relaxed);
+}
+
+P1(atomic_int *state, atomic_int *job, int *expected) {
+    int won = atomic_compare_exchange_strong_explicit(state, expected, 1, memory_order_acq_rel, memory_order_acquire);
+    int seen = 2;
+    if (won) {
+        seen = atomic_load_explicit(job, memory_order_relaxed);
+    }
+}
+
+exists (1:won=1 /\ 1:seen=1)

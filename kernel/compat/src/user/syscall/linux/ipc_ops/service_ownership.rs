@@ -115,30 +115,17 @@ pub(super) fn stable_published_service_endpoint(index: usize) -> Option<Publishe
     // tuple without bouncing the global mutation-lock cache line on every
     // service call. A concurrent mutation is reported as transient absence;
     // callers already treat service restart/revoke as a bounded failure.
-    for _ in 0..SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS {
-        let epoch_before = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-        let endpoint_before = SERVICE_ENDPOINTS[index].load(Ordering::Acquire);
-        if endpoint_before == 0 {
-            return None;
-        }
-        let owner = SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire);
-        let endpoint_after = SERVICE_ENDPOINTS[index].load(Ordering::Acquire);
-        let epoch_after = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-        if endpoint_before == endpoint_after && epoch_before == epoch_after {
-            let endpoint = stable_service_endpoint_snapshot(
-                endpoint_before,
-                owner,
-                multitask::is_user_process_exiting(owner),
-            );
-            return (endpoint != 0 && epoch_before != 0).then_some(PublishedServiceEndpoint {
-                endpoint,
-                owner,
-                epoch: epoch_before,
-            });
-        }
-        core::hint::spin_loop();
-    }
-    None
+    let raw = service_publication_words(index).read_stable(SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS)?;
+    let endpoint = stable_service_endpoint_snapshot(
+        raw.endpoint,
+        raw.owner,
+        multitask::is_user_process_exiting(raw.owner),
+    );
+    (endpoint != 0 && raw.epoch != 0).then_some(PublishedServiceEndpoint {
+        endpoint,
+        owner: raw.owner,
+        epoch: raw.epoch,
+    })
 }
 
 pub(super) fn stable_service_endpoint_snapshot(

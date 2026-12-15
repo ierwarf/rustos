@@ -115,7 +115,7 @@ pub mod pager {
         crate::pager::service_deferred_work()
     }
 
-    pub use crate::pager::{AnonymousFaultOutcome, GuardFaultOutcome, PopulateOutcome};
+    pub use crate::pager::{AnonymousFaultOutcome, GuardFaultOutcome, PopulateOutcome, serve_private_file_fault};
 
     /// Resolves a present `PAGE_GUARD` leaf fault under `IF=0`.
     pub fn serve_present_guard_page_fault(

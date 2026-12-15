@@ -1,0 +1,13 @@
+# vfsd pipeline stage-thread slot (IDLE/READY/RUNNING/DONE) and static stack (FREE/BUSY) words, extracted from bulk_lanes::StageThreads.
+source	svc_stage_slot	root	3	kani,loom,shuttle	services/vfsd/src/stage_slot.rs	stage-thread slot generation and stack custody words
+mirror	svc_stage_slot	services/vfsd/src/bulk_lanes.rs	publish_ready(&STAGE_SLOTS[index].state);
+mirror	svc_stage_slot	services/vfsd/src/bulk_lanes.rs	rollback_start(&STAGE_SLOTS[index].state, &STAGE_STACK_STATE[index]);
+mirror	svc_stage_slot	services/vfsd/src/bulk_lanes.rs	let ran = run_stage(
+mirror	svc_stage_slot	services/vfsd/src/bulk_lanes.rs	"mov dword ptr [{state}], {free}",
+proof	svc-stage-claim	kani	svc_stage_slot	stage_claim_needs_free_stack_and_idle_slot	a start needs a FREE stack and an IDLE slot together; a refusal leaves both words unchanged
+proof	svc-stage-run-once	kani	svc_stage_slot	stage_run_claim_is_exactly_once_from_ready	only a READY generation can be run, once
+proof	svc-stage-next-start	kani	svc_stage_slot	stage_next_start_waits_for_join_and_exit	the next start is refused until both the join's IDLE reset and the thread's FREE store happened, in either order
+proof	svc-stage-unfit-done	kani	svc_stage_slot	stage_run_always_reaches_done_even_when_unfit	a stage thread that claimed READY always stores DONE, also when its demotion failed; the task runs once with the fitness verdict and an unclaimed word is untouched
+proof	svc-stage-rollback	kani	svc_stage_slot	stage_rollback_restores_a_claimable_slot	a refused clone returns both words and the slot is claimable again
+proof	svc-stage-task-cell	loom+shuttle	svc_stage_slot	svc_stage_slot_generations_never_share_the_task_cell	two starters racing for one slot/stack: the task cell is never touched by two generations at once and each thread reads its own starter's task
+proof	svc-stage-rollback-race	loom+shuttle	svc_stage_slot	svc_stage_slot_rollback_returns_both_words	a rolled-back start racing a full generation leaves slot and stack reusable

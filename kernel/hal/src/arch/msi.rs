@@ -23,12 +23,13 @@
 
 use core::arch::x86_64::__cpuid;
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use x86_64::instructions::interrupts;
 use x86_64::registers::model_specific::Msr;
 
 use super::acpi::MAX_SUPPORTED_CPUS;
+use super::local_apic_state::{LocalApicMode, MmioBinding};
 pub use super::msi_vector_pool::{
     CommittedMsiVector, MSI_VECTOR_FIRST, MSI_VECTOR_LAST, MsiHandler, MsiVectorLease,
     MsiVectorPool,
@@ -61,9 +62,6 @@ const X2APIC_MSR_EOI: u32 = 0x80b;
 const X2APIC_MSR_SPURIOUS_VECTOR: u32 = 0x80f;
 const X2APIC_MSR_ICR: u32 = 0x830;
 const X2APIC_MSR_LVT_TIMER: u32 = 0x832;
-const LOCAL_APIC_MODE_UNSET: u8 = 0;
-const LOCAL_APIC_MODE_XAPIC: u8 = 1;
-const LOCAL_APIC_MODE_X2APIC: u8 = 2;
 // Local-vector-table entries this kernel never services. Firmware can leave
 // them unmasked and pointed at a vector with no handler, which a real LAPIC
 // then delivers (thermal throttling, performance-counter overflow, corrected
@@ -149,8 +147,7 @@ pub struct MsiMessage {
 /// The system MSI vector pool. Its claim, handler and in-flight protocol is
 /// the core-only `msi_vector_pool` file, which the ring-proof lane checks.
 static MSI_VECTORS: MsiVectorPool = MsiVectorPool::new();
-static LOCAL_APIC_BASE: AtomicUsize = AtomicUsize::new(0);
-static LOCAL_APIC_PHYSICAL_BASE: AtomicU64 = AtomicU64::new(0);
+static LOCAL_APIC_MMIO: MmioBinding = MmioBinding::new();
 static LOCAL_APIC_READY: [AtomicBool; MAX_SUPPORTED_CPUS] =
     [const { AtomicBool::new(false) }; MAX_SUPPORTED_CPUS];
 /// Register interface chosen by the first CPU to initialize its local APIC and
@@ -158,38 +155,17 @@ static LOCAL_APIC_READY: [AtomicBool; MAX_SUPPORTED_CPUS] =
 /// MSR writes: no ICR delivery-status polling, and one write per IPI instead
 /// of a high/low MMIO pair, each of which is a VM exit under KVM without full
 /// APIC virtualization.
-static LOCAL_APIC_MODE: AtomicU8 = AtomicU8::new(LOCAL_APIC_MODE_UNSET);
+static LOCAL_APIC_MODE: LocalApicMode = LocalApicMode::new();
 
 fn x2apic_mode() -> bool {
-    // ORDERING: Acquire observes the first initializer's mode publication.
-    LOCAL_APIC_MODE.load(Ordering::Acquire) == LOCAL_APIC_MODE_X2APIC
+    LOCAL_APIC_MODE.is_x2apic()
 }
 
 /// Chooses the register interface for this CPU. The first caller decides for
 /// the whole system: x2APIC when CPUID advertises it (or firmware already
 /// enabled it), otherwise xAPIC. A later CPU that cannot follow fails closed.
 fn select_local_apic_mode(cpu_supports_x2apic: bool, already_x2apic: bool) -> Option<bool> {
-    let wanted = if cpu_supports_x2apic || already_x2apic {
-        LOCAL_APIC_MODE_X2APIC
-    } else {
-        LOCAL_APIC_MODE_XAPIC
-    };
-    let chosen = match LOCAL_APIC_MODE.compare_exchange(
-        LOCAL_APIC_MODE_UNSET,
-        wanted,
-        // ORDERING: AcqRel publishes or observes the single system-wide choice;
-        // a losing CPU acquires the winner's publication.
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => wanted,
-        Err(existing) => existing,
-    };
-    match chosen {
-        LOCAL_APIC_MODE_X2APIC if cpu_supports_x2apic || already_x2apic => Some(true),
-        LOCAL_APIC_MODE_XAPIC if !already_x2apic => Some(false),
-        _ => None,
-    }
+    LOCAL_APIC_MODE.select(cpu_supports_x2apic, already_x2apic)
 }
 
 /// `mfence; lfence`: WRMSR to an x2APIC register is not serializing, so a
@@ -244,30 +220,9 @@ pub fn configure_mmio(expected_physical_base: u64, virtual_base: u64) -> bool {
     let Ok(virtual_base) = usize::try_from(virtual_base) else {
         return false;
     };
-    // ORDERING: Acquire observes the complete one-time physical/virtual
-    // mapping publication before comparing an idempotent configuration.
-    let published_phys = LOCAL_APIC_PHYSICAL_BASE.load(Ordering::Acquire);
-    let published_virt = LOCAL_APIC_BASE.load(Ordering::Acquire);
-    if published_phys != 0 || published_virt != 0 {
-        return published_phys == expected_physical_base && published_virt == virtual_base;
-    }
-    if LOCAL_APIC_PHYSICAL_BASE
-        .compare_exchange(
-            0,
-            expected_physical_base,
-            // ORDERING: AcqRel claims the unique physical mapping identity.
-            Ordering::AcqRel,
-            // ORDERING: Acquire observes the winning mapping identity.
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return false;
-    }
-    // ORDERING: Release publishes the kernel-mm mapping only after the exact
-    // physical APIC page has been claimed above.
-    LOCAL_APIC_BASE.store(virtual_base, Ordering::Release);
-    true
+    // One CAS claims the physical page and the virtual address follows it;
+    // an identical repeat succeeds, anything else is refused.
+    LOCAL_APIC_MMIO.bind(expected_physical_base, virtual_base)
 }
 
 /// Enable the local xAPIC path on the executing logical CPU. Extended x2APIC
@@ -294,7 +249,7 @@ pub fn init() -> bool {
     let physical_base = apic_base & APIC_BASE_ADDRESS_MASK;
     // ORDERING: Acquire observes the admitted physical/virtual mapping pair
     // before this CPU accesses the local register page.
-    if physical_base == 0 || LOCAL_APIC_PHYSICAL_BASE.load(Ordering::Acquire) != physical_base {
+    if physical_base == 0 || LOCAL_APIC_MMIO.physical() != physical_base {
         return false;
     }
     let already_x2apic = apic_base & APIC_BASE_X2APIC != 0;
@@ -337,9 +292,9 @@ pub fn init() -> bool {
             u64::from((current & !0xff) | APIC_SPURIOUS_ENABLE | APIC_SPURIOUS_VECTOR),
         );
     } else {
-        // ORDERING: Acquire pairs with the Release store of LOCAL_APIC_BASE in
+        // ORDERING: Acquire pairs with the Release publication of the MMIO binding in
         // `configure_mmio`, so the admitted uncacheable mapping is visible before use.
-        let base = LOCAL_APIC_BASE.load(Ordering::Acquire);
+        let base = LOCAL_APIC_MMIO.virt();
         if base == 0 {
             return false;
         }
@@ -357,7 +312,7 @@ pub fn init() -> bool {
         crate::debug::record_milestone(
             crate::debug::LogCategory::Boot,
             "local-apic-mode",
-            u64::from(LOCAL_APIC_MODE.load(Ordering::Relaxed)),
+            u64::from(LOCAL_APIC_MODE.raw()),
             0,
         );
     }
@@ -375,7 +330,7 @@ pub fn init() -> bool {
 /// LINT0/LINT1 stay untouched: LINT1 is the platform NMI route.
 fn quiesce_local_vectors(x2apic: bool) {
     // ORDERING: Acquire observes the admitted xAPIC mapping, as in `init`.
-    let base = LOCAL_APIC_BASE.load(Ordering::Acquire);
+    let base = LOCAL_APIC_MMIO.virt();
     if !x2apic && base == 0 {
         return;
     }
@@ -424,7 +379,7 @@ pub(super) fn write_lvt_timer_for_current_cpu(value: u32) -> bool {
     }
     // ORDERING: Acquire pairs with the Release in `configure_mmio` publishing the
     // mapped APIC page; READY above already implies it, this orders the base read.
-    let base = LOCAL_APIC_BASE.load(Ordering::Acquire);
+    let base = LOCAL_APIC_MMIO.virt();
     if base == 0 {
         return false;
     }
@@ -588,7 +543,7 @@ fn write_icr(destination: u32, command: u32) -> Result<(), StartupIpiError> {
     wait_for_icr_idle()?;
     // ORDERING: Acquire observes the immutable admitted MMIO base before the
     // volatile high/low ICR transaction.
-    let base = LOCAL_APIC_BASE.load(Ordering::Acquire);
+    let base = LOCAL_APIC_MMIO.virt();
     if base == 0 {
         return Err(StartupIpiError::LocalApicUnavailable);
     }
@@ -604,7 +559,7 @@ fn write_icr(destination: u32, command: u32) -> Result<(), StartupIpiError> {
 fn wait_for_icr_idle() -> Result<(), StartupIpiError> {
     // ORDERING: Acquire observes the immutable admitted MMIO base before
     // polling hardware delivery state.
-    let base = LOCAL_APIC_BASE.load(Ordering::Acquire);
+    let base = LOCAL_APIC_MMIO.virt();
     if base == 0 {
         return Err(StartupIpiError::LocalApicUnavailable);
     }
@@ -691,7 +646,7 @@ pub fn local_apic_eoi() {
     }
     // ORDERING: Acquire observes the immutable MMIO mapping paired with the
     // per-CPU readiness publication.
-    let base = LOCAL_APIC_BASE.load(Ordering::Acquire);
+    let base = LOCAL_APIC_MMIO.virt();
     assert_ne!(base, 0, "local APIC EOI has no admitted MMIO mapping");
     // SAFETY: the executing CPU initialized its local APIC against the admitted
     // mapping before any MSI vector could be published.
@@ -730,11 +685,8 @@ mod tests {
 
     #[test]
     fn local_apic_mode_is_chosen_once_and_followed_or_refused() {
-        use super::{LOCAL_APIC_MODE, LOCAL_APIC_MODE_UNSET, select_local_apic_mode};
-        let reset = || {
-            // ORDERING: native fixture reset; no concurrent initializer exists.
-            LOCAL_APIC_MODE.store(LOCAL_APIC_MODE_UNSET, core::sync::atomic::Ordering::Release)
-        };
+        use super::{LOCAL_APIC_MODE, select_local_apic_mode};
+        let reset = || LOCAL_APIC_MODE.reset_for_test();
         reset();
         assert_eq!(select_local_apic_mode(true, false), Some(true));
         // A later CPU must follow; one without x2APIC fails closed.

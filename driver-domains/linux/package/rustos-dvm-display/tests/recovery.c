@@ -30,6 +30,23 @@ static void test_fence_deadline(void)
     close(fds[1]);
 }
 
+static void test_realtime_admission_requires_confirmed_presentation(void)
+{
+    struct gpu_completion_worker worker = {.client_fd = -1};
+    assert(publish_gpu_completion(&worker, NULL, NULL, 0, 5, 100, 0) == -1 && errno == EPROTO);
+    assert(publish_gpu_completion(&worker, NULL, NULL, 1, 5, 0, 0) == -1 && errno == EPROTO);
+    assert(worker.client_fd == -1);
+    /* An idle worker exits without requiring RT privileges or touching the
+     * parent's scheduler. Keep an alias to model a forked backing worker. */
+    int original_policy = sched_getscheduler(0);
+    assert(original_policy >= 0 && gpu_completion_start(&worker) == 0);
+    int alias = dup(worker.client_fd);
+    assert(alias >= 0);
+    assert(gpu_completion_stop(&worker) == 0 && worker.client_fd == -1);
+    assert(sched_getscheduler(0) == original_policy);
+    close(alias);
+}
+
 static void test_invitation(void)
 {
     uint8_t page[4096] = {0};
@@ -111,6 +128,7 @@ int main(void)
 {
     test_deadlines();
     test_fence_deadline();
+    test_realtime_admission_requires_confirmed_presentation();
     test_invitation();
     test_marker_fields();
     test_watchdog_stops_and_retains_process();

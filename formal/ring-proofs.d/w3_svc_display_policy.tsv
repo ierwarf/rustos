@@ -1,0 +1,8 @@
+# uiserver display-policy seqlock snapshot (services/uiserver/src/display_policy_snapshot.rs).
+# Proves untorn snapshots across concurrent display resize/recovery updates and mark_ready.
+source	w3_svc_display_policy	root	3	loom,shuttle	services/uiserver/src/display_policy_snapshot.rs	uiserver display policy seqlock snapshot cell
+mirror	w3_svc_display_policy	services/uiserver/src/sys.rs	DISPLAY_POLICY.publish(DisplayPolicyMetadata {
+mirror	w3_svc_display_policy	services/uiserver/src/sys.rs	DISPLAY_POLICY.mark_ready();
+mirror	w3_svc_display_policy	services/uiserver/src/sys.rs	let snapshot = DISPLAY_POLICY.read();
+proof	w3-svc-display-policy-untorn-resize	loom+shuttle	w3_svc_display_policy	w3_svc_display_policy_reader_never_observes_torn_resize	a concurrent display resize/recovery publication never exposes a mixed (width, height, stride, bpp, format, flags, generation) snapshot to the policy worker
+proof	w3-svc-display-policy-ready-publish	loom+shuttle	w3_svc_display_policy	w3_svc_display_policy_concurrent_publish_and_mark_ready_never_tear_or_lose_update	concurrent publish and mark_ready serialize cleanly without losing ready or tearing any metadata field

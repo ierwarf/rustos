@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 fn private_ui_profile_requested(options: &SmokeOptions) -> bool {
-    options.min_ui_fps.is_some() || options.ipcbench_probe.as_deref() == Some("core_gui")
+    options.min_ui_fps.is_some()
+        || options.chrome_4k_probe.is_some()
+        || options.ipcbench_probe.as_deref() == Some("core_gui")
 }
 
 #[cfg(test)]
@@ -9,17 +11,19 @@ mod input_completion_bench_tests {
     use super::*;
 
     #[test]
-    fn only_gui_completion_selector_or_explicit_fps_requests_ui_profile() {
+    fn only_ui_measurement_lanes_request_ui_profile() {
         for (probe, expected) in [("core_gui", true), ("core_state", false), ("core_gui_extra", false)] {
             let options = parse_smoke_options(["--ipcbench-probe", probe].map(str::to_owned).into_iter()).unwrap();
             assert_eq!(private_ui_profile_requested(&options), expected);
         }
         let options = parse_smoke_options(std::iter::empty()).unwrap();
         assert!(!private_ui_profile_requested(&options));
+        let options = parse_smoke_options(["--chrome-4k-probe", "local.webm"].map(str::to_owned).into_iter()).unwrap();
+        assert!(private_ui_profile_requested(&options));
     }
 }
 
-fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> {
+fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<(u16, u64)>) -> Result<KvmLayout> {
     let dvm_ram_mib = dvm_guest_memory_mib(options)?;
     for (what, image) in [
         ("ESP disk", &config.esp_disk_image),
@@ -192,10 +196,12 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
                         private_ui_profile_requested(options),
                         options.exercise_network,
                         options.exercise_google_ping,
+                        options.net_bench,
                         // The SHM web probe reads client pixels; the PRIME
                         // diagnostic checks DVM scanout instead.
                         options.chrome_web_probe,
                     )),
+                dvm_tcp_peer,
                 options
                     .smp_ring3_qualification
                     .then_some(options.rustos_vcpus),
@@ -213,6 +219,8 @@ fn prepare_layout(config: &Config, options: &SmokeOptions) -> Result<KvmLayout> 
                 options.mmap_cost_probe.then_some(options.mmap_cost_sizes_mib.as_slice()),
                 options.launch_desktop.as_deref(),
                 options.chrome_gpu_launch_probe,
+                options.chrome_4k_probe.as_deref(),
+                options.chrome_video_threads,
             )?;
         }
         fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))?;
@@ -680,7 +688,7 @@ fn dvm_network_counters(path: &Path) -> Result<DvmNetworkCounters> {
     Ok(counters)
 }
 
-fn verify_dvm_network_round_trip(path: &Path) -> Result<()> {
+fn verify_dvm_network_round_trip(path: &Path) -> Result<DvmNetworkCounters> {
     let counters = dvm_network_counters(path)?;
     if !counters.round_trip_observed() {
         bail!(
@@ -691,7 +699,7 @@ fn verify_dvm_network_round_trip(path: &Path) -> Result<()> {
             counters.rx_consumer,
         );
     }
-    Ok(())
+    Ok(counters)
 }
 
 fn dvm_block_header_matches_ready_generation(
@@ -771,15 +779,17 @@ fn render_private_acceptance_contract(
     ui_profile: bool,
     network_exercise: bool,
     google_ping: bool,
+    net_bench: bool,
     ui_pixel_probe: bool,
 ) -> String {
-    // The optional key is emitted only when set, so contracts written for every
+    // Optional keys are emitted only when set, so contracts written for every
     // other proof stay byte-identical.
     format!(
-        "contract=rustos-kvm-acceptance-v1\nui_profile={}\nnetwork_exercise={}\ngoogle_ping={}\n{}",
+        "contract=rustos-kvm-acceptance-v1\nui_profile={}\nnetwork_exercise={}\ngoogle_ping={}\n{}{}",
         u8::from(ui_profile),
         u8::from(network_exercise),
         u8::from(google_ping),
+        if net_bench { "net_bench=1\n" } else { "" },
         if ui_pixel_probe { "ui_pixel_probe=1\n" } else { "" },
     )
 }
@@ -802,7 +812,8 @@ fn render_ipcbench_probe_contract(probe: &str) -> String {
 /// OS disk. Ring3 qualification uses a disjoint path and proof mode.
 fn write_private_kvm_contracts(
     os_disk: &Path,
-    acceptance: Option<(bool, bool, bool, bool)>,
+    acceptance: Option<(bool, bool, bool, bool, bool)>,
+    dvm_tcp_peer: Option<(u16, u64)>,
     smp_ring3_workers: Option<u8>,
     ipcbench_probe: Option<&str>,
     oom_hog: bool,
@@ -818,6 +829,8 @@ fn write_private_kvm_contracts(
     mmap_cost_sizes_mib: Option<&[u64]>,
     launch_desktop: Option<&str>,
     chrome_gpu_launch_probe: bool,
+    chrome_4k_probe: Option<&Path>,
+    chrome_video_threads: Option<u8>,
 ) -> Result<()> {
     let partition = crate::disk_image::open_system_partition(os_disk, true)
         .with_context(|| format!("open the system partition of {}", os_disk.display()))?;
@@ -826,12 +839,15 @@ fn write_private_kvm_contracts(
     let fs = fatfs::FileSystem::new(image, fatfs::FsOptions::new())?;
     {
         let root = fs.root_dir();
-        if let Some((ui_profile, network_exercise, google_ping, ui_pixel_probe)) = acceptance {
+        if let Some((ui_profile, network_exercise, google_ping, net_bench, ui_pixel_probe)) = acceptance {
             let mut contract = root
                 .create_file(PRIVATE_ACCEPTANCE_CONTRACT_PATH)
                 .context("create private KVM acceptance contract file")?;
             contract.truncate()?;
-            let contents = render_private_acceptance_contract(ui_profile, network_exercise, google_ping, ui_pixel_probe);
+            let mut contents = render_private_acceptance_contract(ui_profile, network_exercise, google_ping, net_bench, ui_pixel_probe);
+            if let Some((port, cookie)) = dvm_tcp_peer {
+                contents.push_str(&format!("dvm_tcp_peer={port}:{cookie:016x}\n"));
+            }
             FatWrite::write_all(&mut contract, contents.as_bytes())?;
             FatWrite::flush(&mut contract)?;
         }
@@ -949,10 +965,35 @@ fn write_private_kvm_contracts(
                 let mut page = root.create_file(CHROME_GPU_PROBE_PAGE)
                     .context("create the private offline Chrome WebGL workload")?;
                 page.truncate()?;
-                FatWrite::write_all(&mut page, include_bytes!("../../../../apps/chrome/gpu-probe.html"))?;
+                if let Some(path) = chrome_4k_probe {
+                    let mut source = fs::File::open(path)
+                        .with_context(|| format!("open Chrome video fixture {}", path.display()))?;
+                    let meta = source.metadata()?;
+                    const MAX_CLIP_BYTES: u64 = 128 * 1024 * 1024;
+                    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIP_BYTES {
+                        bail!("Chrome video fixture must be a regular WebM file no larger than 128 MiB");
+                    }
+                    let mut video = root.create_file(CHROME_4K_VIDEO)?;
+                    video.truncate()?;
+                    let mut buffer = [0; 64 * 1024];
+                    let mut remaining = meta.len();
+                    while remaining != 0 {
+                        let n = remaining.min(buffer.len() as u64) as usize;
+                        source.read_exact(&mut buffer[..n])?;
+                        FatWrite::write_all(&mut video, &buffer[..n])?;
+                        remaining -= n as u64;
+                    }
+                    FatWrite::flush(&mut video)?;
+                    FatWrite::write_all(&mut page, include_bytes!("../../../../apps/chrome/video-probe.html"))?;
+                } else {
+                    FatWrite::write_all(&mut page, include_bytes!("../../../../apps/chrome/gpu-probe.html"))?;
+                }
                 FatWrite::flush(&mut page)?;
                 contents.push_str(CHROME_GPU_LAUNCH_PROFILE);
                 contents.push('\n');
+                if let Some(count) = chrome_video_threads {
+                    contents.push_str(&format!("video_threads={count}\n"));
+                }
             }
             FatWrite::write_all(&mut contract, contents.as_bytes())?;
             FatWrite::flush(&mut contract)?;

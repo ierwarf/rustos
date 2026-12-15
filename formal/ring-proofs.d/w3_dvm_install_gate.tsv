@@ -1,0 +1,16 @@
+# GUI-DVM install/rejection/revocation gate words (INSTALLING / INSTALLED / INSTALL_REJECTED / TRANSPORT_REVOKED).
+source	w3_dvm_install_gate	root	0	loom,shuttle	kernel/io-manager/src/io/dvm_display/install_gate.rs	GUI-DVM install claim, sticky rejection, permanent revocation, and SeqCst publish/unpublish gate
+rule	w3_dvm_install_gate	pub(super)	pub
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display.rs	install_gate::try_claim_install(
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display.rs	install_gate::release_install_claim(&INSTALLING);
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display.rs	install_gate::should_retry_install(&INSTALLED, &INSTALL_REJECTED, &TRANSPORT_REVOKED)
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display.rs	install_gate::is_active(&INSTALLED, &TRANSPORT_REVOKED)
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display.rs	install_gate::revoke_and_unpublish(&INSTALLED, &TRANSPORT_REVOKED);
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display/installation.rs	install_gate::recheck_serialized(&INSTALLED, &INSTALL_REJECTED, &TRANSPORT_REVOKED)
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display/installation.rs	install_gate::publish_installed(&INSTALLED, &TRANSPORT_REVOKED, || {
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display/installation.rs	INSTALLED.store(true, Ordering::Release);
+mirror	w3_dvm_install_gate	kernel/io-manager/src/io/dvm_display/installation.rs	install_gate::mark_rejected(&INSTALL_REJECTED);
+proof	w3-dvm-install-gate-no-double-install	loom+shuttle	w3_dvm_install_gate	w3_dvm_install_gate_prevents_double_install_and_publishes_geometry	two concurrent installers run hardware setup at most once and any reader seeing is_active observes the published geometry
+proof	w3-dvm-install-gate-rejected-sticky	loom+shuttle	w3_dvm_install_gate	w3_dvm_install_gate_rejection_is_sticky_across_concurrent_installers	once mark_rejected fires, concurrent and subsequent installers never run setup or publish INSTALLED
+proof	w3-dvm-install-gate-no-post-revoke	loom+shuttle	w3_dvm_install_gate	w3_dvm_install_gate_forbids_post_revoke_reinstall_and_admission	after revoke_and_unpublish clears INSTALLED, neither try_claim_install nor should_retry_install nor recheck_serialized ever re-admits installation
+proof	w3-dvm-install-gate-publish-revoke-sb	shuttle	w3_dvm_install_gate	w3_dvm_install_gate_publish_vs_revoke_never_leaves_revoked_installed	concurrent publish_installed vs revoke_and_unpublish never returns published=true while leaving INSTALLED=true after revocation

@@ -61,10 +61,15 @@ pub(crate) use app_buffer::{
     scrub_range as app_buffer_scrub_range, take as take_app_buffer,
 };
 pub(crate) use app_buffer_event::{arm as arm_app_buffer_waiter, disarm as disarm_app_buffer_waiter};
+mod gpu_slot;
+mod gui_slot;
+mod install_gate;
 mod installation;
 mod pmem_config;
 mod peer;
 
+use gpu_slot::{GpuSlot, RetireClaim, SlotCapability};
+use gui_slot::GuiSlot;
 use installation::*;
 use peer::*;
 pub(crate) use peer::scanout_region_contains;
@@ -119,12 +124,6 @@ const GUI_DVM_CONTROL_VECTOR_INDEX: usize = 0;
 const GUI_DVM_OFFLINE_VECTOR_INDEX: usize = 1;
 const GUI_DVM_MSIX_VECTOR_COUNT: u16 = 2;
 const GUI_SLOT_COUNT: usize = DVM_GUI_SURFACE_SLOT_COUNT as usize;
-const GUI_SLOT_FREE: u8 = 0;
-const GUI_SLOT_WRITING: u8 = 1;
-const GUI_SLOT_READY: u8 = 2;
-const GPU_SLOT_FREE: u8 = 0;
-const GPU_SLOT_WRITING: u8 = 1;
-const GPU_SLOT_SUBMITTED: u8 = 2;
 const GPU_CONTEXT_ID: u32 = 1;
 const GPU_INITIAL_CONTEXT_EPOCH: u32 = 1;
 const GPU_PRIME_FENCE_VALUE: u64 = 1;
@@ -179,18 +178,8 @@ static GPU_SUBMIT_LOCK: AtomicBool = AtomicBool::new(false);
 static GPU_LIFECYCLE: crate::transport_lifecycle::TransportLifecycle =
     crate::transport_lifecycle::TransportLifecycle::detached();
 static GPU_EPOCH_RESET_PENDING: AtomicBool = AtomicBool::new(false);
-static GPU_SLOT_STATE: [AtomicU8; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { AtomicU8::new(GPU_SLOT_FREE) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
-static GPU_SLOT_GENERATION: [AtomicU64; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { AtomicU64::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
-static GPU_SLOT_SEQUENCE: [AtomicU64; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { AtomicU64::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
-static GPU_SLOT_CONTEXT_ID: [AtomicU32; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { AtomicU32::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
-static GPU_SLOT_CONTEXT_EPOCH: [AtomicU32; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { AtomicU32::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
-static GPU_SLOT_SUBMIT_VALUE: [AtomicU64; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { AtomicU64::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
+static GPU_SLOTS: [GpuSlot; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
+    [const { GpuSlot::new() }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
 /// Kernel PRIME buffer holds retained for each submitted GPU slot so the DVM
 /// never loses custody of external virgl textures before frame completion.
 static GPU_SLOT_PRIME_HOLDS: [spin::Mutex<Vec<VirtgpuPrimeCapability>>;
@@ -203,20 +192,10 @@ static GPU_SLOT_LAST_DOORBELL_TICK: [AtomicU64; DVM_GPU_RENDER_MAX_IN_FLIGHT as 
     [const { AtomicU64::new(0) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
 const GPU_REDOORBELL_INTERVAL_SECONDS: u64 = 1;
 static PUBLISHED_GENERATION: AtomicU64 = AtomicU64::new(0);
-static SLOT_STATE: [AtomicU8; GUI_SLOT_COUNT] = [
-    AtomicU8::new(GUI_SLOT_FREE),
-    AtomicU8::new(GUI_SLOT_FREE),
-    AtomicU8::new(GUI_SLOT_FREE),
-];
-static SLOT_GENERATION: [AtomicU64; GUI_SLOT_COUNT] =
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-/// Pixel contents survive a validated RELEASE even though release authority
-/// does not.  Retaining this separate generation lets a later host writer
-/// patch only the declared damage when it reclaims the exact immediately
-/// preceding snapshot.  `SLOT_GENERATION` remains the live capability token
-/// and is still cleared on release.
-static SLOT_CONTENT_GENERATION: [AtomicU64; GUI_SLOT_COUNT] =
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// One GUI snapshot slot per pool slot: claim word, live capability generation and the
+/// pixel-content generation retained across a validated RELEASE (so a later host writer
+/// patches only the declared damage when it reclaims the exact preceding snapshot).
+static GUI_SLOTS: [GuiSlot; GUI_SLOT_COUNT] = [const { GuiSlot::new() }; GUI_SLOT_COUNT];
 /// A different shared-surface backing may contain unrelated pixels at the
 /// same geometry.  Such a source always forces a complete snapshot before
 /// incremental reuse resumes.
@@ -309,39 +288,26 @@ impl Drop for GpuSubmitGuard {
 /// single-aperture V2 header is deliberately not recognized, so it cannot be
 /// selected as a fallback by PCI enumeration order or an incomplete launch.
 pub(crate) fn try_install() -> bool {
-    // ORDERING: Acquire loads pair with the Release stores that end installation
-    // (INSTALLED, after every aperture/geometry word is stored) and with the Release
-    // stores in revoke_transport/on_framebuffer_installed (TRANSPORT_REVOKED).
-    if INSTALLED.load(Ordering::Acquire) {
-        return !TRANSPORT_REVOKED.load(Ordering::Acquire);
+    match install_gate::try_claim_install(
+        &INSTALLING,
+        &INSTALLED,
+        &INSTALL_REJECTED,
+        &TRANSPORT_REVOKED,
+    ) {
+        install_gate::InstallClaim::AlreadyInstalled(active) => active,
+        install_gate::InstallClaim::Refused | install_gate::InstallClaim::Busy => false,
+        install_gate::InstallClaim::Claimed => {
+            let installed = try_install_serialized();
+            install_gate::release_install_claim(&INSTALLING);
+            installed
+        }
     }
-    // ORDERING: sticky refusal bit set with Release in reject_install; Acquire only
-    // makes the refusal visible, no other data depends on it.
-    if INSTALL_REJECTED.load(Ordering::Acquire) {
-        return false;
-    }
-    if INSTALLING
-        // ORDERING: AcqRel CAS is the one-installer admission. Acquire sees the previous
-        // installer's Release store of INSTALLING=false (and so its INSTALL_REJECTED and
-        // static writes); the failure Acquire only makes this caller bail out.
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return false;
-    }
-    let installed = try_install_serialized();
-    // ORDERING: Release ends the exclusive install transaction and publishes every
-    // write try_install_serialized made to the next admitted installer.
-    INSTALLING.store(false, Ordering::Release);
-    installed
 }
 
 /// Early boot can precede PCI publication. Retry only the explicit V3 pool;
 /// absence remains unavailable and never selects an in-kernel or V2 provider.
 pub(crate) fn ensure_installed_before_present() {
-    // ORDERING: Acquire loads are a retry gate only; try_install re-checks both under
-    // the INSTALLING admission, which is the authority.
-    if !INSTALLED.load(Ordering::Acquire) && !INSTALL_REJECTED.load(Ordering::Acquire) {
+    if install_gate::should_retry_install(&INSTALLED, &INSTALL_REJECTED, &TRANSPORT_REVOKED) {
         let retry =
             // ORDERING: bounded retry counter. No data is published through it; the AcqRel
             // is stronger than needed and the INSTALLING CAS in try_install is what
@@ -369,10 +335,7 @@ pub(crate) fn gpu_atlas_info_snapshot() -> Option<GpuAtlasInfo> {
     // the atlas geometry words and the prime fields (GPU_PRIME_DURATION_NS and
     // GPU_SUBMIT_FLAGS stored before GUI_DVM_PEER_READY in drain_dvm_control). A
     // provider replacement only zeroes words, which the checks below reject.
-    if !INSTALLED.load(Ordering::Acquire)
-        // ORDERING: Acquire pairs with the Release stores of TRANSPORT_REVOKED (revoke_transport,
-        // on_framebuffer_installed) and of GUI_DVM_PEER_READY (drain_dvm_control).
-        || TRANSPORT_REVOKED.load(Ordering::Acquire)
+    if !install_gate::is_active(&INSTALLED, &TRANSPORT_REVOKED)
         || !GUI_DVM_PEER_READY.load(Ordering::Acquire)
     {
         return None;
@@ -477,7 +440,7 @@ pub(crate) fn try_submit_gpu_atlas(
     // ORDERING: Acquire gate loads pair with the Release stores of INSTALLED and
     // TRANSPORT_REVOKED; the second TRANSPORT_REVOKED/PEER_READY checks below
     // re-read after drain_dvm_control may have revoked or un-readied the peer.
-    if !INSTALLED.load(Ordering::Acquire) || TRANSPORT_REVOKED.load(Ordering::Acquire) {
+    if !install_gate::is_active(&INSTALLED, &TRANSPORT_REVOKED) {
         return DvmGpuSubmitOutcome::Unavailable;
     }
     drain_dvm_control();
@@ -503,7 +466,7 @@ pub(crate) fn try_submit_gpu_atlas(
     // counter is only mutated by the lock holder (and reset by drain after PEER_READY
     // is cleared).
     let initial = GPU_SESSION_SUBMISSIONS.load(Ordering::Acquire) == 0;
-    if slot >= GPU_SLOT_STATE.len()
+    if slot >= GPU_SLOTS.len()
         || surface_token == 0
         // ORDERING: Acquire loads of the atlas geometry pair with the install-time Release stores;
         // the submit must match the geometry the DVM was primed with.
@@ -516,20 +479,8 @@ pub(crate) fn try_submit_gpu_atlas(
     {
         return DvmGpuSubmitOutcome::Invalid;
     }
-    if GPU_SLOT_STATE[slot]
-        .compare_exchange(
-            GPU_SLOT_FREE,
-            GPU_SLOT_WRITING,
-            // ORDERING: the AcqRel CAS FREE -> WRITING claims the slot; Acquire pairs with the
-            // Release FREE stores (abandon paths and completion retirement), so the prior
-            // owner's clears happen-before this submitter's writes. Failure Acquire only
-            // reports Backpressured.
-            Ordering::AcqRel,
-            // ORDERING: failure Acquire only reports Backpressured; the claim is not taken.
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
+    // ORDERING: see `GpuSlot::claim_write`; failure only reports Backpressured.
+    if !GPU_SLOTS[slot].claim_write() {
         return DvmGpuSubmitOutcome::Backpressured;
     }
 
@@ -546,7 +497,7 @@ pub(crate) fn try_submit_gpu_atlas(
         // ORDERING: Release abandons the WRITING claim; nothing was published (state
         // never reached SUBMITTED), and this orders this submitter's earlier writes
         // before the next claimant's AcqRel CAS.
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         return DvmGpuSubmitOutcome::Invalid;
     };
     if header.context_id != GPU_CONTEXT_ID
@@ -555,13 +506,13 @@ pub(crate) fn try_submit_gpu_atlas(
         || header.context_epoch != GPU_CONTEXT_EPOCH.load(Ordering::Acquire)
     {
         // ORDERING: Release abandon of the WRITING claim; see the first abandon above.
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         return DvmGpuSubmitOutcome::Invalid;
     }
     let Some(sequence) = next_gpu_sequence() else {
         // ORDERING: Release abandons the claim. The Acquire load only reads the last
         // acknowledged control sequence to echo into the revoke record.
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         let control_sequence = GUI_DVM_ACKED_CONTROL_SEQUENCE.load(Ordering::Acquire);
         revoke_transport("gpu-submit-sequence-exhausted", control_sequence);
         return DvmGpuSubmitOutcome::Unavailable;
@@ -574,7 +525,7 @@ pub(crate) fn try_submit_gpu_atlas(
     else {
         // ORDERING: Release abandons the claim; the Acquire load is the revoke-record echo
         // of the acknowledged control sequence (Release-stored by drain/revoke).
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         let control_sequence = GUI_DVM_ACKED_CONTROL_SEQUENCE.load(Ordering::Acquire);
         revoke_transport("gpu-session-submit-counter-exhausted", control_sequence);
         return DvmGpuSubmitOutcome::Unavailable;
@@ -587,7 +538,7 @@ pub(crate) fn try_submit_gpu_atlas(
         DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY | DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
     ) {
         // ORDERING: Release abandons the claim (unsupported submit flags).
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         return DvmGpuSubmitOutcome::Unavailable;
     }
     let submit = DvmGpuAtlasSubmit {
@@ -603,22 +554,20 @@ pub(crate) fn try_submit_gpu_atlas(
     if !submit.matches_atlas_source(header, source) || !publish_gpu_batch(slot, damage, batch, submit) {
         // ORDERING: Release abandons the claim; the shared command bytes already written
         // are never consumed because no invitation was written.
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         return DvmGpuSubmitOutcome::Invalid;
     }
 
-    // ORDERING: these Release stores write the slot's capability words (generation,
-    // sequence, context id/epoch, submit value) while the state is still WRITING.
-    // They are consumed by query_gpu_atlas_completion only after it Acquire-loads
-    // SLOT_STATE==SUBMITTED, which the AcqRel CAS below publishes after them.
-    GPU_SLOT_GENERATION[slot].store(source.generation, Ordering::Release);
-    // ORDERING: Release stores of the slot capability words while the state is still WRITING;
-    // they become visible to a completion query through the SUBMITTED publication CAS below.
-    GPU_SLOT_SEQUENCE[slot].store(sequence, Ordering::Release);
-    GPU_SLOT_CONTEXT_ID[slot].store(header.context_id, Ordering::Release);
-    GPU_SLOT_CONTEXT_EPOCH[slot].store(header.context_epoch, Ordering::Release);
-    // ORDERING: last capability word; Release like the stores above, published by the SUBMITTED CAS.
-    GPU_SLOT_SUBMIT_VALUE[slot].store(header.submit_value, Ordering::Release);
+    // ORDERING: the capability words are staged while the state is still WRITING and are
+    // consumed by query_gpu_atlas_completion only after its claim CAS observes the SUBMITTED
+    // publication below (see `GpuSlot::stage`).
+    GPU_SLOTS[slot].stage(SlotCapability {
+        generation: source.generation,
+        sequence,
+        context_id: header.context_id,
+        context_epoch: header.context_epoch,
+        submit_value: header.submit_value,
+    });
     if !prime_holds.is_empty() {
         *GPU_SLOT_PRIME_HOLDS[slot].lock() = prime_holds;
     }
@@ -626,21 +575,12 @@ pub(crate) fn try_submit_gpu_atlas(
     // payload/context Release stores under the still-live epoch claim.
     if !lifecycle_claim.validate_current()
         || lifecycle_claim.epoch() != u64::from(header.context_epoch)
-        || GPU_SLOT_STATE[slot]
-            .compare_exchange(
-                GPU_SLOT_WRITING,
-                GPU_SLOT_SUBMITTED,
-                // ORDERING: AcqRel publishes SUBMITTED after the Release stores above; failure Acquire
-                // observes a reset that already freed the slot.
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
+        || !GPU_SLOTS[slot].publish_submitted()
     {
         // ORDERING: Release abandons the claim when the epoch moved or the publication
         // CAS failed because a reset already freed the slot.
         let abandoned_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         drop(abandoned_primes);
         return DvmGpuSubmitOutcome::Unavailable;
     }
@@ -648,7 +588,7 @@ pub(crate) fn try_submit_gpu_atlas(
         // ORDERING: Release abandons the claim after SUBMITTED was published but the
         // invitation offset could not be formed (unreachable: slot < MAX_IN_FLIGHT).
         let abandoned_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
-        GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+        GPU_SLOTS[slot].abandon();
         drop(abandoned_primes);
         return DvmGpuSubmitOutcome::Invalid;
     };
@@ -676,7 +616,7 @@ pub(crate) fn query_gpu_atlas_completion(
 ) -> DvmGpuCompletionOutcome {
     service_gpu_epoch_reset();
     // ORDERING: Acquire gate loads, as in try_submit_gpu_atlas.
-    if !INSTALLED.load(Ordering::Acquire) || TRANSPORT_REVOKED.load(Ordering::Acquire) {
+    if !install_gate::is_active(&INSTALLED, &TRANSPORT_REVOKED) {
         return DvmGpuCompletionOutcome::Unavailable;
     }
     drain_dvm_control();
@@ -691,7 +631,7 @@ pub(crate) fn query_gpu_atlas_completion(
         return DvmGpuCompletionOutcome::Unavailable;
     };
     let slot = binding_slot as usize;
-    if slot >= GPU_SLOT_STATE.len() {
+    if slot >= GPU_SLOTS.len() {
         return DvmGpuCompletionOutcome::Invalid;
     }
     // Retirement is single-owner: claim SUBMITTED -> WRITING before reading
@@ -699,13 +639,8 @@ pub(crate) fn query_gpu_atlas_completion(
     // observe a cleared/reused slot and falsely revoke the transport.
     // ORDERING: AcqRel claims the slot and pairs with the submitter's AcqRel
     // SUBMITTED CAS so the slot's capability words are visible below.
-    match GPU_SLOT_STATE[slot].compare_exchange(
-        GPU_SLOT_SUBMITTED,
-        GPU_SLOT_WRITING,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => {}
+    match GPU_SLOTS[slot].claim_retire() {
+        RetireClaim::Claimed => {}
         // FREE here means the caller still holds a ticket for a submission
         // that no longer exists: a DVM offline epoch reset (`reset_gpu_slots`)
         // wiped it while the transport stayed installed and re-activated.
@@ -713,20 +648,12 @@ pub(crate) fn query_gpu_atlas_completion(
         // completion that can never arrive (uiserver then times out with
         // errno 110 / stalls). Unavailable (ENODEV) tells it the provider was
         // lost so it re-primes a fresh context.
-        Err(GPU_SLOT_FREE) => return DvmGpuCompletionOutcome::Unavailable,
-        Err(_) => return DvmGpuCompletionOutcome::Pending,
+        RetireClaim::Free => return DvmGpuCompletionOutcome::Unavailable,
+        RetireClaim::Busy => return DvmGpuCompletionOutcome::Pending,
     }
-    let restore_submitted = || {
-        // ORDERING: AcqRel hands the claim back; failure only observes a reset.
-        let _ = GPU_SLOT_STATE[slot].compare_exchange(
-            GPU_SLOT_WRITING,
-            GPU_SLOT_SUBMITTED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    };
+    let restore_submitted = || GPU_SLOTS[slot].restore_submitted();
     // ORDERING: Acquire pairs with the Release store of the slot sequence at submit.
-    let expected_sequence = GPU_SLOT_SEQUENCE[slot].load(Ordering::Acquire);
+    let expected_sequence = GPU_SLOTS[slot].sequence();
     let Some(sequence_offset) = dvm_gpu_atlas_completion_sequence_offset(binding_slot) else {
         restore_submitted();
         return DvmGpuCompletionOutcome::Invalid;
@@ -778,17 +705,16 @@ pub(crate) fn query_gpu_atlas_completion(
         revoke_transport("gpu-completion-malformed", control_sequence);
         return DvmGpuCompletionOutcome::Unavailable;
     };
+    let staged = GPU_SLOTS[slot].capability();
     if completion.slot != binding_slot
-        // ORDERING: these Acquire loads pair with the Release stores of the slot
-        // capability words at submit; the untrusted completion must match all of
-        // them, otherwise the transport is revoked (mismatch is never repaired).
-        || completion.generation != GPU_SLOT_GENERATION[slot].load(Ordering::Acquire)
+        // ORDERING: the staged words were Acquire-loaded after the claim CAS; the
+        // untrusted completion must match all of them, otherwise the transport is
+        // revoked (mismatch is never repaired).
+        || completion.generation != staged.generation
         || completion.sequence != expected_sequence
-        // ORDERING: Acquire loads pair with the Release stores of the slot capability words at submit;
-        // all must match the untrusted completion or the transport is revoked.
-        || completion.render.context_id != GPU_SLOT_CONTEXT_ID[slot].load(Ordering::Acquire)
-        || completion.render.context_epoch != GPU_SLOT_CONTEXT_EPOCH[slot].load(Ordering::Acquire)
-        || completion.render.submit_value != GPU_SLOT_SUBMIT_VALUE[slot].load(Ordering::Acquire)
+        || completion.render.context_id != staged.context_id
+        || completion.render.context_epoch != staged.context_epoch
+        || completion.render.submit_value != staged.submit_value
     {
         restore_submitted();
         // ORDERING: Acquire echo of the acknowledged control sequence for the revoke record.
@@ -800,7 +726,7 @@ pub(crate) fn query_gpu_atlas_completion(
     // validation and before completion acknowledgement.
     if !lifecycle_claim.validate_current()
         || lifecycle_claim.epoch()
-            != u64::from(GPU_SLOT_CONTEXT_EPOCH[slot].load(Ordering::Acquire))
+            != u64::from(GPU_SLOTS[slot].context_epoch())
     {
         restore_submitted();
         return DvmGpuCompletionOutcome::Unavailable;
@@ -814,17 +740,10 @@ pub(crate) fn query_gpu_atlas_completion(
     // capability words are cleared first and the Release FREE store last, so a
     // later submitter's AcqRel CAS on FREE sees all of them cleared and cannot have
     // its own freshly stored words wiped by a stale retirer.
-    GPU_SLOT_GENERATION[slot].store(0, Ordering::Release);
-    // ORDERING: capability words are cleared while this retirer holds the WRITING claim, so no
-    // submitter can have stored new words; Release orders them before the FREE store below.
-    GPU_SLOT_SEQUENCE[slot].store(0, Ordering::Release);
-    GPU_SLOT_CONTEXT_ID[slot].store(0, Ordering::Release);
-    GPU_SLOT_CONTEXT_EPOCH[slot].store(0, Ordering::Release);
-    // ORDERING: last cleared capability word; the Release FREE store follows.
-    GPU_SLOT_SUBMIT_VALUE[slot].store(0, Ordering::Release);
+    GPU_SLOTS[slot].clear_capability();
     let retired_primes = core::mem::take(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock());
     // ORDERING: Release FREE is last; pairs with the next submitter's AcqRel claim CAS on FREE.
-    GPU_SLOT_STATE[slot].store(GPU_SLOT_FREE, Ordering::Release);
+    GPU_SLOTS[slot].release();
     drop(retired_primes);
     *result = bytes;
     DvmGpuCompletionOutcome::Completed
@@ -1125,9 +1044,8 @@ fn publish_frame(
         preferred_generation,
     );
     if !copied {
-        // ORDERING: Release abandons the reserved slot (content generation cleared first); pairs with the AcqRel claim CAS in reserve_free_slot.
-        SLOT_CONTENT_GENERATION[slot].store(0, Ordering::Release);
-        SLOT_STATE[slot].store(GUI_SLOT_FREE, Ordering::Release);
+        // Abandons the reserved slot (content generation cleared first); pairs with the AcqRel claim CAS in reserve_free_slot.
+        GUI_SLOTS[slot].abandon();
         return DvmPresentOutcome::Unavailable;
     }
     let message = DvmGuiSurfaceMessage::present(slot as u32, generation, damage);
@@ -1136,81 +1054,34 @@ fn publish_frame(
         POOL_WIDTH.load(Ordering::Acquire),
         POOL_HEIGHT.load(Ordering::Acquire),
     ) {
-        // ORDERING: Release abandons the reserved slot, as above.
-        SLOT_CONTENT_GENERATION[slot].store(0, Ordering::Release);
-        SLOT_STATE[slot].store(GUI_SLOT_FREE, Ordering::Release);
+        // Abandons the reserved slot, as above.
+        GUI_SLOTS[slot].abandon();
         warn_rejected("host-present-record-invalid");
         return DvmPresentOutcome::Unavailable;
     }
-    if PUBLISHED_GENERATION
-        .compare_exchange(
-            preferred_generation,
-            generation,
-            // ORDERING: AcqRel CAS detects a second host writer: only the writer whose preferred generation
-            // is still current succeeds; failure Acquire observes the winner.
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
+    if !gui_slot::advance_published(&PUBLISHED_GENERATION, preferred_generation, generation) {
         // The display backend contract permits one host snapshot writer. If
         // that invariant is ever violated, this slot may have been patched
         // from a non-predecessor base and must never be published or reused.
-        // ORDERING: Release abandons a slot patched from a non-predecessor base; clearing the
-        // content generation first prevents reuse as an incremental base. Acquire reads the echo sequence.
-        SLOT_CONTENT_GENERATION[slot].store(0, Ordering::Release);
-        SLOT_STATE[slot].store(GUI_SLOT_FREE, Ordering::Release);
+        // Abandons a slot patched from a non-predecessor base; clearing the content generation
+        // first prevents reuse as an incremental base. Acquire reads the echo sequence below.
+        GUI_SLOTS[slot].abandon();
         let sequence = GUI_DVM_ACKED_CONTROL_SEQUENCE.load(Ordering::Acquire);
         revoke_transport("concurrent-host-writer", sequence);
         return DvmPresentOutcome::Unavailable;
     }
     write_host_record(slot, message);
-    // ORDERING: Release stores publish the slot, ending with READY. The DVM-visible host record was
-    // written (SeqCst fence in write_bytes) before them; drain_dvm_control Acquire-loads READY then the generation.
-    SLOT_CONTENT_GENERATION[slot].store(generation, Ordering::Release);
+    // ORDERING: the source-pointer hint is stored before the slot publication; `publish_ready` Release-stores the
+    // generations and then READY. The DVM-visible host record was written (SeqCst fence in write_bytes) before them;
+    // drain_dvm_control Acquire-loads READY then the generation.
     LAST_SOURCE_PTR.store(src_ptr as usize, Ordering::Release);
-    SLOT_GENERATION[slot].store(generation, Ordering::Release);
-    // ORDERING: READY is the slot's final Release publication (see the group above).
-    SLOT_STATE[slot].store(GUI_SLOT_READY, Ordering::Release);
+    GUI_SLOTS[slot].publish_ready(generation);
     signal_gui_dvm(generation);
     DvmPresentOutcome::Presented
 }
 
 fn reserve_free_slot(preferred_generation: u64) -> Option<usize> {
-    if preferred_generation != 0 {
-        for (slot, state) in SLOT_STATE.iter().enumerate() {
-            // ORDERING: Acquire reads the retained content generation; pairs with the Release store at publish.
-            if SLOT_CONTENT_GENERATION[slot].load(Ordering::Acquire) == preferred_generation
-                && state
-                    .compare_exchange(
-                        GUI_SLOT_FREE,
-                        GUI_SLOT_WRITING,
-                        // ORDERING: AcqRel claim FREE -> WRITING; Acquire pairs with the Release FREE store that freed the slot
-                        // (drain_dvm_control release or abandon), so earlier DVM-release bookkeeping is visible.
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-            {
-                return Some(slot);
-            }
-        }
-    }
-    for (slot, state) in SLOT_STATE.iter().enumerate() {
-        if state
-            .compare_exchange(
-                GUI_SLOT_FREE,
-                GUI_SLOT_WRITING,
-                // ORDERING: AcqRel claim of any free slot, same pairing as above.
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            return Some(slot);
-        }
-    }
-    None
+    gui_slot::reserve(&GUI_SLOTS, preferred_generation)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1290,7 +1161,7 @@ fn copy_into_slot(
         width,
         height,
         // ORDERING: Acquire pairs with the Release store of the slot content generation at publish or clear.
-        SLOT_CONTENT_GENERATION[slot].load(Ordering::Acquire),
+        GUI_SLOTS[slot].content_generation(),
         previous_generation,
         source_matches,
     ) else {
@@ -1421,13 +1292,12 @@ pub(crate) fn on_framebuffer_installed(framebuffer_addr: u64) {
         // ORDERING: publish the zeroed words before permanent revoke and
         // close claims under the same order as a peer-side revoke.
         GPU_ATLAS_STRIDE_BYTES.store(0, Ordering::Release);
-        TRANSPORT_REVOKED.store(true, Ordering::SeqCst);
+        install_gate::revoke_and_unpublish(&INSTALLED, &TRANSPORT_REVOKED);
         GPU_LIFECYCLE.request_drain();
         // ORDERING: the reset owner can now finish the drain. This path
         // holds the backend lock; it must neither take the reset guard nor
         // inspect an in-flight count as authority to scrub live slots.
         GPU_EPOCH_RESET_PENDING.store(true, Ordering::Release);
-        INSTALLED.store(false, Ordering::Release);
     }
 }
 

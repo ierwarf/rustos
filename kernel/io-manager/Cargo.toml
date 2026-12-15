@@ -15,7 +15,6 @@ boot-protocol = { path = "../../boot/boot-protocol" }
 driver-domain-protocol = { path = "../../libs/driver-domain-protocol" }
 ed25519-dalek = { version = "2", default-features = false }
 rustos-user-abi = { path = "../../libs/rustos-user-abi" }
-embedded-graphics = { version = "0.8", default-features = false }
 elf = { version = "0.8.0", default-features = false }
 heapless = { version = "0.9.3", default-features = false }
 object = { version = "0.38.1", default-features = false, features = ["read_core", "elf"] }

@@ -307,6 +307,11 @@ config_change_preserves_host_toolchain() {
                         key == "BR2_EXTERNAL_RUSTOS_LINUX_DVM_VERSION") continue
                     if (key == "BR2_TARGET_ROOTFS_CPIO_ZSTD" &&
                         after[key] == "y") continue
+                    # Older release outputs predate the disabled test-only
+                    # simulator toggle. Recording its default does not install
+                    # anything and must not invalidate the release toolchain.
+                    if (key == "BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM" &&
+                        after[key] == "n") continue
                     if (!(key in admitted) || after[key] != "y") exit 1
                 }
             }
@@ -383,6 +388,19 @@ selftest_config_cache_policy() {
         || die "xz-to-zstd rootfs transition did not preserve the cache"
     if config_change_preserves_host_toolchain "$desired" "$previous"; then
         die "zstd-to-xz rootfs downgrade incorrectly preserved the cache"
+    fi
+
+    printf '%s\n' 'BR2_PACKAGE_RUSTOS_DVM_DISPLAY=y' >"$previous"
+    printf '%s\n' 'BR2_PACKAGE_RUSTOS_DVM_DISPLAY=y' \
+        '# BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM is not set' >"$desired"
+    config_change_preserves_host_toolchain "$previous" "$desired" \
+        || die "disabled simulator default did not preserve the release cache"
+    printf '%s\n' 'BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM=y' >>"$previous"
+    if config_change_preserves_host_toolchain "$previous" "$desired"; then
+        die "simulator removal incorrectly preserved the release cache"
+    fi
+    if config_change_preserves_host_toolchain "$desired" "$previous"; then
+        die "simulator activation incorrectly preserved the release cache"
     fi
 
     cp -- "$ROOT/board/linux.fragment" "$tmp/linux.fragment"

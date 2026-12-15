@@ -682,7 +682,7 @@ fn surface_overlap_segments_return_intersection_ranges() {
     table.install(KernelHandle::DisplaySurface(surface));
 
     let segments = table.surface_overlap_segments(0x4000_1000, 0x4000_5000);
-    assert_eq!(segments, vec![(0x4000_1000, 0x3000)]);
+    assert_eq!(segments, vec![(0x4000_1000, 0x4000_4000)]);
 
     let disjoint = table.surface_overlap_segments(0x5000_0000, 0x5000_1000);
     assert!(disjoint.is_empty());

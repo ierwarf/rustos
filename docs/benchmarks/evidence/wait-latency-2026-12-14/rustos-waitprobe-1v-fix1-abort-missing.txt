@@ -1,0 +1,19 @@
+waitprobe: start pid=143 cpus=1
+waitprobe: case=clock_gettime n=20000 p50_ns=270 p90_ns=461 p99_ns=571 max_ns=134352 mean_ns=348
+waitprobe: case=nanosleep_1us n=1000 p50_ns=47881 p90_ns=58882 p99_ns=72027 max_ns=205137 mean_ns=31085 early=0
+waitprobe: case=nanosleep_50us n=1000 p50_ns=13008 p90_ns=14161 p99_ns=75085 max_ns=223934 mean_ns=15602 early=0
+waitprobe: case=nanosleep_1ms n=300 p50_ns=19342 p90_ns=42695 p99_ns=114470 max_ns=121494 mean_ns=25915 early=0
+waitprobe: case=nanosleep_10ms n=50 p50_ns=125337 p90_ns=390575 p99_ns=520218 max_ns=520218 mean_ns=146525 early=0
+waitprobe: case=clock_nanosleep_abs_1ms n=500 p50_ns=18113 p90_ns=47805 p99_ns=134106 max_ns=1726611 mean_ns=31267 early=0
+waitprobe: case=poll_timeout_1ms n=300 p50_ns=19371 p90_ns=112005 p99_ns=135339 max_ns=215098 mean_ns=42425 early=0
+waitprobe: case=epoll_wait_timeout_1ms n=300 p50_ns=17999 p90_ns=117556 p99_ns=435692 max_ns=634866 mean_ns=43553 early=0
+waitprobe: case=futex_wait_timeout_1ms n=300 p50_ns=16707 p90_ns=42906 p99_ns=121373 max_ns=373085 mean_ns=26653 early=0
+waitprobe: case=timerfd_periodic_1ms n=500 p50_ns=16523 p90_ns=45316 p99_ns=117509 max_ns=156223 mean_ns=25660 missed=0 early=0
+waitprobe: case=futex_pingpong_threads n=5000 p50_ns=11812 p90_ns=19707 p99_ns=32301 max_ns=889729 mean_ns=14234
+waitprobe: case=condvar_pingpong_threads n=5000 p50_ns=26931 p90_ns=33874 p99_ns=49112 max_ns=592270 mean_ns=29495
+waitprobe: case=eventfd_epoll_pingpong_threads n=5000 p50_ns=16491 p90_ns=16752 p99_ns=25017 max_ns=386184 mean_ns=16898
+waitprobe: case=pipe_pingpong_processes n=5000 p50_ns=13776 p90_ns=14407 p99_ns=21130 max_ns=192531 mean_ns=14095
+waitprobe: case=unix_poll_pingpong_processes n=5000 p50_ns=24816 p90_ns=26680 p99_ns=46828 max_ns=4872397 mean_ns=26522
+waitprobe: case=signal_self_to_handler n=5000 p50_ns=1463 p90_ns=1543 p99_ns=3807 max_ns=28824 mean_ns=1562
+waitprobe: case=signal_self_roundtrip n=5000 p50_ns=2084 p90_ns=2174 p99_ns=4588 max_ns=29495 mean_ns=2192
+waitprobe: case=signal_sigwait_pingpong_threads FAIL stage=watchdog after=30s

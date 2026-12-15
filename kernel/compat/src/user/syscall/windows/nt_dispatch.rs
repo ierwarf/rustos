@@ -92,7 +92,11 @@ const STATUS_MEMORY_NOT_ALLOCATED: u64 = 0xc000_00a0;
 const WIN32_ALLOCATION_GRANULARITY: u64 = 64 * 1024;
 const SEC_IMAGE: u64 = 0x0100_0000;
 const LIBRARY_MAP_CHUNK_PAGES: u64 = 16_384;
+// Cross the bulk transport threshold without increasing the amount of work
+// under the address-space lock (including page protection and TLB work).
+const STREAM_READ_BYTES: usize = 1024 * 1024;
 const STREAM_COPY_CHUNK_BYTES: usize = 64 * 1024;
+const _: () = assert!(STREAM_READ_BYTES.is_multiple_of(STREAM_COPY_CHUNK_BYTES));
 const FILE_EPOCH_BIAS_100NS: i64 = 116_444_736_000_000_000;
 const STDIN_RAW_PSEUDO: u64 = 0xffff_ffff_ffff_fff6;
 const STDOUT_RAW_PSEUDO: u64 = 0xffff_ffff_ffff_fff5;
@@ -1562,33 +1566,24 @@ fn decommit_range_end(base: u64, size: u64) -> Option<u64> {
         .filter(|end| *end <= paging::USER_SPACE_END_EXCLUSIVE)
 }
 
-/// Search only the admitted user aperture shared by PE startup and Win32 VM.
-/// A conflict names an occupied range intersecting the candidate. Skipping
-/// past it preserves first-fit in either direction without probing unmappable
-/// or already reserved space one allocation granule at a time.
+/// First-fit search of the admitted user aperture shared by PE startup and
+/// Win32 VM; the arithmetic lives in the core-only `va_search` (Kani-proved).
 fn search_win32_va(
     len: u64,
     top_down: bool,
-    mut conflict: impl FnMut(u64, u64) -> Result<Option<core::ops::Range<u64>>, paging::AddressSpaceError>,
+    conflict: impl FnMut(u64, u64) -> Result<Option<core::ops::Range<u64>>, paging::AddressSpaceError>,
 ) -> Option<u64> {
-    if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
-        return None;
-    }
-    let mask = WIN32_ALLOCATION_GRANULARITY - 1;
-    let lowest = (paging::USER_SPACE_BASE + mask) & !mask;
-    let highest = paging::USER_SPACE_END_EXCLUSIVE.checked_sub(len)? & !mask;
-    let mut start = if top_down { highest } else { lowest };
-    while (lowest..=highest).contains(&start) {
-        let Some(occupied) = conflict(start, start + len).ok()? else {
-            return Some(start);
-        };
-        start = if top_down {
-            occupied.start.checked_sub(len)? & !mask
-        } else {
-            occupied.end.checked_add(mask)? & !mask
-        };
-    }
-    None
+    super::va_search::search_va(
+        super::va_search::VaAperture {
+            user_base: paging::USER_SPACE_BASE,
+            user_end: paging::USER_SPACE_END_EXCLUSIVE,
+            page_size: PAGE_SIZE,
+            granularity: WIN32_ALLOCATION_GRANULARITY,
+        },
+        len,
+        top_down,
+        conflict,
+    )
 }
 
 fn find_free_win32_va(
@@ -2608,6 +2603,26 @@ fn nt_protect_virtual_memory(
             // `R|X` or `R|W`. When a Win32 `MEM_IMAGE` or `MEM_MAPPED` view upgrades
             // beyond its backing object's rights (e.g. `.text` -> `RW` or `RWX`),
             // privatize those frames and convert the subrange to anonymous storage.
+            // A missing leaf is still file data. Materialize it before
+            // detaching the file VMA; otherwise the new anonymous VMA would
+            // zero-fill untouched instructions or relocation targets.
+            for index in 0..pages {
+                let page = aligned_base + index as u64 * PAGE_SIZE;
+                let mut backoff = usermem::PopulateRetryBackoff::new();
+                loop {
+                    match multitask::current_pager_committed_vma_snapshot(page) {
+                        Ok(vma) if vma.region.object.object_type == VM_OBJECT_FILE_PRIVATE => {}
+                        Err(multitask::PagerVmaError::Unstable) if backoff.wait() => continue,
+                        Err(multitask::PagerVmaError::Unstable) => return STATUS_NO_MEMORY,
+                        _ => break,
+                    }
+                    match crate::pager::populate_current_anonymous_page(page, false) {
+                        crate::pager::PopulateOutcome::Resident => break,
+                        crate::pager::PopulateOutcome::Retry if backoff.wait() => continue,
+                        _ => return STATUS_NO_MEMORY,
+                    }
+                }
+            }
             let can_privatize = multitask::with_current_user_process_state_mut(|_, _, st| {
                 let is_file_view = st
                     .win32_objects()
@@ -5114,6 +5129,23 @@ fn ensure_win32_committed_anonymous_vma_or_eager(
     Ok(())
 }
 
+// A partial pread may have stopped at a cache/transport boundary, not EOF.
+// Never skip the rest of that page or copy stale bytes from a previous run.
+fn fill_section_window(
+    mut pos: u64,
+    mut dest: &mut [u8],
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, i64>,
+) -> Result<usize, u64> {
+    let requested = dest.len();
+    while !dest.is_empty() {
+        let n = read(pos, dest).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if n == 0 { break; }
+        dest = dest.get_mut(n..).ok_or(STATUS_INVALID_PARAMETER)?;
+        pos = pos.checked_add(n as u64).ok_or(STATUS_INVALID_PARAMETER)?;
+    }
+    Ok(requested - dest.len())
+}
+
 fn stream_fd_into_user_range(
     fd: u64,
     target_va: u64,
@@ -5125,7 +5157,12 @@ fn stream_fd_into_user_range(
     if map_bytes == 0 {
         return Ok(());
     }
-    let mut chunk_buf = vec![0_u8; STREAM_COPY_CHUNK_BYTES.min(copy_bytes.max(1) as usize)];
+    let mut chunk_buf = Vec::new();
+    let capacity = copy_bytes.min(STREAM_READ_BYTES as u64) as usize;
+    chunk_buf.try_reserve_exact(capacity).map_err(|_| STATUS_NO_MEMORY)?;
+    chunk_buf.resize(capacity, 0);
+    let mut buffered = 0usize;
+    let mut cursor = 0usize;
     let mut offset_in_span = 0_u64;
     while offset_in_span < map_bytes {
         let step_bytes = (map_bytes - offset_in_span).min(STREAM_COPY_CHUNK_BYTES as u64);
@@ -5137,12 +5174,17 @@ fn stream_fd_into_user_range(
             .min(step_bytes) as usize;
 
         if copy_here > 0 {
-            let read_len = vfs_socket::kernel_vfs_pread_bytes(
-                fd,
-                file_offset + offset_in_span,
-                &mut chunk_buf[..copy_here],
-            )
-            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if cursor == buffered {
+                let want = (copy_bytes - offset_in_span).min(capacity as u64) as usize;
+                let pos = file_offset.checked_add(offset_in_span).ok_or(STATUS_INVALID_PARAMETER)?;
+                buffered = fill_section_window(pos, &mut chunk_buf[..want], |at, out| {
+                    vfs_socket::kernel_vfs_pread_bytes(fd, at, out)
+                })?;
+                cursor = 0;
+            }
+            let read_len = copy_here.min(buffered - cursor);
+            let bytes = &chunk_buf[cursor..cursor + read_len];
+            cursor += read_len;
             multitask::with_current_user_process_state_mut(|_, _, st| {
                 let temp_flags = PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
                 st.address_space_mut()
@@ -5150,7 +5192,7 @@ fn stream_fd_into_user_range(
                     .map_err(|_| STATUS_NO_MEMORY)?;
                 if read_len > 0 {
                     st.address_space()
-                        .copy_into_user(VirtAddr::new(chunk_va), &chunk_buf[..read_len])
+                        .copy_into_user(VirtAddr::new(chunk_va), bytes)
                         .map_err(|_| STATUS_NO_MEMORY)?;
                 }
                 if temp_flags != final_flags {
@@ -5222,7 +5264,7 @@ fn map_win32_file_slice_shared_or_stream(
             else {
                 break;
             };
-            let aliased_here = (prepared.pins.len() as u64).min(chunk_pages);
+            let aliased_here = prepared.pages.min(chunk_pages);
             if aliased_here == 0 {
                 break;
             }
@@ -5239,6 +5281,12 @@ fn map_win32_file_slice_shared_or_stream(
                 win32_vma_ceiling(),
             );
             match admitted {
+                Ok(()) if prepared.lazy.is_some() => {
+                    crate::library_cache::note_lazy_map(aliased_here);
+                    cursor_va = chunk_end;
+                    cursor_file += chunk_bytes;
+                    remaining_pages -= aliased_here;
+                }
                 Ok(()) => {
                     let cow_res =
                         multitask::with_current_user_process_state_mut(|_, _, st| {
@@ -6743,11 +6791,11 @@ fn nt_query_information_process(frame: &SyscallFrame) -> u64 {
             if length < need {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let exit_status = if multitask::user_target_abi_if_alive(target_pid, 0).is_some() {
-                259
-            } else {
-                job::lookup_process_exit_status(target_pid).unwrap_or(0)
-            };
+            // As for threads: the status is recorded and process waiters are
+            // released before the process retires, so a recorded status wins.
+            let exit_status = job::lookup_process_exit_status(target_pid).unwrap_or(
+                if multitask::user_target_abi_if_alive(target_pid, 0).is_some() { 259 } else { 0 },
+            );
             let pbi = ProcessBasicInformation64 {
                 exit_status: u64::from(exit_status),
                 affinity_mask: kernel_hal::api::cpu::admitted_online_mask(),
@@ -7070,16 +7118,19 @@ fn nt_query_information_thread(frame: &SyscallFrame) -> u64 {
                 })
                 .unwrap_or(0)
             });
-            let alive = tid == cur_tid || multitask::is_user_task_alive(tid);
-            let exit_status: u32 = if alive {
-                259
-            } else {
-                multitask::with_current_user_process_state_mut(|_, _, st| {
-                    st.win32_objects().thread_exit_codes.get(&tid).copied()
+            // A recorded exit code wins over liveness: the code is recorded and
+            // the thread's waiters released before the task retires, and a
+            // released waiter must read the final code, not STILL_ACTIVE.
+            let recorded = (tid != cur_tid)
+                .then(|| {
+                    multitask::with_current_user_process_state_mut(|_, _, st| {
+                        st.win32_objects().thread_exit_codes.get(&tid).copied()
+                    })
+                    .flatten()
                 })
-                .flatten()
-                .unwrap_or(0)
-            };
+                .flatten();
+            let alive = tid == cur_tid || multitask::is_user_task_alive(tid);
+            let exit_status: u32 = recorded.unwrap_or(if alive { 259 } else { 0 });
             let mut buf = [0_u8; 48];
             buf[0..4].copy_from_slice(&exit_status.to_le_bytes()); // STILL_ACTIVE if alive
             buf[8..16].copy_from_slice(&teb.to_le_bytes());
@@ -7462,7 +7513,7 @@ fn as_bytes<T>(value: &T) -> &[u8] {
 }
 
 fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
-    debug_assert!(bytes.len() >= size_of::<T>());
+    assert!(bytes.len() >= size_of::<T>());
     unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }
 }
 
@@ -7470,6 +7521,19 @@ fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
 mod tests {
     use super::*;
     use rustos_user_abi::syscall::{encode_two_path_payload, decode_two_path_payload, VfsStatFsWire};
+
+    #[test]
+    fn section_window_joins_short_reads_and_excludes_the_stale_tail() {
+        let mut buf = [0xff; 8];
+        let got = super::fill_section_window(9, &mut buf, |at, out| {
+            let n = (14 - at).min(2) as usize;
+            out[..n].fill(at as u8);
+            Ok(n)
+        }).unwrap();
+        assert_eq!(&buf[..got], &[9, 9, 11, 11, 13]);
+        assert!(super::fill_section_window(0, &mut buf, |_, _| Ok(9)).is_err());
+        assert!(super::fill_section_window(0, &mut buf, |_, _| Err(5)).is_err());
+    }
 
     #[test]
     fn win32_va_search_starts_at_the_admitted_edge_in_both_directions() {

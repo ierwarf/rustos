@@ -8,8 +8,15 @@ use embedded_graphics::pixelcolor::Rgb888;
 use embedded_graphics::prelude::{Pixel, RgbColor};
 
 use crate::app::CursorMotion;
+pub(crate) use crate::canvas_geometry::{
+    cursor_dirty_rect, div255_round, Rect, CURSOR_TEXTURE_SIZE, CURSOR_VISUAL_RADIUS,
+};
+use crate::canvas_geometry::{
+    blit_row_span, fragment_target_geometry, sanitized_surface_geometry, surface_required_len,
+};
 use crate::cursor_sprites::{
-    CURSOR_SPRITE_ALPHA, CURSOR_SPRITE_CHANNELS, CURSOR_SPRITE_MAX_DISTANCE, CURSOR_SPRITE_SIZE,
+    CURSOR_SPRITE_ALPHA, CURSOR_SPRITE_BYTES, CURSOR_SPRITE_CHANNELS, CURSOR_SPRITE_COUNT,
+    CURSOR_SPRITE_MAX_DISTANCE, CURSOR_SPRITE_SIZE,
 };
 use crate::simd;
 
@@ -19,90 +26,6 @@ const CURSOR_ROTATION_FP: i32 = 1024;
 const CURSOR_SCALE_NUM: i32 = 3;
 const CURSOR_SCALE_DEN: i32 = 2;
 const CURSOR_SUBPIXEL_FP: i32 = 256;
-pub(crate) const CURSOR_VISUAL_RADIUS: usize = 108;
-pub(crate) const CURSOR_TEXTURE_SIZE: usize = CURSOR_VISUAL_RADIUS * 2 + 1;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Rect {
-    pub(crate) x: usize,
-    pub(crate) y: usize,
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-}
-
-impl Rect {
-    pub(crate) const fn empty() -> Self {
-        Self {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        }
-    }
-
-    pub(crate) fn contains(&self, px: u32, py: u32) -> bool {
-        let px = px as usize;
-        let py = py as usize;
-        px >= self.x
-            && py >= self.y
-            && px < self.x.saturating_add(self.width)
-            && py < self.y.saturating_add(self.height)
-    }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.width == 0 || self.height == 0
-    }
-
-    pub(crate) fn intersect(&self, other: Rect) -> Rect {
-        let start_x = self.x.max(other.x);
-        let start_y = self.y.max(other.y);
-        let end_x = self
-            .x
-            .saturating_add(self.width)
-            .min(other.x.saturating_add(other.width));
-        let end_y = self
-            .y
-            .saturating_add(self.height)
-            .min(other.y.saturating_add(other.height));
-        if start_x >= end_x || start_y >= end_y {
-            return Rect::empty();
-        }
-
-        Rect {
-            x: start_x,
-            y: start_y,
-            width: end_x - start_x,
-            height: end_y - start_y,
-        }
-    }
-
-    pub(crate) fn union(&self, other: Rect) -> Rect {
-        if self.is_empty() {
-            return other;
-        }
-        if other.is_empty() {
-            return *self;
-        }
-
-        let start_x = self.x.min(other.x);
-        let start_y = self.y.min(other.y);
-        let end_x = self
-            .x
-            .saturating_add(self.width)
-            .max(other.x.saturating_add(other.width));
-        let end_y = self
-            .y
-            .saturating_add(self.height)
-            .max(other.y.saturating_add(other.height));
-
-        Rect {
-            x: start_x,
-            y: start_y,
-            width: end_x.saturating_sub(start_x),
-            height: end_y.saturating_sub(start_y),
-        }
-    }
-}
 
 pub(crate) struct SurfaceCanvas<'a> {
     pixels: &'a mut [u32],
@@ -167,25 +90,13 @@ impl<'a> SurfaceCanvas<'a> {
         dst_x: usize,
         dst_y: usize,
     ) -> Self {
-        let screen_rect = Rect {
-            x: 0,
-            y: 0,
-            width: logical_width as usize,
-            height: logical_height as usize,
-        };
-        let clipped = screen_rect.intersect(source_clip);
-        let offset_x = isize::try_from(dst_x)
-            .ok()
-            .zip(isize::try_from(source_clip.x).ok())
-            .and_then(|(d, s)| d.checked_sub(s));
-        let offset_y = isize::try_from(dst_y)
-            .ok()
-            .zip(isize::try_from(source_clip.y).ok())
-            .and_then(|(d, s)| d.checked_sub(s));
-        let (clip_rect, offset_x, offset_y) = match (offset_x, offset_y) {
-            (Some(ox), Some(oy)) if !clipped.is_empty() => (clipped, ox, oy),
-            _ => (Rect::empty(), 0, 0),
-        };
+        let (clip_rect, offset_x, offset_y) = fragment_target_geometry(
+            logical_width,
+            logical_height,
+            source_clip,
+            dst_x,
+            dst_y,
+        );
         Self {
             pixels,
             width: logical_width,
@@ -381,7 +292,7 @@ impl<'a> SurfaceCanvas<'a> {
     pub(crate) fn draw_cursor(&mut self, cursor_x: u32, cursor_y: u32, motion: CursorMotion) {
         let center_x = cursor_x as i32;
         let center_y = cursor_y as i32;
-        for_each_cursor_pixel(motion, |local_x, local_y, blue_alpha, white_alpha| {
+        for_each_cursor_pixel(cursor_raster_key(motion), |local_x, local_y, blue_alpha, white_alpha| {
             let px = center_x.saturating_add(local_x);
             let py = center_y.saturating_add(local_y);
             self.put_pixel_alpha(px, py, COLOR_CURSOR_BLUE, blue_alpha);
@@ -398,15 +309,7 @@ impl<'a> SurfaceCanvas<'a> {
         dst_x: usize,
         dst_y: usize,
     ) {
-        if src_width == 0 || src_height == 0 {
-            return;
-        }
-        if src_stride_pixels < src_width {
-            return;
-        }
-        let Some(required_len) = src_stride_pixels
-            .checked_mul(src_height.saturating_sub(1))
-            .and_then(|prefix| prefix.checked_add(src_width))
+        let Some(required_len) = surface_required_len(src_width, src_height, src_stride_pixels)
         else {
             return;
         };
@@ -425,17 +328,17 @@ impl<'a> SurfaceCanvas<'a> {
             return;
         }
 
-        let src_x = dst_rect.x.saturating_sub(dst_x);
-        let src_y = dst_rect.y.saturating_sub(dst_y);
-
         for row in 0..dst_rect.height {
-            let Some(src_row) = (src_y + row)
-                .checked_mul(src_stride_pixels)
-                .and_then(|offset| offset.checked_add(src_x))
-            else {
-                return;
-            };
-            let Some(src_end) = src_row.checked_add(dst_rect.width) else {
+            let Some((src_row, src_end)) = blit_row_span(
+                src_pixels.len(),
+                src_width,
+                src_height,
+                src_stride_pixels,
+                dst_x,
+                dst_y,
+                self.clip_rect,
+                row,
+            ) else {
                 return;
             };
             let Some(src) = src_pixels.get(src_row..src_end) else {
@@ -458,13 +361,7 @@ impl<'a> SurfaceCanvas<'a> {
         x: usize,
         y: usize,
     ) {
-        if width == 0 || height == 0 || stride < width {
-            return;
-        }
-        let Some(required) = stride
-            .checked_mul(height - 1)
-            .and_then(|v| v.checked_add(width))
-        else {
+        let Some(required) = surface_required_len(width, height, stride) else {
             return;
         };
         if src.len() < required {
@@ -480,16 +377,17 @@ impl<'a> SurfaceCanvas<'a> {
         if rect.is_empty() {
             return;
         }
-        let src_x = rect.x - x;
-        let src_y = rect.y - y;
         for row in 0..rect.height {
-            let Some(source) = (src_y + row)
-                .checked_mul(stride)
-                .and_then(|offset| offset.checked_add(src_x))
-            else {
-                return;
-            };
-            let Some(source_end) = source.checked_add(rect.width) else {
+            let Some((source, source_end)) = blit_row_span(
+                src.len(),
+                width,
+                height,
+                stride,
+                x,
+                y,
+                self.clip_rect,
+                row,
+            ) else {
                 return;
             };
             let Some(src_row) = src.get(source..source_end) else {
@@ -657,9 +555,7 @@ pub(crate) fn render_cursor_bgra_strided(
         let cached = &mut cache.pixels[from..from + CURSOR_RASTER_PIXELS];
         if hit.is_none() {
             cache.keys[slot] = None;
-            if !rasterize_cursor_bgra(cached, CURSOR_TEXTURE_SIZE, motion) {
-                return false;
-            }
+            rasterize_cursor_bgra(cached, CURSOR_TEXTURE_SIZE, key);
             cache.keys[slot] = Some(key);
             cache.next = (slot + 1) % CURSOR_CACHE_ENTRIES;
         }
@@ -674,25 +570,26 @@ pub(crate) fn render_cursor_bgra_strided(
         }
         return true;
     }
-    rasterize_cursor_bgra(pixels, stride_pixels, motion)
+    rasterize_cursor_bgra(pixels, stride_pixels, key);
+    true
 }
 
 fn rasterize_cursor_bgra(
     pixels: &mut [u32],
     stride_pixels: usize,
-    motion: CursorMotion,
-) -> bool {
+    key: CursorRasterKey,
+) {
     for row in 0..CURSOR_TEXTURE_SIZE {
         let start = row * stride_pixels;
         pixels[start..start + CURSOR_TEXTURE_SIZE].fill(0);
     }
     let radius = CURSOR_VISUAL_RADIUS as i32;
-    for_each_cursor_pixel(motion, |local_x, local_y, blue_alpha, white_alpha| {
+    for_each_cursor_pixel(key, |local_x, local_y, blue_alpha, white_alpha| {
         let index =
             (local_y + radius) as usize * stride_pixels + (local_x + radius) as usize;
         premultiplied_source_over(&mut pixels[index], COLOR_CURSOR_BLUE, blue_alpha);
         premultiplied_source_over(&mut pixels[index], COLOR_CURSOR_WHITE, white_alpha);
-    })
+    });
 }
 
 const CURSOR_SOURCE_STEP: i32 =
@@ -701,37 +598,29 @@ const CURSOR_SOURCE_HOTSPOT: i32 = (CURSOR_SPRITE_SIZE / 2) as i32 * CURSOR_SUBP
 const _: () = assert!(CURSOR_ROTATION_FP * CURSOR_SCALE_NUM
     == CURSOR_SOURCE_STEP * CURSOR_SCALE_DEN * CURSOR_SUBPIXEL_FP);
 
-/// All texels that can contribute to the bilinear sample, including one tap
-/// of transparent margin. Derive from the bundled bytes once, not from an
-/// assumption about the shape of future sprite assets.
-fn cursor_source_support() -> [i32; 4] {
-    static SUPPORT: OnceLock<[i32; 4]> = OnceLock::new();
-    *SUPPORT.get_or_init(|| {
-        let size = CURSOR_SPRITE_SIZE as i32;
-        let mut left = size;
-        let mut top = size;
-        let mut right = 0;
-        let mut bottom = 0;
-        for (i, alpha) in CURSOR_SPRITE_ALPHA.chunks_exact(CURSOR_SPRITE_CHANNELS).enumerate() {
-            if alpha[0] != 0 || alpha[1] != 0 {
-                let i = (i % (CURSOR_SPRITE_SIZE * CURSOR_SPRITE_SIZE)) as i32;
-                let x = i % size;
-                let y = i / size;
-                left = left.min(x);
-                top = top.min(y);
-                right = right.max(x);
-                bottom = bottom.max(y);
-            }
-        }
-        // Convert to the unrounded rotated domain. Rounding towards the
-        // nearest source subpixel can shift each edge by at most half a step.
-        let lower = |p| ((p - 1) * CURSOR_SUBPIXEL_FP - CURSOR_SOURCE_HOTSPOT)
-            * CURSOR_SOURCE_STEP - CURSOR_SOURCE_STEP / 2;
-        let upper = |p| (((p + 1) * CURSOR_SUBPIXEL_FP - 1) - CURSOR_SOURCE_HOTSPOT)
-            * CURSOR_SOURCE_STEP + CURSOR_SOURCE_STEP / 2;
-        [lower(left), lower(top), upper(right), upper(bottom)]
-    })
-}
+/// Build-time support of every bundled sprite; no atlas scan or once lock
+/// on the first input/paint turn. Bounds include the transparent bilinear
+/// margin and the possible half-step of source coordinate rounding.
+const CURSOR_SUPPORT: [[i32; 4]; CURSOR_SPRITE_COUNT] = {
+    const TEXELS: [[u8; 4]; CURSOR_SPRITE_COUNT] =
+        include!(concat!(env!("OUT_DIR"), "/cursor_texel_bounds.rs"));
+    const fn lower(p: u8) -> i32 {
+        (((p as i32) - 1) * CURSOR_SUBPIXEL_FP - CURSOR_SOURCE_HOTSPOT)
+            * CURSOR_SOURCE_STEP - CURSOR_SOURCE_STEP / 2
+    }
+    const fn upper(p: u8) -> i32 {
+        ((((p as i32) + 1) * CURSOR_SUBPIXEL_FP - 1) - CURSOR_SOURCE_HOTSPOT)
+            * CURSOR_SOURCE_STEP + CURSOR_SOURCE_STEP / 2
+    }
+    let mut support = [[0; 4]; CURSOR_SPRITE_COUNT];
+    let mut index = 0;
+    while index < CURSOR_SPRITE_COUNT {
+        let [l, t, r, b] = TEXELS[index];
+        support[index] = [lower(l), lower(t), upper(r), upper(b)];
+        index += 1;
+    }
+    support
+};
 
 /// Intersect an inclusive integer interval with `min <= a*x + b <= max`.
 fn clip_cursor_axis(lo: &mut i32, hi: &mut i32, a: i32, b: i32, min: i32, max: i32) {
@@ -749,8 +638,11 @@ fn clip_cursor_axis(lo: &mut i32, hi: &mut i32, a: i32, b: i32, min: i32, max: i
 /// Conservative projected support in texture coordinates. The determinant
 /// is positive even for non-unit rotations from integer normalization.
 pub(crate) fn cursor_raster_bounds(motion: CursorMotion) -> Rect {
-    let (_, cos, sin) = cursor_raster_key(motion);
-    let [left, top, right, bottom] = cursor_source_support();
+    let (index, cos, sin) = cursor_raster_key(motion);
+    project_cursor_support(CURSOR_SUPPORT[index], cos, sin)
+}
+
+fn project_cursor_support([left, top, right, bottom]: [i32; 4], cos: i32, sin: i32) -> Rect {
     let det = cos * cos + sin * sin;
     let r = CURSOR_VISUAL_RADIUS as i32;
     let mut x0 = r;
@@ -775,23 +667,14 @@ pub(crate) fn cursor_raster_bounds(motion: CursorMotion) -> Rect {
 }
 
 fn for_each_cursor_pixel(
-    motion: CursorMotion,
+    (index, cos, sin): CursorRasterKey,
     mut emit: impl FnMut(i32, i32, u8, u8),
-) -> bool {
-    let sprite_index = motion.sprite_index.min(CURSOR_SPRITE_MAX_DISTANCE) as usize;
-    let sprite_area = CURSOR_SPRITE_SIZE
-        .saturating_mul(CURSOR_SPRITE_SIZE)
-        .saturating_mul(CURSOR_SPRITE_CHANNELS);
-    let sprite_offset = sprite_index.saturating_mul(sprite_area);
-    let Some(sprite_alpha) =
-        CURSOR_SPRITE_ALPHA.get(sprite_offset..sprite_offset.saturating_add(sprite_area))
-    else {
-        return false;
-    };
-    let (cos, sin) = cursor_motion_rotation(motion);
+) {
+    let sprite_offset = index * CURSOR_SPRITE_BYTES;
+    let sprite_alpha = &CURSOR_SPRITE_ALPHA[sprite_offset..sprite_offset + CURSOR_SPRITE_BYTES];
     let radius = CURSOR_VISUAL_RADIUS as i32;
-    let [left, top, right, bottom] = cursor_source_support();
-    let bounds = cursor_raster_bounds(motion);
+    let support @ [left, top, right, bottom] = CURSOR_SUPPORT[index];
+    let bounds = project_cursor_support(support, cos, sin);
     for local_y in bounds.y as i32 - radius..(bounds.y + bounds.height) as i32 - radius {
         let mut lo = -radius;
         let mut hi = radius;
@@ -813,7 +696,6 @@ fn for_each_cursor_pixel(
             rot_y -= sin;
         }
     }
-    true
 }
 
 fn sample_cursor_alpha_bilinear(sprite_alpha: &[u8], sx_fp: i32, sy_fp: i32) -> (u8, u8) {
@@ -970,13 +852,6 @@ fn build_corner_rows(radius: usize) -> Vec<CornerRow> {
         .collect()
 }
 
-/// Exact `(value + 127) / 255` for `value in 0..=65025` without hardware division.
-#[inline]
-pub(crate) fn div255_round(value: u32) -> u32 {
-    let t = value + 128;
-    (t + (t >> 8)) >> 8
-}
-
 fn blend_pixel(dst: &mut u32, src: u32, alpha: u8) {
     if alpha == 0 {
         return;
@@ -1027,61 +902,45 @@ impl OriginDimensions for SurfaceCanvas<'_> {
     }
 }
 
-pub(crate) fn cursor_dirty_rect(cursor_x: u32, cursor_y: u32, width: u32, height: u32) -> Rect {
-    let radius = CURSOR_VISUAL_RADIUS;
-    Rect {
-        x: (cursor_x as usize).saturating_sub(radius),
-        y: (cursor_y as usize).saturating_sub(radius),
-        width: radius.saturating_mul(2).saturating_add(1),
-        height: radius.saturating_mul(2).saturating_add(1),
-    }
-    .intersect(Rect {
-        x: 0,
-        y: 0,
-        width: width as usize,
-        height: height as usize,
-    })
-}
-
-fn sanitized_surface_geometry(
-    pixels_len: usize,
-    width: u32,
-    height: u32,
-    stride_pixels: usize,
-) -> (u32, u32, Rect) {
-    if stride_pixels == 0 || pixels_len == 0 {
-        return (0, 0, Rect::empty());
-    }
-
-    let requested_width = width as usize;
-    let requested_height = height as usize;
-    let safe_width = requested_width.min(stride_pixels);
-    let safe_height = requested_height.min(pixels_len / stride_pixels);
-    let safe_width_u32 = safe_width.min(u32::MAX as usize) as u32;
-    let safe_height_u32 = safe_height.min(u32::MAX as usize) as u32;
-
-    (
-        safe_width_u32,
-        safe_height_u32,
-        Rect {
-            x: 0,
-            y: 0,
-            width: safe_width,
-            height: safe_height,
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fresh process: `cargo test -p uiserver --release cursor_raster_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cursor_raster_cost() {
+        use std::{hint::black_box, time::Instant};
+        let motion = CursorMotion { dx: 7, dy: -3, sprite_index: 2 };
+        let mut pixels = vec![0; CURSOR_RASTER_PIXELS];
+        // Separately measure the first support/damage lookup (before raster or cache).
+        let at = Instant::now();
+        black_box(cursor_raster_bounds(black_box(motion)));
+        println!("cursor_raster_cost first_bounds_ns={}", at.elapsed().as_nanos());
+        let mut samples = Vec::new();
+        for _ in 0..7 {
+            let at = Instant::now();
+            for index in 0..512 {
+                let motion = CursorMotion {
+                    dx: (index % 29) - 14,
+                    dy: (index % 31) - 15,
+                    sprite_index: (index % 61) as u8,
+                };
+                rasterize_cursor_bgra(&mut pixels, CURSOR_TEXTURE_SIZE, cursor_raster_key(black_box(motion)));
+                black_box(&pixels);
+            }
+            samples.push(at.elapsed().as_nanos() as f64 / 512.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("cursor_raster_cost raster_ns={samples:?}");
+    }
 
     #[test]
     fn clipped_cursor_matches_full_exact_bilinear_raster() {
         let mut clipped = vec![(0, 0); CURSOR_RASTER_PIXELS];
         let r = CURSOR_VISUAL_RADIUS as i32;
         let area = CURSOR_SPRITE_SIZE * CURSOR_SPRITE_SIZE * CURSOR_SPRITE_CHANNELS;
-        for index in [0, 1, 6, 31, 60, 255_u8] {
+        for index in (0..=CURSOR_SPRITE_MAX_DISTANCE).chain([255]) {
             let i = index.min(CURSOR_SPRITE_MAX_DISTANCE) as usize;
             let sprite = &CURSOR_SPRITE_ALPHA[i * area..(i + 1) * area];
             for (dx, dy) in [(0, 0), (3, 0), (-4, 0), (0, -5), (0, 2), (1, 1),
@@ -1090,10 +949,10 @@ mod tests {
                 let (cos, sin) = cursor_motion_rotation(motion);
                 let bound = cursor_raster_bounds(motion);
                 clipped.fill((0, 0));
-                assert!(for_each_cursor_pixel(motion, |x, y, b, w| {
+                for_each_cursor_pixel(cursor_raster_key(motion), |x, y, b, w| {
                     assert!(bound.contains((x + r) as u32, (y + r) as u32));
                     clipped[(y + r) as usize * CURSOR_TEXTURE_SIZE + (x + r) as usize] = (b, w);
-                }));
+                });
                 for y in -r..=r {
                     for x in -r..=r {
                         let point = |rot: i32| {

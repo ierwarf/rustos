@@ -702,7 +702,6 @@ dependencies = [
  "driver-domain-protocol",
  "ed25519-dalek",
  "elf",
- "embedded-graphics",
  "heapless",
  "kernel-hal",
  "kernel-ipc-runtime",

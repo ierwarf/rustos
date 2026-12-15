@@ -1,0 +1,15 @@
+C DvmDisplayGuiSlotPublish
+"Host writer stores the live generation then READY (Release); a DVM release that Acquire-loads READY must read the live generation"
+{ state=1; generation=0; }
+
+P0(atomic_int *state, atomic_int *generation) {
+    atomic_store_explicit(generation, 2, memory_order_release);
+    atomic_store_explicit(state, 2, memory_order_release);
+}
+
+P1(atomic_int *state, atomic_int *generation) {
+    int ready = atomic_load_explicit(state, memory_order_acquire);
+    int value = atomic_load_explicit(generation, memory_order_acquire);
+}
+
+exists (1:ready=2 /\ 1:value=0)

@@ -1,0 +1,8 @@
+# Pager control-request edge (kernel compat ipc_ops): publish-then-lookup vs arm-then-recheck store-buffering pair.
+source	compat_pager_control_request	root	0	loom	kernel/compat/src/user/syscall/linux/ipc_ops/pager_control_request.rs	pager control-request flag with SeqCst fences on both sides of the wake/arm store-buffering pair
+rule	compat_pager_control_request	pub(super)	pub(crate)
+mirror	compat_pager_control_request	kernel/compat/src/user/syscall/linux/ipc_ops.rs	PAGER_CONTROL_REQUEST_PENDING.publish();
+mirror	compat_pager_control_request	kernel/compat/src/user/syscall/linux/ipc_ops.rs	PAGER_CONTROL_REQUEST_PENDING.take()
+mirror	compat_pager_control_request	kernel/compat/src/user/syscall/linux/pager_fault_ops.rs	if ipc_ops::take_pending_pager_control_request() {
+proof	compat-pager-control-no-lost-wake	loom	compat_pager_control_request	pager_control_request_publish_and_arm_never_both_miss	a control request published before the wake lookup and a pager armed before its recheck never both miss (no lost wake)
+proof	compat-pager-control-single-take	loom	compat_pager_control_request	pager_control_request_is_consumed_exactly_once	one published request is consumed by exactly one racing taker and stays clear until the next publish

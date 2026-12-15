@@ -60,7 +60,7 @@ pub(super) fn interactive_multicore_run_seals_formal_evidence_before_claiming_re
         .find("crate::formal_contracts::warn_if_smp_launch_unsealed(")
         .expect("interactive formal seal check");
     let layout = interactive
-        .find("let layout = prepare_layout(config, &options)?;")
+        .find("let layout = prepare_layout(")
         .expect("interactive layout");
     let doorbell = interactive
         .find("let input_doorbell = start_dvm_input_doorbell(&layout)?;")
@@ -456,7 +456,7 @@ pub(super) fn smp_ring3_qualification_rejects_interleaved_tampered_and_plain_fra
 
 pub(super) fn private_kvm_contract_renderers_are_canonical() {
     assert_eq!(
-        render_private_acceptance_contract(true, false, false, false),
+        render_private_acceptance_contract(true, false, false, false, false),
         "contract=rustos-kvm-acceptance-v1\nui_profile=1\nnetwork_exercise=0\ngoogle_ping=0\n"
     );
     assert_eq!(

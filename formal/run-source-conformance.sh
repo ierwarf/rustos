@@ -336,7 +336,8 @@ wayland_accept_body="$(
 )"
 if ! grep -Fq 'libc::epoll_wait(' <<<"$wayland_accept_body" \
     || ! grep -Fq 'WAYLAND_ACCEPT_WAIT_TIMEOUT_MS' <<<"$wayland_accept_body" \
-    || ! grep -Fq 'worker_pending.fetch_add(1, Ordering::Release);' <<<"$wayland_accept_body" \
+    || ! grep -Fq 'worker_tokens.publish();' <<<"$wayland_accept_body" \
+    || ! grep -Fq 'self.pending.fetch_add(1, Ordering::Release);' services/uiserver/src/wayland_accept_tokens.rs \
     || ! grep -Fq 'ui_wake_sender.signal()' <<<"$wayland_accept_body" \
     || grep -Fq 'thread::sleep' <<<"$wayland_accept_body"; then
     echo 'Wayland accept must block on listener readiness and publish queue ownership before waking UI' >&2
@@ -957,9 +958,9 @@ fi
 if [[ -z "$mmio_straddle_guard_line" || -z "$mmio_conflict_line" || -z "$mmio_registry_reserve_line" || -z "$mmio_direct_map_line" || -z "$mmio_window_map_line" ]] \
     || (( mmio_straddle_guard_line >= mmio_conflict_line || mmio_conflict_line >= mmio_registry_reserve_line || mmio_registry_reserve_line >= mmio_direct_map_line || mmio_registry_reserve_line >= mmio_window_map_line )) \
     || ! grep -Fq 'physical_ranges_overlap(mapping.phys_start, mapping.size, phys_start, size)' <<<"$mmio_mapping_body" \
-    || ! grep -Fq 'left_start < right_end && right_start < left_end' kernel/io-manager/src/driver/mmio.rs \
-    || ! grep -Fq 'start < crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT' kernel/io-manager/src/driver/mmio.rs \
-    || ! grep -Fq 'end_exclusive > crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT' kernel/io-manager/src/driver/mmio.rs \
+    || ! grep -Fq 'left_start < right_end && right_start < left_end' kernel/io-manager/src/driver/mmio/interval.rs \
+    || ! grep -Fq 'start < crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT' kernel/io-manager/src/driver/mmio/interval.rs \
+    || ! grep -Fq 'end_exclusive > crate::memory::kernel_vm::DIRECT_MAP_PHYS_LIMIT' kernel/io-manager/src/driver/mmio/interval.rs \
     || [[ -z "$mmio_override_reserve_line" || -z "$mmio_override_admit_line" || -z "$mmio_override_flags_line" || -z "$mmio_direct_map_update_line" || -z "$mmio_override_insert_line" ]] \
     || (( mmio_override_reserve_line >= mmio_direct_map_update_line || mmio_override_admit_line >= mmio_direct_map_update_line || mmio_override_flags_line >= mmio_direct_map_update_line || mmio_direct_map_update_line >= mmio_override_insert_line )); then
     echo 'global physical overlap, direct-map-boundary, and reserve-before-PTE-mutation guards must fail before an alias or partial mapping can publish' >&2
@@ -1154,7 +1155,6 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || ! rg -Fq 'const DVM_STORAGE_LOGICAL_BLOCK_BYTES: u32 = 512;' tools/xtask/src/kvm.rs \
     || ! rg -Fq 'const DVM_STORAGE_PHYSICAL_BLOCK_BYTES: u32 = 512;' tools/xtask/src/kvm.rs \
     || ! rg -Fq 'const DVM_BLOCK_MEDIA_FEATURES: u64 = DVM_BLOCK_FEATURE_FLUSH;' tools/xtask/src/kvm.rs \
-    || ! rg -Fq '"cloud-hypervisor,kvm,i8042=off,sata=off"' tools/xtask/src/kvm/options.rs \
     || ! rg -Fxq 'CONFIG_VIRTIO_PCI=y' driver-domains/linux/board/linux.fragment \
     || ! rg -Fxq 'CONFIG_VIRTIO_BLK=y' driver-domains/linux/board/linux.fragment \
     || rg -Fxq 'CONFIG_BLK_DEV_SR=y' driver-domains/linux/board/linux.fragment \
@@ -2174,6 +2174,8 @@ pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::
 pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::surviving_fragments_are_exactly_the_region_minus_the_edit
 pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::prot_none_is_a_ring0_vma_and_a_pager_removal
 pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::an_owned_anonymous_protect_can_represent_write_execute
+pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::narrowing_cannot_retain_rights_outside_the_delegated_ceiling
+pager-region-agreement/PagerRegionAgreement|rustos-user-abi|pager::region_edit::tests::private_file_mapping_may_toggle_within_object_ceiling_but_never_exceed_or_rwx
 pager-region-agreement/PagerRegionAgreement|kernel-ps|multitask::pager_vma::tests::ring0_rewrite_matches_the_shared_range_edit_rule
 pager-region-agreement/PagerRegionAgreement|kernel-ps|multitask::pager_vma::tests::a_split_with_no_free_vma_slot_refuses_and_keeps_every_region
 pager-region-agreement/PagerRegionAgreement|kernel-ps|multitask::pager_vma::tests::sparse_unmap_is_idempotent_and_protect_commit_still_require_coverage

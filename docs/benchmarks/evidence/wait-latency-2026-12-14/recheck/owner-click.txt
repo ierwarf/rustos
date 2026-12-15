@@ -1,0 +1,17 @@
+user-debug payload=[INFO ] ts=1797257524122 service=uiserver cat=service lvl=info uiserver watchdog panic: phase=input step=none elapsed_ms=3482 loop_seq=55989\n
+
+user-debug payload=uiserver: xdg first configure acked surface=1 serial=1\n
+user-debug payload=runtimed: launched desktop_id=win-ui-test.desktop exec=apps/windows/win-ui-test/win-ui-test.exe pid=Some(152) rpc=true\n
+user-debug payload=uiserver: xdg first configure acked surface=2 serial=12\n
+user-debug payload=uiserver: xdg first configure acked surface=5 serial=21\n
+user-debug payload=uiserver: update tick v=2 q=8 ms=1000 f=2 m=1 c=268,314 pc=268,314 b=0 n=1 gap=2054 age=80 d=0 s=0 e=0 dem=18\n
+user-debug payload=win ui test: click\n
+user-debug payload=uiserver: update tick v=2 q=9 ms=1000 f=3 m=0 c=268,314 pc=268,314 b=0 n=2 gap=140 age=805 d=0 s=0 e=0 dem=18\n
+user-debug payload=uiserver: update tick v=2 q=10 ms=1000 f=0 m=0 c=268,314 pc=268,314 b=0 n=0 gap=0 age=1805 d=0 s=0 e=0 dem=18\n
+user-debug payload=uiserver: update tick v=2 q=11 ms=1000 f=0 m=0 c=268,314 pc=268,314 b=0 n=0 gap=0 age=2806 d=0 s=0 e=0 dem=18\n
+user-debug payload=uiserver: update tick v=2 q=12 ms=1000 f=0 m=0 c=268,314 pc=268,314 b=0 n=0 gap=0 age=3806 d=0 s=0 e=0 dem=18\n
+user-debug payload=uiserver: update tick v=2 q=13 ms=1000 f=0 m=0 c=268,314 pc=268,314 b=0 n=0 gap=0 age=4806 d=0 s=0 e=0 dem=18\n
+user-debug payload=uiserver: update tick v=2 q=14 ms=1000 f=1 m=0 c=268,314 pc=268,314 b=0 n=0 gap=0 age=5806 d=0 s=0 e=0 dem=18\n
+xtask: interactive KVM DVM observed real absolute-pointer ingress; acceptance evidence will be checked when the session closes
+xtask: interactive DVM input relay disconnected: RustOS input relay failed after forwarding 12 events: read DVM control frame length: failed to fill whole buffer
+xtask: interactive KVM DVM acceptance passed (atomic display, non-black source frame, healthy idle ticks, real pointer ingress)

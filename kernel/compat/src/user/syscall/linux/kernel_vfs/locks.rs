@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
-use super::super::{multitask, LINUX_EAGAIN, LINUX_EINTR, LINUX_EINVAL};
+use super::super::{multitask, LINUX_EAGAIN, LINUX_EINTR, LINUX_EINVAL, LINUX_EOVERFLOW};
 
 const F_RDLCK: i16 = 0;
 const F_UNLCK: i16 = 2;
@@ -86,39 +86,12 @@ pub fn normalize_lock_range(
     cursor: u64,
     file_size: u64,
 ) -> Result<(u64, Option<u64>), i64> {
-    let base: i128 = match whence {
-        0 => 0,
-        1 => cursor as i128,
-        2 => file_size as i128,
-        _ => return Err(LINUX_EINVAL),
-    };
-    let anchor = base.checked_add(start as i128).ok_or(LINUX_EINVAL)?;
-    if anchor < 0 {
-        return Err(LINUX_EINVAL);
-    }
-    if len == 0 {
-        let s = u64::try_from(anchor).map_err(|_| LINUX_EINVAL)?;
-        return Ok((s, None));
-    }
-    if len > 0 {
-        let s = u64::try_from(anchor).map_err(|_| LINUX_EINVAL)?;
-        let e = anchor
-            .checked_add((len as i128) - 1)
-            .and_then(|v| u64::try_from(v).ok())
-            .ok_or(LINUX_EINVAL)?;
-        Ok((s, Some(e)))
-    } else {
-        let begin = anchor.checked_add(len as i128).ok_or(LINUX_EINVAL)?;
-        if begin < 0 {
-            return Err(LINUX_EINVAL);
+    super::lock_range::resolve_lock_range(whence, start, len, cursor, file_size).map_err(|err| {
+        match err {
+            super::lock_range::LockRangeError::Invalid => LINUX_EINVAL,
+            super::lock_range::LockRangeError::Overflow => LINUX_EOVERFLOW,
         }
-        let s = u64::try_from(begin).map_err(|_| LINUX_EINVAL)?;
-        let e = anchor
-            .checked_sub(1)
-            .and_then(|v| u64::try_from(v).ok())
-            .ok_or(LINUX_EINVAL)?;
-        Ok((s, Some(e)))
-    }
+    })
 }
 
 pub fn get_lock(

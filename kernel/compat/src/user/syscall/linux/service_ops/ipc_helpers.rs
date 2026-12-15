@@ -2956,7 +2956,13 @@ fn decode_netd_ipc_response(
                 request.op,
                 SYSCALL_OFFLOAD_OP_LINUX_CLOSE | SYSCALL_OFFLOAD_OP_LINUX_RECVFROM
             ))
-        || decoded.reserved1 & !NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF != 0
+        || decoded.reserved1
+            & !(NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF
+                | rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF) != 0
+        || (decoded.reserved1 & rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF != 0
+            && (request.flags & rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF == 0
+                || !matches!(request.op, SYSCALL_OFFLOAD_OP_LINUX_RECVFROM | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG)
+                || decoded.status != 0 || decoded.payload_len != 0 || decoded.value != 0))
     {
         return Err(LINUX_EINVAL);
     }

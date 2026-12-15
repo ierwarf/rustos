@@ -679,6 +679,7 @@ pub fn clone_linux_thread(
             child_thread_state.rseq_signature = 0;
             child_thread_state.pending_signals = 0;
             child_thread_state.pending_sigchld_events = 0;
+            child_thread_state.sigwait_set = 0;
             child_thread_state.signal_stack = linux_abi::LinuxSignalStack {
                 sp: 0,
                 flags: linux_abi::SS_DISABLE,

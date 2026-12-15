@@ -1,0 +1,10 @@
+# Ring 0 generation-exact file-fault denial publication between pagerd reply and fault resume.
+source	pager_file_denial	root	0	loom,shuttle	kernel/compat/src/pager/denial.rs	Generation-exact file-fault denial table for private file demand paging
+rule	pager_file_denial	pub(super)	pub
+rule	pager_file_denial	const FILE_FAULT_DENIAL_SLOTS: usize = rustos_user_abi::pager::PAGER_MAX_FAULT_SLOTS;	const FILE_FAULT_DENIAL_SLOTS: usize = 2;
+rule	pager_file_denial	[const { AtomicU64::new(0) }; FILE_FAULT_DENIAL_SLOTS]	core::array::from_fn(|_| AtomicU64::new(0))
+mirror	pager_file_denial	kernel/compat/src/pager.rs	DENIED_FILE_FAULT_TOKENS.note_denied(token);
+mirror	pager_file_denial	kernel/compat/src/pager.rs	DENIED_FILE_FAULT_TOKENS.was_denied(token)
+proof	pager-file-denial-handoff	loom+shuttle	pager_file_denial	pager_file_fault_denial_visible_after_wake_handoff	a faulting thread resumed after note_denied plus wake always observes its own denial token
+proof	pager-file-denial-stale-gen	loom+shuttle	pager_file_denial	pager_file_fault_denial_stale_generation_never_matches_reused_slot	a stale denial for generation g never matches a reused fault slot at generation g+1
+proof	pager-file-denial-slot-isolation	loom+shuttle	pager_file_denial	pager_file_fault_denial_distinct_slots_stay_isolated	concurrent denials on distinct fault slots never overwrite or obscure each other

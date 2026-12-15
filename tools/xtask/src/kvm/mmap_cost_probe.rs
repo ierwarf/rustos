@@ -200,13 +200,14 @@ fn parse_mmap_cost_records(log: &str) -> Vec<MmapCostRecord> {
 
 /// Requires a clean end (`done`), no probe FAIL line, and one record per size.
 fn validate_mmap_cost_log(log: &str, sizes_mib: &[u64]) -> Result<Vec<MmapCostRecord>> {
-    if let Some(failure) = library_map_probe_failure(log) {
+    let joined = rejoin_user_debug_records(log);
+    if let Some(failure) = library_map_probe_failure(&joined) {
         bail!("mmap-cost probe reported a failure: {failure}");
     }
-    if !log.contains(MMAP_COST_DONE_MARKER) {
+    if !joined.contains(MMAP_COST_DONE_MARKER) {
         bail!("mmap-cost probe never logged `{MMAP_COST_DONE_MARKER}`");
     }
-    let records = parse_mmap_cost_records(log);
+    let records = parse_mmap_cost_records(&joined);
     for &mib in sizes_mib {
         let size = mib * 1024 * 1024;
         let found = records.iter().any(|record| match record {
@@ -315,5 +316,16 @@ mod mmap_cost_probe_tests {
     fn unverified_samples_are_dropped() {
         let line = LINE.replace("verify_ok=1", "verify_ok=0");
         assert!(parse_mmap_cost_records(&line).is_empty());
+    }
+
+    #[test]
+    fn split_user_debug_mmap_cost_records_rejoin_and_validate() {
+        let (head, tail) = LINE.split_at(240);
+        let log = format!(
+            "user-debug payload={head}\nuser-debug payload={tail}\\n\nuser-debug payload=mmap-cost-probe: done files=1\\n\n"
+        );
+        let records = validate_mmap_cost_log(&log, &[4]).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(matches!(records[0], MmapCostRecord::Sample(ref s) if s.size == 4194304));
     }
 }

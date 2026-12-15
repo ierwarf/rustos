@@ -232,8 +232,7 @@ impl VfsState {
             VFS_IPC_OP_CURSOR_SETTLE => self.vfs_cursor_settle(request, response),
             VFS_IPC_OP_CHECKPOINT_ACK => self.vfs_checkpoint_ack(request, response),
             VFS_IPC_OP_CHECKPOINT_ACK_BATCH => self.vfs_checkpoint_ack_batch(request, response),
-            VFS_IPC_OP_STATX => self.vfs_path_statx(request, response),
-            VFS_IPC_OP_NEWFSTATAT => self.vfs_path_stat(request, response),
+            VFS_IPC_OP_STATX | VFS_IPC_OP_NEWFSTATAT => self.vfs_path_stat(request, response),
             VFS_IPC_OP_READLINKAT => self.vfs_readlinkat(request, response),
             VFS_IPC_OP_ACCESS => self.vfs_access(request, response),
             VFS_IPC_OP_GETCWD => self.vfs_getcwd(request, response),
@@ -437,7 +436,7 @@ impl VfsState {
                 return;
             }
         };
-        match lock_vfs_storage().metadata(path.as_str()) {
+        match path_metadata(&path) {
             Ok(metadata) => {
                 let statx = build_linux_statx(metadata);
                 response.payload_len = LINUX_STATX_SIZE as u32;
@@ -463,7 +462,7 @@ impl VfsState {
                 return;
             }
         };
-        match lock_vfs_storage().metadata(path.as_str()) {
+        match path_metadata(&path) {
             Ok(metadata) => {
                 let stat = build_linux_stat(metadata);
                 response.payload_len = LINUX_STAT_SIZE as u32;
@@ -493,7 +492,7 @@ impl VfsState {
                 return;
             }
         };
-        response.status = match lock_vfs_storage().metadata(path.as_str()) {
+        response.status = match path_metadata(&path) {
             Ok(_) => 0,
             Err(errno) => errno,
         };

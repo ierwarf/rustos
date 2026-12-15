@@ -47,107 +47,37 @@ fn node_id_for_canonical(canonical: &str) -> u64 {
     if hash <= 1 { 2 } else { hash }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = m as u64;
-    let d = d as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
-}
-
-fn days_in_month(year: u16, month: u16) -> u16 {
-    match month {
-        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
 /// `FsTimestamp::default()` (the epoch) stands for "unset or invalid": FAT's
 /// all-zero date and out-of-range calendar fields must not alias real days.
 fn date_to_timestamp(date: Date) -> FsTimestamp {
-    if !(1980..=2107).contains(&date.year)
-        || !(1..=12).contains(&date.month)
-        || date.day == 0
-        || date.day > days_in_month(date.year, date.month)
-    {
-        return FsTimestamp::default();
-    }
-    let days = days_from_civil(i64::from(date.year), u32::from(date.month), u32::from(date.day));
     FsTimestamp {
-        secs: days * 86_400,
+        secs: crate::civil_date::fat_date_to_epoch_secs(date.year, date.month, date.day),
         nanos: 0,
     }
 }
 
 fn datetime_to_timestamp(dt: DateTime) -> FsTimestamp {
-    let base = date_to_timestamp(dt.date);
-    // A valid FAT date is never earlier than 1980, so zero means "invalid".
-    // Keeping only the time of day would fabricate a 1970 timestamp.
-    if base.secs == 0 {
-        return FsTimestamp::default();
-    }
-    let hour = i64::from(dt.time.hour.min(23));
-    let min = i64::from(dt.time.min.min(59));
-    let sec = i64::from(dt.time.sec.min(59));
-    let millis = u32::from(dt.time.millis.min(999));
-    FsTimestamp {
-        secs: base.secs + hour * 3_600 + min * 60 + sec,
-        nanos: millis * 1_000_000,
-    }
+    let (secs, nanos) = crate::civil_date::fat_datetime_to_epoch(
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.min,
+        dt.time.sec,
+        dt.time.millis,
+    );
+    FsTimestamp { secs, nanos }
 }
 
 fn timestamp_to_date(ts: FsTimestamp) -> Date {
-    let days = ts.secs.div_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    // Out-of-range years saturate to the representable boundary day; keeping
-    // the real month/day under a clamped year fabricates another date (and
-    // Feb 29 in a non-leap clamped year).
-    if y < 1980 {
-        return Date::new(1980, 1, 1);
-    }
-    if y > 2107 {
-        return Date::new(2107, 12, 31);
-    }
-    Date::new(y as u16, m as u16, d as u16)
+    let (year, month, day) = crate::civil_date::epoch_secs_to_fat_date(ts.secs);
+    Date::new(year, month, day)
 }
 
 fn timestamp_to_datetime(ts: FsTimestamp) -> DateTime {
-    let days = ts.secs.div_euclid(86_400);
-    let rem = ts.secs.rem_euclid(86_400) as u64;
-    let (y, m, d) = civil_from_days(days);
-    if y < 1980 {
-        return DateTime::new(Date::new(1980, 1, 1), Time::new(0, 0, 0, 0));
-    }
-    if y > 2107 {
-        return DateTime::new(Date::new(2107, 12, 31), Time::new(23, 59, 58, 0));
-    }
-    let year = y as u16;
-    let hour = (rem / 3_600) as u16;
-    let min = ((rem % 3_600) / 60) as u16;
-    let sec = (rem % 60) as u16;
-    let millis = (ts.nanos / 1_000_000).min(999) as u16;
-    DateTime::new(
-        Date::new(year, m as u16, d as u16),
-        Time::new(hour, min, sec, millis),
-    )
+    let ((year, month, day), (hour, min, sec, millis)) =
+        crate::civil_date::epoch_to_fat_datetime(ts.secs, ts.nanos);
+    DateTime::new(Date::new(year, month, day), Time::new(hour, min, sec, millis))
 }
 
 fn append_canonical(parent_canon: &str, name: &str) -> String {
@@ -1378,7 +1308,7 @@ mod tests {
         let low = timestamp_to_datetime(FsTimestamp { secs: 15_000_000, nanos: 0 });
         assert_eq!((low.date.year, low.date.month, low.date.day), (1980, 1, 1));
         // 2204-02-29 must not become the invalid 2107-02-29.
-        let high_days = days_from_civil(2204, 2, 29);
+        let high_days = i64::from(crate::civil_date::days_from_civil(2204, 2, 29));
         let high = timestamp_to_date(FsTimestamp { secs: high_days * 86_400, nanos: 0 });
         assert_eq!((high.year, high.month, high.day), (2107, 12, 31));
     }

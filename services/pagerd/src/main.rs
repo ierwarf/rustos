@@ -90,8 +90,9 @@ fn service_main() {
     }
     ipc::debug_line("pagerd: frame-source-control selfcheck passed");
     publish_anonymous_policy();
-    let mut pager = PagerState::new(epoch);
-    serve(endpoint as u64, &mut pager);
+    #[cfg(not(test))]
+    warm_worker::init_shared(endpoint as u64, epoch);
+    serve(endpoint as u64, 0);
 }
 
 /// Prove the live native supply/withdrawal route before accepting source-backed
@@ -171,46 +172,58 @@ fn publish_anonymous_policy() {
     }
 }
 
-fn serve(endpoint: u64, pager: &mut PagerState) {
+fn serve(endpoint: u64, worker_slot: usize) {
     const MAX_IPC_BATCH_PER_TURN: usize = 16;
-    let mut bytes = [0_u8; IPC_MAX_INLINE_BYTES];
     let mut dispatch = PagerFaultDispatchWire::default();
     loop {
-        // Retries until the kernel admits the heartbeat thread (procd may not
-        // be up when pagerd starts); a single relaxed load once it is running.
-        rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_PAGERD);
-        #[cfg(not(test))]
-        warm_worker::ensure();
+        if worker_slot == 0 {
+            // Retries until the kernel admits the heartbeat thread (procd may not
+            // be up when pagerd starts); a single relaxed load once it is running.
+            rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_PAGERD);
+            #[cfg(not(test))]
+            warm_worker::ensure();
+        }
         for _ in 0..MAX_IPC_BATCH_PER_TURN {
             let mut reply_cap = 0;
             let mut sender_pid = 0;
             let mut sender_tid = 0;
-            // SAFETY: `bytes` is writable for `bytes.len()` and `reply_cap`, `sender_pid`,
-            // `sender_tid` are live locals for the call; the kernel fills them only on
-            // success and validates the addresses itself.
-            let received = unsafe {
-                ipc::try_recv_with_sender(
-                    endpoint,
-                    bytes.as_mut_ptr(),
-                    bytes.len(),
-                    &mut reply_cap,
-                    &mut sender_pid,
-                    &mut sender_tid,
-                )
+            let received = {
+                #[cfg(not(test))]
+                let buf = warm_worker::control_scratch(worker_slot);
+                #[cfg(test)]
+                let mut local = [0_u8; IPC_MAX_INLINE_BYTES];
+                #[cfg(test)]
+                let buf = &mut local[..];
+                // SAFETY: `buf` is exclusively owned by `worker_slot` and live
+                // for the synchronous receive; the kernel validates addresses.
+                let n = unsafe {
+                    ipc::try_recv_with_sender(
+                        endpoint,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut reply_cap,
+                        &mut sender_pid,
+                        &mut sender_tid,
+                    )
+                };
+                if n < 0 {
+                    break;
+                }
+                let response = warm_worker::with_pager_state(|pager| {
+                    handle_request(pager, n as usize, buf, sender_pid, sender_tid)
+                });
+                // SAFETY: `reply_cap` is the one-shot capability returned above.
+                unsafe {
+                    ipc::reply(
+                        reply_cap,
+                        (&response as *const CommercialMaxProtocolResponse).cast::<u8>(),
+                        size_of::<CommercialMaxProtocolResponse>(),
+                    );
+                }
+                n
             };
             if received < 0 {
                 break;
-            }
-            let response = handle_request(pager, received as usize, &bytes, sender_pid, sender_tid);
-            // SAFETY: `reply_cap` is the one-shot capability returned by the receive above
-            // (`received >= 0`); `response` is live and readable for exactly its size, and
-            // the kernel only reads it.
-            unsafe {
-                ipc::reply(
-                    reply_cap,
-                    (&response as *const CommercialMaxProtocolResponse).cast::<u8>(),
-                    size_of::<CommercialMaxProtocolResponse>(),
-                );
             }
         }
 
@@ -221,18 +234,27 @@ fn serve(endpoint: u64, pager: &mut PagerState) {
         if unsafe { pager_rendezvous::fault_wait(&mut dispatch) } != 0 {
             continue;
         }
+        #[cfg(not(test))]
+        if dispatch.request.object.object_type == rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE {
+            let reply = warm_worker::resolve_file(dispatch, worker_slot);
+            // SAFETY: one synchronous reply for this thread's exact dispatch.
+            let _ = unsafe { pager_rendezvous::fault_reply(reply) };
+            continue;
+        }
         // A refused fault still has to be answered. The default reply is not
         // canonical for this dispatch, so ring0 rejects it, cancels the grant
         // and wakes the faulting task without a mapping - which the task sees
         // as a re-fault, not as a diagnosis. Name the cause here or the reason
         // a thread is looping on one address exists nowhere.
-        let reply = match pager.resolve_anonymous_first_touch(dispatch) {
-            Ok(reply) => reply,
-            Err(error) => {
-                report_refused_fault(error);
-                Default::default()
+        let reply = warm_worker::with_pager_state(|pager| {
+            match pager.resolve_anonymous_first_touch(dispatch) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    report_refused_fault(error);
+                    rustos_user_abi::pager::PagerFaultReplyWire { fault_token: dispatch.request.fault_token, ..Default::default() }
+                }
             }
-        };
+        });
         // Reply and wait stay two entries on purpose. Merging them into one
         // `ReplyRecv`-shaped call measured as no change on a single-threaded
         // first-touch probe, and it removed the only thing that interleaved
@@ -424,7 +446,7 @@ mod warm_worker {
 
     const SYS_GETPID: u64 = 39;
     const SYS_GETTID: u64 = 186;
-    const STACK_BYTES: usize = 32 * 1024;
+    const STACK_BYTES: usize = 64 * 1024;
     /// One library chunk read from vfsd is bulk data; this bound is shorter
     /// than `IPC_BULK_DATA_HARD_LIMIT_MS` so a stuck read frees the warm
     /// actor sooner (it only ever loses a performance hint).
@@ -449,6 +471,7 @@ mod warm_worker {
         response: VfsIpcResponse,
         manifest: [u8; rustos_library_cache_policy::MAX_MANIFEST_BYTES],
         chunk: [u8; VFS_LIBRARY_READ_MAX_BYTES],
+        custody: Custody,
     }
     // Owned exclusively by the single warm thread once it is started.
     static mut STACK: Stack = Stack([0; STACK_BYTES]);
@@ -459,16 +482,117 @@ mod warm_worker {
         response: unsafe { core::mem::zeroed() },
         manifest: [0; rustos_library_cache_policy::MAX_MANIFEST_BYTES],
         chunk: [0; VFS_LIBRARY_READ_MAX_BYTES],
+        custody: Custody::new(),
     };
     static STARTED: AtomicBool = AtomicBool::new(false);
     static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
+    // Total concurrent fault-serving threads: main thread (slot 0) + 3 extra
+    // worker threads (slots 1..=3). Each slot owns its FaultIo exclusively.
+    pub(super) const EXTRA_FAULT_WORKERS: usize = pagerd::worker_gate::EXTRA_FAULT_WORKERS;
+    pub(super) const FAULT_WORKER_SLOTS: usize = EXTRA_FAULT_WORKERS + 1;
+    const FAULT_STACK_BYTES: usize = 32 * 1024;
+    #[repr(align(16))]
+    // LAYOUT: only the address of each worker stack is consumed by thread creation.
+    struct FaultStack(#[allow(dead_code)] [u8; FAULT_STACK_BYTES]);
+    static mut FAULT_STACKS: [FaultStack; EXTRA_FAULT_WORKERS] = [
+        FaultStack([0; FAULT_STACK_BYTES]),
+        FaultStack([0; FAULT_STACK_BYTES]),
+        FaultStack([0; FAULT_STACK_BYTES]),
+    ];
+    static WORKER_GATE: pagerd::worker_gate::WorkerPoolGate =
+        pagerd::worker_gate::WorkerPoolGate::new();
+    static PAGER_LOCK: pagerd::worker_gate::PagerStateLock =
+        pagerd::worker_gate::PagerStateLock::new();
+    static mut SHARED_PAGER: Option<super::PagerState> = None;
+
+    pub(super) fn init_shared(endpoint: u64, epoch: u64) {
+        // SAFETY: called once from main before any worker thread is spawned.
+        // Initialize SHARED_PAGER before publishing CONTROL_ENDPOINT with
+        // Release so workers acquiring the endpoint observe initialized state.
+        unsafe {
+            *core::ptr::addr_of_mut!(SHARED_PAGER) = Some(super::PagerState::new(epoch));
+        }
+        WORKER_GATE.publish_endpoint(endpoint);
+    }
+
+    pub(super) fn with_pager_state<R>(f: impl FnOnce(&mut super::PagerState) -> R) -> R {
+        PAGER_LOCK.with_lock(|| {
+            // SAFETY: serialized by PAGER_LOCK; initialized by init_shared before workers start.
+            let state = unsafe {
+                (*core::ptr::addr_of_mut!(SHARED_PAGER))
+                    .as_mut()
+                    .expect("pager state initialized")
+            };
+            f(state)
+        })
+    }
+
+    pub(super) fn control_scratch(slot: usize) -> &'static mut [u8] {
+        // SAFETY: each fault-serving thread exclusively owns `FAULT_IO[slot]`,
+        // and `response` is `IPC_MAX_INLINE_BYTES` of plain-old-data bytes,
+        // unused while draining the control endpoint.
+        unsafe {
+            let io = &mut (*core::ptr::addr_of_mut!(FAULT_IO))[slot];
+            core::slice::from_raw_parts_mut(
+                (&mut io.response as *mut VfsIpcResponse).cast::<u8>(),
+                size_of::<VfsIpcResponse>(),
+            )
+        }
+    }
+
+    extern "C" fn fault_worker_1() -> ! { fault_worker_entry(1) }
+    extern "C" fn fault_worker_2() -> ! { fault_worker_entry(2) }
+    extern "C" fn fault_worker_3() -> ! { fault_worker_entry(3) }
+
+    fn fault_worker_entry(slot: usize) -> ! {
+        let ep = WORKER_GATE.endpoint();
+        super::serve(ep, slot);
+        // timing(park): fault worker has exited its service loop and parks until process exit.
+        loop { rustos_svc_runtime::syscall::sleep_millis(60_000); }
+    }
+
+    fn ensure_fault_workers() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            const ENTRIES: [extern "C" fn() -> !; EXTRA_FAULT_WORKERS] = [
+                fault_worker_1,
+                fault_worker_2,
+                fault_worker_3,
+            ];
+            for idx in 0..EXTRA_FAULT_WORKERS {
+                if !WORKER_GATE.try_claim_slot(idx) {
+                    continue;
+                }
+                // SAFETY: dedicated static stack claimed once by the CAS above.
+                let top = unsafe {
+                    ((*core::ptr::addr_of_mut!(FAULT_STACKS))[idx].0.as_mut_ptr())
+                        .add(FAULT_STACK_BYTES)
+                } as u64;
+                let spawned = unsafe { rustos_svc_runtime::worker::spawn(top, ENTRIES[idx]) };
+                if spawned.is_err() {
+                    WORKER_GATE.release_slot(idx);
+                    break;
+                }
+            }
+        }
+    }
+
     /// Retried from the serve loop: `clone` answers ENOSYS until procd plans
     /// thread creation. One attempt per 32 calls, one relaxed load afterwards.
     pub fn ensure() {
-        if STARTED.load(Ordering::Relaxed) || ATTEMPTS.fetch_add(1, Ordering::Relaxed) % 32 != 0 {
+        if STARTED.load(Ordering::Relaxed) {
+            if !WORKER_GATE.all_started_hint()
+                && ATTEMPTS.fetch_add(1, Ordering::Relaxed) % 32 == 0
+            {
+                ensure_fault_workers();
+            }
             return;
         }
+        if ATTEMPTS.fetch_add(1, Ordering::Relaxed) % 32 != 0 {
+            return;
+        }
+        ensure_fault_workers();
         #[cfg(target_arch = "x86_64")]
         {
             // ORDERING: AcqRel claims the single spawn; the failure Release below
@@ -553,9 +677,9 @@ mod warm_worker {
         let mut last_endpoint = 0_i64;
         let mut last_host_error = 0_i32;
         let mut settled = false;
-        // Custody outlives retried runs: an object sealed by an earlier,
-        // interrupted run stays tracked (a later run sees it as already present).
-        let mut custody = Custody::new();
+        // Custody lives in `BUFFERS` (off the worker stack) and outlives retried
+        // runs: an object sealed by an earlier, interrupted run stays tracked.
+        let custody = &mut buffers.custody;
         // Preserve the former 60-second startup budget while parking on the
         // endpoint publication rather than probing it four times a second.
         let deadline = rustos_svc_runtime::syscall::monotonic_nanos()
@@ -588,7 +712,7 @@ mod warm_worker {
                 (0, 0)
             };
             if endpoint > 0 && pid != 0 {
-                let mut host = VfsHost { endpoint: endpoint as u64, pid, tid, request: &mut buffers.request, response: &mut buffers.response, serial: 0, custody: &mut custody };
+                let mut host = VfsHost { endpoint: endpoint as u64, pid, tid, request: &mut buffers.request, response: &mut buffers.response, serial: 0, custody: Some(&mut *custody) };
                 match library_warm::warm(&mut host, &mut buffers.manifest, &mut buffers.chunk) {
                     Ok(report) => {
                         settled = true;
@@ -740,7 +864,7 @@ mod warm_worker {
                     }
                 }
                 if let Some(done) =
-                    library_custody::reclaim_with_pressure(&mut custody, &mut KernelReclaim, sample)
+                    library_custody::reclaim_with_pressure(custody, &mut KernelReclaim, sample)
                 {
                     let mut line = [0_u8; 112];
                     let mut at = 0;
@@ -802,6 +926,87 @@ mod warm_worker {
         }
     }
 
+    // Each fault-serving thread exclusively owns its own `FAULT_IO[slot]`.
+    // Do not borrow the warm thread's buffers or put large VFS wires on stacks.
+    struct FaultIo {
+        request: VfsIpcRequest,
+        response: VfsIpcResponse,
+        chunk: [u8; VFS_LIBRARY_READ_MAX_BYTES],
+        endpoint: u64,
+        serial: u64,
+    }
+    // SAFETY: all fields are integer-only wires, arrays or integers.
+    static mut FAULT_IO: [FaultIo; FAULT_WORKER_SLOTS] = unsafe { core::mem::zeroed() };
+
+    pub(super) fn resolve_file(dispatch: PagerFaultDispatchWire, worker_slot: usize) -> rustos_user_abi::pager::PagerFaultReplyWire {
+        use rustos_user_abi::pager::*;
+        let r = dispatch.request;
+        let mut reply = PagerFaultReplyWire {
+            version: PAGER_FAULT_ABI_VERSION, action: PAGER_ACTION_DENY,
+            fault_token: r.fault_token, process_generation: r.process_generation,
+            task_generation: r.task_generation, mm_generation: r.mm_generation,
+            vma_generation: r.vma_generation, pager_epoch: r.object.pager_epoch,
+            disposition: 1, map_run_pages: 1, ..Default::default()
+        };
+        if !dispatch.is_canonical() { return reply; }
+        let run = dispatch.map_run_pages_offered.min((VFS_LIBRARY_READ_MAX_BYTES / 4096) as u32);
+        match file_source(r, run, worker_slot) {
+            Ok(token) if token != 0 => {
+                reply.action = PAGER_ACTION_MAP_COW;
+                reply.disposition = 0;
+                reply.frame_capability = token;
+                reply.frame_rights = dispatch.granted_frame_rights;
+                reply.source_generation = r.object.backing_generation;
+                reply.map_run_pages = u64::from(run);
+            }
+            Err(errno) => {
+                reply.disposition = errno.unsigned_abs().max(1);
+                if matches!(errno, -11 | -16 | -110) {
+                    reply.action = PAGER_ACTION_RETRY_AFTER;
+                    reply.disposition = 0;
+                    reply.replay_generation = r.fault_token;
+                }
+            }
+            _ => {}
+        }
+        reply
+    }
+
+    fn file_source(r: rustos_user_abi::pager::PagerFaultRequestWire, run: u32, worker_slot: usize) -> Result<u64, i64> {
+        use rustos_user_abi::syscall::{LibraryFaultReadWire, VFS_IPC_PATH_CAPACITY, IPC_SERVICE_VFSD};
+
+        let mut plan = LibraryFaultReadWire { file: Default::default(), path_len: 0, path: [0; VFS_IPC_PATH_CAPACITY] };
+        let hit = pager_rendezvous::library_fault_query(r.fault_token, &mut plan)?;
+        if hit != 0 { return Ok(hit); }
+        let path = core::str::from_utf8(plan.path.get(..plan.path_len as usize).ok_or(-22_i64)?).map_err(|_| -22_i64)?;
+        let want = (plan.file.len.checked_sub(r.object_offset).ok_or(-22_i64)?).min(u64::from(run) * 4096) as usize;
+        if want == 0 || !plan.file.is_immutable() { return Err(-22); }
+        // SAFETY: `worker_slot` exclusively owns `FAULT_IO[worker_slot]`.
+        let io = unsafe { &mut (*core::ptr::addr_of_mut!(FAULT_IO))[worker_slot] };
+        if io.endpoint == 0 {
+            let ep = ipc::lookup_service_endpoint(IPC_SERVICE_VFSD);
+            if ep <= 0 { return Err(-19); }
+            io.endpoint = ep as u64;
+        }
+        // SAFETY: getpid/gettid have no pointer arguments.
+        let (pid, tid) = unsafe { (rustos_svc_runtime::syscall::syscall0(SYS_GETPID), rustos_svc_runtime::syscall::syscall0(SYS_GETTID)) };
+        if pid <= 0 || tid <= 0 { return Err(-3); }
+        let mut host = VfsHost { endpoint: io.endpoint, pid: pid as u64, tid: tid as u64,
+            request: &mut io.request, response: &mut io.response, serial: io.serial, custody: None };
+        let result = host.read(path, r.object_offset, &mut io.chunk[..want]);
+        io.serial = host.serial;
+        let chunk = result.map_err(|errno| -i64::from(errno))?;
+        if !chunk.attested || chunk.identity != plan.file || chunk.file_len != plan.file.len || chunk.len != want {
+            return Err(-5);
+        }
+        pager_rendezvous::library_fault_supply(
+            r.fault_token,
+            r.object_offset / 4096,
+            plan.file,
+            &io.chunk[..want],
+        )
+    }
+
     struct VfsHost<'a> {
         endpoint: u64,
         pid: u64,
@@ -809,7 +1014,7 @@ mod warm_worker {
         request: &'a mut VfsIpcRequest,
         response: &'a mut VfsIpcResponse,
         serial: u64,
-        custody: &'a mut Custody,
+        custody: Option<&'a mut Custody>,
     }
 
     impl WarmHost for VfsHost<'_> {
@@ -887,7 +1092,9 @@ mod warm_worker {
         fn published(&mut self, rank: u16, object: u64, pages: u64) {
             // A full table leaves the object published but unreclaimable until
             // the lease ends; the manifest bound (128) equals the table size.
-            let _ = self.custody.record(object, pages, rank);
+            if let Some(custody) = self.custody.as_mut() {
+                let _ = custody.record(object, pages, rank);
+            }
         }
     }
 }

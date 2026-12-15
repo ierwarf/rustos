@@ -1,0 +1,11 @@
+# rustos-svc-runtime admission registry lock-free CAS slot registration & report_changes traversal
+# (libs/rustos-svc-runtime/src/admission_registry.rs, used by admission.rs).
+source	w3_svc_admission	lane_p2	3	loom,shuttle	libs/rustos-svc-runtime/src/admission_registry.rs	lock-free admission class registration table with deduplication and prefix scan
+rule	w3_svc_admission	use crate::class_limit::{ClassLimit, Occupancy};	use super::p2_class_limit::{ClassLimit, Occupancy};
+rule	w3_svc_admission	slots: [const { AtomicPtr::new(core::ptr::null_mut()) }; N],	slots: core::array::from_fn(|_| AtomicPtr::new(core::ptr::null_mut())),
+rule	w3_svc_admission	pub(crate)	pub
+mirror	w3_svc_admission	libs/rustos-svc-runtime/src/admission.rs	REGISTERED.register(class);
+mirror	w3_svc_admission	libs/rustos-svc-runtime/src/admission.rs	REGISTERED.report_changes(emit);
+proof	w3-svc-admission-dedup	loom+shuttle	w3_svc_admission	w3_svc_admission_concurrent_register_never_duplicates_or_leaves_holes	concurrent registrations of duplicate and distinct classes never duplicate a pointer or leave a null hole before a populated slot
+proof	w3-svc-admission-publish	loom+shuttle	w3_svc_admission	w3_svc_admission_report_changes_observes_published_class_state	a class whose occupancy grew before register is visible with that updated state to any concurrent report_changes that observes its published slot pointer
+proof	w3-svc-admission-saturation	loom+shuttle	w3_svc_admission	w3_svc_admission_table_saturation_is_safe	concurrent registrations exceeding table capacity populate every slot with distinct pointers and safely ignore overflow without corruption

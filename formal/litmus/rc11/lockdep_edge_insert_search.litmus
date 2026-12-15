@@ -1,0 +1,17 @@
+C LockdepEdgeInsertSearch
+"Two CPUs closing a lock-class cycle cannot both miss the other's inserted edge"
+{ dep_a=0; dep_b=0; }
+
+P0(atomic_int *dep_a, atomic_int *dep_b) {
+    // admit_edge(A -> B): insert, then graph_reaches(B, A) loads B's successors.
+    atomic_fetch_or_explicit(dep_a, 2, memory_order_seq_cst);
+    int seen = atomic_load_explicit(dep_b, memory_order_seq_cst);
+}
+
+P1(atomic_int *dep_a, atomic_int *dep_b) {
+    // admit_edge(B -> A): insert, then graph_reaches(A, B) loads A's successors.
+    atomic_fetch_or_explicit(dep_b, 1, memory_order_seq_cst);
+    int seen = atomic_load_explicit(dep_a, memory_order_seq_cst);
+}
+
+exists (0:seen=0 /\ 1:seen=0)

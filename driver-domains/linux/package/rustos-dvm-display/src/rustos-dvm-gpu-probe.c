@@ -50,7 +50,7 @@
 #define GPU_MAX_IN_FLIGHT 3U
 #define GPU_MAX_COMMANDS 512U
 #define GPU_FRAME_TARGET_US 16667U
-#define GPU_MAX_BUDGET_US 50000U
+#define GPU_MAX_BUDGET_US 500000U
 #define GPU_MAX_DIMENSION 8192U
 #define GPU_MAX_SOURCE_BYTES (256ULL * 1024ULL * 1024ULL)
 #define GPU_MAX_BATCH_SOURCE_BYTES GPU_MAX_SOURCE_BYTES
@@ -1470,6 +1470,30 @@ static int run_initial_proof(struct gpu_executor *executor, uint64_t *fps_milli,
     return 0;
 }
 
+/* A single tty write can still be split by a concurrent printk (notably
+ * block-device readiness). Submit the entire proof as one kernel log record,
+ * below Linux's printk record limit. Never splice fragments on the host. */
+static int publish_ready_record(const char *message, int length, size_t capacity) {
+    if (length <= 0 || (size_t)length >= capacity) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t written;
+    do {
+        written = write(fd, message, (size_t)length);
+    } while (written < 0 && errno == EINTR);
+    int error = written < 0 ? errno : EIO;
+    close(fd);
+    if (written != length) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+
 static int serve(void) {
     struct gpu_executor executor;
     struct proof_scheduler_guard proof_scheduler = {0};
@@ -1551,7 +1575,8 @@ static int serve(void) {
         unlink(GPU_PRIME_EVIDENCE);
         return -1;
     }
-    fprintf(stderr,
+    char ready[960];
+    int ready_length = snprintf(ready, sizeof(ready),
             "rustos-dvm-gpu: ready contract=1 driver=%s renderer=%s commands=3 "
             "gpu-fence=1 acquire-fence=1 prime_us=%llu frames=%u fps_milli=%llu "
             "avg_us=%llu max_us=%llu wall_max_us=%llu frame_hash_a=%016llx "
@@ -1569,6 +1594,13 @@ static int serve(void) {
             (unsigned long long)frame_hash_a, (unsigned long long)frame_hash_b,
             GPU_PROOF_RR_PRIORITY, GPU_PROOF_RTTIME_SOFT_US, GPU_PROOF_RTTIME_HARD_US,
             performance_target_met, executor.backend->backend_class);
+    if (publish_ready_record(ready, ready_length, sizeof(ready)) != 0) {
+        fprintf(stderr, "rustos-dvm-gpu: evidence publish failed errno=%d\n", errno);
+        close_executor(&executor);
+        unlink(GPU_EVIDENCE);
+        unlink(GPU_PRIME_EVIDENCE);
+        return -1;
+    }
     {
         unsigned int health_timeouts = 0U;
         while (!stop_requested) {

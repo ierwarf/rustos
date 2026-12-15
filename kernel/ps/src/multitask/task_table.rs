@@ -31,7 +31,9 @@ use nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
 
 use super::{current_identity, scheduler};
 
+mod slot_census;
 mod slot_protocol;
+use slot_census::{ActiveCensus, reserve_fresh_slot};
 use slot_protocol::{SlotFreelist, ensure_published};
 
 pub(in crate::multitask) const NO_SLOT: u32 = u32::MAX;
@@ -276,7 +278,7 @@ const INITIAL_DYNAMIC_SLOT: u32 = 512;
 static NEXT_FRESH_SLOT: AtomicU32 = AtomicU32::new(INITIAL_DYNAMIC_SLOT);
 /// Lock-free ABA-safe freelist of reclaimed dynamic slots.
 static FREE_SLOTS: SlotFreelist = SlotFreelist::new();
-static LIVE_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LIVE_ACTIVE: ActiveCensus = ActiveCensus::new();
 
 #[inline]
 pub(in crate::multitask) fn allocated_slot_bound() -> usize {
@@ -286,8 +288,7 @@ pub(in crate::multitask) fn allocated_slot_bound() -> usize {
 
 #[inline]
 pub(in crate::multitask) fn active_task_count() -> usize {
-    // ORDERING: Acquire observes all active_mask updates synchronized before the count read.
-    LIVE_ACTIVE_COUNT.load(Ordering::Acquire)
+    LIVE_ACTIVE.count()
 }
 
 #[inline]
@@ -385,19 +386,7 @@ pub(in crate::multitask) fn bootstrap_initial_slots() -> bool {
         return;
     };
     let bit = 1_u64 << (slot % TASK_CHUNK_SIZE);
-    if active {
-        // ORDERING: AcqRel serializes bit transition with readers/writers of active_slots.
-        let prev = chunk.active_mask.fetch_or(bit, Ordering::AcqRel);
-        if prev & bit == 0 {
-            LIVE_ACTIVE_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
-    } else {
-        // ORDERING: AcqRel releases slot teardown state before clearing bit from scanners.
-        let prev = chunk.active_mask.fetch_and(!bit, Ordering::AcqRel);
-        if prev & bit != 0 {
-            LIVE_ACTIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
+    LIVE_ACTIVE.set(&chunk.active_mask, bit, active);
 }
 
 pub(in crate::multitask) fn set_cleanup_busy(slot: usize, busy: bool) {
@@ -535,24 +524,11 @@ pub(in crate::multitask) fn claim_dynamic_slot() -> Option<usize> {
         set_slot_active(idx, true);
         return Some(idx);
     }
-    // Materialize the candidate slot before reserving its index. The index is
-    // monotonic and never returned, so reserving first would burn one slot of
-    // the fixed table per failed `Task` allocation; repeated heap exhaustion
-    // would then shrink the table permanently. `ensure_slot` is idempotent, so
-    // a racing claimant that wins the index simply finds the slot built.
-    let slot = loop {
-        // ORDERING: Acquire pairs with the AcqRel index reservation below.
-        let cur = NEXT_FRESH_SLOT.load(Ordering::Acquire);
-        let candidate = usize::try_from(cur).ok().filter(|&n| n < MAX_TASK_SLOTS)?;
-        ensure_slot(candidate)?;
-        // ORDERING: AcqRel uniquely reserves the next monotonic dynamic slot index.
-        if NEXT_FRESH_SLOT
-            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            break candidate;
-        }
-    };
+    // The shared helper materializes the candidate before reserving its index
+    // (see `reserve_fresh_slot`), so failed `Task` allocations burn no slot.
+    let slot = reserve_fresh_slot(&NEXT_FRESH_SLOT, MAX_TASK_SLOTS, |candidate| {
+        ensure_slot(candidate).is_some()
+    })?;
     set_slot_active(slot, true);
     Some(slot)
 }

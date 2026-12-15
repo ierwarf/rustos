@@ -1,0 +1,11 @@
+# uiserver canvas geometry, damage/clip rectangle algebra, blit row bounds, and alpha rounding
+# (services/uiserver/src/canvas_geometry.rs, wired by services/uiserver/src/canvas.rs).
+source	w3_svc_canvas_geometry	root	3	kani	services/uiserver/src/canvas_geometry.rs	uiserver Rect intersect/union/contains, surface sanitization, blit row bounds, cursor dirty rect, div255_round
+mirror	w3_svc_canvas_geometry	services/uiserver/src/canvas.rs	sanitized_surface_geometry(pixels.len(), width, height, stride_pixels)
+mirror	w3_svc_canvas_geometry	services/uiserver/src/canvas.rs	surface_required_len(src_width, src_height, src_stride_pixels)
+mirror	w3_svc_canvas_geometry	services/uiserver/src/canvas.rs	blit_row_span(
+mirror	w3_svc_canvas_geometry	services/uiserver/src/canvas.rs	fragment_target_geometry(
+proof	w3-svc-canvas-rect-algebra	kani	w3_svc_canvas_geometry	w3_svc_canvas_rect_intersect_and_union_are_exact	for ANY untrusted Rect pair, intersect and union never overflow, intersect contains a pixel iff both inputs do, and union covers every pixel of both inputs
+proof	w3-svc-canvas-sanitized-bounds	kani	w3_svc_canvas_geometry	w3_svc_canvas_sanitized_geometry_bounds_every_pixel_index	for ANY u32 pixels_len, width, height, and production/edge strides, every (x, y) inside the sanitized rect maps to y * stride + x < pixels_len without overflow
+proof	w3-svc-canvas-blit-row	kani	w3_svc_canvas_geometry	w3_svc_canvas_blit_row_span_never_overflows_or_exceeds_src	for ANY u32 source dimensions, stride, clip rect, and row, a returned blit_row_span [start, end) satisfies start < end <= src_len with exact row width
+proof	w3-svc-canvas-cursor-div255	kani	w3_svc_canvas_geometry	w3_svc_canvas_cursor_dirty_rect_and_div255_round_are_exact	cursor_dirty_rect always lies inside [0, width) x [0, height) for any u32 coordinates, and div255_round equals (v + 127) / 255 for ALL v in 0..=65025

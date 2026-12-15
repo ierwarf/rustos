@@ -1,0 +1,15 @@
+C StreamRxEofOrderMutant
+"Loading the RX head before the flags can pair a stale head with EOF"
+{ head=0; flags=0; }
+
+P0(atomic_int *head, atomic_int *flags) {
+    atomic_store_explicit(head, 1, memory_order_release);
+    atomic_fetch_or_explicit(flags, 1, memory_order_release);
+}
+
+P1(atomic_int *head, atomic_int *flags) {
+    int h = atomic_load_explicit(head, memory_order_acquire);
+    int eof = atomic_load_explicit(flags, memory_order_acquire);
+}
+
+exists (1:eof=1 /\ 1:h=0)

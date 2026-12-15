@@ -1,0 +1,15 @@
+C PsIrqDeferredIpiMutant
+"A Relaxed defer lets the flusher claim the bit and still miss the request: the IPI is dropped and nobody re-notifies"
+{ request=0; mask=0; }
+
+P0(atomic_int *request, atomic_int *mask) {
+    atomic_store_explicit(request, 1, memory_order_relaxed);
+    atomic_fetch_or_explicit(mask, 2, memory_order_relaxed);
+}
+
+P1(atomic_int *request, atomic_int *mask) {
+    int claimed = atomic_exchange_explicit(mask, 0, memory_order_acq_rel);
+    int seen = atomic_load_explicit(request, memory_order_relaxed);
+}
+
+exists (1:claimed=2 /\ 1:seen=0)

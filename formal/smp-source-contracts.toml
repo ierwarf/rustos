@@ -712,7 +712,9 @@ tokens = [
     "APIC_LVT_TSC_DEADLINE,",
     "_mm_mfence()",
     "QUANTUM_END[logical_index].store(end, Ordering::Release);",
-    "program_next_edge(logical_index, now, tsc_hz);",
+    "program_next_edge(logical_index, now, tsc_hz, false);",
+    "pub fn arm_next_edge()",
+    "program_next_edge(logical_index, now, tsc_hz, true);",
     "write_deadline(deadline);",
 ]
 
@@ -784,11 +786,30 @@ tokens = [
 [[required_sequences]]
 path = "kernel/hal/src/arch/simd.rs"
 tokens = [
-    "SIMD_PROFILE_STATE.store(SIMD_PROFILE_READY, Ordering::Release);",
+    "SIMD_PROFILE.try_publish_xsave(XsaveProfileConfig {",
+    "SIMD_PROFILE.try_publish_fxsave()",
     "unsafe fn configure_published_profile()",
-    "SIMD_PROFILE_STATE.load(Ordering::Acquire)",
+    "SIMD_PROFILE.validate_ap_pre_xsetbv(ApCpuidPre {",
     "let required_bytes = (enabled_leaf.ebx as usize)",
-    "XSTATE_LAYOUT_FINGERPRINT.load(Ordering::Acquire)",
+    "SimdProfileTable::validate_ap_post_xsetbv(&published, required_bytes, layout_fingerprint)",
+]
+
+[[required_sequences]]
+path = "kernel/hal/src/arch/simd_profile.rs"
+tokens = [
+    "fn try_publish_xsave(",
+    ".store(config.layout_fingerprint, Ordering::Relaxed);",
+    "self.state.store(SIMD_PROFILE_READY, Ordering::Release);",
+    "fn try_publish_fxsave(",
+    "self.state.store(SIMD_PROFILE_READY, Ordering::Release);",
+    "fn load_published(",
+    "self.state.load(Ordering::Acquire) != SIMD_PROFILE_READY",
+    "self.layout_fingerprint.load(Ordering::Relaxed)",
+    "fn validate_ap_pre_xsetbv(",
+    ".load_published()",
+    "fn validate_ap_post_xsetbv(",
+    "if required_bytes != published.required_bytes",
+    "if layout_fingerprint != published.layout_fingerprint",
 ]
 
 # MSI-X ownership remains revocable through every fallible provider step. The
@@ -884,17 +905,31 @@ tokens = [
     "reschedule_observation::publish_request(",
     "pub(super) fn request_target_reschedule(target: usize)",
     "if !publication.newly_pending",
-    "TARGET_RESCHEDULE_IPI_PENDING.fetch_or(1_u64 << target, Ordering::Release);",
+    "deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING, target);",
+]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/irq/deferred_ipi.rs"
+tokens = [
+    "fn defer(",
+    "pending.fetch_or(1_u64 << target, Ordering::Release);",
+    "fn flush(",
+    "let targeted = pending.swap(0, Ordering::AcqRel);",
+    "if !remote_notification_required(target, current_cpu)",
+    "let generation = online_generation(target)",
+    "if let Some(sequence) = pending_sequence(target)",
+    "send(target, generation, sequence);",
 ]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/irq.rs"
 tokens = [
     "fn flush_deferred_target_reschedules_with(",
-    "let targeted = TARGET_RESCHEDULE_IPI_PENDING.swap(0, Ordering::AcqRel);",
-    "if !remote_notification_required(target, current_cpu)",
-    "if let Some(sequence) = pending_sequence(target)",
-    "send(target, generation, sequence);",
+    "deferred_ipi::flush(",
+    "&TARGET_RESCHEDULE_IPI_PENDING,",
+    "online_generation,",
+    "pending_sequence,",
+    "send,",
     "pub(super) fn flush_deferred_target_reschedules()",
     "current_cpu_index(),",
     "reschedule_observation::request_pending(target)",

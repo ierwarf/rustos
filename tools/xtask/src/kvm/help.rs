@@ -22,6 +22,11 @@ options:
   --exercise-google-ping
                        opt in to external DNS resolution and a verified Google
                        ICMP Echo reply; requires --exercise-network (not offline)
+  --net-bench          run netprobe's 127.0.0.1 TCP/UDP throughput and latency
+                       benchmark before the gateway probe and print its
+                       results; requires --exercise-network
+  --dvm-net-bench      additionally verify an 8 MiB TCP transfer each way via
+                       DVM and a private host-loopback peer; requires --net-bench
   --ipcbench-probe <name>
                        restrict the `ipcbench` session-startup harness to one
                        named probe, so the in-kernel `ipc-call-phase-*` and
@@ -141,10 +146,11 @@ options:
                        `launched` record. Implies --gui-dvm-surfaces; an id that is
                        malformed or absent from the staged registry is refused
                        before boot. Refused with --storage-dvm-only/--smp-iteration
-  --screendump <path>  capture the live DVM virtio-gpu-gl-pci framebuffer via HMP
-                       `screendump` to this P6 PPM path before shutting down and
-                       verify non-blank multi-color UI pixels (implies
-                       --gui-dvm-surfaces; refused with --physical-gpu)
+  --screendump <path>  capture the live virtual DVM scanout to P6 PPM before
+                       shutdown, check non-blank multi-color pixels, and reject
+                       visible relay faults during readback. Readback shares
+                       the GPU worker; keep it out of active timing/soak runs
+                       (implies --gui-dvm-surfaces; refused with --physical-gpu)
   --chrome-web-probe   boot Chrome (`chrome.desktop`) with DVM networking and
                        writable storage. Default RustOS RAM is 4096 MiB here
                        and in kvm-run (override: KVM_RUSTOS_MEMORY_MIB). Require
@@ -193,6 +199,14 @@ options:
                        and exact virgl readback, an external GPU draw, and
                        the WebGL canvas on DVM scanout. Never edits Chrome's
                        installed entry.
+  --chrome-4k-probe <webm>
+                       play a local 3840x2160 fixture (>=11 s, <=128 MiB) in
+                       that offline Chrome profile; report an 8 s playback
+                       window, browser drops, decode latency, buffer health
+                       and real compositor evidence. No live scanout capture.
+  --chrome-video-threads <1..=16>
+                       compare a fixed software decoder worker count in
+                       --chrome-4k-probe only (default: Chrome auto).
   --smp-iteration      require framed, checksummed per-CPU scheduler lifecycle
                        evidence; restricted to a bounded 30-second KVM smoke
   --smp-ring3-qualification

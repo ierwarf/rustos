@@ -109,12 +109,9 @@ pub fn library_bind_candidate(plan: MmapPlan, prot: u64, offset: u64) -> bool {
     plan == MmapPlan::FilePrivate && prot & PROT_READ != 0 && offset.is_multiple_of(4096)
 }
 
-/// Private file mappings at least this long ask the kernel to cache the file's
-/// pages for every later mapper (a demand object) when no pager-warmed object
-/// covers the file. Smaller mappings only join an object that already exists:
-/// below this size the eager copy costs less than the bookkeeping it would
-/// share. The kernel enforces the mechanical caps; this is the policy.
-pub const LIBRARY_DEMAND_MIN_MAP_BYTES: u64 = 1 << 20;
+/// A single private page can outlive the fd and never be touched. Request
+/// demand backing even for small mappings; the kernel checks immutability.
+pub const LIBRARY_DEMAND_MIN_MAP_BYTES: u64 = 4096;
 
 /// Whether a bind request should carry the demand-object flag.
 pub fn library_demand_candidate(plan: MmapPlan, prot: u64, offset: u64, map_len: u64) -> bool {
@@ -135,7 +132,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_large_bind_candidates_request_a_demand_object() {
+    fn even_single_page_bind_candidates_request_a_demand_object() {
         let big = LIBRARY_DEMAND_MIN_MAP_BYTES;
         assert!(library_demand_candidate(MmapPlan::FilePrivate, 0x1, 0, big));
         // Chrome's image mappings: RO whole-image and RW fixed follow-ups.

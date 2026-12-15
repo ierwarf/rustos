@@ -223,6 +223,7 @@ impl NetState {
             inet_sockets,
             readiness_observations,
             stream_tx,
+            udp_rx,
             ..
         } = self;
         if let Some(stack) = inet.as_mut() {
@@ -234,13 +235,18 @@ impl NetState {
         let mut visit = |token: u64, socket: Option<&mut InetSocket>| {
             let after = match (inet.as_mut(), socket) {
                 (Some(stack), Some(socket)) => {
-                    inet_datagram::stage_socket(stack, socket);
-                    let mut readiness = inet_datagram::readiness(stack, socket);
+                    let datagram_ready = udp_rx.front_len(token).is_some()
+                        || inet_datagram::stage_socket(stack, socket).is_some();
+                    let mut readiness = inet_datagram::readiness(stack, socket, datagram_ready);
+                    if matches!(socket.transport, InetTransport::Udp(_)) {
+                        readiness.fused_progress = udp_rx.progress(token);
+                    }
                     if let InetTransport::Tcp(handle) = socket.transport {
                         let tcp = stack.sockets.get_mut::<tcp::Socket>(handle);
                         settle_established_timeout(tcp);
                         readiness.can_send = stream_tx.observe_tx(token, tcp);
                         readiness.can_recv |= stream_tx.rx_has_data_or_eof(token);
+                        readiness.fused_progress = stream_tx.fused_progress(token);
                     }
                     Some(Readiness::Inet(readiness))
                 }

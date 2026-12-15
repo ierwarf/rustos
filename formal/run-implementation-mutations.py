@@ -67,6 +67,8 @@ _MIRROR_EXCLUDED_TOP_LEVEL = frozenset(
     }
 )
 _MIRROR_EXCLUDED_PATHS = (
+    # Nested agent checkouts contain unrelated sources and their own build trees.
+    Path(".claude/worktrees"),
     Path("driver-domains/linux/out"),
     Path("driver-domains/linux/out-sim"),
 )

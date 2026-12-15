@@ -1,0 +1,4 @@
+# External mapping record range math (kernel/ps/src/user/mapping_range.rs): overlap and split for munmap/mprotect.
+source	kload_mapping_range	root	0	kani	kernel/ps/src/user/mapping_range.rs	overlap segment (start,end) and split-around-cut of external mapping records
+proof	kload-overlap-segment	kani	kload_mapping_range	kload_overlap_segment_is_exactly_the_intersection	overlap_segment returns (start,end) with start<end and contains exactly the points in both ranges
+proof	kload-split-conserves	kani	kload_mapping_range	kload_split_around_conserves_the_record_and_offsets	split_around partitions the record into left, cut, right with no gap or overlap, and every backing-offset delta stays within the record length

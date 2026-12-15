@@ -40,6 +40,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use spin::Mutex;
 
+use crate::tmpfs_span;
+
 use storage_core::fs::{
     CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsError, FsMetadata, FsNodeKind,
     FsOpenOptions, FsSharedBacking, FsStatFs, FsTimestamp, FsVolume,
@@ -194,8 +196,11 @@ pub struct TmpFs {
     state: Mutex<State>,
 }
 
+// The span arithmetic (`tmpfs_span`) and the node bodies must agree on the page.
+const _: () = assert!(CHUNK as u64 == tmpfs_span::PAGE_BYTES);
+
 fn pages(len: u64) -> u64 {
-    len.div_ceil(CHUNK as u64)
+    tmpfs_span::pages(len)
 }
 
 /// A fully validated path view. Keep validation before namespace lookup (and
@@ -407,7 +412,7 @@ impl State {
             if offset >= *len {
                 return Ok(0);
             }
-            let count = (*len - offset).min(out.len() as u64) as usize;
+            let count = tmpfs_span::read_count(*len, offset, out.len());
             return shared.read_at(offset, &mut out[..count]);
         }
         let (len, chunks) = match &node.body {
@@ -418,7 +423,7 @@ impl State {
         if offset >= len {
             return Ok(0);
         }
-        let count = (len - offset).min(out.len() as u64) as usize;
+        let count = tmpfs_span::read_count(len, offset, out.len());
         if count == 0 {
             return Ok(0);
         }
@@ -473,10 +478,8 @@ impl State {
             .ok_or(FsError::TooBig)?;
         let mut done = 0usize;
         while done < data.len() {
-            let pos = offset + done as u64;
-            let idx = pos / CHUNK as u64;
-            let within = (pos % CHUNK as u64) as usize;
-            let n = (CHUNK - within).min(data.len() - done);
+            let tmpfs_span::PageStep { idx, within, n } =
+                tmpfs_span::page_step(offset + done as u64, data.len() - done);
             match chunks.entry(idx) {
                 Entry::Occupied(slot) => {
                     slot.into_mut()[within..within + n].copy_from_slice(&data[done..done + n]);
@@ -614,8 +617,7 @@ impl State {
             let node = nodes.get_mut(&ino).ok_or(FsError::NotFound)?;
             return shared_fallocate(node, used_bytes, *quota_bytes, end, keep_size, now);
         }
-        let first = offset / CHUNK as u64;
-        let last = (end - 1) / CHUNK as u64;
+        let (first, last) = tmpfs_span::fallocate_pages(offset, end);
         let missing = {
             let node = self.nodes.get(&ino).ok_or(FsError::NotFound)?;
             let chunks = match &node.body {
@@ -1300,18 +1302,16 @@ fn shared_write(
         .filter(|end| *end <= TMPFS_MAX_FILE_SIZE)
         .ok_or(FsError::TooBig)?;
     let cur_pages = pages(*len);
-    let spare_pages = quota_bytes.saturating_sub(*used_bytes) / CHUNK as u64;
-    let max_end = cur_pages.saturating_add(spare_pages).saturating_mul(CHUNK as u64);
-    let count = max_end.saturating_sub(offset).min(data.len() as u64);
-    if count == 0 {
+    let Some((count, new_len)) =
+        tmpfs_span::shared_write_plan(*len, *used_bytes, quota_bytes, offset, data.len())
+    else {
         return Err(FsError::NoSpace);
-    }
+    };
     let old_len = *len;
-    let new_len = old_len.max(offset + count);
     if new_len > old_len {
         frames.set_len(new_len)?;
     }
-    let written = match frames.write_at(offset, &data[..count as usize]) {
+    let written = match frames.write_at(offset, &data[..count]) {
         Ok(written) => written,
         Err(err) => {
             if new_len > old_len {
@@ -1325,11 +1325,9 @@ fn shared_write(
     };
     // A short frame write must not leave the file longer than the bytes that
     // landed: the unwritten tail of the extension would read back as zeros.
-    let new_len = if new_len > old_len && old_len.max(offset + written as u64) < new_len {
-        let landed = old_len.max(offset + written as u64);
-        if frames.set_len(landed).is_ok() { landed } else { new_len }
-    } else {
-        new_len
+    let new_len = match tmpfs_span::short_write_landed(old_len, new_len, offset, written) {
+        Some(landed) if frames.set_len(landed).is_ok() => landed,
+        _ => new_len,
     };
     if new_len > old_len {
         *used_bytes += (pages(new_len) - cur_pages) * CHUNK as u64;

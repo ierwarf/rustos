@@ -343,9 +343,21 @@ an exact 50/100 ms `RLIMIT_RTTIME`. All three DVM realtime guards first require
 `SCHED_OTHER` priority 0, read back the installed RT limit before entering
 `SCHED_RR`, and read back both the saved policy/priority and saved RT limit on
 exit. Success and ordinary GPU-proof failure must complete that restore before
-publishing evidence or entering the health loop. A display/input admission
-rollback or restore mismatch is fatal to the process and cannot enter the
-retry/reconnect loop. Crossing the hard limit also terminates the process. The
+publishing evidence or entering the health loop. The GPU probe submits its
+complete ready line in a single bounded `/dev/kmsg` write after restoration;
+concurrent block-relay printk output could split a tty write. A truncated or
+failed record is a publication failure. The host still requires one intact
+record and fresh health samples; it never joins partial lines. Display atlas staging, GPU
+rendering, and KMS presentation stay under normal scheduling with the same
+startup/frame watchdogs. After authenticating the host and finishing both
+fences, the relay synchronously hands off just the completion write to a
+separate RR9 worker with the same 50/100 ms continuous RT CPU limits. The
+worker sleeps waiting for requests; neither rendering nor draining a parent
+batch consumes its RT budget. Its successful first write gates active readiness.
+KVM requires confirmation, `scope=completion-worker` admission, and active
+readiness in order for the current attempt; an RT overrun invalidates the run.
+A display/input admission rollback or restore mismatch is fatal to the process
+and cannot enter the retry/reconnect loop. Crossing the hard limit also terminates the process. The
 agent and display ready-inode locks are then released automatically; the GPU
 proof publishes no success evidence before verified restoration. Its
 scope declaration must say

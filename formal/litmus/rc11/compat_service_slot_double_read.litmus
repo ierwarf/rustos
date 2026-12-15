@@ -1,0 +1,18 @@
+C CompatServiceSlotDoubleRead
+"A lock-free slot read must not pair the old epoch with the owner of a later publication"
+{ epoch=1; owner=100; }
+
+P0(atomic_int *epoch, atomic_int *owner) {
+    // Registration: advance_epoch (Release) first, then commit stores the owner (Release).
+    atomic_store_explicit(epoch, 3, memory_order_release);
+    atomic_store_explicit(owner, 200, memory_order_release);
+}
+
+P1(atomic_int *epoch, atomic_int *owner) {
+    // read_stable: epoch_before, owner, epoch_after (all Acquire).
+    int e1 = atomic_load_explicit(epoch, memory_order_acquire);
+    int o = atomic_load_explicit(owner, memory_order_acquire);
+    int e2 = atomic_load_explicit(epoch, memory_order_acquire);
+}
+
+exists (1:e1=1 /\ 1:o=200 /\ 1:e2=1)

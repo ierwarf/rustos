@@ -1,0 +1,9 @@
+# Kernel ELF bootstrap loader address arithmetic (kernel/compat/src/user/process/image_layout.rs): PT_LOAD bounds,
+# static-PIE load bias, initial TLS layout, relocation target. Sequential Kani only.
+source	kload_image_layout	root	0	kani	kernel/compat/src/user/process/image_layout.rs	ELF PT_LOAD bounds, static-PIE bias, initial TLS layout, relocation target
+rule	kload_image_layout	pub(super)	pub
+proof	kload-align-up-exact	kani	kload_image_layout	kload_align_up_is_the_least_aligned_upper_bound	align_up is Some exactly for power-of-two align without u64 overflow and is the least aligned value >= input
+proof	kload-segment-bounds	kani	kload_image_layout	kload_segment_bounds_stay_in_user_range_and_image	an accepted PT_LOAD lies in [user_base,user_end), its page window is page aligned and covers it, the file copy window lies in the image and keeps vaddr/offset page congruence
+proof	kload-static-pie-bias	kani	kload_image_layout	kload_static_pie_bias_is_aligned_and_inside_the_slot_window	an accepted static-PIE bias is a multiple of the alignment and places the lowest page between preferred_base and the last slot
+proof	kload-initial-tls	kani	kload_image_layout	kload_initial_tls_layout_is_ordered_aligned_and_inside_user_space	an accepted TLS layout keeps block, TCB and DTV ordered, aligned and inside the page-aligned mapping below user_end
+proof	kload-relocation-target	kani	kload_image_layout	kload_relocation_target_word_is_inside_user_space	an accepted relocation target keeps all 8 written bytes inside [user_base,user_end) (never a non-canonical VirtAddr)

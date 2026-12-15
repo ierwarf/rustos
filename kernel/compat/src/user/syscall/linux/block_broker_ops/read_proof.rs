@@ -39,10 +39,10 @@ impl State {
 }
 
 static PROOF: spin::Mutex<State> = spin::Mutex::new(State::new());
-static PROOF_FAST_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static LIVE_PROOF_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static LIVE_PROOF_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static LIVE_PROOF_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The live `(epoch, generation, serial)` of `PROOF.ready` (all zero when none), published under a
+/// seqlock by `change` and read lock-free by `verify_live_clean_cache`
+/// (`formal/ring-proofs.d/compat_read_proof_live.tsv`).
+static LIVE_PROOF: ipc_ops::SeqTriple = ipc_ops::SeqTriple::new();
 
 pub(super) fn check(generation: u64) -> LinuxResult<u64> {
     let pid = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
@@ -74,7 +74,7 @@ pub(in crate::user::syscall::linux) fn verify_live_clean_cache(
     if vfsd_epoch == 0
         || generation == 0
         || expected_serial == 0
-        || LIVE_PROOF_SERIAL.load(core::sync::atomic::Ordering::Acquire) != expected_serial
+        || LIVE_PROOF.peek_last() != expected_serial
     {
         return false;
     }
@@ -86,18 +86,10 @@ pub(in crate::user::syscall::linux) fn verify_live_clean_cache(
         vfsd_epoch,
         IPC_SERVICE_STORAGED,
         |_, epoch| {
-            use core::sync::atomic::Ordering;
-            let seq1 = PROOF_FAST_SEQ.load(Ordering::Acquire);
-            if seq1 & 1 == 0 {
-                let live_epoch = LIVE_PROOF_EPOCH.load(Ordering::Acquire);
-                let live_generation = LIVE_PROOF_GENERATION.load(Ordering::Acquire);
-                let live_serial = LIVE_PROOF_SERIAL.load(Ordering::Acquire);
-                core::sync::atomic::compiler_fence(Ordering::AcqRel);
-                if PROOF_FAST_SEQ.load(Ordering::Acquire) == seq1 {
-                    return live_epoch == epoch
-                        && live_generation == generation
-                        && live_serial == expected_serial;
-                }
+            if let Some([live_epoch, live_generation, live_serial]) = LIVE_PROOF.read() {
+                return live_epoch == epoch
+                    && live_generation == generation
+                    && live_serial == expected_serial;
             }
             PROOF.lock().ready.is_some_and(|proof| {
                 proof.epoch == epoch
@@ -118,19 +110,17 @@ pub(super) fn change(generation: u64, publish: bool, quarantine: bool) -> LinuxR
         return Err(LINUX_ESTALE);
     }
     ipc_ops::with_owned_service_lease(pid, IPC_SERVICE_STORAGED, |_, epoch| {
-        use core::sync::atomic::Ordering;
         let mut state = PROOF.lock();
-        let seq = PROOF_FAST_SEQ.load(Ordering::Relaxed);
-        PROOF_FAST_SEQ.store(seq + 1, Ordering::Release);
-        core::sync::atomic::fence(Ordering::Release);
-        let res = if publish { state.publish(epoch, generation) }
-        else { state.withdraw(epoch, generation, quarantine); Ok(0) };
-        let ready = state.ready;
-        LIVE_PROOF_EPOCH.store(ready.map_or(0, |p| p.epoch), Ordering::Release);
-        LIVE_PROOF_GENERATION.store(ready.map_or(0, |p| p.generation), Ordering::Release);
-        LIVE_PROOF_SERIAL.store(ready.map_or(0, |p| p.serial), Ordering::Release);
-        PROOF_FAST_SEQ.store(seq + 2, Ordering::Release);
-        res
+        LIVE_PROOF.write(|| {
+            let res = if publish { state.publish(epoch, generation) }
+            else { state.withdraw(epoch, generation, quarantine); Ok(0) };
+            let ready = state.ready;
+            (res, [
+                ready.map_or(0, |p| p.epoch),
+                ready.map_or(0, |p| p.generation),
+                ready.map_or(0, |p| p.serial),
+            ])
+        })
     }).ok_or(LINUX_EPERM)?
 }
 

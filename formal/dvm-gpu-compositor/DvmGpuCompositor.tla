@@ -155,7 +155,7 @@ Submit(v, command) ==
     /\ submissionState' = [submissionState EXCEPT ![v] = Queued]
     /\ submissionEpoch' = [submissionEpoch EXCEPT ![v] = epoch]
     \* One abstract tick is the 60 Hz target; three ticks are the bounded
-    \* 50 ms hard timeout. Tick may cross the target without revocation.
+    \* 500 ms hard timeout. Tick may cross the target without revocation.
     /\ deadline' = [deadline EXCEPT ![v] = clock + 3]
     /\ commandKind' = [commandKind EXCEPT ![v] = command]
     /\ submittedValue' = v
@@ -421,7 +421,7 @@ FrameTargetMissRetainsFrontAndEpoch ==
 ContractBoundsExact ==
     /\ PrimeBudgetUs = 500000
     /\ FrameTargetUs = 16667
-    /\ FrameTimeoutUs = 50000
+    /\ FrameTimeoutUs = 500000
     /\ MaxSources = 96
     /\ MaxCommands = 512
 

@@ -6,7 +6,6 @@ mod reply_publication_tests;
 mod virtual_rendezvous_tests;
 
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use super::{
     IpcError, acquire_shared_region_mapping, create_shared_region, map_shared_region,
@@ -28,8 +27,7 @@ fn with_isolated_ipc_test(f: impl FnOnce()) {
     super::virtual_rendezvous::clear_all();
     super::SHARED_REGIONS.clear();
     super::SHARED_REGION_RECLAIMS.lock().clear();
-    super::SHARED_REGION_ADMITTED.store(0, Ordering::Release);
-    super::SHARED_REGION_BYTES_ADMITTED.store(0, Ordering::Release);
+    super::SHARED_REGION_ADMISSION.reset();
     super::SHARED_REGION_QUOTAS.lock().clear();
     super::set_endpoint_enqueue_binding_fault(None);
     super::set_endpoint_cancel_reply_binding_fault(false);
@@ -42,8 +40,7 @@ fn with_isolated_ipc_test(f: impl FnOnce()) {
     super::virtual_rendezvous::clear_all();
     super::SHARED_REGIONS.clear();
     super::SHARED_REGION_RECLAIMS.lock().clear();
-    super::SHARED_REGION_ADMITTED.store(0, Ordering::Release);
-    super::SHARED_REGION_BYTES_ADMITTED.store(0, Ordering::Release);
+    super::SHARED_REGION_ADMISSION.reset();
     super::SHARED_REGION_QUOTAS.lock().clear();
     super::set_endpoint_enqueue_binding_fault(None);
     super::set_endpoint_cancel_reply_binding_fault(false);
@@ -235,8 +232,7 @@ fn reclaim_queue_is_fifo_across_head_wraparound() {
             reclaimed += 1;
         }
         assert_eq!(reclaimed, 2);
-        assert_eq!(super::SHARED_REGION_ADMITTED.load(Ordering::Acquire), 0);
-        assert_eq!(super::SHARED_REGION_BYTES_ADMITTED.load(Ordering::Acquire), 0);
+        assert_eq!(super::SHARED_REGION_ADMISSION.snapshot(), (0, 0));
     });
 }
 

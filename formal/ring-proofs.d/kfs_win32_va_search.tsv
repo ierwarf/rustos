@@ -1,0 +1,4 @@
+# Win32 first-fit virtual-address search (windows/va_search.rs), core-only extraction from nt_dispatch.rs.
+source	kfs_win32_va_search	root	0	kani	kernel/compat/src/user/syscall/windows/va_search.rs	Win32 first-fit VA search arithmetic and progress guard
+proof	kfs-va-search-step	kani	kfs_win32_va_search	win32_va_next_candidate_is_aligned_progressing_and_never_wraps	next_candidate returns a granule-aligned address strictly past the blocked start in the search direction, or refuses; never wraps
+proof	kfs-va-search-result	kani	kfs_win32_va_search	win32_va_search_result_is_aligned_in_aperture_and_conflict_free	for any aperture and up to two intervening conflicts the result is granule-aligned, inside the aperture, queried conflict-free, and first-fit-skips each conflict; an unusable length never probes

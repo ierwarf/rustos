@@ -1,0 +1,16 @@
+C W3DvmInstallGatePublishRevokeSb
+"publish_installed stores INSTALLED=1 (Release), executes a SeqCst fence, and SeqCst-loads REVOKED; revoke_and_unpublish SeqCst-stores REVOKED=1 then SeqCst-stores INSTALLED=0; publish_installed cannot observe REVOKED=0 while overwriting INSTALLED to 1"
+{ installed=0; revoked=0; }
+
+P0(atomic_int *installed, atomic_int *revoked) {
+    atomic_store_explicit(installed, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    int seen_revoked = atomic_load_explicit(revoked, memory_order_seq_cst);
+}
+
+P1(atomic_int *installed, atomic_int *revoked) {
+    atomic_store_explicit(revoked, 1, memory_order_seq_cst);
+    atomic_store_explicit(installed, 0, memory_order_seq_cst);
+}
+
+exists (0:seen_revoked=0 /\ installed=1)

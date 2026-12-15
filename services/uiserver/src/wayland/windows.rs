@@ -200,7 +200,7 @@ impl WaylandState {
 
     /// Whether an owner of `surface` is minimized: Windows hides an owned window
     /// with its owner.
-    pub(super) fn owner_minimized(&self, surface: &WaylandSurfaceState) -> bool {
+    pub(super) fn owner_minimized(&self, surface: &WaylandWindowSnapshot) -> bool {
         let mut cursor = surface.parent_surface_id;
         for _ in 0..MAX_WAYLAND_SURFACES {
             let Some(id) = cursor.filter(|id| *id != surface.surface_id) else {

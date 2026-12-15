@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::super::{
-    google_ping_reply_observed, network_exercise_ready, parse_smoke_options,
-    rejoin_user_debug_records, render_private_acceptance_contract, DvmNetworkCounters,
+    google_ping_reply_observed, net_bench_lines, network_exercise_ready, parse_smoke_options,
+    rejoin_user_debug_records, render_private_acceptance_contract, verify_net_bench_result,
+    DvmNetworkCounters,
 };
 
 const DNS: &str = "netprobe: google DNS resolved host=google.com ip=142.250.72.14";
@@ -40,11 +41,40 @@ fn google_ping_option_requires_network_and_rejects_physical_net_none() {
 #[test]
 fn google_ping_private_contract_records_explicit_opt_in() {
     assert_eq!(
-        render_private_acceptance_contract(false, true, true, false),
+        render_private_acceptance_contract(false, true, true, false, false),
         "contract=rustos-kvm-acceptance-v1\nui_profile=0\nnetwork_exercise=1\ngoogle_ping=1\n"
     );
-    assert!(render_private_acceptance_contract(false, true, false, false).ends_with("google_ping=0\n"));
-    assert!(render_private_acceptance_contract(false, false, false, true).ends_with("google_ping=0\nui_pixel_probe=1\n"));
+    assert!(render_private_acceptance_contract(false, true, false, false, false).ends_with("google_ping=0\n"));
+    assert!(render_private_acceptance_contract(false, false, false, false, true).ends_with("google_ping=0\nui_pixel_probe=1\n"));
+    assert!(render_private_acceptance_contract(false, true, false, true, true)
+        .ends_with("google_ping=0\nnet_bench=1\nui_pixel_probe=1\n"));
+}
+
+#[test]
+fn net_bench_requires_network_and_reports_each_result_once() {
+    assert!(parse_smoke_options(["--net-bench"].map(String::from).into_iter()).is_err());
+    let line = "netprobe: bench udp_rr rounds=400 bytes=64 mean_us=1 p50_us=1 p99_us=1 max_us=1";
+    let end = "netprobe: bench end tcp=ok udp=ok";
+    // netprobe writes debugcon and stdout; the console forwards both.
+    let debugcon = format!(
+        "user-debug payload={line}\\n\nuser-debug payload={line}\\r\\n\nuser-debug payload={end}\\n\n"
+    );
+    let lines = net_bench_lines(&rejoin_user_debug_records(&debugcon));
+    assert_eq!(lines, [line, end]);
+    assert!(verify_net_bench_result(&lines).is_ok());
+    assert!(verify_net_bench_result(&lines[..1]).is_err());
+    for end in ["tcp=failed udp=ok", "tcp=ok udp=failed", "tcp=ok udp=ok invalid=1"] {
+        let result = [format!("netprobe: bench end {end}")];
+        assert!(verify_net_bench_result(&result).is_err());
+    }
+}
+
+#[test]
+fn dvm_net_bench_requires_local_bench_and_network() {
+    let base = ["--gui-dvm-surfaces", "--dvm-network-shmem", "--exercise-network"];
+    assert!(parse_smoke_options(base.into_iter().chain(["--dvm-net-bench"]).map(str::to_owned)).is_err());
+    let options = parse_smoke_options(base.into_iter().chain(["--net-bench", "--dvm-net-bench"]).map(str::to_owned)).unwrap();
+    assert!(options.exercise_network && options.net_bench && options.dvm_net_bench);
 }
 
 #[test]

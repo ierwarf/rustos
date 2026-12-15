@@ -81,6 +81,14 @@ impl<'b> Ring<'b> {
         self.events.fetch_add(1, Ordering::Release);
     }
 
+    /// Publishes a state change that is not a counter move (a stage's done
+    /// flag): a thread that already sampled the event word and checked that
+    /// flag must see the word differ when it parks. A wake alone is lost when
+    /// it lands between that check and the park.
+    pub fn notify(&self) {
+        self.bump();
+    }
+
     fn take(&self, role: usize) -> bool {
         !self.taken[role].swap(true, Ordering::AcqRel)
     }

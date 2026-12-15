@@ -403,6 +403,22 @@ fn sleep_until_monotonic_or_signal(deadline_ns: u64) -> Option<u64> {
         if now >= deadline_ns {
             return None;
         }
+        // Shorter than programming even the first clockevent: finish on
+        // this CPU when possible. Bound the attempt by both time and work;
+        // a slow/coarse clock still falls through to the normal armed wait.
+        let mut now = now;
+        if deadline_ns - now <= 2_000 {
+            if current_wait_interrupted() {
+                return Some(deadline_ns - now);
+            }
+            for _ in 0..64 {
+                core::hint::spin_loop();
+                now = crate::arch::rtc::monotonic_nanos();
+                if now >= deadline_ns {
+                    return None;
+                }
+            }
+        }
         crate::arch::rtc::sleep_nanos_unless_with_post_arm(
             deadline_ns - now,
             current_wait_interrupted,

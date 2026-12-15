@@ -48,7 +48,7 @@ const CHROME_GPU_PROFILE: &str = "profile=chrome-gpu-diagnostic-v1";
 enum Profile {
     #[default]
     Catalog,
-    ChromeGpuDiagnostic,
+    ChromeGpuDiagnostic { video_threads: Option<u8> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,7 +115,8 @@ fn snapshot_to_request(snapshot: Result<String, std::io::Error>) -> ContractLoad
     }
 }
 
-/// Exact header and desktop ID, with one optional fixed Chrome test profile.
+/// Exact header and desktop ID, with one optional fixed Chrome test profile
+/// and a bounded decoder-worker count for that profile only.
 fn parse_contract(contents: &str) -> Result<DesktopRequest, ()> {
     let mut lines = contents.split_terminator('\n');
     if lines.next() != Some(CONTRACT_HEADER) {
@@ -127,7 +128,15 @@ fn parse_contract(contents: &str) -> Result<DesktopRequest, ()> {
         .ok_or(())?;
     let profile = match lines.next() {
         None => Profile::Catalog,
-        Some(CHROME_GPU_PROFILE) if id == "chrome.desktop" => Profile::ChromeGpuDiagnostic,
+        Some(CHROME_GPU_PROFILE) if id == "chrome.desktop" => {
+            let video_threads = lines.next().map(|line| {
+                let value = line.strip_prefix("video_threads=").ok_or(())?;
+                let count = value.parse::<u8>().map_err(|_| ())?;
+                (value.as_bytes().iter().all(u8::is_ascii_digit) && (1..=16).contains(&count))
+                    .then_some(count).ok_or(())
+            }).transpose()?;
+            Profile::ChromeGpuDiagnostic { video_threads }
+        },
         _ => return Err(()),
     };
     if lines.next().is_some() || !contents.ends_with('\n') || !valid_desktop_id(id) {
@@ -352,7 +361,7 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
         state.kvm_launch_desktop.finish_failed(&id, "not-a-desktop-program", libc::EPERM);
         return true;
     }
-    let chrome_diagnostic = state.kvm_launch_desktop.profile == Profile::ChromeGpuDiagnostic;
+    let chrome_diagnostic = matches!(state.kvm_launch_desktop.profile, Profile::ChromeGpuDiagnostic { .. });
     if chrome_diagnostic && (id != "chrome.desktop" || metadata.package_id != "chrome"
         || metadata.exec.trim_start_matches('/') != "apps/chrome/chrome"
         || metadata.startup != crate::StartupMode::None || metadata.logical_admin) {
@@ -392,7 +401,10 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
         weight_micros: metadata.weight_micros,
         logical_admin: metadata.logical_admin,
         console_hosted: metadata.console_hosted,
-        args: if chrome_diagnostic { super::kvm_chrome_gpu_profile::args() } else { metadata.args },
+        args: match state.kvm_launch_desktop.profile {
+            Profile::ChromeGpuDiagnostic { video_threads } => super::kvm_chrome_gpu_profile::args(video_threads),
+            Profile::Catalog => metadata.args,
+        },
         env: if chrome_diagnostic { super::kvm_chrome_gpu_profile::env() } else { metadata.env },
         application_request: metadata.application_request,
         private_smp_qualification: None,
@@ -473,9 +485,13 @@ mod tests {
     #[test]
     fn only_chrome_can_select_the_fixed_gpu_profile() {
         let valid = format!("{GOOD}{CHROME_GPU_PROFILE}\n");
-        assert_eq!(parse_contract(&valid).unwrap().profile, Profile::ChromeGpuDiagnostic);
+        assert_eq!(parse_contract(&valid).unwrap().profile, Profile::ChromeGpuDiagnostic { video_threads: None });
+        assert_eq!(parse_contract(&format!("{valid}video_threads=8\n")).unwrap().profile, Profile::ChromeGpuDiagnostic { video_threads: Some(8) });
         assert!(parse_contract(&valid.replace("chrome.desktop", "other.desktop")).is_err());
-        assert!(parse_contract(&format!("{valid}arg=--flag\n")).is_err());
+        for suffix in ["arg=--flag\n", "video_threads=0\n", "video_threads=17\n", "video_threads=8\nvideo_threads=4\n"] {
+            assert!(parse_contract(&format!("{valid}{suffix}")).is_err());
+        }
+        assert!(parse_contract(&format!("{GOOD}video_threads=8\n")).is_err());
     }
 
     #[test]

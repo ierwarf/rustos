@@ -1,0 +1,22 @@
+waitprobe: start pid=150 cpus=8
+waitprobe: case=clock_gettime n=20000 p50_ns=491 p90_ns=531 p99_ns=552 max_ns=98936 mean_ns=516
+waitprobe: case=nanosleep_1us n=1000 p50_ns=4731 p90_ns=76235 p99_ns=86744 max_ns=242647 mean_ns=15806 early=0
+waitprobe: case=nanosleep_50us n=1000 p50_ns=28828 p90_ns=36793 p99_ns=80014 max_ns=2107666 mean_ns=32833 early=0
+waitprobe: case=nanosleep_1ms n=300 p50_ns=28428 p90_ns=59537 p99_ns=136170 max_ns=242310 mean_ns=37084 early=0
+waitprobe: case=nanosleep_10ms n=50 p50_ns=83770 p90_ns=190720 p99_ns=265210 max_ns=265210 mean_ns=103388 early=0
+waitprobe: case=clock_nanosleep_abs_1ms n=500 p50_ns=38526 p90_ns=107420 p99_ns=159581 max_ns=737604 mean_ns=50667 early=0
+waitprobe: case=poll_timeout_1ms n=300 p50_ns=35932 p90_ns=73834 p99_ns=143765 max_ns=2621170 mean_ns=50022 early=0
+waitprobe: case=epoll_wait_timeout_1ms n=300 p50_ns=37837 p90_ns=74565 p99_ns=136131 max_ns=171648 mean_ns=43404 early=0
+waitprobe: case=futex_wait_timeout_1ms n=300 p50_ns=20353 p90_ns=53576 p99_ns=123948 max_ns=178190 mean_ns=29740 early=0
+waitprobe: case=timerfd_periodic_1ms n=500 p50_ns=31219 p90_ns=56892 p99_ns=122929 max_ns=188203 mean_ns=36137 missed=0 early=0
+waitprobe: case=futex_pingpong_threads n=5000 p50_ns=39103 p90_ns=50495 p99_ns=100568 max_ns=3983691 mean_ns=43569
+waitprobe: case=condvar_pingpong_threads n=5000 p50_ns=29034 p90_ns=37360 p99_ns=60744 max_ns=1747006 mean_ns=32005
+waitprobe: case=eventfd_epoll_pingpong_threads n=5000 p50_ns=26350 p90_ns=31659 p99_ns=68569 max_ns=2305583 mean_ns=29719
+waitprobe: case=pipe_pingpong_processes n=5000 p50_ns=20939 p90_ns=27922 p99_ns=47459 max_ns=2424597 mean_ns=23727
+waitprobe: case=unix_poll_pingpong_processes n=5000 p50_ns=18555 p90_ns=24426 p99_ns=32240 max_ns=531426 mean_ns=20080
+waitprobe: case=signal_self_to_handler n=5000 p50_ns=1232 p90_ns=1312 p99_ns=3136 max_ns=15649 mean_ns=1280
+waitprobe: case=signal_self_roundtrip n=5000 p50_ns=1733 p90_ns=1823 p99_ns=3727 max_ns=16170 mean_ns=1792
+waitprobe: case=signal_sigwait_pingpong_threads n=5000 p50_ns=24607 p90_ns=25929 p99_ns=42270 max_ns=627616 mean_ns=25727
+waitprobe: case=signal_kill_pingpong_processes n=5000 p50_ns=24987 p90_ns=30146 p99_ns=50495 max_ns=418124 mean_ns=27101
+waitprobe: case=signal_interrupts_blocking_read n=2000 p50_ns=17863 p90_ns=26871 p99_ns=78257 max_ns=448110 mean_ns=22166
+waitprobe: done cases=20 failed=0

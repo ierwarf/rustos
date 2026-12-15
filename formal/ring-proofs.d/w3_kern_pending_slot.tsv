@@ -1,0 +1,13 @@
+# PendingSchedulerRuntimeProfile (PendingSlot<T>) single-slot publication/claim/recycle protocol over tracked UnsafeCell.
+source	w3_kern_pending_slot	w3_kern_pending	0	loom,shuttle	kernel/ps/src/multitask/scheduler/runtime_profile/pending_slot.rs	PendingSlot<T> EMPTY->BUSY->READY->BUSY->EMPTY CAS publication and tracked non-atomic payload custody
+rule	w3_kern_pending_slot	pub(super)	pub
+rule	w3_kern_pending_slot	use core::cell::UnsafeCell;	use super::TrackedCell as UnsafeCell;
+rule	w3_kern_pending_slot	f(unsafe { &mut *self.payload.get() })	self.payload.with_mut(|ptr| f(unsafe { &mut *ptr }))
+rule	w3_kern_pending_slot	#[cfg(test)]	#[cfg(all())]
+mirror	w3_kern_pending_slot	kernel/ps/src/multitask/scheduler/runtime_profile.rs	type PendingSchedulerRuntimeProfile = PendingSlot<SchedulerRuntimeProfile>;
+mirror	w3_kern_pending_slot	kernel/ps/src/multitask/scheduler/runtime_profile.rs	let _ = PENDING_RUNTIME_PROFILE.publish(profile);
+mirror	w3_kern_pending_slot	kernel/ps/src/multitask/scheduler/runtime_profile.rs	let Some(profile) = PENDING_RUNTIME_PROFILE.take() else {
+proof	w3-kern-pending-slot-publish-take	loom+shuttle	w3_kern_pending_slot	w3_kern_pending_slot_publish_and_take_exclusive_payload	concurrent publish and take never race on UnsafeCell, deliver the exact published payload, and leave EMPTY or READY
+proof	w3-kern-pending-slot-two-producers	loom+shuttle	w3_kern_pending_slot	w3_kern_pending_slot_two_producers_admit_one_winner	two concurrent producers admit exactly one winner without clobbering the winner's payload
+proof	w3-kern-pending-slot-recycle	loom+shuttle	w3_kern_pending_slot	w3_kern_pending_slot_recycle_orders_second_write_after_take	a second producer racing a consumer's take cannot write the payload before the consumer finishes reading and releases EMPTY
+proof	w3-kern-pending-slot-two-consumers	loom+shuttle	w3_kern_pending_slot	w3_kern_pending_slot_two_consumers_take_at_most_once	two concurrent consumers racing after publication consume the payload at most once and leave PROFILE_EMPTY

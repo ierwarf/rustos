@@ -38,6 +38,7 @@ use crate::sync::KernelWaitLock;
 
 #[path = "dvm_block/revoke.rs"]
 mod revoke;
+use super::dvm_cursor::{outstanding_u64, ring_entry_start, ring_has_space_u64};
 use super::ivshmem_interrupt::{SingleVectorInstall, arm_single_ring_interrupt};
 use revoke::DvmBlockRevokeReason;
 
@@ -311,9 +312,7 @@ impl DvmBlockState {
         // ORDERING: Acquire pairs with the DVM's Release store of the request consumer cursor, issued after it finished
         // reading that ring record and data slot, so the slot may be overwritten once the cursor passed it.
         let consumer = load_u64(self.base, REQUEST_CONSUMER_OFFSET, Ordering::Acquire);
-        if self.request_producer < consumer
-            || self.request_producer.saturating_sub(consumer) >= u64::from(DVM_BLOCK_QUEUE_DEPTH)
-        {
+        if !ring_has_space_u64(self.request_producer, consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH)) {
             return Err(DvmBlockError::Busy);
         }
         let slot = (self.request_producer % u64::from(DVM_BLOCK_QUEUE_DEPTH)) as usize;
@@ -426,9 +425,7 @@ impl DvmBlockState {
         // ORDERING: Acquire pairs with the DVM's Release store of the completion producer cursor, issued after it wrote the
         // completion record and any read data into its data slot.
         let producer = load_u64(self.base, COMPLETION_PRODUCER_OFFSET, Ordering::Acquire);
-        if producer < self.completion_consumer
-            || producer.saturating_sub(self.completion_consumer) > u64::from(DVM_BLOCK_QUEUE_DEPTH)
-        {
+        if outstanding_u64(producer, self.completion_consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH)).is_none() {
             self.revoke(DvmBlockRevokeReason::CursorInvalid);
             return Err(DvmBlockError::Protocol);
         }
@@ -1200,12 +1197,13 @@ fn completion_record(state: &DvmBlockState, sequence: u64) -> Option<*mut u8> {
 }
 
 fn ring_record(state: &DvmBlockState, offset: u64, sequence: u64) -> Option<*mut u8> {
-    let index = sequence % u64::from(DVM_BLOCK_QUEUE_DEPTH);
-    let start = offset.checked_add(index.checked_mul(DVM_BLOCK_RECORD_BYTES as u64)?)?;
-    let end = start.checked_add(DVM_BLOCK_RECORD_BYTES as u64)?;
-    if end > state.geometry.region_bytes {
-        return None;
-    }
+    let start = ring_entry_start(
+        offset,
+        sequence,
+        u64::from(DVM_BLOCK_QUEUE_DEPTH),
+        DVM_BLOCK_RECORD_BYTES as u64,
+        state.geometry.region_bytes,
+    )?;
     // SAFETY: pointer arithmetic only; `end <= region_bytes` (== the 8 MiB mapping size, enforced by header decode) was checked.
     Some(unsafe { state.base.add(start as usize) })
 }

@@ -1,0 +1,14 @@
+# loaderd PE runtime blob, Wine process parameters, RVA slicing, and paged image mapping bounds
+# (services/loaderd/src/pe_runtime_bounds.rs, wired by services/loaderd/src/pe_runtime.rs).
+source	w3_svc_pe_runtime	root	3	kani	services/loaderd/src/pe_runtime_bounds.rs	PE runtime blob VA window, Wine runtime layout, UNICODE_STRING bounds, RVA windows, paged image chunk plan
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::runtime_blob_window(
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::wine_runtime_addresses(runtime_base, runtime_size)
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::unicode_string_lengths(unit_count)
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::wine_process_params_alloc_size(
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::rva_c_string_window(
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::rva_import_name_rva(image.len(), rva)
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::rva_u64_span(image.len(), rva)
+mirror	w3_svc_pe_runtime	services/loaderd/src/pe_runtime.rs	loaderd::pe_runtime_bounds::map_data_chunk_plan(
+proof	w3-svc-pe-runtime-va-layout	kani	w3_svc_pe_runtime	w3_svc_pe_runtime_blob_and_wine_layout_never_wrap_or_overlap	for ANY runtime_base_hint and blob_len, runtime_blob_window and wine_runtime_addresses produce page-aligned, non-overflowing, strictly ordered disjoint regions with a guard page before ProcessParameters
+proof	w3-svc-pe-runtime-unicode-params	kani	w3_svc_pe_runtime	w3_svc_pe_runtime_unicode_string_and_params_alloc_never_truncate	for ANY UTF-16 unit count and string/env lengths, unicode_string_lengths never truncates u16 and wine_process_params_alloc_size guarantees page-aligned u32-representable allocation covering all aligned strings and env without VA wrap
+proof	w3-svc-pe-runtime-rva-and-chunks	kani	w3_svc_pe_runtime	w3_svc_pe_runtime_rva_windows_and_map_chunks_stay_in_bounds	for ANY image_len, untrusted RVA, offset, target_addr, mem_len, and cursor, all RVA spans and map_data_chunk_plan slices lie strictly inside image_len and advance cursor monotonically without overflow

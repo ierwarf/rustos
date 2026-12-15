@@ -1,0 +1,13 @@
+winlat: start cpus=8 qpc_hz=10000000
+winlat: case=qpc n=20000 p50_ns=300 p90_ns=300 p99_ns=500 max_ns=57300 mean_ns=308
+winlat: case=sleep_0 n=2000 p50_ns=600 p90_ns=700 p99_ns=1000 max_ns=97300 mean_ns=758 early=0
+winlat: case=sleep_1ms n=300 p50_ns=30600 p90_ns=73400 p99_ns=786600 max_ns=2218200 mean_ns=54015 early=0
+winlat: case=sleep_10ms n=50 p50_ns=81200 p90_ns=156500 p99_ns=229500 max_ns=229500 mean_ns=97370 early=0
+winlat: case=wait_event_timeout_1ms n=300 p50_ns=35100 p90_ns=77400 p99_ns=171100 max_ns=1076600 mean_ns=48179 early=0
+winlat: case=waitable_timer_periodic_1ms n=500 p50_ns=43400 p90_ns=79800 p99_ns=164900 max_ns=674500 mean_ns=51824 missed=1
+winlat: case=event_pingpong_threads n=3000 p50_ns=30700 p90_ns=49800 p99_ns=111800 max_ns=892000 mean_ns=36907
+winlat: case=srw_condvar_pingpong_threads n=3000 p50_ns=30200 p90_ns=41700 p99_ns=123900 max_ns=4279900 mean_ns=41189
+winlat: slow case=thread_create_join i=10 stage=join ms=10000
+winlat: slow case=thread_create_join i=23 stage=join ms=10000
+winlat: slow case=thread_create_join i=27 stage=join ms=10000
+winlat: case=thread_create_join FAIL stage=watchdog after_s=30

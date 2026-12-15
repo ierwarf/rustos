@@ -1,0 +1,15 @@
+# File-VMA reference counts and PinBitmap (pager_vma/file_refs.rs): Loom+Shuttle transfer/eviction and Kani bounds/dedup proofs.
+source	w3_kern_file_refs	root	0	kani,loom,shuttle	kernel/ps/src/multitask/pager_vma/file_refs.rs	FileVmaPins bitmap deduplication, bounds-safe acquire/held, and add-before-sub replace transfer protocol
+rule	w3_kern_file_refs	pub(super)	pub
+rule	w3_kern_file_refs	static REFS: [AtomicU64; TABLE_SLOTS] = [const { AtomicU64::new(0) }; TABLE_SLOTS];	#[cfg(any())] mod global_table_excluded { use super::*; static REFS: [AtomicU64; TABLE_SLOTS] = [const { AtomicU64::new(0) }; TABLE_SLOTS];
+rule	w3_kern_file_refs	const _FILE_REFS_NON_TEST_END: () = ();	}
+mirror	w3_kern_file_refs	kernel/ps/src/multitask/pager_vma/file_refs.rs	replace_in(&REFS, old_kind, old_slot, new);
+mirror	w3_kern_file_refs	kernel/ps/src/multitask/pager_vma/file_refs.rs	Self(PinBitmap::capture_in(&REFS, regions))
+mirror	w3_kern_file_refs	kernel/ps/src/multitask/pager_vma/file_refs.rs	Self(PinBitmap::acquire_in(&REFS, i))
+mirror	w3_kern_file_refs	kernel/ps/src/multitask/pager_vma/file_refs.rs	held_in(&REFS, i)
+mirror	w3_kern_file_refs	kernel/ps/src/multitask/pager_vma/file_refs.rs	self.0.release_in(&REFS);
+proof	w3-kern-file-refs-same-slot-transfer	loom+shuttle	w3_kern_file_refs	w3_kern_file_refs_same_slot_replace_never_drops_held_to_zero	a same-slot replace_in adds the new reference before dropping the old so a concurrent evictor's held_in never observes false
+proof	w3-kern-file-refs-pin-bridge	loom+shuttle	w3_kern_file_refs	w3_kern_file_refs_pin_bridges_vma_replace_and_eviction	a PinBitmap covering an unpublished VMA interval keeps held_in true across old removal and successor install until release
+proof	w3-kern-file-refs-concurrent-pins	loom+shuttle	w3_kern_file_refs	w3_kern_file_refs_concurrent_pins_balance_to_zero	two threads concurrently acquiring/capturing overlapping slots and releasing return every refcount to zero without underflow
+proof	w3-kern-file-refs-bounds-dedup	kani	w3_kern_file_refs	w3_kern_file_refs_pin_bitmap_bounds_and_dedup_are_total	for ANY usize indices against a non-power-of-64 table (65 slots, 2 bitmap words), acquire_in/add_in/held_in never panic, ignore OOB indices, deduplicate duplicate pins, and release_in restores all counts to zero
+proof	w3-kern-file-refs-replace-exact	kani	w3_kern_file_refs	w3_kern_file_refs_replace_transfers_exact_refcounts	for ANY old/new kind and slot against a 4-slot table, replace_in never panics on valid initial counts, never drops a same-slot count to zero, and transfers exact +/-1 deltas

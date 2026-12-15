@@ -1,0 +1,11 @@
+# Untrusted bootloader Multiboot2 tag walker, alignment, entry stride, and memory region bounds (`kernel/nucleus-core/src/multiboot2_walk.rs`).
+source	w3_hal_multiboot2	root	0	kani	kernel/nucleus-core/src/multiboot2_walk.rs	Multiboot2 tag iteration, 8-byte/page alignment, entry stride bounds, and memory region validation
+mirror	w3_hal_multiboot2	kernel/nucleus-core/src/multiboot2.rs	walk::walk_tags_with(
+mirror	w3_hal_multiboot2	kernel/nucleus-core/src/multiboot2.rs	walk::step_entry(offset, tag.size, entry_size, size_of::<RawMmapEntry>())
+mirror	w3_hal_multiboot2	kernel/nucleus-core/src/multiboot2.rs	walk::step_entry(offset, tag.size, descr_size, 32)
+mirror	w3_hal_multiboot2	kernel/nucleus-core/src/multiboot2.rs	walk::multiboot_range_pages(phys_start, len)?
+mirror	w3_hal_multiboot2	kernel/nucleus-core/src/multiboot2.rs	walk::efi_range_valid(phys_start, page_count)
+proof	w3-hal-mb2-align-no-wrap	kani	w3_hal_multiboot2	w3_hal_mb2_align_up_never_wraps_and_is_exact	for ANY usize/u64 align_up_8 and align_up_page never wrap, stay aligned and >= input, and return None iff exact result exceeds MAX
+proof	w3-hal-mb2-step-tag-bounds	kani	w3_hal_multiboot2	w3_hal_mb2_step_tag_enforces_bounds_and_strict_progress	for ANY offset, total_size, ty and size step_tag rejects size < 8 and out-of-bounds/overflowing tags, stops on TAG_END, and strictly advances next_offset by >= 8 aligned
+proof	w3-hal-mb2-walk-slice	kani	w3_hal_multiboot2	w3_hal_mb2_walk_tags_slice_terminates_in_bounds_on_arbitrary_bytes	for ANY 48-byte untrusted bootloader buffer walk_tags_slice never reads out of bounds, terminates in <= 6 steps, and every yielded tag lies wholly inside [8, total_size)
+proof	w3-hal-mb2-entry-and-region	kani	w3_hal_multiboot2	w3_hal_mb2_entry_stride_and_region_bounds_never_overflow	step_entry strictly advances within tag_size without wrap and multiboot_range_pages/efi_range_valid admit only non-empty page-aligned non-overflowing physical ranges

@@ -970,8 +970,11 @@ ordered(body(recipient_signal, 'queue'), ['check_scope(scope)', 'signal == 0',
     'linux_signal_bit(signal)', 'Group::capture(&self)', 'group.finish(scope, None',
     'linux_thread_state.lock()', 'cell.owner_tid != Some(self.pin.id())',
     'state.pending_signals |= bit', 'raise_signal_pending(slot)',
-    'state.signal_mask & bit == 0', 'Binding::from_original(self.pin)',
+    'queue_wakes(state, bit)', 'if !wake { return Ok(true); }', 'Binding::from_original(self.pin)',
     'guarded_owned(binding, eligible_cpus)'], 'same original recipient spans group, Linux and final wake')
+ordered(body(recipient_signal, 'queue_wakes'), [
+    '{ state.signal_mask & bit == 0 || state.sigwait_set & bit != 0 }'],
+    'wake for unmasked signals or a matching synchronous waiter')
 group_signal = signals[signals.index('impl Group'):]
 ordered(body(group_signal, 'capture'), ['Change::begin(handle, target.member())',
     'change.process_pin()?', 'change.live_members()', 'Cohort::begin_job_control(',

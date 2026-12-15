@@ -30,6 +30,18 @@ use crate::user::process_state::UserProcessState;
 
 use super::{DeviceError, read_user_struct, write_user_struct};
 
+#[path = "display_bounds.rs"]
+mod bounds;
+
+const _: () = assert!(bounds::MAX_RENDER_DIMENSION == DVM_GPU_RENDER_MAX_DIMENSION);
+const _: () = assert!(bounds::MAX_RENDER_SOURCES == DVM_GPU_RENDER_MAX_SOURCES);
+const _: () = assert!(bounds::RENDER_HEADER_BYTES == DVM_GPU_RENDER_HEADER_BYTES);
+const _: () = assert!(bounds::RENDER_SOURCE_BYTES == DVM_GPU_RENDER_SOURCE_BYTES);
+const _: () = assert!(bounds::PIXEL_FORMAT_BGRA8888 == DVM_GPU_PIXEL_FORMAT_BGRA8888);
+const _: () = assert!(bounds::PIXEL_FORMAT_BGRX8888 == DVM_GPU_PIXEL_FORMAT_BGRX8888);
+const _: () = assert!(bounds::PIXEL_FORMAT_RGBA8888 == DVM_GPU_PIXEL_FORMAT_RGBA8888);
+const _: () = assert!(bounds::PIXEL_FORMAT_RGBX8888 == DVM_GPU_PIXEL_FORMAT_RGBX8888);
+
 const MAX_DISPLAY_SURFACES_PER_PROCESS: usize = 4;
 
 pub(crate) fn prepare_ioctl(request: u64, gpu_atlas_create_slot: Option<u32>) {
@@ -205,23 +217,20 @@ pub(crate) fn ioctl(
         device::DISPLAY_IOCTL_GPU_SUBMIT_EXT => {
             let request =
                 read_user_struct::<DisplayGpuSubmitExtRequest>(process_state.address_space(), arg)?;
-            if request.reserved != 0
-                || request.external_source_count > DVM_GPU_RENDER_MAX_SOURCES.saturating_sub(1)
-                || (request.external_source_count != 0) != (request.external_sources_ptr != 0)
-            {
+            if request.reserved != 0 {
                 return Err(DeviceError::InvalidArgument);
             }
             const MAX_EXT: usize = DVM_GPU_RENDER_MAX_SOURCES as usize - 1;
             let ext_count = request.external_source_count as usize;
+            let bytes_len = bounds::user_array_byte_len(
+                request.external_sources_ptr,
+                ext_count,
+                core::mem::size_of::<DisplayGpuExternalSource>(),
+                MAX_EXT,
+            )
+            .ok_or(DeviceError::InvalidArgument)?;
             let mut ext_sources = [DisplayGpuExternalSource::default(); MAX_EXT];
             if ext_count != 0 {
-                let bytes_len = ext_count
-                    .checked_mul(core::mem::size_of::<DisplayGpuExternalSource>())
-                    .ok_or(DeviceError::InvalidArgument)?;
-                request
-                    .external_sources_ptr
-                    .checked_add(bytes_len as u64)
-                    .ok_or(DeviceError::InvalidArgument)?;
                 let ptr = VirtAddr::new(request.external_sources_ptr);
                 process_state
                     .address_space()
@@ -373,17 +382,10 @@ pub(crate) fn present_surface_rect(
 ) -> Result<(), DeviceError> {
     let display = display_info()?;
     validate_surface_for_present(surface, display)?;
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
-    let x_end = x.checked_add(width).ok_or(DeviceError::InvalidArgument)?;
-    let y_end = y.checked_add(height).ok_or(DeviceError::InvalidArgument)?;
-    if x >= surface.width() as usize
-        || y >= surface.height() as usize
-        || x_end > surface.width() as usize
-        || y_end > surface.height() as usize
-    {
-        return Err(DeviceError::InvalidArgument);
+    match bounds::validate_present_rect(x, y, width, height, surface.width(), surface.height()) {
+        bounds::PresentRect::Empty => return Ok(()),
+        bounds::PresentRect::Invalid => return Err(DeviceError::InvalidArgument),
+        bounds::PresentRect::Valid { .. } => {}
     }
     let region = surface
         .mapped_region()
@@ -407,18 +409,6 @@ pub(crate) fn present_surface_rect(
         gui::GuiPresentOutcome::Presented => Ok(()),
         gui::GuiPresentOutcome::Backpressured => Err(DeviceError::TryAgain),
         gui::GuiPresentOutcome::Unavailable => Err(DeviceError::DisplayUnavailable),
-    }
-}
-
-fn align_up_u64(value: u64, align: u64) -> Option<u64> {
-    if align == 0 {
-        return None;
-    }
-    let remainder = value % align;
-    if remainder == 0 {
-        Some(value)
-    } else {
-        value.checked_add(align - remainder)
     }
 }
 
@@ -496,15 +486,14 @@ fn validate_surface_for_present(
     {
         return Err(DeviceError::InvalidArgument);
     }
-    let expected_frame_len = u64::from(display.stride_bytes)
-        .checked_mul(u64::from(display.height))
-        .ok_or(DeviceError::InvalidArgument)?;
-    if surface.frame_len() != expected_frame_len {
-        return Err(DeviceError::InvalidArgument);
-    }
-    let expected_mapping_len =
-        align_up_u64(expected_frame_len, 4096).ok_or(DeviceError::InvalidArgument)?;
-    if surface.mapping_len() != expected_mapping_len {
+    let (expected_frame_len, expected_mapping_len) = bounds::surface_frame_and_mapping_len(
+        display.width,
+        display.height,
+        display.stride_bytes,
+        display.bytes_per_pixel,
+    )
+    .ok_or(DeviceError::InvalidArgument)?;
+    if surface.frame_len() != expected_frame_len || surface.mapping_len() != expected_mapping_len {
         return Err(DeviceError::InvalidArgument);
     }
     Ok(())
@@ -514,30 +503,20 @@ fn validate_surface_mapping(
     surface: DisplaySurfaceHandle,
     region: paging::UserRegion,
 ) -> Result<(), DeviceError> {
-    let mapped_len = (region.page_count as u64)
-        .checked_mul(4096)
-        .ok_or(DeviceError::InvalidArgument)?;
-    if mapped_len < surface.mapping_len() {
+    if !bounds::user_mapping_covers_surface(
+        region.start.as_u64(),
+        region.page_count,
+        surface.mapping_len(),
+    ) {
         return Err(DeviceError::InvalidArgument);
     }
-    region
-        .start
-        .as_u64()
-        .checked_add(surface.mapping_len().saturating_sub(1))
-        .ok_or(DeviceError::InvalidArgument)?;
     Ok(())
 }
 
 /// Virgl resource format numbers from `virgl_hw.h`. An XRGB/XBGR view may
 /// discard alpha, but cannot invent it or swap the red/blue byte lanes.
 fn prime_scanout_format_matches(virgl_format: u32, pixel_format: u32) -> bool {
-    match pixel_format {
-        DVM_GPU_PIXEL_FORMAT_BGRA8888 => matches!(virgl_format, 1 | 100),
-        DVM_GPU_PIXEL_FORMAT_BGRX8888 => matches!(virgl_format, 1 | 2 | 100 | 101),
-        DVM_GPU_PIXEL_FORMAT_RGBA8888 => matches!(virgl_format, 67 | 104),
-        DVM_GPU_PIXEL_FORMAT_RGBX8888 => matches!(virgl_format, 67 | 104 | 134 | 230),
-        _ => false,
-    }
+    bounds::prime_scanout_format_matches(virgl_format, pixel_format)
 }
 
 fn handle_gpu_submit(
@@ -597,18 +576,15 @@ fn handle_gpu_submit(
         let active_generation =
             crate::io::dvm_gpu_rpc::generation().ok_or(DeviceError::InvalidArgument)?;
         for (index, ext) in external_sources.iter().enumerate() {
-            if ext.reserved != 0
-                || ext.fd < 0
-                || ext.source_index != index as u32 + 1
-                || ext.width == 0
-                || ext.height == 0
-                || ext.width > DVM_GPU_RENDER_MAX_DIMENSION
-                || ext.height > DVM_GPU_RENDER_MAX_DIMENSION
-                || ext.stride_bytes < ext.width.saturating_mul(4)
-                || !ext.stride_bytes.is_multiple_of(4)
-            {
+            if ext.reserved != 0 || ext.fd < 0 || ext.source_index != index as u32 + 1 {
                 return Err(DeviceError::InvalidArgument);
             }
+            let required_bytes = bounds::external_source_required_bytes(
+                ext.width,
+                ext.height,
+                ext.stride_bytes,
+            )
+            .ok_or(DeviceError::InvalidArgument)?;
             let prime = match process_state.handles().get(ext.fd as u64) {
                 Some(KernelHandle::VirtgpuPrime(prime)) => prime.clone(),
                 _ => return Err(DeviceError::InvalidArgument),
@@ -619,11 +595,6 @@ fn handle_gpu_submit(
             {
                 return Err(DeviceError::InvalidArgument);
             }
-            let row_bytes = u64::from(ext.width) * 4;
-            let required_bytes = u64::from(ext.height - 1)
-                .checked_mul(u64::from(ext.stride_bytes))
-                .and_then(|rows| rows.checked_add(row_bytes))
-                .ok_or(DeviceError::InvalidArgument)?;
             if required_bytes > prime.size_bytes() {
                 return Err(DeviceError::InvalidArgument);
             }
@@ -640,9 +611,13 @@ fn handle_gpu_submit(
                 content_epoch: 0,
             }
             .encode();
-            let offset =
-                DVM_GPU_RENDER_HEADER_BYTES + ext.source_index as usize * DVM_GPU_RENDER_SOURCE_BYTES;
-            batch[offset..offset + DVM_GPU_RENDER_SOURCE_BYTES].copy_from_slice(&encoded);
+            let (start, end) = bounds::external_source_batch_span(
+                ext.source_index,
+                header.source_count,
+                batch.len(),
+            )
+            .ok_or(DeviceError::InvalidArgument)?;
+            batch[start..end].copy_from_slice(&encoded);
             prime_holds.push(prime);
         }
     }
@@ -656,13 +631,13 @@ fn handle_gpu_submit(
         height: 0,
     }; MAX_DAMAGE_RECTS];
     if damage_count != 0 {
-        let damage_bytes_len = damage_count
-            .checked_mul(core::mem::size_of::<DisplayGpuDamage>())
-            .ok_or(DeviceError::InvalidArgument)?;
-        request
-            .damage_ptr
-            .checked_add(damage_bytes_len as u64)
-            .ok_or(DeviceError::InvalidArgument)?;
+        let damage_bytes_len = bounds::user_array_byte_len(
+            request.damage_ptr,
+            damage_count,
+            core::mem::size_of::<DisplayGpuDamage>(),
+            MAX_DAMAGE_RECTS,
+        )
+        .ok_or(DeviceError::InvalidArgument)?;
         let damage_ptr = VirtAddr::new(request.damage_ptr);
         process_state
             .address_space()

@@ -434,6 +434,14 @@ mod runtimed_exit_custody_concurrency;
 #[cfg(test)]
 mod dvm_input_mapping_concurrency;
 #[cfg(test)]
+mod dvm_display_gpu_slot_concurrency;
+#[cfg(test)]
+mod dvm_display_gui_slot_concurrency;
+#[cfg(kani)]
+mod dvm_cursor_kani;
+#[cfg(test)]
+mod gui_display_mode_concurrency;
+#[cfg(test)]
 mod syscalld_file_map_concurrency;
 #[cfg(test)]
 mod turn_park_audit_concurrency;
@@ -535,3 +543,166 @@ mod c_storaged_concurrency;
 mod c_runtimed_concurrency;
 #[cfg(test)]
 mod c_uiserver_concurrency;
+#[cfg(test)]
+mod dvm_gpu_watchdog_concurrency;
+#[cfg(test)]
+mod pager_file_denial_concurrency;
+#[cfg(test)]
+mod pagerd_worker_gate_concurrency;
+lane!(lane_lockdep_graph, "lockdep_graph_shim.rs");
+#[cfg(test)]
+mod lockdep_graph_concurrency;
+#[cfg(kani)]
+mod lockdep_graph_kani;
+#[cfg(test)]
+mod ps_task_hint_way_concurrency;
+#[cfg(test)]
+mod ps_irq_deferred_ipi_concurrency;
+#[cfg(test)]
+mod ps_reaper_retired_map_concurrency;
+#[cfg(test)]
+mod compat_posix_lock_pids_concurrency;
+#[cfg(test)]
+mod compat_service_publication_concurrency;
+#[cfg(test)]
+mod compat_read_proof_live_concurrency;
+#[cfg(test)]
+mod compat_pager_control_request_concurrency;
+#[cfg(test)]
+mod compat_region_admission_concurrency;
+#[cfg(test)]
+mod svc2_procd_executor_gate_concurrency;
+#[cfg(test)]
+mod svc_pipeline_concurrency;
+#[cfg(test)]
+mod svc_stage_slot_concurrency;
+#[cfg(kani)]
+mod svc_stage_slot_kani;
+#[cfg(kani)]
+mod svc_file_io_kani;
+#[cfg(kani)]
+mod svc_stream_cursor_kani;
+#[cfg(test)]
+mod svc_registry_exhaustive;
+
+lane!(lane_mmstk, "lane_mmstk_shim.rs");
+#[cfg(test)]
+mod lane_mmstk_concurrency;
+#[cfg(test)]
+mod lane_mmstk_exhaustive;
+#[cfg(kani)]
+mod lane_mmstk_kani;
+#[cfg(kani)]
+mod kload_kani;
+// kfs group: filesystem/socket/wire sequential-logic Kani proofs (formal/ring-proofs.d/kfs_*.tsv).
+#[cfg(kani)]
+mod kfs_kani;
+#[cfg(kani)]
+mod kfs_va_kani;
+#[cfg(kani)]
+mod kfs_tmpfs_kani;
+#[cfg(kani)]
+mod kfs_afd_kani;
+#[cfg(test)]
+mod ps_slot_census_concurrency;
+#[cfg(test)]
+mod hal_local_apic_concurrency;
+#[cfg(test)]
+mod hal_pvclock_seqlock_concurrency;
+// w3_dvm
+lane!(lane_w3_dvm_gpu, "w3_dvm_gpu_shim.rs");
+#[cfg(test)]
+mod w3_dvm_app_buffer_concurrency;
+#[cfg(kani)]
+mod w3_dvm_app_buffer_kani;
+#[cfg(test)]
+mod w3_dvm_install_gate_concurrency;
+#[cfg(kani)]
+mod w3_dvm_gpu_kani;
+#[cfg(kani)]
+mod w3_dvm_device_display_kani;
+
+// w3_hal
+#[cfg(test)]
+mod w3_hal_clock_concurrency;
+#[cfg(kani)]
+mod w3_hal_clock_kani;
+#[cfg(test)]
+mod w3_hal_simd_concurrency;
+#[cfg(kani)]
+mod w3_hal_simd_kani;
+#[cfg(test)]
+mod w3_hal_address_concurrency;
+#[cfg(kani)]
+mod w3_hal_address_kani;
+#[cfg(test)]
+mod w3_hal_site_census_concurrency;
+#[cfg(kani)]
+mod w3_hal_site_census_kani;
+#[cfg(kani)]
+mod w3_hal_multiboot2_kani;
+
+// w3_kern
+#[cfg(test)]
+pub mod w3_kern_cache {
+    pub mod lv {
+        pub use loom as tool;
+        include!("w3_kern_cache_shim.rs");
+        include!(concat!(env!("OUT_DIR"), "/mods_loom_w3_kern_cache.rs"));
+    }
+    pub mod sv {
+        pub use shuttle as tool;
+        include!("w3_kern_cache_shim.rs");
+        include!(concat!(env!("OUT_DIR"), "/mods_shuttle_w3_kern_cache.rs"));
+    }
+}
+#[cfg(test)]
+mod w3_kern_cache_concurrency;
+#[cfg(kani)]
+mod w3_kern_cache_kani;
+#[cfg(test)]
+mod w3_kern_scheduling_context_concurrency;
+#[cfg(kani)]
+mod w3_kern_scheduling_context_kani;
+#[cfg(test)]
+pub mod w3_kern_pending {
+    pub mod lv {
+        pub use loom::cell::UnsafeCell as TrackedCell;
+        include!(concat!(env!("OUT_DIR"), "/mods_loom_w3_kern_pending.rs"));
+    }
+    pub mod sv {
+        pub struct TrackedCell<T>(core::cell::UnsafeCell<T>);
+        impl<T> TrackedCell<T> {
+            pub fn new(v: T) -> Self { Self(core::cell::UnsafeCell::new(v)) }
+            pub fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R { f(self.0.get()) }
+        }
+        include!(concat!(env!("OUT_DIR"), "/mods_shuttle_w3_kern_pending.rs"));
+    }
+}
+#[cfg(test)]
+mod w3_kern_pending_slot_concurrency;
+#[cfg(test)]
+mod w3_kern_file_refs_concurrency;
+#[cfg(kani)]
+mod w3_kern_file_refs_kani;
+#[cfg(kani)]
+mod w3_kern_exec_sync_kani;
+#[cfg(test)]
+mod w3_arithmetic_exhaustive;
+// w3_svc
+#[cfg(test)]
+mod w3_svc_display_policy_concurrency;
+#[cfg(test)]
+mod w3_svc_slow_lane_concurrency;
+#[cfg(test)]
+mod w3_svc_admission_concurrency;
+#[cfg(test)]
+mod w3_svc_volume_watch_concurrency;
+#[cfg(kani)]
+mod w3_svc_shared_frames_kani;
+#[cfg(kani)]
+mod w3_svc_civil_date_kani;
+#[cfg(kani)]
+mod w3_svc_canvas_geometry_kani;
+#[cfg(kani)]
+mod w3_svc_pe_runtime_kani;

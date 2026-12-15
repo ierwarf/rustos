@@ -1,0 +1,15 @@
+C PagerdWorkerLock
+"A fault worker acquiring PagerStateLock observes state updates published before the prior unlock"
+{ locked=1; state=0; expected=0; }
+
+P0(atomic_int *locked, atomic_int *state) {
+    atomic_store_explicit(state, 1, memory_order_relaxed);
+    atomic_store_explicit(locked, 0, memory_order_release);
+}
+
+P1(atomic_int *locked, atomic_int *state, int *expected) {
+    int got = atomic_compare_exchange_strong_explicit(locked, expected, 1, memory_order_acquire, memory_order_relaxed);
+    int s = atomic_load_explicit(state, memory_order_relaxed);
+}
+
+exists (1:got=1 /\ 1:s=0)

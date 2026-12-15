@@ -1,0 +1,15 @@
+C W3KernRuntimeProfilePublish
+"Producer writes payload then Release-stores PROFILE_READY; consumer claiming PROFILE_READY->PROFILE_BUSY (Acquire) must observe the payload"
+{ state=1; payload=0; ready=2; }
+
+P0(atomic_int *state, atomic_int *payload) {
+    atomic_store_explicit(payload, 1, memory_order_relaxed);
+    atomic_store_explicit(state, 2, memory_order_release);
+}
+
+P1(atomic_int *state, atomic_int *payload, int *ready) {
+    int claimed = atomic_compare_exchange_strong_explicit(state, ready, 1, memory_order_acquire, memory_order_relaxed);
+    int v = atomic_load_explicit(payload, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:v=0)

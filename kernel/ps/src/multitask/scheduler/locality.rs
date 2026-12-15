@@ -22,7 +22,7 @@
 /// already spent that way and moved nothing.
 ///
 /// Static rather than a `Scheduler` field because both functions take `&self`.
-/// The scheduler lock already serializes every writer.
+/// The counters are relaxed atomics, so concurrent per-CPU writers need no lock.
 static PICK_SCAN_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PICK_SCAN_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 

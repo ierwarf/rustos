@@ -1,0 +1,15 @@
+C PagerFileFaultDenial
+"A resumed fault thread acquiring its wake handoff observes the file-fault denial token published before wake"
+{ denied=0; woken=0; }
+
+P0(atomic_int *denied, atomic_int *woken) {
+    atomic_store_explicit(denied, 1, memory_order_release);
+    atomic_store_explicit(woken, 1, memory_order_release);
+}
+
+P1(atomic_int *denied, atomic_int *woken) {
+    int w = atomic_load_explicit(woken, memory_order_acquire);
+    int d = atomic_load_explicit(denied, memory_order_acquire);
+}
+
+exists (1:w=1 /\ 1:d=0)

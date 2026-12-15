@@ -18,7 +18,7 @@
 //!   storaged that has not registered yet is waited for in the kernel.
 
 use alloc::format;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use rustos_svc_runtime::ipc;
 use rustos_svc_runtime::retry_backoff::Backoff;
@@ -27,6 +27,7 @@ use rustos_user_abi::syscall::IPC_SERVICE_STORAGED;
 use vfsd::mount_ready::{
     ready_flags, Board, MountEvidence, Observation, Published, Reconciler,
 };
+use vfsd::volume_watch_state::{StartAttempt, WatchLauncher};
 
 use super::storage_owner::{lock_vfs_storage, VfsStorage};
 use super::{block, debug_line};
@@ -42,10 +43,7 @@ const RETRY_CAP_MS: u64 = 1_000;
 const WATCH_STACK_BYTES: usize = 64 * 1024;
 
 static BOARD: spin::Mutex<Board> = spin::Mutex::new(Board::new());
-/// This thread's latch endpoint; zero until created.
-static WATCH_ENDPOINT: AtomicU64 = AtomicU64::new(0);
-static STARTED: AtomicBool = AtomicBool::new(false);
-static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static LAUNCHER: WatchLauncher = WatchLauncher::new();
 
 #[cfg(not(test))]
 #[repr(C, align(16))]
@@ -86,8 +84,7 @@ pub(crate) fn note_lazy_mount(storage: &VfsStorage) {
 }
 
 fn signal() {
-    let endpoint = WATCH_ENDPOINT.load(Ordering::Acquire);
-    if endpoint != 0 {
+    if let Some(endpoint) = LAUNCHER.signal_endpoint() {
         let _ = ipc::notify_endpoint(endpoint);
     }
 }
@@ -97,20 +94,7 @@ fn signal() {
 /// answers `ENOSYS`; this retries from the receive loop (one relaxed load once
 /// started, one attempt per 32 calls until then) and never blocks.
 pub(crate) fn ensure_started() {
-    if STARTED.load(Ordering::Relaxed) {
-        return;
-    }
-    if ATTEMPTS.fetch_add(1, Ordering::Relaxed) % 32 != 0 {
-        return;
-    }
-    if STARTED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    if let Err(errno) = start() {
-        STARTED.store(false, Ordering::Release);
+    if let StartAttempt::Failed(errno) = LAUNCHER.ensure_started(create_watch_endpoint, |_| spawn_watcher()) {
         static REPORTED: AtomicBool = AtomicBool::new(false);
         if !REPORTED.swap(true, Ordering::Relaxed) {
             debug_line(&format!("vfsd: volume readiness watcher deferred errno={errno}"));
@@ -118,19 +102,16 @@ pub(crate) fn ensure_started() {
     }
 }
 
-fn start() -> Result<(), i64> {
-    if WATCH_ENDPOINT.load(Ordering::Acquire) == 0 {
-        let endpoint = ipc::endpoint_create_with_limits(1, 0);
-        if endpoint <= 0 {
-            return Err(if endpoint < 0 { -endpoint } else { 22 });
-        }
-        let allowed = ipc::allow_notify_service(endpoint as u64, IPC_SERVICE_STORAGED);
-        if allowed < 0 {
-            return Err(-allowed);
-        }
-        WATCH_ENDPOINT.store(endpoint as u64, Ordering::Release);
+fn create_watch_endpoint() -> Result<u64, i64> {
+    let endpoint = ipc::endpoint_create_with_limits(1, 0);
+    if endpoint <= 0 {
+        return Err(if endpoint < 0 { -endpoint } else { 22 });
     }
-    spawn_watcher()
+    let allowed = ipc::allow_notify_service(endpoint as u64, IPC_SERVICE_STORAGED);
+    if allowed < 0 {
+        return Err(-allowed);
+    }
+    Ok(endpoint as u64)
 }
 
 #[cfg(not(test))]
@@ -152,7 +133,7 @@ fn spawn_watcher() -> Result<(), i64> {
 
 #[cfg(not(test))]
 extern "C" fn watch_entry() -> ! {
-    run(WATCH_ENDPOINT.load(Ordering::Acquire))
+    run(LAUNCHER.watcher_endpoint())
 }
 
 // TEST-HARNESS: reachable only from the non-test watcher entry thread.

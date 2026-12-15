@@ -270,11 +270,12 @@ fn scan_manifest_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 fn is_skipped_manifest_scan_dir(entry: &DirEntry) -> bool {
-    entry.file_type().is_dir()
-        && matches!(
-            entry.file_name().to_str(),
-            Some(".git" | "target" | "build")
-        )
+    // A linked checkout has a .git file rather than a directory. Its
+    // packages belong to that checkout, even if it lives below this one.
+    entry.depth() != 0
+        && entry.file_type().is_dir()
+        && (matches!(entry.file_name().to_str(), Some(".git" | "target" | "build"))
+            || entry.path().join(".git").is_file())
 }
 
 fn validate_manifests(manifests: &[PackageManifest]) -> Result<()> {
@@ -633,6 +634,20 @@ fn validate_install_taxonomy(manifest: &PackageManifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_scan_stops_at_nested_worktrees_but_scans_a_linked_root() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join(".tools/worktrees/other");
+        for checkout in [root.path(), nested.as_path()] {
+            std::fs::create_dir_all(checkout.join("apps/test")).unwrap();
+            std::fs::write(checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+            std::fs::write(checkout.join("apps/test").join(PACKAGE_MANIFEST_NAME), "").unwrap();
+        }
+        let mut paths = Vec::new();
+        scan_manifest_paths(root.path(), &mut paths).unwrap();
+        assert_eq!(paths, [root.path().join("apps/test").join(PACKAGE_MANIFEST_NAME)]);
+    }
 
     fn manifest(id: &str, runtime_deps: &[&str]) -> PackageManifest {
         PackageManifest {

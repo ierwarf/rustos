@@ -227,6 +227,11 @@ impl PublishedPagerVma {
             return Err(PagerVmaError::Unstable);
         }
         let region = region.unwrap_or_default();
+        super::file_refs::replace(
+            self.object_type.load(Ordering::Relaxed),
+            self.object_slot.load(Ordering::Relaxed),
+            &region,
+        );
         self.start.store(region.start, Ordering::Relaxed);
         self.end.store(region.end, Ordering::Relaxed);
         self.object_type

@@ -6,58 +6,24 @@
 //! work, or answers a cheap typed refusal that carries no side effect
 //! (`OperationPhase::NotAccepted`). The refusal keeps the receiver free for
 //! SHORT work; the caller retries inside its own remaining deadline.
-use core::sync::atomic::{AtomicPtr, Ordering};
-
+use crate::admission_registry::Registry;
 pub use crate::class_limit::{ClassLimit, Occupancy, Permit};
 
 const MAX_REGISTERED: usize = 16;
-static REGISTERED: [AtomicPtr<ClassLimit>; MAX_REGISTERED] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_REGISTERED];
+static REGISTERED: Registry<MAX_REGISTERED> = Registry::new();
 
 /// Adds a named static class to the set [`report_changes`] covers. A class
 /// registered twice, or past the table, is ignored: reporting is evidence, not
 /// authority, and never affects admission.
 pub fn register(class: &'static ClassLimit) {
-    let pointer = core::ptr::from_ref(class).cast_mut();
-    for slot in &REGISTERED {
-        match slot.compare_exchange(
-            core::ptr::null_mut(),
-            pointer,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return,
-            Err(existing) if existing == pointer => return,
-            Err(_) => {}
-        }
-    }
+    REGISTERED.register(class);
 }
 
 /// Calls `emit` for every registered class whose high-water mark grew, or
 /// whose refusal count reached the next power of two, since it was last
 /// reported. Allocation-free; meant for a service's periodic housekeeping.
-pub fn report_changes(mut emit: impl FnMut(Occupancy)) {
-    for slot in &REGISTERED {
-        let pointer = slot.load(Ordering::Acquire);
-        if pointer.is_null() {
-            return;
-        }
-        // SAFETY: only `register` stores here and it takes `&'static`.
-        let class = unsafe { &*pointer };
-        let seen = class.occupancy();
-        let grown = seen.high_water > class.reported_high_water.load(Ordering::Relaxed);
-        let reported_refused = class.reported_refused.load(Ordering::Relaxed);
-        let refused = if reported_refused == 0 {
-            seen.refused > 0
-        } else {
-            seen.refused >= reported_refused.saturating_mul(2)
-        };
-        if grown || refused {
-            class.reported_high_water.store(seen.high_water, Ordering::Relaxed);
-            class.reported_refused.store(seen.refused, Ordering::Relaxed);
-            emit(seen);
-        }
-    }
+pub fn report_changes(emit: impl FnMut(Occupancy)) {
+    REGISTERED.report_changes(emit);
 }
 
 #[cfg(test)]

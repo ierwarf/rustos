@@ -502,6 +502,11 @@ static int mmap_cost_one(const char *path, uint64_t size, uint64_t seed, const c
         return fail("stats", 0, 0);
     }
 
+    // Keep a second, untouched private view for the post-close fork check.
+    uint8_t *cold = mmap(NULL, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, PAGE);
+    if (cold == MAP_FAILED || close(fd) != 0 || munmap(cold + PAGE, PAGE) != 0) {
+        return fail("cold split", (long)size, errno);
+    }
     // (b) sparse: one 8-byte read from each of ~1% of the pages, spread evenly.
     uint64_t sparse_n = pages / 100 ? pages / 100 : 1;
     uint64_t sparse_pages[MMAPCOST_MAX_PAGES / 100 + 1];
@@ -554,7 +559,15 @@ static int mmap_cost_one(const char *path, uint64_t size, uint64_t seed, const c
     if (child < 0) {
         mmap_cost_failed(size, "fork", errno);
     } else if (child == 0) {
+        close(to_child[1]);
+        close(from_child[0]);
         int code = 0;
+        // First access is a write. The child must COW, not zero-fill or
+        // overwrite the other view, and a split must preserve file offsets.
+        cold[2 * PAGE] ^= 0xff;
+        if (memcmp(cold, map + PAGE, PAGE) != 0 ||
+            cold[2 * PAGE] != (uint8_t)(map[3 * PAGE] ^ 0xff) ||
+            memcmp(cold + 2 * PAGE + 1, map + 3 * PAGE + 1, PAGE - 1) != 0) code = 34;
         uint64_t picks[4] = {0, pages / 3, (2 * pages) / 3, pages - 1};
         for (int i = 0; i < 4; i++) {
             if (!page_matches(map, seed, picks[i])) {
@@ -570,6 +583,8 @@ static int mmap_cost_one(const char *path, uint64_t size, uint64_t seed, const c
     uint64_t fork_us = us_of(t0, t1);
     int child_status = 0;
     int child_ok = 0;
+    close(to_child[0]);
+    close(from_child[1]);
     if (child > 0) {
         char ready = 0x7f;
         if (read(from_child[0], &ready, 1) == 1 && ready == 0) {
@@ -587,7 +602,11 @@ static int mmap_cost_one(const char *path, uint64_t size, uint64_t seed, const c
     if (child < 0) {
         close(to_child[1]);
     }
-    close(to_child[0]); close(from_child[0]); close(from_child[1]);
+    close(from_child[0]);
+    if (memcmp(cold + 2 * PAGE, map + 3 * PAGE, PAGE) != 0 ||
+        munmap(cold, PAGE) != 0 || munmap(cold + 2 * PAGE, PAGE) != 0) {
+        return fail("post-close private split", (long)size, errno);
+    }
     if (child > 0 && !child_ok) {
         return fail("fork child content", (long)size, child_status);
     }
@@ -609,7 +628,6 @@ static int mmap_cost_one(const char *path, uint64_t size, uint64_t seed, const c
     if (unmapped != 0) {
         return fail("munmap", (long)size, 0);
     }
-    close(fd);
     sleep_ms(500);
     if (free_of(&free_unmap) != 0) {
         return fail("stats", 0, 0);

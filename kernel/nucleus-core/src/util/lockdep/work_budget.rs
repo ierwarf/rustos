@@ -43,7 +43,12 @@
 //! that would not have caught the eight.
 
 use core::panic::Location;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+#[path = "site_census.rs"]
+mod site_census;
+
+use site_census::{SITE_CENSUS_SLOTS, SiteCensusTable, budget_delta};
 
 use super::{LockClass, MAX_LOCK_CLASSES, MAX_TRACKED_CPUS, current_cpu_index};
 
@@ -153,29 +158,19 @@ fn deactivate_budget(cpu: usize, class_index: usize) {
 /// per-class-per-caller matrix is not worth its cache footprint on the acquire
 /// path. `select_site_census_class` chooses it; zero disables the census
 /// entirely, which is the default and costs one relaxed load per acquisition.
-const SITE_CENSUS_SLOTS: usize = 32;
-const _: () = assert!(SITE_CENSUS_SLOTS.is_power_of_two());
-
 static SITE_CENSUS_CLASS: AtomicU32 = AtomicU32::new(0);
-static SITE_CENSUS_CALLERS: [AtomicPtr<Location<'static>>; SITE_CENSUS_SLOTS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; SITE_CENSUS_SLOTS];
-static SITE_CENSUS_COUNTS: [AtomicU64; SITE_CENSUS_SLOTS] =
-    [const { AtomicU64::new(0) }; SITE_CENSUS_SLOTS];
+static SITE_CENSUS: SiteCensusTable<Location<'static>, SITE_CENSUS_SLOTS> = SiteCensusTable::new();
 
 /// The class whose acquire sites are currently counted, or zero for none.
 pub fn site_census_class() -> usize {
-    SITE_CENSUS_CLASS.load(Ordering::Relaxed) as usize
+    SITE_CENSUS_CLASS.load(Ordering::Acquire) as usize
 }
 
 /// Selects the class whose acquire sites are counted. Zero disables it.
 pub fn select_site_census_class(class_index: usize) {
-    SITE_CENSUS_CLASS.store(class_index as u32, Ordering::Relaxed);
-    for caller in &SITE_CENSUS_CALLERS {
-        caller.store(core::ptr::null_mut(), Ordering::Relaxed);
-    }
-    for count in &SITE_CENSUS_COUNTS {
-        count.store(0, Ordering::Relaxed);
-    }
+    SITE_CENSUS_CLASS.store(0, Ordering::Release);
+    SITE_CENSUS.clear();
+    SITE_CENSUS_CLASS.store(class_index as u32, Ordering::Release);
 }
 
 /// Charges one acquisition of `class_index` to `caller` when that class is the
@@ -186,38 +181,11 @@ pub(crate) fn charge_site(class_index: usize, caller: &'static Location<'static>
     if !cfg!(rustos_lock_phase_profile) {
         return;
     }
-    if SITE_CENSUS_CLASS.load(Ordering::Relaxed) as usize != class_index {
+    if SITE_CENSUS_CLASS.load(Ordering::Acquire) as usize != class_index {
         return;
     }
     let key = caller as *const Location<'static> as *mut Location<'static>;
-    // Fibonacci hashing of the pointer; `Location` allocations are aligned, so
-    // the low bits alone would collide across every site.
-    let mixed = (key as usize as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let first = (mixed >> 32) as usize & (SITE_CENSUS_SLOTS - 1);
-    for probe in 0..SITE_CENSUS_SLOTS {
-        let slot = (first + probe) & (SITE_CENSUS_SLOTS - 1);
-        // ORDERING: Acquire observes a claim published by whichever CPU first
-        // registered this site.
-        let current = SITE_CENSUS_CALLERS[slot].load(Ordering::Acquire);
-        if current == key {
-            SITE_CENSUS_COUNTS[slot].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if current.is_null()
-            // ORDERING: Release publishes the claim before its count is used.
-            && SITE_CENSUS_CALLERS[slot]
-                .compare_exchange(
-                    core::ptr::null_mut(),
-                    key,
-                    Ordering::Release,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-        {
-            SITE_CENSUS_COUNTS[slot].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    }
+    let _ = SITE_CENSUS.charge(key);
 }
 
 /// Takes the per-site census so far, clearing counts for the next window.
@@ -225,15 +193,11 @@ pub(crate) fn charge_site(class_index: usize, caller: &'static Location<'static>
 /// Callers must be outside every tracked lock; rendering the result takes the
 /// debug sink.
 pub fn take_site_census() -> [(&'static str, u32, u64); SITE_CENSUS_SLOTS] {
+    let raw = SITE_CENSUS.take_raw();
     let mut census = [("", 0_u32, 0_u64); SITE_CENSUS_SLOTS];
     for slot in 0..SITE_CENSUS_SLOTS {
-        let count = SITE_CENSUS_COUNTS[slot].swap(0, Ordering::Relaxed);
-        if count == 0 {
-            continue;
-        }
-        // ORDERING: Acquire pairs with the claim publication above.
-        let caller = SITE_CENSUS_CALLERS[slot].load(Ordering::Acquire);
-        if caller.is_null() {
+        let (caller, count) = raw[slot];
+        if count == 0 || caller.is_null() {
             continue;
         }
         // SAFETY: `Location::caller` returns a static allocation that outlives
@@ -342,10 +306,8 @@ pub(crate) fn charge_identity_derivation(cpu: usize, site: &'static Location<'st
 /// per-site count says which caller to give the answer to instead. Same
 /// direct-mapped, self-validating shape as the lock-site census, and gated the
 /// same way: it is only populated in a diagnosis build.
-static IDENTITY_SITE_CALLERS: [AtomicPtr<Location<'static>>; SITE_CENSUS_SLOTS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; SITE_CENSUS_SLOTS];
-static IDENTITY_SITE_COUNTS: [AtomicU64; SITE_CENSUS_SLOTS] =
-    [const { AtomicU64::new(0) }; SITE_CENSUS_SLOTS];
+static IDENTITY_SITE_CENSUS: SiteCensusTable<Location<'static>, SITE_CENSUS_SLOTS> =
+    SiteCensusTable::new();
 
 #[inline]
 fn charge_identity_site(site: &'static Location<'static>) {
@@ -353,46 +315,17 @@ fn charge_identity_site(site: &'static Location<'static>) {
         return;
     }
     let key = site as *const Location<'static> as *mut Location<'static>;
-    let mixed = (key as usize as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let first = (mixed >> 32) as usize & (SITE_CENSUS_SLOTS - 1);
-    for probe in 0..SITE_CENSUS_SLOTS {
-        let slot = (first + probe) & (SITE_CENSUS_SLOTS - 1);
-        // ORDERING: Acquire observes a claim published by whichever CPU first
-        // registered this site.
-        let current = IDENTITY_SITE_CALLERS[slot].load(Ordering::Acquire);
-        if current == key {
-            IDENTITY_SITE_COUNTS[slot].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if current.is_null()
-            // ORDERING: Release publishes the claim before its count is used.
-            && IDENTITY_SITE_CALLERS[slot]
-                .compare_exchange(
-                    core::ptr::null_mut(),
-                    key,
-                    Ordering::Release,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-        {
-            IDENTITY_SITE_COUNTS[slot].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    }
+    let _ = IDENTITY_SITE_CENSUS.charge(key);
 }
 
 /// Takes the per-site derivation census. Callers must be outside every tracked
 /// lock; rendering the result takes the debug sink.
 pub fn take_identity_site_census() -> [(&'static str, u32, u64); SITE_CENSUS_SLOTS] {
+    let raw = IDENTITY_SITE_CENSUS.take_raw();
     let mut census = [("", 0_u32, 0_u64); SITE_CENSUS_SLOTS];
     for slot in 0..SITE_CENSUS_SLOTS {
-        let count = IDENTITY_SITE_COUNTS[slot].swap(0, Ordering::Relaxed);
-        if count == 0 {
-            continue;
-        }
-        // ORDERING: Acquire pairs with the claim publication above.
-        let caller = IDENTITY_SITE_CALLERS[slot].load(Ordering::Acquire);
-        if caller.is_null() {
+        let (caller, count) = raw[slot];
+        if count == 0 || caller.is_null() {
             continue;
         }
         // SAFETY: `Location::caller` returns a static allocation that outlives
@@ -520,7 +453,7 @@ impl IdentityBudget {
         if running_owner(self.cpu) != self.owner || running_epoch(self.cpu) != self.epoch {
             return None;
         }
-        Some(identity_count(self.cpu).wrapping_sub(self.entry_count))
+        Some(budget_delta(identity_count(self.cpu), self.entry_count))
     }
 }
 
@@ -653,7 +586,7 @@ impl LockBudget {
         if cpu != self.cpu || running_owner(cpu) != self.owner || running_epoch(cpu) != self.epoch {
             return None;
         }
-        Some(acquire_count(cpu, self.class_index).wrapping_sub(self.entry_count))
+        Some(budget_delta(acquire_count(cpu, self.class_index), self.entry_count))
     }
 }
 

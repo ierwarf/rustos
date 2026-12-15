@@ -1,0 +1,19 @@
+# vfsd executable-snapshot pipeline: the real `run` (reader on the caller, writer and hasher stages on helpers) under a futex-model host.
+source	svc_storage_file_io	lane_r3	3	loom,shuttle,kani	libs/storage-core/src/file_io.rs	positional transfer vocabulary and read-map range arithmetic
+rule	svc_storage_file_io	use crate::{BlockDevice, StorageError};	use super::{BlockDevice, StorageError};
+mirror	svc_storage_file_io	libs/storage-core/src/lib.rs	pub enum StorageError {\n    Interrupted,\n    WouldBlock,\n    UnexpectedEof,\n    WriteZero,\n    InvalidInput,\n    Timeout,\n    DeviceFault,\n    NotPresent,\n    Unsupported,\n}
+source	svc_snapshot_pipeline	lane_r3	3	loom,shuttle	services/vfsd/src/snapshot_pipeline.rs	bounded read/write/hash pipeline: stage helpers, ring events, joins
+rule	svc_snapshot_pipeline	#[path = "snapshot_ring.rs"]	#[allow(unused_attributes)]
+rule	svc_snapshot_pipeline	mod ring;	use super::vfs_snapshot_ring as ring;
+rule	svc_snapshot_pipeline	pub use crate::snapshot_geometry::RingGeometry;	pub use super::r3_snapshot_geometry::RingGeometry;
+rule	svc_snapshot_pipeline	use storage_core::file_io::{	use super::svc_storage_file_io::{
+proof	svc-pipeline-no-lost-wake	loom+shuttle	svc_snapshot_pipeline	svc_pipeline_run_never_sleeps_through_a_stage_completion	the real run with a writer and a hasher helper and a compare-then-park futex host terminates, moves every byte through every stage in order, and joins both helpers
+proof	svc-pipeline-inline-stage	loom+shuttle	svc_snapshot_pipeline	svc_pipeline_run_with_one_helper_drives_the_other_stage_inline	with only the writer on a helper and the hasher inline the run still terminates with every byte delivered once and in order
+proof	svc-pipeline-refused-helper	loom+shuttle	svc_snapshot_pipeline	svc_pipeline_refused_helper_hands_its_stage_back	a helper thread that is refused its stage (scheduling demotion failed) hands it back; the run still terminates with every byte delivered once and in order, the caller is woken by the hand-back, join returns and no helper is counted
+proof	svc-readmap-tiling	exhaustive	svc_storage_file_io	read_map_pushes_tile_the_file_without_overflow_for_every_small_layout	for every file length 0..=4, device size 0..=4 and two-push sequence the read map ranges tile 0..covered contiguously, covered never exceeds the file, data ranges stay on the device, a refused push changes nothing and finish succeeds exactly when the file is covered
+proof	svc-readmap-identity	kani	svc_storage_file_io	read_map_refuses_a_zero_identity	a zero volume, object or generation is always refused
+source	svc_map_registry	lane_r3	3	kani	libs/storage-fat/src/map_registry.rs	per-file read-map revocation registry
+rule	svc_map_registry	use storage_core::file_io::RangeError;	use super::svc_storage_file_io::RangeError;
+rule	svc_map_registry	pub(crate) const MAX_REGISTERED_MAPS: usize = 1024;	pub(crate) const MAX_REGISTERED_MAPS: usize = 2;
+proof	svc-registry-model	exhaustive	svc_map_registry	registry_follows_the_revocation_model_for_every_short_operation_sequence	every operation sequence up to length 4 over admit, stale admit, revoke, remove, clear and allocate matches the revocation model: a registration is current exactly until an overlapping write, replacement, removal or eviction of the oldest, and generations are never reused
+proof	svc-registry-normalize	exhaustive	svc_map_registry	normalize_yields_the_sorted_disjoint_cover_of_every_small_span_set	normalize returns the sorted, non-empty, disjoint, non-touching cover of exactly the input points for every set of up to three spans on a five-point device

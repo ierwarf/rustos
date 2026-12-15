@@ -87,7 +87,12 @@ pub fn try_map_current_anon_huge_at(
     validate_user_page_range(start, HUGE_PAGES).ok()?;
     let flags = normalize_user_page_flags(flags).ok()? | ROOT_OWNED_USER_LEAF;
     if !flags.contains(PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
-        || flags.intersects(COW_USER_LEAF | USER_INACCESSIBLE_LEAF | PageTableFlags::GLOBAL)
+        || flags.intersects(
+            COW_USER_LEAF
+                | USER_INACCESSIBLE_LEAF
+                | PageTableFlags::GLOBAL
+                | PageTableFlags::HUGE_PAGE,
+        )
     {
         return None;
     }

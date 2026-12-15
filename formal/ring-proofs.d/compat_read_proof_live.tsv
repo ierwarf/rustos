@@ -1,0 +1,8 @@
+# Read-proof live tuple (block_broker_ops/read_proof.rs): the hand-written PROOF_FAST_SEQ/LIVE_PROOF_* seqlock now runs through
+# the shared SeqTriple/PublicationSeq in ipc_ops/service_publication.rs (source row: compat_service_publication.tsv).
+mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/block_broker_ops/read_proof.rs	LIVE_PROOF.write(|| {
+mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/block_broker_ops/read_proof.rs	if let Some([live_epoch, live_generation, live_serial]) = LIVE_PROOF.read() {
+mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/block_broker_ops/read_proof.rs	|| LIVE_PROOF.peek_last() != expected_serial
+proof	compat-read-proof-live-untorn	loom+shuttle	compat_service_publication	read_proof_live_tuple_is_never_torn_or_stale_after_return	a lock-free read of the live (epoch, generation, serial) racing publish and withdraw returns only a whole published tuple, and never the pre-withdraw tuple once the withdrawal returned
+proof	compat-read-proof-live-window	loom+shuttle	compat_service_publication	read_proof_live_read_misses_an_open_write_window	a read made while the write window is open (state mutation in flight) returns None and the tuple appears only after the window closes
+proof	compat-read-proof-live-fallback	loom+shuttle	compat_service_publication	read_proof_live_fast_path_with_locked_fallback_matches_the_locked_state	fast read falling back to the locked source of truth yields exactly the old or the new proof, never a mixture

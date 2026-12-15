@@ -22,7 +22,7 @@ session grant/revoke remains inputd/netd policy and keeps its capability gate.
 
 Routed Linux ops after bootstrap (for `AF_INET`, `AF_INET6`, and `AF_NETLINK` sockets; `AF_UNIX` and `socketpair(AF_UNIX, ...)` are kernel-local `UnixSocketHandle` objects — see [local-fd.md](local-fd.md)): `socket`, socket `dup`/`dup2`/`dup3`, socket `close`, socket `read`/`write`/`writev`, `bind`, `listen`, `accept`/`accept4`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `shutdown`.
 
-netd invokes gated `SYS_RUSTOS_NET_BROKER` with target pid. Net broker arg struct carries six 64-bit syscall arg slots. Kernel performs handle install and target user-memory validation/copy; `AF_INET`/`AF_INET6` TCP/UDP/ICMP and `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_KOBJECT_UEVENT` including `SO_ATTACH_FILTER`) lifecycle, queues, and socket option policy belong to netd. `netd` rejects `AF_UNIX` and `socketpair`. Version-10 `NetdIpcRequest`/`Response` frames copy an exact 136/32-byte header plus only the actual bounded payload, rather than a fixed maximum-size buffer. Request offset 112 carries a mandatory nonzero absolute `CLOCK_MONOTONIC` deadline; the frames also carry `socket_token`, fd `status_flags`, and a bounded inline payload for this service-owned socket path.
+netd invokes gated `SYS_RUSTOS_NET_BROKER` with target pid. Net broker arg struct carries six 64-bit syscall arg slots. Kernel performs handle install and target user-memory validation/copy; `AF_INET`/`AF_INET6` TCP/UDP/ICMP and `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_KOBJECT_UEVENT` including `SO_ATTACH_FILTER`) lifecycle, queues, and socket option policy belong to netd. `netd` rejects `AF_UNIX` and `socketpair`. Version-11 `NetdIpcRequest`/`Response` frames copy an exact 136/32-byte header plus only the actual bounded payload, rather than a fixed maximum-size buffer. Request offset 112 carries a mandatory nonzero absolute `CLOCK_MONOTONIC` deadline; the frames also carry `socket_token`, fd `status_flags`, and a bounded inline payload for this service-owned socket path.
 
 ### Shared-memory TCP stream ring
 
@@ -33,10 +33,14 @@ attach a sealed-`memfd` shared-memory stream ring (`STREAM_RING_REGION_BYTES`:
 and socket state remain in Ring 3 `netd`; the per-description slot is shared by
 `dup`/`fork` aliases, pinned across Ring 0 copies, and fenced on synchronous
 flagged/ancillary sends, `shutdown`, or close via `NET_BROKER_OP_STREAM_DETACH`.
-For close/shutdown, `netd` captures remaining TX bytes after PAUSE has
-excluded the producer and before returning ring credit. If RETIRE fails,
-those bytes remain owned for retry and do not authorize a periodic TCP
-shutdown. Successful retry preserves the order of any earlier shutdown bytes.
+For close or write shutdown, `netd` captures the remaining TX bytes after
+PAUSE excludes the producer. Write shutdown closes TX admission but does not
+retire RX or drop already-buffered bytes. It defers FIN until both the captured
+tail and smoltcp's unacknowledged TX queue are empty (also in ring-disabled
+builds): with smoltcp 0.13, a data-bearing FIN clipped by a scaled receive window
+can otherwise deliver EOF before the last bytes. Close returns ring credit only
+after RETIRE; if RETIRE fails, the captured bytes remain owned for retry without
+committing a new shutdown. A prior shutdown's bytes precede any captured retry.
 
 Only `NetPolicy` in the exact live `netd` publication (`epoch`) can map slots
 (`NET_BROKER_OP_STREAM_SLOT_MAP` `0x8015`), attach/detach socket tokens
@@ -48,6 +52,66 @@ spinlock across copies, heap work, or wakes, and retires stale slots on `netd`
 restart/unpublication. `netd` owns all TX/RX checksum verification (using a
 4-lane `u64`/`u32` SIMD accumulator) with asymmetric default TCP buffers
 (`512 KiB` RX / `1024 KiB` TX).
+
+**Local stream fusion.** When both ends of an established TCP connection are
+this host's addresses, both are attached to stream slots, both stacks queue
+nothing (no unsent, unacknowledged or unread byte), no loopback frame is in
+flight and netd holds no TX suffix for either, netd fuses the two slots
+(`NET_BROKER_OP_STREAM_FUSE` `0x801a`). Ring 0 then moves each end's TX ring
+into the other end's RX ring itself: a writer whose TX ring is empty copies
+straight into the peer RX ring; otherwise bytes enter the TX ring and are
+pumped when the peer RX ring has room, including when the reader frees space.
+netd neither drains a fused TX ring nor fills a fused RX ring, but keeps every
+connection decision. Ring 0 refuses `DETACH` on a fused slot; netd unfuses
+(`NET_BROKER_OP_STREAM_UNFUSE` `0x801b`) before any pause, retire, fence or
+resume, and unfuse returns only once no Ring 0 transfer holds either end's
+cursors (`libs/rustos-user-abi/src/stream_fuse.rs`, Loom/Shuttle
+`p3-fuse-no-stranded-bytes`, `p3-fuse-unfuse-exclusion`). Leftover TX bytes
+then take the stack path after the fused ones, and FIN/EOF/RST follow as for
+an unfused ring. Because fused arrivals change no stack state, a fused
+socket's readiness observation includes its Ring 0-moved cursors and every
+readiness query re-observes it, so edge-triggered waiters see new bytes and
+new space as new generations. Ring 0 tests empty-to-readable and full-to-writable
+edges at transfer commit, not against the cursor snapshots from before the copy.
+
+**RX IPC handoff (v11).** Compat opts in for supported `recvfrom` / `recvmsg`
+that missed the fast path. If netd already attached the RX ring or attaches an
+empty one during that request, it can return a successful, byte-free handoff
+instead of parking a worker on the now-bypassed smoltcp queue. Compat validates
+the negotiated flag and the empty reply, pins only the original socket token
+for the ring attempt, and retries the original IPC at most once without the
+handoff flag if detached or reset. The wire layout and relative ordering of
+bytes are unchanged.
+
+### Shared-memory UDP receive ring
+
+Netd may attach a distinct sealed memfd after binding an INET UDP description.
+The bounded arena has 32 slots, each with 32 × 2048-byte cells and a header
+page (`NET_BROKER_OP_UDP_RX_MAP`, `ATTACH`, `CONTROL`: `0x801c..0x801e`).
+An unavailable slot leaves that socket on IPC. Each cell carries a bounded
+length, encoded IPv4/IPv6 source address, and payload; the cursors count records,
+so an empty datagram advances exactly one cell. TX stays synchronous in netd.
+
+Netd filters sources before publication. The kernel is the sole authority for
+the consumer cursor, pins the socket and backing, copies unlocked, and releases
+one cell only after a successful non-peek copy. `recvfrom`, `recvmsg`, and
+read-only `poll` can bypass IPC for attached sockets; `recvmmsg` uses the same
+receive path for each entry. Blocking receives on an empty ring retain netd's
+existing deadlines. A ready receive supports short buffers and `MSG_TRUNC`
+without fragmenting the record, and `MSG_PEEK` leaves the cell published.
+
+When `IP_RECVERR` or `IPV6_RECVERR` is active, normal reads and polls go through
+netd so pending ICMP errors retain precedence. They read the same FIFO via
+FREEZE/THAW, never a second independent queue. A connected-peer change filters
+queued cells under that exclusion. Close retires the token before reuse;
+publication-epoch replacement leaves old copies pinned but unable to release
+any successor's credits. Full rings stop staging without dequeuing more from
+smoltcp; the owner refills after the consumer makes space. Atomic head/tail
+publication and the refill credit arm use the same checked handoff rules as TCP.
+Read-only `poll` arms against netd's readiness generation. Netd includes the
+published UDP head in its observation even when another reader already drained
+that batch, so it owes a wake without an extra per-datagram wake syscall.
+`RUSTOS_NETD_UDP_RING=0` disables the path at build time on both sides.
 
 `AF_UNIX` stream, seqpacket, and datagram sockets (including `SCM_RIGHTS`
 and pathname bindings) live in Ring0 and bill their owning Job; see
@@ -84,7 +148,7 @@ The endpoint is captured under its publication epoch before IPC; replacement
 netd instances never receive old close tokens. This transport bookkeeping
 does not move socket/network policy out of netd.
 
-Version 10 admits kernel maintenance only as kernel-attested `(pid=0,
+Since v10, netd admits kernel maintenance only as kernel-attested `(pid=0,
 tid=exact_live_kernel_task_id)` and only for CLOSE/ACK/ACK_BATCH. Ordinary,
 register and handle-bearing queued receive paths use the same exact task
 identity. Missing, stale and incomplete identities stay `(0,0)` and are
@@ -106,11 +170,28 @@ timeout cannot bound service-side resource ownership. See the official
 [seL4 MCS documentation](https://docs.sel4.systems/Tutorials/mcs), and
 [QNX message-passing documentation](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc.html).
 
-Four fixed netd request receivers prevent an unrelated caller from serializing
-all local netd work. Blocking INET connect/send/recv waits run in a separate
-fixed eight-worker pool that releases the shared network-state lock between
-polls (retry delay doubles 1/2/4 ms per attempt); there is no thread-per-request
-fallback. Every `socket` and `accept` request travels with its
+One netd request receiver (`NETD_REQUEST_WORKERS = 1`) is also the INET stack
+owner, so a request and its packet work never cross a thread. Blocking INET
+send/recv/`recvmsg`/`sendmsg` and INET `POLL_SOCKET` waits are first attempted
+once on that receiver; a request that can complete now (a datagram fits, data
+or readiness is present) replies inline exactly like its nonblocking twin.
+Only `EAGAIN` (or an empty poll mask) hands the request and its reply
+capability to a separate fixed eight-worker pool, which samples the state epoch
+and attempts again before it waits, so a change racing the hand-off is not lost
+(Loom/Shuttle `p3-blocking-inline-handoff`). CONNECT always goes to the pool:
+a second `connect` is not idempotent. Workers release the shared
+network-state lock between event-driven retries; there is no thread-per-request
+fallback.
+
+A request owes the stack owner a turn only when it can produce packets. UDP
+and ICMP queries and receives only move a datagram (or an ICMP error) out of
+the stack's queue and advertise no window, so they publish readiness but no
+stack work; UDP sends, TCP window-opening receives, listeners and lazy stack
+installation still do. A turn that leaves frames in the loopback queue (stream
+egress or a reopened window's update after the stack pass) owes another turn
+immediately instead of waiting for the idle backstop. Loopback TCP/UDP frames
+skip checksum computation; ICMP frames keep it because ping sockets return
+the header. Every `socket` and `accept` request travels with its
 reply capability to a dedicated two-worker lifecycle pool (16 pending,
 including executing work) for active/unavailable INET/NETLINK
 providers: rootd CHARGE can block independently of packet-provider readiness.
@@ -277,7 +358,7 @@ end-to-end test of these TCP edge cases; they have focused host regressions.
   initial provider reference to the exact timely reply; it does not parse DNS
   or generate IP/UDP/ICMP packets. Stack randomness, like socket capabilities,
   is seeded from the admitted entropy broker without a deterministic fallback.
-- Netd v10 retains the 136/32-byte fixed request/response headers and the v7
+- Netd v11 retains the 136/32-byte fixed request/response headers and the v7
   absolute-deadline discipline. Datagram `sendto`/`recvfrom` and
   `sendmsg`/`recvmsg` use a 16-byte envelope: four native-endian u32 fields
   (data length, control length, output flags, address length), followed by data,

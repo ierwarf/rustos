@@ -54,6 +54,11 @@ for harness in "${harnesses[@]}"; do
     filters+=(--harness "$harness")
 done
 kani_timeout="${RING_PROOFS_KANI_TIMEOUT:-180}"
+# The solo re-run exists to separate a load-induced timeout from a real
+# state-space blowup, so it gets a wider budget than the parallel pass: a
+# harness that needs ~150 s alone (kmem_charge) must not fail it when the other
+# PR lanes keep the host busy.
+kani_solo_timeout="${RING_PROOFS_KANI_SOLO_TIMEOUT:-$(( kani_timeout * 3 ))}"
 # The harnesses are CPU-bound CBMC runs; cap the pool so a shared machine keeps
 # every harness inside its per-harness timeout.
 kani_jobs="${RING_PROOFS_KANI_JOBS:-$(( $(nproc) > 12 ? 12 : $(nproc) ))}"
@@ -67,7 +72,7 @@ while read -r _ harness; do
     [[ -n "$harness" ]] || continue
     log="$artifact_dir/$harness.log"
     if ! (cd "$crate" && cargo kani -Z stubbing --harness "$harness" --output-format terse \
-            --harness-timeout "$kani_timeout" -Z unstable-options >"$log" 2>&1); then
+            --harness-timeout "$kani_solo_timeout" -Z unstable-options >"$log" 2>&1); then
         echo "ring-proofs: Kani failed: $harness (see $log)" >&2
         tail -n 12 "$log" >&2
         status=1

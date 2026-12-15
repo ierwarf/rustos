@@ -505,7 +505,8 @@ pub fn syscall_linux_vfs_statx_str(
             };
         }
         let effective_path = if path.is_empty() { "." } else { path };
-        let follow = flags & linux_abi::AT_SYMLINK_NOFOLLOW == 0;
+        let directory = linux_abi::stat_path_requires_directory(effective_path);
+        let follow = directory || flags & linux_abi::AT_SYMLINK_NOFOLLOW == 0;
         let remote_path: alloc::string::String;
         let (remote_dirfd, remote_eff): (u64, &str) = match super::super::kernel_vfs::lookup_meta(
             dirfd as i64,
@@ -514,6 +515,7 @@ pub fn syscall_linux_vfs_statx_str(
         ) {
             super::super::kernel_vfs::MetaLookupOutcome::Local(res) => {
                 let (meta, _) = res?;
+                require_stat_directory(directory, meta.kind == super::super::kernel_vfs::types::VfsNodeKind::Directory)?;
                 let stat = super::super::kernel_vfs::types::build_linux_stat(&meta);
                 return write_user_bytes_as(statx_ptr, &encode_linux_statx_from_stat(&stat));
             }
@@ -535,6 +537,7 @@ pub fn syscall_linux_vfs_statx_str(
         proc_identity::attach_caller_exec_path(&mut request);
         request.flags = flags as u32;
         request.arg1 = mask;
+        request.arg2 = u64::from(directory);
         populate_vfs_path_base(&mut request, remote_dirfd, remote_eff)?;
         let response = call_vfs_checked(&request)?;
         if let Some(result) = proc_identity::complete_stat(
@@ -551,6 +554,10 @@ pub fn syscall_linux_vfs_statx_str(
             LINUX_STATX_SIZE,
         )
     })())
+}
+
+fn require_stat_directory(required: bool, is_directory: bool) -> LinuxResult<()> {
+    if required && !is_directory { Err(LINUX_ENOTDIR) } else { Ok(()) }
 }
 
 pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, flags: u64) -> u64 {
@@ -593,7 +600,8 @@ pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, fl
     let effective_path = if path.is_empty() { "." } else { &path };
     linux_unit_result((|| {
         validate_user_write_as(stat_ptr, LINUX_STAT_SIZE)?;
-        let follow = flags & linux_abi::AT_SYMLINK_NOFOLLOW == 0;
+        let directory = linux_abi::stat_path_requires_directory(effective_path);
+        let follow = directory || flags & linux_abi::AT_SYMLINK_NOFOLLOW == 0;
         let remote_path: alloc::string::String;
         let (remote_dirfd, remote_eff): (u64, &str) = match super::super::kernel_vfs::lookup_meta(
             dirfd as i64,
@@ -602,6 +610,7 @@ pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, fl
         ) {
             super::super::kernel_vfs::MetaLookupOutcome::Local(res) => {
                 let (meta, _) = res?;
+                require_stat_directory(directory, meta.kind == super::super::kernel_vfs::types::VfsNodeKind::Directory)?;
                 let stat = super::super::kernel_vfs::types::build_linux_stat(&meta);
                 return write_user_bytes_as(stat_ptr, &encode_linux_stat_bytes(&stat));
             }
@@ -622,6 +631,7 @@ pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, fl
         let mut request = new_vfs_request(VFS_IPC_OP_NEWFSTATAT);
         proc_identity::attach_caller_exec_path(&mut request);
         request.flags = flags as u32;
+        request.arg2 = u64::from(directory);
         populate_vfs_path_base(&mut request, remote_dirfd, remote_eff)?;
         let response = call_vfs_checked(&request)?;
         if let Some(result) = proc_identity::complete_stat(
@@ -1642,6 +1652,11 @@ pub fn syscall_linux_net6_with_timeout(
     arg5: u64,
     timeout_ms: Option<u64>,
 ) -> u64 {
+    if timeout_ms.is_none() && super::super::stream_tx::udp::enabled() {
+        if let Some(result) = try_udp_receive(op, arg0, arg1, arg2, arg3, arg4, arg5) {
+            return linux_result(result);
+        }
+    }
     if super::super::stream_tx::enabled() && timeout_ms.is_none() {
         match op {
             SYSCALL_OFFLOAD_OP_LINUX_SENDTO
@@ -1666,7 +1681,7 @@ pub fn syscall_linux_net6_with_timeout(
                             | linux_abi::MSG_PEEK)
                         == 0 =>
             {
-                if let Some(received) = try_stream_recv(arg0, arg1, arg2, arg3, arg4, arg5) {
+                if let Some(received) = try_stream_recv(arg0, arg1, arg2, arg3, arg4, arg5, None) {
                     return linux_result(received);
                 }
             }
@@ -1688,7 +1703,7 @@ pub fn syscall_linux_net6_with_timeout(
                         | linux_abi::MSG_PEEK)
                     == 0 =>
             {
-                if let Some(received) = try_stream_recvmsg(arg0, arg1, arg2) {
+                if let Some(received) = try_stream_recvmsg(arg0, arg1, arg2, None) {
                     return linux_result(received);
                 }
             }
@@ -1715,6 +1730,16 @@ pub fn syscall_linux_net6_with_timeout(
 fn pin_stream_socket(
     fd: u64,
     need_right: kernel_object::api::SocketHandleRights,
+    expected: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    pin_ring_socket(fd, need_right, expected, linux_abi::SOCK_STREAM)
+}
+
+fn pin_ring_socket(
+    fd: u64,
+    need_right: kernel_object::api::SocketHandleRights,
+    expected: Option<u64>,
+    socket_type: u64,
 ) -> Option<(u64, u64, u64)> {
     use super::vfs_socket::pin_netd_socket_ref;
 
@@ -1726,7 +1751,7 @@ fn pin_stream_socket(
         let multitask::KernelHandle::InetSocket(socket) = entry.handle() else {
             return None;
         };
-        if socket.type_() != linux_abi::SOCK_STREAM
+        if socket.type_() != socket_type
             || !matches!(socket.domain(), linux_abi::AF_INET | linux_abi::AF_INET6)
             || !matches!(entry.rights(), kernel_object::api::HandleRights::Socket(rights)
                 if rights.contains(need_right))
@@ -1734,10 +1759,58 @@ fn pin_stream_socket(
             return None;
         }
         let token = socket.token_id();
+        if expected.is_some_and(|expected| expected != token) {
+            return None;
+        }
         let epoch = pin_netd_socket_ref(token).ok()?;
         Some((token, epoch, entry.status_flags()))
     })
     .flatten()
+}
+
+fn try_udp_receive(op: u16, fd: u64, ptr: u64, arg2: u64, arg3: u64, addr: u64, addrlen: u64) -> Option<LinuxResult<u64>> {
+    use super::vfs_socket::release_netd_socket_ref;
+
+    let flags = match op {
+        SYSCALL_OFFLOAD_OP_LINUX_RECVFROM => arg3,
+        SYSCALL_OFFLOAD_OP_LINUX_RECVMSG => arg2,
+        _ => return None,
+    };
+    const SUPPORTED: u64 = linux_abi::MSG_DONTWAIT | linux_abi::MSG_PEEK
+        | linux_abi::MSG_TRUNC | linux_abi::MSG_CMSG_CLOEXEC;
+    if flags & !SUPPORTED != 0 {
+        return None;
+    }
+    let (token, epoch, status) = pin_ring_socket(
+        fd, kernel_object::api::SocketHandleRights::RECV, None, linux_abi::SOCK_DGRAM,
+    )?;
+    let nonblocking = status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
+    let peek = flags & linux_abi::MSG_PEEK != 0;
+    let result = super::super::stream_tx::udp::try_read(token, epoch, nonblocking, peek, |data, address| {
+        let copied = if op == SYSCALL_OFFLOAD_OP_LINUX_RECVFROM {
+            let copied = data.len().min(usize::try_from(arg2).map_err(|_| LINUX_EINVAL)?);
+            if copied != 0 {
+                write_user_bytes_as(ptr, &data[..copied])?;
+            }
+            if addr != 0 && addrlen != 0 {
+                write_current_sockaddr_payload(addr, addrlen, address)?;
+            }
+            copied
+        } else {
+            let mut header: linux_abi::LinuxMsghdr = read_user_struct_as(ptr)?;
+            let iovecs = read_current_iovecs_payload(header.msg_iov, header.msg_iovlen)?;
+            let copied = data.len().min(iovec_payload_total_len(&iovecs)?);
+            write_current_iovec_payload(&iovecs, &data[..copied])?;
+            write_msghdr_name(&mut header, address, UserCopyMode::AddressSpace)?;
+            header.msg_controllen = 0;
+            header.msg_flags = if copied < data.len() { linux_abi::MSG_TRUNC as u32 } else { 0 };
+            write_user_struct_as(ptr, &header)?;
+            copied
+        };
+        Ok(if flags & linux_abi::MSG_TRUNC != 0 { data.len() } else { copied } as u64)
+    });
+    release_netd_socket_ref(token);
+    result
 }
 
 fn try_stream_send(fd: u64, ptr: u64, len: u64, flags: u64) -> Option<LinuxResult<u64>> {
@@ -1747,7 +1820,7 @@ fn try_stream_send(fd: u64, ptr: u64, len: u64, flags: u64) -> Option<LinuxResul
         return Some(Err(LINUX_EINVAL));
     };
     let (token, epoch, status) =
-        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::SEND)?;
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::SEND, None)?;
     let nonblocking =
         status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
     let result = super::super::stream_tx::try_send(token, epoch, ptr, len, nonblocking);
@@ -1762,6 +1835,7 @@ fn try_stream_recv(
     flags: u64,
     addr_ptr: u64,
     addrlen_ptr: u64,
+    expected: Option<u64>,
 ) -> Option<LinuxResult<u64>> {
     use super::vfs_socket::release_netd_socket_ref;
 
@@ -1769,7 +1843,7 @@ fn try_stream_recv(
         return Some(Err(LINUX_EINVAL));
     };
     let (token, epoch, status) =
-        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::RECV)?;
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::RECV, expected)?;
     let nonblocking =
         status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
     let result = super::super::stream_tx::try_recv(
@@ -1790,7 +1864,7 @@ fn try_stream_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> Option<LinuxResult<u
     use super::vfs_socket::release_netd_socket_ref;
 
     let (token, epoch, status) =
-        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::SEND)?;
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::SEND, None)?;
     if super::super::stream_tx::rx_avail(token).is_none() {
         release_netd_socket_ref(token);
         return None;
@@ -1839,11 +1913,11 @@ fn try_stream_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> Option<LinuxResult<u
     result
 }
 
-fn try_stream_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> Option<LinuxResult<u64>> {
+fn try_stream_recvmsg(fd: u64, msg_ptr: u64, flags: u64, expected: Option<u64>) -> Option<LinuxResult<u64>> {
     use super::vfs_socket::release_netd_socket_ref;
 
     let (token, epoch, status) =
-        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::RECV)?;
+        pin_stream_socket(fd, kernel_object::api::SocketHandleRights::RECV, expected)?;
     if super::super::stream_tx::rx_avail(token).is_none() {
         release_netd_socket_ref(token);
         return None;
@@ -2076,6 +2150,15 @@ fn syscall_linux_net6_once(
         SYSCALL_OFFLOAD_OP_LINUX_SENDTO | SYSCALL_OFFLOAD_OP_LINUX_RECVFROM => arg3,
         _ => 0,
     };
+    use rustos_user_abi::syscall::{NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF, NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF};
+    if timeout_ms.is_none()
+        && super::super::stream_tx::enabled()
+        && ((op == SYSCALL_OFFLOAD_OP_LINUX_RECVFROM && arg2 != 0)
+            || op == SYSCALL_OFFLOAD_OP_LINUX_RECVMSG)
+        && io_flags & !(linux_abi::MSG_DONTWAIT | linux_abi::MSG_NOSIGNAL | linux_abi::MSG_PEEK) == 0
+    {
+        request.flags |= NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF;
+    }
     let nonblocking_bound = timeout_ms.is_none()
         && socket_op_honours_nonblock(op)
         && (request.status_flags & linux_abi::O_NONBLOCK != 0
@@ -2107,10 +2190,26 @@ fn syscall_linux_net6_once(
     request.deadline_ns = netd_deadline_after_class(deadline_class, timeout_ms);
     linux_result((|| {
         populate_netd_request_payload(&mut request, socket_snapshot.as_ref())?;
-        let response = match timeout_ms {
-            Some(timeout_ms) => call_netd_ipc_request_with_timeout(&request, timeout_ms)?,
-            None => call_netd_ipc_request(&request)?,
+        let call = |request: &NetdIpcRequest| match timeout_ms {
+            Some(timeout_ms) => call_netd_ipc_request_with_timeout(request, timeout_ms),
+            None => call_netd_ipc_request(request),
         };
+        let mut response = call(&request)?;
+        if response.reserved1 & NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF != 0 {
+            let token = Some(request.socket_token);
+            let fast = if op == SYSCALL_OFFLOAD_OP_LINUX_RECVFROM {
+                try_stream_recv(arg0, arg1, arg2, arg3, arg4, arg5, token)
+            } else {
+                try_stream_recvmsg(arg0, arg1, arg2, token)
+            };
+            if let Some(result) = fast {
+                return result;
+            }
+            // The slot may have retired or reset. A handoff moves no data, so
+            // retry the original request at most once, without a handoff.
+            request.flags &= !NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF;
+            response = call(&request)?;
+        }
         consume_netd_response_payload(&request, &response, socket_snapshot.as_ref())?;
         Ok(response.value)
     })())

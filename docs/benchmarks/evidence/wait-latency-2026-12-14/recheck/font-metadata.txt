@@ -1,0 +1,5 @@
+build/image/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc: 10 faces, 28436 / 20050760 bytes
+build/image/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc: 10 faces, 28146 / 19484784 bytes
+build/image/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc: 5 faces, 17106 / 27294356 bytes
+build/image/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc: 5 faces, 16976 / 26286892 bytes
+PASS: 30 faces

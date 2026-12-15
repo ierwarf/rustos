@@ -1,0 +1,17 @@
+C W3HalCensusPublishBeforeCount
+"Writer CAS-claims caller slot then Release-increments count; take_raw Acquire-swapping count=1 must observe published caller=1"
+{ caller=0; count=0; expected=0; }
+
+P0(atomic_int *caller, atomic_int *count, int *expected) {
+    int claimed = atomic_compare_exchange_strong_explicit(caller, expected, 1, memory_order_release, memory_order_acquire);
+    if (claimed) {
+        atomic_fetch_add_explicit(count, 1, memory_order_release);
+    }
+}
+
+P1(atomic_int *caller, atomic_int *count) {
+    int taken = atomic_exchange_explicit(count, 0, memory_order_acquire);
+    int c = atomic_load_explicit(caller, memory_order_acquire);
+}
+
+exists (1:taken=1 /\ 1:c=0)

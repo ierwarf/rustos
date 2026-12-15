@@ -641,40 +641,52 @@
       "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
       "symbol": "RenderFile::stage_exec_shadow",
       "costs": {
-        "effect:lock": [
+        "effect:collection_scan": [
+          1,
           1,
           0,
-          1,
-          0
+          1
         ],
         "effect:loop": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "effect:queue_mutation": [
+          3,
+          3,
+          0,
+          3
+        ],
+        "effect:scratch_prefix": [
+          1,
           1,
           0,
-          1,
-          0
+          1
         ],
         "effect:service_roundtrip": [
-          1,
-          1,
+          3,
+          3,
           0,
-          1
+          3
         ],
         "effect:shadow_read": [
-          1,
-          1,
+          2,
+          2,
           0,
-          1
+          2
         ],
         "opaque:fn:Err": [
-          1,
-          1,
+          2,
+          2,
           0,
-          1
+          2
         ],
         "opaque:fn:Ok": [
-          2,
+          1,
           0,
-          2,
+          1,
           0
         ],
         "opaque:fn:Vec::new": [
@@ -684,16 +696,10 @@
           1
         ],
         "opaque:fn:errno": [
-          3,
-          3,
+          8,
+          8,
           0,
-          3
-        ],
-        "opaque:fn:shadow_chunks": [
-          1,
-          0,
-          1,
-          0
+          8
         ],
         "opaque:fn:shadow_copy_args": [
           1,
@@ -701,34 +707,46 @@
           0,
           1
         ],
-        "opaque:method:and_then": [
-          1,
+        "opaque:fn:usize::try_from": [
+          2,
+          2,
           0,
-          1,
-          0
+          2
         ],
-        "opaque:method:clone": [
+        "opaque:method:in_flight.len": [
           1,
           1,
           0,
           1
         ],
-        "opaque:method:div_ceil": [
+        "opaque:method:in_flight.try_reserve": [
+          1,
           1,
           0,
-          1,
-          0
+          1
         ],
-        "opaque:method:get": [
+        "opaque:method:iter": [
+          1,
           1,
           0,
-          1,
-          0
+          1
         ],
         "opaque:method:map_err": [
+          5,
+          5,
+          0,
+          5
+        ],
+        "opaque:method:min": [
           2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:ok_or": [
           1,
           1,
+          0,
           1
         ],
         "opaque:method:shadow.clone": [
@@ -743,11 +761,11 @@
           0,
           1
         ],
-        "opaque:method:staged.try_reserve_exact": [
+        "opaque:method:staged.try_reserve": [
+          1,
           1,
           0,
-          1,
-          0
+          1
         ],
         "opaque:method:uploaded.resize": [
           1,
@@ -816,15 +834,15 @@
           0
         ],
         "effect:lock": [
-          3,
+          6,
           0,
-          3,
+          6,
           0
         ],
         "effect:loop": [
-          3,
+          4,
           0,
-          3,
+          4,
           0
         ],
         "effect:scratch_prefix": [
@@ -852,39 +870,45 @@
           1
         ],
         "opaque:fn:Err": [
-          8,
-          2,
+          9,
+          3,
           6,
-          2
+          3
         ],
         "opaque:fn:Ok": [
-          1,
+          2,
           0,
-          1,
+          2,
           0
         ],
         "opaque:fn:ShadowScratch::default": [
-          1,
+          2,
           0,
-          1,
+          2,
           0
         ],
         "opaque:fn:Some": [
-          1,
-          1,
+          2,
+          2,
           0,
-          1
+          2
         ],
         "opaque:fn:Vec::new": [
-          2,
+          4,
           0,
-          2,
+          4,
+          0
+        ],
+        "opaque:fn:VecDeque::new": [
+          1,
+          0,
+          1,
           0
         ],
         "opaque:fn:crate::arch::rtc::monotonic_nanos": [
-          2,
+          1,
           0,
-          2,
+          1,
           0
         ],
         "opaque:fn:crate::user::syscall::linux::export_completed_virtgpu_fence": [
@@ -900,10 +924,16 @@
           0
         ],
         "opaque:fn:errno": [
-          6,
-          1,
+          8,
+          3,
           5,
-          1
+          3
+        ],
+        "opaque:fn:exec_sync::plan": [
+          1,
+          0,
+          1,
+          0
         ],
         "opaque:fn:gpu_rpc::fence_release": [
           1,
@@ -921,6 +951,12 @@
           1,
           0,
           1,
+          0
+        ],
+        "opaque:fn:now_ns": [
+          2,
+          0,
+          2,
           0
         ],
         "opaque:fn:nucleus_core::debug::write_debugcon_only_line": [
@@ -952,6 +988,12 @@
           0,
           7,
           0
+        ],
+        "opaque:fn:virgl_format_bytes": [
+          1,
+          1,
+          0,
+          1
         ],
         "opaque:fn:write_current_struct": [
           1,
@@ -1001,7 +1043,37 @@
           2,
           0
         ],
+        "opaque:method:clone": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:collect": [
+          1,
+          0,
+          1,
+          0
+        ],
         "opaque:method:contains_key": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:fence_timestamp_ns.saturating_sub": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:first": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:get": [
           1,
           1,
           0,
@@ -1019,11 +1091,23 @@
           1,
           0
         ],
-        "opaque:method:len": [
-          1,
+        "opaque:method:known.extend": [
           1,
           0,
-          1
+          1,
+          0
+        ],
+        "opaque:method:known.try_reserve_exact": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:len": [
+          3,
+          2,
+          1,
+          2
         ],
         "opaque:method:listed.contains": [
           1,
@@ -1038,18 +1122,66 @@
           1
         ],
         "opaque:method:map": [
+          4,
+          0,
+          4,
+          0
+        ],
+        "opaque:method:map_err": [
+          6,
+          2,
+          4,
+          2
+        ],
+        "opaque:method:mapped.is_empty": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:mapped.iter": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:mapped.len": [
           1,
           0,
           1,
           0
         ],
-        "opaque:method:map_err": [
-          4,
+        "opaque:method:mapped.push": [
           1,
-          3,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:mapped.try_reserve": [
+          1,
+          1,
+          0,
           1
         ],
         "opaque:method:max": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:plan.iter": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:record_exec_shadow": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:record_fence": [
           1,
           0,
           1,
@@ -1061,19 +1193,49 @@
           1,
           0
         ],
+        "opaque:method:self.drain_uploads": [
+          1,
+          0,
+          1,
+          0
+        ],
         "opaque:method:self.lose": [
           4,
           1,
           3,
           1
         ],
+        "opaque:method:shadow.clone": [
+          1,
+          1,
+          0,
+          1
+        ],
         "opaque:method:staged.iter": [
+          2,
+          0,
+          2,
+          0
+        ],
+        "opaque:method:sum": [
           1,
           0,
           1,
           0
         ],
         "opaque:method:unwrap_or": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:values": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:zip": [
           1,
           0,
           1,
@@ -1799,6 +1961,12 @@
           0,
           1
         ],
+        "opaque:fn:outstanding_wrapping_u32": [
+          1,
+          0,
+          1,
+          0
+        ],
         "opaque:fn:read_u32": [
           2,
           1,
@@ -1865,12 +2033,6 @@
           0,
           1
         ],
-        "opaque:method:producer.wrapping_sub": [
-          1,
-          0,
-          1,
-          0
-        ],
         "opaque:method:sink.len": [
           1,
           0,
@@ -1915,6 +2077,66 @@
         ]
       }
     },
+    "net-stream-fused-pump": {
+      "path": "kernel/compat/src/user/syscall/linux/stream_tx.rs",
+      "symbol": "pump",
+      "costs": {
+        "effect:copy": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "effect:loop": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:fn:broker_ops::waitset_broker_ops::wake_netd_credit_waiters": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:finish_transfer": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:plan_transfer": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:fn:with_binding": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "opaque:method:flatten": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:wakes.into_iter": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "quantity:bytes:fn:copy_tx_to_rx#57e831961f5860f7d0dd517f1f40326b85141e31a8dbebe171a89e2753ebee6b": [
+          1,
+          1,
+          0,
+          1
+        ]
+      }
+    },
     "net-stream-send": {
       "path": "kernel/compat/src/user/syscall/linux/stream_tx.rs",
       "symbol": "try_send",
@@ -1926,10 +2148,10 @@
           1
         ],
         "effect:copy": [
-          1,
-          1,
+          2,
+          2,
           0,
-          1
+          2
         ],
         "effect:loop": [
           1,
@@ -1950,18 +2172,30 @@
           5
         ],
         "opaque:fn:Ok": [
-          7,
-          7,
+          8,
+          8,
           0,
-          7
+          8
         ],
         "opaque:fn:Some": [
-          5,
-          5,
+          6,
+          6,
           0,
-          5
+          6
+        ],
+        "opaque:fn:broker_ops::waitset_broker_ops::wake_netd_credit_waiters": [
+          1,
+          1,
+          0,
+          1
         ],
         "opaque:fn:current_wait_interrupted": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:finish_direct": [
           1,
           1,
           0,
@@ -1973,7 +2207,19 @@
           0,
           1
         ],
-        "opaque:fn:multitask::cond_resched": [
+        "opaque:fn:multitask::yield_now": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:plan_direct": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "opaque:fn:pump": [
           1,
           1,
           0,
@@ -1998,10 +2244,10 @@
           1
         ],
         "opaque:fn:with_binding": [
-          2,
-          2,
+          3,
+          3,
           0,
-          2
+          3
         ],
         "opaque:fn:with_publication": [
           1,
@@ -2010,10 +2256,10 @@
           1
         ],
         "opaque:method:as_mut": [
-          2,
-          2,
+          3,
+          3,
           0,
-          2
+          3
         ],
         "opaque:method:clone": [
           1,
@@ -2022,12 +2268,18 @@
           1
         ],
         "opaque:method:copied.is_ok": [
-          1,
-          1,
+          2,
+          2,
           0,
-          1
+          2
         ],
         "opaque:method:copied.map": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:flatten": [
           1,
           1,
           0,
@@ -2051,11 +2303,23 @@
           0,
           2
         ],
+        "opaque:method:is_fused": [
+          1,
+          1,
+          0,
+          1
+        ],
         "opaque:method:load": [
           3,
           3,
           0,
           3
+        ],
+        "opaque:method:ok": [
+          1,
+          1,
+          0,
+          1
         ],
         "opaque:method:p.filter": [
           1,
@@ -2070,12 +2334,24 @@
           1
         ],
         "opaque:method:unwrap": [
+          2,
+          2,
+          0,
+          2
+        ],
+        "opaque:method:wrapping_sub": [
           1,
           1,
           0,
           1
         ],
-        "opaque:method:wrapping_sub": [
+        "quantity:bytes:fn:copy_rx_from_user#ff1d97bbfcd917a61f66ce58083ad6059e4a0d429dffd56dd45b3395bf59a101": [
+          1,
+          1,
+          0,
+          1
+        ],
+        "quantity:bytes:fn:copy_tx_from_user#373cb2c6d4fe2778441d4f0266505b699fa518d002e5793b87f9b48836de3f62": [
           1,
           1,
           0,

@@ -294,11 +294,13 @@ fn try_handle_current_user_page_fault(
         };
     }
 
-    // Pager-backed objects keep the fixed rendezvous: their content belongs to
-    // a service that owns load, COW, writeback and eviction policy ring0 has no
-    // way to compute. No such object is published yet, so this route is live
-    // and unreachable rather than dead - it is the contract the page cache
-    // lands on, and it stays exercised by the pager-fault unit tests.
+    if vma.region.object.object_type == VM_OBJECT_FILE_PRIVATE {
+        return match compat_api::pager::serve_private_file_fault(request, vma.region) {
+            compat_api::pager::PopulateOutcome::Resident | compat_api::pager::PopulateOutcome::Retry => hal_api::UserFaultDisposition::Resumed,
+            _ => hal_api::UserFaultDisposition::Unhandled,
+        };
+    }
+    // Other external object types also require the fixed rendezvous.
     let Some(charge) = ps_api::current_pager_charge_snapshot() else {
         return hal_api::UserFaultDisposition::Unhandled;
     };
@@ -370,7 +372,7 @@ fn try_handle_current_user_page_fault(
         cancel_reserved_fault(reservation, binding);
         return hal_api::UserFaultDisposition::Unhandled;
     }
-    if ps_api::commit_pager_fault_block_and_yield(reservation.token) == Some(true) {
+    if ps_api::commit_pager_fault_block_and_yield(reservation.token, ps_api::PagerContinuation::UserException) == Some(true) {
         return hal_api::UserFaultDisposition::Resumed;
     }
     cancel_reserved_fault(reservation, binding);

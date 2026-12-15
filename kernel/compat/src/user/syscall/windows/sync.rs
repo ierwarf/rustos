@@ -52,6 +52,9 @@ const MAX_WAIT_OBJECTS: usize = 64;
 /// One more than the handle limit: an alertable wait also waits on the APC queue.
 const WAIT_TARGET_SLOTS: usize = MAX_WAIT_OBJECTS + 1;
 const SYNC_WAITERS_CAPACITY: usize = 256;
+/// Thread/process exits announced by `notify_task_exited` that a waiter may
+/// still observe as alive (see `WaiterTable::announced_exits`).
+const ANNOUNCED_EXITS_CAPACITY: usize = 64;
 const ALERT_SLOTS_CAPACITY: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,11 +135,35 @@ fn wake_tasks(tids: &[u64]) {
 struct WaiterTable {
     slots: [Option<SyncWaiter>; SYNC_WAITERS_CAPACITY],
     occupied: [u64; SYNC_WAITERS_CAPACITY / 64],
+    /// The most recent `ThreadExit`/`ProcessExit` announcements, oldest
+    /// overwritten first. An entry only has to outlive the short span between
+    /// the announcement and the task's retirement, after which the liveness
+    /// probe reports the exit by itself. Task ids are never reused, so an old
+    /// entry cannot match a new task.
+    announced_exits: [WaitTarget; ANNOUNCED_EXITS_CAPACITY],
+    next_announced: usize,
 }
 
 impl WaiterTable {
     const fn new() -> Self {
-        Self { slots: [None; SYNC_WAITERS_CAPACITY], occupied: [0; SYNC_WAITERS_CAPACITY / 64] }
+        Self {
+            slots: [None; SYNC_WAITERS_CAPACITY],
+            occupied: [0; SYNC_WAITERS_CAPACITY / 64],
+            announced_exits: [WaitTarget::None; ANNOUNCED_EXITS_CAPACITY],
+            next_announced: 0,
+        }
+    }
+
+    fn announce_exit(&mut self, target: WaitTarget) {
+        if self.exit_announced(target) {
+            return;
+        }
+        self.announced_exits[self.next_announced] = target;
+        self.next_announced = (self.next_announced + 1) % ANNOUNCED_EXITS_CAPACITY;
+    }
+
+    fn exit_announced(&self, target: WaitTarget) -> bool {
+        target != WaitTarget::None && self.announced_exits.contains(&target)
     }
 
     /// Indices of the live slots, in ascending order.
@@ -239,9 +266,23 @@ fn register_sync_waiter(waiter: SyncWaiter) -> bool {
 
 /// Wakes any thread waiting in `NtWaitForSingleObject`/`NtWaitForMultipleObjects`
 /// on the given exiting `tid` or `pid`.
+///
+/// Callers announce the exit before the task retires, so the task can still
+/// read as alive afterwards. The exit is therefore recorded in the waiter
+/// table in the same critical section that collects the waiters; a later
+/// waiter checks that record under the same lock, so it either is collected
+/// here or sees the exit and does not sleep.
 pub(super) fn notify_task_exited(pid: u64, tid: u64, process_exiting: bool) {
     apc::discard_thread(tid);
-    let wakes = collect_waiters_matching(
+    let mut table = WIN32_SYNC_WAITERS.lock();
+    if tid != 0 {
+        table.announce_exit(WaitTarget::ThreadExit { tid });
+    }
+    if process_exiting {
+        table.announce_exit(WaitTarget::ProcessExit { pid });
+    }
+    let wakes = collect_locked(
+        &mut table,
         |w| {
             w.targets[..w.count].iter().any(|t| match *t {
                 WaitTarget::ThreadExit { tid: target_tid } => target_tid == tid,
@@ -253,6 +294,7 @@ pub(super) fn notify_task_exited(pid: u64, tid: u64, process_exiting: bool) {
         },
         SYNC_WAITERS_CAPACITY,
     );
+    drop(table);
     wake_tasks(&wakes);
 }
 
@@ -314,13 +356,17 @@ fn is_job_handle(h: u64) -> bool {
 enum Probe<'a> {
     Sync(&'a Win32SyncObject),
     Ready(bool),
+    /// A thread or process: retired when sampled, or its exit was announced
+    /// to the waiter table (read under the table lock).
+    Exit { retired: bool, target: WaitTarget },
 }
 
 impl Probe<'_> {
-    fn signaled(&self, tid: u64) -> bool {
+    fn signaled(&self, tid: u64, table: &WaiterTable) -> bool {
         match self {
             Probe::Sync(object) => objects::signaled(object, tid),
             Probe::Ready(ready) => *ready,
+            Probe::Exit { retired, target } => *retired || table.exit_announced(*target),
         }
     }
 
@@ -328,7 +374,7 @@ impl Probe<'_> {
     fn acquire(&self, tid: u64) -> bool {
         match self {
             Probe::Sync(object) => objects::acquire(object, tid),
-            Probe::Ready(_) => false,
+            Probe::Ready(_) | Probe::Exit { .. } => false,
         }
     }
 }
@@ -346,13 +392,19 @@ fn probe<'a>(objs: &'a Win32ProcessObjects, handle: u64) -> Result<Probe<'a>, u6
         let Some(th) = objs.threads.iter().find(|t| t.handle == handle) else {
             return Err(STATUS_INVALID_HANDLE);
         };
-        return Ok(Probe::Ready(!multitask::is_user_task_alive(th.tid)));
+        return Ok(Probe::Exit {
+            retired: !multitask::is_user_task_alive(th.tid),
+            target: WaitTarget::ThreadExit { tid: th.tid },
+        });
     }
     if is_process_handle(handle) {
         let Some(pr) = objs.processes.iter().find(|p| p.handle == handle) else {
             return Err(STATUS_INVALID_HANDLE);
         };
-        return Ok(Probe::Ready(multitask::user_target_abi_if_alive(pr.pid, 0).is_none()));
+        return Ok(Probe::Exit {
+            retired: multitask::user_target_abi_if_alive(pr.pid, 0).is_none(),
+            target: WaitTarget::ProcessExit { pid: pr.pid },
+        });
     }
     if is_job_handle(handle) {
         let Some(job) = objs.jobs.iter().find(|j| j.handle == handle) else {
@@ -437,10 +489,15 @@ pub(super) fn nt_wait_for_multiple_objects(
 /// Completes the wait if it can, consuming every acquired object. All sync
 /// objects are examined and consumed under the sync lock, so a `WaitAll` is one
 /// step even when its objects belong to different processes.
-fn satisfy_locked(probes: &[Option<Probe<'_>>], cur_tid: u64, wait_all: bool) -> Option<u64> {
+fn satisfy_locked(
+    table: &WaiterTable,
+    probes: &[Option<Probe<'_>>],
+    cur_tid: u64,
+    wait_all: bool,
+) -> Option<u64> {
     let probes = || probes.iter().flatten();
     if wait_all {
-        if !probes().all(|probe| probe.signaled(cur_tid)) {
+        if !probes().all(|probe| probe.signaled(cur_tid, table)) {
             return None;
         }
         let abandoned = probes().fold(false, |abandoned, probe| probe.acquire(cur_tid) | abandoned);
@@ -452,7 +509,7 @@ fn satisfy_locked(probes: &[Option<Probe<'_>>], cur_tid: u64, wait_all: bool) ->
     }
     let (index, probe) = probes()
         .enumerate()
-        .find(|(_, probe)| probe.signaled(cur_tid))?;
+        .find(|(_, probe)| probe.signaled(cur_tid, table))?;
     let base = if probe.acquire(cur_tid) {
         STATUS_ABANDONED_WAIT_0
     } else {
@@ -500,7 +557,7 @@ fn wait_attempt(
         }
     }
     let mut table = WIN32_SYNC_WAITERS.lock();
-    if let Some(status) = satisfy_locked(&probes[..handles.len()], cur_tid, wait_all) {
+    if let Some(status) = satisfy_locked(&table, &probes[..handles.len()], cur_tid, wait_all) {
         return Ok(Some(status));
     }
     // The APC test shares this critical section with the registration below, and
@@ -516,7 +573,7 @@ fn wait_attempt(
         .flatten()
         .filter_map(|probe| match probe {
             Probe::Sync(object) => objects::timer_due_ns(object),
-            Probe::Ready(_) => None,
+            Probe::Ready(_) | Probe::Exit { .. } => None,
         })
         .min();
     if mode == WaitMode::Block && !register_locked(&mut table, waiter) {
@@ -992,6 +1049,26 @@ mod tests {
 
     fn attempt(objs: &Win32ProcessObjects, tid: u64, handles: &[u64], all: bool) -> Result<Option<u64>, u64> {
         wait_attempt(objs, 1, tid, handles, all, WaitMode::Poll, false, &mut None)
+    }
+
+    #[test]
+    fn an_announced_exit_signals_a_thread_or_process_that_still_reads_alive() {
+        let mut table = WaiterTable::new();
+        let thread = Probe::Exit { retired: false, target: WaitTarget::ThreadExit { tid: 77 } };
+        let process = Probe::Exit { retired: false, target: WaitTarget::ProcessExit { pid: 76 } };
+        assert!(!thread.signaled(1, &table) && !process.signaled(1, &table));
+        table.announce_exit(WaitTarget::ThreadExit { tid: 77 });
+        assert!(thread.signaled(1, &table), "the exit is announced before the thread retires");
+        assert!(!process.signaled(1, &table), "a thread exit is not its process's exit");
+        table.announce_exit(WaitTarget::ProcessExit { pid: 76 });
+        assert!(process.signaled(1, &table));
+        // The ring keeps the newest announcements; a repeat does not take a slot.
+        table.announce_exit(WaitTarget::ProcessExit { pid: 76 });
+        for tid in 1000..1000 + ANNOUNCED_EXITS_CAPACITY as u64 - 1 {
+            table.announce_exit(WaitTarget::ThreadExit { tid });
+        }
+        assert!(!thread.signaled(1, &table) && process.signaled(1, &table));
+        assert!(!table.exit_announced(WaitTarget::None));
     }
 
     #[test]

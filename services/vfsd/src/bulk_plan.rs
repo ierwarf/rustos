@@ -11,8 +11,8 @@
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 /// Reads below this stay on the calling thread: a lane wake-up costs more than
-/// the few calls it would overlap. 512 KiB is 8 storaged bulk calls (2 per
-/// lane across 4 lanes), matching `bulk_read_worker`'s 512 KiB window.
+/// the few calls it would overlap. 512 KiB gives at least two storaged
+/// calls per lane, including partial windows of the bulk-read worker.
 pub const PARALLEL_MIN_BYTES: usize = 512 * 1024;
 
 const EIO: i32 = 5;

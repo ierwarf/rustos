@@ -21,11 +21,12 @@
 //! or reused entry can only cost a bounded fallback. Reply custody resolves
 //! candidates under original identity/resource leaves, never a catalog guard.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+mod hint_way;
+
+use hint_way::HintWay;
 
 use super::runqueue;
 use super::{current_identity, stack_resources};
-use core::sync::atomic::AtomicU32;
 use kernel_object::api::identity::ObjectIdentity;
 
 /// Four-way set-associative `(task id, slot)` pairs. Each way holds a small
@@ -34,72 +35,6 @@ use kernel_object::api::identity::ObjectIdentity;
 const WAYS: usize = 4;
 const HINT_SETS: usize = 1024;
 const HINT_LEN: usize = HINT_SETS * WAYS;
-
-struct HintWay {
-    seq: AtomicU32,
-    slot: AtomicU32,
-    task_id: AtomicU64,
-}
-
-impl HintWay {
-    const fn new() -> Self {
-        Self {
-            seq: AtomicU32::new(0),
-            slot: AtomicU32::new(0),
-            task_id: AtomicU64::new(0),
-        }
-    }
-
-    fn load(&self) -> Option<(u64, usize)> {
-        // ORDERING: Acquire pairs with Release even sequence after publishing payload.
-        let s1 = self.seq.load(Ordering::Acquire);
-        if s1 == 0 || s1 & 1 != 0 {
-            return None;
-        }
-        let id = self.task_id.load(Ordering::Relaxed);
-        let slot = self.slot.load(Ordering::Relaxed);
-        // ORDERING: Acquire ensures payload loads precede validating sequence check.
-        core::sync::atomic::fence(Ordering::Acquire);
-        // ORDERING: Acquire pairs with odd-seq write on concurrent overwrite.
-        if self.seq.load(Ordering::Acquire) != s1 {
-            return None;
-        }
-        Some((id, slot as usize))
-    }
-
-    fn store(&self, task_id: u64, slot: u32) {
-        let s = self.seq.load(Ordering::Relaxed);
-        // ORDERING: Release marks way odd before rewriting task_id/slot.
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
-        self.task_id.store(task_id, Ordering::Relaxed);
-        self.slot.store(slot, Ordering::Relaxed);
-        let next = {
-            let candidate = s.wrapping_add(2);
-            if candidate == 0 { 2 } else { candidate }
-        };
-        // ORDERING: Release publishes coherent (task_id, slot) under even non-zero seq.
-        self.seq.store(next, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    fn clear_if(&self, task_id: u64) {
-        let s1 = self.seq.load(Ordering::Relaxed);
-        if s1 == 0 || s1 & 1 != 0 {
-            return;
-        }
-        if self.task_id.load(Ordering::Relaxed) == task_id {
-            // ORDERING: Release clears empty way (seq = 0).
-            let _ = self.seq.compare_exchange(s1, 0, Ordering::Release, Ordering::Relaxed);
-        }
-    }
-
-    fn clear(&self) {
-        // ORDERING: Release clears way on boot reset.
-        self.seq.store(0, Ordering::Release);
-        self.task_id.store(0, Ordering::Relaxed);
-        self.slot.store(0, Ordering::Relaxed);
-    }
-}
 
 static HINTS: [HintWay; HINT_LEN] = [const { HintWay::new() }; HINT_LEN];
 
@@ -130,11 +65,11 @@ pub(super) fn record(task_id: u64, slot: usize) {
         .find(|way| way.load().is_some_and(|(id, _)| id == task_id))
         .or_else(|| {
             ways.iter()
-                // ORDERING: Relaxed probe for an empty hint way.
-                .find(|way| way.seq.load(Ordering::Relaxed) == 0)
+                .find(|way| way.vacant())
         })
         .unwrap_or(&ways[task_id as usize % WAYS]);
-    way.store(task_id, slot);
+    // A contended way drops this update: every caller revalidates the hint.
+    let _ = way.store(task_id, slot);
 }
 
 /// Forgets the accelerator for `task_id` after an authoritative miss.

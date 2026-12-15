@@ -301,6 +301,33 @@
     }
 
     #[test]
+    fn net_bench_contract_is_opt_in_unique_and_requires_network_exercise() {
+        let network = "contract=rustos-kvm-acceptance-v1\nui_profile=0\nnetwork_exercise=1\ngoogle_ping=0\n";
+        assert!(!parse_kvm_acceptance_contract(network).unwrap().net_bench);
+        assert!(parse_kvm_acceptance_contract(&format!("{network}net_bench=1\n")).unwrap().net_bench);
+        assert!(!parse_kvm_acceptance_contract(&format!("{network}net_bench=0\n")).unwrap().net_bench);
+        for suffix in ["net_bench=yes\n", "net_bench=1\nnet_bench=1\n"] {
+            assert!(parse_kvm_acceptance_contract(&format!("{network}{suffix}")).is_none());
+        }
+        let offline = "contract=rustos-kvm-acceptance-v1\nui_profile=0\nnetwork_exercise=0\n";
+        assert!(parse_kvm_acceptance_contract(&format!("{offline}net_bench=1\n")).is_none());
+    }
+
+    #[test]
+    fn offline_dvm_tcp_peer_requires_one_canonical_bench_contract() {
+        let base = "contract=rustos-kvm-acceptance-v1\nui_profile=0\nnetwork_exercise=1\n";
+        let peer = "dvm_tcp_peer=43122:00000000000000ab\n";
+        assert!(parse_kvm_acceptance_contract(&format!("{base}{peer}")).is_none());
+        let base = format!("{base}net_bench=1\n");
+        assert_eq!(parse_kvm_acceptance_contract(&format!("{base}{peer}")).unwrap().dvm_tcp_peer, Some((43122, 0xab)));
+        for suffix in ["dvm_tcp_peer=0:00000000000000ab\n", "dvm_tcp_peer=65536:00000000000000ab\n",
+            "dvm_tcp_peer=43122:ab\n", "dvm_tcp_peer=43122:0000000000000000\n"] {
+            assert!(parse_kvm_acceptance_contract(&format!("{base}{suffix}")).is_none());
+        }
+        assert!(parse_kvm_acceptance_contract(&format!("{base}{peer}{peer}")).is_none());
+    }
+
+    #[test]
     fn google_ping_contract_is_opt_in_and_requires_network_exercise() {
         let base = "contract=rustos-kvm-acceptance-v1\nui_profile=0\nnetwork_exercise=1\n";
         assert!(!parse_kvm_acceptance_contract(base).unwrap().google_ping);

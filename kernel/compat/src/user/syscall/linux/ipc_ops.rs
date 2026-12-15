@@ -48,7 +48,7 @@ pub(crate) use service_ownership::*;
 
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 pub(super) use diagnostics::diagnostic_rate_limit_permit;
 use diagnostics::record_ipc_reply_rejection;
 pub(super) use fast_reply::recv_with_sender_blocking_prepared_after_fast_reply;
@@ -137,26 +137,19 @@ static SERVICE_ENDPOINT_REGISTRY_MUTATION: TrackedSpinLock<
     input_readiness::InputReadiness,
     { LockClass::ServiceEndpointRegistry as u8 },
 > = TrackedSpinLock::new(input_readiness::InputReadiness::new());
+mod service_publication;
+use service_publication::{PublicationSeq, PublicationWords};
+pub(crate) use service_publication::SeqTriple;
 // Even = idle, odd = registry publication mutation in progress under `SERVICE_ENDPOINT_REGISTRY_MUTATION`.
-static SERVICE_PUBLICATION_SEQ: AtomicU64 = AtomicU64::new(0);
+static SERVICE_PUBLICATION_SEQ: PublicationSeq = PublicationSeq::new();
 
-struct PublicationSeqWriteGuard;
-
-impl PublicationSeqWriteGuard {
-    #[inline]
-    fn begin() -> Self {
-        let prev = SERVICE_PUBLICATION_SEQ.load(Ordering::Relaxed);
-        SERVICE_PUBLICATION_SEQ.store(prev + 1, Ordering::Release);
-        core::sync::atomic::fence(Ordering::Release);
-        Self
-    }
-}
-
-impl Drop for PublicationSeqWriteGuard {
-    #[inline]
-    fn drop(&mut self) {
-        let prev = SERVICE_PUBLICATION_SEQ.load(Ordering::Relaxed);
-        SERVICE_PUBLICATION_SEQ.store(prev + 1, Ordering::Release);
+/// The four registry words of one service slot.
+fn service_publication_words(index: usize) -> PublicationWords<'static> {
+    PublicationWords {
+        endpoint: &SERVICE_ENDPOINTS[index],
+        owner: &SERVICE_ENDPOINT_OWNERS[index],
+        caps: &SERVICE_ENDPOINT_CAPS[index],
+        epoch: &SERVICE_ENDPOINT_EPOCHS[index],
     }
 }
 static SERVICE_CALL_GRANTS: TrackedSpinLock<
@@ -448,7 +441,7 @@ pub(crate) fn cleanup_service_endpoints_for_process(process_id: u64) {
     let mut revoked_epochs = [0_u64; MAX_SERVICE_ENDPOINTS];
     let mut revoked_count = 0usize;
     let registry_mutation = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
-    let pub_seq_guard = PublicationSeqWriteGuard::begin();
+    let pub_seq_guard = SERVICE_PUBLICATION_SEQ.begin();
     {
         let mut grants = SERVICE_CALL_GRANTS.lock();
         clear_service_call_grants(grants.as_mut_slice(), process_id);
@@ -473,9 +466,7 @@ pub(crate) fn cleanup_service_endpoints_for_process(process_id: u64) {
             // matching the explicit revoke path below.
             // ORDERING: epoch read first, then Release clears endpoint -> owner -> caps.
             let retired_epoch = SERVICE_ENDPOINT_EPOCHS[i].load(Ordering::Acquire);
-            SERVICE_ENDPOINTS[i].store(0, Ordering::Release);
-            SERVICE_ENDPOINT_OWNERS[i].store(0, Ordering::Release);
-            SERVICE_ENDPOINT_CAPS[i].store(0, Ordering::Release);
+            service_publication_words(i).clear();
             withdraw_pager_policy_owner(process_id);
             advance_service_endpoint_epoch(i).expect("service endpoint epoch exhausted");
             record_service_endpoint_milestone("ipc-service-exit-revoke", i as u64, process_id, 0);
@@ -717,16 +708,12 @@ pub(crate) fn verify_two_service_publications_with(
     let idx_a = service_index(service_a)?;
     let idx_b = service_index(service_b)?;
     let mut check_b = Some(check_b);
-    let seq1 = SERVICE_PUBLICATION_SEQ.load(Ordering::Acquire);
-    let owner_pair = if seq1 & 1 == 0 {
-        let ep_a = SERVICE_ENDPOINTS[idx_a].load(Ordering::Acquire);
-        let owner_a = SERVICE_ENDPOINT_OWNERS[idx_a].load(Ordering::Acquire);
-        let epoch_a = SERVICE_ENDPOINT_EPOCHS[idx_a].load(Ordering::Acquire);
-        let ep_b = SERVICE_ENDPOINTS[idx_b].load(Ordering::Acquire);
-        let owner_b = SERVICE_ENDPOINT_OWNERS[idx_b].load(Ordering::Acquire);
-        let epoch_b = SERVICE_ENDPOINT_EPOCHS[idx_b].load(Ordering::Acquire);
-        core::sync::atomic::compiler_fence(Ordering::AcqRel);
-        if SERVICE_PUBLICATION_SEQ.load(Ordering::Acquire) == seq1 {
+    let owner_pair = if let Some(seq1) = SERVICE_PUBLICATION_SEQ.read_begin() {
+        let a = service_publication_words(idx_a).load_raw();
+        let b = service_publication_words(idx_b).load_raw();
+        let (ep_a, owner_a, epoch_a) = (a.endpoint, a.owner, a.epoch);
+        let (ep_b, owner_b, epoch_b) = (b.endpoint, b.owner, b.epoch);
+        if SERVICE_PUBLICATION_SEQ.read_validate(seq1) {
             if ep_a == 0 || owner_a == 0 || epoch_a != expected_epoch_a || ep_b == 0 || owner_b == 0 || epoch_b == 0 {
                 return None;
             }
@@ -764,10 +751,6 @@ pub(crate) fn verify_two_service_publications_with(
     (!multitask::is_user_process_exiting(owner_a)
         && !multitask::is_user_process_exiting(owner_b))
         .then_some((owner_a, owner_b))
-}
-
-fn next_service_endpoint_epoch(current: u64) -> Option<u64> {
-    current.checked_add(1).filter(|next| *next != 0)
 }
 
 fn rootd_bootstrap_owner_allows(sealed_owner: u64, candidate: u64) -> bool {
@@ -1031,12 +1014,9 @@ fn forget_cached_service_grants(process_id: u64) {
 
 /// Called only while `SERVICE_ENDPOINT_REGISTRY_MUTATION` is held.
 fn advance_service_endpoint_epoch(index: usize) -> Result<u64, i64> {
-    let current = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Relaxed);
-    let next = next_service_endpoint_epoch(current).ok_or(LINUX_EOVERFLOW)?;
-    // ORDERING: Release pairs with the Acquire epoch loads of the lock-free
-    // stable_published_service_endpoint readers; the Relaxed read above is
-    // safe because the registry lock serializes every writer of this slot.
-    SERVICE_ENDPOINT_EPOCHS[index].store(next, Ordering::Release);
+    let (current, next) = service_publication_words(index)
+        .advance_epoch()
+        .ok_or(LINUX_EOVERFLOW)?;
     if current != 0 {
         multitask::drop_ipc_transfers_for_service_epoch(index as u64, current);
     }
@@ -1266,11 +1246,9 @@ fn revoke_service_endpoint_publication(service_id: u64) -> LinuxResult<()> {
         return Err(LINUX_EPERM);
     }
     // ORDERING: epoch read first, then Release clears endpoint -> owner -> caps.
-    let pub_seq_guard = PublicationSeqWriteGuard::begin();
+    let pub_seq_guard = SERVICE_PUBLICATION_SEQ.begin();
     let retired_epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-    SERVICE_ENDPOINTS[index].store(0, Ordering::Release);
-    SERVICE_ENDPOINT_OWNERS[index].store(0, Ordering::Release);
-    SERVICE_ENDPOINT_CAPS[index].store(0, Ordering::Release);
+    service_publication_words(index).clear();
     if service_id == linux_abi::IPC_SERVICE_LINUX_SYSCALLD {
         // ORDERING: Release pairs with the Acquire fallback load in linux_syscall_endpoint.
         LINUX_SYSCALL_ENDPOINT.store(0, Ordering::Release);
@@ -1339,7 +1317,7 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
     if !service_authorization_is_current(authorization) {
         return Err(LINUX_EAGAIN);
     }
-    let pub_seq_guard = PublicationSeqWriteGuard::begin();
+    let pub_seq_guard = SERVICE_PUBLICATION_SEQ.begin();
     // ORDERING: lock held; Acquire pairs with the Release seal store below, whose
     // only writer is this serialized path.
     let sealed_rootd_owner = ROOTD_BOOTSTRAP_OWNER.load(Ordering::Acquire);
@@ -1359,19 +1337,21 @@ fn register_service_endpoint_publication(service_id: u64, endpoint: u64) -> Linu
     if let Some(publication) = network_publication.as_mut() {
         publication.reset_predecessor();
     }
-    // ORDERING: caps then owner Release stores precede the endpoint commit below.
-    SERVICE_ENDPOINT_CAPS[index].store(authorization.capability.to_wire(), Ordering::Release);
-    SERVICE_ENDPOINT_OWNERS[index].store(process_id, Ordering::Release);
-    if authorization.capability.contains(ServiceCapability::PagerPolicy) {
-        // ORDERING: Release publishes the pager owner before its endpoint
-        // becomes visible, so a mapping that can reach the pager transport
-        // already observes which process must be excluded from it.
-        PAGER_POLICY_OWNER.store(process_id, Ordering::Release);
-    }
-    // Publish the endpoint last. Acquire readers that observe it also observe
-    // the rootd-authorized owner and capability written above.
-    // ORDERING: Release endpoint store is the commit point for the writes above.
-    SERVICE_ENDPOINTS[index].store(endpoint, Ordering::Release);
+    // Caps and owner first, the endpoint last: Acquire readers that observe the
+    // endpoint also observe the rootd-authorized owner and capability.
+    service_publication_words(index).commit(
+        authorization.capability.to_wire(),
+        process_id,
+        endpoint,
+        || {
+            if authorization.capability.contains(ServiceCapability::PagerPolicy) {
+                // ORDERING: Release publishes the pager owner before its endpoint
+                // becomes visible, so a mapping that can reach the pager transport
+                // already observes which process must be excluded from it.
+                PAGER_POLICY_OWNER.store(process_id, Ordering::Release);
+            }
+        },
+    );
     if service_id == linux_abi::IPC_SERVICE_LINUX_SYSCALLD {
         // ORDERING: Release mirror pairs with the Acquire fallback in linux_syscall_endpoint.
         LINUX_SYSCALL_ENDPOINT.store(endpoint, Ordering::Release);
@@ -2563,7 +2543,9 @@ fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
                 .filter(|&(raw, owner, _)| raw == endpoint.raw() && owner == process_id)
                 .ok_or(LINUX_EPERM)?)
         } else { None };
-        let tx_epoch = net_publication.filter(|_| super::stream_tx::enabled()).map(|(_, _, epoch)| epoch);
+        let tx_epoch = net_publication
+            .filter(|_| super::stream_tx::enabled() || super::stream_tx::udp::enabled())
+            .map(|(_, _, epoch)| epoch);
         let net_wait = if let Some(expected) = net_publication.filter(|_| !stream_only) {
             let progress = if tx_space { PacketProgress::TransmitSpace } else { PacketProgress::Receive };
             kernel_io_manager::api::network::prepare_endpoint_net_wait(progress, || {
@@ -3903,14 +3885,15 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
 /// A spurious `true` costs one extra loop through the pager's receive path and
 /// nothing else. A missed `true` costs a full reply deadline, which is why the
 /// flag is published *before* the wake rather than instead of it.
-static PAGER_CONTROL_REQUEST_PENDING: AtomicBool = AtomicBool::new(false);
+mod pager_control_request;
+static PAGER_CONTROL_REQUEST_PENDING: pager_control_request::PagerControlRequest =
+    pager_control_request::PagerControlRequest::new();
 
 /// Consumes the pending-control-request edge. Called by the rendezvous wait
 /// after it has armed, so no request published before the arm is lost.
 pub(super) fn take_pending_pager_control_request() -> bool {
-    // ORDERING: AcqRel pairs with the publisher's Release store, so observing
-    // the edge also observes the enqueued request behind it.
-    PAGER_CONTROL_REQUEST_PENDING.swap(false, Ordering::AcqRel)
+    // The arm/recheck pair is store-buffering: see `pager_control_request`.
+    PAGER_CONTROL_REQUEST_PENDING.take()
 }
 
 pub(crate) fn enqueue_call_and_wake(
@@ -4233,10 +4216,10 @@ fn enqueue_wake_after_published(
             // caller would spend its whole reply deadline. The rendezvous wait
             // re-checks this flag after arming, which closes that window the
             // same way the fault re-check closes the fault one.
-            // ORDERING: Release pairs with the AcqRel swap in
-            // take_pending_pager_control_request; set before the wake so the
-            // re-check after arming cannot miss it.
-            PAGER_CONTROL_REQUEST_PENDING.store(true, Ordering::Release);
+            // The SeqCst fence inside `publish` pairs with the one in
+            // take_pending_pager_control_request; the edge is published before
+            // the lookup of the armed worker so the re-check cannot miss it.
+            PAGER_CONTROL_REQUEST_PENDING.publish();
             true
         }
         && let Some(pager_task_id) =

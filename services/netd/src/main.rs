@@ -348,6 +348,9 @@ struct InetReadiness {
     /// The peer's FIN was received: reads return EOF and `POLLRDHUP` is set.
     rx_closed: bool,
     error: bool,
+    /// Fused TCP cursors or the UDP RX published head, zero without a ring.
+    /// Progress must be observable even if a reader already drained the batch.
+    fused_progress: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -451,10 +454,13 @@ impl SocketOptions {
     }
 }
 
+mod stream_cursor;
 mod stream_tx;
+mod udp_rx;
 
 struct NetState {
     stream_tx: stream_tx::StreamTx,
+    udp_rx: udp_rx::RxRings,
     netlink_sockets: SocketTable<NetlinkSocket>,
     inet_sockets: SocketTable<InetSocket>,
     inet: Option<InetStack>,
@@ -472,6 +478,7 @@ impl NetState {
     fn new() -> Self {
         Self {
             stream_tx: stream_tx::StreamTx::default(),
+            udp_rx: udp_rx::RxRings::default(),
             netlink_sockets: SocketTable::new(),
             inet_sockets: SocketTable::new(),
             inet: None,

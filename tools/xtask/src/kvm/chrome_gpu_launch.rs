@@ -7,10 +7,43 @@ const CHROME_GPU_PASS: &str =
     "rustos-chrome-webgl: pass 8 fenced virgl frames, exact center and corner pixels, 8 exact occlusion queries";
 const CHROME_GPU_EXTERNAL_DRAW: &str = "rustos-dvm-display: virgl-dmabuf draw submitted";
 const CHROME_GPU_LAUNCH_PROFILE: &str = "profile=chrome-gpu-diagnostic-v1";
+const CHROME_4K_VIDEO: &str = "system/registry/system/chrome-4k-probe.webm";
+const CHROME_4K_PASS: &str = "rustos-chrome-4k: pass ";
+
+fn chrome_4k_results(log: &str) -> Result<Vec<&str>> {
+    if let Some(reason) = chrome_gpu_probe_failure(log) {
+        bail!("{reason}");
+    }
+    let mut results = log.lines().filter_map(|line| {
+        let offset = line.find("rustos-chrome-4k: ")?;
+        let result = &line[offset..];
+        let end = result.find('"').unwrap_or(result.len());
+        Some(result[..end].trim_end_matches('\\'))
+    }).collect::<Vec<_>>();
+    results.dedup();
+    let mut summaries = results.iter().filter_map(|line| line.strip_prefix(CHROME_4K_PASS));
+    let fields = summaries.next().context("Chrome did not report a complete 4K playback window")?;
+    let metric = |name: &str| -> Option<u64> {
+        fields.split_ascii_whitespace().find_map(|field| {
+            let (key, value) = field.split_once('=')?;
+            (key == name).then(|| value.parse().ok()).flatten()
+        })
+    };
+    if summaries.next().is_some()
+        || !metric("media_ms").is_some_and(|n| (8000..=10_000).contains(&n))
+        || !metric("wall_ms").is_some_and(|n| (1..=30_000).contains(&n))
+        || !metric("presented").is_some_and(|n| n > 0)
+        || !matches!((metric("total"), metric("dropped")), (Some(total), Some(dropped)) if total > dropped)
+    {
+        bail!("Chrome reported inconsistent 4K playback counters: {fields}");
+    }
+    Ok(results)
+}
 
 fn chrome_gpu_probe_failure(log: &str) -> Option<String> {
     log.lines().find(|line| {
         line.contains("rustos-chrome-webgl: fail ")
+            || line.contains("rustos-chrome-4k: fail ")
             || line.contains("Exiting GPU process due to errors during initialization")
             || line.contains("GPU process exited unexpectedly")
     }).map(str::to_owned)
@@ -105,6 +138,21 @@ mod chrome_gpu_launch_tests {
         assert!(verify_chrome_gpu_launch(&local.replace(CHROME_GPU_PASS, "Chrome GPU probe pass")).is_err());
         assert!(verify_chrome_gpu_launch(&format!("{local}\nrustos-chrome-webgl: fail context-lost")).is_err());
         assert!(verify_chrome_gpu_launch(&local.replace(launch, "no launch")).is_err());
+    }
+
+    #[test]
+    fn video_probe_requires_a_complete_measured_interval() {
+        let report = r#"user-debug payload=[INFO:CONSOLE] \"rustos-chrome-4k: pass media_ms=8000 wall_ms=8017 total=480 dropped=212 presented=469\""#;
+        assert_eq!(chrome_4k_results(&format!("{report}\n{report}")).unwrap(), [
+            "rustos-chrome-4k: pass media_ms=8000 wall_ms=8017 total=480 dropped=212 presented=469",
+        ]);
+        assert!(chrome_4k_results(&report.replace("media_ms=8000", "media_ms=10")).is_err());
+        assert!(chrome_4k_results(&report.replace("dropped=212", "dropped=481")).is_err());
+        assert!(chrome_4k_results(&format!("{report}\nrustos-chrome-4k: fail timeout")).is_err());
+        let parse = |args: &[&str]| parse_smoke_options(args.iter().copied().map(str::to_owned));
+        assert!(parse(&["--chrome-video-threads", "8"]).is_err());
+        assert!(parse(&["--chrome-4k-probe", "clip.webm", "--screendump", "pic.ppm"]).is_err());
+        assert_eq!(parse(&["--chrome-4k-probe", "clip.webm", "--chrome-video-threads", "8"]).unwrap().chrome_video_threads, Some(8));
     }
 
     #[test]

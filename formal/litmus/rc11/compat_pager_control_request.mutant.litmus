@@ -1,0 +1,16 @@
+C CompatPagerControlRequestMutant
+"Without the publisher's SeqCst fence the flag store may still be buffered when the armed lookup runs, so both sides miss"
+{ flag=0; armed=0; }
+
+P0(atomic_int *flag, atomic_int *armed) {
+    atomic_store_explicit(flag, 1, memory_order_release);
+    int woke = atomic_load_explicit(armed, memory_order_acquire);
+}
+
+P1(atomic_int *flag, atomic_int *armed) {
+    atomic_store_explicit(armed, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    int got = atomic_exchange_explicit(flag, 0, memory_order_acq_rel);
+}
+
+exists (0:woke=0 /\ 1:got=0)

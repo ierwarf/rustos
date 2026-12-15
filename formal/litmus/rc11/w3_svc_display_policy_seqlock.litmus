@@ -1,0 +1,21 @@
+C W3SvcDisplayPolicySeqlock
+"DisplayPolicyCell::publish opens an odd seqlock window + Release fence before Relaxed field stores; try_read Acquire-loads even seq, Relaxed-loads fields, issues Acquire fence, then re-reads seq: a validated read cannot combine an unchanged even seq with a newly stored field"
+{ seq=0; width=1; expected=0; }
+
+P0(atomic_int *seq, atomic_int *width, int *expected) {
+    int locked = atomic_compare_exchange_strong_explicit(seq, expected, 1, memory_order_acq_rel, memory_order_acquire);
+    if (locked) {
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(width, 2, memory_order_relaxed);
+        atomic_store_explicit(seq, 2, memory_order_release);
+    }
+}
+
+P1(atomic_int *seq, atomic_int *width) {
+    int s1 = atomic_load_explicit(seq, memory_order_acquire);
+    int w = atomic_load_explicit(width, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    int s2 = atomic_load_explicit(seq, memory_order_relaxed);
+}
+
+exists ((1:s1=0 /\ 1:w=2 /\ 1:s2=0) \/ (1:s1=2 /\ 1:w=1 /\ 1:s2=2))

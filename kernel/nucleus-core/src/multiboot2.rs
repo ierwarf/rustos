@@ -12,14 +12,17 @@ use boot_protocol::{
     FramebufferInfo, NucleusImageInfo, rng_seed_usable,
 };
 
+#[path = "multiboot2_walk.rs"]
+mod walk;
+
 const MULTIBOOT2_BOOTLOADER_MAGIC: u32 = 0x36d7_6289;
-const PAGE_SIZE: u64 = 4096;
+const PAGE_SIZE: u64 = walk::PAGE_SIZE;
 const MAX_BOOT_MEMORY_REGIONS: usize = 256;
 const CPUID_RDRAND: u32 = 1 << 30;
 const CPUID_RDSEED: u32 = 1 << 18;
 const HARDWARE_RNG_RETRIES: usize = 128;
 
-const TAG_END: u32 = 0;
+const TAG_END: u32 = walk::MB2_TAG_END;
 const TAG_MODULE: u32 = 3;
 const TAG_MMAP: u32 = 6;
 const TAG_FRAMEBUFFER: u32 = 8;
@@ -29,10 +32,10 @@ const TAG_EFI_MMAP: u32 = 17;
 const TAG_LOAD_BASE_ADDR: u32 = 21;
 const EARLY_SYSTEM_MODULE_CMDLINE: &[u8] = b"rustos-early-system";
 
-#[repr(C)]
-struct RawTag {
-    ty: u32,
-    size: u32,
+#[derive(Clone, Copy)]
+struct TagView {
+    ptr: *const u8,
+    size: usize,
 }
 
 #[repr(C, packed)]
@@ -238,7 +241,7 @@ impl Tags {
     unsafe fn new(addr: usize) -> Self {
         // SAFETY: the caller names a readable Multiboot2 info structure.
         let total_size = unsafe { ptr::read_unaligned(addr as *const u32) } as usize;
-        if total_size < 16 {
+        if total_size < walk::MB2_MIN_TOTAL_SIZE || addr.checked_add(total_size).is_none() {
             fatal();
         }
         Self {
@@ -252,14 +255,12 @@ impl Tags {
         // Only direct-RGB (type 1) framebuffers are admitted, and only that
         // type carries the colour-info tail. The whole struct is read below,
         // so a shorter tag would be read past its end.
-        if (tag.size as usize) < size_of::<RawFramebufferTag>()
-            || tag.size as usize > self.total_size
-        {
+        if tag.size < size_of::<RawFramebufferTag>() || tag.size > self.total_size {
             return None;
         }
         // SAFETY: `find_tag` bounded the tag inside the info structure and
         // the size check above covers every byte of `RawFramebufferTag`.
-        let raw = unsafe { ptr::read_unaligned(tag as *const RawTag as *const RawFramebufferTag) };
+        let raw = unsafe { ptr::read_unaligned(tag.ptr.cast::<RawFramebufferTag>()) };
         if raw.framebuffer_type != 1 || raw.bpp != 24 && raw.bpp != 32 {
             return None;
         }
@@ -297,22 +298,24 @@ impl Tags {
             return None;
         }
         // SAFETY: `tag.size >= 16` was checked; the read is inside the tag.
-        let entry_size = unsafe {
-            ptr::read_unaligned((tag as *const RawTag).cast::<u8>().add(8).cast::<u32>())
-        };
-        if (entry_size as usize) < size_of::<RawMmapEntry>() {
+        let entry_size = unsafe { ptr::read_unaligned(tag.ptr.add(8).cast::<u32>()) } as usize;
+        if entry_size < size_of::<RawMmapEntry>() {
             return None;
         }
         let mut count = 0usize;
-        let mut cursor = tag as *const RawTag as usize + 16;
-        let end = tag as *const RawTag as usize + tag.size as usize;
-        while cursor + entry_size as usize <= end && count < output.len() {
-            // SAFETY: the loop condition keeps `entry_size >= 24` bytes inside the tag.
-            let raw = unsafe { ptr::read_unaligned(cursor as *const RawMmapEntry) };
+        let mut offset = 16usize;
+        while let Some(next_offset) =
+            walk::step_entry(offset, tag.size, entry_size, size_of::<RawMmapEntry>())
+        {
+            if count >= output.len() {
+                break;
+            }
+            // SAFETY: `step_entry` keeps `entry_size >= 24` bytes inside `[0, tag.size)`.
+            let raw = unsafe { ptr::read_unaligned(tag.ptr.add(offset).cast::<RawMmapEntry>()) };
             if let Some(region) = memory_region_from_range(raw.addr, raw.len, raw.ty) {
                 append_region(output, &mut count, region);
             }
-            cursor += entry_size as usize;
+            offset = next_offset;
         }
         Some(count)
     }
@@ -324,28 +327,30 @@ impl Tags {
         if tag.size < 16 {
             return None;
         }
-        let header = tag as *const RawTag as usize;
         // SAFETY: `find_tag` bounded `size >= 16` bytes inside the structure.
-        let descr_size = unsafe { ptr::read_unaligned((header + 8) as *const u32) } as usize;
+        let descr_size = unsafe { ptr::read_unaligned(tag.ptr.add(8).cast::<u32>()) } as usize;
         if descr_size < 32 {
             return None;
         }
 
         let mut count = 0usize;
-        let mut cursor = header + 16;
-        let end = header + tag.size as usize;
-        while cursor + descr_size <= end && count < output.len() {
-            // SAFETY: the loop condition keeps a full `descr_size >= 32` byte
+        let mut offset = 16usize;
+        while let Some(next_offset) = walk::step_entry(offset, tag.size, descr_size, 32) {
+            if count >= output.len() {
+                break;
+            }
+            // SAFETY: `step_entry` keeps a full `descr_size >= 32` byte
             // descriptor inside the tag, covering offsets 0, 8 and 24.
-            let ty = unsafe { ptr::read_unaligned(cursor as *const u32) };
+            let entry_ptr = unsafe { tag.ptr.add(offset) };
+            let ty = unsafe { ptr::read_unaligned(entry_ptr.cast::<u32>()) };
             // SAFETY: as above.
-            let phys_start = unsafe { ptr::read_unaligned((cursor + 8) as *const u64) };
+            let phys_start = unsafe { ptr::read_unaligned(entry_ptr.add(8).cast::<u64>()) };
             // SAFETY: as above.
-            let page_count = unsafe { ptr::read_unaligned((cursor + 24) as *const u64) };
+            let page_count = unsafe { ptr::read_unaligned(entry_ptr.add(24).cast::<u64>()) };
             if let Some(region) = efi_memory_region(ty, phys_start, page_count) {
                 append_region(output, &mut count, region);
             }
-            cursor += descr_size;
+            offset = next_offset;
         }
         Some(count)
     }
@@ -354,7 +359,7 @@ impl Tags {
         self.find_tag(TAG_ACPI_NEW)
             .or_else(|| self.find_tag(TAG_ACPI_OLD))
             // SAFETY: address arithmetic inside a tag `find_tag` bounded (size >= 8).
-            .map(|tag| unsafe { (tag as *const RawTag).cast::<u8>().add(8) as u64 })
+            .map(|tag| unsafe { tag.ptr.add(8) as u64 })
     }
 
     /// Copies the loader's RSDP out of its information structure.
@@ -373,24 +378,22 @@ impl Tags {
         };
         // The RSDP follows the 8-byte tag header, and `find_tag` has already
         // bounded `size` inside the information structure.
-        let available = (tag.size as usize).saturating_sub(size_of::<RawTag>());
+        let available = tag.size.saturating_sub(walk::MB2_TAG_HEADER_BYTES);
         let len = available.min(ACPI_RSDP_MAX_BYTES);
-        // SAFETY: `find_tag` admitted this tag with `cursor + size <= end`, so
-        // `len` bytes after the header are inside the loader structure, which
+        // SAFETY: `find_tag` admitted this tag with `offset + size <= total_size`,
+        // so `len` bytes after the header are inside the loader structure, which
         // is still intact at parse time - this runs before any allocation.
-        let payload =
-            unsafe { core::slice::from_raw_parts((tag as *const RawTag).cast::<u8>().add(8), len) };
+        let payload = unsafe { core::slice::from_raw_parts(tag.ptr.add(8), len) };
         bytes[..len].copy_from_slice(payload);
         (bytes, len as u32)
     }
 
     fn load_base_addr(&self) -> Option<u32> {
         let tag = self.find_tag(TAG_LOAD_BASE_ADDR)?;
-        if tag.size as usize >= size_of::<RawLoadBaseTag>() {
+        if tag.size >= size_of::<RawLoadBaseTag>() {
             Some(
                 // SAFETY: the size check above covers `RawLoadBaseTag`.
-                unsafe { ptr::read_unaligned(tag as *const RawTag as *const RawLoadBaseTag) }
-                    .load_base_addr,
+                unsafe { ptr::read_unaligned(tag.ptr.cast::<RawLoadBaseTag>()) }.load_base_addr,
             )
         } else {
             None
@@ -402,48 +405,60 @@ impl Tags {
         Some(EarlySystemImage { ptr, len })
     }
 
+    fn read_tag_header(&self, offset: usize) -> (u32, u32) {
+        // SAFETY: `walk_tags_with` only invokes this when `offset + 8 <= self.total_size`
+        // and `Tags::new` verified `self.base + self.total_size` does not overflow.
+        let ptr = (self.base + offset) as *const u8;
+        let ty = unsafe { ptr::read_unaligned(ptr.cast::<u32>()) };
+        let size = unsafe { ptr::read_unaligned(ptr.add(4).cast::<u32>()) };
+        (ty, size)
+    }
+
     fn module_range_by_cmdline(&self, expected_cmdline: &[u8]) -> Option<(u64, u64)> {
-        let mut cursor = self.base + 8;
-        let end = self.base.checked_add(self.total_size)?;
         let mut found = None;
-        while cursor + size_of::<RawTag>() <= end {
-            // SAFETY: the loop condition keeps a full tag header inside the structure.
-            let tag = unsafe { &*(cursor as *const RawTag) };
-            if tag.ty == TAG_END {
-                break;
-            }
-            if tag.size < size_of::<RawTag>() as u32 || cursor + tag.size as usize > end {
-                return None;
-            }
-            if tag.ty == TAG_MODULE
-                && let Some(range) = self.module_range_from_tag(tag, expected_cmdline)
-            {
-                if found.is_some() {
-                    return None;
+        let mut duplicate = false;
+        let valid = walk::walk_tags_with(
+            self.total_size,
+            |offset| self.read_tag_header(offset),
+            |tag| {
+                if tag.ty == TAG_MODULE {
+                    let view = TagView {
+                        ptr: (self.base + tag.offset) as *const u8,
+                        size: tag.size,
+                    };
+                    if let Some(range) = self.module_range_from_tag(view, expected_cmdline) {
+                        if found.is_some() {
+                            duplicate = true;
+                            return false;
+                        }
+                        found = Some(range);
+                    }
                 }
-                found = Some(range);
-            }
-            cursor = align_up(cursor + tag.size as usize, 8)?;
+                true
+            },
+        );
+        if !valid || duplicate {
+            return None;
         }
         found
     }
 
-    fn module_range_from_tag(&self, tag: &RawTag, expected_cmdline: &[u8]) -> Option<(u64, u64)> {
-        if (tag.size as usize) < size_of::<RawModuleTag>() + expected_cmdline.len() {
+    fn module_range_from_tag(&self, tag: TagView, expected_cmdline: &[u8]) -> Option<(u64, u64)> {
+        if tag.size < size_of::<RawModuleTag>().checked_add(expected_cmdline.len())? {
             return None;
         }
         // SAFETY: the size check above covers `RawModuleTag`.
-        let raw = unsafe { ptr::read_unaligned(tag as *const RawTag as *const RawModuleTag) };
+        let raw = unsafe { ptr::read_unaligned(tag.ptr.cast::<RawModuleTag>()) };
         let start = u64::from(raw.mod_start);
         let end = u64::from(raw.mod_end);
         if end <= start {
             return None;
         }
-        let cmdline_start = tag as *const RawTag as usize + size_of::<RawModuleTag>();
-        let cmdline_len = tag.size as usize - size_of::<RawModuleTag>();
+        let cmdline_len = tag.size - size_of::<RawModuleTag>();
         // SAFETY: `cmdline_len` is the tag size minus the fixed header, inside the tag.
-        let cmdline =
-            unsafe { core::slice::from_raw_parts(cmdline_start as *const u8, cmdline_len) };
+        let cmdline = unsafe {
+            core::slice::from_raw_parts(tag.ptr.add(size_of::<RawModuleTag>()), cmdline_len)
+        };
         let cmdline = cmdline.split(|byte| *byte == 0).next().unwrap_or(cmdline);
         if cmdline != expected_cmdline {
             return None;
@@ -451,40 +466,31 @@ impl Tags {
         Some((start, end - start))
     }
 
-    fn find_tag(&self, ty: u32) -> Option<&RawTag> {
-        let mut cursor = self.base + 8;
-        let end = self.base.checked_add(self.total_size)?;
-        while cursor + size_of::<RawTag>() <= end {
-            // SAFETY: the loop condition keeps a full tag header inside the structure.
-            let tag = unsafe { &*(cursor as *const RawTag) };
-            if tag.ty == TAG_END {
-                break;
-            }
-            if tag.size < size_of::<RawTag>() as u32 || cursor + tag.size as usize > end {
-                return None;
-            }
-            if tag.ty == ty {
-                return Some(tag);
-            }
-            cursor = align_up(cursor + tag.size as usize, 8)?;
-        }
-        None
+    fn find_tag(&self, ty: u32) -> Option<TagView> {
+        let mut found = None;
+        let valid = walk::walk_tags_with(
+            self.total_size,
+            |offset| self.read_tag_header(offset),
+            |tag| {
+                if tag.ty == ty {
+                    found = Some(TagView {
+                        ptr: (self.base + tag.offset) as *const u8,
+                        size: tag.size,
+                    });
+                    return false;
+                }
+                true
+            },
+        );
+        valid.then_some(found).flatten()
     }
 }
 
 fn memory_region_from_range(phys_start: u64, len: u64, ty: u32) -> Option<BootMemoryRegion> {
-    if len == 0 {
-        return None;
-    }
-    let aligned_start = align_up_u64(phys_start, PAGE_SIZE)?;
-    let end = phys_start.checked_add(len)?;
-    let aligned_end = end / PAGE_SIZE * PAGE_SIZE;
-    if aligned_end <= aligned_start {
-        return None;
-    }
+    let (aligned_start, page_count) = walk::multiboot_range_pages(phys_start, len)?;
     Some(BootMemoryRegion {
         phys_start: aligned_start,
-        page_count: (aligned_end - aligned_start) / PAGE_SIZE,
+        page_count,
         kind: match ty {
             1 => BootMemoryKind::Usable,
             3 => BootMemoryKind::AcpiReclaim,
@@ -501,10 +507,9 @@ fn memory_region_from_range(phys_start: u64, len: u64, ty: u32) -> Option<BootMe
 /// descriptor could wrap `phys_start + pages * 4096` in the consumers of the
 /// published map.
 fn efi_memory_region(ty: u32, phys_start: u64, page_count: u64) -> Option<BootMemoryRegion> {
-    if page_count == 0 || !phys_start.is_multiple_of(PAGE_SIZE) {
+    if !walk::efi_range_valid(phys_start, page_count) {
         return None;
     }
-    phys_start.checked_add(page_count.checked_mul(PAGE_SIZE)?)?;
     Some(BootMemoryRegion {
         phys_start,
         page_count,
@@ -566,18 +571,6 @@ const fn empty_boot_info() -> BootInfo {
         _reserved_storage_bootstrap: [0; 2],
         early_system_image: EarlySystemImage::empty(),
     }
-}
-
-fn align_up(value: usize, align: usize) -> Option<usize> {
-    value
-        .checked_add(align - 1)
-        .map(|value| value & !(align - 1))
-}
-
-fn align_up_u64(value: u64, align: u64) -> Option<u64> {
-    value
-        .checked_add(align - 1)
-        .map(|value| value / align * align)
 }
 
 fn multiboot2_entry64_addr() -> u64 {

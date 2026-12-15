@@ -322,7 +322,7 @@ pub mod console {
 /// Render RPC to the DVM's virtio-gpu worker. Mechanism only: admission of
 /// which process may open a render node is Ring3 policy upstream.
 pub mod gpu_rpc {
-    pub use crate::io::dvm_gpu_rpc::{GpuRpcError, GpuRpcReply};
+    pub use crate::io::dvm_gpu_rpc::{GpuRpcCall, GpuRpcError, GpuRpcReply};
 
     pub fn ready() -> bool {
         crate::io::dvm_gpu_rpc::ready()
@@ -405,6 +405,29 @@ pub mod gpu_rpc {
             payload,
             response,
         )
+    }
+
+    /// Publish without waiting; see `dvm_gpu_rpc::submit_for_generation`.
+    pub fn submit_for_generation(
+        expected_generation: u64,
+        context: u32,
+        op: u16,
+        args: [u64; 12],
+        payload: &[u8],
+        response_capacity: usize,
+    ) -> Result<GpuRpcCall, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::submit_for_generation(
+            expected_generation,
+            context,
+            op,
+            args,
+            payload,
+            response_capacity,
+        )
+    }
+
+    pub fn wait_for_generation(call: GpuRpcCall, response: &mut [u8]) -> Result<(GpuRpcReply, u64), GpuRpcError> {
+        crate::io::dvm_gpu_rpc::wait_for_generation(call, response)
     }
 
     pub fn pause() {

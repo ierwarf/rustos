@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod admission;
+mod executor_gate;
 mod slow_queue;
 
 use alloc::collections::{BTreeMap, VecDeque};
@@ -910,7 +911,8 @@ fn fork_completion_epoch() -> u32 {
 mod pool {
     use super::admission::{self, SLOW_EXEC, SLOW_EXECUTORS};
     use super::SLOW_QUEUE;
-    use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use super::executor_gate::ExecutorGate;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     const EXECUTOR_STACKS: usize = SLOW_EXECUTORS as usize;
     const STACK_BYTES: usize = 256 * 1024;
@@ -930,7 +932,7 @@ mod pool {
     static mut STACKS: [Stack; EXECUTOR_STACKS] = [const { Stack([0; STACK_BYTES]) }; EXECUTOR_STACKS];
     static STACK_STATE: [AtomicU32; EXECUTOR_STACKS] = [const { AtomicU32::new(STACK_FREE) }; EXECUTOR_STACKS];
     /// Executors that are running or reserved for spawn and have not retired.
-    static LIVE_EXECUTORS: AtomicUsize = AtomicUsize::new(0);
+    static GATE: ExecutorGate = ExecutorGate::new();
     static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 
     /// Enables spawning; called once the endpoint is serving.
@@ -939,25 +941,10 @@ mod pool {
         PUBLISHED.store(endpoint, Ordering::Release);
     }
 
-    /// An executor's idle-exit decision. Returns `true` (and has already left
-    /// `LIVE_EXECUTORS`) only when the queue is empty.
-    ///
-    /// Dekker pairing with `ensure_executors`: the retiring executor publishes
-    /// its departure and then re-reads the queue; a producer publishes the job
-    /// and then reads the executor count. Both sides fence, so either the
-    /// executor sees the new job and stays, or the producer sees the departure
-    /// and spawns a replacement. A queued job is never stranded.
+    /// An executor's idle-exit decision (see `executor_gate`): `true` only when
+    /// the queue is empty and the executor has already left the live count.
     fn retire_if_idle() -> bool {
-        if SLOW_QUEUE.len() != 0 {
-            return false;
-        }
-        LIVE_EXECUTORS.fetch_sub(1, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-        if SLOW_QUEUE.len() != 0 {
-            LIVE_EXECUTORS.fetch_add(1, Ordering::SeqCst);
-            return false;
-        }
-        true
+        GATE.retire_if_idle(|| SLOW_QUEUE.len())
     }
 
     fn current_executor_index() -> usize {
@@ -1017,30 +1004,16 @@ mod pool {
         if PUBLISHED.load(Ordering::Acquire) == 0 {
             return;
         }
-        fence(Ordering::SeqCst);
-        loop {
-            let need = admission::executors_needed(SLOW_QUEUE.len(), SLOW_EXEC.in_flight());
-            let live = LIVE_EXECUTORS.load(Ordering::SeqCst);
-            if live >= need {
-                return;
-            }
-            // Reserve the slot first so concurrent producers never spawn more
-            // than `need`.
-            if LIVE_EXECUTORS
-                .compare_exchange(live, live + 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                continue;
-            }
-            if !spawn_one() {
-                LIVE_EXECUTORS.fetch_sub(1, Ordering::SeqCst);
-                super::refuse_unstarted_jobs_if_unstaffed(
-                    &SLOW_QUEUE,
-                    || LIVE_EXECUTORS.load(Ordering::SeqCst) != 0,
-                    super::reply_slow_job,
-                );
-                return;
-            }
+        let staffed = GATE.ensure(
+            || admission::executors_needed(SLOW_QUEUE.len(), SLOW_EXEC.in_flight()),
+            spawn_one,
+        );
+        if !staffed {
+            super::refuse_unstarted_jobs_if_unstaffed(
+                &SLOW_QUEUE,
+                || GATE.live() != 0,
+                super::reply_slow_job,
+            );
         }
     }
 

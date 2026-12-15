@@ -1001,7 +1001,7 @@ impl HandleTable {
             let overlap_start = start.max(region_start);
             let overlap_end = end.min(region_end);
             if overlap_start < overlap_end {
-                segments.push((overlap_start, overlap_end - overlap_start));
+                segments.push((overlap_start, overlap_end));
             }
         }
 

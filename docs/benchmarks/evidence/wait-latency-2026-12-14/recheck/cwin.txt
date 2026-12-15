@@ -1,0 +1,17 @@
+winlat: start cpus=8 qpc_hz=10000000
+winlat: case=qpc n=20000 p50_ns=500 p90_ns=600 p99_ns=600 max_ns=33900 mean_ns=538
+winlat: case=sleep_0 n=2000 p50_ns=1100 p90_ns=1200 p99_ns=1300 max_ns=27700 mean_ns=1160 early=0
+winlat: case=sleep_1ms n=300 p50_ns=28400 p90_ns=58900 p99_ns=142000 max_ns=243500 mean_ns=38366 early=0
+winlat: case=sleep_10ms n=50 p50_ns=60000 p90_ns=134400 p99_ns=203800 max_ns=203800 mean_ns=72370 early=0
+winlat: case=wait_event_timeout_1ms n=300 p50_ns=37500 p90_ns=74200 p99_ns=330000 max_ns=1197200 mean_ns=47808 early=0
+winlat: case=waitable_timer_periodic_1ms n=500 p50_ns=42100 p90_ns=71100 p99_ns=151700 max_ns=337300 mean_ns=46723 missed=1
+winlat: case=event_pingpong_threads n=3000 p50_ns=29900 p90_ns=35000 p99_ns=126500 max_ns=2898000 mean_ns=36346
+winlat: case=srw_condvar_pingpong_threads n=3000 p50_ns=29400 p90_ns=36500 p99_ns=124700 max_ns=3105900 mean_ns=36641
+winlat: case=thread_create_join n=300 p50_ns=373700 p90_ns=958400 p99_ns=3214200 max_ns=3934300 mean_ns=517066
+winlat: case=event_pingpong_processes n=3000 p50_ns=28000 p90_ns=38400 p99_ns=126900 max_ns=737400 mean_ns=33111
+winlat: case=process_create_wait n=30 p50_ns=11488900 p90_ns=18213800 p99_ns=21095500 max_ns=21095500 mean_ns=12325860
+winlat: case=file_write_64k n=300 p50_ns=22300 p90_ns=103800 p99_ns=172900 max_ns=2049200 mean_ns=51886
+winlat: case=file_read_64k n=300 p50_ns=19000 p90_ns=28200 p99_ns=50600 max_ns=152200 mean_ns=20885
+winlat: case=file_open_close n=300 p50_ns=24100 p90_ns=76500 p99_ns=152100 max_ns=196400 mean_ns=36817
+winlat: done cases=14 failed=0
+xtask: parallel KVM boot passed (RustOS + Linux DVM)

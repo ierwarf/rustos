@@ -93,28 +93,38 @@ fn readiness_wait(
 /// both the protocol and close timers. The owner is the only ring consumer.
 fn run_readiness_turn() -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
     let mut state = lock_net_state_quiet();
-    let (_, more_tx_pre) = if stream_tx::enabled() {
-        state.drain_stream_tx()
-    } else {
-        (false, false)
-    };
+    // Deferred FINs exist even in builds without an application stream ring.
+    let (_, more_tx_pre) = state.drain_stream_tx();
     let now = StdInstant::now();
     let smol = smol_instant_at(now);
     let consumer_ready = state.inet.is_some();
     let mut outcome = state.inet.as_mut().map_or(BudgetOutcome::IDLE, |stack| {
         stack.poll_owner_budget_at(INET_READINESS_POLL_BUDGET, now, smol)
     });
-    if stream_tx::enabled() {
-        let (rx_moved, wake_egress, more_rx) = state.drain_stream_rx();
-        let (tx_moved_post, more_tx_post) = state.drain_stream_tx();
-        if wake_egress || tx_moved_post {
-            if let Some(stack) = state.inet.as_mut() {
-                outcome.tx_blocked |= stack.flush_stream_egress(smol);
-            }
+    let (rx_moved, wake_egress, more_rx) = if stream_tx::enabled() {
+        state.drain_stream_rx()
+    } else {
+        (false, false, false)
+    };
+    let (tx_moved_post, more_tx_post) = state.drain_stream_tx();
+    if wake_egress || tx_moved_post {
+        if let Some(stack) = state.inet.as_mut() {
+            outcome.tx_blocked |= stack.flush_stream_egress(smol);
         }
-        outcome.ingress |= rx_moved;
-        outcome.exhausted |= (more_tx_pre || more_tx_post || more_rx) && !outcome.tx_blocked;
-        state.record_readiness_changes();
+    }
+    let (udp_moved, udp_refill) = state.drain_udp_rx();
+    outcome.ingress |= rx_moved || udp_moved;
+    outcome.exhausted |= udp_refill || ((more_tx_pre || more_tx_post || more_rx) && !outcome.tx_blocked);
+    if stream_tx::enabled() {
+        state.fuse_local_streams();
+    }
+    state.record_readiness_changes();
+    // Egress after the stack pass (stream data, a reopened window's update)
+    // reflects local segments into loopback; only an ingress pass delivers
+    // them. No ring event or timer is due for them, so without another turn
+    // they would wait for the idle backstop.
+    if state.inet.as_ref().is_some_and(InetStack::loopback_pending) {
+        outcome.exhausted |= !outcome.tx_blocked;
     }
     let timer = state.inet.as_mut().and_then(|stack| {
         let protocol = stack
@@ -239,9 +249,9 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
         } else {
             local_budget_ms
         };
-        // Only the owner handles stream backlog. Polling hardware still
-        // needs the stream level in the endpoint arm/recheck protocol.
-        let with_net = owner && (turns.uses_network_wait() || stream_tx::enabled());
+        // Only the owner handles socket-ring backlog. Polling hardware still
+        // needs the ring credit level in the endpoint arm/recheck protocol.
+        let with_net = owner && (turns.uses_network_wait() || stream_tx::enabled() || udp_rx::enabled());
         let received = match idle_budget_ms {
             // Do not park when another stack turn is already owed. Give IPC
             // one chance first so continuous ring work cannot starve requests.

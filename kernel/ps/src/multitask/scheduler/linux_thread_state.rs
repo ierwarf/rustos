@@ -91,6 +91,7 @@ pub(super) fn prepare_exec(
         state.signal_mask = cell.state.map(|state| state.signal_mask).unwrap_or(0);
         state.pending_signals = 0;
         state.pending_sigchld_events = 0;
+        state.sigwait_set = 0;
     }
 }
 

@@ -52,7 +52,7 @@ use rustos_user_abi::syscall::{
 };
 use vfsd::bulk_plan::{chunk_bytes, chunk_count, chunk_span, is_parallel_read, ChunkCursor};
 use vfsd::pool_start::PoolStart;
-use vfsd::snapshot_pipeline::{StageHost, StageToken};
+use vfsd::snapshot_pipeline::{StageHost, StageStart, StageToken};
 
 use super::block::{call_storaged_bulk, storage_request};
 use super::futex_park::{futex_wait, futex_wake, PARK_BACKSTOP_NS};
@@ -280,13 +280,14 @@ extern "C" fn lane_entry() -> ! {
 // Pipeline stage threads
 // ---------------------------------------------------------------------------
 
-const STAGE_IDLE: u32 = 0;
-const STAGE_READY: u32 = 1;
-const STAGE_RUNNING: u32 = 2;
-const STAGE_DONE: u32 = 3;
+#[path = "stage_slot.rs"]
+mod stage_slot;
+use stage_slot::{
+    observe, publish_ready, reset_idle, rollback_start, run_stage, try_claim_stage_stack, STACK_FREE, STAGE_DONE, STAGE_IDLE,
+};
 
 #[derive(Clone, Copy)]
-struct TaskPtr(*const (dyn Fn() + Sync));
+struct TaskPtr(*const (dyn Fn(StageStart) + Sync));
 
 /// One started stage task: `IDLE -> READY -> RUNNING -> DONE -> IDLE`. The slot
 /// index is also the index of the static stack the stage thread runs on.
@@ -308,8 +309,6 @@ static STAGE_SLOTS: [StageSlot; STAGE_THREADS] = [const {
     }
 }; STAGE_THREADS];
 
-const STACK_FREE: u32 = 0;
-const STACK_BUSY: u32 = 1;
 /// A stage stack is BUSY from the starter's claim until the stage thread's last
 /// instruction before `exit` (see [`exit_releasing_stack`]); only then may
 /// another stage thread run on it.
@@ -325,29 +324,12 @@ static STAGE_STACK_STATE: [AtomicU32; STAGE_THREADS] =
 /// needed for the ~0.5 s of one snapshot must not stay resident.
 pub(super) struct StageThreads;
 
-/// A worker's exit and its parent's join are independent acknowledgements.
-/// FREE proves the old thread no longer uses the stack; IDLE proves join has
-/// cleared its task pointer and can no longer reset the next generation.
-fn try_claim_stage_stack(stack: &AtomicU32, stage: &AtomicU32) -> bool {
-    if stack.compare_exchange(STACK_FREE, STACK_BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return false;
-    }
-    // Check after claiming the stack: an IDLE observation before the CAS could
-    // precede an entire competing task generation and become stale.
-    if stage.load(Ordering::Acquire) == STAGE_IDLE {
-        true
-    } else {
-        stack.store(STACK_FREE, Ordering::Release);
-        false
-    }
-}
-
 // SAFETY: `start` stores the task pointer in a slot that exactly one stage
 // thread runs once; `join` returns only after that run reached DONE and the
 // thread no longer touches the task, and the pipeline joins before the borrowed
 // task is dropped (the `StageHost` contract).
 unsafe impl StageHost for StageThreads {
-    unsafe fn start(&self, task: &(dyn Fn() + Sync)) -> Option<StageToken> {
+    unsafe fn start(&self, task: &(dyn Fn(StageStart) + Sync)) -> Option<StageToken> {
         let index = STAGE_STACK_STATE.iter().enumerate().position(|(index, stack)| {
             try_claim_stage_stack(stack, &STAGE_SLOTS[index].state)
         })?;
@@ -355,11 +337,11 @@ unsafe impl StageHost for StageThreads {
         // writer; the subsequent IDLE check acquired the prior join's reset.
         unsafe {
             *STAGE_SLOTS[index].task.get() = Some(TaskPtr(core::mem::transmute::<
-                &(dyn Fn() + Sync),
-                *const (dyn Fn() + Sync + 'static),
+                &(dyn Fn(StageStart) + Sync),
+                *const (dyn Fn(StageStart) + Sync + 'static),
             >(task)));
         }
-        STAGE_SLOTS[index].state.store(STAGE_READY, Ordering::Release);
+        publish_ready(&STAGE_SLOTS[index].state);
         // SAFETY: one static stack's one-past-the-end address, claimed above.
         let stack_top = unsafe {
             core::ptr::addr_of_mut!(STAGE_STACKS[index])
@@ -369,8 +351,7 @@ unsafe impl StageHost for StageThreads {
         if super::snapshot_worker::spawn_thread_on_stack(stack_top, stage_entry).is_err() {
             // SAFETY: no thread was started, so the slot is still ours alone.
             unsafe { *STAGE_SLOTS[index].task.get() = None };
-            STAGE_SLOTS[index].state.store(STAGE_IDLE, Ordering::Release);
-            STAGE_STACK_STATE[index].store(STACK_FREE, Ordering::Release);
+            rollback_start(&STAGE_SLOTS[index].state, &STAGE_STACK_STATE[index]);
             return None;
         }
         Some(StageToken(index))
@@ -379,7 +360,7 @@ unsafe impl StageHost for StageThreads {
     fn join(&self, token: StageToken) {
         let slot = &STAGE_SLOTS[token.0];
         loop {
-            let state = slot.state.load(Ordering::Acquire);
+            let state = observe(&slot.state);
             if state == STAGE_DONE {
                 break;
             }
@@ -389,7 +370,7 @@ unsafe impl StageHost for StageThreads {
         // next start requires both this IDLE reset and the thread's FREE
         // publication, regardless of which acknowledgement happens first.
         unsafe { *slot.task.get() = None };
-        slot.state.store(STAGE_IDLE, Ordering::Release);
+        reset_idle(&slot.state);
     }
 
     fn wait(&self, word: &AtomicU32, expected: u32) {
@@ -444,22 +425,26 @@ fn exit_releasing_stack(_state: &AtomicU32) -> ! {
 extern "C" fn stage_entry() -> ! {
     let index = current_stage_index();
     let slot = &STAGE_SLOTS[index];
-    // The starter published READY before the clone, so this cannot fail.
-    if slot
-        .state
-        .compare_exchange(STAGE_READY, STAGE_RUNNING, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        if super::SNAPSHOT_WORKER_DEMOTED.load(Ordering::Acquire) {
-            super::snapshot_worker::demote_current_thread_or_exit("snapshot-stage");
-        }
-        // SAFETY: the READY -> RUNNING CAS made this thread the slot's sole
-        // runner, and Acquire orders the starter's task store before it.
-        let task = unsafe { (*slot.task.get()).expect("READY slot has a task") };
-        // SAFETY: valid until `join` observes DONE (the `StageHost` contract).
-        unsafe { (*task.0)() };
-        // ORDERING: Release publishes every effect of the task to `join`.
-        slot.state.store(STAGE_DONE, Ordering::Release);
+    // The starter published READY before the clone, so the claim cannot fail.
+    // A failed demotion must not end the thread here: `join` would wait for a
+    // DONE that never comes and the stack would stay BUSY. The thread hands the
+    // stage back to the pipeline (`StageStart::Refused`) and finishes normally.
+    let ran = run_stage(
+        &slot.state,
+        || {
+            !super::SNAPSHOT_WORKER_DEMOTED.load(Ordering::Acquire)
+                || super::snapshot_worker::demote_current_thread("snapshot-stage")
+        },
+        |fit| {
+            // SAFETY: the READY -> RUNNING CAS made this thread the slot's sole
+            // runner, and Acquire orders the starter's task store before it.
+            let task = unsafe { (*slot.task.get()).expect("READY slot has a task") };
+            let start = if fit { StageStart::Run } else { StageStart::Refused };
+            // SAFETY: valid until `join` observes DONE (the `StageHost` contract).
+            unsafe { (*task.0)(start) };
+        },
+    );
+    if ran {
         futex_wake(&slot.state, 1);
     }
     exit_releasing_stack(&STAGE_STACK_STATE[index])
@@ -468,6 +453,7 @@ extern "C" fn stage_entry() -> ! {
 #[cfg(test)]
 mod stage_reuse_tests {
     use super::*;
+    use super::stage_slot::STACK_BUSY;
 
     #[test]
     fn exited_stack_cannot_be_reused_before_the_previous_join() {

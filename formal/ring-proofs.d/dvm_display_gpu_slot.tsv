@@ -1,0 +1,14 @@
+# GPU-DVM atlas submission slot: FREE/WRITING/SUBMITTED claim word and capability words, against the real lifecycle.
+source	dvm_display_gpu_slot	root	0	loom,shuttle	kernel/io-manager/src/io/dvm_display/gpu_slot.rs	GPU atlas slot claim, publication, single-retirer and reset protocol
+rule	dvm_display_gpu_slot	pub(super)	pub
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display.rs	if !GPU_SLOTS[slot].claim_write() {
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display.rs	|| !GPU_SLOTS[slot].publish_submitted()
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display.rs	match GPU_SLOTS[slot].claim_retire() {
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display.rs	GPU_SLOTS[slot].clear_capability();
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display.rs	GPU_SLOTS[slot].release();
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display/peer.rs	GPU_SLOTS[slot].clear_capability();
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display/peer.rs	GPU_SLOTS[slot].release();
+proof	dvm-display-gpu-slot-publish	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_publication_exposes_complete_capability	a retirer that claims SUBMITTED observes the complete staged capability words and payload
+proof	dvm-display-gpu-slot-reuse	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_reuse_cannot_see_or_lose_to_stale_retirement	a reclaimed slot sees cleared words and payload, and stale retirement cannot wipe the new submission
+proof	dvm-display-gpu-slot-single-retirer	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_two_retirers_claim_once	two completion queriers retire a SUBMITTED slot at most once and a lost claim leaks nothing
+proof	dvm-display-gpu-slot-reset	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_reset_waits_for_every_lifecycle_claim	epoch reset runs only after every submit/query lifecycle claim dropped and leaves a cleared FREE slot
