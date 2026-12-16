@@ -223,7 +223,7 @@ static mut VFS_RESPONSE_SLOT: VfsIpcResponse = VfsIpcResponse {
     op: 0,
     status: 0,
     handle_kind: 0,
-    reserved0: 0,
+    reply_flags: 0,
     payload_len: 0,
     remote_id: 0,
     value: 0,

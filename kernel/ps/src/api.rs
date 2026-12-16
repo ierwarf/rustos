@@ -109,7 +109,8 @@ pub use crate::user::handles::{
     register_new_inet_socket_transfer, take_deferred_ipc_transfer_drops, take_ipc_transfer_entries,
     ConsoleHandle, ConsoleStreamKind, DisplaySurfaceHandle, FileHandleSeekError,
     FileHandleSeekWhence, HandleEntry, HandleTable, InetSocketHandle, IpcTransferRegistryError,
-    KernelHandle, KernelVfsHandle, KernelVfsObject, RemoteVfsHandle, RemoteVfsHandleKind,
+    KernelHandle, KernelVfsHandle, KernelVfsObject, RemoteVfsAttrStamp, RemoteVfsHandle,
+    RemoteVfsHandleKind,
     TransferredHandleEntry, VfsDirectoryEntry, VfsDirectoryEntryKind, VfsDirectoryHandle,
     FD_CLOEXEC, FIRST_DYNAMIC_FD, MAX_DYNAMIC_FD,
 };

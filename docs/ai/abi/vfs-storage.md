@@ -884,8 +884,14 @@ the read-only accelerator; TmpFs has it (next section).
   `CommercialMaxProtocolHeader.flags & COMMERCIAL_MAX_STORAGED_DISK_MASK` (only
   storaged block ops may set it). storaged's read-ahead engine, clean-cache proof
   and page cache serve disk 0 only; other disks use one direct request per call
-  (no read-ahead). vfsd's `BootBlockDevice::open_disk(n)` has no page cache or
-  cache proof for n != 0. The Linux relay maps disk N to the Nth admitted storage
+  (no read-ahead). With the default local (kernel) proof, vfsd's
+  `BootBlockDevice::open_disk(n)` takes a page cache and mount proof for every
+  disk: the kernel proof is bound to the storage generation all disks of the
+  transport share. Volumes on disks behind the OS disk bind Ring 0 file pages
+  clean-only (`MountEntry::dirty_cache = false`): boot-disk dirty recovery runs
+  at `C:` admission, before later disks mount, so a recovered dirty page of
+  another disk would have no target. The legacy storaged proof RPC
+  (`RUSTOS_VFS_RPC_READ_PROOF`) still answers for disk 0 only. The Linux relay maps disk N to the Nth admitted storage
   controller in PCI-path order and checks each device's geometry and read-only
   state against its own record, so a missing or extra controller, or any geometry
   mismatch, fails closed. Same-size swaps of two disks are not detected (no
@@ -1002,6 +1008,27 @@ the read-only accelerator; TmpFs has it (next section).
   grouped) does not authorize replay on this mount: further writes and barriers
   fail until a remount establishes a new owner. `fsync` still sends the real
   device barrier.
+- **Ring 0 attribute and path-metadata caches.** `vfsd` grants
+  `VFS_OPEN_AUX_ATTR_CACHE` (OR-ed onto a regular file's seek grant) when
+  `fstat`/`fstatfs` read only node or path state, and sets
+  `VFS_REPLY_FLAG_PATH_CACHEABLE` in `VfsIpcResponse::reply_flags` on
+  `STATX`/`NEWFSTATAT`/`ACCESS`/`READLINKAT`/path-`STATFS` replies (errors
+  included) for an absolute path outside `/proc`, `/sys`, `/dev`, `/run` and
+  netd socket delegation. The kernel caches the description's `fstat`/`fstatfs`
+  replies and answers `lseek(SEEK_END)` from the cached size; path replies go
+  in a 256-slot table keyed by every request field `vfsd` may read
+  (op, flags, args, dirfd, credentials, path, payload). Each entry is valid
+  only for the coherence stamp it was fetched under
+  (`service_ops/vfs_attr_coherence.rs`): one generation per
+  `/partitions/<drive>` volume plus a global one, the `vfsd` endpoint epoch,
+  and no mutation in flight. Every non-pure VFS request, Ring 0 cached write
+  and socket-node bind brackets itself in a `MutationGuard` of its volume
+  (renames, links, mounts and unresolved targets use the global scope); a
+  mutation whose exchange failed disables caching until a later request is
+  answered (vfsd serves control requests in order). `open`, `close` and file
+  locks are never cached. `ipcbench`'s seek suite proves a write, truncate,
+  unlink and re-create through every cached route on `C:` and, when attached,
+  `D:` before timing.
 - **Proof-bound clean caches.** Vfsd's block owner may retain up to 32 MiB of
   clean physical blocks, including read-only media when the local proof is
   available. Clean FAT file pages can use that proof too, within the same

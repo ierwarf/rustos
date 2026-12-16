@@ -148,9 +148,11 @@ impl BootBlockDevice {
             .try_reserve_exact(write_words)
             .map_err(|_| ENOMEM)?;
         bulk_write_request.resize(write_words, 0);
-        // Only the boot disk has the clean-cache proof and the page cache that
-        // revalidates against it; other disks read straight through storaged.
-        let boot = disk == 0;
+        // The local (kernel) cache proof is bound to the storage generation
+        // every disk of this transport shares, so each disk gets the page
+        // cache and mount proof. The legacy storaged proof RPC answers for
+        // the boot disk only.
+        let boot = disk == 0 || uses_local_cache_proof();
         let mut device = Self {
             disk,
             disk_count: info.disk_count,
@@ -174,9 +176,18 @@ impl BootBlockDevice {
             uncertain_batch: false,
         };
         if boot && uses_local_cache_proof() {
-            device.mount_cache_proof = Some(query_cache_proof(info.generation).map_err(|error| {
-                if error == StorageError::WouldBlock { EAGAIN } else { EIO }
-            })?);
+            let proof = query_cache_proof(info.generation);
+            device.mount_cache_proof = if disk == 0 {
+                Some(proof.map_err(|error| {
+                    if error == StorageError::WouldBlock { EAGAIN } else { EIO }
+                })?)
+            } else {
+                // A later disk still mounts uncached without a proof.
+                proof.ok()
+            };
+            if device.mount_cache_proof.is_none() {
+                device.pages = None;
+            }
         }
         Ok(device)
     }
@@ -469,10 +480,10 @@ impl BlockDevice for BootBlockDevice {
     fn read_cache_proof(&mut self) -> IoResult<Option<u64>> {
         // Storaged publishes the same generation-bound proof for a read-only
         // device. Clean file pages can use it without granting write custody.
-        // Only the boot disk has a cache proof; any other disk reports none,
-        // which makes the FAT layer read it uncached instead of failing every
-        // read with WouldBlock for lack of a mount proof.
-        if self.disk != 0 || !uses_file_pages() {
+        // A disk opened without a mount proof (legacy RPC proof mode, disks
+        // behind the boot disk) reports none, which makes the FAT layer read
+        // it uncached instead of failing every read with WouldBlock.
+        if self.mount_cache_proof.is_none() || !uses_file_pages() {
             return Ok(None);
         }
         self.local_read_proof().map(Some)

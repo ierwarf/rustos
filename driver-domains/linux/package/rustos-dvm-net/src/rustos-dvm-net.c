@@ -313,10 +313,9 @@ static void open_tx_gso_socket(struct raw_endpoint *endpoint) {
     int ggso = query_ethtool_value("eth0", ETHTOOL_GGSO);
     int gtso = query_ethtool_value("eth0", ETHTOOL_GTSO);
     int gsg = query_ethtool_value("eth0", ETHTOOL_GSG);
-    if (ggso <= 0) {
-        relay_log("rustos-dvm-net: tx_gso disabled ggso=%d gtso=%d gsg=%d\n", ggso, gtso, gsg);
-        return;
-    }
+    /* A vnet-header GSO frame is segmented by the Linux stack when the NIC has
+     * no TSO (validate_xmit_skb), so a user-mode backend without offloads
+     * still receives 64 KiB hand-offs from RustOS instead of per-MTU slots. */
     int fd = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         relay_log("rustos-dvm-net: tx_gso socket failed errno=%d\n", errno);
@@ -344,7 +343,8 @@ static void open_tx_gso_socket(struct raw_endpoint *endpoint) {
     endpoint->tx_gso_fd = fd;
     endpoint->tx_gso_address = addr;
     endpoint->tx_caps = TX_CAP_GSO_TCPV4;
-    relay_log("rustos-dvm-net: tx_gso enabled ggso=%d gtso=%d gsg=%d\n", ggso, gtso, gsg);
+    relay_log("rustos-dvm-net: tx_gso enabled ggso=%d gtso=%d gsg=%d%s\n", ggso, gtso, gsg,
+              gtso > 0 ? "" : " segmentation=software");
 }
 
 static int raw_socket(struct raw_endpoint *endpoint) {
@@ -535,6 +535,15 @@ static void drain_tx(const struct raw_endpoint *raw, struct shared_net *net) {
         int tx_fd = batch_is_gso ? raw->tx_gso_fd : raw->fd;
         int sent = sendmmsg(tx_fd, tx_msgs, batch, MSG_DONTWAIT);
         if (sent > 0) {
+            if (batch_is_gso) {
+                static uint64_t gso_sent;
+                uint64_t before = gso_sent;
+                gso_sent += (uint64_t)sent;
+                /* Evidence that RustOS hand-offs reach the vnet-header socket:
+                 * log the first one, then each time the count doubles. */
+                if (before == 0 || __builtin_clzll(before) != __builtin_clzll(gso_sent))
+                    relay_log("rustos-dvm-net: tx_gso frames=%llu\n", (unsigned long long)gso_sent);
+            }
             net->last_tx_errno = 0;
             net->last_tx_is_gso = 0;
             net->tx_tail += (uint32_t)sent;

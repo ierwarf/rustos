@@ -81,6 +81,22 @@ pub fn syscall_linux_vfs_lseek(fd: u64, offset: i64, whence: u64) -> u64 {
                 });
             }
         }
+        if is_file && local && whence == linux_abi::SEEK_END && remote.attr_cacheable()
+            && super::vfs_attr_coherence::stable_stamp(
+                super::vfs_attr_coherence::Scope::of_path(remote.path_str()),
+            )
+                .is_some_and(|stamp| Some(stamp.provider_epoch) == observed_epoch)
+        {
+            // The coherent `fstat` reply carries the live length: a hit needs
+            // no provider turn, and a miss refills the cache for later seeks.
+            let bytes = remote_fstat_bytes(fd, &remote)?;
+            let stat = decode_exact_payload::<linux_abi::LinuxStat>(&bytes, bytes.len() as u32)?;
+            let len = u64::try_from(stat.st_size).map_err(|_| LINUX_EIO)?;
+            if ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD) != observed_epoch {
+                return Err(LINUX_EAGAIN);
+            }
+            return remote.description().update_live_cursor(|_| checked_local_seek(len, offset));
+        }
         let query_end = is_file && local && whence == linux_abi::SEEK_END
             && option_env!("RUSTOS_VFS_DURABLE_SEEK_END").is_none();
         let mut request = new_vfs_request(VFS_IPC_OP_LSEEK);
@@ -209,17 +225,42 @@ pub fn syscall_linux_vfs_fstat(fd: u64, stat_ptr: u64) -> u64 {
     linux_unit_result((|| {
         let remote = current_remote_vfs_handle(fd).ok_or(LINUX_EBADF)?;
         validate_user_write_as(stat_ptr, LINUX_STAT_SIZE)?;
-        let mut request = new_vfs_request(VFS_IPC_OP_FSTAT);
-        request.fd = fd;
-        request.remote_id = remote.remote_id();
-        let response = call_vfs_checked(&request)?;
-        copy_exact_payload_to_user_as(
-            stat_ptr,
-            &response.payload,
-            response.payload_len,
-            LINUX_STAT_SIZE,
-        )
+        let stat = remote_fstat_bytes(fd, &remote)?;
+        write_user_bytes_as(stat_ptr, &stat)
     })())
+}
+
+/// The provider's `fstat` reply for an open remote description, from the
+/// description's attribute cache when the coherence stamp still matches.
+pub(super) fn remote_fstat_bytes(
+    fd: u64,
+    remote: &multitask::RemoteVfsHandle,
+) -> LinuxResult<[u8; LINUX_STAT_SIZE]> {
+    let stamp = remote
+        .attr_cacheable()
+        .then(|| super::vfs_attr_coherence::stable_stamp(
+            super::vfs_attr_coherence::Scope::of_path(remote.path_str()),
+        ))
+        .flatten();
+    if let Some(bytes) = stamp.and_then(|stamp| remote.description().cached_stat(stamp)) {
+        return Ok(bytes);
+    }
+    let mut request = new_vfs_request(VFS_IPC_OP_FSTAT);
+    request.fd = fd;
+    request.remote_id = remote.remote_id();
+    let response = call_vfs_checked(&request)?;
+    let payload_len = response.payload_len as usize;
+    if payload_len != LINUX_STAT_SIZE || response.payload.len() < LINUX_STAT_SIZE {
+        return Err(LINUX_EIO);
+    }
+    let mut bytes = [0_u8; LINUX_STAT_SIZE];
+    bytes.copy_from_slice(&response.payload[..LINUX_STAT_SIZE]);
+    // Stored under the stamp taken before the request: any mutation that
+    // started since then has moved the generation and misses this entry.
+    if let Some(stamp) = stamp {
+        remote.description().store_stat(stamp, bytes);
+    }
+    Ok(bytes)
 }
 
 /// `ftruncate` on a descriptor without write access: `EINVAL` for a readable
@@ -491,14 +532,8 @@ pub fn syscall_linux_vfs_statx_str(
                     write_user_bytes_as(statx_ptr, &encode_linux_statx_from_stat(&stat))
                 }
                 Some(multitask::KernelHandle::RemoteVfs(remote)) => {
-                    let mut request = new_vfs_request(VFS_IPC_OP_FSTAT);
-                    request.fd = dirfd;
-                    request.remote_id = remote.remote_id();
-                    let response = call_vfs_checked(&request)?;
-                    let stat = decode_exact_payload::<linux_abi::LinuxStat>(
-                        &response.payload,
-                        response.payload_len,
-                    )?;
+                    let bytes = remote_fstat_bytes(dirfd, &remote)?;
+                    let stat = decode_exact_payload::<linux_abi::LinuxStat>(&bytes, bytes.len() as u32)?;
                     write_user_bytes_as(statx_ptr, &encode_linux_statx_from_stat(&stat))
                 }
                 _ => Err(LINUX_EBADF),
@@ -539,7 +574,7 @@ pub fn syscall_linux_vfs_statx_str(
         request.arg1 = mask;
         request.arg2 = u64::from(directory);
         populate_vfs_path_base(&mut request, remote_dirfd, remote_eff)?;
-        let response = call_vfs_checked(&request)?;
+        let response = call_vfs_path_query(&request)?;
         if let Some(result) = proc_identity::complete_stat(
             response.aux,
             flags,
@@ -633,7 +668,7 @@ pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, fl
         request.flags = flags as u32;
         request.arg2 = u64::from(directory);
         populate_vfs_path_base(&mut request, remote_dirfd, remote_eff)?;
-        let response = call_vfs_checked(&request)?;
+        let response = call_vfs_path_query(&request)?;
         if let Some(result) = proc_identity::complete_stat(
             response.aux,
             flags,
@@ -684,7 +719,7 @@ pub fn syscall_linux_vfs_readlinkat(
         proc_identity::attach_caller_exec_path(&mut request);
         request.arg0 = user_len as u64;
         populate_vfs_path_base(&mut request, remote_dirfd, remote_eff)?;
-        let response = call_vfs_checked(&request)?;
+        let response = call_vfs_path_query(&request)?;
         if let Some(resolved) = proc_identity::complete_readlink(response.aux) {
             let target = resolved?;
             let bytes = target.as_bytes();
@@ -751,7 +786,7 @@ pub fn syscall_linux_vfs_access(dirfd: u64, path_ptr: u64, mode: u64, flags: u64
         request.flags = flags as u32;
         request.arg0 = mode;
         populate_vfs_path_base(&mut request, remote_dirfd, remote_eff)?;
-        let response = call_vfs_checked(&request)?;
+        let response = call_vfs_path_query(&request)?;
         if let Some(result) = proc_identity::complete_access(response.aux, mode) {
             return super::vfs_socket::kernel_vfs_result(result);
         }
@@ -1245,7 +1280,7 @@ pub(crate) fn kernel_vfs_statfs_path(
     let mut request = new_vfs_request(VFS_IPC_OP_STATFS);
     request.arg0 = 0;
     populate_vfs_path_base(&mut request, linux_abi::AT_FDCWD as u64, &remote_path)?;
-    decode_vfs_statfs_response(&call_vfs_checked(&request)?)
+    decode_vfs_statfs_response(&call_vfs_path_query(&request)?)
 }
 
 pub(crate) fn kernel_vfs_fstatfs(
@@ -1257,11 +1292,24 @@ pub(crate) fn kernel_vfs_fstatfs(
         return Ok(vfs_statfs_to_wire(desc.statfs()));
     }
     if let Some(remote) = current_remote_vfs_handle(fd) {
+        let stamp = remote
+            .attr_cacheable()
+            .then(|| super::vfs_attr_coherence::stable_stamp(
+            super::vfs_attr_coherence::Scope::of_path(remote.path_str()),
+        ))
+            .flatten();
+        if let Some(wire) = stamp.and_then(|stamp| remote.description().cached_statfs(stamp)) {
+            return Ok(wire);
+        }
         let mut request = new_vfs_request(VFS_IPC_OP_STATFS);
         request.arg0 = 1;
         request.fd = fd;
         request.remote_id = remote.remote_id();
-        return decode_vfs_statfs_response(&call_vfs_checked(&request)?);
+        let wire = decode_vfs_statfs_response(&call_vfs_checked(&request)?)?;
+        if let Some(stamp) = stamp {
+            remote.description().store_statfs(stamp, wire);
+        }
+        return Ok(wire);
     }
     if current_fd_exists(fd) {
         return Ok(rustos_user_abi::syscall::VfsStatFsWire {

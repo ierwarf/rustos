@@ -107,30 +107,19 @@ fn mapping_transition() -> bool {
 
 // Exercise real PTE/TLB removal, holes, and mixed owned/borrowed backing.
 // A second shared alias must survive removing the mixed range.
+//
+// The alias is mapped BEFORE the three-page range exists. Mapped afterwards, a
+// hint-less mmap may legally be placed in the one-page hole punched below, and
+// the MAP_FIXED overlay plus the final munmap would then destroy the alias
+// itself (observed as a SIGSEGV under Linux). Creating it first makes the
+// ranges disjoint by construction on every kernel.
 unsafe fn sparse_mapping_transition() -> bool {
     unsafe {
-        let base = libc::mmap(
-            ptr::null_mut(),
-            3 * 4096,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        if base == libc::MAP_FAILED {
-            return false;
-        }
-        let middle = base.cast::<u8>().add(4096).cast();
-        ptr::write_volatile(base.cast::<u8>(), 1);
-        ptr::write_volatile(base.cast::<u8>().add(8192), 2);
-        let holes = libc::munmap(middle, 4096) == 0 && libc::munmap(middle, 4096) == 0;
         let fd = libc::memfd_create(c"state-unmap".as_ptr(), libc::MFD_CLOEXEC);
         if fd < 0 {
-            libc::munmap(base, 3 * 4096);
             return false;
         }
-        let sized = libc::ftruncate(fd, 4096) == 0;
-        let alias = if sized {
+        let alias = if libc::ftruncate(fd, 4096) == 0 {
             libc::mmap(
                 ptr::null_mut(),
                 4096,
@@ -142,21 +131,41 @@ unsafe fn sparse_mapping_transition() -> bool {
         } else {
             libc::MAP_FAILED
         };
-        let mapped = alias != libc::MAP_FAILED
-            && libc::mmap(
-                middle,
-                4096,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
-                0,
-            ) == middle;
+        if alias == libc::MAP_FAILED {
+            libc::close(fd);
+            return false;
+        }
+        let base = libc::mmap(
+            ptr::null_mut(),
+            3 * 4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if base == libc::MAP_FAILED {
+            libc::munmap(alias, 4096);
+            libc::close(fd);
+            return false;
+        }
+        let middle = base.cast::<u8>().add(4096).cast();
+        ptr::write_volatile(base.cast::<u8>(), 1);
+        ptr::write_volatile(base.cast::<u8>().add(8192), 2);
+        let holes = libc::munmap(middle, 4096) == 0 && libc::munmap(middle, 4096) == 0;
+        let mapped = libc::mmap(
+            middle,
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            fd,
+            0,
+        ) == middle;
         if mapped {
             ptr::write_volatile(middle.cast::<u8>(), 0x5a);
         }
         let removed = libc::munmap(base, 3 * 4096) == 0;
         let valid = mapped && removed && ptr::read_volatile(alias.cast::<u8>()) == 0x5a;
-        let alias_removed = alias == libc::MAP_FAILED || libc::munmap(alias, 4096) == 0;
+        let alias_removed = libc::munmap(alias, 4096) == 0;
         libc::close(fd);
         holes && valid && alias_removed
     }

@@ -1627,6 +1627,10 @@ pub const VFS_OPEN_AUX_PINNED_FILE_SEEK: u64 = 1 << 18;
 /// This directory exposes positioned pages. A replacement provider validates
 /// the restored description and uses the supplied kernel cookie, not its own.
 pub const VFS_OPEN_AUX_POSITIONED_DIR: u64 = 1 << 19;
+/// OR-ed onto a regular file's seek grant: its `fstat`/`fstatfs` replies do
+/// not depend on the caller (not a `/proc`/`/sys` snapshot), so the kernel
+/// may cache them per open description under its mutation generation.
+pub const VFS_OPEN_AUX_ATTR_CACHE: u64 = 1 << 20;
 pub const VFS_IPC_HANDLE_KIND_DIR: u16 = 2;
 pub const VFS_IPC_HANDLE_KIND_DEVICE: u16 = 3;
 pub const VFS_IPC_HANDLE_KIND_INOTIFY: u16 = 4;
@@ -3749,13 +3753,20 @@ pub struct VfsIpcResponse {
     pub op: u16,
     pub status: i32,
     pub handle_kind: u16,
-    pub reserved0: u16,
+    /// `VFS_REPLY_FLAG_*`; every other bit must be zero.
+    pub reply_flags: u16,
     pub payload_len: u32,
     pub remote_id: u64,
     pub value: u64,
     pub aux: u64,
     pub payload: [u8; VFS_IPC_PAYLOAD_CAPACITY],
 }
+
+/// Set by `vfsd` on a `STATX`/`NEWFSTATAT`/`ACCESS`/`READLINKAT`/path-`STATFS` reply (success
+/// or error) for an absolute path whose answer depends only on the request's
+/// path, flags, arguments and credentials (never a `/proc`, `/sys` or socket
+/// node). The kernel may then reuse it until a VFS mutation intervenes.
+pub const VFS_REPLY_FLAG_PATH_CACHEABLE: u16 = 1;
 
 /// Only these metadata requests assign `arg3` to reply format negotiation.
 pub const fn vfs_metadata_allows_exact_reply(op: u16) -> bool {
@@ -3795,7 +3806,7 @@ pub fn decode_vfs_small_read(bytes: &[u8], wanted: u64) -> Option<(i32, &[u8])> 
     let version = u16::from_ne_bytes(field(offset_of!(VfsIpcResponse, version), 2).try_into().ok()?);
     let op = u16::from_ne_bytes(field(offset_of!(VfsIpcResponse, op), 2).try_into().ok()?);
     let status = i32::from_ne_bytes(field(offset_of!(VfsIpcResponse, status), 4).try_into().ok()?);
-    let reserved = u16::from_ne_bytes(field(offset_of!(VfsIpcResponse, reserved0), 2).try_into().ok()?);
+    let reserved = u16::from_ne_bytes(field(offset_of!(VfsIpcResponse, reply_flags), 2).try_into().ok()?);
     let len = u32::from_ne_bytes(field(offset_of!(VfsIpcResponse, payload_len), 4).try_into().ok()?) as usize;
     let value = u64::from_ne_bytes(field(offset_of!(VfsIpcResponse, value), 8).try_into().ok()?);
     (version == VFS_IPC_ABI_VERSION && op == VFS_IPC_OP_PREAD64 && reserved == 0
@@ -3811,7 +3822,7 @@ impl Default for VfsIpcResponse {
             op: VFS_IPC_OP_OPENAT,
             status: 0,
             handle_kind: 0,
-            reserved0: 0,
+            reply_flags: 0,
             payload_len: 0,
             remote_id: 0,
             value: 0,

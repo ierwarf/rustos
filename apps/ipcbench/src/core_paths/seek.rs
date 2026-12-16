@@ -158,10 +158,84 @@ fn directory_page_samples() -> Option<Vec<u64>> {
     })
 }
 
+/// RustOS caches provider attribute replies (`fstat`, path `stat`/`access`,
+/// `SEEK_END`) for persistent-volume files. Prove a write, truncate, unlink
+/// and re-create are visible through every cached route before timing it.
+/// `Some(false)` means the volume is not writable here, so nothing was shown.
+fn remote_attr_coherence() -> Option<bool> {
+    // `C:` is the OS disk's data volume; `D:` (when attached) may sit on
+    // another disk, whose clean pages are cached read-only.
+    let mut shown = false;
+    for path in [c"/partitions/C/ipcbench-attr.tmp", c"/partitions/D/ipcbench-attr.tmp"] {
+        shown |= remote_attr_coherence_at(path)?;
+    }
+    Some(shown)
+}
+
+fn remote_attr_coherence_at(path: &CStr) -> Option<bool> {
+    let size_of = |st: &libc::stat| st.st_size;
+    let path_size = || {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::stat(path.as_ptr(), &mut st) } == 0).then(|| size_of(&st))
+    };
+    let fd_size = |f: i32| {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(f, &mut st) } == 0).then(|| size_of(&st))
+    };
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC;
+    let Some(writer) = fd(unsafe { libc::open(path.as_ptr(), flags, 0o644) }) else {
+        crate::emit_line(&format!(
+            "ipcbench: remote-attr-coherence skipped path={} errno={}",
+            path.to_string_lossy(),
+            crate::last_errno()
+        ));
+        return Some(false);
+    };
+    let w = writer.as_raw_fd();
+    let reader = fd(unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) })?;
+    let r = reader.as_raw_fd();
+    // Prime every cache with the empty file first.
+    let primed = fd_size(w) == Some(0) && fd_size(r) == Some(0) && path_size() == Some(0)
+        && seek(r, 0, libc::SEEK_END) == 0;
+    let byte = [0x5au8];
+    let mut seen = [0u8; 1];
+    let grown = unsafe { libc::pwrite(w, byte.as_ptr().cast(), 1, 4095) } == 1
+        && fd_size(w) == Some(4096) && fd_size(r) == Some(4096) && path_size() == Some(4096)
+        && seek(r, 0, libc::SEEK_END) == 4096
+        // The reader's (possibly cached) data must show the writer's byte.
+        && unsafe { libc::pread(r, seen.as_mut_ptr().cast(), 1, 4095) } == 1
+        && seen == byte;
+    let shrunk = unsafe { libc::ftruncate(w, 1000) } == 0
+        && fd_size(r) == Some(1000) && path_size() == Some(1000)
+        && seek(r, -1, libc::SEEK_END) == 999;
+    drop(reader);
+    drop(writer);
+    let gone = unsafe { libc::unlink(path.as_ptr()) } == 0
+        && path_size().is_none()
+        && unsafe { libc::access(path.as_ptr(), libc::F_OK) } == -1;
+    let back = fd(unsafe { libc::open(path.as_ptr(), flags, 0o644) });
+    let recreated = back.is_some() && path_size() == Some(0)
+        && unsafe { libc::access(path.as_ptr(), libc::F_OK) } == 0;
+    drop(back);
+    unsafe { libc::unlink(path.as_ptr()) };
+    if primed && grown && shrunk && gone && recreated {
+        Some(true)
+    } else {
+        crate::emit_line(&format!(
+            "ipcbench: remote-attr-coherence FAILED path={} primed={primed} grown={grown} shrunk={shrunk} gone={gone} recreated={recreated}",
+            path.to_string_lossy()
+        ));
+        None
+    }
+}
+
 pub(super) fn run(khz: u64) {
     let path = crate::benchmark_executable();
+    // A stale cached attribute must fail the suite, not just skew a row.
+    let coherent = crate::linux_output() || remote_attr_coherence().is_some();
     for &name in contract::SEEK_PROBES {
         let result = match name {
+            _ if !coherent => None,
             "seek_end_immutable" => samples(contract::SEEK_IMMUTABLE_PATH, name),
             "seek_end_mutable" => mutable_eof_samples(),
             "seek_directory_page" => directory_page_samples(),

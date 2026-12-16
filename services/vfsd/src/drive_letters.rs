@@ -254,6 +254,46 @@ impl LetterBook {
     }
 }
 
+/// Lettered FAT volumes (`D:` and later, bit `letter - 'A'`) currently
+/// mounted. `C:` keeps its own flag in the request loop because its admission
+/// also waits for dirty-page recovery. Read lock-free by path fast paths that
+/// skip `/proc`/tmpfs/symlink handling for plain FAT volumes.
+static LETTERED_DATA_DRIVES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn note_lettered_drive(letter: char, mounted: bool) {
+    let Some(bit) = drive_bit(letter) else { return };
+    if mounted {
+        LETTERED_DATA_DRIVES.fetch_or(bit, core::sync::atomic::Ordering::Release);
+    } else {
+        LETTERED_DATA_DRIVES.fetch_and(!bit, core::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn forget_lettered_drives() {
+    LETTERED_DATA_DRIVES.store(0, core::sync::atomic::Ordering::Release);
+}
+
+fn drive_bit(letter: char) -> Option<u32> {
+    let upper = letter.to_ascii_uppercase();
+    upper.is_ascii_uppercase().then(|| 1u32 << (upper as u32 - 'A' as u32))
+}
+
+/// Whether `path` lies strictly inside a mounted lettered FAT volume
+/// (`/partitions/<L>/...`, `L` other than `C`).
+pub fn on_lettered_data_drive(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(DRIVES_ROOT).and_then(|rest| rest.strip_prefix('/')) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let (Some(letter), Some('/')) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    !letter.eq_ignore_ascii_case(&'C')
+        && drive_bit(letter).is_some_and(|bit| {
+            LETTERED_DATA_DRIVES.load(core::sync::atomic::Ordering::Acquire) & bit != 0
+        })
+}
+
 /// Mount point of `letter`.
 pub fn drive_mount_point(letter: char) -> String {
     let mut path = String::from(DRIVES_ROOT);
@@ -375,6 +415,12 @@ mod tests {
     #[test]
     fn letters_are_uppercase_mount_points() {
         assert_eq!(drive_mount_point('D'), "/partitions/D");
+        note_lettered_drive('e', true);
+        assert!(on_lettered_data_drive("/partitions/E/x") && on_lettered_data_drive("/partitions/e/x"));
+        assert!(!on_lettered_data_drive("/partitions/E") && !on_lettered_data_drive("/partitions/Ex/y"));
+        assert!(!on_lettered_data_drive("/partitions/C/x"), "C: has its own admission flag");
+        note_lettered_drive('E', false);
+        assert!(!on_lettered_data_drive("/partitions/E/x"));
         assert_eq!(drive_mount_point('c'), DRIVE_C_MOUNT);
     }
 

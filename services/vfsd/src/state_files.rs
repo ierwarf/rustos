@@ -313,6 +313,18 @@ impl VfsState {
                 } else {
                     device_access_for_path(handle.path.as_str())
                 };
+                if matches!(response.aux,
+                    rustos_user_abi::syscall::VFS_OPEN_AUX_KERNEL_SEEK
+                    | rustos_user_abi::syscall::VFS_OPEN_AUX_IMMUTABLE_SEEK
+                    | rustos_user_abi::syscall::VFS_OPEN_AUX_PINNED_FILE_SEEK)
+                    && !has_proc_snapshot(id)
+                    && !path.starts_with("/proc/")
+                    && !path.starts_with("/sys/")
+                {
+                    // `vfs_fstat`/`statfs` for these read only node or path
+                    // state, never the caller's identity.
+                    response.aux |= rustos_user_abi::syscall::VFS_OPEN_AUX_ATTR_CACHE;
+                }
                 write_vfs_payload_bytes(response, handle.path.as_bytes());
                 // After the payload write: it sets `value` to the payload
                 // length, which used to leave every open description's length
@@ -1441,9 +1453,14 @@ impl VfsState {
         let require_dir = request.arg2 == 1 || linux_abi::stat_path_requires_directory(raw);
         let follow = require_dir || request.flags & linux_abi::AT_SYMLINK_NOFOLLOW as u32 == 0;
         let statx = request.op == VFS_IPC_OP_STATX;
+        let cacheable = path_reply_cacheable(request, raw);
         let path = match self.resolve_path_follow(request, request.dirfd, raw, follow) {
             Ok(path) => path,
-            Err(errno) => { response.status = errno; return; }
+            Err(errno) => {
+                response.status = errno;
+                mark_path_reply_cacheable(response, cacheable && !path_has_dynamic_metadata(raw));
+                return;
+            }
         };
         if self.proc_path_stat(request, &path, statx, follow, response) {
             if require_dir && response.status == 0 && response.payload_len != 0 {
@@ -1459,6 +1476,7 @@ impl VfsState {
             }
             return;
         }
+        mark_path_reply_cacheable(response, cacheable && !path_has_dynamic_metadata(&path));
         match path_metadata(&path) {
             Ok(metadata) if require_dir && metadata.kind != RemoteKind::Directory => response.status = ENOTDIR,
             Ok(metadata) => {
@@ -1560,8 +1578,15 @@ impl VfsState {
             }
             Some(Ok(node)) => { if let Some(aux) = vfsd::proc_fs::kernel_only_delegate(node) { response.aux = aux; } },
             Some(Err(errno)) => response.status = errno,
-            None => response.status = path_metadata(&path)
-                .and_then(|m| check_metadata_permission(m, request, request.arg0 as u32, real)).err().unwrap_or(0),
+            None => {
+                response.status = path_metadata(&path)
+                    .and_then(|m| check_metadata_permission(m, request, request.arg0 as u32, real)).err().unwrap_or(0);
+                let raw = vfs_request_path(request).unwrap_or("");
+                mark_path_reply_cacheable(
+                    response,
+                    path_reply_cacheable(request, raw) && !path_has_dynamic_metadata(&path),
+                );
+            }
         }
     }
 
@@ -1686,12 +1711,16 @@ impl VfsState {
             None => {
                 // Memory-filesystem symlinks are read through the volume;
                 // anything else that exists is not a link (EINVAL).
+                let cacheable = vfs_request_path(request)
+                    .is_some_and(|raw| path_reply_cacheable(request, raw))
+                    && !path_has_dynamic_metadata(&path);
                 let mut storage = lock_vfs_storage();
                 if storage.tmpfs_owns(path.as_str()) {
                     match storage.readlink_path(path.as_str()) {
                         Ok(target) => write_vfs_payload_bytes(response, target.as_bytes()),
                         Err(errno) => response.status = errno,
                     }
+                    mark_path_reply_cacheable(response, cacheable);
                     return;
                 }
                 if path.starts_with("/sys/") {
@@ -1713,6 +1742,7 @@ impl VfsState {
                     Ok(_) => EINVAL,
                     Err(errno) => errno,
                 };
+                mark_path_reply_cacheable(response, cacheable);
                 return;
             }
         };
@@ -2241,6 +2271,14 @@ impl VfsState {
                 return;
             }
         };
+        if request.arg0 == 0 {
+            // Path form only; the descriptor form is cached per description.
+            let raw = vfs_request_path(request).unwrap_or("");
+            mark_path_reply_cacheable(
+                response,
+                path_reply_cacheable(request, raw) && !path_has_dynamic_metadata(&path),
+            );
+        }
         match lock_vfs_storage().statfs_path(path.as_str()) {
             Ok(wire) => {
                 let bytes = wire.to_bytes();
@@ -2667,4 +2705,25 @@ impl VfsState {
         }
     }
 
+}
+
+/// Whether a path-metadata reply depends only on what the kernel keys its
+/// cache by (path, flags, arguments, credentials): an absolute request path,
+/// no netd socket-namespace delegation.
+fn path_reply_cacheable(request: &VfsIpcRequest, raw: &str) -> bool {
+    raw.starts_with('/')
+        && request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE == 0
+}
+
+/// Synthetic trees whose metadata changes without a VFS request.
+fn path_has_dynamic_metadata(path: &str) -> bool {
+    ["/proc", "/sys", "/dev", "/run"].iter().any(|root| {
+        path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+fn mark_path_reply_cacheable(response: &mut VfsIpcResponse, cacheable: bool) {
+    if cacheable {
+        response.reply_flags |= rustos_user_abi::syscall::VFS_REPLY_FLAG_PATH_CACHEABLE;
+    }
 }

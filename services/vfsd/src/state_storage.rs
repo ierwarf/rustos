@@ -9,6 +9,15 @@ use vfsd::read_ahead::ReadAheadWindow;
 static DATA_FAT_MOUNTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// Whether `path` lies inside an admitted FAT data drive (`C:` after dirty
+/// recovery, or any mounted lettered drive): no `/proc`, tmpfs or symlink
+/// handling applies there.
+fn on_admitted_data_drive(path: &str) -> bool {
+    (DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
+        && path.starts_with("/partitions/C/"))
+        || vfsd::drive_letters::on_lettered_data_drive(path)
+}
+
 static SHARED_PATH_FILES: spin::Mutex<vfsd::tmpfs::SharedPathStore<CacheKey>> =
     spin::Mutex::new(vfsd::tmpfs::SharedPathStore::new());
 fn map_range_error(error: storage_core::file_io::RangeError) -> i32 {
@@ -128,9 +137,8 @@ impl VfsState {
         {
             return Err(EINVAL);
         }
-        if DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
-            && request.euid == 0
-            && path.starts_with("/partitions/C/")
+        if request.euid == 0
+            && on_admitted_data_drive(path)
             && !path.ends_with('/')
             && !path.contains("//")
             && !path.ends_with("/.")
@@ -318,8 +326,7 @@ impl VfsState {
 
         let mut mount_id = 0_u64;
         let mut reset_live_len = false;
-        let data_fast_mounted = DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
-            && path.starts_with("/partitions/C/");
+        let data_fast_mounted = on_admitted_data_drive(path);
         let tmpfs_owned = if data_fast_mounted
             || path == "/proc"
             || path.starts_with("/proc/")
@@ -872,8 +879,7 @@ impl VfsStorage {
         dest: &mut [u8],
     ) -> Result<usize, i32> {
         if mount_id == 0
-            && !(DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
-                && path.starts_with("/partitions/C/"))
+            && !on_admitted_data_drive(path)
         {
             if let Some(Ok(node)) = vfsd::proc_fs::lookup(path, pid) {
                 if vfsd::proc_fs::is_virtual_file(node) {
@@ -1854,15 +1860,18 @@ impl VfsStorage {
                 match BootBlockDevice::open_disk(disk) {
                     Ok(extra) if extra.generation == storage_epoch => {
                         let extra_read_only = extra.read_only;
+                        // The kernel clean-cache proof covers the storage
+                        // generation every disk of this transport shares, so
+                        // these volumes cache clean pages like `C:`. Dirty
+                        // pages stay on the boot disk (`MountEntry::dirty_cache`).
+                        let extra_ring0_cache = use_ring0_clean_cache && extra.mount_cache_proof.is_some();
                         let shared = SharedBlockDevice::new(extra, crate::futex_park::FAT_LOCK_PARK);
                         if let Err(errno) = self.mounts.mount_extra_disk(
                             shared,
                             extra_read_only,
                             storage_epoch,
-                            None,
-                            // File pages revalidate against the boot disk's
-                            // clean-cache proof, which other disks do not have.
-                            false,
+                            extra_ring0_cache.then_some(clean_cache::retire_hook as fn(u64, u64, u64)),
+                            !extra_ring0_cache,
                         ) {
                             debug_line(&format!(
                                 "vfsd: disk {disk} unavailable stage=partition-scan errno={errno}"
@@ -2270,6 +2279,8 @@ impl VfsStorage {
                         self.file_bytes_cache_bytes.saturating_sub(bytes.len());
                 }
             }
+            let allow_writable_bind = allow_writable_bind
+                && self.mounts.by_id(resolved.mount_id).is_some_and(|mount| mount.dirty_cache);
             if (allow_clean_bind || allow_writable_bind) && clean_cache::is_enabled() && remote_id != 0 {
                 let in_shared = {
                     let mut shared = SHARED_PATH_FILES.lock();

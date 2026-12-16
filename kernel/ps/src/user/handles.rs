@@ -289,6 +289,28 @@ pub struct RemoteVfsOpenDescription {
     /// close, exec-cloexec or process exit, so the device needs no fd-keyed
     /// registry that could go stale.
     device_state: spin::Mutex<Option<Arc<dyn core::any::Any + Send + Sync>>>,
+    /// Provider attribute replies for this description, each valid only for
+    /// the compat coherence stamp it was fetched under. A leaf lock: held for
+    /// a copy, never across IPC or user copy.
+    attr_cache: spin::Mutex<RemoteVfsAttrCache>,
+}
+
+/// The compat VFS mutation generation and provider endpoint epoch that were
+/// stable when an attribute reply was requested. Equal stamps mean no
+/// attribute-changing request has started since, against the same provider.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct RemoteVfsAttrStamp {
+    /// Moves on a mutation whose volume compat could not name.
+    pub generation: u64,
+    /// Moves on a mutation of the reply's own volume (or equals
+    /// `generation` for a reply outside any named volume).
+    pub scope_generation: u64,
+    pub provider_epoch: u64,
+}
+
+struct RemoteVfsAttrCache {
+    stat: Option<(RemoteVfsAttrStamp, [u8; rustos_user_abi::syscall::LINUX_STAT_SIZE])>,
+    statfs: Option<(RemoteVfsAttrStamp, rustos_user_abi::syscall::VfsStatFsWire)>,
 }
 
 impl core::fmt::Debug for RemoteVfsOpenDescription {
@@ -307,7 +329,32 @@ impl RemoteVfsOpenDescription {
                 durable_epoch,
             }),
             device_state: spin::Mutex::new(None),
+            attr_cache: spin::Mutex::new(RemoteVfsAttrCache { stat: None, statfs: None }),
         }
+    }
+
+    /// The cached `fstat` reply, if it was fetched under exactly `stamp`.
+    pub fn cached_stat(&self, stamp: RemoteVfsAttrStamp) -> Option<[u8; rustos_user_abi::syscall::LINUX_STAT_SIZE]> {
+        match self.attr_cache.lock().stat {
+            Some((stored, bytes)) if stored == stamp => Some(bytes),
+            _ => None,
+        }
+    }
+
+    pub fn store_stat(&self, stamp: RemoteVfsAttrStamp, bytes: [u8; rustos_user_abi::syscall::LINUX_STAT_SIZE]) {
+        self.attr_cache.lock().stat = Some((stamp, bytes));
+    }
+
+    /// The cached `fstatfs` reply, if it was fetched under exactly `stamp`.
+    pub fn cached_statfs(&self, stamp: RemoteVfsAttrStamp) -> Option<rustos_user_abi::syscall::VfsStatFsWire> {
+        match self.attr_cache.lock().statfs {
+            Some((stored, wire)) if stored == stamp => Some(wire),
+            _ => None,
+        }
+    }
+
+    pub fn store_statfs(&self, stamp: RemoteVfsAttrStamp, wire: rustos_user_abi::syscall::VfsStatFsWire) {
+        self.attr_cache.lock().statfs = Some((stamp, wire));
     }
 
     /// Install exactly once before publishing a device fd. An existing state
@@ -393,6 +440,9 @@ pub struct RemoteVfsHandle {
     library: LibraryBinding,
     local_seek_epoch: u64,
     immutable_seek_len: bool,
+    /// The provider marked this regular file's `fstat`/`fstatfs` replies as
+    /// independent of the caller, so compat may cache them per description.
+    attr_cache: bool,
     description: Arc<RemoteVfsOpenDescription>,
 }
 
@@ -407,6 +457,7 @@ impl PartialEq for RemoteVfsHandle {
             && self.library == other.library
             && self.local_seek_epoch == other.local_seek_epoch
             && self.immutable_seek_len == other.immutable_seek_len
+            && self.attr_cache == other.attr_cache
             && Arc::ptr_eq(&self.description, &other.description)
     }
 }
@@ -457,6 +508,7 @@ impl RemoteVfsHandle {
             library: LibraryBinding::Unknown,
             local_seek_epoch: 0,
             immutable_seek_len: false,
+            attr_cache: false,
             description: Arc::new(RemoteVfsOpenDescription::new(0)),
         })
     }
@@ -496,6 +548,18 @@ impl RemoteVfsHandle {
         self = self.with_local_seek_epoch(epoch);
         self.immutable_seek_len = true;
         self
+    }
+
+    /// Admit per-description attribute caching before the handle is
+    /// published; only provider-backed regular files qualify.
+    pub fn with_attr_cache(mut self) -> Self {
+        assert_eq!(self.kind, RemoteVfsHandleKind::File);
+        self.attr_cache = true;
+        self
+    }
+
+    pub const fn attr_cacheable(&self) -> bool {
+        self.attr_cache
     }
 
     pub fn allows_local_seek(&self, live_epoch: Option<u64>) -> bool {
@@ -560,6 +624,11 @@ impl RemoteVfsHandle {
 
     pub fn path(&self) -> String {
         String::from(&*self.path)
+    }
+
+    /// The provider path, borrowed (no copy).
+    pub fn path_str(&self) -> &str {
+        &self.path
     }
 
     pub const fn len(&self) -> u64 {

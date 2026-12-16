@@ -950,9 +950,26 @@ pub(super) fn call_vfs_socket_path_at_epoch(
     let class = ipc_ops::ServiceIpcClass::BulkData;
     let wire = as_bytes(request);
     let used = rustos_user_abi::syscall::vfs_short_request_len(request).unwrap_or(wire.len());
-    let response = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+    // Socket inodes appear in path metadata, so binding one is a mutation.
+    let attr_began = super::vfs_attr_coherence::generation();
+    let mutation = (!super::vfs_attr_coherence::request_is_attr_pure(request))
+        .then(|| super::vfs_attr_coherence::MutationGuard::begin(
+            super::vfs_attr_coherence::Scope::of_request(request),
+        ));
+    let response = match ipc_ops::call_service_endpoint_at_epoch_with_deadline(
         IPC_SERVICE_VFSD, epoch, &wire[..used], class, class.timeout_ms(),
-    )?;
+    ) {
+        Ok(response) => {
+            super::vfs_attr_coherence::settle_through(attr_began);
+            response
+        }
+        Err(errno) => {
+            if mutation.is_some() {
+                super::vfs_attr_coherence::note_unsettled_mutation();
+            }
+            return Err(errno);
+        }
+    };
     let response = decode_vfs_reply(request.op, response)?;
     ensure_vfs_status(&response)?;
     if response.payload_len != 0 || response.remote_id != 0 || response.handle_kind != 0 {
@@ -997,6 +1014,32 @@ pub fn call_vfs_ipc_request_with_timeout(
     timeout_ms: u64,
 ) -> Result<VfsServiceResponse, i64> {
     call_vfs_ipc_request_impl(request, as_bytes(request), Some(timeout_ms.max(1)))
+}
+
+/// A path-metadata query (`STATX`/`NEWFSTATAT`/`ACCESS`/`READLINKAT`),
+/// answered from the kernel path cache when `vfsd` marked an identical earlier
+/// reply cacheable and no VFS mutation has started since. Status is checked.
+pub fn call_vfs_path_query(request: &VfsIpcRequest) -> LinuxResult<VfsServiceResponse> {
+    debug_assert!(super::vfs_path_cache::op_is_path_query(request.op));
+    let stamp = super::vfs_attr_coherence::stable_stamp(
+        super::vfs_attr_coherence::Scope::of_request(request),
+    );
+    let key = stamp.map(|_| super::vfs_path_cache::key(request));
+    if let (Some(stamp), Some(key)) = (stamp, key.as_deref()) {
+        if let Some(raw) = super::vfs_path_cache::lookup(stamp, key) {
+            let response = decode_vfs_reply(request.op, raw)?;
+            ensure_vfs_status(&response)?;
+            return Ok(response);
+        }
+    }
+    let response = call_vfs_ipc_request(request)?;
+    if let (Some(stamp), Some(key)) = (stamp, key)
+        && response.reply_flags & rustos_user_abi::syscall::VFS_REPLY_FLAG_PATH_CACHEABLE != 0
+    {
+        super::vfs_path_cache::store(stamp, key, response.payload.raw().to_vec());
+    }
+    ensure_vfs_status(&response)?;
+    Ok(response)
 }
 
 pub fn call_vfs_checked(request: &VfsIpcRequest) -> LinuxResult<VfsServiceResponse> {
@@ -1153,7 +1196,7 @@ struct VfsReplyHeader {
     op: u16,
     status: i32,
     handle_kind: u16,
-    reserved0: u16,
+    reply_flags: u16,
     payload_len: u32,
     remote_id: u64,
     value: u64,
@@ -1167,6 +1210,7 @@ const _: () = assert!(size_of::<VfsReplyHeader>() == VFS_IPC_RESPONSE_HEADER_BYT
 pub struct VfsServiceResponse {
     pub status: i32,
     pub handle_kind: u16,
+    pub reply_flags: u16,
     pub payload_len: u32,
     pub remote_id: u64,
     pub value: u64,
@@ -1184,6 +1228,22 @@ impl core::ops::Deref for VfsReplyPayload {
     }
 }
 
+impl VfsReplyPayload {
+    /// The whole decoded reply frame (header and payload), re-decodable.
+    pub(super) fn raw(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Reply flags `op` may carry; any other bit is a malformed reply.
+fn reply_flags_allowed(op: u16) -> u16 {
+    if super::vfs_path_cache::op_is_path_query(op) {
+        rustos_user_abi::syscall::VFS_REPLY_FLAG_PATH_CACHEABLE
+    } else {
+        0
+    }
+}
+
 fn decode_vfs_reply_header(op: u16, bytes: &[u8]) -> LinuxResult<VfsReplyHeader> {
     use rustos_user_abi::syscall::vfs_exact_control_reply_len;
     let prefix = bytes.get(..VFS_IPC_RESPONSE_HEADER_BYTES).ok_or(LINUX_EINVAL)?;
@@ -1191,7 +1251,7 @@ fn decode_vfs_reply_header(op: u16, bytes: &[u8]) -> LinuxResult<VfsReplyHeader>
     let header = unsafe { prefix.as_ptr().cast::<VfsReplyHeader>().read_unaligned() };
     if header.version != VFS_IPC_ABI_VERSION
         || header.op != op
-        || header.reserved0 != 0
+        || header.reply_flags & !reply_flags_allowed(op) != 0
         || header.payload_len as usize > bytes.len() - prefix.len()
     {
         return Err(LINUX_EINVAL);
@@ -1210,6 +1270,7 @@ fn decode_vfs_reply(op: u16, mut bytes: Vec<u8>) -> LinuxResult<VfsServiceRespon
     Ok(VfsServiceResponse {
         status: header.status,
         handle_kind: header.handle_kind,
+        reply_flags: header.reply_flags,
         payload_len: header.payload_len,
         remote_id: header.remote_id,
         value: header.value,
@@ -1258,7 +1319,25 @@ fn call_vfs_ipc_request_impl(
     let sample = (option_env!("RUSTOS_VFS_CONTROL_PROFILE").is_some()
         && rustos_user_abi::syscall::vfs_sample_control_description(id))
         .then(crate::arch::rtc::monotonic_nanos);
-    let response = exchange_vfs(request, request_bytes, timeout_ms, start_ticks, deferred_reconcile, replay_safe_request)?;
+    // Held until the reply is decoded, so a cached attribute reply cannot be
+    // revalidated while the provider may already have applied this request.
+    let attr_began = super::vfs_attr_coherence::generation();
+    let mutation = (!super::vfs_attr_coherence::request_is_attr_pure(request))
+        .then(|| super::vfs_attr_coherence::MutationGuard::begin(
+            super::vfs_attr_coherence::Scope::of_request(request),
+        ));
+    let response = match exchange_vfs(request, request_bytes, timeout_ms, start_ticks, deferred_reconcile, replay_safe_request) {
+        Ok(response) => {
+            super::vfs_attr_coherence::settle_through(attr_began);
+            response
+        }
+        Err(errno) => {
+            if mutation.is_some() {
+                super::vfs_attr_coherence::note_unsettled_mutation();
+            }
+            return Err(errno);
+        }
+    };
     let reply = sample.map(|_| crate::arch::rtc::monotonic_nanos());
     let response = match decode_vfs_reply(request.op, response) {
         Ok(decoded) => decoded,

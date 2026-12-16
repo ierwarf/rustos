@@ -12,6 +12,8 @@ pub mod proc_identity;
 mod proc_snapshot;
 pub mod process_time;
 pub(crate) mod sync_file;
+pub(crate) mod vfs_attr_coherence;
+pub(crate) mod vfs_path_cache;
 pub mod vfs_meta;
 pub mod vfs_socket;
 

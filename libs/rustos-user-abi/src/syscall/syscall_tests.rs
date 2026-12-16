@@ -715,7 +715,7 @@ fn statx_offload_defaults_are_valid_v1_headers() {
     let vfs_response = VfsIpcResponse::default();
     assert_eq!(vfs_response.version, VFS_IPC_ABI_VERSION);
     assert_eq!(vfs_response.op, VFS_IPC_OP_OPENAT);
-    assert_eq!(vfs_response.reserved0, 0);
+    assert_eq!(vfs_response.reply_flags, 0);
 
     let snapshot_request = VfsExecutableSnapshotRequest::default();
     assert_eq!(

@@ -304,6 +304,12 @@ pub struct MountEntry {
     pub volume: Arc<dyn FsVolume>,
     pub read_map_source: Option<Arc<dyn ReadMapSupport>>,
     pub storage_epoch: u64,
+    /// Whether Ring 0 may hold dirty pages of this volume. Only boot-disk
+    /// volumes: their dirty-page recovery runs when `C:` is admitted, before
+    /// any disk behind the OS disk is mounted, so a recovered page of another
+    /// disk would have no target and quarantine `C:`. Other disks still use
+    /// the clean (read) cache.
+    pub dirty_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -430,6 +436,7 @@ impl MountTable {
     /// keeping the memory filesystems, and forget the `/data` verdict. Returns
     /// the removed mount ids so the caller can purge what it cached under them.
     pub fn remove_volume_backed(&mut self) -> Vec<u64> {
+        crate::drive_letters::forget_lettered_drives();
         let removed = self
             .entries
             .iter()
@@ -465,6 +472,7 @@ impl MountTable {
             volume,
             read_map_source,
             storage_epoch,
+            dirty_cache: true,
         });
         id
     }
@@ -611,6 +619,7 @@ impl MountTable {
                 storage_epoch,
                 clean_cache_retire,
                 use_local_file_pages,
+                false,
             );
             return Ok(());
         }
@@ -622,6 +631,7 @@ impl MountTable {
                 storage_epoch,
                 clean_cache_retire,
                 use_local_file_pages,
+                false,
             ) {
                 break;
             }
@@ -655,6 +665,7 @@ impl MountTable {
         storage_epoch: u64,
         clean_cache_retire: Option<fn(u64, u64, u64)>,
         use_local_file_pages: bool,
+        dirty_cache: bool,
     ) -> bool {
         let key = Self::volume_key(&dev, &part);
         let Some(letter) = self.letters.letter_for(key) else {
@@ -671,7 +682,11 @@ impl MountTable {
             Ok(volume) => {
                 volume.configure_clean_cache(clean_cache_retire, use_local_file_pages);
                 let volume = Arc::new(volume);
-                self.mount(&drive_mount_point(letter), volume.clone(), Some(volume), storage_epoch);
+                let id = self.mount(&drive_mount_point(letter), volume.clone(), Some(volume), storage_epoch);
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                    entry.dirty_cache = dirty_cache;
+                }
+                crate::drive_letters::note_lettered_drive(letter, true);
             }
             Err(errno) => self.drive_failures.push((letter, errno)),
         }
@@ -866,6 +881,7 @@ impl MountTable {
                     storage_epoch,
                     clean_cache_retire,
                     use_local_file_pages,
+                    true,
                 ) {
                     break;
                 }

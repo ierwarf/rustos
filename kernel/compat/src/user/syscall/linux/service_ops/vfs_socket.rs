@@ -360,7 +360,8 @@ fn install_remote_vfs_response(
     )
     .ok_or(LINUX_EOVERFLOW)?;
     let remote_handle = if kind == multitask::RemoteVfsHandleKind::File {
-        match response.aux {
+        let attr_cache = response.aux & rustos_user_abi::syscall::VFS_OPEN_AUX_ATTR_CACHE != 0;
+        let remote_handle = match response.aux & !rustos_user_abi::syscall::VFS_OPEN_AUX_ATTR_CACHE {
             rustos_user_abi::syscall::VFS_OPEN_AUX_IMMUTABLE_SEEK => {
                 remote_handle.with_immutable_seek_len(vfsd_epoch)
             }
@@ -373,7 +374,8 @@ fn install_remote_vfs_response(
                 remote_handle.with_local_seek_epoch(vfsd_epoch)
             }
             _ => remote_handle,
-        }
+        };
+        if attr_cache { remote_handle.with_attr_cache() } else { remote_handle }
     } else if kind == multitask::RemoteVfsHandleKind::Directory
         && response.aux == rustos_user_abi::syscall::VFS_OPEN_AUX_POSITIONED_DIR
         && option_env!("RUSTOS_VFS_LEGACY_DIRECTORY_AND_TMPFS_CURSOR").is_none()
@@ -1593,6 +1595,10 @@ fn pwrite_remote_vfs_pinned(
 ) -> LinuxResult<u64> {
     let mut written = 0usize;
     if is_file {
+        // A cache hit changes size/mtime without a provider request.
+        let _mutation = super::vfs_attr_coherence::MutationGuard::begin(
+            super::vfs_attr_coherence::Scope::of_remote_fd(fd, remote_id),
+        );
         if let crate::vfs_clean_cache::CacheWriteOutcome::Hit { written: n } =
             crate::vfs_clean_cache::try_write_range(
                 remote_id,
@@ -2655,6 +2661,10 @@ fn write_remote_vfs_with_pin(
     let mut written = 0_usize;
     if is_file {
         let start = remote.cursor();
+        // A cache hit changes size/mtime without a provider request.
+        let _mutation = super::vfs_attr_coherence::MutationGuard::begin(
+            super::vfs_attr_coherence::Scope::of_path(remote.path_str()),
+        );
         if let crate::vfs_clean_cache::CacheWriteOutcome::Hit { written: n } =
             crate::vfs_clean_cache::try_write_range(
                 remote_id,

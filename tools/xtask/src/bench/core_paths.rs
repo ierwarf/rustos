@@ -745,6 +745,27 @@ mod tests {
     }
 
     #[test]
+    fn linux_state_transcript_is_null_only_and_still_tax_gated() {
+        let mut log = String::from(
+            "ipcbench: begin\nipcbench: tsc_khz=4000000\nipcbench: result name=vmexit_cpuid iters=50000 min=40 p50=100 p99=200 max=1000 mean=110 min_ns=10 p50_ns=25\n",
+        );
+        log.push_str("ipcbench: result name=state_pristine_null iters=2000 min=40 p50=480 p99=960 max=100000 mean=480 min_ns=10 p50_ns=25\n");
+        for phase in std::iter::once("before").chain(contract::STATE_TRANSITIONS.iter().copied()) {
+            log.push_str(&format!("ipcbench: result name=state_{phase}_null iters=2000 min=40 p50=480 p99=960 max=100000 mean=480 min_ns=10 p50_ns=25\n"));
+        }
+        log.push_str("ipcbench: end\n");
+        let run = super::super::parse_log(&log).unwrap();
+        validate(&run, contract::STATE, true).unwrap();
+        // Linux has no RustOS IPC rows; the RustOS gate must still demand them.
+        assert!(validate(&run, contract::STATE, false).is_err());
+        let taxed = log.replace(
+            "name=state_exec_null iters=2000 min=40 p50=480",
+            "name=state_exec_null iters=2000 min=40 p50=721",
+        );
+        assert!(validate(&super::super::parse_log(&taxed).unwrap(), contract::STATE, true).is_err());
+    }
+
+    #[test]
     fn complete_samples_do_not_rescue_a_failed_linux_guest() {
         let raw = format!("{}linux-baseline: child-complete v=1\n", log());
         let valid = serde_json::json!({"exit_code":0});
