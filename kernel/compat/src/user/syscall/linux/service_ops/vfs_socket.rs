@@ -2801,12 +2801,12 @@ fn vectored_io_with_iovecs(
     Ok(total as u64)
 }
 
-fn new_netd_socket_request(
+fn new_netd_socket_staged_request<const INLINE: usize>(
     op: u16,
     socket_token: u64,
     deadline_ns: u64,
-) -> alloc::boxed::Box<NetdIpcRequest> {
-    let mut request = new_netd_request(op);
+) -> NetdStagedRequest<INLINE> {
+    let mut request = NetdStagedRequest::new_with_stamp(op, CallerStamp::current());
     request.socket_token = socket_token;
     request.deadline_ns = deadline_ns;
     // Only reference mutations use operation identities. Poll/writev do not
@@ -2839,7 +2839,34 @@ pub fn poll_netd_socket_batch(
     if queries.len() > NETD_POLL_BATCH_MAX {
         return Err(LINUX_EINVAL);
     }
-    let mut request = new_netd_socket_request(
+    if queries.len() == 1 {
+        let (token, events) = queries[0];
+        let capped_ms = ipc_ops::ServiceIpcClass::ReadinessQuery.cap_timeout_ms(timeout_ms);
+        let budget_ms = u16::try_from(capped_ms.max(1)).unwrap_or(u16::MAX);
+        let compact_req =
+            rustos_user_abi::syscall::NetdCompactRequest::poll_one(token, events, budget_ms);
+        if let Some(resp) = ipc_ops::try_netd_compact_call(
+            &compact_req,
+            ipc_ops::ServiceIpcClass::ReadinessQuery,
+            Some(timeout_ms),
+        )? {
+            if resp.version() != rustos_user_abi::syscall::NETD_COMPACT_ABI_VERSION
+                || resp.op() != rustos_user_abi::syscall::NETD_COMPACT_OP_POLL_ONE
+            {
+                return Err(LINUX_EINVAL);
+            }
+            let status = resp.status();
+            let revents = resp.value();
+            let generation = resp.detail();
+            let outcome = match status {
+                0 if generation != 0 => Ok((revents, generation)),
+                0 => return Err(LINUX_EINVAL),
+                errno => Err(i64::from(errno)),
+            };
+            return Ok(alloc::vec![outcome]);
+        }
+    }
+    let mut request: NetdStagedRequest<512> = new_netd_socket_staged_request(
         NETD_IPC_OP_POLL_BATCH,
         0,
         super::vfs_meta::netd_deadline_after_class(
@@ -2847,22 +2874,25 @@ pub fn poll_netd_socket_batch(
             Some(timeout_ms),
         ),
     );
+    let total_bytes = queries.len() * QUERY;
+    let payload = request.payload_mut(total_bytes)?;
     for (index, (token, events)) in queries.iter().copied().enumerate() {
         let offset = index * QUERY;
-        request.payload[offset..offset + 8].copy_from_slice(&token.to_le_bytes());
-        request.payload[offset + 8..offset + 12].copy_from_slice(&events.to_le_bytes());
-        request.payload[offset + 12..offset + 16].copy_from_slice(&0_u32.to_le_bytes());
+        payload[offset..offset + 8].copy_from_slice(&token.to_le_bytes());
+        payload[offset + 8..offset + 12].copy_from_slice(&events.to_le_bytes());
+        payload[offset + 12..offset + 16].copy_from_slice(&0_u32.to_le_bytes());
     }
-    request.payload_len = (queries.len() * QUERY) as u32;
-    let response = call_netd_ipc_request_with_timeout(&request, timeout_ms)?;
+    request.payload_len = total_bytes as u32;
+    let response = call_netd_staged_request_with_timeout(&mut request, timeout_ms)?;
     if response.value != queries.len() as u64
         || response.payload_len as usize != queries.len() * RESULT
     {
         return Err(LINUX_EINVAL);
     }
     let mut outcomes = Vec::with_capacity(queries.len());
+    let resp_payload = response.payload();
     for index in 0..queries.len() {
-        let bytes = &response.payload[index * RESULT..(index + 1) * RESULT];
+        let bytes = &resp_payload[index * RESULT..(index + 1) * RESULT];
         let generation = u64::from_le_bytes(bytes[0..8].try_into().map_err(|_| LINUX_EINVAL)?);
         let revents = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| LINUX_EINVAL)?);
         let status = i32::from_le_bytes(bytes[12..16].try_into().map_err(|_| LINUX_EINVAL)?);
@@ -3116,7 +3146,7 @@ fn call_netd_socket_payload(snapshot: &super::vfs_meta::SocketSnapshot, fd: u64,
     let timeout = (status_flags & linux_abi::O_NONBLOCK != 0)
         .then_some(super::vfs_meta::netd_nonblocking_stream_reply_limit_ms());
     let class = timeout.map_or(ipc_ops::ServiceIpcClass::BulkData, |_| super::ipc_helpers::deadline::netd_timeout_class(op));
-    let mut request = new_netd_socket_request(
+    let mut request: NetdStagedRequest<512> = new_netd_socket_staged_request(
         op, token, super::vfs_meta::netd_deadline_after_class(class, timeout),
     );
     request.arg0 = fd;
@@ -3125,9 +3155,9 @@ fn call_netd_socket_payload(snapshot: &super::vfs_meta::SocketSnapshot, fd: u64,
     let response = if status_flags & linux_abi::O_NONBLOCK != 0 {
         // Transport `ETIMEDOUT` is an Unknown outcome, never `EAGAIN`: netd
         // still runs the queued write, so a retry would duplicate bytes.
-        call_netd_ipc_request_with_timeout(&request, super::vfs_meta::netd_nonblocking_stream_reply_limit_ms())?
+        call_netd_staged_request_with_timeout(&mut request, super::vfs_meta::netd_nonblocking_stream_reply_limit_ms())?
     } else {
-        call_netd_ipc_request(&request)?
+        call_netd_staged_request(&mut request)?
     };
     if response.value > payload.len() as u64 { return Err(LINUX_EIO); }
     Ok(response.value)
@@ -3505,13 +3535,21 @@ pub(crate) fn kernel_vfs_win32_dir_notify_wait(
     }
 }
 
-fn populate_writev_socket_payload(request: &mut NetdIpcRequest, snapshot: &super::vfs_meta::SocketSnapshot, payload: &[u8]) -> Result<(), i64> {
+fn populate_writev_socket_payload<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
+    snapshot: &super::vfs_meta::SocketSnapshot,
+    payload: &[u8],
+) -> Result<(), i64> {
     if snapshot.is_datagram() {
-        request.payload_len = rustos_user_abi::syscall::netd_message::encode(&mut request.payload, payload, &[], 0, &[])
-            .ok_or(LINUX_EMSGSIZE)? as u32;
+        let needed = rustos_user_abi::syscall::netd_message::HEADER_SIZE
+            .checked_add(payload.len())
+            .ok_or(LINUX_EMSGSIZE)?;
+        let dst = request.payload_mut(needed)?;
+        request.payload_len =
+            rustos_user_abi::syscall::netd_message::encode(dst, payload, &[], 0, &[])
+                .ok_or(LINUX_EMSGSIZE)? as u32;
     } else {
-        request.payload.get_mut(..payload.len()).ok_or(LINUX_EMSGSIZE)?.copy_from_slice(payload);
-        request.payload_len = payload.len() as u32;
+        request.write_payload(payload).map_err(|_| LINUX_EMSGSIZE)?;
     }
     Ok(())
 }
@@ -3555,9 +3593,13 @@ mod datagram_regression_tests {
         let mut injected = [0; 64];
         let len = netd_message::encode(&mut injected, b"query", &[], 0, &[7; 16]).unwrap();
         for payload in [&injected[..len], &b""[..]] {
-            let mut request = NetdIpcRequest::default();
+            let mut request: NetdStagedRequest<512> = NetdStagedRequest::new_with_stamp(
+                SYSCALL_OFFLOAD_OP_LINUX_SENDTO,
+                CallerStamp::default(),
+            );
             populate_writev_socket_payload(&mut request, &snapshot, payload).unwrap();
-            let message = netd_message::decode(&request.payload[..request.payload_len as usize]).unwrap();
+            let wire = request.sync_wire_bytes().unwrap();
+            let message = netd_message::decode(&wire[NETD_IPC_REQUEST_HEADER_SIZE..]).unwrap();
             assert_eq!(message.data, payload);
             assert!(message.address.is_empty());
         }

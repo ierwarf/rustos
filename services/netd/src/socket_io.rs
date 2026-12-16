@@ -5,52 +5,78 @@
 use super::*;
 
 pub(super) fn handle_send(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
-    let mut state = lock_net_state();
-    if let Some(inet) = state.inet_sockets.get(&request.socket_token) {
-        if inet.transport.is_datagram() {
-            return inet_datagram::send_in_state(&mut state, request, response);
-        }
-        if request.op == SYSCALL_OFFLOAD_OP_LINUX_SENDMSG {
-            // The sendmsg envelope is a 16-byte header plus data and control
-            // sections; only the data section is TCP stream payload. TCP has
-            // no ancillary data, so a control section is refused.
-            let (data, control) = match split_sendmsg_payload(request) {
-                Ok(sections) => sections,
-                Err(errno) => return errno,
+    handle_send_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_send_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    match loc {
+        SocketLocation::Inet(shard_id) => {
+            let is_datagram = {
+                let state = cluster.lock_shard_quiet(shard_id);
+                let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
+                    return libc::EBADF;
+                };
+                inet.transport.is_datagram()
             };
-            if !control.is_empty() {
-                return libc::EOPNOTSUPP;
+            if is_datagram {
+                return inet_datagram::send_in_cluster(cluster, request, response);
             }
-            return handle_inet_send_in_state(
+            let mut state = cluster.lock_shard(shard_id);
+            if !state.inet_sockets.contains_key(&request.socket_token) {
+                return libc::EBADF;
+            }
+            if request.op == SYSCALL_OFFLOAD_OP_LINUX_SENDMSG {
+                // The sendmsg envelope is a 16-byte header plus data and control
+                // sections; only the data section is TCP stream payload. TCP has
+                // no ancillary data, so a control section is refused.
+                let (data, control) = match split_sendmsg_payload(request) {
+                    Ok(sections) => sections,
+                    Err(errno) => return errno,
+                };
+                if !control.is_empty() {
+                    return libc::EOPNOTSUPP;
+                }
+                return handle_inet_send_in_state(
+                    &mut state,
+                    request,
+                    &request.payload[data],
+                    response,
+                );
+            }
+            let len = request.payload_len as usize;
+            handle_inet_send_in_state(&mut state, request, &request.payload[..len], response)
+        }
+        SocketLocation::Netlink => {
+            let (data, control) = if request.op == SYSCALL_OFFLOAD_OP_LINUX_SENDMSG {
+                match split_sendmsg_payload(request) {
+                    Ok(sections) => sections,
+                    Err(errno) => return errno,
+                }
+            } else {
+                let len = request.payload_len as usize;
+                (0..len, len..len)
+            };
+            let mut state = cluster.lock_shard(0);
+            match netlink::send_message(
                 &mut state,
                 request,
                 &request.payload[data],
-                response,
-            );
+                &request.payload[control],
+            ) {
+                Ok(sent) => {
+                    response.value = sent as u64;
+                    0
+                }
+                Err(errno) => errno,
+            }
         }
-        let len = request.payload_len as usize;
-        return handle_inet_send_in_state(&mut state, request, &request.payload[..len], response);
-    }
-    let (data, control) = if request.op == SYSCALL_OFFLOAD_OP_LINUX_SENDMSG {
-        match split_sendmsg_payload(request) {
-            Ok(sections) => sections,
-            Err(errno) => return errno,
-        }
-    } else {
-        let len = request.payload_len as usize;
-        (0..len, len..len)
-    };
-    match netlink::send_message(
-        &mut state,
-        request,
-        &request.payload[data],
-        &request.payload[control],
-    ) {
-        Ok(sent) => {
-            response.value = sent as u64;
-            0
-        }
-        Err(errno) => errno,
     }
 }
 
@@ -76,7 +102,18 @@ pub(super) fn split_sendmsg_payload(
 }
 
 pub(super) fn handle_recv(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
-    let mut state = lock_net_state();
+    handle_recv_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_recv_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let mut state = cluster.lock_shard(loc.shard_id());
     if let Some(inet) = state.inet_sockets.get(&request.socket_token) {
         if inet.transport.is_datagram() {
             // Dequeuing a datagram frees receive space but sends nothing:

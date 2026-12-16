@@ -777,6 +777,75 @@ static void case_signal_process_pingpong(void) {
     report(name, PINGPONG_SAMPLES, "");
 }
 
+/* Process-group kill(0) inside an isolated child group and kill(-pgid) from
+ * the parent must deliver signals to group members without reaching outside. */
+static void case_signal_process_group(void) {
+    const char *name = "signal_kill_process_group";
+    case_begin(name);
+    sigset_t both, old, usr1, usr2;
+    sigemptyset(&both);
+    sigaddset(&both, SIGUSR1);
+    sigaddset(&both, SIGUSR2);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &both, &old);
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child < 0) {
+        case_fail(name, "fork", errno);
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        return;
+    }
+    if (child == 0) {
+        alarm(WATCHDOG_S);
+        if (setpgid(0, 0) != 0) {
+            say("waitprobe: child setpgid errno=%d", errno);
+            _exit(20);
+        }
+        /* First prove kill(0) hits our own newly isolated process group. */
+        if (kill(0, SIGUSR1) != 0) {
+            say("waitprobe: child kill(0) errno=%d", errno);
+            _exit(21);
+        }
+        if (sigwaitinfo(&usr1, NULL) != SIGUSR1) {
+            say("waitprobe: child sigwaitinfo self-group errno=%d", errno);
+            _exit(22);
+        }
+        /* Handshake parent, then wait for parent kill(-child, SIGUSR1). */
+        if (kill(parent, SIGUSR2) != 0) {
+            _exit(23);
+        }
+        if (sigwaitinfo(&usr1, NULL) != SIGUSR1) {
+            say("waitprobe: child sigwaitinfo pgid errno=%d", errno);
+            _exit(24);
+        }
+        _exit(0);
+    }
+    if (sigwaitinfo(&usr2, NULL) != SIGUSR2) {
+        case_fail(name, "ready", errno);
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        return;
+    }
+    uint64_t t0 = now_ns();
+    if (kill(-child, SIGUSR1) != 0) {
+        case_fail(name, "kill-pgid", errno);
+        (void)reap(child);
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        return;
+    }
+    int status = reap(child);
+    uint64_t dt = now_ns() - t0;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    if (status != 0) {
+        case_fail(name, "child-exit", status);
+        return;
+    }
+    samples[0] = dt;
+    report(name, 1, "");
+}
+
 /* A handler signal interrupting a thread blocked in read(): tgkill -> the
  * reader's read() returning EINTR. The reader stamps the return and hands the
  * turn back through a futex. */
@@ -962,6 +1031,7 @@ int main(int argc, char **argv) {
         case_signal_self();
         case_signal_thread_pingpong();
         case_signal_process_pingpong();
+        case_signal_process_group();
         case_signal_eintr();
     }
     say("waitprobe: done cases=%d failed=%d", cases_run, cases_failed);

@@ -38,8 +38,10 @@ mod netd_socket_reply;
 mod procd_call;
 pub use bootstrap_spawn::syscall_linux_loader_spawn_exec;
 use netd_socket_reply::{
-    call_netd_socket_ipc_request_impl, netd_reply_uses_prepared_socket,
+    call_netd_socket_ipc_request_impl, netd_reply_uses_prepared_socket_header,
 };
+#[cfg(test)]
+use netd_socket_reply::netd_reply_uses_prepared_socket;
 #[cfg(test)]
 use netd_socket_reply::{
     install_prepared_netd_socket_response, prepared_netd_socket_response_matches,
@@ -2813,82 +2815,173 @@ fn decode_inputd_read<'a>(request: &InputdIpcRequest, bytes: &'a [u8]) -> LinuxR
     Ok(payload)
 }
 
-pub fn call_netd_ipc_request(
-    request: &NetdIpcRequest,
-) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
-    call_netd_ipc_request_impl(request, None)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NetdResponseHeader {
+    pub version: u16,
+    pub op: u16,
+    pub status: i32,
+    pub reserved0: u32,
+    pub reserved2: u32,
+    pub value: u64,
+    pub payload_len: u32,
+    pub reserved1: u32,
 }
 
-pub fn call_netd_ipc_request_with_timeout(
-    request: &NetdIpcRequest,
+const _: () = {
+    assert!(size_of::<NetdResponseHeader>() == NETD_IPC_RESPONSE_HEADER_SIZE);
+    assert!(core::mem::offset_of!(NetdResponseHeader, value) == core::mem::offset_of!(NetdIpcResponse, value));
+    assert!(core::mem::offset_of!(NetdResponseHeader, payload_len) == core::mem::offset_of!(NetdIpcResponse, payload_len));
+};
+
+/// Zero-copy slice-backed decoded `netd` response, avoiding per-RPC 32 KiB
+/// `Box<NetdIpcResponse>` allocation and zeroing.
+pub struct NetdResponseView {
+    pub header: NetdResponseHeader,
+    bytes: Vec<u8>,
+}
+
+impl core::ops::Deref for NetdResponseView {
+    type Target = NetdResponseHeader;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.header
+    }
+}
+
+impl core::ops::DerefMut for NetdResponseView {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.header
+    }
+}
+
+impl NetdResponseView {
+    #[inline]
+    pub fn payload(&self) -> &[u8] {
+        &self.bytes[NETD_IPC_RESPONSE_HEADER_SIZE..]
+    }
+}
+
+pub(super) fn netd_reply_authority(
+    op: u16,
+    arg2: u64,
+    status_flags: u64,
+    msg_flags: u64,
+) -> ipc_ops::ReplyAuthority {
+    match op {
+        rustos_user_abi::syscall::NETD_IPC_OP_POLL_BATCH
+        | rustos_user_abi::syscall::NETD_IPC_OP_REF_ACK
+        | rustos_user_abi::syscall::NETD_IPC_OP_REF_ACK_BATCH
+        | rustos_user_abi::syscall::NETD_IPC_OP_DVM_SESSION
+        | SYSCALL_OFFLOAD_OP_LINUX_DUP
+        | SYSCALL_OFFLOAD_OP_LINUX_CLOSE
+        | SYSCALL_OFFLOAD_OP_LINUX_BIND
+        | SYSCALL_OFFLOAD_OP_LINUX_LISTEN
+        | SYSCALL_OFFLOAD_OP_LINUX_SHUTDOWN
+        | SYSCALL_OFFLOAD_OP_LINUX_GETSOCKNAME
+        | SYSCALL_OFFLOAD_OP_LINUX_GETPEERNAME
+        | SYSCALL_OFFLOAD_OP_LINUX_GETSOCKOPT
+        | SYSCALL_OFFLOAD_OP_LINUX_SETSOCKOPT
+        | rustos_user_abi::syscall::SYSCALL_OFFLOAD_OP_LINUX_IOCTL
+        | SYSCALL_OFFLOAD_OP_LINUX_SOCKETPAIR => ipc_ops::ReplyAuthority::ReceiveThread,
+        SYSCALL_OFFLOAD_OP_LINUX_POLL_SOCKET
+            if arg2 == rustos_user_abi::syscall::NETD_POLL_MODE_QUERY =>
+        {
+            ipc_ops::ReplyAuthority::ReceiveThread
+        }
+        SYSCALL_OFFLOAD_OP_LINUX_SENDTO
+        | SYSCALL_OFFLOAD_OP_LINUX_SENDMSG
+        | SYSCALL_OFFLOAD_OP_LINUX_RECVFROM
+        | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG
+            if status_flags & linux_abi::O_NONBLOCK != 0
+                || msg_flags & (linux_abi::MSG_DONTWAIT | linux_abi::MSG_ERRQUEUE) != 0 =>
+        {
+            ipc_ops::ReplyAuthority::ReceiveThread
+        }
+        _ => ipc_ops::ReplyAuthority::Detachable,
+    }
+}
+
+pub(super) fn call_netd_staged_request<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
+) -> Result<NetdResponseView, i64> {
+    call_netd_staged_request_impl(request, None)
+}
+
+pub(super) fn call_netd_staged_request_with_timeout<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
     timeout_ms: u64,
-) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
-    call_netd_ipc_request_impl(request, Some(timeout_ms.max(1)))
+) -> Result<NetdResponseView, i64> {
+    call_netd_staged_request_impl(request, Some(timeout_ms.max(1)))
 }
 
 /// Deferred reference custody is bound to the provider incarnation captured
 /// before the initial socket publication. Keep provider status separate from
 /// transport failure so an admitted error cannot be mistaken for a lost reply.
-pub(super) fn call_netd_ref_maintenance(
-    request: &NetdIpcRequest,
+pub(super) fn call_netd_ref_maintenance<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
     epoch: u64,
     timeout_ms: u64,
-) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
+) -> Result<NetdResponseView, i64> {
     if !matches!(request.op, SYSCALL_OFFLOAD_OP_LINUX_CLOSE
         | rustos_user_abi::syscall::NETD_IPC_OP_REF_ACK_BATCH)
     {
         return Err(LINUX_EINVAL);
     }
-    let bytes = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
-        IPC_SERVICE_NETD,
+    let bytes = ipc_ops::call_netd_endpoint_at_epoch_with_authority(
         epoch,
-        netd_request_bytes(request)?,
+        request.sync_wire_bytes()?,
         ipc_ops::ServiceIpcClass::StateMutation,
         timeout_ms,
+        ipc_ops::ReplyAuthority::ReceiveThread,
     )?;
-    let mut response = decode_netd_ipc_response(request, bytes.as_slice())?;
-    super::vfs_meta::consume_netd_release_payload(&mut response)?;
+    let mut response = decode_netd_response_view(request.op, request.flags, bytes)?;
+    super::vfs_meta::consume_netd_release_payload_header(&mut response.header)?;
     Ok(response)
 }
 
-pub(super) fn netd_request_bytes(request: &NetdIpcRequest) -> LinuxResult<&[u8]> {
-    let request_len = NETD_IPC_REQUEST_HEADER_SIZE
-        .checked_add(request.payload_len as usize)
-        .filter(|len| *len <= size_of::<NetdIpcRequest>())
-        .ok_or(LINUX_EINVAL)?;
-    Ok(&as_bytes(request)[..request_len])
-}
-
-fn call_netd_ipc_request_impl(
-    request: &NetdIpcRequest,
+fn call_netd_staged_request_impl<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
     timeout_ms: Option<u64>,
-) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
-    if netd_reply_uses_prepared_socket(request) {
+) -> Result<NetdResponseView, i64> {
+    if netd_reply_uses_prepared_socket_header(&request.header) {
         return call_netd_socket_ipc_request_impl(request, timeout_ms);
     }
     let start_ticks = crate::arch::rtc::ticks();
-    let request_bytes = netd_request_bytes(request)?;
+    let op = request.op;
+    let flags = request.flags;
+    let pid = request.pid;
+    let tid = request.tid;
+    let socket_token = request.socket_token;
+    let msg_flags = match op {
+        SYSCALL_OFFLOAD_OP_LINUX_SENDMSG | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG => request.arg2,
+        _ => request.arg3,
+    };
+    let authority = netd_reply_authority(op, request.arg2, request.status_flags, msg_flags);
     let class = timeout_ms.map_or(ipc_ops::ServiceIpcClass::BulkData, |_| {
-        deadline::netd_timeout_class(request.op)
+        deadline::netd_timeout_class(op)
     });
+    let request_bytes = request.sync_wire_bytes()?;
     // TRANSPORT BOUNDARY. Everything below this point means netd answered.
     // A failure *here* means the reply never arrived, and that is the only
     // case where the caller cannot tell whether the byte movement happened -
     // the request is already on netd's endpoint queue and netd still runs it.
     // Recording it further out would also catch netd's own status replies,
     // where `EAGAIN` on an empty non-blocking receive is the ordinary answer.
-    let response = match call_service_bytes_with_optional_deadline(
-        IPC_SERVICE_NETD,
+    let response = match ipc_ops::call_netd_endpoint_with_authority(
         request_bytes,
         class,
         timeout_ms,
+        authority,
     ) {
         Ok(response) => response,
         Err(errno) => {
-            if super::vfs_meta::socket_op_moves_stream_bytes(request.op) {
-                super::vfs_meta::record_stream_break(
+            if super::vfs_meta::socket_op_moves_stream_bytes(op) {
+                super::vfs_meta::record_stream_break_fields(
                     super::vfs_meta::STREAM_BREAK_ABANDONED_IN_FLIGHT,
-                    request,
+                    op,
+                    socket_token,
                     errno.unsigned_abs() as usize,
                 );
             }
@@ -2898,73 +2991,98 @@ fn call_netd_ipc_request_impl(
     let elapsed_ms = ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks());
     diagnostics::log_slow_service_call(
         "netd",
-        request.op,
+        op,
         elapsed_ms,
-        request.pid,
-        request.tid,
+        pid,
+        tid,
         response.len() as i64,
         None,
     );
-    let decoded = decode_netd_ipc_response(request, response.as_slice())?;
-    finish_netd_ipc_response(decoded, super::vfs_meta::consume_netd_release_payload)
+    let decoded = decode_netd_response_view(op, flags, response)?;
+    finish_netd_response_view(decoded, super::vfs_meta::consume_netd_release_payload_header)
 }
 
-fn finish_netd_ipc_response(
-    mut decoded: alloc::boxed::Box<NetdIpcResponse>,
-    release: impl FnOnce(&mut NetdIpcResponse) -> Result<(), i64>,
-) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
-    // A reference mutation may carry cleanup even on an error; validate and
-    // settle its custody before exposing the operation status.
-    release(&mut decoded)?;
+fn finish_netd_response_view(
+    mut decoded: NetdResponseView,
+    release: impl FnOnce(&mut NetdResponseHeader) -> Result<(), i64>,
+) -> Result<NetdResponseView, i64> {
+    release(&mut decoded.header)?;
     check_ipc_status(decoded.status)?;
-    // The scheduling hint is consumed at the kernel IPC boundary and is not
-    // part of the Linux socket result exposed to compatibility callers.
     decoded.reserved1 &= !NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF;
     Ok(decoded)
 }
 
+fn decode_netd_response_view(
+    req_op: u16,
+    req_flags: u32,
+    bytes: Vec<u8>,
+) -> Result<NetdResponseView, i64> {
+    if bytes.len() < NETD_IPC_RESPONSE_HEADER_SIZE
+        || bytes.len() > size_of::<NetdIpcResponse>()
+    {
+        return Err(LINUX_EINVAL);
+    }
+    let header = read_unaligned::<NetdResponseHeader>(&bytes[..NETD_IPC_RESPONSE_HEADER_SIZE]);
+    let expected_len = NETD_IPC_RESPONSE_HEADER_SIZE
+        .checked_add(header.payload_len as usize)
+        .ok_or(LINUX_EINVAL)?;
+    if bytes.len() != expected_len
+        || header.payload_len as usize > NETD_IPC_PAYLOAD_CAPACITY
+        || header.version != NETD_IPC_ABI_VERSION
+        || header.op != req_op
+        || header.reserved0 > header.payload_len
+        || (header.reserved0 != 0
+            && !matches!(
+                req_op,
+                SYSCALL_OFFLOAD_OP_LINUX_CLOSE | SYSCALL_OFFLOAD_OP_LINUX_RECVFROM
+            ))
+        || header.reserved1
+            & !(NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF
+                | rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF) != 0
+        || (header.reserved1 & rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF != 0
+            && (req_flags & rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF == 0
+                || !matches!(req_op, SYSCALL_OFFLOAD_OP_LINUX_RECVFROM | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG)
+                || header.status != 0 || header.payload_len != 0 || header.value != 0))
+    {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(NetdResponseView { header, bytes })
+}
+
+#[cfg(test)]
+pub(super) fn netd_request_bytes(request: &NetdIpcRequest) -> LinuxResult<&[u8]> {
+    let request_len = NETD_IPC_REQUEST_HEADER_SIZE
+        .checked_add(request.payload_len as usize)
+        .filter(|len| *len <= size_of::<NetdIpcRequest>())
+        .ok_or(LINUX_EINVAL)?;
+    Ok(&as_bytes(request)[..request_len])
+}
+
+#[cfg(test)]
+fn finish_netd_ipc_response(
+    mut decoded: alloc::boxed::Box<NetdIpcResponse>,
+    release: impl FnOnce(&mut NetdIpcResponse) -> Result<(), i64>,
+) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
+    release(&mut decoded)?;
+    check_ipc_status(decoded.status)?;
+    decoded.reserved1 &= !NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF;
+    Ok(decoded)
+}
+
+#[cfg(test)]
 fn decode_netd_ipc_response(
     request: &NetdIpcRequest,
     response: &[u8],
 ) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
-    if response.len() < NETD_IPC_RESPONSE_HEADER_SIZE
-        || response.len() > size_of::<NetdIpcResponse>()
-    {
-        return Err(LINUX_EINVAL);
-    }
+    let view = decode_netd_response_view(request.op, request.flags, response.to_vec())?;
     let mut decoded = alloc_box_zeroed::<NetdIpcResponse>();
-    // SAFETY: The byte slice was bounded to the concrete response object
-    // layout above, and `NetdIpcResponse` is a C wire record copied without
-    // dereferencing any pointer embedded in its bytes.
+    // SAFETY: `view.bytes.len() <= size_of::<NetdIpcResponse>()`.
     unsafe {
         core::ptr::copy_nonoverlapping(
-            response.as_ptr(),
+            view.bytes.as_ptr(),
             (&mut *decoded as *mut NetdIpcResponse).cast::<u8>(),
-            response.len(),
+            view.bytes.len(),
         );
-    }
-    let expected_len = NETD_IPC_RESPONSE_HEADER_SIZE
-        .checked_add(decoded.payload_len as usize)
-        .ok_or(LINUX_EINVAL)?;
-    if response.len() != expected_len
-        || decoded.payload_len as usize > NETD_IPC_PAYLOAD_CAPACITY
-        || decoded.version != NETD_IPC_ABI_VERSION
-        || decoded.op != request.op
-        || decoded.reserved0 > decoded.payload_len
-        || (decoded.reserved0 != 0
-            && !matches!(
-                request.op,
-                SYSCALL_OFFLOAD_OP_LINUX_CLOSE | SYSCALL_OFFLOAD_OP_LINUX_RECVFROM
-            ))
-        || decoded.reserved1
-            & !(NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF
-                | rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF) != 0
-        || (decoded.reserved1 & rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF != 0
-            && (request.flags & rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF == 0
-                || !matches!(request.op, SYSCALL_OFFLOAD_OP_LINUX_RECVFROM | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG)
-                || decoded.status != 0 || decoded.payload_len != 0 || decoded.value != 0))
-    {
-        return Err(LINUX_EINVAL);
     }
     Ok(decoded)
 }

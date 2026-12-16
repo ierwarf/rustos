@@ -21,8 +21,9 @@ use core::mem::size_of;
 use core::slice;
 
 use rustos_user_abi::syscall::{
-    DevmgrdDeviceIoctlRequest, InputdIpcRequest, NetdIpcRequest, ServiceCapability,
-    DEVMGRD_IPC_ABI_VERSION, INPUTD_IPC_ABI_VERSION, NETD_IPC_ABI_VERSION,
+    DevmgrdDeviceIoctlRequest, InputdIpcRequest, NETD_IPC_PAYLOAD_CAPACITY,
+    NETD_IPC_REQUEST_HEADER_SIZE, NetdIpcRequest, ServiceCapability, DEVMGRD_IPC_ABI_VERSION,
+    INPUTD_IPC_ABI_VERSION, NETD_IPC_ABI_VERSION,
 };
 use rustos_user_abi::wire::UserWire;
 
@@ -431,6 +432,179 @@ pub(super) fn call_fixed_service_rpc_boxed_with_authority<Req, Resp>(
     decode_fixed_response_boxed::<Resp>(bytes.as_slice())
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct NetdRequestHeader {
+    pub version: u16,
+    pub op: u16,
+    pub flags: u32,
+    pub payload_len: u32,
+    pub reserved1: u32,
+    pub pid: u64,
+    pub tid: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+    pub arg3: u64,
+    pub arg4: u64,
+    pub arg5: u64,
+    pub operation_hi: u64,
+    pub operation_lo: u64,
+    pub deadline_ns: u64,
+    pub socket_token: u64,
+    pub status_flags: u64,
+}
+
+const _: () = {
+    assert!(size_of::<NetdRequestHeader>() == NETD_IPC_REQUEST_HEADER_SIZE);
+    assert!(core::mem::offset_of!(NetdRequestHeader, payload_len) == core::mem::offset_of!(NetdIpcRequest, payload_len));
+    assert!(core::mem::offset_of!(NetdRequestHeader, deadline_ns) == core::mem::offset_of!(NetdIpcRequest, deadline_ns));
+    assert!(core::mem::offset_of!(NetdRequestHeader, status_flags) == core::mem::offset_of!(NetdIpcRequest, status_flags));
+};
+
+/// Stack-staged `NetdIpcRequest` wire builder that avoids allocating and
+/// zeroing 32 KiB per RPC. Payloads up to `INLINE` bytes stay on the stack;
+/// larger payloads allocate only `NETD_IPC_REQUEST_HEADER_SIZE + payload_len`.
+#[repr(C)]
+pub(super) struct NetdStagedRequest<const INLINE: usize = 512> {
+    pub header: NetdRequestHeader,
+    pub inline_payload: [u8; INLINE],
+    overflow: Option<alloc::vec::Vec<u8>>,
+}
+
+const _: () = assert!(core::mem::offset_of!(NetdStagedRequest<512>, inline_payload) == NETD_IPC_REQUEST_HEADER_SIZE);
+
+impl<const INLINE: usize> core::ops::Deref for NetdStagedRequest<INLINE> {
+    type Target = NetdRequestHeader;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.header
+    }
+}
+
+impl<const INLINE: usize> core::ops::DerefMut for NetdStagedRequest<INLINE> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.header
+    }
+}
+
+impl<const INLINE: usize> NetdStagedRequest<INLINE> {
+    pub(super) fn new_with_stamp(op: u16, stamp: CallerStamp) -> Self {
+        Self {
+            header: NetdRequestHeader {
+                version: NETD_IPC_ABI_VERSION,
+                op,
+                pid: stamp.pid,
+                tid: stamp.tid,
+                uid: stamp.uid,
+                gid: stamp.gid,
+                euid: stamp.euid,
+                egid: stamp.egid,
+                ..NetdRequestHeader::default()
+            },
+            inline_payload: [0; INLINE],
+            overflow: None,
+        }
+    }
+
+    pub(super) fn new_kernel_maintenance(op: u16, task: u64, deadline_ns: u64) -> Self {
+        Self {
+            header: NetdRequestHeader {
+                version: NETD_IPC_ABI_VERSION,
+                op,
+                pid: 0,
+                tid: task,
+                deadline_ns,
+                ..NetdRequestHeader::default()
+            },
+            inline_payload: [0; INLINE],
+            overflow: None,
+        }
+    }
+
+    pub(super) fn payload_mut(&mut self, capacity: usize) -> LinuxResult<&mut [u8]> {
+        if capacity > NETD_IPC_PAYLOAD_CAPACITY {
+            return Err(LINUX_EMSGSIZE);
+        }
+        if capacity <= INLINE && self.overflow.is_none() {
+            return Ok(&mut self.inline_payload[..capacity]);
+        }
+        let total = NETD_IPC_REQUEST_HEADER_SIZE
+            .checked_add(capacity)
+            .ok_or(LINUX_EINVAL)?;
+        let mut buf = alloc::vec::Vec::new();
+        buf.try_reserve_exact(total).map_err(|_| LINUX_ENOMEM)?;
+        buf.resize(total, 0);
+        self.overflow = Some(buf);
+        Ok(&mut self.overflow.as_mut().unwrap()[NETD_IPC_REQUEST_HEADER_SIZE..])
+    }
+
+    pub(super) fn write_payload(&mut self, bytes: &[u8]) -> LinuxResult<()> {
+        let dst = self.payload_mut(bytes.len())?;
+        dst.copy_from_slice(bytes);
+        self.header.payload_len = bytes.len() as u32;
+        Ok(())
+    }
+
+    pub(super) fn wire_bytes(&self) -> LinuxResult<&[u8]> {
+        let payload_len = self.header.payload_len as usize;
+        if payload_len > NETD_IPC_PAYLOAD_CAPACITY {
+            return Err(LINUX_EINVAL);
+        }
+        let total = NETD_IPC_REQUEST_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or(LINUX_EINVAL)?;
+        if let Some(buf) = self.overflow.as_ref() {
+            if total > buf.len() {
+                return Err(LINUX_EINVAL);
+            }
+            // SAFETY: caller may have mutated `self.header` after filling
+            // `overflow`, so refresh the header prefix in place via raw pointer?
+            // No: sync header on borrow via `as_wire_bytes_mut` or keep header synced!
+            return Ok(&buf[..total]);
+        }
+        if payload_len > INLINE {
+            return Err(LINUX_EINVAL);
+        }
+        // SAFETY: `header` (112 B) and `inline_payload` (`INLINE` B) are contiguous
+        // at offset 0 of `#[repr(C)] NetdStagedRequest`, verified by `offset_of!`.
+        Ok(unsafe { slice::from_raw_parts(core::ptr::from_ref(self).cast::<u8>(), total) })
+    }
+
+    pub(super) fn sync_wire_bytes(&mut self) -> LinuxResult<&[u8]> {
+        let payload_len = self.header.payload_len as usize;
+        if payload_len > NETD_IPC_PAYLOAD_CAPACITY {
+            return Err(LINUX_EINVAL);
+        }
+        let total = NETD_IPC_REQUEST_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or(LINUX_EINVAL)?;
+        if self.overflow.is_some() {
+            let header_bytes = *wire_as_bytes(&self.header).first_chunk::<NETD_IPC_REQUEST_HEADER_SIZE>().unwrap();
+            let buf = self.overflow.as_mut().unwrap();
+            if total > buf.len() {
+                return Err(LINUX_EINVAL);
+            }
+            buf[..NETD_IPC_REQUEST_HEADER_SIZE].copy_from_slice(&header_bytes);
+            return Ok(&buf[..total]);
+        }
+        if payload_len > INLINE {
+            return Err(LINUX_EINVAL);
+        }
+        Ok(unsafe { slice::from_raw_parts(core::ptr::from_ref(self).cast::<u8>(), total) })
+    }
+}
+
+pub(super) fn new_netd_staged_request(op: u16) -> NetdStagedRequest {
+    NetdStagedRequest::new_with_stamp(op, CallerStamp::current())
+}
+
+#[cfg(test)]
 pub(super) fn new_netd_request(op: u16) -> alloc::boxed::Box<NetdIpcRequest> {
     let stamp = CallerStamp::current();
     let mut request = alloc_box_zeroed::<NetdIpcRequest>();

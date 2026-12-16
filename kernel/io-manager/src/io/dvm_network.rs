@@ -20,9 +20,14 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use driver_domain_protocol::{
-    DVM_NET_APERTURE_BYTES, DVM_NET_FRAME_VALIDATE_PREFIX_BYTES, DVM_NET_RECORD_BYTES,
-    DVM_NET_RX_WAIT_ARMED_OFFSET, DVM_NET_SLOT_BYTES, DVM_NET_TX_SPACE_ARMED_OFFSET,
-    DVM_NET_TX_WAIT_ARMED_OFFSET, DvmNetHeader, validate_dvm_ethernet_frame_prefix,
+    DVM_NET_APERTURE_BYTES, DVM_NET_FLAG_DVM_READY, DVM_NET_FRAME_VALIDATE_PREFIX_BYTES,
+    DVM_NET_GSO_VALIDATE_PREFIX_BYTES, DVM_NET_RECORD_BYTES, DVM_NET_RX_WAIT_ARMED_OFFSET,
+    DVM_NET_SLOT_BYTES, DVM_NET_TX_CAP_GSO_TCPV4, DVM_NET_TX_CAPS_OFFSET,
+    DVM_NET_TX_GSO_FLAG_TCPV4, DVM_NET_TX_GSO_POOL_SLOTS, DVM_NET_TX_GSO_SLOT_DESC_BYTES,
+    DVM_NET_TX_KNOWN_CAPS, DVM_NET_TX_SLOT_GSO_BIT, DVM_NET_TX_SPACE_ARMED_OFFSET,
+    DVM_NET_TX_WAIT_ARMED_OFFSET, DvmNetHeader, DvmNetTxGsoMeta, DvmNetTxGsoSlotDesc,
+    dvm_net_tx_gso_pool_slot_offset, validate_dvm_ethernet_frame_prefix,
+    validate_dvm_tx_gso_record_prefix,
 };
 
 use super::dvm_cursor::{
@@ -42,6 +47,7 @@ use network_lease::TransportLease;
 mod tx_ring;
 #[path = "network_notification.rs"]
 mod notification;
+const FLAGS_OFFSET: usize = 36;
 const TX_PRODUCER_OFFSET: usize = 40;
 const TX_CONSUMER_OFFSET: usize = 44;
 const RX_PRODUCER_OFFSET: usize = 48;
@@ -74,6 +80,7 @@ struct DvmNetworkState {
     header: DvmNetHeader,
     tx_producer: u32,
     rx_consumer: u32,
+    gso_pool_owner_seq: [Option<u32>; DVM_NET_TX_GSO_POOL_SLOTS as usize],
 }
 
 /// Pins the predecessor lease while a rootd-authorized netd publication is
@@ -216,6 +223,7 @@ pub(crate) fn try_install() -> bool {
             // distance is bounded; a forged producer leaves the queue fail
             // closed until the DVM restores a valid fixed-ring state.
             rx_consumer,
+            gso_pool_owner_seq: [None; DVM_NET_TX_GSO_POOL_SLOTS as usize],
         });
         true
     });
@@ -401,6 +409,95 @@ impl EndpointNetWait {
     }
 }
 
+/// Parked custody snapshot of [`EndpointNetWait`], transferring ownership of
+/// the armed `RX_WAITER` claim across a direct register-IPC schedule park.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ParkedNetWait {
+    task: u64,
+    peer_cursor: usize,
+    armed: usize,
+    lease_event: u64,
+    irq: u64,
+    local_cursor: u32,
+    slots: u32,
+    progress: u8,
+    _pad: [u8; 7],
+}
+
+impl ParkedNetWait {
+    pub const fn empty() -> Self {
+        Self {
+            task: 0,
+            peer_cursor: 0,
+            armed: 0,
+            lease_event: 0,
+            irq: 0,
+            local_cursor: 0,
+            slots: 0,
+            progress: 0,
+            _pad: [0; 7],
+        }
+    }
+}
+
+/// Transfers `RX_WAITER` custody from `EndpointNetWait` into a `Copy` park record
+/// without disarming `RX_WAITER`, so the waiter stays enrolled across a direct park.
+pub(crate) fn arm_parked_net_wait(wait: EndpointNetWait) -> ParkedNetWait {
+    let parked = ParkedNetWait {
+        task: wait.task,
+        peer_cursor: core::ptr::from_ref(wait.peer_cursor) as usize,
+        armed: core::ptr::from_ref(wait.armed) as usize,
+        lease_event: wait.lease_event,
+        irq: wait.irq,
+        local_cursor: wait.local_cursor,
+        slots: wait.slots,
+        progress: match wait.progress {
+            PacketProgress::Receive => 0,
+            PacketProgress::TransmitSpace => 1,
+        },
+        _pad: [0; 7],
+    };
+    core::mem::forget(wait);
+    parked
+}
+
+/// Reclaims `RX_WAITER` custody from a parked snapshot when the exact owning task
+/// resumes (or after a refused direct commit), returning an `EndpointNetWait`
+/// whose `Drop` disarms `RX_WAITER`.
+pub(crate) fn take_parked_net_wait(
+    parked: ParkedNetWait,
+    expected_task: u64,
+) -> Option<EndpointNetWait> {
+    if parked.task == 0 || parked.task != expected_task || parked.peer_cursor == 0 || parked.armed == 0 {
+        return None;
+    }
+    let progress = match parked.progress {
+        0 => PacketProgress::Receive,
+        1 => PacketProgress::TransmitSpace,
+        _ => return None,
+    };
+    // SAFETY: `ParkedNetWait` is only constructed by `arm_parked_net_wait` from a
+    // valid `EndpointNetWait` whose references point into the permanent kernel
+    // WB network aperture.
+    let (peer_cursor, armed) = unsafe {
+        (
+            &*(parked.peer_cursor as *const AtomicU32),
+            &*(parked.armed as *const AtomicU32),
+        )
+    };
+    Some(EndpointNetWait {
+        task: parked.task,
+        progress,
+        peer_cursor,
+        armed,
+        local_cursor: parked.local_cursor,
+        slots: parked.slots,
+        lease_event: parked.lease_event,
+        irq: parked.irq,
+    })
+}
+
 impl Drop for EndpointNetWait {
     fn drop(&mut self) {
         // Release only our exact claim. An unconsumed one-shot arm may send
@@ -427,6 +524,26 @@ pub(crate) fn receive_mode(authorize: impl FnOnce() -> bool) -> Result<PacketRec
 
 fn receive_mode_of(has_doorbell: bool) -> PacketReceiveMode {
     if has_doorbell { PacketReceiveMode::Doorbell } else { PacketReceiveMode::PollingOnly }
+}
+
+fn read_tx_caps_from_base(base: *const u8) -> u64 {
+    let flags = read_u32(base, FLAGS_OFFSET);
+    if flags & DVM_NET_FLAG_DVM_READY == 0 {
+        return 0;
+    }
+    let caps = read_u32(base, DVM_NET_TX_CAPS_OFFSET);
+    u64::from(caps & DVM_NET_TX_KNOWN_CAPS)
+}
+
+pub(crate) fn tx_caps(authorize: impl FnOnce() -> bool) -> Result<u64, PacketError> {
+    // ORDERING: Acquire pairs with the Release store of INSTALLED in try_install.
+    if !INSTALLED.load(Ordering::Acquire) && !try_install() {
+        return Err(PacketError::NoDevice);
+    }
+    let _lease = authorized_lease(&TRANSPORT_LEASE, authorize)?;
+    let state = STATE.lock();
+    let state = state.as_ref().ok_or(PacketError::NoDevice)?;
+    Ok(read_tx_caps_from_base(state.base))
 }
 
 /// Snapshot the selected ring source before IPC arms its scheduler block;
@@ -613,42 +730,238 @@ pub(crate) fn transmit_batch_pages(
     transmit_batch_from(BatchSource::Pages { pages, base, len: bytes }, frames, authorize)
 }
 
-fn transmit_batch_from(
+#[derive(Clone, Copy)]
+struct ParsedTxRecord {
+    body: u32,
+    len: u32,
+    meta: DvmNetTxGsoMeta,
+}
+
+fn reclaim_retired_gso_slots(
+    owners: &mut [Option<u32>; DVM_NET_TX_GSO_POOL_SLOTS as usize],
+    tx_producer: u32,
+    tx_consumer: u32,
+    slot_count: u32,
+) -> Option<usize> {
+    let used = outstanding_wrapping_u32(tx_producer, tx_consumer, slot_count)?;
+    let mut free = 0_usize;
+    for entry in owners.iter_mut() {
+        if let Some(owner_seq) = *entry {
+            if owner_seq.wrapping_sub(tx_consumer) >= used {
+                *entry = None;
+                free += 1;
+            }
+        } else {
+            free += 1;
+        }
+    }
+    Some(free)
+}
+
+fn parse_tx_batch_records(
     source: BatchSource<'_>,
     frames: usize,
-    authorize: impl FnOnce() -> bool,
-) -> Result<usize, PacketError> {
+    records: &mut [ParsedTxRecord; rustos_user_abi::syscall::NET_BROKER_BATCH_MAX_FRAMES],
+) -> Result<(), PacketError> {
     use rustos_user_abi::syscall::{
-        NET_BROKER_BATCH_MAX_FRAMES, NET_BROKER_BATCH_RECORD_HEADER, NET_BROKER_PACKET_MTU,
-        net_broker_batch_record_len,
+        NET_BROKER_BATCH_FLAG_GSO, NET_BROKER_BATCH_MAX_FRAMES, NET_BROKER_BATCH_RECORD_HEADER,
+        NET_BROKER_PACKET_GSO_MAX_BYTES, NET_BROKER_PACKET_MTU, NET_BROKER_TX_GSO_FLAG_TCPV4,
+        NET_BROKER_TX_GSO_HEADER_BYTES, NetBrokerTxGsoHeader, net_broker_batch_record_len,
+        net_broker_tx_gso_record_len,
     };
 
     if frames == 0 || frames > NET_BROKER_BATCH_MAX_FRAMES {
         return Err(PacketError::Invalid);
     }
-    let mut ranges = [(0_u32, 0_u32); NET_BROKER_BATCH_MAX_FRAMES];
     let mut offset = 0;
-    let mut prefix = [0_u8; DVM_NET_FRAME_VALIDATE_PREFIX_BYTES];
-    for slot in ranges.iter_mut().take(frames) {
+    let mut prefix = [0_u8; DVM_NET_GSO_VALIDATE_PREFIX_BYTES];
+    for slot in records.iter_mut().take(frames) {
         let mut hdr = [0_u8; NET_BROKER_BATCH_RECORD_HEADER];
         source.read_bytes(offset, &mut hdr).ok_or(PacketError::Invalid)?;
-        let len = u32::from_le_bytes(hdr) as usize;
-        if len == 0 || len > NET_BROKER_PACKET_MTU {
-            return Err(PacketError::Invalid);
+        let raw_len = u32::from_le_bytes(hdr);
+        if raw_len & NET_BROKER_BATCH_FLAG_GSO == 0 {
+            let len = raw_len as usize;
+            if len == 0 || len > NET_BROKER_PACKET_MTU {
+                return Err(PacketError::Invalid);
+            }
+            let body = offset + NET_BROKER_BATCH_RECORD_HEADER;
+            let next = offset
+                .checked_add(net_broker_batch_record_len(len))
+                .ok_or(PacketError::Invalid)?;
+            if body + len > source.len() || next > source.len() {
+                return Err(PacketError::Invalid);
+            }
+            let prefix_len = len.min(DVM_NET_FRAME_VALIDATE_PREFIX_BYTES);
+            source
+                .read_bytes(body, &mut prefix[..prefix_len])
+                .ok_or(PacketError::Invalid)?;
+            if validate_dvm_ethernet_frame_prefix(&prefix[..prefix_len], len).is_err() {
+                return Err(PacketError::Invalid);
+            }
+            *slot = ParsedTxRecord {
+                body: body as u32,
+                len: len as u32,
+                meta: DvmNetTxGsoMeta::default(),
+            };
+            offset = next;
+        } else {
+            let len = (raw_len & !NET_BROKER_BATCH_FLAG_GSO) as usize;
+            if len == 0 || len > NET_BROKER_PACKET_GSO_MAX_BYTES {
+                return Err(PacketError::Invalid);
+            }
+            let mut gso_bytes = [0_u8; NET_BROKER_TX_GSO_HEADER_BYTES];
+            source
+                .read_bytes(offset + NET_BROKER_BATCH_RECORD_HEADER, &mut gso_bytes)
+                .ok_or(PacketError::Invalid)?;
+            let gso_hdr = NetBrokerTxGsoHeader::decode(&gso_bytes);
+            if gso_hdr.flags != NET_BROKER_TX_GSO_FLAG_TCPV4 {
+                return Err(PacketError::Invalid);
+            }
+            let meta = DvmNetTxGsoMeta {
+                gso_size: gso_hdr.gso_size,
+                hdr_len: gso_hdr.hdr_len,
+                csum_start: gso_hdr.csum_start,
+                csum_offset: gso_hdr.csum_offset,
+                flags: DVM_NET_TX_GSO_FLAG_TCPV4,
+                reserved: gso_hdr.reserved,
+            };
+            let body = offset + NET_BROKER_BATCH_RECORD_HEADER + NET_BROKER_TX_GSO_HEADER_BYTES;
+            let next = offset
+                .checked_add(net_broker_tx_gso_record_len(len))
+                .ok_or(PacketError::Invalid)?;
+            if body.checked_add(len).is_none_or(|end| end > source.len()) || next > source.len() {
+                return Err(PacketError::Invalid);
+            }
+            let prefix_len = len.min(DVM_NET_GSO_VALIDATE_PREFIX_BYTES);
+            source
+                .read_bytes(body, &mut prefix[..prefix_len])
+                .ok_or(PacketError::Invalid)?;
+            if validate_dvm_tx_gso_record_prefix(&prefix[..prefix_len], len, meta).is_err() {
+                return Err(PacketError::Invalid);
+            }
+            *slot = ParsedTxRecord {
+                body: body as u32,
+                len: len as u32,
+                meta,
+            };
+            offset = next;
         }
-        let body = offset + NET_BROKER_BATCH_RECORD_HEADER;
-        let next = offset.checked_add(net_broker_batch_record_len(len)).ok_or(PacketError::Invalid)?;
-        if body + len > source.len() || next > source.len() {
-            return Err(PacketError::Invalid);
-        }
-        let prefix_len = len.min(DVM_NET_FRAME_VALIDATE_PREFIX_BYTES);
-        source.read_bytes(body, &mut prefix[..prefix_len]).ok_or(PacketError::Invalid)?;
-        if validate_dvm_ethernet_frame_prefix(&prefix[..prefix_len], len).is_err() {
-            return Err(PacketError::Invalid);
-        }
-        *slot = (body as u32, len as u32);
-        offset = next;
     }
+    Ok(())
+}
+
+fn publish_tx_batch_into_state(
+    state: &mut DvmNetworkState,
+    source: BatchSource<'_>,
+    records: &[ParsedTxRecord],
+) -> Result<usize, PacketError> {
+    let mtu = state.header.mtu as usize;
+    let tx_consumer_val = read_u32(state.base, TX_CONSUMER_OFFSET);
+    let free_gso = reclaim_retired_gso_slots(
+        &mut state.gso_pool_owner_seq,
+        state.tx_producer,
+        tx_consumer_val,
+        state.header.slot_count,
+    )
+    .ok_or(PacketError::Invalid)?;
+    let mut admit_frames = 0_usize;
+    let mut gso_needed = 0_usize;
+    for rec in records {
+        if rec.meta.flags != 0 {
+            if gso_needed == free_gso {
+                if admit_frames == 0 {
+                    return Err(PacketError::Busy);
+                }
+                break;
+            }
+            gso_needed += 1;
+        }
+        admit_frames += 1;
+    }
+    if gso_needed > 0
+        && (read_tx_caps_from_base(state.base) & u64::from(DVM_NET_TX_CAP_GSO_TCPV4)) == 0
+    {
+        return Err(PacketError::Unsupported);
+    }
+    let mut free_slots = [0_u8; DVM_NET_TX_GSO_POOL_SLOTS as usize];
+    let mut free_count = 0_usize;
+    for (idx, owner) in state.gso_pool_owner_seq.iter().enumerate() {
+        if owner.is_none() {
+            free_slots[free_count] = idx as u8;
+            free_count += 1;
+        }
+    }
+    let mut next_gso_pick = 0_usize;
+    let mut assigned = [(0_u8, 0_u32); DVM_NET_TX_GSO_POOL_SLOTS as usize];
+    let mut assigned_count = 0_usize;
+    // SAFETY: the admitted aperture has aligned, live atomic control words.
+    let consumer = unsafe { &*state.base.add(TX_CONSUMER_OFFSET).cast::<AtomicU32>() };
+    let producer = unsafe { &*state.base.add(TX_PRODUCER_OFFSET).cast::<AtomicU32>() };
+    let mut tx_producer = state.tx_producer;
+    let accepted = tx_ring::publish_batch(
+        consumer, producer, &mut tx_producer, state.header.slot_count, admit_frames,
+        |sequence, index| {
+            let rec = records[index];
+            let len = rec.len as usize;
+            let slot = tx_slot(state, sequence).ok_or(PacketError::Invalid)?;
+            if rec.meta.flags == 0 {
+                if len > mtu {
+                    return Err(PacketError::TooLarge);
+                }
+                write_u32(slot, 0, rec.len);
+                // SAFETY: the admitted slot spans the validated frame.
+                unsafe { source.copy_to_shared(rec.body as usize, len, slot.add(SLOT_LEN_BYTES)) };
+            } else {
+                let pool_slot = u32::from(free_slots[next_gso_pick]);
+                next_gso_pick += 1;
+                let pool_off = dvm_net_tx_gso_pool_slot_offset(pool_slot)
+                    .and_then(|o| usize::try_from(o).ok())
+                    .ok_or(PacketError::Invalid)?;
+                // SAFETY: `pool_off + DVM_NET_TX_GSO_SLOT_BYTES <= DVM_NET_APERTURE_BYTES`,
+                // and `pool_slot` is currently unowned so Linux DVM cannot read it yet.
+                let pool_ptr = unsafe { state.base.add(pool_off) };
+                // SAFETY: `len <= DVM_NET_TX_GSO_SLOT_BYTES` was validated above.
+                unsafe { source.copy_to_shared(rec.body as usize, len, pool_ptr) };
+                let desc = DvmNetTxGsoSlotDesc {
+                    pool_slot,
+                    frame_len: rec.len,
+                    meta: rec.meta,
+                }
+                .encode();
+                // SAFETY: `SLOT_LEN_BYTES + DVM_NET_TX_GSO_SLOT_DESC_BYTES <= DVM_NET_SLOT_BYTES`.
+                unsafe { rep_movsb(slot.add(SLOT_LEN_BYTES), desc.as_ptr(), desc.len()) };
+                write_u32(slot, 0, DVM_NET_TX_SLOT_GSO_BIT | (DVM_NET_TX_GSO_SLOT_DESC_BYTES as u32));
+                assigned[assigned_count] = (pool_slot as u8, sequence);
+                assigned_count += 1;
+            }
+            Ok(())
+        },
+    ).map_err(|error| match error {
+        tx_ring::PublishError::Corrupt => PacketError::Invalid,
+        tx_ring::PublishError::Full => PacketError::Busy,
+        tx_ring::PublishError::Copy(error) => error,
+    })?;
+    state.tx_producer = tx_producer;
+    for &(pool_slot, seq) in &assigned[..assigned_count] {
+        state.gso_pool_owner_seq[pool_slot as usize] = Some(seq);
+    }
+    if let Some(doorbell) = &state.notification {
+        doorbell.after_transmit(wait_arm(state.base, DVM_NET_TX_WAIT_ARMED_OFFSET));
+    }
+    Ok(accepted)
+}
+
+fn transmit_batch_from(
+    source: BatchSource<'_>,
+    frames: usize,
+    authorize: impl FnOnce() -> bool,
+) -> Result<usize, PacketError> {
+    let mut records = [ParsedTxRecord {
+        body: 0,
+        len: 0,
+        meta: DvmNetTxGsoMeta::default(),
+    }; rustos_user_abi::syscall::NET_BROKER_BATCH_MAX_FRAMES];
+    parse_tx_batch_records(source, frames, &mut records)?;
     // Lock ordering is always control lease, then ring state.  Revocation
     // waits for an already-started bounded packet operation, then makes every
     // later operation fail as NoDevice rather than using an untrusted aperture.
@@ -658,35 +971,7 @@ fn transmit_batch_from(
     }
     let mut state = STATE.lock();
     let state = state.as_mut().ok_or(PacketError::NoDevice)?;
-    let mtu = state.header.mtu as usize;
-    // SAFETY: the admitted aperture has aligned, live atomic control words.
-    let consumer = unsafe { &*state.base.add(TX_CONSUMER_OFFSET).cast::<AtomicU32>() };
-    let producer = unsafe { &*state.base.add(TX_PRODUCER_OFFSET).cast::<AtomicU32>() };
-    let mut tx_producer = state.tx_producer;
-    let accepted = tx_ring::publish_batch(
-        consumer, producer, &mut tx_producer, state.header.slot_count, frames,
-        |sequence, index| {
-            let (body, frame_len) = ranges[index];
-            let len = frame_len as usize;
-            if len > mtu {
-                return Err(PacketError::TooLarge);
-            }
-            let slot = tx_slot(state, sequence).ok_or(PacketError::Invalid)?;
-            write_u32(slot, 0, frame_len);
-            // SAFETY: the admitted slot spans the validated frame.
-            unsafe { source.copy_to_shared(body as usize, len, slot.add(SLOT_LEN_BYTES)) };
-            Ok(())
-        },
-    ).map_err(|error| match error {
-        tx_ring::PublishError::Corrupt => PacketError::Invalid,
-        tx_ring::PublishError::Full => PacketError::Busy,
-        tx_ring::PublishError::Copy(error) => error,
-    })?;
-    state.tx_producer = tx_producer;
-    if let Some(doorbell) = &state.notification {
-        doorbell.after_transmit(wait_arm(state.base, DVM_NET_TX_WAIT_ARMED_OFFSET));
-    }
-    Ok(accepted)
+    publish_tx_batch_into_state(state, source, &records[..frames])
 }
 
 /// Copies up to `max_frames` validated frames out of the RX ring into `out` as
@@ -1125,6 +1410,183 @@ mod tests {
         assert!(!lease.revoke_exact(7));
         assert!(lease.is_active());
         assert!(lease.revoke_exact(11));
+    }
+
+    fn make_gso_test_record(payload_len: usize, gso_size: u16, tcp_flags: u8) -> alloc::vec::Vec<u8> {
+        use rustos_user_abi::syscall::{
+            NET_BROKER_BATCH_FLAG_GSO, NET_BROKER_TX_GSO_FLAG_TCPV4, NetBrokerTxGsoHeader,
+            net_broker_tx_gso_record_len,
+        };
+        let frame_len = 54 + payload_len;
+        let mut out = alloc::vec![0_u8; net_broker_tx_gso_record_len(frame_len)];
+        out[0..4].copy_from_slice(&((frame_len as u32) | NET_BROKER_BATCH_FLAG_GSO).to_le_bytes());
+        let gso = NetBrokerTxGsoHeader {
+            gso_size,
+            hdr_len: 54,
+            csum_start: 34,
+            csum_offset: 16,
+            flags: NET_BROKER_TX_GSO_FLAG_TCPV4,
+            reserved: 0,
+        };
+        out[4..16].copy_from_slice(&gso.encode());
+        let frame = &mut out[16..16 + frame_len];
+        frame[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+        {
+            let ip = &mut frame[14..34];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&((20 + 20 + payload_len) as u16).to_be_bytes());
+            ip[8] = 64;
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&[10, 0, 2, 15]);
+            ip[16..20].copy_from_slice(&[10, 0, 2, 2]);
+            let mut sum = 0_u32;
+            for chunk in ip.chunks_exact(2) {
+                sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        }
+        frame[34 + 12] = 0x50;
+        frame[34 + 13] = tcp_flags;
+        out
+    }
+
+    #[test]
+    fn tx_caps_and_gso_pool_reclaim_respect_dvm_ready_and_wrapping_tx_tail() {
+        let mut mem = alloc::vec![0_u8; DVM_NET_APERTURE_BYTES as usize];
+        let header = driver_domain_protocol::DvmNetHeader::new(DVM_NET_APERTURE_BYTES, 1);
+        mem[..64].copy_from_slice(&header.encode());
+        let base = mem.as_mut_ptr();
+        super::write_u32(base, driver_domain_protocol::DVM_NET_TX_CAPS_OFFSET, u32::MAX);
+        assert_eq!(super::read_tx_caps_from_base(base), 0, "requires FLAG_DVM_READY");
+        super::write_u32(
+            base,
+            super::FLAGS_OFFSET,
+            header.flags | driver_domain_protocol::DVM_NET_FLAG_DVM_READY,
+        );
+        assert_eq!(
+            super::read_tx_caps_from_base(base),
+            u64::from(driver_domain_protocol::DVM_NET_TX_CAP_GSO_TCPV4)
+        );
+
+        let mut owners = [None; driver_domain_protocol::DVM_NET_TX_GSO_POOL_SLOTS as usize];
+        owners[0] = Some(u32::MAX - 1);
+        owners[1] = Some(u32::MAX);
+        owners[2] = Some(0);
+        // Consumer at u32::MAX - 1, producer at 1 => in-flight are u32::MAX - 1, u32::MAX, 0.
+        assert_eq!(super::reclaim_retired_gso_slots(&mut owners, 1, u32::MAX - 1, 256), Some(12));
+        // Advance consumer to 0 => u32::MAX - 1 and u32::MAX retired.
+        assert_eq!(super::reclaim_retired_gso_slots(&mut owners, 1, 0, 256), Some(14));
+        assert_eq!((owners[0], owners[1], owners[2]), (None, None, Some(0)));
+        // Corrupt consumer rejected.
+        assert_eq!(super::reclaim_retired_gso_slots(&mut owners, 300, 0, 256), None);
+    }
+
+    #[test]
+    fn tx_gso_prevalidation_and_pool_allocation_enforce_bounds_and_backpressure() {
+        let mut mem = alloc::vec![0_u8; DVM_NET_APERTURE_BYTES as usize];
+        let header = driver_domain_protocol::DvmNetHeader {
+            flags: driver_domain_protocol::DVM_NET_FLAG_READY
+                | driver_domain_protocol::DVM_NET_FLAG_DVM_READY,
+            ..driver_domain_protocol::DvmNetHeader::new(DVM_NET_APERTURE_BYTES, 1)
+        };
+        mem[..64].copy_from_slice(&header.encode());
+        let base = mem.as_mut_ptr();
+        super::write_u32(
+            base,
+            driver_domain_protocol::DVM_NET_TX_CAPS_OFFSET,
+            driver_domain_protocol::DVM_NET_TX_CAP_GSO_TCPV4,
+        );
+        let mut state = super::DvmNetworkState {
+            base,
+            notification: None,
+            header,
+            tx_producer: 0,
+            rx_consumer: 0,
+            gso_pool_owner_seq: [None; driver_domain_protocol::DVM_NET_TX_GSO_POOL_SLOTS as usize],
+        };
+
+        let mut parsed = [super::ParsedTxRecord {
+            body: 0,
+            len: 0,
+            meta: driver_domain_protocol::DvmNetTxGsoMeta::default(),
+        }; rustos_user_abi::syscall::NET_BROKER_BATCH_MAX_FRAMES];
+
+        // Invalid TCP SYN inside GSO fails prevalidation.
+        let syn_gso = make_gso_test_record(2 * 1460, 1460, 0x02);
+        assert_eq!(
+            super::parse_tx_batch_records(super::BatchSource::Slice(&syn_gso), 1, &mut parsed),
+            Err(crate::network::PacketError::Invalid)
+        );
+
+        // 16 valid GSO records: pool has 15 slots, so first 15 succeed and 16th waits.
+        let one = make_gso_test_record(2 * 1460, 1460, 0x10);
+        let mut batch = alloc::vec::Vec::new();
+        for _ in 0..16 {
+            batch.extend_from_slice(&one);
+        }
+        super::parse_tx_batch_records(super::BatchSource::Slice(&batch), 16, &mut parsed).unwrap();
+        let accepted = super::publish_tx_batch_into_state(
+            &mut state,
+            super::BatchSource::Slice(&batch),
+            &parsed[..16],
+        )
+        .unwrap();
+        assert_eq!(accepted, 15);
+        assert_eq!(state.tx_producer, 15);
+        // 16th GSO record gets Busy until TX_TAIL advances.
+        assert_eq!(
+            super::publish_tx_batch_into_state(
+                &mut state,
+                super::BatchSource::Slice(&batch),
+                &parsed[15..16],
+            ),
+            Err(crate::network::PacketError::Busy)
+        );
+        // Advance TX_TAIL by 1 and verify pool slot 0 is reclaimed and reused.
+        super::write_u32(base, super::TX_CONSUMER_OFFSET, 1);
+        let accepted2 = super::publish_tx_batch_into_state(
+            &mut state,
+            super::BatchSource::Slice(&batch),
+            &parsed[15..16],
+        )
+        .unwrap();
+        assert_eq!(accepted2, 1);
+        assert_eq!(state.tx_producer, 16);
+        assert_eq!(state.gso_pool_owner_seq[0], Some(15));
+    }
+
+    #[test]
+    fn parked_net_wait_preserves_and_disarms_rx_waiter_custody() {
+        use super::{
+            AtomicU32, EndpointNetWait, PacketProgress, RX_WAITER, arm_parked_net_wait,
+            take_parked_net_wait,
+        };
+        static PEER: AtomicU32 = AtomicU32::new(0);
+        static ARMED: AtomicU32 = AtomicU32::new(0);
+        let task = 99_u64;
+        assert!(RX_WAITER.arm(task, |_| true));
+        assert_eq!(RX_WAITER.holder(), task);
+        let wait = EndpointNetWait {
+            task,
+            progress: PacketProgress::Receive,
+            peer_cursor: &PEER,
+            armed: &ARMED,
+            local_cursor: 0,
+            slots: 64,
+            lease_event: 0,
+            irq: 0,
+        };
+        let parked = arm_parked_net_wait(wait);
+        // Moving into ParkedNetWait keeps RX_WAITER armed while parked.
+        assert_eq!(RX_WAITER.holder(), task);
+        // Wrong task cannot steal custody.
+        assert!(take_parked_net_wait(parked, task + 1).is_none());
+        assert_eq!(RX_WAITER.holder(), task);
+        let reclaimed = take_parked_net_wait(parked, task).expect("exact task reclaims custody");
+        assert_eq!(RX_WAITER.holder(), task);
+        drop(reclaimed);
+        assert_eq!(RX_WAITER.holder(), 0);
     }
 }
 // RING3-MIGRATION-REFERENCE END: DVM Ethernet transport substrate.

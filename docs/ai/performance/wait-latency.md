@@ -8,7 +8,7 @@
 
 ## 프로브와 재현
 
-- `apps/waitprobe/waitprobe.c` (Linux ELF, 20 케이스). 타이머 케이스는 요청 시각을
+- `apps/waitprobe/waitprobe.c` (Linux ELF, 21 케이스). 타이머 케이스는 요청 시각을
   넘긴 **초과분**, 왕복 케이스는 전체 왕복을 ns로 보고한다. 조기 기상은 `early=`로
   세고 케이스를 실패시킨다. 케이스별 30 s 워치독(`FAIL stage=watchdog`).
 - `apps/windows/win-latency-probe/main.c` (mingw PE, 14 케이스, Wine ntdll 경로).
@@ -114,7 +114,7 @@ Win32 (`win-latency-probe`). "8v 수정 전"은 `thread_create_join`에서 10 s 
 ## 후속 실측: 짧은 대기와 시그널 경합 (2026-12-14)
 
 [실행별 원본 행과 실패 기록](../../benchmarks/evidence/wait-latency-2026-12-14/recheck/README.md).
-위와 같은 `kvm-smoke`를 `--timeout 90`과 정확한 종료 조건 `--expect 'waitprobe: done cases=20 failed=0'`
+위와 같은 `kvm-smoke`를 `--timeout 90`과 정확한 종료 조건 `--expect 'waitprobe: done cases=21 failed=0'`(2026-12-14 원본은 20 케이스)
 또는 `--expect 'winlat: done cases=14 failed=0'`로 실행했다. `P` 부하는
 `--host-cpu-pressure 50`(허용된 호스트 16코어 중 8코어)이다. 아래는 개별 부팅의
 p50 / p99(µs)이고 sleep은 초과분이다. `bw`는 시그널 단계에서 실패한 대조군이라
@@ -158,9 +158,27 @@ p50 / p99(µs)이고 sleep은 초과분이다. `bw`는 시그널 단계에서 �
   mailbox/idle 탈출) 비용이 지배적이라는 가설. `core_scheduler` futex wake→turn과
   함께 분해할 것.
 - **`clock_gettime` ~0.45 µs/호출** (호스트 vDSO 0.03–0.06 µs, ~10배): 모든 이벤트
-  루프 타임스탬프에 붙는다. vDSO/공유 시간 페이지 부재가 원인인지 확인 필요.
-- Win32 파일 64 KiB read/write 17–20 µs(호스트 Wine 4–8 µs, 2–4배). open/close와
-  프로세스 생성은 호스트 Wine보다 빠르다.
+  루프 타임스탬프에 붙는다. Linux ELF 런타임에 vDSO(`AT_SYSINFO_EHDR`)가
+  없어 매 호출이 커널 syscall을 탄다(구현 범위 미포함).
+- Win32 파일 64 KiB read/write ~24 µs(2026-12-16 8v 실측 `file_write_64k` 24.2 µs,
+  `file_read_64k` 24.7 µs; 호스트 Wine 4–8 µs). `NtReadFile`/`NtWriteFile`은 이미
+  정적 허용(`Win32OffloadPolicy::Static`)으로 Ring 3 `syscalld`를 우회해 직접
+  `kernel_vfs_*`를 호출하며, 남은 비용은 마이크로커널 Ring 3 `vfsd` IPC 경계다.
+  open/close(25.7 µs)와 스레드·프로세스 생성(`thread_create_join` 236.2 µs,
+  `process_create_wait` 7,125.6 µs)은 호스트 Wine보다 빠르다.
 - 미측정: blocking 소켓(netd)·대량 파일 I/O·Win32 GUI 메시지 루프. 이 프로브의
   p99는 다른 서비스의 debugcon/호스트 노이즈를 그대로 포함하며 반복 실행 분포는
   아직 없다(케이스당 1–2회 실행).
+
+## 후속 점검 및 프로세스 그룹 시그널 (2026-12-16)
+
+- `kill(0, sig)` 및 `kill(-pgid, sig)` 프로세스 그룹 시그널 전달을 `kernel/ps`
+  (`for_each_visible_process`)와 `kernel/compat` (`kill_process_group`)에 구현했고,
+  `apps/waitprobe/waitprobe.c`에 `signal_kill_process_group` 케이스(`setpgid(0, 0)` +
+  `kill(0)` + 부모 `kill(-child)` + `reap`)를 추가했다(`kill(-1)` 전체 브로드캐스트는
+  범위 밖 `ENOSYS` 유지).
+- 8-vCPU KVM 실측: `waitprobe` 21/21 통과 (`nanosleep_1us` `p50=1.034 µs / p99=1.074 µs`로
+  양봉 재현 없음, `clock_gettime` `p50=0.480 µs`, `futex_pingpong_threads` `p50=28.34 µs`,
+  `signal_kill_pingpong_processes` `p50=24.89 µs`, `signal_kill_process_group` `145.37 µs`),
+  `winlat` 14/14 통과(`qpc` 500 ns, `sleep_0` 600 ns, `event_pingpong_threads` 29.7 µs,
+  `srw_condvar_pingpong_threads` 28.9 µs, `waitable_timer_periodic_1ms` 29.9 µs `missed=0`).

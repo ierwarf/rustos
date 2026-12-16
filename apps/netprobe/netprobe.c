@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netdb.h>
@@ -11,9 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include "../common/rustos_debug.h"
@@ -326,6 +329,216 @@ static void bench_report_rr(const char *name, int64_t *samples, int count) {
     log_line(message);
 }
 
+struct waitall_sender_args {
+    int fd;
+    const unsigned char *data;
+    size_t len;
+    int64_t deadline;
+    int error;
+    int ok;
+};
+
+static void *bench_waitall_delayed_sender(void *opaque) {
+    struct waitall_sender_args *args = opaque;
+    struct timespec pause = {0, 25000000L};
+    nanosleep(&pause, NULL);
+    if (bench_write_all(args->fd, args->data, args->len, args->deadline) != 0) {
+        args->error = errno;
+        return NULL;
+    }
+    args->ok = 1;
+    return NULL;
+}
+
+static int bench_tcp_edges(int listener, const struct sockaddr_in *addr, int64_t deadline) {
+    // (a) EPOLLET on an unfused TCP socket after draining to EAGAIN.
+    {
+        int cli = bench_connect(addr);
+        if (cli < 0) return 1;
+        int srv = accept(listener, NULL, NULL);
+        if (srv < 0) { close(cli); return 2; }
+        // Non-zero timeout on cli keeps cli unattached so srv stays attached & unfused.
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 500000};
+        if (setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+            bench_write_all(cli, (const unsigned char *)"warm", 4, deadline) != 0) {
+            close(srv); close(cli); return 3;
+        }
+        unsigned char buf[16];
+        if (bench_read_exact(srv, buf, 4, deadline) != 0 || memcmp(buf, "warm", 4) != 0) {
+            close(srv); close(cli); return 4;
+        }
+        int fl = fcntl(srv, F_GETFL, 0);
+        if (fl < 0 || fcntl(srv, F_SETFL, fl | O_NONBLOCK) != 0) {
+            close(srv); close(cli); return 5;
+        }
+        int epfd = epoll_create1(0);
+        if (epfd < 0) { close(srv); close(cli); return 6; }
+        struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.fd = srv};
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, srv, &ev) != 0) {
+            close(epfd); close(srv); close(cli); return 7;
+        }
+        for (int round = 0; round < 3; round++) {
+            char msg[5] = {'e', 'd', 'g', 'e', (char)('0' + round)};
+            if (bench_write_all(cli, (const unsigned char *)msg, 5, deadline) != 0) {
+                close(epfd); close(srv); close(cli); return 8;
+            }
+            struct epoll_event out_ev = {0};
+            int n = epoll_wait(epfd, &out_ev, 1, 2000);
+            if (n != 1 || !(out_ev.events & EPOLLIN)) {
+                close(epfd); close(srv); close(cli); return 9;
+            }
+            size_t got_total = 0;
+            unsigned char got_buf[16];
+            for (;;) {
+                ssize_t r = recv(srv, got_buf + got_total, sizeof(got_buf) - got_total, 0);
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0 && errno == EAGAIN) break;
+                if (r <= 0) { close(epfd); close(srv); close(cli); return 10; }
+                got_total += (size_t)r;
+            }
+            if (got_total != 5 || memcmp(got_buf, msg, 5) != 0) {
+                close(epfd); close(srv); close(cli); return 11;
+            }
+            if (epoll_wait(epfd, &out_ev, 1, 0) != 0) {
+                close(epfd); close(srv); close(cli); return 12;
+            }
+        }
+        close(epfd);
+        close(srv);
+        close(cli);
+    }
+
+    // (b) Post-attach SO_RCVTIMEO retires ring and triggers timely EAGAIN on idle read.
+    {
+        int cli = bench_connect(addr);
+        if (cli < 0) return 20;
+        int srv = accept(listener, NULL, NULL);
+        if (srv < 0) { close(cli); return 21; }
+        unsigned char buf[16];
+        if (bench_write_all(cli, (const unsigned char *)"ping", 4, deadline) != 0 ||
+            bench_read_exact(srv, buf, 4, deadline) != 0 ||
+            bench_write_all(srv, (const unsigned char *)"pong", 4, deadline) != 0 ||
+            bench_read_exact(cli, buf, 4, deadline) != 0) {
+            close(srv); close(cli); return 22;
+        }
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 80000};
+        if (setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+            close(srv); close(cli); return 23;
+        }
+        int64_t t0 = monotonic_us();
+        ssize_t r = recv(srv, buf, sizeof(buf), 0);
+        int saved = errno;
+        int64_t dt = monotonic_us() - t0;
+        if (r != -1 || (saved != EAGAIN && saved != EWOULDBLOCK) || dt < 40000 || dt >= 2000000) {
+            close(srv); close(cli); return 24;
+        }
+        struct timeval zero_tv = {0, 0};
+        if (setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv)) != 0 ||
+            bench_write_all(cli, (const unsigned char *)"ok", 2, deadline) != 0 ||
+            bench_read_exact(srv, buf, 2, deadline) != 0 || memcmp(buf, "ok", 2) != 0) {
+            close(srv); close(cli); return 25;
+        }
+        close(srv);
+        close(cli);
+    }
+
+    // (c) Post-attach MSG_WAITALL assembles prefix in ring + tail in socket in FIFO order.
+    for (int unfused = 0; unfused < 2; unfused++) {
+        int cli = bench_connect(addr);
+        if (cli < 0) return 30;
+        int srv = accept(listener, NULL, NULL);
+        if (srv < 0) { close(cli); return 31; }
+        if (unfused) {
+            struct timeval tv = {.tv_sec = 0, .tv_usec = 500000};
+            if (setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+                close(srv); close(cli); return 32;
+            }
+        }
+        unsigned char warm[4];
+        if (bench_write_all(cli, (const unsigned char *)"warm", 4, deadline) != 0 ||
+            bench_read_exact(srv, warm, 4, deadline) != 0 ||
+            bench_write_all(srv, (const unsigned char *)"ack", 3, deadline) != 0 ||
+            bench_read_exact(cli, warm, 3, deadline) != 0) {
+            close(srv); close(cli); return 33;
+        }
+        unsigned char expected[128];
+        for (size_t i = 0; i < sizeof(expected); i++) expected[i] = bench_pattern(i + 17 + (size_t)unfused);
+        if (bench_write_all(cli, expected, 48, deadline) != 0 ||
+            wait_socket(srv, POLLIN, deadline) != 0) {
+            close(srv); close(cli); return 34;
+        }
+        struct waitall_sender_args args = {
+            .fd = cli, .data = expected + 48, .len = sizeof(expected) - 48, .deadline = deadline
+        };
+        pthread_t th;
+        if (pthread_create(&th, NULL, bench_waitall_delayed_sender, &args) != 0) {
+            close(srv); close(cli); return 35;
+        }
+        unsigned char assembled[128] = {0};
+        ssize_t got = -1;
+        do {
+            got = recv(srv, assembled, sizeof(assembled), MSG_WAITALL);
+        } while (got < 0 && errno == EINTR);
+        int recv_err = errno;
+        pthread_join(th, NULL);
+        close(srv);
+        close(cli);
+        if (!args.ok || got != (ssize_t)sizeof(assembled) || memcmp(assembled, expected, sizeof(expected)) != 0) {
+            errno = recv_err;
+            return 36;
+        }
+    }
+
+    // (d) >16 concurrent TCP sockets attaching/transferring cleanly (20 pairs = 40 sockets).
+    {
+        enum { CONNS = 20, XFER = 512 };
+        int multi_listener = socket(AF_INET, SOCK_STREAM, 0);
+        if (multi_listener < 0) return 40;
+        struct sockaddr_in maddr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t mlen = sizeof(maddr);
+        if (bind(multi_listener, (struct sockaddr *)&maddr, sizeof(maddr)) != 0 ||
+            listen(multi_listener, 16) != 0 ||
+            getsockname(multi_listener, (struct sockaddr *)&maddr, &mlen) != 0) {
+            close(multi_listener); return 41;
+        }
+        int clis[CONNS], srvs[CONNS];
+        for (int i = 0; i < CONNS; i++) { clis[i] = -1; srvs[i] = -1; }
+        int fail_code = 0;
+        for (int i = 0; i < CONNS; i++) {
+            clis[i] = bench_connect(&maddr);
+            if (clis[i] < 0) { fail_code = 42; goto cleanup_multi; }
+            srvs[i] = accept(multi_listener, NULL, NULL);
+            if (srvs[i] < 0) { fail_code = 43; goto cleanup_multi; }
+        }
+        unsigned char tx[XFER], rx[XFER];
+        for (int i = 0; i < CONNS; i++) {
+            for (size_t j = 0; j < XFER; j++) tx[j] = bench_pattern((size_t)i * 97 + j);
+            if (bench_write_all(clis[i], tx, XFER, deadline) != 0 ||
+                bench_read_exact(srvs[i], rx, XFER, deadline) != 0 ||
+                memcmp(tx, rx, XFER) != 0) {
+                fail_code = 44;
+                goto cleanup_multi;
+            }
+            if (bench_write_all(srvs[i], tx, 64, deadline) != 0 ||
+                bench_read_exact(clis[i], rx, 64, deadline) != 0 ||
+                memcmp(tx, rx, 64) != 0) {
+                fail_code = 45;
+                goto cleanup_multi;
+            }
+        }
+cleanup_multi:
+        for (int i = 0; i < CONNS; i++) {
+            if (srvs[i] >= 0) close(srvs[i]);
+            if (clis[i] >= 0) close(clis[i]);
+        }
+        close(multi_listener);
+        if (fail_code != 0) return fail_code;
+    }
+
+    log_line("netprobe: bench tcp_edges ok");
+    return 0;
+}
+
 static int bench_tcp(int64_t deadline) {
     struct sockaddr_in addr = {0};
     int listener = bench_listener(&addr);
@@ -424,6 +637,13 @@ static int bench_tcp(int64_t deadline) {
     close(peer.fd);
     if (rounds < BENCH_RR_ROUNDS) { log_errno_line("bench tcp_rr", rr_error); goto out; }
     bench_report_rr("tcp_rr", samples, rounds);
+    int edge_case = bench_tcp_edges(listener, &addr, deadline);
+    if (edge_case != 0) {
+        char message[128];
+        snprintf(message, sizeof(message), "netprobe: bench tcp_edges failed case=%d errno=%d", edge_case, errno);
+        log_line(message);
+        goto out;
+    }
     status = 0;
 out:
     close(listener);

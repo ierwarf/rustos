@@ -159,6 +159,9 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
     if changed {
         retire_packet_batches();
     }
+    if result == 0 && *active != 0 {
+        let _ = refresh_tx_caps();
+    }
     drop(active);
     drop(state);
     if result == 0 {
@@ -166,6 +169,7 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
         // waiters without retiring valid frames from the unchanged session.
         notify_state_waiters();
         notify_inet_worker();
+        global_cluster().notify_all_shards();
     }
     result
 }

@@ -41,6 +41,10 @@ pub fn receive_mode(authorize: impl FnOnce() -> bool) -> Result<PacketReceiveMod
     crate::io::dvm_network::receive_mode(authorize)
 }
 
+pub fn tx_caps(authorize: impl FnOnce() -> bool) -> Result<u64, PacketError> {
+    crate::io::dvm_network::tx_caps(authorize)
+}
+
 pub fn transmit_batch(records: &[u8], frames: usize, authorize: impl FnOnce() -> bool) -> Result<usize, PacketError> {
     crate::io::dvm_network::transmit_batch(records, frames, authorize)
 }

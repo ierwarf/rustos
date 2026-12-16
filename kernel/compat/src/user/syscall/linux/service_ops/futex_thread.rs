@@ -1693,15 +1693,89 @@ fn valid_arch_prctl_locally(code: u64, arg: u64) -> bool {
 
 pub fn syscall_linux_kill(pid: u64, signal: u64) -> u64 {
     // `pid` is a C `int`; the register's upper half is not ABI.
-    let pid_i64 = pid as u32 as i32 as i64;
-    // Process-group (`0`, `< -1`) and broadcast (`-1`) targets need the group
-    // table, which lives in syscalld; naming them is not the same as signalling
-    // only the caller, so they stay unsupported rather than mis-delivered.
-    if pid_i64 <= 0 {
+    let pid_i32 = pid as u32 as i32;
+    if pid_i32 == -1 {
+        // Broadcast `kill(-1, sig)` stays unsupported rather than risking
+        // cross-session signal fanout.
         return linux_errno(LINUX_ENOSYS);
     }
-    // tid 0: process-directed, so a retired leader cannot make kill() ESRCH.
-    procd_tgkill(pid_i64 as u64, 0, signal)
+    if signal > crate::user::linux::MAX_SIGNAL_NUMBER as u64 {
+        return linux_errno(LINUX_EINVAL);
+    }
+    if pid_i32 > 0 {
+        // tid 0: process-directed, so a retired leader cannot make kill() ESRCH.
+        return procd_tgkill(pid_i32 as u64, 0, signal);
+    }
+    linux_unit_result(kill_process_group(pid_i32, signal))
+}
+
+fn can_signal_process(
+    caller: multitask::ProcessSecurityContext,
+    target: multitask::ProcessSecurityContext,
+) -> bool {
+    caller.is_logical_admin()
+        || caller.uid() == target.uid()
+        || caller.uid() == target.suid()
+        || caller.euid() == target.uid()
+        || caller.euid() == target.suid()
+}
+
+fn process_group_target(pid_i32: i32, caller_pgid: u64) -> Option<u64> {
+    match pid_i32 {
+        0 => Some(caller_pgid),
+        ..=-2 => Some(i64::from(pid_i32).wrapping_neg() as u64),
+        _ => None,
+    }
+}
+
+fn kill_process_group(pid_i32: i32, signal: u64) -> Result<(), i64> {
+    let caller_pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+    let Some((caller_pgid, caller_sec)) =
+        multitask::with_process_state_by_pid(caller_pid, |ps| {
+            (
+                ps.linux_posix().effective_pgid(caller_pid),
+                ps.security(),
+            )
+        })
+    else {
+        return Err(LINUX_ESRCH);
+    };
+    let target_pgid = process_group_target(pid_i32, caller_pgid).ok_or(LINUX_EINVAL)?;
+    let mut matched_any = false;
+    let mut signal_self = false;
+    let mut targets = alloc::vec::Vec::new();
+    multitask::for_each_visible_process(|tpid, _, ps| {
+        if ps.linux_posix().effective_pgid(tpid) != target_pgid {
+            return;
+        }
+        matched_any = true;
+        if !can_signal_process(caller_sec, ps.security()) {
+            return;
+        }
+        if tpid == caller_pid {
+            signal_self = true;
+        } else {
+            targets.push(tpid);
+        }
+    });
+    if signal_self {
+        targets.push(caller_pid);
+    }
+    if !matched_any {
+        return Err(LINUX_ESRCH);
+    }
+    if targets.is_empty() {
+        return Err(LINUX_EPERM);
+    }
+    let mut delivered = false;
+    let mut last_err = LINUX_ESRCH;
+    for target_pid in targets {
+        match deliver_tgkill(target_pid, 0, signal) {
+            Ok(()) => delivered = true,
+            Err(err) => last_err = err,
+        }
+    }
+    if delivered { Ok(()) } else { Err(last_err) }
 }
 
 pub fn syscall_linux_tkill(tid: u64, signal: u64) -> u64 {
@@ -1732,45 +1806,47 @@ fn thread_directed_target_error(tid: i64, tgid: Option<i64>) -> Option<i64> {
 }
 
 fn procd_tgkill(tgid: u64, tid: u64, signal: u64) -> u64 {
-    linux_unit_result((|| {
-        if signal > crate::user::linux::MAX_SIGNAL_NUMBER as u64 || tgid == 0 {
-            return Err(LINUX_EINVAL);
-        }
-        let sender_pid = multitask::current_user_process_id().unwrap_or(0);
-        let queued = if tid == 0 {
-            multitask::queue_linux_process_signal(tgid, signal)
-        } else {
-            multitask::queue_linux_signal(tgid, tid, signal)
-        };
-        if matches!(queued, Ok(true))
-            && tid == 0
-            && signal == linux_abi::SIGKILL
-            && sender_pid != tgid
-        {
-            super::super::terminate_process_once_and_finalize(tgid);
-            return Ok(());
-        }
-        match queued {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                if let Some(target_abi) = multitask::user_target_abi_if_alive(tgid, tid) {
-                    if signal == 0 {
-                        return Ok(());
-                    }
-                    // abi(policy): a Windows process has no signal delivery; SIGKILL from another process terminates it
-                    if target_abi == multitask::UserAbi::Windows
-                        && sender_pid != tgid
-                        && signal == linux_abi::SIGKILL
-                    {
-                        super::super::terminate_process_once_and_finalize(tgid);
-                        return Ok(());
-                    }
+    linux_unit_result(deliver_tgkill(tgid, tid, signal))
+}
+
+fn deliver_tgkill(tgid: u64, tid: u64, signal: u64) -> Result<(), i64> {
+    if signal > crate::user::linux::MAX_SIGNAL_NUMBER as u64 || tgid == 0 {
+        return Err(LINUX_EINVAL);
+    }
+    let sender_pid = multitask::current_user_process_id().unwrap_or(0);
+    let queued = if tid == 0 {
+        multitask::queue_linux_process_signal(tgid, signal)
+    } else {
+        multitask::queue_linux_signal(tgid, tid, signal)
+    };
+    if matches!(queued, Ok(true))
+        && tid == 0
+        && signal == linux_abi::SIGKILL
+        && sender_pid != tgid
+    {
+        super::super::terminate_process_once_and_finalize(tgid);
+        return Ok(());
+    }
+    match queued {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            if let Some(target_abi) = multitask::user_target_abi_if_alive(tgid, tid) {
+                if signal == 0 {
+                    return Ok(());
                 }
-                Err(LINUX_ESRCH)
+                // abi(policy): a Windows process has no signal delivery; SIGKILL from another process terminates it
+                if target_abi == multitask::UserAbi::Windows
+                    && sender_pid != tgid
+                    && signal == linux_abi::SIGKILL
+                {
+                    super::super::terminate_process_once_and_finalize(tgid);
+                    return Ok(());
+                }
             }
-            Err(()) => Err(LINUX_EAGAIN),
+            Err(LINUX_ESRCH)
         }
-    })())
+        Err(()) => Err(LINUX_EAGAIN),
+    }
 }
 
 pub fn syscall_linux_set_robust_list(head_ptr: u64, len: u64) -> u64 {

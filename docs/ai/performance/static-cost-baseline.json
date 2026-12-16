@@ -1697,23 +1697,29 @@
           1,
           0
         ],
+        "opaque:fn:advance_retry_deadline": [
+          1,
+          1,
+          0,
+          1
+        ],
         "opaque:fn:core::sync::atomic::fence": [
           1,
           0,
           1,
           0
         ],
-        "opaque:fn:crate::debug::record_milestone": [
-          1,
-          1,
-          0,
-          1
-        ],
         "opaque:fn:current_cpu_index": [
           1,
           0,
           1,
           0
+        ],
+        "opaque:fn:fail_ack_liveness_timeout": [
+          1,
+          1,
+          0,
+          1
         ],
         "opaque:fn:interrupts::disable": [
           1,
@@ -1805,12 +1811,6 @@
           0,
           1
         ],
-        "opaque:fn:u64::from": [
-          1,
-          1,
-          0,
-          1
-        ],
         "opaque:macro:assert#5db3ffd1819f6687f07407e3d552707bf96b7a74c2d7db980dc272335337a952": [
           1,
           0,
@@ -1818,12 +1818,6 @@
           0
         ],
         "opaque:macro:assert_ne#7bbbd4bba20a8ab15627fe9a1e620c101179aa56794321a1196ff1e09442f9e4": [
-          1,
-          1,
-          0,
-          1
-        ],
-        "opaque:macro:panic#4860174fe6e60628f2f90e8090437168c29a3a3b778d8acf6eae649dfd032c11": [
           1,
           1,
           0,
@@ -1859,7 +1853,7 @@
           0,
           1
         ],
-        "opaque:method:elapsed.saturating_add": [
+        "opaque:method:deadline.exact_elapsed_nanos": [
           1,
           1,
           0,

@@ -44,6 +44,9 @@ pub const fn ipc_register_shape_valid(
                     | SYS_RUSTOS_IPC_REGISTER_REPLY
             );
     }
+    if reserved & super::IPC_REGISTER_NET_MODE != 0 {
+        return super::net_register_recv_shape_valid(operation, len, word0, word1, reply, reserved);
+    }
     if reserved != 0 || len > IPC_REGISTER_BYTES as u64 {
         return false;
     }

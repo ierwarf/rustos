@@ -192,7 +192,14 @@ fn apply_ref_ack_batch(
 }
 
 pub(super) fn handle_dup(request: &NetdIpcRequest) -> i32 {
-    let mut state = lock_net_state();
+    handle_dup_in(global_cluster(), request)
+}
+
+pub(super) fn handle_dup_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let mut state = cluster.lock_shard(loc.shard_id());
     if let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) {
         return increment_socket_refs(&mut socket.refs);
     }

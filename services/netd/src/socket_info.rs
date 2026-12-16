@@ -3,7 +3,18 @@
 use super::*;
 
 pub(super) fn handle_getsockname(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
-    let state = lock_net_state();
+    handle_getsockname_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_getsockname_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let state = cluster.lock_shard(loc.shard_id());
     if state.inet_sockets.contains_key(&request.socket_token) {
         return inet_datagram::socket_name_in_state(&state, request, response, false);
     }
@@ -14,7 +25,18 @@ pub(super) fn handle_getsockname(request: &NetdIpcRequest, response: &mut NetdIp
 }
 
 pub(super) fn handle_getpeername(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
-    let state = lock_net_state();
+    handle_getpeername_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_getpeername_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let state = cluster.lock_shard(loc.shard_id());
     if state.inet_sockets.contains_key(&request.socket_token) {
         return inet_datagram::socket_name_in_state(&state, request, response, true);
     }
@@ -43,11 +65,42 @@ fn write_timeval_opt(response: &mut NetdIpcResponse, tv: (i64, i64)) -> i32 {
 // Linux `sock_getsockopt`/`sock_setsockopt` answer an unknown SOL_SOCKET option
 // with `ENOPROTOOPT` (never `EOPNOTSUPP`); callers probe with that errno.
 pub(super) fn handle_getsockopt(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
+    handle_getsockopt_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_getsockopt_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
     if request.arg1 == netlink::SOL_NETLINK {
         return netlink::handle_getsockopt(request, response);
     }
-    let mut state = lock_net_state();
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let shard_id = loc.shard_id();
+    let mut state = cluster.lock_shard(shard_id);
+    if shard_id != 0 {
+        drain_shard_error_inbox(cluster, shard_id, &mut state);
+    }
     handle_getsockopt_in_state(&mut state, request, response)
+}
+
+fn drain_shard_error_inbox(cluster: &ShardCluster, shard_id: usize, state: &mut ShardState) {
+    let mut inbox = cluster.shards[shard_id]
+        .error_inbox
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if inbox.is_empty() {
+        return;
+    }
+    if let Some(stack) = state.inet.as_mut() {
+        let errors = stack.device.errors_mut();
+        while let Some(err) = inbox.pop_front() {
+            errors.push_captured(err);
+        }
+    }
 }
 
 pub(super) fn handle_getsockopt_in_state(
@@ -251,11 +304,65 @@ fn parse_timeval(request: &NetdIpcRequest) -> Result<(i64, i64), i32> {
     Ok(if seconds < 0 { (0, 0) } else { (seconds, micros) })
 }
 
+pub(super) fn socket_io_timeout(token: u64, op: u16) -> Option<Duration> {
+    let loc = global_cluster().locate_socket(token)?;
+    let state = global_cluster().lock_shard_quiet(loc.shard_id());
+    let options = state
+        .inet_sockets
+        .get(&token)
+        .map(|s| s.options)
+        .or_else(|| state.netlink_sockets.get(&token).map(|s| s.options))?;
+    let (secs, micros) = match op {
+        SYSCALL_OFFLOAD_OP_LINUX_RECVFROM | SYSCALL_OFFLOAD_OP_LINUX_RECVMSG => options.recv_timeout,
+        SYSCALL_OFFLOAD_OP_LINUX_SENDTO | SYSCALL_OFFLOAD_OP_LINUX_SENDMSG => options.snd_timeout,
+        _ => return None,
+    };
+    if secs <= 0 && micros <= 0 {
+        return None;
+    }
+    Some(
+        Duration::from_secs(secs.max(0) as u64)
+            + Duration::from_micros(micros.max(0) as u64),
+    )
+}
+
+fn setsockopt_affects_port_registry(level: u64, optname: u64) -> bool {
+    (level == linux_abi::SOL_SOCKET && matches!(optname, linux_abi::SO_REUSEADDR | linux_abi::SO_REUSEPORT))
+        || (level == linux_abi::IPPROTO_IPV6 && optname == linux_abi::IPV6_V6ONLY)
+}
+
 pub(super) fn handle_setsockopt(request: &NetdIpcRequest) -> i32 {
+    handle_setsockopt_in(global_cluster(), request)
+}
+
+pub(super) fn handle_setsockopt_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
     if request.arg1 == netlink::SOL_NETLINK {
         return netlink::handle_setsockopt(request);
     }
-    let mut state = lock_net_state();
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let shard_id = loc.shard_id();
+    if setsockopt_affects_port_registry(request.arg1, request.arg2) {
+        return cluster.ports.with_lock(|ports| {
+            let mut state = cluster.lock_shard(shard_id);
+            let rc = handle_setsockopt_in_state(&mut state, request);
+            if rc == 0 {
+                if let Some(socket) = state.inet_sockets.get(&request.socket_token) {
+                    if socket.port_registered {
+                        ports.update_options(
+                            request.socket_token,
+                            socket.options.reuse_addr,
+                            socket.options.reuse_port,
+                            socket.options.ipv6_only,
+                        );
+                    }
+                }
+            }
+            rc
+        });
+    }
+    let mut state = cluster.lock_shard(shard_id);
     handle_setsockopt_in_state(&mut state, request)
 }
 
@@ -272,7 +379,21 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
             Ok(tv) => tv,
             Err(errno) => return errno,
         };
-        if let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) {
+        if state.inet_sockets.contains_key(&request.socket_token) {
+            if tv != (0, 0) && state.stream_tx.contains(request.socket_token) {
+                let transport = state.inet_sockets[&request.socket_token].transport;
+                let res = match (transport, state.inet.as_mut()) {
+                    (InetTransport::Tcp(handle), Some(stack)) => {
+                        let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+                        state.stream_tx.retire_and_drain(request.socket_token, tcp_sock)
+                    }
+                    _ => state.stream_tx.retire(request.socket_token),
+                };
+                if let Err(errno) = res {
+                    return errno;
+                }
+            }
+            let socket = state.inet_sockets.get_mut(&request.socket_token).unwrap();
             if request.arg2 == SO_RCVTIMEO {
                 socket.options.recv_timeout = tv;
             } else {
@@ -761,7 +882,25 @@ fn write_tcp_info_opt(
 }
 
 pub(super) fn handle_ioctl(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
-    let mut state = lock_net_state();
+    handle_ioctl_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_ioctl_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
+    if request.arg1 != linux_abi::FIONREAD {
+        return libc::ENOTTY;
+    }
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let shard_id = loc.shard_id();
+    let mut state = cluster.lock_shard(shard_id);
+    if shard_id != 0 {
+        drain_shard_error_inbox(cluster, shard_id, &mut state);
+    }
     handle_ioctl_in_state(&mut state, request, response)
 }
 
@@ -791,7 +930,8 @@ pub(super) fn handle_ioctl_in_state(
                 .inet
                 .as_ref()
                 .map(|s| s.sockets.get::<tcp::Socket>(h).recv_queue())
-                .unwrap_or(0),
+                .unwrap_or(0)
+                .saturating_add(state.stream_tx.rx_pending_bytes(request.socket_token)),
             InetTransport::Udp(_) | InetTransport::Icmp(_) => datagram_len,
         };
         return write_i32_opt(response, available.min(i32::MAX as usize) as i32);
@@ -803,7 +943,14 @@ pub(super) fn handle_ioctl_in_state(
 }
 
 pub(super) fn handle_shutdown(request: &NetdIpcRequest) -> i32 {
-    let mut state = lock_net_state();
+    handle_shutdown_in(global_cluster(), request)
+}
+
+pub(super) fn handle_shutdown_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let mut state = cluster.lock_shard(loc.shard_id());
     if let Some(inet) = state.inet_sockets.get(&request.socket_token) {
         let InetTransport::Tcp(tcp_handle) = inet.transport else { return libc::EOPNOTSUPP; };
         let how = request.arg1;

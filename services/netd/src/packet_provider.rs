@@ -130,6 +130,30 @@ pub(super) fn packet_receive_mode() -> Result<PacketReceiveMode, i32> {
     )?)
 }
 
+pub(super) fn packet_tx_caps() -> Result<u64, i32> {
+    call_packet_broker(
+        rustos_user_abi::syscall::NET_BROKER_OP_PACKET_TX_CAPS,
+        0,
+        0,
+    )
+}
+
+static TX_GSO_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn tx_gso_enabled() -> bool {
+    // ORDERING: Acquire pairs with Release stores in refresh_tx_caps and retire_packet_batches.
+    TX_GSO_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(super) fn refresh_tx_caps() -> bool {
+    let enabled = packet_tx_caps().is_ok_and(|caps| {
+        (caps & rustos_user_abi::syscall::NET_BROKER_TX_CAP_GSO_TCPV4) != 0
+    });
+    // ORDERING: Release publishes the probed capability to tx_gso_enabled readers.
+    TX_GSO_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+    enabled
+}
+
 /// Bumped under the network state lock on every DVM session transition.
 /// An RX batch or retained TX suffix belongs to the old transport and must
 /// never be submitted to or consumed as part of the new session.
@@ -140,6 +164,8 @@ pub(super) fn packet_batch_generation() -> u64 {
 }
 
 pub(super) fn retire_packet_batches() {
+    // ORDERING: Release resets cached GSO capability before bumping batch generation.
+    TX_GSO_ENABLED.store(false, std::sync::atomic::Ordering::Release);
     PACKET_BATCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 

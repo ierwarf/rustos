@@ -366,8 +366,25 @@ fn tkill_and_tgkill_reject_nonpositive_thread_and_group_ids() {
 }
 
 #[test]
-fn kill_refuses_group_and_broadcast_targets_instead_of_signalling_the_caller() {
-    for pid in [0_u64, (-1_i32) as u32 as u64, (-7_i32) as u32 as u64, 0x5_0000_0000] {
-        assert_eq!(syscall_linux_kill(pid, 0), linux_errno(LINUX_ENOSYS), "pid {pid:#x}");
-    }
+fn kill_resolves_process_group_targets_and_refuses_broadcast() {
+    assert_eq!(
+        syscall_linux_kill((-1_i32) as u32 as u64, 0),
+        linux_errno(LINUX_ENOSYS)
+    );
+    assert_eq!(process_group_target(0, 42), Some(42));
+    assert_eq!(process_group_target(-7, 42), Some(7));
+    assert_eq!(
+        process_group_target(i32::MIN, 42),
+        Some(u64::from(i32::MIN.unsigned_abs()))
+    );
+    assert_eq!(process_group_target(-1, 42), None);
+    assert_eq!(syscall_linux_kill(0, 0), linux_errno(LINUX_ESRCH));
+    assert_eq!(syscall_linux_kill((-7_i32) as u32 as u64, 0), linux_errno(LINUX_ESRCH));
+    assert_eq!(syscall_linux_kill(0x5_0000_0000, 0), linux_errno(LINUX_ESRCH));
+
+    let admin = multitask::ProcessSecurityContext::new(true);
+    let user = multitask::ProcessSecurityContext::new(false);
+    assert!(can_signal_process(admin, user));
+    assert!(can_signal_process(user, user));
+    assert!(!can_signal_process(user, admin));
 }

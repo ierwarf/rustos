@@ -9,6 +9,7 @@
 #include <linux/ethtool.h>
 #include <linux/if_packet.h>
 #include <linux/sockios.h>
+#include <linux/virtio_net.h>
 #include <limits.h>
 #include <net/if.h>
 #include <poll.h>
@@ -45,6 +46,15 @@
 #define TX_WAIT_ARMED 64U
 #define RX_WAIT_ARMED 68U
 #define TX_SPACE_ARMED 72U
+#define TX_CAPS_OFFSET 76U
+#define TX_CAP_GSO_TCPV4 1U
+#define TX_GSO_POOL_OFFSET USED_BYTES
+#define TX_GSO_POOL_SLOTS 15U
+#define TX_GSO_SLOT_BYTES 65536U
+#define TX_GSO_SLOT_DESC_BYTES 20U
+#define TX_SLOT_GSO_BIT (1U << 31)
+#define TX_GSO_FLAG_TCPV4 1U
+#define TX_GSO_VALIDATE_PREFIX_BYTES 134U
 #define TX_RING HEADER_BYTES
 #define RX_RING (HEADER_BYTES + SLOT_COUNT * SLOT_BYTES)
 /* Timeout recovers a lost notification and retries transient TX backpressure. */
@@ -69,9 +79,11 @@ _Static_assert((RX_TAIL % _Alignof(uint32_t)) == 0U, "rx tail must be atomic ali
 _Static_assert((TX_WAIT_ARMED % _Alignof(uint32_t)) == 0U, "tx wait must be atomic aligned");
 _Static_assert((RX_WAIT_ARMED % _Alignof(uint32_t)) == 0U, "rx wait must be atomic aligned");
 _Static_assert((TX_SPACE_ARMED % _Alignof(uint32_t)) == 0U, "tx space wait must be atomic aligned");
+_Static_assert((TX_CAPS_OFFSET % _Alignof(uint32_t)) == 0U, "tx caps must be atomic aligned");
+_Static_assert(TX_GSO_POOL_OFFSET + TX_GSO_POOL_SLOTS * TX_GSO_SLOT_BYTES <= APERTURE_BYTES, "tx gso pool exceeds BAR2");
 
-struct shared_net { int fd; volatile uint8_t *base; size_t bytes; uint32_t tx_tail; uint32_t rx_head; int last_tx_errno; int doorbell; };
-struct raw_endpoint { int fd; struct sockaddr_ll address; };
+struct shared_net { int fd; volatile uint8_t *base; size_t bytes; uint32_t tx_tail; uint32_t rx_head; int last_tx_errno; int last_tx_is_gso; int doorbell; };
+struct raw_endpoint { int fd; struct sockaddr_ll address; int tx_gso_fd; struct sockaddr_ll tx_gso_address; uint32_t tx_caps; };
 
 static void relay_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void close_shared(struct shared_net *net);
@@ -277,11 +289,70 @@ static int disable_gro(const char *name) {
     return result;
 }
 
+static int query_ethtool_value(const char *name, uint32_t cmd) {
+    struct ifreq request = {0};
+    struct ethtool_value val = { .cmd = cmd, .data = 0 };
+    if (strnlen(name, IFNAMSIZ) >= IFNAMSIZ) { errno = ENAMETOOLONG; return -1; }
+    memcpy(request.ifr_name, name, strlen(name) + 1U);
+    request.ifr_data = (void *)&val;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int result = ioctl(fd, SIOCETHTOOL, &request);
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    if (result != 0) return -1;
+    return val.data != 0 ? 1 : 0;
+}
+
+static void open_tx_gso_socket(struct raw_endpoint *endpoint) {
+    int sndbuf = 2 * 1024 * 1024;
+    int vnet_hdr = 1;
+    endpoint->tx_gso_fd = -1;
+    endpoint->tx_caps = 0;
+    int ggso = query_ethtool_value("eth0", ETHTOOL_GGSO);
+    int gtso = query_ethtool_value("eth0", ETHTOOL_GTSO);
+    int gsg = query_ethtool_value("eth0", ETHTOOL_GSG);
+    if (ggso <= 0) {
+        relay_log("rustos-dvm-net: tx_gso disabled ggso=%d gtso=%d gsg=%d\n", ggso, gtso, gsg);
+        return;
+    }
+    int fd = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        relay_log("rustos-dvm-net: tx_gso socket failed errno=%d\n", errno);
+        return;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &sndbuf, sizeof(sndbuf)) != 0)
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    if (setsockopt(fd, SOL_PACKET, PACKET_VNET_HDR, &vnet_hdr, sizeof(vnet_hdr)) != 0) {
+        relay_log("rustos-dvm-net: PACKET_VNET_HDR failed errno=%d\n", errno);
+        close(fd);
+        return;
+    }
+    struct sockaddr_ll addr = {0};
+    addr.sll_family = AF_PACKET;
+    addr.sll_protocol = 0;
+    addr.sll_ifindex = endpoint->address.sll_ifindex;
+    if (!addr.sll_ifindex || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        relay_log("rustos-dvm-net: tx_gso bind failed errno=%d\n", errno);
+        close(fd);
+        return;
+    }
+    /* packet_snd reads skb->protocol from msg_name->sll_protocol; keep bind
+     * protocol at 0 so no RX packets queue on tx_gso_fd, while TX stamps IPv4. */
+    addr.sll_protocol = htons(ETH_P_IP);
+    endpoint->tx_gso_fd = fd;
+    endpoint->tx_gso_address = addr;
+    endpoint->tx_caps = TX_CAP_GSO_TCPV4;
+    relay_log("rustos-dvm-net: tx_gso enabled ggso=%d gtso=%d gsg=%d\n", ggso, gtso, gsg);
+}
+
 static int raw_socket(struct raw_endpoint *endpoint) {
     int ignore = 1;
     int rcvbuf = 4 * 1024 * 1024;
     int sndbuf = 2 * 1024 * 1024;
     memset(endpoint, 0, sizeof(*endpoint));
+    endpoint->tx_gso_fd = -1;
     endpoint->fd = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, htons(ETH_P_ALL));
     if (endpoint->fd < 0) return -1;
     if (setsockopt(endpoint->fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) != 0)
@@ -298,6 +369,7 @@ static int raw_socket(struct raw_endpoint *endpoint) {
         errno = saved_errno;
         return -1;
     }
+    open_tx_gso_socket(endpoint);
     return 0;
 }
 
@@ -305,26 +377,139 @@ static void mark_dvm_ready(struct shared_net *net) {
     (void)__atomic_fetch_or((volatile uint32_t *)(net->base + FLAGS), FLAG_DVM_READY, __ATOMIC_ACQ_REL);
 }
 
-static void drain_tx(const struct raw_endpoint *raw, struct shared_net *net) {
-    static struct iovec tx_iov[SLOT_COUNT];
-    static struct mmsghdr tx_msgs[SLOT_COUNT];
-    static int tx_inited = 0;
-    if (!tx_inited) {
-        for (unsigned int i = 0; i < SLOT_COUNT; ++i) {
-            tx_msgs[i].msg_hdr.msg_namelen = sizeof(raw->address);
-            tx_msgs[i].msg_hdr.msg_iov = &tx_iov[i];
-            tx_msgs[i].msg_hdr.msg_iovlen = 1;
-        }
-        tx_inited = 1;
+struct tx_gso_slot_desc {
+    uint32_t pool_slot;
+    uint32_t frame_len;
+    uint16_t gso_size;
+    uint16_t hdr_len;
+    uint16_t csum_start;
+    uint16_t csum_offset;
+    uint16_t flags;
+    uint16_t reserved;
+};
+
+static uint16_t decode_u16_le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t decode_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void decode_tx_gso_desc(const uint8_t *raw, struct tx_gso_slot_desc *out) {
+    out->pool_slot = decode_u32_le(raw);
+    out->frame_len = decode_u32_le(raw + 4U);
+    out->gso_size = decode_u16_le(raw + 8U);
+    out->hdr_len = decode_u16_le(raw + 10U);
+    out->csum_start = decode_u16_le(raw + 12U);
+    out->csum_offset = decode_u16_le(raw + 14U);
+    out->flags = decode_u16_le(raw + 16U);
+    out->reserved = decode_u16_le(raw + 18U);
+}
+
+static int validate_tx_gso_slot(
+    const struct shared_net *net,
+    const struct tx_gso_slot_desc *desc,
+    const volatile uint8_t **out_pool_ptr
+) {
+    if (desc->pool_slot >= TX_GSO_POOL_SLOTS ||
+        desc->flags != TX_GSO_FLAG_TCPV4 ||
+        desc->reserved != 0U ||
+        desc->gso_size == 0U ||
+        desc->hdr_len < 54U ||
+        (uint32_t)desc->hdr_len + (uint32_t)desc->gso_size > MTU ||
+        desc->csum_start < 34U ||
+        desc->csum_offset != 16U ||
+        (uint32_t)desc->csum_start + (uint32_t)desc->csum_offset + 2U > (uint32_t)desc->hdr_len ||
+        desc->frame_len > TX_GSO_SLOT_BYTES ||
+        desc->frame_len <= (uint32_t)desc->hdr_len + (uint32_t)desc->gso_size) {
+        return -1;
     }
+    const volatile uint8_t *pool_ptr =
+        net->base + TX_GSO_POOL_OFFSET + (size_t)desc->pool_slot * (size_t)TX_GSO_SLOT_BYTES;
+    size_t prefix_len = desc->frame_len < TX_GSO_VALIDATE_PREFIX_BYTES
+        ? (size_t)desc->frame_len
+        : (size_t)TX_GSO_VALIDATE_PREFIX_BYTES;
+    uint8_t prefix[TX_GSO_VALIDATE_PREFIX_BYTES];
+    frame_from_shared(prefix, pool_ptr, prefix_len);
+    if (prefix[12] != 0x08U || prefix[13] != 0x00U) return -1;
+    const uint8_t *ip = prefix + 14U;
+    if ((ip[0] >> 4) != 4U) return -1;
+    unsigned int ihl = (unsigned int)(ip[0] & 0x0fU) * 4U;
+    if (ihl < 20U || 14U + ihl + 20U > desc->frame_len || 14U + ihl + 20U > prefix_len) return -1;
+    unsigned int total_len = ((unsigned int)ip[2] << 8) | (unsigned int)ip[3];
+    if (total_len != desc->frame_len - 14U) return -1;
+    unsigned int frag = ((unsigned int)ip[6] << 8) | (unsigned int)ip[7];
+    if ((frag & 0x3fffU) != 0U || ip[9] != 6U) return -1;
+    uint32_t sum = 0;
+    for (unsigned int i = 0; i < ihl; i += 2U) {
+        sum += ((uint32_t)ip[i] << 8) | (uint32_t)ip[i + 1U];
+        sum = (sum & 0xffffU) + (sum >> 16);
+    }
+    if (sum != 0xffffU) return -1;
+    const uint8_t *tcp = prefix + 14U + ihl;
+    unsigned int tcp_doff = (unsigned int)(tcp[12] >> 4) * 4U;
+    if (tcp_doff < 20U || 14U + ihl + tcp_doff > desc->frame_len || 14U + ihl + tcp_doff > prefix_len) return -1;
+    if ((uint32_t)desc->csum_start != 14U + ihl || (uint32_t)desc->hdr_len != 14U + ihl + tcp_doff) return -1;
+    if ((tcp[13] & (0x02U | 0x04U | 0x20U)) != 0U) return -1;
+    *out_pool_ptr = pool_ptr;
+    return 0;
+}
+
+static void drain_tx(const struct raw_endpoint *raw, struct shared_net *net) {
+    static struct iovec tx_iov[SLOT_COUNT][2];
+    static struct mmsghdr tx_msgs[SLOT_COUNT];
+    static struct virtio_net_hdr tx_vnet_hdr[SLOT_COUNT];
     uint32_t head = le32(net->base + TX_HEAD);
     while (head - net->tx_tail <= SLOT_COUNT && head != net->tx_tail) {
         uint32_t pending = head - net->tx_tail;
         unsigned int batch = 0;
+        int batch_is_gso = -1;
         uint32_t cur_tail = net->tx_tail;
         while (batch < pending) {
             volatile uint8_t *s = slot(net->base, TX_RING, cur_tail);
-            uint32_t len = le32(s);
+            uint32_t len_word = le32(s);
+            if (len_word & TX_SLOT_GSO_BIT) {
+                if (batch > 0 && batch_is_gso == 0) break;
+                int gso_ok = (raw->tx_caps & TX_CAP_GSO_TCPV4) != 0 &&
+                             raw->tx_gso_fd >= 0 &&
+                             (len_word & ~TX_SLOT_GSO_BIT) == TX_GSO_SLOT_DESC_BYTES;
+                struct tx_gso_slot_desc desc;
+                const volatile uint8_t *pool_ptr = NULL;
+                if (gso_ok) {
+                    uint8_t raw_desc[TX_GSO_SLOT_DESC_BYTES];
+                    frame_from_shared(raw_desc, s + 4U, sizeof(raw_desc));
+                    decode_tx_gso_desc(raw_desc, &desc);
+                    gso_ok = validate_tx_gso_slot(net, &desc, &pool_ptr) == 0;
+                }
+                if (!gso_ok) {
+                    if (batch > 0) break;
+                    cur_tail++;
+                    net->tx_tail = cur_tail;
+                    put32(net->base + TX_TAIL, cur_tail);
+                    pending--;
+                    continue;
+                }
+                memset(&tx_vnet_hdr[batch], 0, sizeof(tx_vnet_hdr[batch]));
+                tx_vnet_hdr[batch].flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                tx_vnet_hdr[batch].gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
+                tx_vnet_hdr[batch].hdr_len = desc.hdr_len;
+                tx_vnet_hdr[batch].gso_size = desc.gso_size;
+                tx_vnet_hdr[batch].csum_start = desc.csum_start;
+                tx_vnet_hdr[batch].csum_offset = desc.csum_offset;
+                tx_iov[batch][0].iov_base = &tx_vnet_hdr[batch];
+                tx_iov[batch][0].iov_len = sizeof(tx_vnet_hdr[batch]);
+                tx_iov[batch][1].iov_base = (void *)(uintptr_t)pool_ptr;
+                tx_iov[batch][1].iov_len = desc.frame_len;
+                tx_msgs[batch].msg_hdr.msg_name = raw->tx_gso_address.sll_family ? (void *)&raw->tx_gso_address : NULL;
+                tx_msgs[batch].msg_hdr.msg_namelen = raw->tx_gso_address.sll_family ? sizeof(raw->tx_gso_address) : 0;
+                tx_msgs[batch].msg_hdr.msg_iov = &tx_iov[batch][0];
+                tx_msgs[batch].msg_hdr.msg_iovlen = 2;
+                tx_msgs[batch].msg_len = 0;
+                batch_is_gso = 1;
+                batch++;
+                cur_tail++;
+                continue;
+            }
+            if (batch > 0 && batch_is_gso == 1) break;
+            uint32_t len = len_word;
             if (len == 0 || len > MTU) {
                 if (batch > 0) break;
                 /* A malformed length must not wedge the whole TX ring: the slot is
@@ -335,17 +520,23 @@ static void drain_tx(const struct raw_endpoint *raw, struct shared_net *net) {
                 pending--;
                 continue;
             }
-            tx_iov[batch].iov_base = (void *)(uintptr_t)(s + 4U);
-            tx_iov[batch].iov_len = len;
-            tx_msgs[batch].msg_hdr.msg_name = (void *)&raw->address;
+            tx_iov[batch][0].iov_base = (void *)(uintptr_t)(s + 4U);
+            tx_iov[batch][0].iov_len = len;
+            tx_msgs[batch].msg_hdr.msg_name = raw->address.sll_family ? (void *)&raw->address : NULL;
+            tx_msgs[batch].msg_hdr.msg_namelen = raw->address.sll_family ? sizeof(raw->address) : 0;
+            tx_msgs[batch].msg_hdr.msg_iov = &tx_iov[batch][0];
+            tx_msgs[batch].msg_hdr.msg_iovlen = 1;
             tx_msgs[batch].msg_len = 0;
+            batch_is_gso = 0;
             batch++;
             cur_tail++;
         }
         if (batch == 0) break;
-        int sent = sendmmsg(raw->fd, tx_msgs, batch, MSG_DONTWAIT);
+        int tx_fd = batch_is_gso ? raw->tx_gso_fd : raw->fd;
+        int sent = sendmmsg(tx_fd, tx_msgs, batch, MSG_DONTWAIT);
         if (sent > 0) {
             net->last_tx_errno = 0;
+            net->last_tx_is_gso = 0;
             net->tx_tail += (uint32_t)sent;
             put32(net->base + TX_TAIL, net->tx_tail);
         }
@@ -357,6 +548,7 @@ static void drain_tx(const struct raw_endpoint *raw, struct shared_net *net) {
                 relay_log("rustos-dvm-net: transmit paused errno=%d flags=0x%x\n", tx_errno, flags);
             }
             net->last_tx_errno = tx_errno;
+            net->last_tx_is_gso = batch_is_gso;
             return;
         }
         head = le32(net->base + TX_HEAD);
@@ -465,16 +657,22 @@ static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
         int can_rx = net->rx_head - le32(net->base + RX_TAIL) < SLOT_COUNT;
         uint32_t tx_pending = le32(net->base + TX_HEAD) - net->tx_tail;
         int want_tx_wake = net->last_tx_errno && tx_pending > 0U && tx_pending <= SLOT_COUNT;
-        int raw_fd = (can_rx || want_tx_wake) ? raw->fd : -1;
-        short raw_events = (short)((can_rx ? POLLIN : 0) | (want_tx_wake ? POLLOUT : 0));
+        int want_normal_tx = want_tx_wake && !net->last_tx_is_gso;
+        int want_gso_tx = want_tx_wake && net->last_tx_is_gso && raw->tx_gso_fd >= 0;
+        int raw_fd = (can_rx || want_normal_tx) ? raw->fd : -1;
+        short raw_events = (short)((can_rx ? POLLIN : 0) | (want_normal_tx ? POLLOUT : 0));
         if (!can_rx && timeout > TX_RETRY_MS) timeout = TX_RETRY_MS;
-        struct pollfd p[2] = {{.fd = raw_fd, .events = raw_events},
-                              {.fd = net->doorbell ? net->fd : -1, .events = POLLIN}};
-        int result = poll(p, 2, timeout);
+        struct pollfd p[3] = {{.fd = raw_fd, .events = raw_events},
+                              {.fd = net->doorbell ? net->fd : -1, .events = POLLIN},
+                              {.fd = want_gso_tx ? raw->tx_gso_fd : -1, .events = POLLOUT}};
+        int result = poll(p, 3, timeout);
         if (net->doorbell) put32(net->base + TX_WAIT_ARMED, 0);
         if (result < 0 && errno == EINTR) continue;
-        if (result < 0 || ((p[0].revents | p[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) return -1;
-        if (p[0].revents & POLLOUT) net->last_tx_errno = 0;
+        if (result < 0 || ((p[0].revents | p[1].revents | p[2].revents) & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+        if ((p[0].revents & POLLOUT) || (p[2].revents & POLLOUT)) {
+            net->last_tx_errno = 0;
+            net->last_tx_is_gso = 0;
+        }
         if (p[1].revents & POLLIN) {
             uint32_t events;
             if (read(net->fd, &events, sizeof(events)) != sizeof(events)) return -1;
@@ -505,14 +703,18 @@ int main(int argc, char **argv) {
         }
         if (raw_socket(&raw)) { close_shared(&net); sleep(1); continue; }
         struct ifreq state;
+        put32(net.base + TX_CAPS_OFFSET, raw.tx_caps);
         mark_dvm_ready(&net);
-        relay_log("rustos-dvm-net: active interface=eth0 mtu=%u slots=%u flags=0x%x gro=off notification=%s\n",
+        relay_log("rustos-dvm-net: active interface=eth0 mtu=%u slots=%u flags=0x%x gro=off tx_gso=%u notification=%s\n",
                   MTU, SLOT_COUNT, interface_flags("eth0", &state) ? 0U : (unsigned int)state.ifr_flags,
+                  (unsigned int)(raw.tx_caps & TX_CAP_GSO_TCPV4),
                   net.doorbell ? "msix" : "poll");
         (void)relay_loop(&net, &raw);
         relay_log("rustos-dvm-net: relay wait failed errno=%d\n", errno);
         if (net.doorbell) put32(net.base + TX_WAIT_ARMED, 0);
+        put32(net.base + TX_CAPS_OFFSET, 0U);
         (void)__atomic_fetch_and((volatile uint32_t *)(net.base + FLAGS), ~FLAG_DVM_READY, __ATOMIC_ACQ_REL);
+        if (raw.tx_gso_fd >= 0) close(raw.tx_gso_fd);
         close(raw.fd);
         close_shared(&net);
         sleep(1);

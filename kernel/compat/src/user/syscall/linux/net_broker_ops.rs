@@ -5,7 +5,9 @@ use rustos_user_abi::syscall::{
     NET_BROKER_BATCH_TX_OFFSET, NET_BROKER_OP_PACKET_BATCH_MAP, NET_BROKER_OP_PACKET_LEASE_GRANT,
     NET_BROKER_OP_PACKET_LEASE_RESET, NET_BROKER_OP_PACKET_LEASE_REVOKE,
     NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
-    NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
+    NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PACKET_TX_CAPS,
+    NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION, NET_BROKER_OP_REGISTER_RX_BUFFER,
+    NET_BROKER_OP_REGISTER_TX_BUFFER,
     NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
     NET_BROKER_OP_STREAM_FUSE, NET_BROKER_OP_STREAM_UNFUSE, NET_BROKER_OP_STREAM_WAKE,
     NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL, NET_BROKER_OP_UDP_RX_MAP,
@@ -29,15 +31,15 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
         NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION => broker_prepare_socket_publication(args),
         NET_BROKER_OP_UDP_RX_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
             super::stream_tx::udp::map(args.arg0 as usize, args.arg1),
-        NET_BROKER_OP_UDP_RX_ATTACH if [args.arg3, args.arg4, args.arg5] == [0; 3] =>
+        NET_BROKER_OP_UDP_RX_ATTACH if [args.arg4, args.arg5] == [0; 2] =>
             super::stream_tx::udp::attach(args.arg0 as usize, args.arg1,
-                u32::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?),
+                u32::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?, args.arg3),
         NET_BROKER_OP_UDP_RX_CONTROL if [args.arg4, args.arg5] == [0; 2] =>
             super::stream_tx::udp::control(args.arg0 as usize, args.arg1, args.arg2, args.arg3),
         NET_BROKER_OP_STREAM_SLOT_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
             stream_tx::slot_map(args.arg0 as usize, args.arg1),
-        NET_BROKER_OP_STREAM_ATTACH if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
-            stream_tx::attach(args.arg0 as usize, args.arg1),
+        NET_BROKER_OP_STREAM_ATTACH if [args.arg3, args.arg4, args.arg5] == [0; 3] =>
+            stream_tx::attach(args.arg0 as usize, args.arg1, args.arg2),
         NET_BROKER_OP_STREAM_DETACH if [args.arg3, args.arg4, args.arg5] == [0; 3] =>
             stream_tx::detach(args.arg0 as usize, args.arg1, args.arg2),
         NET_BROKER_OP_STREAM_WAKE if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
@@ -48,10 +50,15 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
             stream_tx::unfuse(args.arg0 as usize, args.arg1, args.arg2 as usize, args.arg3),
         NET_BROKER_OP_PACKET_BATCH_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
             stream_tx::packet_batch_map(args.arg0),
+        NET_BROKER_OP_REGISTER_RX_BUFFER if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
+            ipc_ops::register_net_rx_buffer(args.arg0, args.arg1),
+        NET_BROKER_OP_REGISTER_TX_BUFFER if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
+            stream_tx::udp_tx::map(args.arg0),
         NET_BROKER_OP_PACKET_STATUS => broker_packet_status(),
         NET_BROKER_OP_PACKET_TX_BATCH => broker_packet_tx_batch(args),
         NET_BROKER_OP_PACKET_RX_BATCH => broker_packet_rx_batch(args),
         NET_BROKER_OP_PACKET_RX_MODE => broker_packet_rx_mode(args),
+        NET_BROKER_OP_PACKET_TX_CAPS => broker_packet_tx_caps(args),
         NET_BROKER_OP_PACKET_LEASE_GRANT => broker_packet_lease(args, true),
         NET_BROKER_OP_PACKET_LEASE_REVOKE => broker_packet_lease(args, false),
         NET_BROKER_OP_PACKET_LEASE_RESET => broker_packet_lease_reset(args),
@@ -260,6 +267,14 @@ fn broker_packet_rx_mode(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     }
     kernel_io_manager::api::network::receive_mode(packet_authority()?)
         .map(|mode| mode as u64)
+        .map_err(packet_error_to_linux_errno)
+}
+
+fn broker_packet_tx_caps(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
+    if [args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] != [0; 6] {
+        return Err(LINUX_EINVAL);
+    }
+    kernel_io_manager::api::network::tx_caps(packet_authority()?)
         .map_err(packet_error_to_linux_errno)
 }
 

@@ -153,3 +153,96 @@ fn deferred_admission_transfers_reply_custody_without_replying_twice() {
     );
     assert_eq!(result, ReceiveTurn::Deferred);
 }
+
+#[test]
+fn compact_service_request_enforces_whitelist_budget_and_exact_sender_ownership() {
+    use crate::receive_turn::{service_compact_request, service_compact_udp_tx_from_slot};
+    use rustos_user_abi::syscall::{
+        NETD_COMPACT_ABI_VERSION, NETD_COMPACT_OP_POLL_ONE, NETD_COMPACT_OP_UDP_TX_SLOT,
+        NETD_UDP_TX_CONSUMED_SEQ_OFFSET, NETD_UDP_TX_HEADER_BYTES, NETD_UDP_TX_SLOT_BYTES,
+        NetdCompactRequest, NetdUdpTxSlotHeader,
+    };
+
+    // Zero sender pid/tid is refused with EACCES.
+    let valid_poll = NetdCompactRequest::poll_one(0x1234, 0x0001, 16);
+    assert_eq!(
+        service_compact_request(&valid_poll, 0, 8).status(),
+        libc::EACCES as u16
+    );
+    assert_eq!(
+        service_compact_request(&valid_poll, 7, 0).status(),
+        libc::EACCES as u16
+    );
+
+    // Zero budget_ms or wrong version or unknown compact op is refused with EINVAL.
+    assert_eq!(
+        service_compact_request(&NetdCompactRequest::poll_one(0x1234, 0x0001, 0), 7, 8).status(),
+        libc::EINVAL as u16
+    );
+    assert_eq!(
+        service_compact_request(&NetdCompactRequest::new(99, 16, 0, 0x1234), 7, 8).status(),
+        libc::EINVAL as u16
+    );
+    let mut bad_ver = valid_poll;
+    bad_ver.words[0] = (bad_ver.words[0] & !0xff) | 2;
+    assert_eq!(
+        service_compact_request(&bad_ver, 7, 8).status(),
+        libc::EINVAL as u16
+    );
+
+    // Unknown socket token on POLL_ONE evaluates inline and reports EBADF.
+    let poll_resp = service_compact_request(&valid_poll, 7, 8);
+    assert_eq!(poll_resp.op(), NETD_COMPACT_OP_POLL_ONE);
+    assert_eq!(poll_resp.status(), libc::EBADF as u16);
+
+    // TX slot rejects mismatched sender pid/tid before touching send().
+    let mut page = [0_u8; NETD_UDP_TX_SLOT_BYTES];
+    let hdr = NetdUdpTxSlotHeader {
+        version: u16::from(NETD_COMPACT_ABI_VERSION),
+        flags: 0,
+        data_len: 5,
+        addr_len: 0,
+        msg_flags: libc::MSG_DONTWAIT as u32,
+        seq: 11,
+        pid: 7,
+        tid: 8,
+        socket_token: 0xabcd,
+        consumed_seq: 0,
+        reserved: 0,
+    };
+    unsafe {
+        core::ptr::write(page.as_mut_ptr().cast::<NetdUdpTxSlotHeader>(), hdr);
+        core::ptr::copy_nonoverlapping(b"hello".as_ptr(), page.as_mut_ptr().add(NETD_UDP_TX_HEADER_BYTES), 5);
+    }
+    let mismatch = service_compact_udp_tx_from_slot(
+        page.as_ptr(),
+        0xabcd,
+        libc::MSG_DONTWAIT as u16,
+        99,
+        8,
+        |_, _| panic!("mismatched sender reached UDP send"),
+    );
+    assert_eq!(mismatch.status(), libc::EACCES as u16);
+
+    let ok = service_compact_udp_tx_from_slot(
+        page.as_ptr(),
+        0xabcd,
+        libc::MSG_DONTWAIT as u16,
+        7,
+        8,
+        |addr, data| {
+            assert!(addr.is_empty());
+            assert_eq!(data, b"hello");
+            Ok(5)
+        },
+    );
+    assert_eq!(ok.op(), NETD_COMPACT_OP_UDP_TX_SLOT);
+    assert_eq!(ok.status(), 0);
+    assert_eq!(ok.value(), 5);
+    let consumed = u64::from_ne_bytes(
+        page[NETD_UDP_TX_CONSUMED_SEQ_OFFSET..NETD_UDP_TX_CONSUMED_SEQ_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(consumed, 11);
+}

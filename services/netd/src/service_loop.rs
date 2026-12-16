@@ -1,6 +1,7 @@
 //! Service entry: health worker, request-worker pool, INET readiness worker, receive loop and reply publication.
 
 use super::*;
+use crate::receive_turn::{init_udp_tx_region, service_compact_request};
 
 /// Creates and registers the service endpoint, then serves it forever.
 pub(super) fn run() {
@@ -54,8 +55,34 @@ pub(super) fn start_service_health_worker()->Result<(),std::io::Error>{
 }
 
 pub(super) fn serve(endpoint: u64) {
+    init_udp_tx_region();
     start_blocking_workers();
-    for worker_index in 1..NETD_REQUEST_WORKERS {
+    let cluster = global_cluster();
+    let shards = cluster.shard_count();
+    let workers = request_worker_count(shards);
+    for shard_id in 1..shards {
+        let ep_res = rustos_svc_runtime::ipc::endpoint_create_with_limits(
+            size_of::<NetdIpcRequest>() as u64,
+            0,
+        );
+        let shard_ep = if ep_res >= 0 { ep_res as u64 } else { 0 };
+        if shard_ep != 0 {
+            cluster.shards[shard_id].work_signal.bind(shard_ep);
+            let mut state = cluster.lock_shard_quiet(shard_id);
+            state.stream_tx.set_shard_endpoint(shard_ep);
+            state.udp_rx.set_shard_endpoint(shard_ep);
+        }
+        let name = format!("netd-shard-{shard_id}");
+        if let Err(error) = thread::Builder::new()
+            .name(name)
+            .spawn(move || shard_worker_loop(cluster, shard_id, shard_ep))
+        {
+            debug_line(&format!(
+                "netd: shard worker unavailable shard={shard_id} error={error}"
+            ));
+        }
+    }
+    for worker_index in 1..workers {
         let name = format!("netd-rpc-{worker_index}");
         if let Err(error) = thread::Builder::new()
             .name(name)
@@ -66,8 +93,8 @@ pub(super) fn serve(endpoint: u64) {
             ));
         }
     }
-    // This thread owns the INET stack's turn loop (see `serve_request_loop`).
-    become_stack_owner(endpoint);
+    // This thread owns Shard 0 (Control/Ingress/DVM + listeners + ARP/ND/ICMP).
+    become_shard_owner(&cluster.shards[0], endpoint);
     serve_request_loop(endpoint, true);
 }
 
@@ -89,17 +116,225 @@ fn readiness_wait(
     }
 }
 
-/// Drain one bounded turn, then return the absolute clock sample used for
-/// both the protocol and close timers. The owner is the only ring consumer.
-fn run_readiness_turn() -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
-    let mut state = lock_net_state_quiet();
+/// Drain one bounded turn on Shard 0 (or the sole shard in 1-shard mode),
+/// then return the absolute clock sample used for both protocol and close timers.
+pub(super) fn run_readiness_turn_in(
+    cluster: &ShardCluster,
+) -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
+    let routes_guard = (cluster.shard_count() > 1).then(|| cluster.flow_routes.read());
+    let mut state = cluster.lock_shard_quiet(0);
     // Deferred FINs exist even in builds without an application stream ring.
     let (_, more_tx_pre) = state.drain_stream_tx();
     let now = StdInstant::now();
     let smol = smol_instant_at(now);
     let consumer_ready = state.inet.is_some();
-    let mut outcome = state.inet.as_mut().map_or(BudgetOutcome::IDLE, |stack| {
-        stack.poll_owner_budget_at(INET_READINESS_POLL_BUDGET, now, smol)
+    let mut ext_tx_more = false;
+    let mut ext_tx_blocked = false;
+    if let Some(stack) = state.inet.as_mut() {
+        {
+            let mut inbox = cluster.shards[0]
+                .rx_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let rx = stack.device.loopback_rx_mut();
+            while let Some(frame) = inbox.pop_front() {
+                rx.push_back(frame);
+            }
+        }
+        {
+            let mut einbox = cluster.shards[0]
+                .error_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let errors = stack.device.errors_mut();
+            while let Some(err) = einbox.pop_front() {
+                errors.push_captured(err);
+            }
+        }
+        if cluster.shard_count() > 1 {
+            use rustos_user_abi::syscall::{
+                net_broker_batch_record_len, NET_BROKER_BATCH_BUFFER_BYTES,
+                NET_BROKER_BATCH_RECORD_HEADER,
+            };
+            if let Some(dvm) = stack.device.dvm_mut() {
+                dvm.sync_tx_gso_cap(true);
+                let generation = packet_batch_generation();
+                let mapped = dvm.tx.records.is_mapped();
+                let mut queue = cluster
+                    .ext_tx_queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for _ in 0..INET_READINESS_POLL_BUDGET {
+                    let Some(frame_len) = queue.front().map(Vec::len) else {
+                        break;
+                    };
+                    if frame_len
+                        > NET_BROKER_BATCH_BUFFER_BYTES
+                            .saturating_sub(NET_BROKER_BATCH_RECORD_HEADER)
+                    {
+                        let _ = queue.pop_front();
+                        continue;
+                    }
+                    if !dvm
+                        .tx
+                        .offer(generation, |r, f| inet_stack::submit_staged_frames(r, f, mapped))
+                    {
+                        break;
+                    }
+                    let needed = net_broker_batch_record_len(frame_len);
+                    if dvm.tx.records.len() + needed > NET_BROKER_BATCH_BUFFER_BYTES {
+                        dvm.tx
+                            .flush(generation, |r, f| inet_stack::submit_staged_frames(r, f, mapped));
+                        if !dvm
+                            .tx
+                            .offer(generation, |r, f| inet_stack::submit_staged_frames(r, f, mapped))
+                        {
+                            break;
+                        }
+                    }
+                    let frame = queue.pop_front().unwrap();
+                    dvm.tx.stage(frame.len(), |buf: &mut [u8]| {
+                        buf.copy_from_slice(&frame);
+                        ((), true)
+                    });
+                }
+                ext_tx_more = !queue.is_empty();
+                ext_tx_blocked = dvm.tx.blocked;
+            }
+        }
+    }
+    let ShardState {
+        inet,
+        terminations,
+        retired_ports,
+        retired_flows,
+        routed_tx,
+        arp_broadcast,
+        routed_errors,
+        ..
+    } = &mut *state;
+    let mut outcome = inet.as_mut().map_or(BudgetOutcome::IDLE, |stack| {
+        stack.poll_owner_budget_routed(
+            INET_READINESS_POLL_BUDGET,
+            now,
+            smol,
+            terminations,
+            retired_ports,
+            retired_flows,
+            routes_guard.as_deref(),
+            routed_tx,
+            arp_broadcast,
+            routed_errors,
+        )
+    });
+    outcome.tx_blocked |= ext_tx_blocked;
+    let (rx_moved, wake_egress, more_rx) = if stream_tx::enabled() {
+        state.drain_stream_rx()
+    } else {
+        (false, false, false)
+    };
+    let (tx_moved_post, more_tx_post) = state.drain_stream_tx();
+    if wake_egress || tx_moved_post {
+        if let Some(stack) = state.inet.as_mut() {
+            outcome.tx_blocked |= stack.flush_stream_egress(smol);
+        }
+    }
+    let (udp_moved, udp_refill) = state.drain_udp_rx();
+    outcome.ingress |= rx_moved || udp_moved;
+    outcome.exhausted |= udp_refill
+        || ((more_tx_pre || more_tx_post || more_rx || ext_tx_more) && !outcome.tx_blocked);
+    if stream_tx::enabled() {
+        state.fuse_local_streams();
+    }
+    state.record_readiness_changes();
+    // Egress after the stack pass (stream data, a reopened window's update)
+    // reflects local segments into loopback; only an ingress pass delivers
+    // them. No ring event or timer is due for them, so without another turn
+    // they would wait for the idle backstop.
+    if state.inet.as_ref().is_some_and(InetStack::loopback_pending)
+        || cluster.shards[0].has_inbox_work()
+    {
+        outcome.exhausted |= !outcome.tx_blocked;
+    }
+    let timer = state.inet.as_mut().and_then(|stack| {
+        let protocol = stack
+            .iface
+            .poll_delay(smol, &stack.sockets)
+            .map(|d| Duration::from_millis(d.total_millis()));
+        let closing = stack.closing_deadline();
+        let deadline = closing.map(|d| d.saturating_duration_since(now));
+        protocol.into_iter().chain(deadline).min()
+    });
+    // Release flow_routes read guard BEFORE ShardStateGuard drops so
+    // PostUnlockWork::finish can update flow_routes without self-deadlock.
+    drop(routes_guard);
+    drop(state);
+    if outcome.ingress {
+        // Segments adding bytes to an already readable socket change no
+        // readiness bit; blocking callers also observe the state epoch.
+        notify_state_waiters();
+    }
+    (outcome, timer, consumer_ready, now)
+}
+
+fn run_readiness_turn() -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
+    run_readiness_turn_in(global_cluster())
+}
+
+/// Drain one bounded turn on data shard `shard_id != 0`.
+pub(super) fn run_shard_readiness_turn_in(
+    cluster: &ShardCluster,
+    shard_id: usize,
+) -> (BudgetOutcome, Option<Duration>) {
+    let mut state = cluster.lock_shard_quiet(shard_id);
+    let (_, more_tx_pre) = state.drain_stream_tx();
+    let now = StdInstant::now();
+    let smol = smol_instant_at(now);
+    if let Some(stack) = state.inet.as_mut() {
+        {
+            let mut inbox = cluster.shards[shard_id]
+                .rx_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let rx = stack.device.loopback_rx_mut();
+            while let Some(frame) = inbox.pop_front() {
+                rx.push_back(frame);
+            }
+        }
+        {
+            let mut einbox = cluster.shards[shard_id]
+                .error_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let errors = stack.device.errors_mut();
+            while let Some(err) = einbox.pop_front() {
+                errors.push_captured(err);
+            }
+        }
+    }
+    let ShardState {
+        inet,
+        terminations,
+        retired_ports,
+        retired_flows,
+        routed_tx,
+        arp_broadcast,
+        routed_errors,
+        ..
+    } = &mut *state;
+    let mut outcome = inet.as_mut().map_or(BudgetOutcome::IDLE, |stack| {
+        stack.poll_owner_budget_routed(
+            INET_READINESS_POLL_BUDGET,
+            now,
+            smol,
+            terminations,
+            retired_ports,
+            retired_flows,
+            None,
+            routed_tx,
+            arp_broadcast,
+            routed_errors,
+        )
     });
     let (rx_moved, wake_egress, more_rx) = if stream_tx::enabled() {
         state.drain_stream_rx()
@@ -119,11 +354,9 @@ fn run_readiness_turn() -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
         state.fuse_local_streams();
     }
     state.record_readiness_changes();
-    // Egress after the stack pass (stream data, a reopened window's update)
-    // reflects local segments into loopback; only an ingress pass delivers
-    // them. No ring event or timer is due for them, so without another turn
-    // they would wait for the idle backstop.
-    if state.inet.as_ref().is_some_and(InetStack::loopback_pending) {
+    if state.inet.as_ref().is_some_and(InetStack::loopback_pending)
+        || cluster.shards[shard_id].has_inbox_work()
+    {
         outcome.exhausted |= !outcome.tx_blocked;
     }
     let timer = state.inet.as_mut().and_then(|stack| {
@@ -137,11 +370,91 @@ fn run_readiness_turn() -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
     });
     drop(state);
     if outcome.ingress {
-        // Segments adding bytes to an already readable socket change no
-        // readiness bit; blocking callers also observe the state epoch.
         notify_state_waiters();
     }
-    (outcome, timer, consumer_ready, now)
+    (outcome, timer)
+}
+
+fn shard_worker_loop(cluster: &'static ShardCluster, shard_id: usize, shard_ep: u64) {
+    become_shard_owner(&cluster.shards[shard_id], shard_ep);
+    let mut seq = u64::MAX;
+    let mut due = true;
+    let mut wait: Option<Duration> = None;
+    let mut at = StdInstant::now();
+    let mut scratch_req = NetdIpcRequest::default();
+    let mut reply_cap = 0_u64;
+    let mut sender_pid = 0_u64;
+    let mut sender_tid = 0_u64;
+    loop {
+        if due
+            || cluster.shards[shard_id].work_seq() != seq
+            || cluster.shards[shard_id].has_inbox_work()
+            || wait.is_some_and(|w| at.elapsed() >= w)
+        {
+            seq = cluster.shards[shard_id].work_seq();
+            due = false;
+            let (outcome, timer) = run_shard_readiness_turn_in(cluster, shard_id);
+            at = StdInstant::now();
+            wait = readiness_wait(outcome.exhausted, timer, false);
+            continue;
+        }
+        let budget_ms = wait.map_or(NETD_MAX_IDLE_WAIT_MS, |w| {
+            let remaining = w.saturating_sub(at.elapsed());
+            u64::try_from(remaining.as_nanos().div_ceil(1_000_000))
+                .unwrap_or(u64::MAX)
+                .min(NETD_MAX_IDLE_WAIT_MS)
+        });
+        if budget_ms == 0 {
+            due = true;
+            continue;
+        }
+        if shard_ep != 0 && (stream_tx::enabled() || udp_rx::enabled()) {
+            use rustos_user_abi::syscall::NET_RECV_WAIT_STREAM_TX_ONLY;
+            let args = IpcRecvWithSenderArgs {
+                endpoint: shard_ep,
+                request_ptr: (&mut scratch_req as *mut NetdIpcRequest) as u64,
+                request_capacity: size_of::<NetdIpcRequest>() as u64,
+                reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
+                sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
+                sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
+            };
+            // SAFETY: argument block and scratch buffers stay live until return.
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall2(
+                    SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED,
+                    (&args as *const IpcRecvWithSenderArgs) as u64,
+                    budget_ms | NET_RECV_WAIT_STREAM_TX_ONLY,
+                )
+            };
+        } else if shard_ep != 0 {
+            let args = IpcRecvWithSenderArgs {
+                endpoint: shard_ep,
+                request_ptr: (&mut scratch_req as *mut NetdIpcRequest) as u64,
+                request_capacity: size_of::<NetdIpcRequest>() as u64,
+                reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
+                sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
+                sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
+            };
+            // SAFETY: argument block and scratch buffers stay live until return.
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall2(
+                    SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
+                    (&args as *const IpcRecvWithSenderArgs) as u64,
+                    budget_ms,
+                )
+            };
+        } else {
+            let epoch = cluster.shards[shard_id].wake.snapshot();
+            if cluster.shards[shard_id].work_seq() == seq
+                && !cluster.shards[shard_id].has_inbox_work()
+            {
+                let _ = cluster.shards[shard_id]
+                    .wake
+                    .wait(epoch, Some(Duration::from_millis(budget_ms)));
+            }
+        }
+        due = true;
+    }
 }
 
 /// The stack owner's turn schedule. A turn is owed when work was published
@@ -219,13 +532,29 @@ impl OwnerTurns {
 /// the stack timer all end the same wait without a packet relay thread. Its own
 /// state changes need no wake: it re-reads the stack work sequence before parking.
 pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
-    let mut request = NetdIpcRequest::default();
+    use rustos_user_abi::syscall::{
+        IPC_REGISTER_BYTES, NET_BROKER_OP_REGISTER_RX_BUFFER, NET_RECV_SPILL_FLAG,
+        NetdCompactRequest, NetdCompactResponse, SYS_RUSTOS_IPC_REGISTER_RECV,
+        SYS_RUSTOS_IPC_REGISTER_REPLY_RECV, ipc_register_unpack, net_register_recv_reserved,
+    };
+
+    let mut request = Box::new(NetdIpcRequest::default());
     let mut response = Box::new(NetdIpcResponse::default());
+    let register_net_ready = stream_tx::broker(
+        NET_BROKER_OP_REGISTER_RX_BUFFER,
+        (&mut *request as *mut NetdIpcRequest) as u64,
+        size_of::<NetdIpcRequest>() as u64,
+        0,
+        0,
+    )
+    .is_ok();
     let mut recv_backoff = RECV_BACKOFF;
     let mut turns = OwnerTurns::new();
+    let mut pending_compact_reply: Option<(u64, NetdCompactResponse)> = None;
     loop {
         service_local_poll_waiters();
         if owner && turns.owed() {
+            flush_pending_compact_reply(&mut pending_compact_reply);
             turns.run();
         }
         // Admission requires the complete header plus exactly payload_len
@@ -252,53 +581,131 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
         // Only the owner handles socket-ring backlog. Polling hardware still
         // needs the ring credit level in the endpoint arm/recheck protocol.
         let with_net = owner && (turns.uses_network_wait() || stream_tx::enabled() || udp_rx::enabled());
-        let received = match idle_budget_ms {
-            // Do not park when another stack turn is already owed. Give IPC
-            // one chance first so continuous ring work cannot starve requests.
-            None | Some(0) => {
-                // SAFETY: the request and output storage stays live until return.
-                unsafe { rustos_svc_runtime::syscall::syscall6(
-                    if idle_budget_ms.is_none() { SYS_RUSTOS_IPC_RECV_WITH_SENDER }
-                    else { rustos_user_abi::syscall::SYS_RUSTOS_IPC_TRY_RECV_WITH_SENDER },
-                    endpoint,
-                    (&mut request as *mut NetdIpcRequest) as u64,
-                    size_of::<NetdIpcRequest>() as u64,
-                    (&mut reply_cap as *mut u64) as u64,
-                    (&mut sender_pid as *mut u64) as u64,
-                    (&mut sender_tid as *mut u64) as u64,
-                ) }
+        if matches!(idle_budget_ms, Some(0)) || !register_net_ready {
+            flush_pending_compact_reply(&mut pending_compact_reply);
+        }
+        let mut compact_hit: Option<NetdCompactRequest> = None;
+        let received = if register_net_ready {
+            let tx_space = with_net && turns.uses_network_wait() && turns.tx_blocked;
+            let stream_only = with_net && !turns.uses_network_wait();
+            let timeout_arg = idle_budget_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX));
+            let reserved = net_register_recv_reserved(with_net, tx_space, stream_only, timeout_arg);
+            let had_pending_reply = pending_compact_reply.is_some();
+            let reg_res = match pending_compact_reply.take() {
+                Some((old_reply, resp)) => unsafe {
+                    net_register_syscall(
+                        SYS_RUSTOS_IPC_REGISTER_REPLY_RECV,
+                        endpoint,
+                        IPC_REGISTER_BYTES as u64,
+                        resp.words,
+                        old_reply,
+                        reserved,
+                    )
+                },
+                None => unsafe {
+                    net_register_syscall(
+                        SYS_RUSTOS_IPC_REGISTER_RECV,
+                        endpoint,
+                        0,
+                        [0; 2],
+                        0,
+                        reserved,
+                    )
+                },
+            };
+            if reg_res.status < 0 {
+                if let Some(committed_errno) =
+                    rustos_svc_runtime::ipc::reply_recv_committed_errno(reg_res.status)
+                {
+                    -committed_errno
+                } else if had_pending_reply {
+                    note_reply_failure(-reg_res.status);
+                    recv_backoff = RECV_BACKOFF;
+                    continue;
+                } else {
+                    reg_res.status
+                }
+            } else {
+                reply_cap = reg_res.reply;
+                sender_pid = reg_res.sender_pid;
+                sender_tid = reg_res.sender_tid;
+                let raw_status = reg_res.status as u64;
+                let net_pending = with_net && (raw_status & NET_RECV_EVENT_PENDING) != 0;
+                let spilled = (raw_status & NET_RECV_SPILL_FLAG) != 0;
+                let len = (raw_status & 0xffff_ffff) as usize;
+                if owner {
+                    turns.due |= net_pending;
+                }
+                if !spilled && len == size_of::<NetdCompactRequest>() {
+                    compact_hit = Some(NetdCompactRequest {
+                        words: reg_res.words,
+                    });
+                } else if !spilled {
+                    let bytes = ipc_register_unpack(reg_res.words);
+                    let copy_len = len.min(IPC_REGISTER_BYTES);
+                    // SAFETY: `request` is a valid `NetdIpcRequest` buffer >= 16 bytes.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            (&mut *request as *mut NetdIpcRequest).cast::<u8>(),
+                            copy_len,
+                        );
+                    }
+                }
+                len as i64
             }
-            Some(budget_ms) => {
-                let args = IpcRecvWithSenderArgs {
-                    endpoint,
-                    request_ptr: (&mut request as *mut NetdIpcRequest) as u64,
-                    request_capacity: size_of::<NetdIpcRequest>() as u64,
-                    reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
-                    sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
-                    sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
-                };
-                // With no TX token the stack cannot drain ingress. Parking
-                // on RX backlog would spin; wait for the oldest staged frames
-                // to become runnable, while still receiving IPC and timers.
-                use rustos_user_abi::syscall::NET_RECV_WAIT_STREAM_TX_ONLY;
-                let budget = budget_ms | if !with_net { 0 }
-                    else if !turns.uses_network_wait() { NET_RECV_WAIT_STREAM_TX_ONLY }
-                    else if turns.tx_blocked { NET_RECV_WAIT_TX_SPACE } else { 0 };
-                // Keep raw errno: libc would turn progress/expiry EAGAIN
-                // into a -1 transport failure and backoff.
-                // SAFETY: the argument block and its outputs stay live until return.
-                unsafe { rustos_svc_runtime::syscall::syscall2(
-                    if with_net { SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED }
-                    else { SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED },
-                    (&args as *const IpcRecvWithSenderArgs) as u64,
-                    budget,
-                ) }
+        } else {
+            let received = match idle_budget_ms {
+                // Do not park when another stack turn is already owed. Give IPC
+                // one chance first so continuous ring work cannot starve requests.
+                None | Some(0) => {
+                    // SAFETY: the request and output storage stays live until return.
+                    unsafe { rustos_svc_runtime::syscall::syscall6(
+                        if idle_budget_ms.is_none() { SYS_RUSTOS_IPC_RECV_WITH_SENDER }
+                        else { rustos_user_abi::syscall::SYS_RUSTOS_IPC_TRY_RECV_WITH_SENDER },
+                        endpoint,
+                        (&mut *request as *mut NetdIpcRequest) as u64,
+                        size_of::<NetdIpcRequest>() as u64,
+                        (&mut reply_cap as *mut u64) as u64,
+                        (&mut sender_pid as *mut u64) as u64,
+                        (&mut sender_tid as *mut u64) as u64,
+                    ) }
+                }
+                Some(budget_ms) => {
+                    let args = IpcRecvWithSenderArgs {
+                        endpoint,
+                        request_ptr: (&mut *request as *mut NetdIpcRequest) as u64,
+                        request_capacity: size_of::<NetdIpcRequest>() as u64,
+                        reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
+                        sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
+                        sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
+                    };
+                    // With no TX token the stack cannot drain ingress. Parking
+                    // on RX backlog would spin; wait for the oldest staged frames
+                    // to become runnable, while still receiving IPC and timers.
+                    use rustos_user_abi::syscall::NET_RECV_WAIT_STREAM_TX_ONLY;
+                    let budget = budget_ms | if !with_net { 0 }
+                        else if !turns.uses_network_wait() { NET_RECV_WAIT_STREAM_TX_ONLY }
+                        else if turns.tx_blocked { NET_RECV_WAIT_TX_SPACE } else { 0 };
+                    // Keep raw errno: libc would turn progress/expiry EAGAIN
+                    // into a -1 transport failure and backoff.
+                    // SAFETY: the argument block and its outputs stay live until return.
+                    unsafe { rustos_svc_runtime::syscall::syscall2(
+                        if with_net { SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED }
+                        else { SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED },
+                        (&args as *const IpcRecvWithSenderArgs) as u64,
+                        budget,
+                    ) }
+                }
+            };
+            let net_pending = with_net && received >= 0 && received as u64 & NET_RECV_EVENT_PENDING != 0;
+            let received = if net_pending { received & !(NET_RECV_EVENT_PENDING as i64) } else { received };
+            if owner {
+                turns.due |= net_pending;
             }
+            received
         };
-        let net_pending = with_net && received >= 0 && received as u64 & NET_RECV_EVENT_PENDING != 0;
-        let received = if net_pending { received & !(NET_RECV_EVENT_PENDING as i64) } else { received };
         if owner {
-            turns.due |= net_pending;
             if received == -(libc::EAGAIN as i64) {
                 // Network progress, deadline or endpoint notification.
                 turns.due = true;
@@ -309,6 +716,16 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
                 // This replaces the per-request poll the handlers used to do.
                 turns.run();
             }
+        }
+        if let Some(compact_req) = compact_hit {
+            let compact_resp = service_compact_request(&compact_req, sender_pid, sender_tid);
+            pending_compact_reply = Some((reply_cap, compact_resp));
+            if owner && turns.owed() {
+                flush_pending_compact_reply(&mut pending_compact_reply);
+            }
+            recv_backoff = RECV_BACKOFF;
+            service_local_poll_waiters();
+            continue;
         }
         let served = service_received_request_into(
             ReceivedNetdRequest {
@@ -353,6 +770,63 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
                     service_local_poll_waiters();
                 }
             }
+        }
+    }
+}
+
+#[inline]
+unsafe fn net_register_syscall(
+    operation: u64,
+    endpoint: u64,
+    len: u64,
+    words: [u64; 2],
+    reply: u64,
+    reserved: u64,
+) -> rustos_user_abi::syscall::IpcRegisterResult {
+    let (status, tid, word0, word1, next_reply, pid);
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") operation => status,
+            inlateout("rdi") endpoint => _,
+            inlateout("rsi") len => tid,
+            inlateout("rdx") words[0] => word0,
+            inlateout("r10") words[1] => word1,
+            inlateout("r8") reply => next_reply,
+            inlateout("r9") reserved => pid,
+            clobber_abi("C"),
+            options(nostack),
+        );
+    }
+    rustos_user_abi::syscall::IpcRegisterResult {
+        status,
+        words: [word0, word1],
+        reply: next_reply,
+        sender_pid: pid,
+        sender_tid: tid,
+    }
+}
+
+fn reply_compact_only(reply_cap: u64, response: rustos_user_abi::syscall::NetdCompactResponse) -> i64 {
+    unsafe {
+        rustos_user_abi::syscall::ipc_register_syscall(
+            rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY,
+            reply_cap,
+            rustos_user_abi::syscall::IPC_REGISTER_BYTES as u64,
+            response.words,
+            0,
+        )
+        .status
+    }
+}
+
+fn flush_pending_compact_reply(
+    pending: &mut Option<(u64, rustos_user_abi::syscall::NetdCompactResponse)>,
+) {
+    if let Some((cap, resp)) = pending.take() {
+        let status = reply_compact_only(cap, resp);
+        if status < 0 {
+            note_reply_failure(-status);
         }
     }
 }

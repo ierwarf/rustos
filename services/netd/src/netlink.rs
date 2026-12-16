@@ -595,10 +595,6 @@ impl NetlinkState {
         self.family.protocol()
     }
 
-    pub(super) fn family(&self) -> NetlinkFamily {
-        self.family
-    }
-
     pub(super) fn readable(&self) -> bool {
         !self.rx.is_empty() || self.overrun
     }

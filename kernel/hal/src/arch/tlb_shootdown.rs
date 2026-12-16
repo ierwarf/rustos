@@ -66,7 +66,7 @@ use super::acpi::MAX_SUPPORTED_CPUS;
 const PAGE_SIZE: u64 = 4096;
 #[cfg(any(rustos_boot_image, test))]
 const GLOBAL_SCOPE: u64 = 0;
-#[cfg(rustos_boot_image)]
+#[cfg(any(rustos_boot_image, test))]
 /// A delayed virtual CPU may legitimately miss one host scheduling quantum.
 /// Retry notification at this bound; it is not a CPU-failure verdict.
 const ACK_RETRY_NS: u64 = 100_000_000;
@@ -874,6 +874,118 @@ fn assert_address_space_inactive_locked(root_raw: u64) {
 // Paravirtual flush.
 // ---------------------------------------------------------------------------
 
+#[cfg(rustos_boot_image)]
+struct StackLine {
+    buf: [u8; 384],
+    len: usize,
+}
+
+#[cfg(rustos_boot_image)]
+impl StackLine {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 384],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+#[cfg(rustos_boot_image)]
+impl core::fmt::Write for StackLine {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let copy_len = bytes.len().min(self.buf.len().saturating_sub(self.len));
+        self.buf[self.len..self.len + copy_len].copy_from_slice(&bytes[..copy_len]);
+        self.len += copy_len;
+        Ok(())
+    }
+}
+
+#[cfg(rustos_boot_image)]
+#[derive(Clone, Copy)]
+struct KvmPvFlushProbe {
+    offered: bool,
+    hypervisor_present: bool,
+    kvm: bool,
+    max_leaf: u32,
+    features_eax: u32,
+}
+
+#[cfg(rustos_boot_image)]
+fn kvm_paravirtual_flush_probe() -> KvmPvFlushProbe {
+    // SAFETY: CPUID is unprivileged and side-effect free.
+    #[allow(unused_unsafe)]
+    let (leaf1, hypervisor) = unsafe {
+        (
+            core::arch::x86_64::__cpuid(1),
+            core::arch::x86_64::__cpuid(0x4000_0000),
+        )
+    };
+    let hypervisor_present = leaf1.ecx & (1 << 31) != 0;
+    let kvm = hypervisor_present
+        && hypervisor.ebx == 0x4b4d_564b
+        && hypervisor.ecx == 0x564b_4d56
+        && hypervisor.edx == 0x4d;
+    let features_eax = if kvm && hypervisor.eax >= 0x4000_0001 {
+        // SAFETY: as above, a supported hypervisor leaf.
+        #[allow(unused_unsafe)]
+        unsafe {
+            core::arch::x86_64::__cpuid(0x4000_0001).eax
+        }
+    } else {
+        0
+    };
+    let offered = kvm
+        && hypervisor.eax >= 0x4000_0001
+        && features_eax & KVM_FEATURE_STEAL_TIME != 0
+        && features_eax & KVM_FEATURE_PV_TLB_FLUSH != 0;
+    KvmPvFlushProbe {
+        offered,
+        hypervisor_present,
+        kvm,
+        max_leaf: hypervisor.eax,
+        features_eax,
+    }
+}
+
+#[cfg(rustos_boot_image)]
+fn log_paravirtual_flush_capability_once(logical_index: usize, probe: KvmPvFlushProbe) {
+    static PV_CAP_LOGGED: AtomicBool = AtomicBool::new(false);
+    // ORDERING: Relaxed/AcqRel one-shot latch; lock-free across boot CPUs.
+    if PV_CAP_LOGGED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let mut line = StackLine::new();
+    let _ = core::fmt::write(
+        &mut line,
+        format_args!(
+            "tlb-pv-flush-cap: cpu={} offered={} hv={} kvm={} max_leaf={:#x} features={:#x} steal_time={} pv_tlb_flush={}",
+            logical_index,
+            probe.offered,
+            probe.hypervisor_present,
+            probe.kvm,
+            probe.max_leaf,
+            probe.features_eax,
+            probe.features_eax & KVM_FEATURE_STEAL_TIME != 0,
+            probe.features_eax & KVM_FEATURE_PV_TLB_FLUSH != 0,
+        ),
+    );
+    crate::debug::write_debugcon_only_line(line.as_bytes());
+    crate::debug::record_milestone(
+        crate::debug::LogCategory::Sched,
+        "tlb-pv-flush-cap",
+        u64::from(probe.offered),
+        (u64::from(probe.features_eax) << 32) | u64::from(probe.max_leaf),
+    );
+}
+
 /// Offer this CPU's steal-time area to a KVM host so the host reports when the
 /// vCPU is preempted and can flush its TLB on resume. Feature-detected: on any
 /// other hypervisor, or bare metal, this does nothing and shootdowns use IPIs.
@@ -883,7 +995,9 @@ pub fn enable_paravirtual_flush(translate: fn(u64) -> u64) {
     #[cfg(rustos_boot_image)]
     {
         let logical_index = current_cpu_index();
-        if !kvm_paravirtual_flush_offered() {
+        let probe = kvm_paravirtual_flush_probe();
+        log_paravirtual_flush_capability_once(logical_index, probe);
+        if !probe.offered {
             return;
         }
         let area = &STEAL_TIME[logical_index] as *const StealTime as u64;
@@ -902,32 +1016,6 @@ pub fn enable_paravirtual_flush(translate: fn(u64) -> u64) {
     }
     #[cfg(not(rustos_boot_image))]
     let _ = translate;
-}
-
-#[cfg(rustos_boot_image)]
-fn kvm_paravirtual_flush_offered() -> bool {
-    // SAFETY: CPUID is unprivileged and side-effect free.
-    #[allow(unused_unsafe)]
-    let (leaf1, hypervisor) = unsafe {
-        (
-            core::arch::x86_64::__cpuid(1),
-            core::arch::x86_64::__cpuid(0x4000_0000),
-        )
-    };
-    if leaf1.ecx & (1 << 31) == 0 {
-        return false;
-    }
-    let kvm = hypervisor.ebx == 0x4b4d_564b
-        && hypervisor.ecx == 0x564b_4d56
-        && hypervisor.edx == 0x4d
-        && hypervisor.eax >= 0x4000_0001;
-    if !kvm {
-        return false;
-    }
-    // SAFETY: as above, a supported hypervisor leaf.
-    #[allow(unused_unsafe)]
-    let features = unsafe { core::arch::x86_64::__cpuid(0x4000_0001) }.eax;
-    features & KVM_FEATURE_STEAL_TIME != 0 && features & KVM_FEATURE_PV_TLB_FLUSH != 0
 }
 
 /// Whether a mutation of this scope may leave a preempted target to its host.
@@ -1075,12 +1163,12 @@ fn finish_shootdown(scope: MutationScope, caller_had_interrupts: bool) {
     // that target each other cannot deadlock, and opens an interrupt window when
     // the caller had interrupts enabled so the IPI path is live too.
     let mut deadline = super::clock::SpinDeadline::start();
+    let mut retry_after = ACK_RETRY_NS;
     for target in 0..cpu_count {
         if !targets[target] {
             continue;
         }
         let apic_id = target_apic_ids[target];
-        let mut retry_after = ACK_RETRY_NS;
         loop {
             // ORDERING: Acquire observes the target flush preceding its exact
             // acknowledgement publication.
@@ -1090,23 +1178,16 @@ fn finish_shootdown(scope: MutationScope, caller_had_interrupts: bool) {
             service_requests();
             let elapsed = deadline.elapsed_nanos();
             if elapsed >= ACK_LIVENESS_TIMEOUT_NS {
-                // The panic text below is lost when another CPU, blocked behind
-                // the lock this CPU still holds, panics concurrently and prints
-                // a nested panic. A milestone survives that.
-                crate::debug::record_milestone(
-                    crate::debug::LogCategory::Sched,
-                    "tlb-ack-liveness-timeout",
-                    ((target as u64) << 32) | u64::from(apic_id),
-                    generation,
-                );
-                panic!(
-                    "TLB liveness watchdog: generation {generation} retained reclaim quarantine while logical CPU {} APIC {} failed to acknowledge after {}ns",
+                fail_ack_liveness_timeout(
+                    current,
                     target,
                     apic_id,
-                    deadline.exact_elapsed_nanos()
+                    generation,
+                    mutation_root,
+                    deadline.exact_elapsed_nanos(),
                 );
             }
-            if elapsed >= retry_after {
+            if advance_retry_deadline(elapsed, &mut retry_after) {
                 // The slot remains generation-owned and the frame remains
                 // quarantined behind this guard. A duplicate IPI is only a
                 // notification retry; the exact generation ACK is idempotent.
@@ -1116,7 +1197,6 @@ fn finish_shootdown(scope: MutationScope, caller_had_interrupts: bool) {
                         target, apic_id
                     )
                 });
-                retry_after = elapsed.saturating_add(ACK_RETRY_NS);
             }
             if caller_had_interrupts {
                 // The mutation disabled interrupts at admission; open a window
@@ -1155,6 +1235,60 @@ fn note_wait_under_lock(class: u8) {
             0,
         );
     }
+}
+
+#[cfg(rustos_boot_image)]
+#[cold]
+fn fail_ack_liveness_timeout(
+    sender_cpu: usize,
+    target: usize,
+    apic_id: u32,
+    generation: u64,
+    mutation_root: u64,
+    exact_elapsed_ns: u64,
+) -> ! {
+    // ORDERING: Acquire reads observe the latest published target root and pending IPI mask.
+    let target_active_root = ACTIVE_ROOT[target].load(Ordering::Acquire);
+    let target_pending = PENDING[target].load(Ordering::Acquire);
+    // ORDERING: Acquire reads observe host preemption state and PV flush enable flag before panicking.
+    let target_preempted = STEAL_TIME[target].preempted.load(Ordering::Acquire);
+    let target_pv_flush = PV_FLUSH[target].load(Ordering::Acquire);
+    let target_lock_depth = nucleus_core::util::lockdep::raw_preemption_depth_on(target);
+    let target_irq_depth = nucleus_core::util::lockdep::irq_context_depth_on(target);
+    let sender_lock_class =
+        nucleus_core::util::lockdep::first_held_spin_class_except(LockClass::TlbShootdown as u8);
+    // The panic text below is lost when another CPU, blocked behind the lock
+    // this CPU still holds, panics concurrently and prints a nested panic. A
+    // lock-free debugcon line + milestone survive that.
+    let mut diag = StackLine::new();
+    let _ = core::fmt::write(
+        &mut diag,
+        format_args!(
+            "tlb-ack-liveness-timeout: sender={} target={} apic={:#x} gen={} mutation_root={:#x} active_root={:#x} pending={:#x} preempted={:#x} pv_flush={} target_lock_depth={} target_irq_depth={} sender_lock_class={:?}",
+            sender_cpu,
+            target,
+            apic_id,
+            generation,
+            mutation_root,
+            target_active_root,
+            target_pending,
+            target_preempted,
+            target_pv_flush,
+            target_lock_depth,
+            target_irq_depth,
+            sender_lock_class,
+        ),
+    );
+    crate::debug::write_debugcon_only_line(diag.as_bytes());
+    crate::debug::record_milestone(
+        crate::debug::LogCategory::Sched,
+        "tlb-ack-liveness-timeout",
+        ((target as u64) << 32) | u64::from(apic_id),
+        generation,
+    );
+    panic!(
+        "TLB liveness watchdog: generation {generation} retained reclaim quarantine while logical CPU {target} APIC {apic_id} failed to acknowledge after {exact_elapsed_ns}ns (sender={sender_cpu} mutation_root={mutation_root:#x} active_root={target_active_root:#x} pending={target_pending:#x} preempted={target_preempted:#x} pv_flush={target_pv_flush} target_lock_depth={target_lock_depth} target_irq_depth={target_irq_depth} sender_lock_class={sender_lock_class:?})",
+    );
 }
 
 /// Answer every request addressed to this CPU. Called by the IPI leaf and by
@@ -1202,6 +1336,16 @@ pub(super) fn on_interrupt() {
     #[cfg(rustos_boot_image)]
     service_requests();
     super::msi::local_apic_eoi();
+}
+
+#[cfg(any(rustos_boot_image, test))]
+fn advance_retry_deadline(elapsed: u64, retry_after: &mut u64) -> bool {
+    if elapsed >= *retry_after {
+        *retry_after = elapsed.saturating_add(ACK_RETRY_NS);
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(any(rustos_boot_image, test))]
@@ -1261,10 +1405,11 @@ mod tests {
     use core::sync::atomic::{AtomicU8, Ordering};
 
     use super::{
-        CR3_NOFLUSH, GATE_EXCLUSIVE, KVM_VCPU_FLUSH_TLB, KVM_VCPU_PREEMPTED, MutationScope,
-        STRIPES, acknowledgements_complete, activation_requires_cr3_write, binding_is_current,
-        cr3_image, gate_enter_shared, paravirtual_flush_claimed, paravirtual_skip_admissible,
-        scope_root, shootdown_target_is_required, stripe,
+        ACK_RETRY_NS, CR3_NOFLUSH, GATE_EXCLUSIVE, KVM_VCPU_FLUSH_TLB, KVM_VCPU_PREEMPTED,
+        MutationScope, STRIPES, acknowledgements_complete, activation_requires_cr3_write,
+        advance_retry_deadline, binding_is_current, cr3_image, gate_enter_shared,
+        paravirtual_flush_claimed, paravirtual_skip_admissible, scope_root,
+        shootdown_target_is_required, stripe,
     };
 
     #[test]
@@ -1368,5 +1513,21 @@ mod tests {
         // Once the host resumed the vCPU and cleared the byte, it gets an IPI.
         preempted.store(0, Ordering::Relaxed);
         assert!(!paravirtual_flush_claimed(&preempted));
+    }
+
+    #[test]
+    fn retry_after_progresses_monotonically_across_targets() {
+        let mut retry_after = ACK_RETRY_NS;
+        // Target 1 waits past the first retry interval and triggers one retry.
+        assert!(!advance_retry_deadline(ACK_RETRY_NS - 1, &mut retry_after));
+        assert!(advance_retry_deadline(ACK_RETRY_NS + 50_000_000, &mut retry_after));
+        assert_eq!(retry_after, 2 * ACK_RETRY_NS + 50_000_000);
+
+        // Moving to target 2 at the same elapsed time must NOT reset retry_after
+        // to ACK_RETRY_NS or immediately re-fire; it waits until the monotonic deadline.
+        assert!(!advance_retry_deadline(ACK_RETRY_NS + 50_000_000, &mut retry_after));
+        assert!(!advance_retry_deadline(2 * ACK_RETRY_NS + 49_999_999, &mut retry_after));
+        assert!(advance_retry_deadline(2 * ACK_RETRY_NS + 50_000_000, &mut retry_after));
+        assert_eq!(retry_after, 3 * ACK_RETRY_NS + 50_000_000);
     }
 }

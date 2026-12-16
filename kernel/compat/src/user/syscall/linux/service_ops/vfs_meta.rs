@@ -1565,34 +1565,33 @@ pub(crate) fn kernel_netd_raw_socket_op(
     in_payload: &[u8],
     timeout_ms: Option<u64>,
 ) -> Result<(i64, Vec<u8>), i64> {
-    let mut request = new_netd_request(op);
+    let mut request: NetdStagedRequest<512> = new_netd_staged_request(op);
     request.arg0 = fd;
     request.arg1 = args[0];
     request.arg2 = args[1];
     request.arg3 = args[2];
     request.arg4 = args[3];
     request.arg5 = args[4];
-    let _socket = populate_netd_socket_token(&mut request).ok_or(LINUX_ENOTSOCK)?;
+    let _socket = populate_netd_socket_token(&mut request.header).ok_or(LINUX_ENOTSOCK)?;
     if in_payload.len() > NETD_IPC_PAYLOAD_CAPACITY {
         return Err(LINUX_EINVAL);
     }
     if !in_payload.is_empty() {
-        request.payload[..in_payload.len()].copy_from_slice(in_payload);
-        request.payload_len = in_payload.len() as u32;
+        request.write_payload(in_payload)?;
     }
     let deadline_class = timeout_ms.map_or(ipc_ops::ServiceIpcClass::BulkData, |_| {
         super::ipc_helpers::deadline::netd_timeout_class(op)
     });
     request.deadline_ns = netd_deadline_after_class(deadline_class, timeout_ms);
     let response = match timeout_ms {
-        Some(ms) => call_netd_ipc_request_with_timeout(&request, ms)?,
-        None => call_netd_ipc_request(&request)?,
+        Some(ms) => call_netd_staged_request_with_timeout(&mut request, ms)?,
+        None => call_netd_staged_request(&mut request)?,
     };
     let len = usize::try_from(response.payload_len).map_err(|_| LINUX_EINVAL)?;
-    if len > response.payload.len() {
+    if len > response.payload().len() {
         return Err(LINUX_EINVAL);
     }
-    Ok((response.value as i64, response.payload[..len].to_vec()))
+    Ok((response.value as i64, response.payload()[..len].to_vec()))
 }
 
 pub fn syscall_linux_net4(op: u16, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
@@ -1654,6 +1653,11 @@ pub fn syscall_linux_net6_with_timeout(
 ) -> u64 {
     if timeout_ms.is_none() && super::super::stream_tx::udp::enabled() {
         if let Some(result) = try_udp_receive(op, arg0, arg1, arg2, arg3, arg4, arg5) {
+            return linux_result(result);
+        }
+    }
+    if timeout_ms.is_none() && op == SYSCALL_OFFLOAD_OP_LINUX_SENDTO {
+        if let Some(result) = try_compact_udp_sendto(arg0, arg1, arg2, arg3, arg4, arg5) {
             return linux_result(result);
         }
     }
@@ -2067,7 +2071,7 @@ pub(super) fn netd_socket_write_bytes(
     });
     let mut operation = [0_u8; 16];
     nucleus_core::util::random::Random::new().fill_bytes(&mut operation);
-    let mut request = new_netd_request(SYSCALL_OFFLOAD_OP_LINUX_SENDTO);
+    let mut request: NetdStagedRequest<512> = new_netd_staged_request(SYSCALL_OFFLOAD_OP_LINUX_SENDTO);
     request.socket_token = snapshot.token();
     request.deadline_ns = netd_deadline_after_class(class, timeout);
     request.operation_hi = u64::from_le_bytes(operation[..8].try_into().unwrap());
@@ -2077,38 +2081,142 @@ pub(super) fn netd_socket_write_bytes(
     if request.operation_hi == 0 && request.operation_lo == 0 {
         request.operation_lo = 1;
     }
-    let chunk = if snapshot.uses_netd_message() {
+    let chunk_len = if snapshot.uses_netd_message() {
         let max_dgram = NETD_IPC_PAYLOAD_CAPACITY
             .saturating_sub(rustos_user_abi::syscall::netd_message::HEADER_SIZE);
         let chunk = &data[..data.len().min(max_dgram)];
+        let needed = rustos_user_abi::syscall::netd_message::HEADER_SIZE + chunk.len();
+        let dst = request.payload_mut(needed)?;
         request.payload_len = rustos_user_abi::syscall::netd_message::encode(
-            &mut request.payload,
+            dst,
             chunk,
             &[],
             0,
             &[],
         )
         .ok_or(LINUX_EMSGSIZE)? as u32;
-        chunk
+        chunk.len()
     } else {
         let chunk = &data[..data.len().min(NETD_IPC_PAYLOAD_CAPACITY)];
-        request.payload[..chunk.len()].copy_from_slice(chunk);
-        request.payload_len = chunk.len() as u32;
-        chunk
+        request.write_payload(chunk)?;
+        chunk.len()
     };
     // A transport `ETIMEDOUT` here is an `Unknown` outcome: netd still runs the
     // queued send, so reporting `EAGAIN` would invite a duplicate send. Only
     // netd's own delivered `EAGAIN` (socket buffer full, nothing accepted) is
     // the retryable refusal.
     let response = if nonblocking {
-        call_netd_ipc_request_with_timeout(&request, netd_nonblocking_stream_reply_limit_ms())?
+        call_netd_staged_request_with_timeout(&mut request, netd_nonblocking_stream_reply_limit_ms())?
     } else {
-        call_netd_ipc_request(&request)?
+        call_netd_staged_request(&mut request)?
     };
-    if response.value > chunk.len() as u64 {
+    if response.value > chunk_len as u64 {
         return Err(LINUX_EIO);
     }
     Ok(response.value as usize)
+}
+
+fn try_compact_udp_sendto(
+    fd: u64,
+    data_ptr: u64,
+    len: u64,
+    flags: u64,
+    addr_ptr: u64,
+    addr_len: u64,
+) -> Option<Result<u64, i64>> {
+    use rustos_user_abi::syscall::{
+        NETD_COMPACT_ABI_VERSION, NETD_COMPACT_OP_UDP_TX_SLOT, NETD_UDP_TX_MAX_DATA_BYTES,
+        NetdCompactRequest,
+    };
+
+    let snapshot = snapshot_socket(fd)?;
+    let is_udp = matches!(
+        &snapshot.handle,
+        multitask::KernelHandle::InetSocket(s)
+            if s.type_() == linux_abi::SOCK_DGRAM
+                && (s.domain() == linux_abi::AF_INET || s.domain() == linux_abi::AF_INET6)
+                && (s.protocol() == 0 || s.protocol() == 17)
+    );
+    if !is_udp {
+        return None;
+    }
+    let nonblocking =
+        snapshot.status_flags & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
+    if flags & !(linux_abi::MSG_DONTWAIT | linux_abi::MSG_NOSIGNAL | linux_abi::MSG_MORE) != 0 {
+        return None;
+    }
+    let data_len = usize::try_from(len).ok()?;
+    if data_len > NETD_UDP_TX_MAX_DATA_BYTES {
+        return None;
+    }
+    let addr_copy_len = if snapshot.is_datagram() {
+        if addr_ptr == 0 {
+            0
+        } else if addr_len < 16 {
+            return Some(Err(LINUX_EINVAL));
+        } else {
+            16
+        }
+    } else if addr_ptr == 0 || addr_len == 0 {
+        0
+    } else if addr_len == 16 || addr_len == 28 {
+        addr_len as usize
+    } else {
+        return None;
+    };
+    let (pid, tid) = multitask::current_user_log_ids()?;
+    let slot = super::super::stream_tx::udp_tx::ClaimedUdpTxSlot::claim()?;
+    if let Err(errno) = slot.write_from_user(
+        pid,
+        tid,
+        snapshot.token(),
+        flags as u32,
+        addr_ptr,
+        addr_copy_len,
+        data_ptr,
+        data_len,
+    ) {
+        slot.finish(false);
+        return Some(Err(errno));
+    }
+    let timeout_ms = netd_nonblocking_stream_reply_limit_ms();
+    let class = super::ipc_helpers::deadline::netd_timeout_class(SYSCALL_OFFLOAD_OP_LINUX_SENDTO);
+    let capped_ms = class.cap_timeout_ms(timeout_ms);
+    let budget_ms = u16::try_from(capped_ms.max(1)).unwrap_or(u16::MAX);
+    let compact_req = NetdCompactRequest::udp_tx_slot(
+        snapshot.token(),
+        slot.slot_idx as u16,
+        flags as u16,
+        budget_ms,
+    );
+    match ipc_ops::try_netd_compact_call(&compact_req, class, Some(timeout_ms)) {
+        Ok(Some(resp)) => {
+            slot.finish(false);
+            if resp.version() != NETD_COMPACT_ABI_VERSION
+                || resp.op() != NETD_COMPACT_OP_UDP_TX_SLOT
+            {
+                return Some(Err(LINUX_EINVAL));
+            }
+            if resp.status() != 0 {
+                if !nonblocking && i64::from(resp.status()) == LINUX_EAGAIN {
+                    return None;
+                }
+                return Some(Err(i64::from(resp.status())));
+            }
+            if resp.value() as usize > data_len {
+                return Some(Err(LINUX_EIO));
+            }
+            Some(Ok(u64::from(resp.value())))
+        }
+        Ok(None) => {
+            slot.finish(false);
+            None
+        }
+        Err(errno) => {
+            slot.finish(errno == LINUX_ETIMEDOUT);
+            Some(Err(errno))
+        }
+    }
 }
 
 #[allow(
@@ -2125,14 +2233,14 @@ fn syscall_linux_net6_once(
     arg5: u64,
     timeout_ms: Option<u64>,
 ) -> u64 {
-    let mut request = new_netd_request(op);
+    let mut request: NetdStagedRequest<512> = new_netd_staged_request(op);
     request.arg0 = arg0;
     request.arg1 = arg1;
     request.arg2 = arg2;
     request.arg3 = arg3;
     request.arg4 = arg4;
     request.arg5 = arg5;
-    let socket_snapshot = populate_netd_socket_token(&mut request);
+    let socket_snapshot = populate_netd_socket_token(&mut request.header);
     if socket_snapshot.is_none()
         && !matches!(
             op,
@@ -2190,11 +2298,11 @@ fn syscall_linux_net6_once(
     request.deadline_ns = netd_deadline_after_class(deadline_class, timeout_ms);
     linux_result((|| {
         populate_netd_request_payload(&mut request, socket_snapshot.as_ref())?;
-        let call = |request: &NetdIpcRequest| match timeout_ms {
-            Some(timeout_ms) => call_netd_ipc_request_with_timeout(request, timeout_ms),
-            None => call_netd_ipc_request(request),
+        let call = |request: &mut NetdStagedRequest<512>| match timeout_ms {
+            Some(timeout_ms) => call_netd_staged_request_with_timeout(request, timeout_ms),
+            None => call_netd_staged_request(request),
         };
-        let mut response = call(&request)?;
+        let mut response = call(&mut request)?;
         if response.reserved1 & NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF != 0 {
             let token = Some(request.socket_token);
             let fast = if op == SYSCALL_OFFLOAD_OP_LINUX_RECVFROM {
@@ -2208,9 +2316,9 @@ fn syscall_linux_net6_once(
             // The slot may have retired or reset. A handoff moves no data, so
             // retry the original request at most once, without a handoff.
             request.flags &= !NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF;
-            response = call(&request)?;
+            response = call(&mut request)?;
         }
-        consume_netd_response_payload(&request, &response, socket_snapshot.as_ref())?;
+        consume_netd_response_payload(&request.header, &response, socket_snapshot.as_ref())?;
         Ok(response.value)
     })())
 }
@@ -2279,7 +2387,12 @@ pub(super) const STREAM_BREAK_ABANDONED_IN_FLIGHT: u64 = 5;
 /// Each class keeps its own counter so a common class cannot mask a rare one,
 /// and `arg1` carries the running total for that class, so a suppressed line is
 /// still countable from the lines that do appear.
-pub(super) fn record_stream_break(class: u64, request: &NetdIpcRequest, detail: usize) {
+pub(super) fn record_stream_break_fields(
+    class: u64,
+    op: u16,
+    socket_token: u64,
+    detail: usize,
+) {
     use core::sync::atomic::{AtomicU64, Ordering};
     // Indexed by class; slot 0 is unused so a class value maps directly.
     static STREAM_BREAKS: [AtomicU64; 6] = [
@@ -2306,8 +2419,8 @@ pub(super) fn record_stream_break(class: u64, request: &NetdIpcRequest, detail: 
     nucleus_core::debug::record_milestone(
         nucleus_core::debug::LogCategory::Compat,
         "socket-stream-break",
-        (class << 48) | (u64::from(request.op) << 32) | (total & 0xffff_ffff),
-        ((request.socket_token & 0xffff_ffff) << 32) | (detail as u64 & 0xffff_ffff),
+        (class << 48) | (u64::from(op) << 32) | (total & 0xffff_ffff),
+        ((socket_token & 0xffff_ffff) << 32) | (detail as u64 & 0xffff_ffff),
     );
 }
 
@@ -2399,7 +2512,7 @@ pub(super) fn snapshot_socket(fd: u64) -> Option<SocketSnapshot> {
     }).flatten()
 }
 
-fn populate_netd_socket_token(request: &mut NetdIpcRequest) -> Option<SocketSnapshot> {
+fn populate_netd_socket_token(request: &mut NetdRequestHeader) -> Option<SocketSnapshot> {
     let fd = match request.op {
         SYSCALL_OFFLOAD_OP_LINUX_BIND
         | SYSCALL_OFFLOAD_OP_LINUX_CLOSE
@@ -2432,8 +2545,8 @@ fn populate_netd_socket_token(request: &mut NetdIpcRequest) -> Option<SocketSnap
     Some(snapshot)
 }
 
-fn populate_netd_request_payload(
-    request: &mut NetdIpcRequest,
+fn populate_netd_request_payload<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
     socket: Option<&SocketSnapshot>,
 ) -> Result<(), i64> {
     if socket.is_some_and(SocketSnapshot::is_ipv6_datagram) {
@@ -2505,12 +2618,13 @@ fn populate_netd_request_payload(
             let payload_len = NETD_SENDMSG_PAYLOAD_HEADER_SIZE
                 .checked_add(bytes.len())
                 .ok_or(LINUX_EINVAL)?;
-            request.payload[0..4].copy_from_slice(&(bytes.len() as u32).to_ne_bytes());
-            request.payload[4..8].copy_from_slice(&0_u32.to_ne_bytes());
-            request.payload[8..12].copy_from_slice(&0_u32.to_ne_bytes());
-            request.payload[12..16].copy_from_slice(&0_u32.to_ne_bytes());
+            let payload = request.payload_mut(payload_len)?;
+            payload[0..4].copy_from_slice(&(bytes.len() as u32).to_ne_bytes());
+            payload[4..8].copy_from_slice(&0_u32.to_ne_bytes());
+            payload[8..12].copy_from_slice(&0_u32.to_ne_bytes());
+            payload[12..16].copy_from_slice(&0_u32.to_ne_bytes());
             let data_start = NETD_SENDMSG_PAYLOAD_HEADER_SIZE;
-            request.payload[data_start..payload_len].copy_from_slice(bytes.as_slice());
+            payload[data_start..payload_len].copy_from_slice(bytes.as_slice());
             request.payload_len = payload_len as u32;
             request.arg4 = header.msg_controllen;
             Ok(())
@@ -2540,7 +2654,11 @@ fn current_inet_socket(socket: Option<&SocketSnapshot>) -> bool {
     socket.is_some_and(|s| matches!(&s.handle, multitask::KernelHandle::InetSocket(_)))
 }
 
-fn copy_current_payload(request: &mut NetdIpcRequest, ptr: u64, len: u64) -> Result<(), i64> {
+fn copy_current_payload<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
+    ptr: u64,
+    len: u64,
+) -> Result<(), i64> {
     let len = usize::try_from(len).map_err(|_| LINUX_EINVAL)?;
     if len > NETD_IPC_PAYLOAD_CAPACITY {
         return Err(LINUX_EINVAL);
@@ -2548,18 +2666,19 @@ fn copy_current_payload(request: &mut NetdIpcRequest, ptr: u64, len: u64) -> Res
     if len == 0 {
         return Ok(());
     }
-    read_user_bytes_as(ptr, &mut request.payload[..len])?;
+    let dst = request.payload_mut(len)?;
+    read_user_bytes_as(ptr, dst)?;
     request.payload_len = len as u32;
     Ok(())
 }
 
 fn consume_netd_response_payload(
-    request: &NetdIpcRequest,
-    response: &NetdIpcResponse,
+    request: &NetdRequestHeader,
+    response: &NetdResponseView,
     socket: Option<&SocketSnapshot>,
 ) -> Result<(), i64> {
     let payload_len = response.payload_len as usize;
-    if payload_len > NETD_IPC_PAYLOAD_CAPACITY {
+    if payload_len > NETD_IPC_PAYLOAD_CAPACITY || payload_len > response.payload().len() {
         return Err(LINUX_EINVAL);
     }
     if socket.is_some_and(SocketSnapshot::is_ipv6_datagram)
@@ -2575,6 +2694,7 @@ fn consume_netd_response_payload(
     {
         return inet_datagram::consume_receive(request, response);
     }
+    let resp_payload = response.payload();
     match request.op {
         SYSCALL_OFFLOAD_OP_LINUX_RECVFROM => {
             let max_len = usize::try_from(request.arg2).map_err(|_| LINUX_EINVAL)?;
@@ -2582,15 +2702,11 @@ fn consume_netd_response_payload(
                 return Err(LINUX_EINVAL);
             }
             if payload_len != 0 {
-                write_user_bytes_as(request.arg1, &response.payload[..payload_len])?;
+                write_user_bytes_as(request.arg1, &resp_payload[..payload_len])?;
             }
             if socket.is_some_and(SocketSnapshot::is_netlink) && request.arg4 != 0 {
                 write_current_sockaddr_payload(request.arg4, request.arg5, &netlink_kernel_address())?;
             } else if request.arg4 != 0 && request.arg5 != 0 {
-                // No peer address is reported for this socket kind: say so
-                // (`addrlen = 0`, as Linux does for connected stream sockets)
-                // instead of leaving the caller's stale length in place. The
-                // bytes were already dequeued, so a bad pointer is not an error.
                 let _ = write_user_struct_as(request.arg5, &0_u32);
             }
             Ok(())
@@ -2601,25 +2717,23 @@ fn consume_netd_response_payload(
                 return Err(LINUX_EINVAL);
             }
             let data_len = u32::from_ne_bytes(
-                response.payload[0..4]
+                resp_payload[0..4]
                     .try_into()
                     .map_err(|_| LINUX_EINVAL)?,
             ) as usize;
             let control_len = u32::from_ne_bytes(
-                response.payload[4..8]
+                resp_payload[4..8]
                     .try_into()
                     .map_err(|_| LINUX_EINVAL)?,
             ) as usize;
             let msg_flags = u32::from_ne_bytes(
-                response.payload[8..12]
+                resp_payload[8..12]
                     .try_into()
                     .map_err(|_| LINUX_EINVAL)?,
             );
             let data_start = NETD_RECVMSG_PAYLOAD_HEADER_SIZE;
             let control_start = data_start.checked_add(data_len).ok_or(LINUX_EINVAL)?;
             let end = control_start.checked_add(control_len).ok_or(LINUX_EINVAL)?;
-            // `MSG_TRUNC` in the receive flags makes the return value the real
-            // message length, which exceeds what was copied.
             let value_matches = if msg_flags & linux_abi::MSG_TRUNC as u32 != 0 {
                 response.value as usize >= data_len
             } else {
@@ -2629,7 +2743,7 @@ fn consume_netd_response_payload(
                 return Err(LINUX_EINVAL);
             }
             let iovecs = read_current_iovecs_payload(header.msg_iov, header.msg_iovlen)?;
-            write_current_iovec_payload(&iovecs, &response.payload[data_start..control_start])?;
+            write_current_iovec_payload(&iovecs, &resp_payload[data_start..control_start])?;
             let addr = if socket.is_some_and(SocketSnapshot::is_netlink) {
                 Some(netlink_kernel_address())
             } else {
@@ -2644,19 +2758,17 @@ fn consume_netd_response_payload(
             header.msg_flags = msg_flags;
             write_user_struct_as(request.arg1, &header)
         }
-        // Prepared socket publication copied accept outputs before
-        // committing the invisible descriptor reservations. Never copy twice.
         SYSCALL_OFFLOAD_OP_LINUX_ACCEPT => Ok(()),
         SYSCALL_OFFLOAD_OP_LINUX_GETSOCKNAME
         | SYSCALL_OFFLOAD_OP_LINUX_GETPEERNAME => write_current_sockaddr_payload(
             request.arg1,
             request.arg2,
-            &response.payload[..payload_len],
+            &resp_payload[..payload_len],
         ),
         SYSCALL_OFFLOAD_OP_LINUX_GETSOCKOPT => write_current_sockopt_payload(
             request.arg3,
             request.arg4,
-            &response.payload[..payload_len],
+            &resp_payload[..payload_len],
         ),
         _ => Ok(()),
     }
@@ -2675,8 +2787,8 @@ fn read_optional_user_sockaddr(ptr: u64, len: u64) -> Result<Vec<u8>, i64> {
     Ok(addr)
 }
 
-fn populate_netd_msg_dgram_send(
-    request: &mut NetdIpcRequest,
+fn populate_netd_msg_dgram_send<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
     socket: Option<&SocketSnapshot>,
 ) -> Result<(), i64> {
     use rustos_user_abi::syscall::netd_message;
@@ -2714,18 +2826,23 @@ fn populate_netd_msg_dgram_send(
         request.arg4 = header.msg_controllen;
         (bytes, addr)
     };
-    let len = netd_message::encode(&mut request.payload, &bytes, &[], 0, &address)
+    let needed = netd_message::HEADER_SIZE
+        .checked_add(bytes.len())
+        .and_then(|n| n.checked_add(address.len()))
+        .ok_or(LINUX_EMSGSIZE)?;
+    let dst = request.payload_mut(needed)?;
+    let len = netd_message::encode(dst, &bytes, &[], 0, &address)
         .ok_or(LINUX_EMSGSIZE)?;
     request.payload_len = len as u32;
     Ok(())
 }
 
 fn consume_netd_msg_dgram_receive(
-    request: &NetdIpcRequest,
-    response: &NetdIpcResponse,
+    request: &NetdRequestHeader,
+    response: &NetdResponseView,
 ) -> Result<(), i64> {
     let payload_len = response.payload_len as usize;
-    let message = rustos_user_abi::syscall::netd_message::decode(&response.payload[..payload_len])
+    let message = rustos_user_abi::syscall::netd_message::decode(&response.payload()[..payload_len])
         .ok_or(LINUX_EINVAL)?;
     if request.op == SYSCALL_OFFLOAD_OP_LINUX_RECVFROM {
         let max_len = usize::try_from(request.arg2).map_err(|_| LINUX_EINVAL)?;
@@ -2756,7 +2873,7 @@ fn consume_netd_msg_dgram_receive(
     write_user_struct_as(request.arg1, &header)
 }
 
-pub(super) fn consume_netd_release_payload(response: &mut NetdIpcResponse) -> Result<(), i64> {
+pub(super) fn consume_netd_release_payload_header(response: &mut NetdResponseHeader) -> Result<(), i64> {
     if response.reserved0 != 0 {
         return Err(LINUX_EINVAL);
     }

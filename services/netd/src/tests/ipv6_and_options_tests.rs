@@ -11,18 +11,18 @@ fn loopback_test_state() -> NetState {
         let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::LOCALHOST), 128));
         let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(LINK_LOCAL_IPV6), 64));
     });
-    seed_loopback_neighbors(&mut device);
+    seed_loopback_neighbors(&mut device.loopback_rx);
     let mut state = NetState::new();
     let mut stack = InetStack {
         iface,
         sockets: SocketSet::new(Vec::new()),
-        device,
+        device: StackDevice::Dvm(device),
         next_port: 49152,
         closing: Vec::new(),
         readiness_dirty: false,
         last_timer_sweep: StdInstant::now(),
     };
-    stack.poll_budget(4);
+    stack.poll_budget(4, &mut state.terminations);
     state.inet = Some(stack);
     state
 }
@@ -44,6 +44,8 @@ fn insert_inet_sock(state: &mut NetState, token: u64, domain: u64, type_: u64) {
             connect_deadline: None,
             connect_started: None,
             connect_budget: None,
+            flow_keys: Vec::new(),
+            port_registered: false,
         },
     );
 }
@@ -141,7 +143,7 @@ fn udp_loopback_works_on_both_ipv4_and_ipv6_through_broker_device() {
             as u32;
     assert_eq!(inet_datagram::send_in_state(&mut state, &send4, &mut resp), 0);
     // Handlers no longer pump the stack; the owner's turn delivers the datagram.
-    state.inet.as_mut().unwrap().poll_budget(16);
+    { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(16, terminations); }
 
     let recv4 = NetdIpcRequest {
         op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
@@ -163,7 +165,7 @@ fn udp_loopback_works_on_both_ipv4_and_ipv6_through_broker_device() {
     send6.payload_len =
         netd_message::encode(&mut send6.payload, b"ping6", &[], 0, &dst6).unwrap() as u32;
     assert_eq!(inet_datagram::send_in_state(&mut state, &send6, &mut resp), 0);
-    state.inet.as_mut().unwrap().poll_budget(16);
+    { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(16, terminations); }
 
     let recv6 = NetdIpcRequest {
         op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
@@ -203,7 +205,7 @@ fn tcp_bind_listen_accept_and_data_transfer_over_ipv6_loopback() {
         5000,
     );
     assert!(matches!(status, 0 | libc::EINPROGRESS));
-    state.inet.as_mut().unwrap().poll_budget(16);
+    { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(16, terminations); }
     assert_eq!(inet_tcp::inet_connect_status(&mut state, client), 0);
 
     // Listener POLLIN should be set and pop_ready_tcp_accept creates accepted socket.
@@ -229,7 +231,7 @@ fn tcp_bind_listen_accept_and_data_transfer_over_ipv6_loopback() {
     );
     assert_eq!(send_resp.value, 16);
     // Handlers no longer pump the stack; the owner's turn delivers the segment.
-    state.inet.as_mut().unwrap().poll_budget(16);
+    { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(16, terminations); }
 
     let mut recv_resp = NetdIpcResponse::default();
     let recv_req = NetdIpcRequest {
@@ -443,7 +445,7 @@ fn fionread_on_udp_reports_next_datagram_size() {
     send.payload_len = netd_message::encode(&mut send.payload, b"hello", &[], 0, &addr).unwrap() as u32;
     let mut resp = NetdIpcResponse::default();
     assert_eq!(inet_datagram::send_in_state(&mut state, &send, &mut resp), 0);
-    state.inet.as_mut().unwrap().poll_budget(8);
+    { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(8, terminations); }
     let ioctl = NetdIpcRequest {
         op: SYSCALL_OFFLOAD_OP_LINUX_IOCTL,
         socket_token: b,
@@ -501,7 +503,7 @@ fn tcp_info_reports_real_state_across_closed_listen_and_established() {
         5000,
     );
     assert!(matches!(status, 0 | libc::EINPROGRESS));
-    state.inet.as_mut().unwrap().poll_budget(16);
+    { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(16, terminations); }
     assert_eq!(inet_tcp::inet_connect_status(&mut state, client), 0);
     let mut acc_resp = NetdIpcResponse::default();
     assert_eq!(
@@ -682,7 +684,7 @@ fn simultaneous_connects_within_backlog_are_all_queued_without_a_listener_poll()
     }
     // Only the stack advances (the readiness worker), nobody polls or accepts.
     for _ in 0..4 {
-        state.inet.as_mut().unwrap().poll_budget(16);
+        { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(16, terminations); }
     }
     let mut refused = 0;
     for &client in &clients {

@@ -2,7 +2,7 @@ use super::*;
 
 /// Every supported socket creation/accept publishes initial references only
 /// through the exact timely reply. Errors carry no prepared descriptors.
-pub(super) fn netd_reply_uses_prepared_socket(request: &NetdIpcRequest) -> bool {
+pub(super) fn netd_reply_uses_prepared_socket_header(request: &NetdRequestHeader) -> bool {
     match request.op {
         SYSCALL_OFFLOAD_OP_LINUX_SOCKET => {
             ((request.arg0 == linux_abi::AF_INET || request.arg0 == linux_abi::AF_INET6)
@@ -22,19 +22,26 @@ pub(super) fn netd_reply_uses_prepared_socket(request: &NetdIpcRequest) -> bool 
     }
 }
 
-pub(super) fn call_netd_socket_ipc_request_impl(
-    request: &NetdIpcRequest,
+#[cfg(test)]
+pub(super) fn netd_reply_uses_prepared_socket(request: &NetdIpcRequest) -> bool {
+    let header = read_unaligned::<NetdRequestHeader>(&as_bytes(request)[..NETD_IPC_REQUEST_HEADER_SIZE]);
+    netd_reply_uses_prepared_socket_header(&header)
+}
+
+pub(super) fn call_netd_socket_ipc_request_impl<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
     timeout_ms: Option<u64>,
-) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
+) -> Result<NetdResponseView, i64> {
     let start_ticks = crate::arch::rtc::ticks();
-    let request_len = NETD_IPC_REQUEST_HEADER_SIZE
-        .checked_add(request.payload_len as usize)
-        .filter(|len| *len <= size_of::<NetdIpcRequest>())
-        .ok_or(LINUX_EINVAL)?;
-    let request_bytes = &as_bytes(request)[..request_len];
+    let op = request.op;
+    let flags = request.flags;
+    let pid = request.pid;
+    let tid = request.tid;
+    let header = request.header;
+    let request_bytes = request.sync_wire_bytes()?;
     let class_timeout_ms = match timeout_ms {
-        Some(timeout_ms) => deadline::netd_timeout_class(request.op).cap_timeout_ms(timeout_ms),
-        None => deadline::netd_timeout_class(request.op).timeout_ms(),
+        Some(timeout_ms) => deadline::netd_timeout_class(op).cap_timeout_ms(timeout_ms),
+        None => deadline::netd_timeout_class(op).timeout_ms(),
     };
     let reply_deadline = ipc_ops::service_reply_deadline_for_service(
         IPC_SERVICE_NETD,
@@ -50,15 +57,15 @@ pub(super) fn call_netd_socket_ipc_request_impl(
     let elapsed_ms = ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks());
     diagnostics::log_slow_service_call(
         "netd",
-        request.op,
+        op,
         elapsed_ms,
-        request.pid,
-        request.tid,
+        pid,
+        tid,
         response.len() as i64,
         Some("reply-bound-socket"),
     );
 
-    let decoded = match decode_netd_ipc_response(request, response.as_slice()) {
+    let decoded = match decode_netd_response_view(op, flags, response) {
         Ok(decoded) => decoded,
         Err(errno) => {
             ipc_ops::drop_transfer_entries(entries);
@@ -67,15 +74,15 @@ pub(super) fn call_netd_socket_ipc_request_impl(
     };
     if decoded.status != 0 {
         ipc_ops::drop_transfer_entries(entries);
-        return super::finish_netd_ipc_response(
+        return super::finish_netd_response_view(
             decoded,
-            super::super::vfs_meta::consume_netd_release_payload,
+            super::super::vfs_meta::consume_netd_release_payload_header,
         );
     }
-    let accept_payload = (request.op == SYSCALL_OFFLOAD_OP_LINUX_ACCEPT && request.arg1 != 0)
-        .then(|| decoded.payload[..decoded.payload_len as usize].to_vec());
-    install_prepared_netd_socket_response(
-        request,
+    let accept_payload = (header.op == SYSCALL_OFFLOAD_OP_LINUX_ACCEPT && header.arg1 != 0)
+        .then(|| decoded.payload().to_vec());
+    install_prepared_netd_socket_response_view(
+        &header,
         decoded,
         entries,
         ipc_ops::drop_transfer_entries,
@@ -85,8 +92,8 @@ pub(super) fn call_netd_socket_ipc_request_impl(
             let fds = prepared.fds()?;
             if let Some(payload) = accept_payload.as_deref() {
                 super::super::vfs_meta::write_current_sockaddr_payload(
-                    request.arg1,
-                    request.arg2,
+                    header.arg1,
+                    header.arg2,
                     payload,
                 )?;
             }
@@ -99,10 +106,31 @@ pub(super) fn call_netd_socket_ipc_request_impl(
     )
 }
 
-/// Installs the validated socket entry after its timely reply take. The
-/// closure owns its input on every result; the production closure publishes it
-/// atomically into the current process, while the deterministic witness uses
-/// the same one-entry decision boundary without a live scheduler context.
+pub(super) fn install_prepared_netd_socket_response_view(
+    request: &NetdRequestHeader,
+    mut decoded: NetdResponseView,
+    entries: Vec<multitask::TransferredHandleEntry>,
+    discard: impl FnOnce(Vec<multitask::TransferredHandleEntry>),
+    deadline_expired: impl FnOnce() -> bool,
+    install: impl FnOnce(Vec<multitask::TransferredHandleEntry>) -> Result<Vec<i32>, i64>,
+) -> Result<NetdResponseView, i64> {
+    if !prepared_netd_socket_response_matches_header(request, &decoded.header, entries.as_slice()) {
+        discard(entries);
+        return Err(LINUX_EINVAL);
+    }
+    if deadline_expired() {
+        discard(entries);
+        return Err(LINUX_ETIMEDOUT);
+    }
+    let installed = install(entries)?;
+    let fd = installed[0];
+    decoded.value = fd as u64;
+    decoded.payload_len = 0;
+    Ok(decoded)
+}
+
+/// Test-facing adapter preserving the boxed `NetdIpcResponse` signature.
+#[cfg(test)]
 pub(super) fn install_prepared_netd_socket_response(
     request: &NetdIpcRequest,
     mut decoded: alloc::boxed::Box<NetdIpcResponse>,
@@ -111,36 +139,32 @@ pub(super) fn install_prepared_netd_socket_response(
     deadline_expired: impl FnOnce() -> bool,
     install: impl FnOnce(Vec<multitask::TransferredHandleEntry>) -> Result<Vec<i32>, i64>,
 ) -> Result<alloc::boxed::Box<NetdIpcResponse>, i64> {
-    if !prepared_netd_socket_response_matches(request, &decoded, entries.as_slice()) {
+    let req_header =
+        read_unaligned::<NetdRequestHeader>(&as_bytes(request)[..NETD_IPC_REQUEST_HEADER_SIZE]);
+    let resp_header =
+        read_unaligned::<NetdResponseHeader>(&as_bytes(&*decoded)[..NETD_IPC_RESPONSE_HEADER_SIZE]);
+    if !prepared_netd_socket_response_matches_header(&req_header, &resp_header, entries.as_slice()) {
         discard(entries);
         return Err(LINUX_EINVAL);
     }
-    // The response take is the primary reply linearization point. Recheck the
-    // same immutable absolute end immediately before the distinct descriptor
-    // publication transaction so scheduler delay during decode cannot turn a
-    // timed-out socket into a visible fd.
     if deadline_expired() {
         discard(entries);
         return Err(LINUX_ETIMEDOUT);
     }
     let installed = install(entries)?;
     let fd = installed[0];
-    // LIFECYCLE: The entry was transferred into this process only after the
-    // reply take won the deadline race. The old token is no longer exposed in
-    // this wire result; `value` is the exact installed fd.
     decoded.value = fd as u64;
     decoded.payload_len = 0;
     Ok(decoded)
 }
 
-pub(super) fn prepared_netd_socket_response_matches(
-    request: &NetdIpcRequest,
-    decoded: &NetdIpcResponse,
+pub(super) fn prepared_netd_socket_response_matches_header(
+    request: &NetdRequestHeader,
+    decoded: &NetdResponseHeader,
     entries: &[multitask::TransferredHandleEntry],
 ) -> bool {
     let accept = request.op == SYSCALL_OFFLOAD_OP_LINUX_ACCEPT;
     let socket_type = if accept {
-        // Linux accept/accept4 never inherit O_NONBLOCK from the listener.
         linux_abi::SOCK_STREAM
             | (request.arg3 & (linux_abi::SOCK_NONBLOCK | linux_abi::SOCK_CLOEXEC))
     } else {
@@ -174,8 +198,6 @@ pub(super) fn prepared_netd_socket_response_matches(
     }
     let token = decoded.value;
     match entry.entry().handle() {
-        // AF_NETLINK sockets are netd-owned token handles with no stream
-        // bookkeeping, exactly like internet sockets.
         multitask::KernelHandle::InetSocket(socket) => {
             (domain == linux_abi::AF_INET
                 || domain == linux_abi::AF_INET6
@@ -188,4 +210,17 @@ pub(super) fn prepared_netd_socket_response_matches(
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+pub(super) fn prepared_netd_socket_response_matches(
+    request: &NetdIpcRequest,
+    decoded: &NetdIpcResponse,
+    entries: &[multitask::TransferredHandleEntry],
+) -> bool {
+    let req_header =
+        read_unaligned::<NetdRequestHeader>(&as_bytes(request)[..NETD_IPC_REQUEST_HEADER_SIZE]);
+    let resp_header =
+        read_unaligned::<NetdResponseHeader>(&as_bytes(decoded)[..NETD_IPC_RESPONSE_HEADER_SIZE]);
+    prepared_netd_socket_response_matches_header(&req_header, &resp_header, entries)
 }

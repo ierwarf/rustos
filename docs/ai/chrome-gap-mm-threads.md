@@ -224,7 +224,7 @@ SET/GET_NAME, NO_NEW_PRIVS, DUMPABLE (`prctl_ops.rs:122`), rseq -> ENOSYS
   and memfd, both present.
 - Crashpad/breakpad handler: Chrome continues without it; needs `ptrace`, `PR_SET_PTRACER`,
   `SO_PASSCRED`. Recommend launching with `--disable-breakpad` in the package
-  (`apps/chrome/RUSTOS.package.toml:21`) rather than implementing ptrace; ask the user.
+  (`apps/chrome/RUSTOS.package.toml.example:29`) rather than implementing ptrace; ask the user.
 - `perf_event_open`, `bpf`, `userfaultfd`, `io_uring`, `process_vm_readv`, `kcmp`, `ptrace`:
   Chrome probes and tolerates ENOSYS/EPERM.
 - >4 vCPU scaling, NUMA calls (`get_mempolicy`, `mbind`): Chrome tolerates ENOSYS.

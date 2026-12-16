@@ -19,8 +19,102 @@ pub(super) fn enabled() -> bool {
     option_env!("RUSTOS_NETD_STREAM_RING") != Some("0")
 }
 
+pub(super) struct MappedRegion {
+    base: *mut u8,
+    bytes: usize,
+}
+
+impl MappedRegion {
+    pub(super) fn from_raw(base: *mut u8, bytes: usize) -> Self {
+        Self { base, bytes }
+    }
+
+    pub(super) fn raw_ptr(&self) -> *mut u8 {
+        self.base
+    }
+}
+
+// SAFETY: `base` points to `netd`'s sealed `MAP_SHARED` memfd region; active access
+// is serialized by the owning shard's `ShardState` mutex.
+unsafe impl Send for MappedRegion {}
+unsafe impl Sync for MappedRegion {}
+
+impl Drop for MappedRegion {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: `self.base` was returned by `libc::mmap` with `self.bytes`.
+            unsafe {
+                let _ = libc::munmap(self.base.cast(), self.bytes);
+            }
+        }
+    }
+}
+
+pub(super) struct SlotPool {
+    inner: Mutex<SlotPoolInner>,
+}
+
+struct SlotPoolInner {
+    in_use: [bool; STREAM_RING_SLOTS],
+    regions: [Option<std::sync::Arc<MappedRegion>>; STREAM_RING_SLOTS],
+}
+
+impl SlotPool {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: Mutex::new(SlotPoolInner {
+                in_use: [false; STREAM_RING_SLOTS],
+                regions: [const { None }; STREAM_RING_SLOTS],
+            }),
+        }
+    }
+
+    pub(super) fn acquire(&self) -> Option<(usize, std::sync::Arc<MappedRegion>)> {
+        let (slot_idx, existing) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let idx = guard.in_use.iter().position(|used| !*used)?;
+            guard.in_use[idx] = true;
+            (idx, guard.regions[idx].clone())
+        };
+        if let Some(region) = existing {
+            return Some((slot_idx, region));
+        }
+        let Some(ptr) = crate::packet_provider::alloc_sealed_memfd_mapping(
+            c"netd-stream",
+            STREAM_RING_REGION_BYTES,
+            |fd| broker(NET_BROKER_OP_STREAM_SLOT_MAP, slot_idx as u64, fd as u64, 0, 0).map(|_| ()),
+        ) else {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.in_use[slot_idx] = false;
+            return None;
+        };
+        let region = std::sync::Arc::new(MappedRegion {
+            base: ptr,
+            bytes: STREAM_RING_REGION_BYTES,
+        });
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.regions[slot_idx] = Some(std::sync::Arc::clone(&region));
+        Some((slot_idx, region))
+    }
+
+    pub(super) fn release(&self, slot_idx: usize) {
+        if slot_idx < STREAM_RING_SLOTS {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.in_use[slot_idx] = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_use_count(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.in_use.iter().filter(|used| **used).count()
+    }
+}
+
 struct MappedSlot {
     base: *mut u8,
+    region: Option<std::sync::Arc<MappedRegion>>,
+    global_idx: usize,
     token: u64,
     rx_tail_seen: u32,
 }
@@ -64,6 +158,21 @@ impl MappedSlot {
         }
     }
 
+    fn read_rx_slices(&self, start_pos: u32, len: usize) -> (&[u8], &[u8]) {
+        let (off, first, rest) = stream_cursor::split(start_pos, len, STREAM_RING_RX_BYTES);
+        // SAFETY: `off + first <= STREAM_RING_RX_BYTES` and `rest <= off`, both
+        // inside the RX region; caller holds NetState and Ring 0 is detached.
+        unsafe {
+            let s1 = core::slice::from_raw_parts(self.rx_ptr().add(off), first);
+            let s2 = if rest > 0 {
+                core::slice::from_raw_parts(self.rx_ptr(), rest)
+            } else {
+                &[]
+            };
+            (s1, s2)
+        }
+    }
+
     fn read_tx_slices(&self, start_pos: u32, len: usize) -> (&[u8], &[u8]) {
         // `len` comes from a producer-written cursor: `split` clamps it to the
         // ring, so neither slice can leave the mapping.
@@ -84,7 +193,7 @@ impl MappedSlot {
 
 impl Drop for MappedSlot {
     fn drop(&mut self) {
-        if !self.base.is_null() {
+        if self.region.is_none() && !self.base.is_null() {
             // SAFETY: `self.base` was returned by `libc::mmap` with `STREAM_RING_REGION_BYTES`.
             unsafe {
                 let _ = libc::munmap(self.base.cast(), STREAM_RING_REGION_BYTES);
@@ -95,12 +204,20 @@ impl Drop for MappedSlot {
 
 #[derive(Default)]
 pub(super) struct StreamTx {
+    pool: Option<std::sync::Arc<SlotPool>>,
+    shard_endpoint: u64,
     slots: Vec<MappedSlot>,
     attached: BTreeMap<u64, usize>,
     pending_shutdown: BTreeMap<u64, VecDeque<u8>>,
     // Bytes captured after PAUSE but before a successful RETIRE are not a
     // committed shutdown. An empty entry still blocks periodic draining.
     retry_tx: BTreeMap<u64, VecDeque<u8>>,
+    /// Unread RX bytes drained out of a live-retired ring (e.g. post-attach
+    /// `SO_RCVTIMEO`/`SO_SNDTIMEO` or `MSG_WAITALL`), served FIFO before `smoltcp`.
+    pending_rx: BTreeMap<u64, VecDeque<u8>>,
+    /// Unsent TX bytes drained out of a live-retired ring that did not fit
+    /// in `smoltcp` at retirement time, drained FIFO before any later write.
+    pending_tx: BTreeMap<u64, VecDeque<u8>>,
     /// Both ends of a local connection whose rings Ring 0 moves directly
     /// (`stream_fuse`), keyed both ways. netd neither drains a fused TX ring
     /// nor fills a fused RX ring, and unfuses before any detach.
@@ -111,7 +228,54 @@ pub(super) struct StreamTx {
     fusing: BTreeMap<u64, u64>,
 }
 
+#[cfg(test)]
+type TestBrokerFn = Box<dyn FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BROKER: std::cell::RefCell<Option<TestBrokerFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_test_broker<R>(
+    f: impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32> + 'static,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_BROKER.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    TEST_BROKER.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(f));
+    });
+    let _reset = Reset;
+    run()
+}
+
+impl Drop for StreamTx {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.as_ref() {
+            for slot in &self.slots {
+                if slot.token != 0 && slot.region.is_some() {
+                    pool.release(slot.global_idx);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn broker(op: u16, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, i32> {
+    #[cfg(test)]
+    if let Some(res) = TEST_BROKER.with(|cell| {
+        cell.borrow_mut().as_mut().map(|f| f(op, arg0, arg1, arg2, arg3))
+    }) {
+        return res;
+    }
     let args = RustosNetBrokerArgs {
         process_id: 1,
         op,
@@ -140,7 +304,72 @@ pub(super) fn wake_waiters(token: u64) {
 }
 
 impl StreamTx {
+    pub(super) fn with_pool(pool: std::sync::Arc<SlotPool>) -> Self {
+        let mut s = Self::default();
+        s.pool = Some(pool);
+        s
+    }
+
+    pub(super) fn set_shard_endpoint(&mut self, endpoint: u64) {
+        self.shard_endpoint = endpoint;
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_slot(&mut self, token: u64, global_idx: usize, base: *mut u8) {
+        let vec_idx = self.alloc_local_slot(global_idx, None, base);
+        self.slots[vec_idx].token = token;
+        self.attached.insert(token, vec_idx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pool_alloc(&self) -> Option<usize> {
+        let pool = self.pool.as_ref()?;
+        let mut guard = pool.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let idx = guard.in_use.iter().position(|used| !*used)?;
+        guard.in_use[idx] = true;
+        Some(idx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pool_release(&self, idx: usize) {
+        if let Some(pool) = self.pool.as_ref() {
+            pool.release(idx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pool_in_use(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.in_use_count())
+    }
+
+    fn alloc_local_slot(&mut self, global_idx: usize, region: Option<std::sync::Arc<MappedRegion>>, base: *mut u8) -> usize {
+        if let Some(vec_idx) = self.slots.iter().position(|s| s.token == 0) {
+            self.slots[vec_idx] = MappedSlot {
+                base,
+                region,
+                global_idx,
+                token: 0,
+                rx_tail_seen: 0,
+            };
+            vec_idx
+        } else {
+            self.slots.push(MappedSlot {
+                base,
+                region,
+                global_idx,
+                token: 0,
+                rx_tail_seen: 0,
+            });
+            self.slots.len() - 1
+        }
+    }
+
     fn ensure_free_slot(&mut self) -> Option<usize> {
+        if let Some(pool) = self.pool.clone() {
+            let (global_idx, region) = pool.acquire()?;
+            let base = region.base;
+            return Some(self.alloc_local_slot(global_idx, Some(region), base));
+        }
         if let Some(idx) = self.slots.iter().position(|s| s.token == 0) {
             return Some(idx);
         }
@@ -155,14 +384,35 @@ impl StreamTx {
         )?;
         self.slots.push(MappedSlot {
             base: ptr,
+            region: None,
+            global_idx: slot_idx,
             token: 0,
             rx_tail_seen: 0,
         });
         Some(slot_idx)
     }
 
+    fn release_unused_slot(&mut self, vec_idx: usize) {
+        let global_idx = self.slots[vec_idx].global_idx;
+        let had_region = self.slots[vec_idx].region.take().is_some();
+        self.slots[vec_idx].token = 0;
+        if had_region {
+            self.slots[vec_idx].base = core::ptr::null_mut();
+            if let Some(pool) = self.pool.as_ref() {
+                pool.release(global_idx);
+            }
+        }
+    }
+
     pub(super) fn contains(&self, token: u64) -> bool {
         self.attached.contains_key(&token)
+    }
+
+    fn has_pending_buffers(&self, token: u64) -> bool {
+        self.pending_rx.get(&token).is_some_and(|q| !q.is_empty())
+            || self.pending_tx.get(&token).is_some_and(|q| !q.is_empty())
+            || self.pending_shutdown.contains_key(&token)
+            || self.retry_tx.contains_key(&token)
     }
 
     pub(super) fn try_attach(
@@ -171,25 +421,37 @@ impl StreamTx {
         socket: &mut tcp::Socket,
         handle: SocketHandle,
         options: &SocketOptions,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
     ) {
         if !enabled()
             || self.attached.contains_key(&token)
+            || self.has_pending_buffers(token)
             || options.recv_timeout != (0, 0)
             || options.snd_timeout != (0, 0)
             || (!socket.may_send() && !socket.can_recv() && !inet_tcp::tcp_receive_closed(socket))
         {
             return;
         }
-        let Some(slot_idx) = self.ensure_free_slot() else {
+        let Some(vec_idx) = self.ensure_free_slot() else {
             return;
         };
-        if broker(NET_BROKER_OP_STREAM_ATTACH, slot_idx as u64, token, 0, 0).is_err() {
+        let global_idx = self.slots[vec_idx].global_idx;
+        if broker(
+            NET_BROKER_OP_STREAM_ATTACH,
+            global_idx as u64,
+            token,
+            self.shard_endpoint,
+            0,
+        )
+        .is_err()
+        {
+            self.release_unused_slot(vec_idx);
             return;
         }
-        self.slots[slot_idx].token = token;
-        self.slots[slot_idx].rx_tail_seen = 0;
-        self.attached.insert(token, slot_idx);
-        let _ = Self::drain_slot_rx(&mut self.slots[slot_idx], token, socket, handle);
+        self.slots[vec_idx].token = token;
+        self.slots[vec_idx].rx_tail_seen = 0;
+        self.attached.insert(token, vec_idx);
+        let _ = Self::drain_slot_rx(&mut self.slots[vec_idx], token, socket, handle, terminations);
     }
 
     pub(super) fn after_send(
@@ -199,23 +461,25 @@ impl StreamTx {
         handle: SocketHandle,
         options: &SocketOptions,
         sent: usize,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
     ) {
         if !enabled() || !socket.may_send() {
             return;
         }
-        if let Some(&slot_idx) = self.attached.get(&token) {
+        if let Some(&vec_idx) = self.attached.get(&token) {
             if self.unfuse_with(token, &mut broker).is_err() {
                 return;
             }
+            let global_idx = self.slots[vec_idx].global_idx;
             let _ = broker(
                 NET_BROKER_OP_STREAM_DETACH,
-                slot_idx as u64,
+                global_idx as u64,
                 token,
                 NET_STREAM_DETACH_RESUME_TX,
                 0,
             );
         } else if sent != 0 {
-            self.try_attach(token, socket, handle, options);
+            self.try_attach(token, socket, handle, options, terminations);
         }
     }
 
@@ -226,7 +490,52 @@ impl StreamTx {
         })
     }
 
+    pub(super) fn pending_rx_len(&self, token: u64) -> usize {
+        self.pending_rx.get(&token).map_or(0, VecDeque::len)
+    }
+
+    pub(super) fn peek_pending_rx(&self, token: u64, dst: &mut [u8]) -> usize {
+        let Some(q) = self.pending_rx.get(&token) else {
+            return 0;
+        };
+        let (s1, s2) = q.as_slices();
+        let n1 = dst.len().min(s1.len());
+        dst[..n1].copy_from_slice(&s1[..n1]);
+        let n2 = (dst.len() - n1).min(s2.len());
+        if n2 > 0 {
+            dst[n1..n1 + n2].copy_from_slice(&s2[..n2]);
+        }
+        n1 + n2
+    }
+
+    pub(super) fn take_pending_rx(&mut self, token: u64, dst: &mut [u8]) -> usize {
+        let taken = self.peek_pending_rx(token, dst);
+        if taken > 0 {
+            if let Some(q) = self.pending_rx.get_mut(&token) {
+                q.drain(..taken);
+                if q.is_empty() {
+                    self.pending_rx.remove(&token);
+                }
+            }
+        }
+        taken
+    }
+
+    pub(super) fn rx_pending_bytes(&self, token: u64) -> usize {
+        let mut total = self.pending_rx_len(token);
+        if let Some(&slot_idx) = self.attached.get(&token) {
+            let hdr = self.slots[slot_idx].header();
+            let rx_head = hdr.rx_head.load(Ordering::Acquire);
+            let rx_tail = hdr.rx_tail.load(Ordering::Acquire);
+            total = total.saturating_add(stream_cursor::pending(rx_head, rx_tail, STREAM_RING_RX_BYTES));
+        }
+        total
+    }
+
     pub(super) fn rx_has_data_or_eof(&self, token: u64) -> bool {
+        if self.pending_rx.get(&token).is_some_and(|q| !q.is_empty()) {
+            return true;
+        }
         let Some(&slot_idx) = self.attached.get(&token) else {
             return false;
         };
@@ -239,7 +548,9 @@ impl StreamTx {
     }
 
     pub(super) fn tx_has_space(&self, token: u64, socket: &tcp::Socket) -> bool {
-        if self.pending_shutdown.contains_key(&token) {
+        if self.pending_shutdown.contains_key(&token)
+            || self.pending_tx.get(&token).is_some_and(|q| !q.is_empty())
+        {
             return false;
         }
         let Some(&slot_idx) = self.attached.get(&token) else {
@@ -339,6 +650,7 @@ impl StreamTx {
         token: u64,
         socket: &mut tcp::Socket,
         handle: SocketHandle,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
     ) -> (bool, bool, bool) {
         let hdr = slot.header();
         let before_queue = socket.recv_queue();
@@ -369,7 +681,7 @@ impl StreamTx {
                 flags_added |= STREAM_RX_FLAG_EOF;
             }
         }
-        if !socket.can_recv() && inet_tcp::tcp_reset_pending(socket, handle) {
+        if !socket.can_recv() && inet_tcp::tcp_reset_pending_in(terminations, socket, handle) {
             if hdr.rx_flags.load(Ordering::Relaxed) & STREAM_RX_FLAG_RESET == 0 {
                 flags_added |= STREAM_RX_FLAG_RESET;
             }
@@ -413,14 +725,12 @@ impl StreamTx {
         !self.fused.contains_key(&token) && !self.fusing.contains_key(&token)
     }
 
-    /// Ring cursors that only Ring 0 advances while `token` is fused. A fused
-    /// arrival or drain changes no stack state, so this progress is part of
-    /// the socket's readiness observation: an edge-triggered waiter must see a
-    /// new generation for new bytes or new space.
-    pub(super) fn fused_progress(&self, token: u64) -> u64 {
-        if !self.fused.contains_key(&token) {
-            return 0;
-        }
+    /// Ring cursors (`(rx_head << 32) | tx_tail`) for an attached TCP stream,
+    /// zero without an attached ring. Covers both fused and unfused rings so an
+    /// edge-triggered waiter observes new readiness generations whenever `rx_head`
+    /// or `tx_tail` advances, even after Ring 0 drains `rx_ring` or fills
+    /// `tx_ring` without an intervening `POLL_BATCH`.
+    pub(super) fn ring_progress(&self, token: u64) -> u64 {
         let Some(&slot_idx) = self.attached.get(&token) else {
             return 0;
         };
@@ -444,9 +754,11 @@ impl StreamTx {
         let Some(&peer) = self.fused.get(&token) else {
             return Ok(());
         };
-        let (Some(&slot), Some(&peer_slot)) = (self.attached.get(&token), self.attached.get(&peer)) else {
+        let (Some(&slot_vec), Some(&peer_vec)) = (self.attached.get(&token), self.attached.get(&peer)) else {
             return Err(libc::EPROTO);
         };
+        let slot = self.slots[slot_vec].global_idx;
+        let peer_slot = self.slots[peer_vec].global_idx;
         call(NET_BROKER_OP_STREAM_UNFUSE, slot as u64, token, peer_slot as u64, peer)?;
         self.fused.remove(&token);
         self.fused.remove(&peer);
@@ -456,18 +768,20 @@ impl StreamTx {
     /// Fuses one quiescent local pair. The caller has checked the stack side
     /// (both established, no queued or unacknowledged byte, no loopback frame
     /// in flight); Ring 0 checks the rings and refuses anything else.
-    fn fuse_with(
+    pub(super) fn fuse_with(
         &mut self,
         a: u64,
         b: u64,
         call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
     ) -> Result<(), i32> {
-        let (Some(&slot_a), Some(&slot_b)) = (self.attached.get(&a), self.attached.get(&b)) else {
+        let (Some(&vec_a), Some(&vec_b)) = (self.attached.get(&a), self.attached.get(&b)) else {
             return Err(libc::ENOENT);
         };
         if self.fused.contains_key(&a) || self.fused.contains_key(&b) {
             return Err(libc::EEXIST);
         }
+        let slot_a = self.slots[vec_a].global_idx;
+        let slot_b = self.slots[vec_b].global_idx;
         call(NET_BROKER_OP_STREAM_FUSE, slot_a as u64, a, slot_b as u64, b)?;
         self.fused.insert(a, b);
         self.fused.insert(b, a);
@@ -480,9 +794,10 @@ impl StreamTx {
         call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
     ) -> Result<(), i32> {
         self.unfuse_with(token, call)?;
-        if let Some(&slot_idx) = self.attached.get(&token) {
+        if let Some(&vec_idx) = self.attached.get(&token) {
+            let slot_idx = self.slots[vec_idx].global_idx;
             call(NET_BROKER_OP_STREAM_DETACH, slot_idx as u64, token, NET_STREAM_DETACH_RETIRE, 0)?;
-            self.slots[slot_idx].token = 0;
+            self.release_unused_slot(vec_idx);
             self.attached.remove(&token);
         }
         Ok(())
@@ -492,10 +807,75 @@ impl StreamTx {
         self.retire_with(token, &mut broker)?;
         self.retry_tx.remove(&token);
         self.pending_shutdown.remove(&token);
+        self.pending_rx.remove(&token);
+        self.pending_tx.remove(&token);
         Ok(())
     }
 
-    /// Fence synchronous IPC `send`/`sendmsg` behind bytes in `tx_ring`.
+    /// Cleanly unfuses (if fused), retires the attached slot, and preserves any
+    /// unread `rx_ring` / unsent `tx_ring` bytes in FIFO order before falling
+    /// back to `smoltcp` (for post-attach `SO_RCVTIMEO`/`SO_SNDTIMEO` or `MSG_WAITALL`).
+    pub(super) fn retire_and_drain(&mut self, token: u64, socket: &mut tcp::Socket) -> Result<(), i32> {
+        self.retire_and_drain_with(token, socket, &mut broker)
+    }
+
+    fn retire_and_drain_with(
+        &mut self,
+        token: u64,
+        socket: &mut tcp::Socket,
+        call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
+    ) -> Result<(), i32> {
+        let Some(&vec_idx) = self.attached.get(&token) else {
+            return Ok(());
+        };
+        self.unfuse_with(token, call)?;
+        let global_idx = self.slots[vec_idx].global_idx;
+        call(NET_BROKER_OP_STREAM_DETACH, global_idx as u64, token, NET_STREAM_DETACH_RETIRE, 0)?;
+        {
+            let slot = &mut self.slots[vec_idx];
+            let hdr = slot.header();
+            let rx_head = hdr.rx_head.load(Ordering::Acquire);
+            let rx_tail = hdr.rx_tail.load(Ordering::Acquire);
+            let rx_avail = stream_cursor::pending(rx_head, rx_tail, STREAM_RING_RX_BYTES);
+            if rx_avail > 0 {
+                let (s1, s2) = slot.read_rx_slices(rx_tail, rx_avail);
+                let q = self.pending_rx.entry(token).or_default();
+                q.reserve(rx_avail);
+                q.extend(s1);
+                q.extend(s2);
+                hdr.rx_tail.store(rx_tail.wrapping_add(rx_avail as u32), Ordering::Release);
+            }
+            let tx_head = hdr.tx_head.load(Ordering::Acquire);
+            let tx_tail = hdr.tx_tail.load(Ordering::Relaxed);
+            let tx_avail = stream_cursor::pending(tx_head, tx_tail, STREAM_RING_TX_BYTES);
+            if tx_avail > 0 && socket.may_send() {
+                let (s1, s2) = slot.read_tx_slices(tx_tail, tx_avail);
+                let mut sent = 0_usize;
+                if !self.pending_tx.get(&token).is_some_and(|q| !q.is_empty()) {
+                    sent = socket.send_slice(s1).unwrap_or(0);
+                    if sent == s1.len() && !s2.is_empty() {
+                        sent += socket.send_slice(s2).unwrap_or(0);
+                    }
+                }
+                if sent < tx_avail {
+                    let q = self.pending_tx.entry(token).or_default();
+                    q.reserve(tx_avail - sent);
+                    if sent < s1.len() {
+                        q.extend(&s1[sent..]);
+                        q.extend(s2);
+                    } else {
+                        q.extend(&s2[sent - s1.len()..]);
+                    }
+                }
+                hdr.tx_tail.store(tx_tail.wrapping_add(tx_avail as u32), Ordering::Release);
+            }
+        }
+        self.release_unused_slot(vec_idx);
+        self.attached.remove(&token);
+        Ok(())
+    }
+
+    /// Fence synchronous IPC `send`/`sendmsg` behind bytes in `pending_tx` or `tx_ring`.
     pub(super) fn fence(&mut self, token: u64, socket: &mut tcp::Socket) -> Result<(), i32> {
         if self.pending_shutdown.contains_key(&token) {
             return Err(libc::EPIPE);
@@ -503,9 +883,25 @@ impl StreamTx {
         if self.retry_tx.contains_key(&token) {
             return Err(libc::EAGAIN);
         }
-        let Some(&slot_idx) = self.attached.get(&token) else {
+        if let Some(q) = self.pending_tx.get_mut(&token) {
+            if socket.may_send() && !q.is_empty() {
+                let (s1, s2) = q.as_slices();
+                let mut sent = socket.send_slice(s1).unwrap_or(0);
+                if sent == s1.len() && !s2.is_empty() {
+                    sent += socket.send_slice(s2).unwrap_or(0);
+                }
+                q.drain(..sent);
+            }
+            if q.is_empty() {
+                self.pending_tx.remove(&token);
+            } else {
+                return Err(libc::EAGAIN);
+            }
+        }
+        let Some(&vec_idx) = self.attached.get(&token) else {
             return Ok(());
         };
+        let slot_idx = self.slots[vec_idx].global_idx;
         if !socket.may_send() {
             return Ok(());
         }
@@ -517,7 +913,7 @@ impl StreamTx {
             NET_STREAM_DETACH_PAUSE_TX,
             0,
         )?;
-        let slot = &mut self.slots[slot_idx];
+        let slot = &mut self.slots[vec_idx];
         let hdr = slot.header();
         let tx_head = hdr.tx_head.load(Ordering::Acquire);
         let mut tx_tail = hdr.tx_tail.load(Ordering::Relaxed);
@@ -570,10 +966,11 @@ impl StreamTx {
         call: &mut impl FnMut(u16, u64, u64, u64, u64) -> Result<u64, i32>,
     ) -> Result<(), i32> {
         self.unfuse_with(token, call)?;
-        if let Some(&slot_idx) = self.attached.get(&token) {
+        if let Some(&vec_idx) = self.attached.get(&token) {
+            let slot_idx = self.slots[vec_idx].global_idx;
             call(NET_BROKER_OP_STREAM_DETACH, slot_idx as u64, token, NET_STREAM_DETACH_PAUSE_TX, 0)?;
             let queue = self.retry_tx.entry(token).or_default();
-            Self::capture_paused_tx(&mut self.slots[slot_idx], socket, queue);
+            Self::capture_paused_tx(&mut self.slots[vec_idx], socket, queue);
         }
         Ok(())
     }
@@ -599,9 +996,15 @@ impl StreamTx {
                 let _ = call(NET_BROKER_OP_STREAM_WAKE, token, 0, 0, 0);
             }
         }
+        let pre_tx = self.pending_tx.remove(&token).unwrap_or_default();
         let mut tail = self.retry_tx.remove(&token).unwrap_or_default();
-        if socket.may_send() && (socket.send_queue() != 0 || !tail.is_empty()) {
-            self.pending_shutdown.entry(token).or_default().append(&mut tail);
+        if socket.may_send() && (socket.send_queue() != 0 || !pre_tx.is_empty() || !tail.is_empty()) {
+            let entry = self.pending_shutdown.entry(token).or_default();
+            if !pre_tx.is_empty() {
+                let mut pre_tx = pre_tx;
+                entry.append(&mut pre_tx);
+            }
+            entry.append(&mut tail);
         }
         Ok(self.pending_shutdown.contains_key(&token))
     }
@@ -622,7 +1025,11 @@ impl StreamTx {
     ) -> Result<VecDeque<u8>, i32> {
         self.pause_capture_with(token, socket, call)?;
         self.retire_with(token, call)?;
-        let mut pending = self.pending_shutdown.remove(&token).unwrap_or_default();
+        self.pending_rx.remove(&token);
+        let mut pending = self.pending_tx.remove(&token).unwrap_or_default();
+        if let Some(shutdown) = self.pending_shutdown.remove(&token) {
+            pending.extend(shutdown);
+        }
         if let Some(retry) = self.retry_tx.remove(&token) {
             pending.extend(retry);
         }
@@ -638,6 +1045,46 @@ impl NetState {
         let Some(stack) = self.inet.as_mut() else {
             return (false, false);
         };
+        if !self.stream_tx.pending_tx.is_empty() {
+            let tokens: Vec<u64> = self.stream_tx.pending_tx.keys().copied().collect();
+            for token in tokens {
+                if self.stream_tx.retry_tx.contains_key(&token)
+                    || self.stream_tx.pending_shutdown.contains_key(&token)
+                {
+                    continue;
+                }
+                let Some(inet) = self.inet_sockets.get(&token) else {
+                    self.stream_tx.pending_tx.remove(&token);
+                    continue;
+                };
+                let InetTransport::Tcp(handle) = inet.transport else {
+                    self.stream_tx.pending_tx.remove(&token);
+                    continue;
+                };
+                let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
+                if !socket.may_send() {
+                    self.stream_tx.pending_tx.remove(&token);
+                    continue;
+                }
+                if let Some(q) = self.stream_tx.pending_tx.get_mut(&token) {
+                    let (s1, s2) = q.as_slices();
+                    let mut sent = socket.send_slice(s1).unwrap_or(0);
+                    if sent == s1.len() && !s2.is_empty() {
+                        sent += socket.send_slice(s2).unwrap_or(0);
+                    }
+                    if sent > 0 {
+                        any_moved = true;
+                        q.drain(..sent);
+                        self.inet_sockets.mark_dirty(token);
+                    }
+                    if q.is_empty() {
+                        self.stream_tx.pending_tx.remove(&token);
+                    } else if socket.can_send() {
+                        more = true;
+                    }
+                }
+            }
+        }
         // First drain any pending shutdown tail bytes before closing.
         if !self.stream_tx.pending_shutdown.is_empty() {
             let tokens: Vec<u64> = self.stream_tx.pending_shutdown.keys().copied().collect();
@@ -732,8 +1179,13 @@ impl NetState {
                 continue;
             };
             let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
-            let (moved, wake_egress, more) =
-                StreamTx::drain_slot_rx(&mut self.stream_tx.slots[i], token, socket, handle);
+            let (moved, wake_egress, more) = StreamTx::drain_slot_rx(
+                &mut self.stream_tx.slots[i],
+                token,
+                socket,
+                handle,
+                &mut self.terminations,
+            );
             if moved {
                 self.inet_sockets.mark_dirty(token);
             }
@@ -829,7 +1281,7 @@ mod tests {
                 libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
         };
         assert_ne!(base, libc::MAP_FAILED);
-        let slot = MappedSlot { base: base.cast(), token: 7, rx_tail_seen: 0 };
+        let slot = MappedSlot { base: base.cast(), region: None, global_idx: 0, token: 7, rx_tail_seen: 0 };
         unsafe { core::ptr::copy_nonoverlapping(b"ring".as_ptr(), slot.tx_ptr() as *mut u8, 4) };
         slot.header().tx_head.store(4, Ordering::Release);
         state.stream_tx.slots.push(slot);
@@ -959,7 +1411,7 @@ mod tests {
                 libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
         };
         assert_ne!(base, libc::MAP_FAILED);
-        state.stream_tx.slots.push(MappedSlot { base: base.cast(), token: 9, rx_tail_seen: 0 });
+        state.stream_tx.slots.push(MappedSlot { base: base.cast(), region: None, global_idx: 1, token: 9, rx_tail_seen: 0 });
         state.stream_tx.attached.insert(9, 1);
         let mut calls = Vec::new();
         state.stream_tx.fuse_with(7, 9, &mut |op, a0, a1, a2, a3| {
@@ -981,7 +1433,7 @@ mod tests {
                 libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
         };
         assert_ne!(base, libc::MAP_FAILED);
-        state.stream_tx.slots.push(MappedSlot { base: base.cast(), token: 9, rx_tail_seen: 0 });
+        state.stream_tx.slots.push(MappedSlot { base: base.cast(), region: None, global_idx: 1, token: 9, rx_tail_seen: 0 });
         state.stream_tx.attached.insert(9, 1);
         let mut ops = Vec::new();
         state.stream_tx.fuse_with(7, 9, &mut |op, _, _, _, _| {
@@ -1074,8 +1526,8 @@ mod tests {
         assert_eq!(state.stream_tx.slots[0].header().tx_tail.load(Ordering::Acquire), 4);
         let after = state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle).send_queue();
         assert_eq!(before, after);
-        assert_ne!(state.stream_tx.fused_progress(7), 0);
-        assert_eq!(state.stream_tx.fused_progress(8), 0);
+        assert_ne!(state.stream_tx.ring_progress(7), 0);
+        assert_eq!(state.stream_tx.ring_progress(8), 0);
     }
 
     #[test]
@@ -1139,26 +1591,213 @@ mod tests {
 
     #[test]
     fn ipc_recv_handoff_does_not_consume_bytes_or_park_on_the_stack() {
+        with_test_broker(
+            |_, _, _, _, _| Ok(0),
+            || {
+                let (mut state, _) = state_with_ring();
+                let mut request = NetdIpcRequest {
+                    op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
+                    flags: rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF,
+                    socket_token: 7,
+                    arg2: 16,
+                    ..Default::default()
+                };
+                let mut response = NetdIpcResponse::default();
+                let handoff = rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF;
+                for rx_head in [0, 4] {
+                    state.stream_tx.slots[0].header().rx_head.store(rx_head, Ordering::Release);
+                    assert_eq!(inet_tcp::handle_inet_recv_with_wake(&mut state, &request, &mut response), (0, false));
+                    assert_eq!(response.reserved1, handoff);
+                    assert_eq!(response.payload_len, 0);
+                    assert_eq!(state.stream_tx.slots[0].header().rx_tail.load(Ordering::Acquire), 0);
+                }
+                state.stream_tx.slots[0].header().rx_head.store(0, Ordering::Release);
+                request.flags = 0;
+                response.reserved1 = 0;
+                assert_eq!(inet_tcp::handle_inet_recv_with_wake(&mut state, &request, &mut response), (libc::EAGAIN, false));
+                assert_eq!(response.reserved1, 0);
+            },
+        );
+    }
+
+    #[test]
+    fn setsockopt_nonzero_timeout_retires_fused_ring_and_zero_allows_reattach() {
+        let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u16, u64, u64, u64, u64)>::new()));
+        let ops_hook = ops.clone();
+        with_test_broker(
+            move |op, a0, a1, a2, a3| {
+                ops_hook.lock().unwrap().push((op, a0, a1, a2, a3));
+                Ok(0)
+            },
+            || {
+                let (mut state, handle) = fused_state();
+                // Put unread bytes in token 7's RX ring before setting SO_RCVTIMEO.
+                state.stream_tx.slots[0].write_rx(0, b"hello");
+                state.stream_tx.slots[0].header().rx_head.store(5, Ordering::Release);
+
+                let mut req = NetdIpcRequest {
+                    socket_token: 7,
+                    arg1: linux_abi::SOL_SOCKET,
+                    arg2: 20, // SO_RCVTIMEO
+                    payload_len: 16,
+                    ..Default::default()
+                };
+                req.payload[..8].copy_from_slice(&0_i64.to_ne_bytes());
+                req.payload[8..16].copy_from_slice(&50_000_i64.to_ne_bytes());
+                assert_eq!(socket_info::handle_setsockopt_in_state(&mut state, &req), 0);
+
+                // Ring was unfused and retired; unread RX bytes were preserved.
+                assert!(!state.stream_tx.is_fused(7));
+                assert!(!state.stream_tx.is_fused(9));
+                assert!(!state.stream_tx.contains(7));
+                assert_eq!(state.stream_tx.pending_rx_len(7), 5);
+                {
+                    let recorded = ops.lock().unwrap();
+                    assert_eq!(recorded[0], (NET_BROKER_OP_STREAM_UNFUSE, 0, 7, 1, 9));
+                    assert_eq!(recorded[1], (NET_BROKER_OP_STREAM_DETACH, 0, 7, NET_STREAM_DETACH_RETIRE, 0));
+                }
+
+                // A non-zero timeout refuses re-attach.
+                let opts = state.inet_sockets[&7].options;
+                assert_eq!(opts.recv_timeout, (0, 50_000));
+                {
+                    let NetState {
+                        inet,
+                        stream_tx,
+                        terminations,
+                        ..
+                    } = &mut state;
+                    let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(handle);
+                    stream_tx.try_attach(7, socket, handle, &opts, terminations);
+                }
+                assert!(!state.stream_tx.contains(7));
+
+                // Drain preserved RX bytes via normal recv.
+                let recv_req = NetdIpcRequest {
+                    op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
+                    socket_token: 7,
+                    arg2: 16,
+                    ..Default::default()
+                };
+                let mut resp = NetdIpcResponse::default();
+                assert_eq!(inet_tcp::handle_inet_recv_with_wake(&mut state, &recv_req, &mut resp), (0, false));
+                assert_eq!(resp.value, 5);
+                assert_eq!(&resp.payload[..5], b"hello");
+
+                // Zeroing SO_RCVTIMEO allows re-attach on subsequent activity.
+                req.payload[..16].fill(0);
+                assert_eq!(socket_info::handle_setsockopt_in_state(&mut state, &req), 0);
+                let opts = state.inet_sockets[&7].options;
+                assert_eq!(opts.recv_timeout, (0, 0));
+                {
+                    let NetState {
+                        inet,
+                        stream_tx,
+                        terminations,
+                        ..
+                    } = &mut state;
+                    let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(handle);
+                    stream_tx.try_attach(7, socket, handle, &opts, terminations);
+                }
+                assert!(state.stream_tx.contains(7));
+            },
+        );
+    }
+
+    #[test]
+    fn msg_waitall_assembles_rx_ring_prefix_and_smoltcp_tail_in_fifo_order() {
+        with_test_broker(
+            |_, _, _, _, _| Ok(0),
+            || {
+                let (iface, mut device, sockets, mut clock, client, server) =
+                    crate::inet_tcp::tests::established_with_capacity(64);
+                let mut state = attach_test_ring(crate::inet_tcp::tests::state_with_tcp(iface, sockets, client));
+
+                // Put 4 prefix bytes into rx_ring.
+                state.stream_tx.slots[0].write_rx(0, b"PREF");
+                state.stream_tx.slots[0].header().rx_head.store(4, Ordering::Release);
+
+                // Put 3 tail bytes into smoltcp (total = 7 < 10 -> MSG_WAITALL must wait).
+                {
+                    let stack = state.inet.as_mut().unwrap();
+                    stack.sockets.get_mut::<tcp::Socket>(server).send_slice(b"TAI").unwrap();
+                    crate::inet_tcp::tests::poll_loopback(
+                        &mut stack.iface, &mut device, &mut stack.sockets, &mut clock,
+                    );
+                }
+
+                let request = NetdIpcRequest {
+                    op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
+                    socket_token: 7,
+                    arg2: 10,
+                    arg3: libc::MSG_WAITALL as u64,
+                    ..Default::default()
+                };
+                let mut response = NetdIpcResponse::default();
+                assert_eq!(
+                    inet_tcp::handle_inet_recv_with_wake(&mut state, &request, &mut response),
+                    (libc::EAGAIN, false),
+                    "MSG_WAITALL must wait when prefix + smoltcp is short of request"
+                );
+                assert!(!state.stream_tx.contains(7), "ring must be retired so incoming tail stays in smoltcp");
+
+                // Deliver remaining 3 bytes ("L!!") -> total = 10 -> MSG_WAITALL returns "PREFTAIL!!".
+                {
+                    let stack = state.inet.as_mut().unwrap();
+                    stack.sockets.get_mut::<tcp::Socket>(server).send_slice(b"L!!").unwrap();
+                    crate::inet_tcp::tests::poll_loopback(
+                        &mut stack.iface, &mut device, &mut stack.sockets, &mut clock,
+                    );
+                }
+                assert_eq!(
+                    inet_tcp::handle_inet_recv_with_wake(&mut state, &request, &mut response).0,
+                    0
+                );
+                assert_eq!(response.value, 10);
+                assert_eq!(&response.payload[..10], b"PREFTAIL!!");
+            },
+        );
+    }
+
+    #[test]
+    fn unfused_rx_head_advance_after_ring0_drain_without_poll_batch_bumps_generation() {
         let (mut state, _) = state_with_ring();
-        let mut request = NetdIpcRequest {
-            op: SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
-            flags: rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF,
-            socket_token: 7,
-            arg2: 16,
-            ..Default::default()
-        };
-        let mut response = NetdIpcResponse::default();
-        let handoff = rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF;
-        for rx_head in [0, 4] {
-            state.stream_tx.slots[0].header().rx_head.store(rx_head, Ordering::Release);
-            assert_eq!(inet_tcp::handle_inet_recv_with_wake(&mut state, &request, &mut response), (0, false));
-            assert_eq!(response.reserved1, handoff);
-            assert_eq!(response.payload_len, 0);
-            assert_eq!(state.stream_tx.slots[0].header().rx_tail.load(Ordering::Acquire), 0);
-        }
-        request.flags = 0;
-        response.reserved1 = 0;
-        assert_eq!(inet_tcp::handle_inet_recv_with_wake(&mut state, &request, &mut response), (libc::EAGAIN, false));
-        assert_eq!(response.reserved1, 0);
+        let token = 7;
+        assert!(!state.stream_tx.is_fused(token));
+        state.stream_tx.slots[0].write_rx(0, b"abcd");
+        state.stream_tx.slots[0].header().rx_head.store(4, Ordering::Release);
+        state.inet_sockets.mark_dirty(token);
+        let g1 = state.socket_readiness_generation(token);
+
+        // Ring 0 drains rx_ring completely without an intervening POLL_BATCH.
+        state.stream_tx.slots[0].header().rx_tail.store(4, Ordering::Release);
+        // netd subsequently fills more bytes into rx_ring.
+        state.stream_tx.slots[0].write_rx(4, b"efgh");
+        state.stream_tx.slots[0].header().rx_head.store(8, Ordering::Release);
+        state.inet_sockets.mark_dirty(token);
+        let g2 = state.socket_readiness_generation(token);
+        assert!(g2 > g1, "unfused rx_head advance must bump readiness generation");
+    }
+
+    #[test]
+    fn unfused_tx_tail_advance_after_ring0_fill_without_poll_batch_bumps_generation() {
+        let (mut state, _) = state_with_ring();
+        let token = 7;
+        assert!(!state.stream_tx.is_fused(token));
+        state.stream_tx.slots[0].header().tx_head.store(0, Ordering::Release);
+        state.stream_tx.slots[0].header().tx_tail.store(0, Ordering::Release);
+        state.inet_sockets.mark_dirty(token);
+        let g1 = state.socket_readiness_generation(token);
+
+        // Ring 0 fills tx_ring completely without an intervening POLL_BATCH.
+        state.stream_tx.slots[0]
+            .header()
+            .tx_head
+            .store(STREAM_RING_TX_BYTES as u32, Ordering::Release);
+        // netd subsequently drains space from tx_ring.
+        state.stream_tx.slots[0].header().tx_tail.store(4096, Ordering::Release);
+        state.inet_sockets.mark_dirty(token);
+        let g2 = state.socket_readiness_generation(token);
+        assert!(g2 > g1, "unfused tx_tail advance must bump readiness generation");
     }
 }

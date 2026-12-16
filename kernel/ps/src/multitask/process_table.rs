@@ -1088,6 +1088,14 @@ pub fn any_visible_process(mut pred: impl FnMut(u64, u64, &UserProcessState) -> 
     false
 }
 
+pub fn for_each_visible_process(mut f: impl FnMut(u64, u64, &UserProcessState)) {
+    for process in retain_all_visible_processes() {
+        let pid = process.process_id();
+        let parent_pid = parent_process_id_of(pid).unwrap_or(0);
+        let _ = process.with_visible_state(|_, state| f(pid, parent_pid, state));
+    }
+}
+
 pub fn for_each_visible_process_state_mut(mut f: impl FnMut(&mut UserProcessState)) {
     for process in retain_all_visible_processes() {
         process.with_visible_state_mut(|_, state| f(state));

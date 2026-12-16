@@ -12,9 +12,11 @@ use super::{
     DvmGpuPrimeCompletionStatus, DvmGpuRenderBatchHeader, DvmGpuRenderCommand,
     DvmGpuRenderCommandKind, DvmGpuRenderCompletion, DvmGpuRenderCompletionStatus,
     DvmGpuRenderSource, DvmGpuTimeline, DvmGpuTimelineError, DvmGuiSurfaceMessage,
-    DvmInputRingHeader, DvmNetHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetFrameError,
-    RUSTOS_INPUT_KIND_KEY, RUSTOS_INPUT_KIND_POINTER_POSITION, RUSTOS_INPUT_VERSION,
-    RustosInputFrame, dvm_gpu_render_batch_is_valid, validate_dvm_ethernet_frame,
+    DvmInputRingHeader, DvmNetHeader, DvmNetTxGsoMeta, DvmNetTxGsoSlotDesc, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, EthernetFrameError, RUSTOS_INPUT_KIND_KEY,
+    RUSTOS_INPUT_KIND_POINTER_POSITION, RUSTOS_INPUT_VERSION, RustosInputFrame, TxGsoError,
+    dvm_gpu_render_batch_is_valid, dvm_net_tx_gso_pool_slot_offset, validate_dvm_ethernet_frame,
+    validate_dvm_tx_gso_record,
 };
 
 #[test]
@@ -780,6 +782,146 @@ fn dvm_ethernet_payload_accepts_only_bounded_ipv4_or_arp() {
     assert_eq!(
         validate_dvm_ethernet_frame(&[0_u8; 13]),
         Err(EthernetFrameError::Length)
+    );
+}
+
+fn ipv4_tcp_gso_test_frame(
+    buf: &mut [u8],
+    payload_len: usize,
+    tcp_flags: u8,
+    fragment: u16,
+) -> usize {
+    let total_len = 20 + 20 + payload_len;
+    let frame_len = 14 + total_len;
+    let frame = &mut buf[..frame_len];
+    frame.fill(0);
+    frame[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    {
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        ip[6..8].copy_from_slice(&fragment.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&[10, 0, 2, 15]);
+        ip[16..20].copy_from_slice(&[10, 0, 2, 2]);
+        let mut sum = 0_u32;
+        for chunk in ip.chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    }
+    let tcp = &mut frame[34..54];
+    tcp[0..2].copy_from_slice(&12345_u16.to_be_bytes());
+    tcp[2..4].copy_from_slice(&80_u16.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = tcp_flags;
+    frame_len
+}
+
+#[test]
+fn dvm_net_gso_pool_and_validation_enforces_exact_contract() {
+    assert_eq!(
+        super::DVM_NET_TX_GSO_POOL_OFFSET,
+        DVM_NET_MIN_REGION_BYTES
+    );
+    assert_eq!(super::DVM_NET_TX_GSO_POOL_SLOTS, 15);
+    assert_eq!(super::DVM_NET_TX_GSO_SLOT_BYTES, 65_536);
+    assert_eq!(super::DVM_NET_TX_CAPS_OFFSET, 76);
+    assert_eq!(
+        dvm_net_tx_gso_pool_slot_offset(0),
+        Some(DVM_NET_MIN_REGION_BYTES)
+    );
+    assert_eq!(
+        dvm_net_tx_gso_pool_slot_offset(14),
+        Some(DVM_NET_MIN_REGION_BYTES + 14 * 65_536)
+    );
+    assert!(
+        dvm_net_tx_gso_pool_slot_offset(14).unwrap() + 65_536 <= DVM_NET_APERTURE_BYTES
+    );
+    assert_eq!(dvm_net_tx_gso_pool_slot_offset(15), None);
+
+    let meta = DvmNetTxGsoMeta {
+        gso_size: 1460,
+        hdr_len: 54,
+        csum_start: 34,
+        csum_offset: 16,
+        flags: super::DVM_NET_TX_GSO_FLAG_TCPV4,
+        reserved: 0,
+    };
+    let desc = DvmNetTxGsoSlotDesc {
+        pool_slot: 3,
+        frame_len: 54 + 2 * 1460,
+        meta,
+    };
+    assert_eq!(DvmNetTxGsoSlotDesc::decode(&desc.encode()), Some(desc));
+
+    let mut bad_slot = desc;
+    bad_slot.pool_slot = 15;
+    assert!(DvmNetTxGsoSlotDesc::decode(&bad_slot.encode()).is_none());
+
+    let mut buf = [0_u8; 3200];
+    let frame_len = ipv4_tcp_gso_test_frame(&mut buf, 2 * 1460, 0x18, 0x4000);
+    assert_eq!(validate_dvm_tx_gso_record(&buf[..frame_len], meta), Ok(()));
+
+    // Single segment (not > gso_size) rejected.
+    let single_len = ipv4_tcp_gso_test_frame(&mut buf, 1460, 0x10, 0);
+    assert_eq!(
+        validate_dvm_tx_gso_record(&buf[..single_len], meta),
+        Err(TxGsoError::InvalidSegmentMath)
+    );
+
+    // Mismatched IPv4 total_len rejected.
+    let frame_len = ipv4_tcp_gso_test_frame(&mut buf, 2 * 1460, 0x18, 0x4000);
+    buf[frame_len] = 0;
+    assert_eq!(
+        validate_dvm_tx_gso_record(&buf[..frame_len + 1], meta),
+        Err(TxGsoError::InvalidSegmentMath)
+    );
+
+    // Bad IPv4 header checksum rejected.
+    buf[22] ^= 1;
+    assert_eq!(
+        validate_dvm_tx_gso_record(&buf[..frame_len], meta),
+        Err(TxGsoError::InvalidIpv4Checksum)
+    );
+
+    // Fragmented IPv4 rejected.
+    let frag_len = ipv4_tcp_gso_test_frame(&mut buf, 2 * 1460, 0x10, 0x2000);
+    assert_eq!(
+        validate_dvm_tx_gso_record(&buf[..frag_len], meta),
+        Err(TxGsoError::FragmentedIpv4)
+    );
+
+    // SYN, RST, URG rejected.
+    for flag in [0x02_u8, 0x04, 0x20] {
+        let bad_len = ipv4_tcp_gso_test_frame(&mut buf, 2 * 1460, 0x10 | flag, 0);
+        assert_eq!(
+            validate_dvm_tx_gso_record(&buf[..bad_len], meta),
+            Err(TxGsoError::InvalidTcp)
+        );
+    }
+
+    // Out-of-bounds csum_start / csum_offset rejected.
+    let frame_len = ipv4_tcp_gso_test_frame(&mut buf, 2 * 1460, 0x18, 0x4000);
+    let mut bad_csum_start = meta;
+    bad_csum_start.csum_start = 35;
+    assert_eq!(
+        validate_dvm_tx_gso_record(&buf[..frame_len], bad_csum_start),
+        Err(TxGsoError::InvalidSegmentMath)
+    );
+    let mut bad_csum_off = meta;
+    bad_csum_off.csum_offset = 17;
+    assert_eq!(
+        validate_dvm_tx_gso_record(&buf[..frame_len], bad_csum_off),
+        Err(TxGsoError::InvalidMeta)
+    );
+    let mut oversized_seg = meta;
+    oversized_seg.gso_size = 1461;
+    assert_eq!(
+        validate_dvm_tx_gso_record(&buf[..frame_len], oversized_seg),
+        Err(TxGsoError::InvalidMeta)
     );
 }
 

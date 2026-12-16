@@ -160,3 +160,15 @@ DVM의 raw 링을 앱에 노출하자는 뜻은 아니다.
   ingress 분배와 연결별 고정 소유권을 분리하고, listen/accept·ephemeral 포트·ARP/ND·ICMP와
   DVM lease 교체는 단일 명시적 소유권을 유지한다. 1/다수 vCPU에서 동일 flow workload의
   합산 처리량과 flow별 p99, 공정성, 종료/재연결 정확성까지 비교한다.
+
+## 7. 2026-12-16 통합 구현 및 실측 (Phase 3–5 + 잔여 엣지)
+
+- **Phase 3 (DVM TX GSO 오프로드):** BAR2 후단(`15 × 64 KiB` 풀), `NET_BROKER_OP_PACKET_TX_CAPS`, `TxStaging` 순차 IPv4 TCP 세그먼트 병합, `rustos-dvm-net` TX 전용 `PACKET_VNET_HDR` 경로와 비지원 피어 폴백(`tx_caps=0`)을 구현했다. 현재 Cloud Hypervisor + `passt` vhost-user NIC가 `ggso=0 gtso=0 gsg=0`을 노출하므로 실 DVM 부팅에서는 안전하게 `tx_gso=0` 일반 프레임(`1514 B`)으로 동작하며, GSO 병합·검증·오류 거부는 단위/C 테스트로 검증했다.
+- **Phase 4 (`netd` bounded IPC·UDP 송신):** `ReceiveThread` 호출 분류, 64 KiB 힙 할당 제거(`NetdStagedRequest`), 16 B `VirtualTable` 콤팩트 레일(`NETD_COMPACT_OP_POLL_ONE` / `UDP_TX_SLOT`), `NET_REGISTER_*` 스필 수신과 `ParkedNetWait`(`RX_WAITER` 수명 이전), blocking/nonblocking 소형 UDP `sendto` 콤팩트 슬롯 경로(`EAGAIN` 시 기존 blocking 폴백)를 적용했다.
+- **Phase 5 (멀티코어 스택 샤딩):** `ShardCluster`(`Shard 0` 제어·DVM·리스터·ARP/ND/Netlink 단독 소유 + 대칭 4-tuple 고정 데이터 샤드), `TcpTermination` 샤드 분리, post-unlock 교차 샤드 루프백·외부 TX 배출, 공유 `SlotPool` 및 다중 요청 worker(`netd-rpc-*`)를 적용했다.
+- **잔여 엣지·안정성 수정:** `STREAM_RING_SLOTS` `16 → 64`, 비융합 링 `EPOLLET` 세대 갱신 누락(`ring_progress`), attach 이후 `SO_RCVTIMEO`/`SO_SNDTIMEO` 링 회수(`retire_and_drain` + `blocking.rs` I/O 데드라인), attach 이후 `MSG_WAITALL` 순서 보존(`rx_ring` prefix + `smoltcp` tail), `tlb_shootdown.rs` `retry_after` 진행 및 `tlb-pv-flush-cap` 진단 추가 (`offered=true pv_tlb_flush=true`).
+- **KVM 실측 (`--net-bench --dvm-net-bench`, idle 호스트):**
+  - 1 vCPU: `tcp_stream` `162 MiB/s`, `tcp_stream_blocking` `100 MiB/s`, `tcp_rr p50=14 µs`, `tcp_edges ok`, `udp_call` `377/500 ns`, `udp_rr p50=83 µs` (`mean=150 µs`), `udp_burst 757/2000`, `dvm_tcp` `upload 101.4 ms / download 52.0 ms`.
+  - 4 vCPU: `tcp_stream` `332 MiB/s`, `tcp_stream_blocking` `408 MiB/s`, `tcp_rr p50=43 µs`, `tcp_edges ok`, `udp_call` `492/470 ns`, `udp_rr p50=88 µs` (`mean=110 µs`), `udp_burst 2000/2000`, `dvm_tcp` `upload 105.1 ms / download 77.1 ms`.
+  - 16 vCPU: `tcp_stream` `383 MiB/s` (`gaps_ge_900us=0`), `tcp_stream_blocking` `309 MiB/s` (`gaps_ge_900us=0`), `tcp_rr p50=25 µs` (`p99=55 µs`), `tcp_edges ok`, `udp_call` `487/450 ns`, `udp_rr p50=132 µs`, `udp_burst 2000/2000`, `dvm_tcp` `upload 87.6 ms / download 57.0 ms` (`tlb-ack-liveness-timeout` 미발생).
+- **남은 격차:** GSO-가능 백엔드 실측(`ggso=0` 환경 외), 비융합 링 ET-epoll 경합 외 다중 플로우 부하 분포, 호스트 루프백 대비 UDP RR(`83–132 µs` vs 호스트 `20–24 µs`) 격차, 물리 NIC/WAN 검증, PR 게이트 봉인.

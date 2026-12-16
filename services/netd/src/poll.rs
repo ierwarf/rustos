@@ -2,10 +2,18 @@
 
 use super::*;
 
-/// `NETD_IPC_OP_POLL_BATCH`: evaluate every requested socket under one state
-/// lock and settle readiness generations once before emitting them. A socket
-/// that cannot be evaluated reports its own errno, not its neighbours'.
+/// `NETD_IPC_OP_POLL_BATCH`: evaluate every requested socket grouped by owning
+/// shard and settle readiness generations once per shard before emitting them.
+/// A socket that cannot be evaluated reports its own errno, not its neighbours'.
 pub(super) fn handle_poll_batch(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
+    handle_poll_batch_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_poll_batch_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
     const QUERY: usize = size_of::<NetdPollQueryWire>();
     const RESULT: usize = size_of::<NetdPollResultWire>();
     let len = request.payload_len as usize;
@@ -26,10 +34,59 @@ pub(super) fn handle_poll_batch(request: &NetdIpcRequest, response: &mut NetdIpc
         }
     }
     let result_bytes = count * RESULT;
-    evaluate_poll_batch(&mut lock_net_state(), payload, &mut response.payload[..result_bytes]);
+    let results = &mut response.payload[..result_bytes];
+    if cluster.shard_count() == 1 {
+        evaluate_poll_batch(&mut cluster.lock_shard(0), payload, results);
+    } else {
+        evaluate_poll_batch_sharded(cluster, payload, results);
+    }
     response.value = count as u64;
     response.payload_len = result_bytes as u32;
     0
+}
+
+fn evaluate_poll_batch_sharded(cluster: &ShardCluster, queries: &[u8], results: &mut [u8]) {
+    const QUERY: usize = size_of::<NetdPollQueryWire>();
+    const RESULT: usize = size_of::<NetdPollResultWire>();
+    let mut by_shard: Vec<Vec<(usize, u64, u32)>> = vec![Vec::new(); cluster.shard_count()];
+    for (index, query) in queries.chunks_exact(QUERY).enumerate() {
+        let token = u64::from_le_bytes(query[..8].try_into().unwrap());
+        let events = u32::from_le_bytes(query[8..12].try_into().unwrap());
+        if let Some(loc) = cluster.locate_socket(token) {
+            by_shard[loc.shard_id()].push((index, token, events));
+        } else {
+            let slot = &mut results[index * RESULT..(index + 1) * RESULT];
+            slot[..8].copy_from_slice(&0_u64.to_le_bytes());
+            slot[8..12].copy_from_slice(&0_u32.to_le_bytes());
+            slot[12..].copy_from_slice(&libc::EBADF.to_le_bytes());
+        }
+    }
+    for (shard_id, entries) in by_shard.into_iter().enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let mut state = cluster.lock_shard(shard_id);
+        let mut effects = PollEffects::default();
+        for &(index, token, events) in &entries {
+            let (revents, status) = match query_revents(&mut state, token, events, &mut effects) {
+                Ok(revents) => (revents, 0),
+                Err(errno) => (0, errno),
+            };
+            let slot = &mut results[index * RESULT..(index + 1) * RESULT];
+            slot[8..12].copy_from_slice(&revents.to_le_bytes());
+            slot[12..].copy_from_slice(&status.to_le_bytes());
+        }
+        effects.settle(&mut state);
+        for &(index, token, _) in &entries {
+            let slot = &mut results[index * RESULT..(index + 1) * RESULT];
+            let generation = if slot[12..] == [0; 4] {
+                state.observed_readiness_generation(token)
+            } else {
+                0
+            };
+            slot[..8].copy_from_slice(&generation.to_le_bytes());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -96,19 +153,47 @@ pub(super) fn evaluate_poll_batch(state: &mut NetStateGuard<'_>, queries: &[u8],
 }
 
 pub(super) fn handle_poll_socket(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
-    let mut state = lock_net_state();
-    let mut effects = PollEffects::default();
-    let outcome = query_revents(&mut state, request.socket_token, request.arg1 as u32, &mut effects);
-    effects.settle(&mut state);
-    match outcome {
-        Ok(revents) => {
+    handle_poll_socket_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_poll_socket_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
+    match poll_compact_one_in(cluster, request.socket_token, request.arg1 as u32) {
+        Ok((revents, generation)) => {
             response.value = revents as u64;
-            let generation = state.observed_readiness_generation(request.socket_token);
             response.payload[..8].copy_from_slice(&generation.to_le_bytes());
             response.payload_len = 8;
             0
         }
         Err(errno) => errno,
+    }
+}
+
+pub(super) fn poll_compact_one(socket_token: u64, events: u32) -> Result<(u32, u64), i32> {
+    poll_compact_one_in(global_cluster(), socket_token, events)
+}
+
+pub(super) fn poll_compact_one_in(
+    cluster: &ShardCluster,
+    socket_token: u64,
+    events: u32,
+) -> Result<(u32, u64), i32> {
+    let Some(loc) = cluster.locate_socket(socket_token) else {
+        return Err(libc::EBADF);
+    };
+    let mut state = cluster.lock_shard(loc.shard_id());
+    let mut effects = PollEffects::default();
+    let outcome = query_revents(&mut state, socket_token, events, &mut effects);
+    effects.settle(&mut state);
+    match outcome {
+        Ok(revents) => {
+            let generation = state.observed_readiness_generation(socket_token);
+            Ok((revents, generation))
+        }
+        Err(errno) => Err(errno),
     }
 }
 

@@ -5,7 +5,7 @@ use rustos_user_abi::syscall::{netd_message, NETD_IPC_PAYLOAD_CAPACITY};
 use smoltcp::wire::Icmpv4Packet;
 
 mod error_queue;
-pub(super) use error_queue::{ErrorIngress, ErrorState};
+pub(super) use error_queue::{ErrorIngress, ErrorState, WireError};
 
 pub(super) fn set_ip_option_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
     error_queue::set_option_in_state(state, request)
@@ -216,7 +216,7 @@ pub(super) fn readiness(stack: &InetStack, socket: &InetSocket, datagram_ready: 
         open,
         rx_closed,
         error: socket.errors.as_ref().is_some_and(ErrorState::has_error),
-        fused_progress: 0,
+        ring_progress: 0,
     }
 }
 
@@ -392,6 +392,238 @@ pub(super) fn inet_bind_endpoints_conflict(
     true
 }
 
+pub(super) fn bind_in_cluster(
+    cluster: &ShardCluster,
+    token: u64,
+    mut local: IpEndpoint,
+) -> Result<(), i32> {
+    let Some(loc) = cluster.locate_socket(token) else {
+        return Err(libc::EBADF);
+    };
+    let shard_id = loc.shard_id();
+    enum Outcome {
+        Done(Option<(usize, FlowKey)>),
+        Migrate {
+            inet_sock: InetSocket,
+            udp_sock: udp::Socket<'static>,
+            target_shard: usize,
+            flow_key: FlowKey,
+        },
+    }
+    let outcome = cluster.ports.with_lock(|ports| {
+        let mut state = cluster.lock_shard(shard_id);
+        let socket = state.inet_sockets.get(&token).ok_or(libc::EBADF)?;
+        if !socket.transport.is_datagram() {
+            return Err(libc::EOPNOTSUPP);
+        }
+        if socket.local.is_some() {
+            return Err(libc::EINVAL);
+        }
+        let domain = socket.domain;
+        let opts = socket.options;
+        if !local_bind_address_valid(local.addr, domain, opts.ipv6_only) {
+            return Err(libc::EADDRNOTAVAIL);
+        }
+        let transport = socket.transport;
+        if state.inet.is_none() {
+            return Err(libc::ENODEV);
+        }
+        let protocol = transport.protocol();
+        if local.port == 0 {
+            local.port = ports
+                .allocate_ephemeral(
+                    protocol,
+                    domain,
+                    local.addr,
+                    opts.ipv6_only,
+                    opts.reuse_addr,
+                    opts.reuse_port,
+                    token,
+                )
+                .ok_or(libc::EADDRINUSE)?;
+        } else if ports.conflict_for(
+            protocol,
+            domain,
+            opts.ipv6_only,
+            opts.reuse_addr,
+            opts.reuse_port,
+            local,
+            token,
+        ) {
+            return Err(libc::EADDRINUSE);
+        }
+        {
+            let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
+            match transport {
+                InetTransport::Udp(h) => {
+                    let address = if local.addr.is_unspecified() {
+                        None
+                    } else {
+                        Some(local.addr)
+                    };
+                    stack
+                        .sockets
+                        .get_mut::<udp::Socket>(h)
+                        .bind(smoltcp::wire::IpListenEndpoint {
+                            addr: address,
+                            port: local.port,
+                        })
+                        .map_err(|_| libc::EINVAL)?;
+                }
+                InetTransport::Icmp(h) => {
+                    stack
+                        .sockets
+                        .get_mut::<icmp::Socket>(h)
+                        .bind(icmp::Endpoint::Ident(local.port))
+                        .map_err(|_| libc::EINVAL)?;
+                }
+                InetTransport::Tcp(_) => return Err(libc::EOPNOTSUPP),
+            }
+        }
+        ports.register(PortEntry {
+            owner: PortOwnerKey::Socket(token),
+            protocol,
+            domain,
+            ipv6_only: opts.ipv6_only,
+            reuse_addr: opts.reuse_addr,
+            reuse_port: opts.reuse_port,
+            listening: false,
+            local,
+        });
+        let target_shard = if matches!(transport, InetTransport::Udp(_)) && cluster.shard_count() > 1 {
+            udp_shard_for_port(local.port, cluster.shard_count())
+        } else {
+            shard_id
+        };
+        if let InetTransport::Udp(h) = transport {
+            if target_shard != shard_id && !state.udp_rx.contains(token) {
+                let mut inet_sock = state.inet_sockets.remove(&token).unwrap();
+                let smoltcp::socket::Socket::Udp(udp_sock) =
+                    state.inet.as_mut().unwrap().sockets.remove(h)
+                else {
+                    unreachable!("non-udp handle on udp socket");
+                };
+                state.readiness_observations.remove(&token);
+                state.readiness_generations.remove(&token);
+                inet_sock.local = Some(local);
+                inet_sock.port_registered = true;
+                let flow_key = FlowKey {
+                    proto: 17,
+                    local,
+                    remote: None,
+                };
+                inet_sock.flow_keys.push(flow_key);
+                return Ok(Outcome::Migrate {
+                    inet_sock,
+                    udp_sock,
+                    target_shard,
+                    flow_key,
+                });
+            }
+        }
+        let has_errors = {
+            let socket = state.inet_sockets.get_mut(&token).ok_or(libc::EBADF)?;
+            socket.local = Some(local);
+            socket.port_registered = true;
+            socket.errors.is_some()
+        };
+        if matches!(transport, InetTransport::Udp(_)) {
+            state.udp_rx.try_attach(token, has_errors);
+            if cluster.shard_count() > 1 {
+                let flow_key = FlowKey {
+                    proto: 17,
+                    local,
+                    remote: None,
+                };
+                state.add_local_flow(flow_key);
+                if let Some(s) = state.inet_sockets.get_mut(&token) {
+                    s.flow_keys.push(flow_key);
+                }
+                return Ok(Outcome::Done(Some((shard_id, flow_key))));
+            }
+        }
+        Ok(Outcome::Done(None))
+    })?;
+
+    match outcome {
+        Outcome::Done(Some((owner_shard, fk))) => {
+            cluster.flow_routes.insert(fk, owner_shard);
+        }
+        Outcome::Done(None) => {}
+        Outcome::Migrate {
+            mut inet_sock,
+            udp_sock,
+            target_shard,
+            flow_key,
+        } => {
+            cluster.directory.with_write(|dir| {
+                cluster.flow_routes.insert(flow_key, target_shard);
+                dir.set_inet_shard(token, target_shard);
+                let mut target = cluster.lock_shard(target_shard);
+                let _ = target.inet_stack();
+                let new_h = target.inet.as_mut().unwrap().sockets.add(udp_sock);
+                inet_sock.transport = InetTransport::Udp(new_h);
+                let has_errors = inet_sock.errors.is_some();
+                target.inet_sockets.insert(token, inet_sock);
+                target.udp_rx.try_attach(token, has_errors);
+                target.add_local_flow(flow_key);
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn autobind_in_cluster(cluster: &ShardCluster, token: u64) -> Result<(), i32> {
+    let Some(loc) = cluster.locate_socket(token) else {
+        return Err(libc::EBADF);
+    };
+    let unspec_addr = {
+        let state = cluster.lock_shard_quiet(loc.shard_id());
+        let socket = state.inet_sockets.get(&token).ok_or(libc::EBADF)?;
+        if socket.local.is_some() {
+            return Ok(());
+        }
+        if socket.domain == linux_abi::AF_INET6 {
+            IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
+        } else {
+            IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
+        }
+    };
+    bind_in_cluster(cluster, token, IpEndpoint::new(unspec_addr, 0))
+}
+
+pub(super) fn bind_request_in_cluster(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let local = {
+        let state = cluster.lock_shard_quiet(loc.shard_id());
+        let Some(socket) = state.inet_sockets.get(&request.socket_token) else {
+            return libc::EBADF;
+        };
+        let domain = socket.domain;
+        let ipv6_only = socket.options.ipv6_only;
+        let is_udp = matches!(socket.transport, InetTransport::Udp(_));
+        let local = match decode_inet_endpoint(
+            &request.payload[..request.payload_len as usize],
+            domain,
+            ipv6_only,
+        ) {
+            Ok(ep) => ep,
+            Err(e) => return e,
+        };
+        if is_udp {
+            if let Err(errno) = admit_unprivileged_udp_bind(local.port) {
+                return errno;
+            }
+        }
+        local
+    };
+    bind_in_cluster(cluster, request.socket_token, local)
+        .err()
+        .unwrap_or(0)
+}
+
 fn bind_in_state(state: &mut NetState, token: u64, mut local: IpEndpoint) -> Result<(), i32> {
     let socket = state.inet_sockets.get(&token).ok_or(libc::EBADF)?;
     if !socket.transport.is_datagram() {
@@ -551,6 +783,74 @@ fn unicast_destination(addr: IpAddress) -> bool {
     }
 }
 
+pub(super) fn connect_in_cluster(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let token = request.socket_token;
+    let Some(loc) = cluster.locate_socket(token) else {
+        return libc::EBADF;
+    };
+    if sockaddr_family(request) == Some(libc::AF_UNSPEC as u64) {
+        let mut state = cluster.lock_shard(loc.shard_id());
+        let Some(socket) = state.inet_sockets.get_mut(&token) else {
+            return libc::EBADF;
+        };
+        socket.peer = None;
+        return 0;
+    }
+    let (peer, domain) = {
+        let state = cluster.lock_shard_quiet(loc.shard_id());
+        let Some(socket) = state.inet_sockets.get(&token) else {
+            return libc::EBADF;
+        };
+        let mut peer = match decode_inet_endpoint(
+            &request.payload[..request.payload_len as usize],
+            socket.domain,
+            socket.options.ipv6_only,
+        ) {
+            Ok(ep) => ep,
+            Err(e) => return e,
+        };
+        if matches!(socket.transport, InetTransport::Icmp(_)) {
+            peer.port = 0;
+        }
+        match peer.addr {
+            IpAddress::Ipv4(v4) if v4.is_unspecified() => {
+                peer.addr = IpAddress::Ipv4(Ipv4Address::LOCALHOST);
+            }
+            IpAddress::Ipv6(v6) if v6.is_unspecified() => {
+                peer.addr = IpAddress::Ipv6(Ipv6Address::LOCALHOST);
+            }
+            IpAddress::Ipv6(v6)
+                if socket.options.ipv6_only && is_ipv4_mapped_v6(&v6.octets()).is_some() =>
+            {
+                return libc::ENETUNREACH;
+            }
+            _ => {}
+        }
+        if !unicast_destination(peer.addr) {
+            return libc::EOPNOTSUPP;
+        }
+        (peer, socket.domain)
+    };
+    if let Err(e) = autobind_in_cluster(cluster, token) {
+        return e;
+    }
+    let Some(loc) = cluster.locate_socket(token) else {
+        return libc::EBADF;
+    };
+    let mut state = cluster.lock_shard(loc.shard_id());
+    let address = encode_inet_endpoint(peer, domain);
+    if let Err(errno) = state.udp_rx.keep_peer(token, address.as_slice()) {
+        return errno;
+    }
+    if let Some(socket) = state.inet_sockets.get_mut(&token) {
+        socket.peer = Some(peer);
+        0
+    } else {
+        libc::EBADF
+    }
+}
+
+#[cfg(test)]
 pub(super) fn connect_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
     if sockaddr_family(request) == Some(libc::AF_UNSPEC as u64) {
         let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) else {
@@ -704,6 +1004,38 @@ fn echo_request(bytes: &[u8], ident: u16) -> Result<Vec<u8>, i32> {
     fill_echo_request(&mut buf, bytes, ident).map(|packet| packet.to_vec())
 }
 
+pub(super) fn send_in_cluster(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> i32 {
+    let flags = request_msg_flags(request);
+    if flags & !((libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL | libc::MSG_MORE) as u64) != 0 {
+        return libc::EOPNOTSUPP;
+    }
+    let Some(message) = netd_message::decode(&request.payload[..request.payload_len as usize])
+    else {
+        return libc::EINVAL;
+    };
+    if !message.control.is_empty() || message.flags != 0 {
+        return libc::EOPNOTSUPP;
+    }
+    match send_datagram_in_cluster(
+        cluster,
+        request.socket_token,
+        flags,
+        message.address,
+        message.data,
+        true,
+    ) {
+        Ok(sent) => {
+            response.value = sent as u64;
+            0
+        }
+        Err(errno) => errno,
+    }
+}
+
 pub(super) fn send_in_state(
     state: &mut NetState,
     request: &NetdIpcRequest,
@@ -720,31 +1052,139 @@ pub(super) fn send_in_state(
     if !message.control.is_empty() || message.flags != 0 {
         return libc::EOPNOTSUPP;
     }
-    let Some(socket) = state.inet_sockets.get(&request.socket_token) else {
-        return libc::EBADF;
+    match send_datagram_bytes_in_state(
+        state,
+        request.socket_token,
+        flags,
+        message.address,
+        message.data,
+        true,
+    ) {
+        Ok(sent) => {
+            response.value = sent as u64;
+            0
+        }
+        Err(errno) => errno,
+    }
+}
+
+pub(super) fn send_compact_udp(
+    socket_token: u64,
+    flags: u64,
+    address: &[u8],
+    data: &[u8],
+) -> Result<usize, i32> {
+    if flags & !((libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL | libc::MSG_MORE) as u64) != 0 {
+        return Err(libc::EOPNOTSUPP);
+    }
+    send_datagram_in_cluster(global_cluster(), socket_token, flags, address, data, false)
+}
+
+fn send_datagram_in_cluster(
+    cluster: &ShardCluster,
+    token: u64,
+    flags: u64,
+    address: &[u8],
+    data: &[u8],
+    allow_icmp: bool,
+) -> Result<usize, i32> {
+    let Some(loc) = cluster.locate_socket(token) else {
+        return Err(libc::EBADF);
+    };
+    let shard_id = loc.shard_id();
+    let needs_autobind = {
+        let mut state = cluster.lock_shard(shard_id);
+        let Some(socket) = state.inet_sockets.get(&token) else {
+            return Err(libc::EBADF);
+        };
+        if socket.local.is_some() {
+            return send_datagram_bytes_in_state(&mut state, token, flags, address, data, allow_icmp);
+        }
+        let transport = socket.transport;
+        if !allow_icmp && !matches!(transport, InetTransport::Udp(_)) {
+            return Err(libc::EOPNOTSUPP);
+        }
+        let domain = socket.domain;
+        let ipv6_only = socket.options.ipv6_only;
+        let destination = if address.is_empty() {
+            match socket.peer {
+                Some(ep) => ep,
+                None => return Err(libc::EDESTADDRREQ),
+            }
+        } else {
+            decode_inet_endpoint(address, domain, ipv6_only)?
+        };
+        if domain == linux_abi::AF_INET6
+            && ipv6_only
+            && !matches!(destination.addr, IpAddress::Ipv6(_))
+        {
+            return Err(libc::ENETUNREACH);
+        }
+        if !unicast_destination(destination.addr) {
+            return Err(libc::EOPNOTSUPP);
+        }
+        let max_udp = if matches!(destination.addr, IpAddress::Ipv6(_)) {
+            MAX_UDP_PAYLOAD_IPV6
+        } else {
+            MAX_UDP_PAYLOAD_IPV4
+        };
+        if matches!(transport, InetTransport::Udp(_))
+            && (destination.port == 0 || data.len() > max_udp)
+        {
+            return Err(if destination.port == 0 {
+                libc::EINVAL
+            } else {
+                libc::EMSGSIZE
+            });
+        }
+        if matches!(transport, InetTransport::Icmp(_)) {
+            validate_echo_request(data)?;
+        }
+        true
+    };
+    if needs_autobind {
+        autobind_in_cluster(cluster, token)?;
+    }
+    let Some(loc) = cluster.locate_socket(token) else {
+        return Err(libc::EBADF);
+    };
+    let mut state = cluster.lock_shard(loc.shard_id());
+    send_datagram_bytes_in_state(&mut state, token, flags, address, data, allow_icmp)
+}
+
+fn send_datagram_bytes_in_state(
+    state: &mut NetState,
+    socket_token: u64,
+    _flags: u64,
+    address: &[u8],
+    data: &[u8],
+    allow_icmp: bool,
+) -> Result<usize, i32> {
+    let Some(socket) = state.inet_sockets.get(&socket_token) else {
+        return Err(libc::EBADF);
     };
     let transport = socket.transport;
+    if !allow_icmp && !matches!(transport, InetTransport::Udp(_)) {
+        return Err(libc::EOPNOTSUPP);
+    }
     let domain = socket.domain;
     let ipv6_only = socket.options.ipv6_only;
-    let destination = if message.address.is_empty() {
+    let destination = if address.is_empty() {
         match socket.peer {
             Some(ep) => ep,
-            None => return libc::EDESTADDRREQ,
+            None => return Err(libc::EDESTADDRREQ),
         }
     } else {
-        match decode_inet_endpoint(message.address, domain, ipv6_only) {
-            Ok(ep) => ep,
-            Err(e) => return e,
-        }
+        decode_inet_endpoint(address, domain, ipv6_only)?
     };
     if domain == linux_abi::AF_INET6
         && ipv6_only
         && !matches!(destination.addr, IpAddress::Ipv6(_))
     {
-        return libc::ENETUNREACH;
+        return Err(libc::ENETUNREACH);
     }
     if !unicast_destination(destination.addr) {
-        return libc::EOPNOTSUPP;
+        return Err(libc::EOPNOTSUPP);
     }
     let max_udp = if matches!(destination.addr, IpAddress::Ipv6(_)) {
         MAX_UDP_PAYLOAD_IPV6
@@ -752,47 +1192,40 @@ pub(super) fn send_in_state(
         MAX_UDP_PAYLOAD_IPV4
     };
     if matches!(transport, InetTransport::Udp(_))
-        && (destination.port == 0 || message.data.len() > max_udp)
+        && (destination.port == 0 || data.len() > max_udp)
     {
-        return if destination.port == 0 {
+        return Err(if destination.port == 0 {
             libc::EINVAL
         } else {
             libc::EMSGSIZE
-        };
+        });
     }
     // Reject malformed/non-echo ICMP before allocating a local identifier.
     if matches!(transport, InetTransport::Icmp(_)) {
-        if let Err(e) = validate_echo_request(message.data) {
-            return e;
-        }
+        validate_echo_request(data)?;
     }
     let pending_error =
-        error_queue::take_pending(state.inet_sockets.get_mut(&request.socket_token).unwrap());
+        error_queue::take_pending(state.inet_sockets.get_mut(&socket_token).unwrap());
     if pending_error != 0 {
-        return pending_error;
+        return Err(pending_error);
     }
-    if let Err(e) = autobind(state, request.socket_token) {
-        return e;
-    }
-    let local = state.inet_sockets[&request.socket_token].local.unwrap();
+    autobind(state, socket_token)?;
+    let local = state.inet_sockets[&socket_token].local.unwrap();
     let Some(stack) = state.inet.as_mut() else {
-        return libc::ENODEV;
+        return Err(libc::ENODEV);
     };
-    let result = match transport {
+    match transport {
         InetTransport::Udp(h) => stack
             .sockets
             .get_mut::<udp::Socket>(h)
-            .send_slice(message.data, destination)
+            .send_slice(data, destination)
             .map_err(|e| match e {
                 udp::SendError::BufferFull => libc::EAGAIN,
                 udp::SendError::Unaddressable => libc::ENETUNREACH,
             }),
         InetTransport::Icmp(h) => {
             let mut echo_buf = [0_u8; MAX_ICMP_PAYLOAD];
-            let packet = match fill_echo_request(&mut echo_buf, message.data, local.port) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
+            let packet = fill_echo_request(&mut echo_buf, data, local.port)?;
             stack
                 .sockets
                 .get_mut::<icmp::Socket>(h)
@@ -802,14 +1235,10 @@ pub(super) fn send_in_state(
                     icmp::SendError::Unaddressable => libc::ENETUNREACH,
                 })
         }
-        InetTransport::Tcp(_) => return libc::EOPNOTSUPP,
-    };
-    if let Err(e) = result {
-        return e;
-    }
+        InetTransport::Tcp(_) => return Err(libc::EOPNOTSUPP),
+    }?;
     // The datagram leaves on the stack owner's next turn.
-    response.value = message.data.len() as u64;
-    0
+    Ok(data.len())
 }
 
 fn encode_received(
@@ -1009,6 +1438,8 @@ mod tests {
             connect_deadline: None,
             connect_started: None,
             connect_budget: None,
+            flow_keys: Vec::new(),
+            port_registered: false,
         }
     }
 
@@ -1126,7 +1557,7 @@ mod connect_tests {
         let iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
         let mut stack = InetStack {
             iface,
-            device,
+            device: StackDevice::Dvm(device),
             sockets: SocketSet::new(Vec::new()),
             next_port: 49152,
             closing: Vec::new(),
@@ -1150,6 +1581,8 @@ mod connect_tests {
                 connect_deadline: None,
                 connect_started: None,
                 connect_budget: None,
+                flow_keys: Vec::new(),
+                port_registered: false,
             },
         );
         state.inet = Some(stack);
@@ -1173,7 +1606,7 @@ mod connect_tests {
         state.inet_sockets.get_mut(&7).unwrap().peer = Some(peer);
         let stack = state.inet.as_mut().unwrap();
         stack.iface.update_ip_addrs(|addresses| addresses.push(IpCidr::new(ip, 8)).unwrap());
-        crate::inet_stack::seed_loopback_neighbors(&mut stack.device);
+        crate::inet_stack::seed_loopback_neighbors(stack.device.loopback_rx_mut());
         stack.sockets.get_mut::<udp::Socket>(handle).bind(destination).unwrap();
         for (source, data) in [(5002, &b"wrong peer"[..]), (5001, &b""[..]), (5001, &b"hello"[..])] {
             let sender = add_socket(stack, linux_abi::SOCK_DGRAM, 17).handle();

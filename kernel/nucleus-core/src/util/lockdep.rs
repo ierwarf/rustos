@@ -58,7 +58,7 @@ pub mod work_budget;
 pub use lock_profile::drain_lock_profile;
 pub use preemption::{
     DispatchPreemption, PreemptionSnapshot, preemption_depth, preemption_disabled,
-    preemption_snapshot,
+    preemption_snapshot, raw_preemption_depth_on,
 };
 #[cfg(rustos_boot_image)]
 use preemption::{

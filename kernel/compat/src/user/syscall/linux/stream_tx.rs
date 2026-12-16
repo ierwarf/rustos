@@ -17,6 +17,7 @@ use rustos_user_abi::syscall::{
 };
 
 pub(super) mod udp;
+pub(super) mod udp_tx;
 
 pub(super) fn enabled() -> bool {
     option_env!("RUSTOS_NETD_STREAM_RING") != Some("0")
@@ -44,6 +45,7 @@ impl SlotBacking {
 struct Slot {
     backing: Arc<SlotBacking>,
     token: u64,
+    notify_endpoint: u64,
     rx_busy: bool,
     tx_busy: bool,
     rx_paused: bool,
@@ -118,6 +120,7 @@ fn owned_publication() -> Result<Binding, i64> {
 
 pub(super) fn retire_unpublished() {
     udp::retire_unpublished();
+    udp_tx::retire_unpublished();
     for i in 0..STREAM_RING_SLOTS {
         let old = with_publication(|current| {
             let mut reg = STREAM.lock();
@@ -218,6 +221,7 @@ pub(super) fn slot_map(slot_idx: usize, fd: u64) -> Result<u64, i64> {
         dropped_old = reg.slots[slot_idx].replace(Slot {
             backing,
             token: 0,
+            notify_endpoint: 0,
             rx_busy: false,
             tx_busy: false,
             rx_paused: false,
@@ -232,14 +236,28 @@ pub(super) fn slot_map(slot_idx: usize, fd: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
-pub(super) fn attach(slot_idx: usize, token: u64) -> Result<u64, i64> {
+pub(super) fn attach(slot_idx: usize, token: u64, notify_endpoint: u64) -> Result<u64, i64> {
     let binding = owned_publication()?;
     if slot_idx >= STREAM_RING_SLOTS || token == 0 {
         return Err(LINUX_EINVAL);
     }
+    if notify_endpoint != 0
+        && notify_endpoint != binding.0
+        && !kernel_ipc_runtime::api::endpoint::is_owned_by_process(
+            kernel_ipc_runtime::api::KernelEndpointHandle::from_raw(notify_endpoint),
+            binding.1,
+        )
+    {
+        return Err(LINUX_EPERM);
+    }
     if !service_ops::vfs_socket::live_netd_socket_ref(token, binding.2) {
         return Err(LINUX_ESTALE);
     }
+    let effective_endpoint = if notify_endpoint != 0 {
+        notify_endpoint
+    } else {
+        binding.0
+    };
     with_binding(binding, |reg| {
         if reg.epoch != binding.2 {
             return Err(LINUX_ESTALE);
@@ -262,6 +280,7 @@ pub(super) fn attach(slot_idx: usize, token: u64) -> Result<u64, i64> {
         }
         fence(Ordering::Release);
         slot.token = token;
+        slot.notify_endpoint = effective_endpoint;
         slot.rx_paused = false;
         slot.tx_paused = false;
         slot.rx_tail_shadow = 0;
@@ -590,8 +609,8 @@ fn finish_direct(reg: &mut Registry, src: usize, direct: &Direct, copied: bool) 
 }
 
 /// Level check used before parking netd on `SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED`.
-pub(super) fn has_ready_for(epoch: u64) -> bool {
-    if udp::enabled() && udp::space_ready(epoch) {
+pub(super) fn has_ready_for_endpoint(epoch: u64, endpoint: u64) -> bool {
+    if udp::enabled() && udp::space_ready_for_endpoint(epoch, endpoint) {
         return true;
     }
     let reg = STREAM.lock();
@@ -601,6 +620,9 @@ pub(super) fn has_ready_for(epoch: u64) -> bool {
     for slot in reg.slots.iter().flatten() {
         // A fused ring is moved by Ring 0, never by netd.
         if slot.token == 0 || slot.fuse.is_fused() {
+            continue;
+        }
+        if endpoint != 0 && slot.notify_endpoint != endpoint {
             continue;
         }
         let hdr = slot.backing.header();
@@ -1055,6 +1077,7 @@ pub(super) fn try_recv(
                     let _ = write_user_struct(addrlen_ptr, &0_u32);
                 }
                 let mut wake_netd = false;
+                let mut wake_ep = binding.0;
                 let mut refill_from = None;
                 let _ = with_binding(binding, |reg| {
                     if let Some(slot) = reg.slots[idx].as_mut()
@@ -1072,12 +1095,13 @@ pub(super) fn try_recv(
                             refill_from = slot.fuse.peer;
                             if refill_from.is_none() {
                                 wake_netd = stream_wait::take(&hdr.rx_space_armed);
+                                wake_ep = slot.notify_endpoint;
                             }
                         }
                     }
                 });
                 if wake_netd {
-                    let _ = ipc_ops::notify_owned_endpoint(binding.0, binding.1);
+                    let _ = ipc_ops::notify_owned_endpoint(wake_ep, binding.1);
                 }
                 if let Some(peer) = refill_from {
                     pump(binding, peer);
@@ -1196,7 +1220,7 @@ pub(super) fn try_send(
                 put,
             } => {
                 let copied = unsafe { copy_tx_from_user(&backing.pages, head, put, ptr) };
-                let mut wake_netd = false;
+                let mut wake_ep = 0_u64;
                 let mut fused = false;
                 let _ = with_binding(binding, |reg| {
                     if let Some(slot) = reg.slots[idx].as_mut()
@@ -1212,14 +1236,15 @@ pub(super) fn try_send(
                             fused = slot.fuse.is_fused();
                             if !fused {
                                 let cur_tail = hdr.tx_tail.load(Ordering::Acquire);
-                                wake_netd =
-                                    cur_tail == head || stream_wait::take(&hdr.tx_work_armed);
+                                if cur_tail == head || stream_wait::take(&hdr.tx_work_armed) {
+                                    wake_ep = slot.notify_endpoint;
+                                }
                             }
                         }
                     }
                 });
-                if wake_netd {
-                    let _ = ipc_ops::notify_owned_endpoint(binding.0, binding.1);
+                if wake_ep != 0 {
+                    let _ = ipc_ops::notify_owned_endpoint(wake_ep, binding.1);
                 }
                 if fused {
                     pump(binding, idx);

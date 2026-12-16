@@ -931,3 +931,79 @@ fn netlink_replies_are_prepared_and_typed_exactly() {
     let pair = NetdIpcRequest { op: SYSCALL_OFFLOAD_OP_LINUX_SOCKETPAIR, ..netlink };
     assert!(!netd_reply_uses_prepared_socket(&pair));
 }
+
+#[test]
+fn netd_staged_request_matches_full_wire_and_spills_exact_overflow() {
+    let mut small: NetdStagedRequest<64> =
+        NetdStagedRequest::new_with_stamp(SYSCALL_OFFLOAD_OP_LINUX_GETSOCKNAME, CallerStamp::default());
+    small.socket_token = 0xdead_beef;
+    small.deadline_ns = 12345;
+    small.write_payload(&[1, 2, 3, 4]).unwrap();
+    let wire = small.sync_wire_bytes().unwrap();
+    assert_eq!(wire.len(), NETD_IPC_REQUEST_HEADER_SIZE + 4);
+    assert_eq!(&wire[NETD_IPC_REQUEST_HEADER_SIZE..], &[1, 2, 3, 4]);
+
+    let mut large: NetdStagedRequest<64> =
+        NetdStagedRequest::new_with_stamp(SYSCALL_OFFLOAD_OP_LINUX_SENDTO, CallerStamp::default());
+    large.write_payload(&[0x5a; 128]).unwrap();
+    large.deadline_ns = 99999;
+    let large_wire = large.sync_wire_bytes().unwrap();
+    assert_eq!(large_wire.len(), NETD_IPC_REQUEST_HEADER_SIZE + 128);
+    assert!(large_wire[NETD_IPC_REQUEST_HEADER_SIZE..].iter().all(|&b| b == 0x5a));
+}
+
+#[test]
+fn netd_reply_authority_classifies_inline_vs_detachable_ops() {
+    use ipc_ops::ReplyAuthority;
+    use rustos_user_abi::syscall::{NETD_IPC_OP_POLL_BATCH, NETD_POLL_MODE_QUERY, NETD_POLL_MODE_WAIT};
+
+    for op in [
+        NETD_IPC_OP_POLL_BATCH,
+        SYSCALL_OFFLOAD_OP_LINUX_GETSOCKNAME,
+        SYSCALL_OFFLOAD_OP_LINUX_GETPEERNAME,
+        SYSCALL_OFFLOAD_OP_LINUX_GETSOCKOPT,
+        SYSCALL_OFFLOAD_OP_LINUX_SETSOCKOPT,
+        SYSCALL_OFFLOAD_OP_LINUX_BIND,
+        SYSCALL_OFFLOAD_OP_LINUX_LISTEN,
+        SYSCALL_OFFLOAD_OP_LINUX_SHUTDOWN,
+        rustos_user_abi::syscall::SYSCALL_OFFLOAD_OP_LINUX_IOCTL,
+    ] {
+        assert_eq!(netd_reply_authority(op, 0, 0, 0), ReplyAuthority::ReceiveThread);
+    }
+    assert_eq!(
+        netd_reply_authority(SYSCALL_OFFLOAD_OP_LINUX_POLL_SOCKET, NETD_POLL_MODE_QUERY, 0, 0),
+        ReplyAuthority::ReceiveThread
+    );
+    assert_eq!(
+        netd_reply_authority(SYSCALL_OFFLOAD_OP_LINUX_POLL_SOCKET, NETD_POLL_MODE_WAIT, 0, 0),
+        ReplyAuthority::Detachable
+    );
+    for op in [
+        SYSCALL_OFFLOAD_OP_LINUX_SENDTO,
+        SYSCALL_OFFLOAD_OP_LINUX_SENDMSG,
+        SYSCALL_OFFLOAD_OP_LINUX_RECVFROM,
+        SYSCALL_OFFLOAD_OP_LINUX_RECVMSG,
+    ] {
+        assert_eq!(netd_reply_authority(op, 0, 0, 0), ReplyAuthority::Detachable);
+        assert_eq!(
+            netd_reply_authority(op, 0, linux_abi::O_NONBLOCK, 0),
+            ReplyAuthority::ReceiveThread
+        );
+        assert_eq!(
+            netd_reply_authority(op, 0, 0, linux_abi::MSG_DONTWAIT),
+            ReplyAuthority::ReceiveThread
+        );
+    }
+    assert_eq!(
+        netd_reply_authority(SYSCALL_OFFLOAD_OP_LINUX_SOCKET, 0, 0, 0),
+        ReplyAuthority::Detachable
+    );
+    assert_eq!(
+        netd_reply_authority(SYSCALL_OFFLOAD_OP_LINUX_ACCEPT, 0, 0, 0),
+        ReplyAuthority::Detachable
+    );
+    assert_eq!(
+        netd_reply_authority(SYSCALL_OFFLOAD_OP_LINUX_CONNECT, 0, 0, 0),
+        ReplyAuthority::Detachable
+    );
+}

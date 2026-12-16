@@ -37,6 +37,7 @@ mod ipc_fast_metrics;
 #[path = "ipc_reply_recv.rs"]
 mod ipc_reply_recv;
 mod registers;
+pub(super) use registers::{register_net_rx_buffer, retire_unpublished_net_rx_buffers};
 pub(in crate::user::syscall) use registers::complete_parked_register_ipc;
 use registers::ReceiveDestination;
 mod reply_wait;
@@ -510,6 +511,7 @@ fn notify_service_revocation(service_id: u64) {
         }
         linux_abi::IPC_SERVICE_NETD => {
             super::stream_tx::retire_unpublished();
+            retire_unpublished_net_rx_buffers();
             kernel_io_manager::api::network::notify_owner_revoked();
         }
         _ => {}
@@ -2186,6 +2188,7 @@ fn collect_inline_reply<const N: usize>(
                     endpoint: 0,
                     reply: reply.raw(),
                     deadline_at,
+                    ..crate::user::syscall::ParkRecord::empty()
                 },
             );
         }
@@ -2279,6 +2282,7 @@ unsafe fn park_register_call(
                 endpoint,
                 reply,
                 deadline_at,
+                ..crate::user::syscall::ParkRecord::empty()
             },
         );
     }
@@ -2302,6 +2306,49 @@ unsafe fn park_register_recv(frame: *mut SyscallFrame, endpoint: u64) {
                 endpoint,
                 reply: 0,
                 deadline_at: Deadline::at_monotonic_nanos(0),
+                ..crate::user::syscall::ParkRecord::empty()
+            },
+        );
+    }
+}
+
+/// Describe a bounded `IPC_REGISTER_NET_MODE` receive that is about to block
+/// through the direct schedule, retaining `RX_WAITER` and `tx_epoch` custody.
+///
+/// # Safety
+/// `frame` is the live syscall frame of the calling task's register-IPC syscall.
+unsafe fn park_register_net_recv(
+    frame: *mut SyscallFrame,
+    endpoint: u64,
+    deadline_at: Option<Deadline>,
+    tx_epoch: u64,
+    with_net: bool,
+    net_wait: kernel_io_manager::api::network::ParkedNetWait,
+) {
+    let mut net_flags = if deadline_at.is_some() {
+        crate::user::syscall::NET_PARK_FLAG_HAS_DEADLINE
+    } else {
+        0
+    };
+    if with_net {
+        net_flags |= crate::user::syscall::NET_PARK_FLAG_WITH_NET;
+    }
+    // SAFETY: the caller contract above.
+    unsafe {
+        crate::user::syscall::register_ipc_park_record(frame).write(
+            crate::user::syscall::ParkRecord {
+                kind: if (*frame).rax == rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY_RECV {
+                    crate::user::syscall::park_kind::NET_RECV
+                } else {
+                    crate::user::syscall::park_kind::NET_RECV_INITIAL
+                },
+                endpoint,
+                reply: 0,
+                deadline_at: deadline_at.unwrap_or_else(|| Deadline::at_monotonic_nanos(0)),
+                tx_epoch,
+                net_flags,
+                net_wait,
+                _pad: 0,
             },
         );
     }
@@ -2539,13 +2586,17 @@ fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
             )?;
         let deadline_at = service_ipc_deadline_after(timeout_ms);
         let net_publication = if with_net {
-            Some(service_publication(linux_abi::IPC_SERVICE_NETD)
-                .filter(|&(raw, owner, _)| raw == endpoint.raw() && owner == process_id)
-                .ok_or(LINUX_EPERM)?)
+            let publication = service_publication(linux_abi::IPC_SERVICE_NETD)
+                .filter(|&(_, owner, _)| owner == process_id)
+                .ok_or(LINUX_EPERM)?;
+            if publication.0 != endpoint.raw() && !stream_only {
+                return Err(LINUX_EPERM);
+            }
+            Some(publication)
         } else { None };
         let tx_epoch = net_publication
             .filter(|_| super::stream_tx::enabled() || super::stream_tx::udp::enabled())
-            .map(|(_, _, epoch)| epoch);
+            .map(|(_, _, epoch)| (epoch, endpoint.raw()));
         let net_wait = if let Some(expected) = net_publication.filter(|_| !stream_only) {
             let progress = if tx_space { PacketProgress::TransmitSpace } else { PacketProgress::Receive };
             kernel_io_manager::api::network::prepare_endpoint_net_wait(progress, || {
@@ -2573,7 +2624,9 @@ fn syscall_linux_rustos_ipc_recv_with_sender_bounded(
         )
         .map(|(received, _yielded)| {
             let net_pending = net_wait.as_ref().is_some_and(|wait| wait.ready())
-                || tx_epoch.is_some_and(super::stream_tx::has_ready_for);
+                || tx_epoch.is_some_and(|(epoch, ep)| {
+                    super::stream_tx::has_ready_for_endpoint(epoch, ep)
+                });
             received as u64 | if net_pending { NET_RECV_EVENT_PENDING } else { 0 }
         })
         .map_err(|(errno, _yielded)| errno)
@@ -2752,7 +2805,8 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
             yielded = true;
             continue;
         }
-        let may_wait = deadline_at.is_none_or(|deadline| !deadline.reached())
+        let may_wait = !destination.is_try_only()
+            && deadline_at.is_none_or(|deadline| !deadline.reached())
             && !destination.net_wait().is_some_and(|wait| wait.arm_and_check())
             && !destination.stream_tx_ready();
         // Only a bounded receive can be ended early by an owner notification;
@@ -2819,39 +2873,60 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
                         return Err((LINUX_EBUSY, yielded));
                     }
                 }
-                let committed = match (deferred_fast_reply.as_mut(), &destination) {
-                    // A register-IPC receiver blocks through the direct schedule:
-                    // its continuation is the syscall frame and the park record,
-                    // and the frames from here down are abandoned if it commits.
-                    (Some(deferred), ReceiveDestination::Registers(frame)) => {
-                        let frame = core::ptr::from_ref::<SyscallFrame>(frame).cast_mut();
-                        // SAFETY: `reply_receive` is the only producer of this
-                        // pairing; it holds no guard below the frame (the SIMD
-                        // marker is re-adopted by the resume entry) and the
-                        // deferred reply was taken out of `deferred` just above.
-                        unsafe {
-                            park_register_recv(frame, endpoint.raw());
-                            deferred.commit_block_and_yield_direct(
-                                crate::user::syscall::fast_ipc_parked_resume_address(),
-                                crate::user::syscall::register_ipc_frame_address(&*frame),
-                            )
+                let committed = match destination.direct_frame() {
+                    Some(frame) => {
+                        let parked_wait = destination.arm_parked_net_wait();
+                        if let Some((tx_epoch, with_net)) = destination.net_park_params() {
+                            // SAFETY: `net_receive`/`net_reply_receive` own no guards
+                            // below the syscall frame; `parked_wait` retains `RX_WAITER`
+                            // custody if the direct block commits.
+                            unsafe {
+                                park_register_net_recv(
+                                    frame,
+                                    endpoint.raw(),
+                                    deadline_at,
+                                    tx_epoch,
+                                    with_net,
+                                    parked_wait,
+                                );
+                            }
+                        } else {
+                            // SAFETY: `receive`/`reply_receive` own no guards below the frame.
+                            unsafe {
+                                park_register_recv(frame, endpoint.raw());
+                            }
+                        }
+                        let outcome = if let Some(deferred) = deferred_fast_reply.as_mut() {
+                            // SAFETY: `deferred` was just taken out once for this direct commit.
+                            unsafe {
+                                deferred.commit_block_and_yield_direct(
+                                    crate::user::syscall::fast_ipc_parked_resume_address(),
+                                    crate::user::syscall::register_ipc_frame_address(&*frame),
+                                )
+                            }
+                        } else {
+                            assert!(
+                                destination.is_net_register() || deadline_at.is_none(),
+                                "register receive park needs an unbounded or net-register receive"
+                            );
+                            // SAFETY: register receive owns only scalar state here.
+                            unsafe {
+                                multitask::commit_block_current_task_direct(
+                                    crate::user::syscall::fast_ipc_parked_resume_address(),
+                                    crate::user::syscall::register_ipc_frame_address(&*frame),
+                                )
+                            }
+                        };
+                        destination.restore_parked_net_wait(task_id, parked_wait);
+                        outcome
+                    }
+                    None => {
+                        if let Some(deferred) = deferred_fast_reply.as_mut() {
+                            deferred.commit_block_and_yield()
+                        } else {
+                            multitask::commit_block_current_task_and_yield()
                         }
                     }
-                    (Some(deferred), _) => deferred.commit_block_and_yield(),
-                    (None, ReceiveDestination::Registers(frame)) => {
-                        assert!(deadline_at.is_none(), "register receive park needs an unbounded receive");
-                        let frame = core::ptr::from_ref::<SyscallFrame>(frame).cast_mut();
-                        // SAFETY: register receive owns only scalar state here;
-                        // the same record completes initial and spurious parks.
-                        unsafe {
-                            park_register_recv(frame, endpoint.raw());
-                            multitask::commit_block_current_task_direct(
-                                crate::user::syscall::fast_ipc_parked_resume_address(),
-                                crate::user::syscall::register_ipc_frame_address(&*frame),
-                            )
-                        }
-                    }
-                    (None, _) => multitask::commit_block_current_task_and_yield(),
                 };
                 // The commit consumed (or immediately settled) the deferred
                 // reply. A wake-before-commit retry must not consume it twice.
@@ -3866,6 +3941,121 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
         response.len(),
     );
     Ok((response, entries))
+}
+
+/// Calls `netd` with an explicit per-call `ReplyAuthority`. Keeps
+/// `call_service_endpoint_with_timeout` private to `ipc_ops.rs`.
+pub(super) fn call_netd_endpoint_with_authority(
+    request: &[u8],
+    class: ServiceIpcClass,
+    requested_timeout_ms: Option<u64>,
+    authority: ReplyAuthority,
+) -> Result<Vec<u8>, i64> {
+    let timeout_ms = match requested_timeout_ms {
+        Some(ms) => class.cap_timeout_ms(ms),
+        None => class.timeout_ms(),
+    };
+    call_service_endpoint_with_authority(
+        linux_abi::IPC_SERVICE_NETD,
+        request,
+        timeout_ms,
+        authority,
+        true,
+    )
+}
+
+/// Calls `netd` at an exact captured publication epoch with explicit
+/// `ReplyAuthority`.
+pub(super) fn call_netd_endpoint_at_epoch_with_authority(
+    epoch: u64,
+    request: &[u8],
+    class: ServiceIpcClass,
+    timeout_ms: u64,
+    authority: ReplyAuthority,
+) -> Result<Vec<u8>, i64> {
+    let index = service_index(linux_abi::IPC_SERVICE_NETD).ok_or(LINUX_EINVAL)?;
+    let endpoint = {
+        let _publication = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
+        let published_epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
+        let raw = SERVICE_ENDPOINTS[index].load(Ordering::Acquire);
+        if epoch == 0 || epoch != published_epoch || raw == 0 {
+            return Err(LINUX_ESTALE);
+        }
+        KernelEndpointHandle::from_raw(raw)
+    };
+    call_bound_service_endpoint_with_timeout(
+        linux_abi::IPC_SERVICE_NETD,
+        endpoint,
+        request,
+        class.cap_timeout_ms(timeout_ms),
+        authority,
+        true,
+    )
+}
+
+/// Attempts a 16-byte `VirtualTable` compact rendezvous call to `netd`.
+/// `Ok(None)` means no parked netd receiver or table saturation; the caller
+/// must fall back cleanly to the standard staged `NetdIpcRequest` path.
+pub(super) fn try_netd_compact_call(
+    request: &rustos_user_abi::syscall::NetdCompactRequest,
+    class: ServiceIpcClass,
+    requested_timeout_ms: Option<u64>,
+) -> Result<Option<rustos_user_abi::syscall::NetdCompactResponse>, i64> {
+    if !service_rendezvous_shape_admits(
+        rustos_user_abi::syscall::IPC_REGISTER_BYTES,
+        nucleus_core::util::lockdep::preemption_disabled(),
+        nucleus_core::util::lockdep::held_spin_lock_depth(),
+    ) {
+        return Ok(None);
+    }
+    let Some((caller_process_id, caller_task_id)) = multitask::current_user_log_ids() else {
+        return Ok(None);
+    };
+    let endpoint = service_endpoint(linux_abi::IPC_SERVICE_NETD).ok_or(LINUX_ENOSYS)?;
+    let req_bytes = request.to_bytes();
+    let timeout_ms = match requested_timeout_ms {
+        Some(ms) => class.cap_timeout_ms(ms),
+        None => class.timeout_ms(),
+    };
+    let deadline = service_reply_deadline_for_service(
+        linux_abi::IPC_SERVICE_NETD,
+        &req_bytes,
+        timeout_ms,
+    );
+    note_fast_ipc(IpcFastCounter::AdmissionAttempt);
+    match try_fast_ipc_call_bytes::<{ rustos_user_abi::syscall::IPC_REGISTER_BYTES }>(
+        endpoint,
+        caller_process_id,
+        caller_task_id,
+        &req_bytes,
+        rustos_user_abi::syscall::IPC_REGISTER_BYTES,
+        deadline,
+        None,
+    ) {
+        Ok(Some(response)) => {
+            let decoded = rustos_user_abi::syscall::NetdCompactResponse::from_bytes(response.data())
+                .ok_or(LINUX_EINVAL)?;
+            Ok(Some(decoded))
+        }
+        Ok(None) => {
+            note_fast_ipc(IpcFastCounter::AdmissionFallback);
+            Ok(None)
+        }
+        Err(errno) => {
+            if errno == LINUX_ETIMEDOUT {
+                let total = SERVICE_REPLY_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if total <= EARLY_SERVICE_REPLY_TIMEOUT_SAMPLES || total.is_power_of_two() {
+                    nucleus_core::debug::record_milestone(
+                        nucleus_core::debug::LogCategory::Compat,
+                        "ipc-service-reply-timeout",
+                        endpoint.raw(),
+                        ((timeout_ms & 0xffff_ffff) << 32) | errno.unsigned_abs(),
+                    );
+                }
+            }
+            Err(errno)
+        }
+    }
 }
 
 /// Publishes one synchronous call from the current task and wakes the parked

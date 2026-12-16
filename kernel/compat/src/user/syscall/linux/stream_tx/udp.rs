@@ -9,6 +9,7 @@ struct Slot {
     backing: Arc<SlotBacking>,
     epoch: u64,
     token: u64,
+    notify_endpoint: u64,
     tail: u32,
     busy: bool,
     frozen: bool,
@@ -82,6 +83,7 @@ pub(in crate::user::syscall::linux) fn map(idx: usize, fd: u64) -> LinuxResult<u
             backing: backing.take().ok_or(LINUX_EINVAL)?,
             epoch: binding.2,
             token: 0,
+            notify_endpoint: 0,
             tail: 0,
             frozen: false,
             busy: false,
@@ -95,14 +97,29 @@ pub(in crate::user::syscall::linux) fn attach(
     idx: usize,
     token: u64,
     flags: u32,
+    notify_endpoint: u64,
 ) -> LinuxResult<u64> {
     let binding = owned_publication()?;
     if idx >= wire::SLOTS || token == 0 || flags & !wire::FLAG_POLICY != 0 {
         return Err(LINUX_EINVAL);
     }
+    if notify_endpoint != 0
+        && notify_endpoint != binding.0
+        && !kernel_ipc_runtime::api::endpoint::is_owned_by_process(
+            kernel_ipc_runtime::api::KernelEndpointHandle::from_raw(notify_endpoint),
+            binding.1,
+        )
+    {
+        return Err(LINUX_EPERM);
+    }
     if !service_ops::vfs_socket::live_netd_socket_ref(token, binding.2) {
         return Err(LINUX_ESTALE);
     }
+    let effective_endpoint = if notify_endpoint != 0 {
+        notify_endpoint
+    } else {
+        binding.0
+    };
     bound(binding, |slots| {
         if find(slots, binding.2, token).is_some() {
             return Err(LINUX_EEXIST);
@@ -121,6 +138,7 @@ pub(in crate::user::syscall::linux) fn attach(
         h.space_armed.store(0, Ordering::Relaxed);
         slot.tail = 0;
         slot.token = token;
+        slot.notify_endpoint = effective_endpoint;
         Ok(0)
     })
 }
@@ -146,6 +164,7 @@ pub(in crate::user::syscall::linux) fn control(
     }
     let mut owns_freeze = false;
     let mut notify_work = false;
+    let mut notify_ep = binding.0;
     for attempt in 0..=4096 {
         let outcome = bound(binding, |slots| {
             let slot = slots[idx]
@@ -185,6 +204,7 @@ pub(in crate::user::syscall::linux) fn control(
                         h.release_tail(slot.tail);
                         stream_wait::publication_barrier();
                         notify_work = stream_wait::take(&h.space_armed);
+                        notify_ep = slot.notify_endpoint;
                     }
                     Ok(Some(0))
                 }
@@ -202,7 +222,7 @@ pub(in crate::user::syscall::linux) fn control(
                 broker_ops::waitset_broker_ops::wake_netd_credit_waiters(token);
             }
             if notify_work {
-                let _ = ipc_ops::notify_owned_endpoint(binding.0, binding.1);
+                let _ = ipc_ops::notify_owned_endpoint(notify_ep, binding.1);
             }
             return Ok(ret);
         }
@@ -211,9 +231,12 @@ pub(in crate::user::syscall::linux) fn control(
     Err(LINUX_EBUSY)
 }
 
-pub(super) fn space_ready(epoch: u64) -> bool {
+pub(super) fn space_ready_for_endpoint(epoch: u64, endpoint: u64) -> bool {
     UDP.lock().iter().flatten().any(|slot| {
         if slot.epoch != epoch || slot.token == 0 || slot.frozen {
+            return false;
+        }
+        if endpoint != 0 && slot.notify_endpoint != endpoint {
             return false;
         }
         let h = header(&slot.backing);
@@ -302,6 +325,7 @@ pub(in crate::user::syscall::linux) fn try_read(
         };
         copy(&bytes[..len], address)
     })();
+    let mut wake_ep = binding.0;
     let more = bound(binding, |slots| {
         let slot = find(slots, epoch, token)
             .filter(|s| Arc::ptr_eq(&s.backing, &backing))
@@ -310,6 +334,7 @@ pub(in crate::user::syscall::linux) fn try_read(
         if result.is_err() || peek {
             return Ok(false);
         }
+        wake_ep = slot.notify_endpoint;
         let h = header(&slot.backing);
         slot.tail = tail.wrapping_add(1);
         h.release_tail(slot.tail);
@@ -317,7 +342,7 @@ pub(in crate::user::syscall::linux) fn try_read(
         Ok(stream_wait::take(&h.space_armed))
     });
     if more == Ok(true) {
-        let _ = ipc_ops::notify_owned_endpoint(binding.0, binding.1);
+        let _ = ipc_ops::notify_owned_endpoint(wake_ep, binding.1);
     }
     Some(result)
 }

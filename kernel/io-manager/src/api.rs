@@ -462,7 +462,9 @@ pub mod gpu_rpc {
 
 pub mod network {
     pub use crate::network::{PACKET_MTU, PacketError, PacketReceiveMode, PacketTransportStatus};
-    pub use crate::io::dvm_network::{DvmTransportPublicationGuard, EndpointNetWait, PacketProgress};
+    pub use crate::io::dvm_network::{
+        DvmTransportPublicationGuard, EndpointNetWait, PacketProgress, ParkedNetWait,
+    };
 
     /// Acquire in sleepable context before the registry mutation spinlock.
     /// The authorized registrar resets predecessor authority only on commit.
@@ -512,12 +514,27 @@ pub mod network {
         crate::network::receive_mode(authorize)
     }
 
+    pub fn tx_caps(authorize: impl FnOnce() -> bool) -> Result<u64, PacketError> {
+        crate::network::tx_caps(authorize)
+    }
+
     /// Enrol the selected network progress source on this task's IPC receive.
     pub fn prepare_endpoint_net_wait(
         progress: PacketProgress,
         authorize: impl FnOnce() -> bool,
     ) -> Result<Option<EndpointNetWait>, PacketError> {
         crate::io::dvm_network::prepare_endpoint_net_wait(progress, authorize)
+    }
+
+    pub fn arm_parked_net_wait(wait: EndpointNetWait) -> ParkedNetWait {
+        crate::io::dvm_network::arm_parked_net_wait(wait)
+    }
+
+    pub fn take_parked_net_wait(
+        parked: ParkedNetWait,
+        expected_task: u64,
+    ) -> Option<EndpointNetWait> {
+        crate::io::dvm_network::take_parked_net_wait(parked, expected_task)
     }
 
     /// End a predecessor's network park without modifying the successor's lease.

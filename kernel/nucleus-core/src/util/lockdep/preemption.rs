@@ -120,6 +120,28 @@ pub fn preemption_disabled() -> bool {
     preemption_depth() != 0
 }
 
+/// Raw preemption-disable depth observed atomically for any logical CPU.
+/// Intended for lock-free cross-CPU timeout diagnostics; returns `0` when
+/// `cpu` is out of range or on non-boot-image host builds.
+#[inline]
+pub fn raw_preemption_depth_on(cpu: usize) -> usize {
+    #[cfg(rustos_boot_image)]
+    {
+        if cpu >= super::MAX_TRACKED_CPUS {
+            return 0;
+        }
+        // ORDERING: Acquire observes completed transitions before diagnostics read it.
+        CPU_LOCK_STATE[cpu]
+            .preempt_disable_depth
+            .load(Ordering::Acquire)
+    }
+    #[cfg(not(rustos_boot_image))]
+    {
+        let _ = cpu;
+        0
+    }
+}
+
 /// Take one same-CPU, IRQ-atomic snapshot of scheduler-preemption ownership.
 pub fn preemption_snapshot() -> PreemptionSnapshot {
     #[cfg(rustos_boot_image)]

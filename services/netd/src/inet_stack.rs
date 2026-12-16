@@ -13,6 +13,7 @@ use rustos_user_abi::syscall::net_broker_batch_frame;
 use rustos_user_abi::syscall::net_broker_batch_record_len;
 
 use super::*;
+use crate::tx_staging::{csum_add_bytes, csum_finish, ipv4_l4_csum};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol, EthernetRepr,
@@ -51,10 +52,117 @@ impl BudgetOutcome {
     pub(super) const IDLE: Self = Self { ingress: false, exhausted: false, tx_blocked: false };
 }
 
+pub(super) enum StackDevice {
+    Dvm(BrokerDevice),
+    Shard(ShardDevice),
+}
+
+impl StackDevice {
+    pub(super) fn loopback_rx_mut(&mut self) -> &mut VecDeque<Vec<u8>> {
+        match self {
+            Self::Dvm(d) => &mut d.loopback_rx,
+            Self::Shard(s) => &mut s.loopback_rx,
+        }
+    }
+
+    pub(super) fn loopback_pending(&self) -> bool {
+        match self {
+            Self::Dvm(d) => !d.loopback_rx.is_empty(),
+            Self::Shard(s) => !s.loopback_rx.is_empty(),
+        }
+    }
+
+    pub(super) fn errors_mut(&mut self) -> &mut inet_datagram::ErrorIngress {
+        match self {
+            Self::Dvm(d) => &mut d.errors,
+            Self::Shard(s) => &mut s.errors,
+        }
+    }
+
+    pub(super) fn set_ring_rx_enabled(&mut self, enabled: bool) {
+        if let Self::Dvm(d) = self {
+            d.ring_rx_enabled = enabled;
+        }
+    }
+
+    pub(super) fn flush_tx(&mut self) {
+        if let Self::Dvm(d) = self {
+            d.flush_tx();
+        }
+    }
+
+    pub(super) fn tx_blocked(&self) -> bool {
+        match self {
+            Self::Dvm(d) => d.tx.blocked,
+            Self::Shard(_) => false,
+        }
+    }
+
+    pub(super) fn dvm_mut(&mut self) -> Option<&mut BrokerDevice> {
+        match self {
+            Self::Dvm(d) => Some(d),
+            Self::Shard(_) => None,
+        }
+    }
+
+    pub(super) fn shard_mut(&mut self) -> Option<&mut ShardDevice> {
+        match self {
+            Self::Dvm(_) => None,
+            Self::Shard(s) => Some(s),
+        }
+    }
+}
+
+pub(super) enum StackTxToken<'a> {
+    Dvm(BrokerTxToken<'a>),
+    Shard(ShardTxToken<'a>),
+}
+
+impl TxToken for StackTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        match self {
+            Self::Dvm(tok) => tok.consume(len, f),
+            Self::Shard(tok) => tok.consume(len, f),
+        }
+    }
+}
+
+impl Device for StackDevice {
+    type RxToken<'a> = BrokerRxToken<'a>;
+    type TxToken<'a> = StackTxToken<'a>;
+
+    fn receive(
+        &mut self,
+        timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        match self {
+            Self::Dvm(d) => d.receive(timestamp).map(|(rx, tx)| (rx, StackTxToken::Dvm(tx))),
+            Self::Shard(s) => s.receive(timestamp).map(|(rx, tx)| (rx, StackTxToken::Shard(tx))),
+        }
+    }
+
+    fn transmit(&mut self, timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        match self {
+            Self::Dvm(d) => d.transmit(timestamp).map(StackTxToken::Dvm),
+            Self::Shard(s) => s.transmit(timestamp).map(StackTxToken::Shard),
+        }
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        match self {
+            Self::Dvm(d) => d.capabilities(),
+            Self::Shard(s) => s.capabilities(),
+        }
+    }
+}
+
 pub(super) struct InetStack {
     pub(super) iface: Interface,
     pub(super) sockets: SocketSet<'static>,
-    pub(super) device: BrokerDevice,
+    pub(super) device: StackDevice,
     pub(super) next_port: u16,
     /// The application no longer owns these sockets. Keep the TCP tuple
     /// until FIN completes, a staged RST takes custody, or the bound expires.
@@ -70,17 +178,33 @@ pub(super) struct ClosingSocket {
     generation: u64,
     reset_pending: bool,
     pending_tx: VecDeque<u8>,
+    port_key: Option<PortOwnerKey>,
+    flow_keys: Vec<FlowKey>,
 }
 
 impl InetStack {
-    pub(super) fn new() -> Result<Self, i32> {
+    pub(super) fn new_for_shard(shard_id: usize) -> Result<Self, i32> {
         if packet_provider_state()? != PacketProviderState::Active {
             return Err(libc::ENODEV);
         }
-        let mut device = BrokerDevice::default();
-        let mut config = SmolConfig::new(HardwareAddress::Ethernet(QEMU_USERNET_MAC));
         // TCP sequence/stack randomness must not share a deterministic boot seed.
         let seed = mint_socket_token()?;
+        Self::init_with_seed(shard_id, seed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_test_for_shard(shard_id: usize) -> Self {
+        let seed = mint_socket_token().unwrap_or(0x5eed);
+        Self::init_with_seed(shard_id, seed).expect("init test shard stack")
+    }
+
+    fn init_with_seed(shard_id: usize, seed: u64) -> Result<Self, i32> {
+        let mut device = if shard_id == 0 {
+            StackDevice::Dvm(BrokerDevice::default())
+        } else {
+            StackDevice::Shard(ShardDevice::new())
+        };
+        let mut config = SmolConfig::new(HardwareAddress::Ethernet(QEMU_USERNET_MAC));
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut device, smol_now());
         iface.update_ip_addrs(|ip_addrs| {
@@ -93,7 +217,7 @@ impl InetStack {
             .routes_mut()
             .add_default_ipv4_route(QEMU_USERNET_GATEWAY)
             .map_err(|_| libc::ENOSPC)?;
-        seed_loopback_neighbors(&mut device);
+        seed_loopback_neighbors(device.loopback_rx_mut());
         let stack = Self {
             iface,
             sockets: SocketSet::new(Vec::new()),
@@ -107,17 +231,41 @@ impl InetStack {
         Ok(stack)
     }
 
-    pub(super) fn add_tcp_socket(&mut self) -> SocketHandle {
-        let handle = self.sockets.add(new_tcp_socket(
-            INET_TCP_RX_BUFFER_CAPACITY,
-            INET_TCP_TX_BUFFER_CAPACITY,
-        ));
-        inet_tcp::forget_tcp_termination(handle);
-        handle
+    pub(super) fn take_post_unlock_frames(&mut self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        match &mut self.device {
+            StackDevice::Shard(shard) => (
+                std::mem::take(&mut shard.cross_shard_tx),
+                std::mem::take(&mut shard.ext_tx_staged),
+            ),
+            StackDevice::Dvm(_) => (Vec::new(), Vec::new()),
+        }
     }
 
-    pub(super) fn remove(&mut self, transport: InetTransport, immediate_abort: bool) {
-        self.remove_with_pending_tx(transport, immediate_abort, VecDeque::new());
+    pub(super) fn add_tcp_socket(&mut self) -> SocketHandle {
+        self.sockets.add(new_tcp_socket(
+            INET_TCP_RX_BUFFER_CAPACITY,
+            INET_TCP_TX_BUFFER_CAPACITY,
+        ))
+    }
+
+    pub(super) fn remove(
+        &mut self,
+        transport: InetTransport,
+        immediate_abort: bool,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+    ) {
+        let mut ports = Vec::new();
+        let mut flows = Vec::new();
+        self.remove_with_pending_tx(
+            transport,
+            immediate_abort,
+            VecDeque::new(),
+            terminations,
+            None,
+            Vec::new(),
+            &mut ports,
+            &mut flows,
+        );
     }
 
     pub(super) fn remove_with_pending_tx(
@@ -125,14 +273,23 @@ impl InetStack {
         transport: InetTransport,
         immediate_abort: bool,
         mut pending_tx: VecDeque<u8>,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+        port_key: Option<PortOwnerKey>,
+        flow_keys: Vec<FlowKey>,
+        retired_ports: &mut Vec<PortOwnerKey>,
+        retired_flows: &mut Vec<FlowKey>,
     ) {
         let handle = transport.handle();
         if transport.is_datagram() {
             self.sockets.remove(handle);
+            if let Some(pk) = port_key {
+                retired_ports.push(pk);
+            }
+            retired_flows.extend(flow_keys);
             return;
         }
         if self.closing.len() == INET_CLOSING_CAPACITY {
-            self.reap_closing(StdInstant::now());
+            self.reap_closing(StdInstant::now(), terminations, retired_ports, retired_flows);
         }
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
         if immediate_abort && socket.state() != tcp::State::TimeWait {
@@ -151,6 +308,8 @@ impl InetStack {
                     generation: packet_batch_generation(),
                     reset_pending: socket.state() == tcp::State::Closed,
                     pending_tx,
+                    port_key,
+                    flow_keys,
                 });
                 return;
             }
@@ -163,12 +322,16 @@ impl InetStack {
             }
         }
         self.sockets.remove(handle);
-        inet_tcp::forget_tcp_termination(handle);
+        inet_tcp::forget_tcp_termination_in(terminations, handle);
+        if let Some(pk) = port_key {
+            retired_ports.push(pk);
+        }
+        retired_flows.extend(flow_keys);
     }
 
     /// Frames this stack addressed to itself that no ingress pass delivered yet.
     pub(super) fn loopback_pending(&self) -> bool {
-        !self.device.loopback_rx.is_empty()
+        self.device.loopback_pending()
     }
 
     pub(super) fn closing_deadline(&self) -> Option<StdInstant> {
@@ -176,7 +339,7 @@ impl InetStack {
     }
 
     pub(super) fn flush_stream_egress(&mut self, now: SmolInstant) -> bool {
-        if !self.device.tx.blocked {
+        if !self.device.tx_blocked() {
             for _ in 0..NET_BROKER_BATCH_MAX_FRAMES {
                 if matches!(
                     self.iface.poll_egress(now, &mut self.device, &mut self.sockets),
@@ -187,10 +350,16 @@ impl InetStack {
             }
             self.device.flush_tx();
         }
-        self.device.tx.blocked
+        self.device.tx_blocked()
     }
 
-    fn reap_closing(&mut self, now: StdInstant) {
+    fn reap_closing(
+        &mut self,
+        now: StdInstant,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+        retired_ports: &mut Vec<PortOwnerKey>,
+        retired_flows: &mut Vec<FlowKey>,
+    ) {
         let generation = packet_batch_generation();
         let sockets = &mut self.sockets;
         self.closing.retain_mut(|closing| {
@@ -214,7 +383,11 @@ impl InetStack {
                 || (now >= closing.deadline && (closing.reset_pending || socket.state() == tcp::State::TimeWait))
             {
                 sockets.remove(closing.handle);
-                inet_tcp::forget_tcp_termination(closing.handle);
+                inet_tcp::forget_tcp_termination_in(terminations, closing.handle);
+                if let Some(pk) = closing.port_key.take() {
+                    retired_ports.push(pk);
+                }
+                retired_flows.extend(closing.flow_keys.drain(..));
                 false
             } else {
                 if now >= closing.deadline {
@@ -231,31 +404,79 @@ impl InetStack {
     /// One ingress attempt plus egress, using the same path as a full turn.
     #[cfg(test)]
     pub(super) fn poll_one(&mut self) -> (bool, bool) {
+        let mut terminations = HashMap::new();
+        let mut ports = Vec::new();
+        let mut flows = Vec::new();
+        let mut routed_tx = Vec::new();
+        let mut arp_broadcast = Vec::new();
+        let mut routed_errors = Vec::new();
         let now = StdInstant::now();
-        let (outcome, changed) = self.poll_turn(1, now, smol_instant_at(now), false);
+        let (outcome, changed) = self.poll_turn(
+            1,
+            now,
+            smol_instant_at(now),
+            false,
+            &mut terminations,
+            &mut ports,
+            &mut flows,
+            None,
+            &mut routed_tx,
+            &mut arp_broadcast,
+            &mut routed_errors,
+        );
         (outcome.ingress, changed)
     }
 
     /// Ingress may generate immediate replies directly. Other egress scans
     /// the socket set, so do that once per small RX quantum, not per frame.
-    fn poll_turn(&mut self, budget: usize, wall: StdInstant, now: SmolInstant, owner: bool) -> (BudgetOutcome, bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn poll_turn(
+        &mut self,
+        budget: usize,
+        wall: StdInstant,
+        now: SmolInstant,
+        owner: bool,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+        retired_ports: &mut Vec<PortOwnerKey>,
+        retired_flows: &mut Vec<FlowKey>,
+        routes: Option<&HashMap<FlowKey, usize>>,
+        routed_tx: &mut Vec<(usize, Vec<u8>)>,
+        arp_broadcast: &mut Vec<Vec<u8>>,
+        routed_errors: &mut Vec<(usize, inet_datagram::WireError)>,
+    ) -> (BudgetOutcome, bool) {
         let mut outcome = BudgetOutcome::IDLE;
         let mut changed = false;
         let mut left = budget;
-        self.device.rx_ring_drained = false;
+        let mut dvm_more_rx = false;
+        if let Some(dvm) = self.device.dvm_mut() {
+            dvm.rx_ring_drained = false;
+            dvm.split_loopback = routes.is_some();
+        }
         // Retire the previous session's closing tuples before any egress.
         if !self.closing.is_empty() {
-            self.reap_closing(wall);
+            self.reap_closing(wall, terminations, retired_ports, retired_flows);
         }
         // The retained suffix goes first, even when the stack itself has
         // no more protocol work scheduled.
-        if self.device.tx.blocked {
+        if self.device.tx_blocked() {
             self.device.flush_tx();
+        }
+        if let (Some(routes_map), Some(dvm)) = (routes, self.device.dvm_mut()) {
+            if dvm.ring_rx_enabled && !dvm.tx.blocked && left != 0 {
+                dvm_more_rx = dvm.drain_dvm_rx_for_routing(
+                    left,
+                    routes_map,
+                    routed_tx,
+                    arp_broadcast,
+                    routed_errors,
+                );
+            }
+            dvm.ring_rx_enabled = false;
         }
         if left != 0 {
             self.iface.poll_maintenance(now);
         }
-        while left != 0 && !self.device.tx.blocked {
+        while left != 0 && !self.device.tx_blocked() {
             let mut drained = false;
             for _ in 0..left.min(NET_BROKER_BATCH_MAX_FRAMES) {
                 let ingress = self.iface.poll_ingress_single(now, &mut self.device, &mut self.sockets);
@@ -268,7 +489,7 @@ impl InetStack {
                 if poll_turn_changes_readiness(ingress, PollResult::None) {
                     // Keep TCP terminal observations in ingress order: a
                     // following frame must not hide an intermediate transition.
-                    inet_tcp::observe_tcp_states(&self.sockets);
+                    inet_tcp::observe_tcp_states_in(terminations, &self.sockets);
                     changed = true;
                 }
             }
@@ -283,39 +504,48 @@ impl InetStack {
             if sent_or_changed {
                 changed = true;
             }
+            if let (Some(routes_map), Some(dvm)) = (routes, self.device.dvm_mut()) {
+                dvm.route_reflected_out(routes_map, routed_tx);
+            }
             // Frames staged by ingress replies or egress (a new connection's
             // SYN, ACKs) leave now, not after the rest of this turn's receive
             // budget: a turn can chew through hundreds of frames of another
             // flow, and a SYN held behind them delays that handshake by the
             // whole turn.
-            if !self.device.tx.blocked {
+            if !self.device.tx_blocked() {
                 self.device.flush_tx();
             }
             // An egress pass can reflect a packet into loopback even when
             // ingress just saw empty. Count that towards the same RX budget.
-            outcome.exhausted = !drained || !self.device.loopback_rx.is_empty();
-            if drained && self.device.loopback_rx.is_empty() {
+            outcome.exhausted = !drained || dvm_more_rx || self.device.loopback_pending();
+            if drained && !self.device.loopback_pending() {
                 break;
             }
         }
-        if !self.device.tx.blocked {
+        if let Some(dvm) = self.device.dvm_mut() {
+            if routes.is_some() {
+                dvm.ring_rx_enabled = true;
+                dvm.split_loopback = false;
+            }
+        }
+        if !self.device.tx_blocked() {
             self.device.flush_tx();
         }
         if !self.closing.is_empty() {
-            self.reap_closing(wall);
+            self.reap_closing(wall, terminations, retired_ports, retired_flows);
         }
-        outcome.tx_blocked = self.device.tx.blocked;
+        outcome.tx_blocked = self.device.tx_blocked();
         // smoltcp needs a TX token even to accept ingress. When staging is
         // blocked, wait for TX progress instead of spinning on RX backlog.
         outcome.exhausted &= !outcome.tx_blocked;
-        changed |= self.device.errors.len() != 0;
+        changed |= self.device.errors_mut().len() != 0;
         let timer_sweep_due = left != budget
             && wall.saturating_duration_since(self.last_timer_sweep) >= INET_TIMER_SWEEP_INTERVAL;
         // The owner also visits timer-only transitions, for which smoltcp
         // may report no packet/state change. Local loopback retains its
         // existing periodic sweep without requiring an owner turn.
         if (owner && changed) || timer_sweep_due {
-            inet_tcp::observe_tcp_states(&self.sockets);
+            inet_tcp::observe_tcp_states_in(terminations, &self.sockets);
         }
         self.readiness_dirty |= owner || changed || timer_sweep_due;
         if timer_sweep_due {
@@ -328,21 +558,106 @@ impl InetStack {
     /// reset) without reading the packet ring: frames this stack addressed to
     /// itself are delivered, external frames wait for the stack owner's turn.
     pub(super) fn settle_local(&mut self, budget: usize) {
-        self.device.ring_rx_enabled = false;
-        self.poll_budget(budget);
-        self.device.ring_rx_enabled = true;
+        let mut terminations = HashMap::new();
+        self.settle_local_in(budget, &mut terminations);
+    }
+
+    pub(super) fn settle_local_in(
+        &mut self,
+        budget: usize,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+    ) {
+        self.device.set_ring_rx_enabled(false);
+        self.poll_budget(budget, terminations);
+        self.device.set_ring_rx_enabled(true);
     }
 
     /// Runs up to `budget` poll turns. `ingress` is whether any turn consumed a
     /// frame, independently of readiness; `exhausted` is whether the budget
     /// ran out while frames were still arriving, so more may be waiting.
-    pub(super) fn poll_budget(&mut self, budget: usize) -> BudgetOutcome {
+    pub(super) fn poll_budget(
+        &mut self,
+        budget: usize,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+    ) -> BudgetOutcome {
         let wall = StdInstant::now();
-        self.poll_turn(budget, wall, smol_instant_at(wall), false).0
+        let mut ports = Vec::new();
+        let mut flows = Vec::new();
+        let mut routed_tx = Vec::new();
+        let mut arp_broadcast = Vec::new();
+        let mut routed_errors = Vec::new();
+        self.poll_turn(
+            budget,
+            wall,
+            smol_instant_at(wall),
+            false,
+            terminations,
+            &mut ports,
+            &mut flows,
+            None,
+            &mut routed_tx,
+            &mut arp_broadcast,
+            &mut routed_errors,
+        )
+        .0
     }
 
-    pub(super) fn poll_owner_budget_at(&mut self, budget: usize, wall: StdInstant, smol: SmolInstant) -> BudgetOutcome {
-        self.poll_turn(budget, wall, smol, true).0
+    pub(super) fn poll_owner_budget_at(
+        &mut self,
+        budget: usize,
+        wall: StdInstant,
+        smol: SmolInstant,
+    ) -> BudgetOutcome {
+        let mut terminations = HashMap::new();
+        let mut ports = Vec::new();
+        let mut flows = Vec::new();
+        let mut routed_tx = Vec::new();
+        let mut arp_broadcast = Vec::new();
+        let mut routed_errors = Vec::new();
+        self.poll_turn(
+            budget,
+            wall,
+            smol,
+            true,
+            &mut terminations,
+            &mut ports,
+            &mut flows,
+            None,
+            &mut routed_tx,
+            &mut arp_broadcast,
+            &mut routed_errors,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn poll_owner_budget_routed(
+        &mut self,
+        budget: usize,
+        wall: StdInstant,
+        smol: SmolInstant,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+        retired_ports: &mut Vec<PortOwnerKey>,
+        retired_flows: &mut Vec<FlowKey>,
+        routes: Option<&HashMap<FlowKey, usize>>,
+        routed_tx: &mut Vec<(usize, Vec<u8>)>,
+        arp_broadcast: &mut Vec<Vec<u8>>,
+        routed_errors: &mut Vec<(usize, inet_datagram::WireError)>,
+    ) -> BudgetOutcome {
+        self.poll_turn(
+            budget,
+            wall,
+            smol,
+            true,
+            terminations,
+            retired_ports,
+            retired_flows,
+            routes,
+            routed_tx,
+            arp_broadcast,
+            routed_errors,
+        )
+        .0
     }
 
     pub(super) fn next_ephemeral_port(&mut self) -> Option<u16> {
@@ -384,7 +699,7 @@ pub(super) fn poll_turn_changes_readiness(ingress: PollIngressSingleResult, egre
         || matches!(egress, PollResult::SocketStateChanged)
 }
 
-fn submit_staged_frames(records: &[u8], frames: usize, mapped: bool) -> Option<usize> {
+pub(super) fn submit_staged_frames(records: &[u8], frames: usize, mapped: bool) -> Option<usize> {
     let result = if mapped {
         packet_tx_batch_mapped(records.len(), frames)
     } else {
@@ -406,20 +721,28 @@ pub(super) struct BrokerDevice {
     rx_left: usize,
     /// `packet_provider::packet_batch_generation` when `rx_batch` was filled.
     rx_generation: u64,
-    tx: crate::tx_staging::TxStaging,
+    pub(super) tx: crate::tx_staging::TxStaging,
     pub(super) loopback_rx: VecDeque<Vec<u8>>,
+    pub(super) reflected_out: Vec<Vec<u8>>,
+    pub(super) split_loopback: bool,
     pub(super) errors: inet_datagram::ErrorIngress,
     /// Whether `receive` may refill from the packet ring. Only the stack
     /// owner's turn reads the ring; `settle_local` clears it so a request can
     /// finish loopback work without a broker call.
     ring_rx_enabled: bool,
     rx_ring_drained: bool,
+    cached_tx_gso: bool,
+    next_tx_caps_probe: Option<StdInstant>,
 }
+
+// timing(hardware): bounded retry interval while waiting for DVM TX capabilities.
+const TX_CAPS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 impl Default for BrokerDevice {
     fn default() -> Self {
         let generation = packet_batch_generation();
-        let (rx_batch, tx) = match map_packet_batch_arena() {
+        let gso = refresh_tx_caps();
+        let (rx_batch, mut tx) = match map_packet_batch_arena() {
             Some(arena) => (
                 crate::tx_staging::BatchBuffer::new_mapped(
                     arena.ptr_at(rustos_user_abi::syscall::NET_BROKER_BATCH_RX_OFFSET),
@@ -441,9 +764,12 @@ impl Default for BrokerDevice {
                 crate::tx_staging::TxStaging::new(generation),
             ),
         };
+        tx.gso_enabled = gso;
         Self {
             ring_rx_enabled: true,
             rx_ring_drained: false,
+            cached_tx_gso: gso,
+            next_tx_caps_probe: (!gso).then(|| StdInstant::now() + TX_CAPS_PROBE_INTERVAL),
             rx_batch,
             rx_pos: 0,
             rx_end: 0,
@@ -451,15 +777,104 @@ impl Default for BrokerDevice {
             rx_generation: 0,
             tx,
             loopback_rx: VecDeque::new(),
+            reflected_out: Vec::new(),
+            split_loopback: false,
             errors: inet_datagram::ErrorIngress::default(),
         }
     }
 }
 
 impl BrokerDevice {
+    pub(super) fn sync_tx_gso_cap(&mut self, allow_probe: bool) {
+        if allow_probe
+            && !tx_gso_enabled()
+            && self.next_tx_caps_probe.is_some_and(|t| StdInstant::now() >= t)
+        {
+            let enabled = refresh_tx_caps();
+            self.next_tx_caps_probe =
+                (!enabled).then(|| StdInstant::now() + TX_CAPS_PROBE_INTERVAL);
+        }
+        let enabled = tx_gso_enabled();
+        if enabled != self.cached_tx_gso && self.tx.open_gso.is_none() && !self.tx.blocked {
+            self.cached_tx_gso = enabled;
+            self.tx.gso_enabled = enabled;
+        }
+    }
+
     fn flush_tx(&mut self) {
         let mapped = self.tx.records.is_mapped();
         self.tx.flush(packet_batch_generation(), |r, f| submit_staged_frames(r, f, mapped));
+        self.sync_tx_gso_cap(true);
+    }
+
+    pub(super) fn drain_dvm_rx_for_routing(
+        &mut self,
+        budget: usize,
+        routes: &HashMap<FlowKey, usize>,
+        routed_tx: &mut Vec<(usize, Vec<u8>)>,
+        arp_broadcast: &mut Vec<Vec<u8>>,
+        routed_errors: &mut Vec<(usize, inet_datagram::WireError)>,
+    ) -> bool {
+        let mapped = self.tx.records.is_mapped();
+        if !self.tx.offer(packet_batch_generation(), |r, f| {
+            submit_staged_frames(r, f, mapped)
+        }) {
+            return false;
+        }
+        for _ in 0..budget {
+            let range = loop {
+                let Some(candidate) = self.next_ring_frame() else {
+                    return !self.rx_ring_drained;
+                };
+                if verify_rx_frame_checksum(&self.rx_batch[candidate.clone()]) {
+                    break candidate;
+                }
+            };
+            let frame = &self.rx_batch[range];
+            if let Some(err) = inet_datagram::ErrorIngress::capture_wire(frame) {
+                let target = inner_udp_4tuple(&err.bytes)
+                    .map_or(0, |(local, remote)| lookup_packet_in(routes, 17, local, remote));
+                if target == 0 {
+                    self.errors.push_captured(err);
+                } else {
+                    routed_errors.push((target, err));
+                }
+            }
+            match classify_frame(frame) {
+                FrameClass::ArpReplyOrNa => {
+                    let owned = frame.to_vec();
+                    arp_broadcast.push(owned.clone());
+                    self.loopback_rx.push_back(owned);
+                }
+                FrameClass::IpTransport { proto, src, dst } => {
+                    let target = lookup_packet_in(routes, proto, dst, src);
+                    if target == 0 {
+                        self.loopback_rx.push_back(frame.to_vec());
+                    } else {
+                        routed_tx.push((target, frame.to_vec()));
+                    }
+                }
+                FrameClass::Other => {
+                    self.loopback_rx.push_back(frame.to_vec());
+                }
+            }
+        }
+        !self.rx_ring_drained
+    }
+
+    fn route_reflected_out(
+        &mut self,
+        routes: &HashMap<FlowKey, usize>,
+        routed_tx: &mut Vec<(usize, Vec<u8>)>,
+    ) {
+        for frame in self.reflected_out.drain(..) {
+            let target = route_frame_with(routes, &frame);
+            if target == 0 {
+                self.loopback_rx.push_back(frame);
+            } else {
+                routed_tx.push((target, frame));
+            }
+        }
     }
 
     /// Next external frame as a range of `rx_batch`, refilling it from the
@@ -511,6 +926,8 @@ pub(super) enum BrokerRxToken<'a> {
 
 pub(super) struct BrokerTxToken<'a> {
     loopback_rx: &'a mut VecDeque<Vec<u8>>,
+    reflected_out: &'a mut Vec<Vec<u8>>,
+    split_loopback: bool,
     tx: &'a mut crate::tx_staging::TxStaging,
 }
 
@@ -522,6 +939,7 @@ impl Device for BrokerDevice {
         &mut self,
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.sync_tx_gso_cap(false);
         let mapped = self.tx.records.is_mapped();
         if !self.tx.offer(packet_batch_generation(), |r, f| {
             submit_staged_frames(r, f, mapped)
@@ -535,6 +953,8 @@ impl Device for BrokerDevice {
                 BrokerRxToken::Owned(frame),
                 BrokerTxToken {
                     loopback_rx: &mut self.loopback_rx,
+                    reflected_out: &mut self.reflected_out,
+                    split_loopback: self.split_loopback,
                     tx: &mut self.tx,
                 },
             ));
@@ -553,12 +973,15 @@ impl Device for BrokerDevice {
             BrokerRxToken::Borrowed(&self.rx_batch[range]),
             BrokerTxToken {
                 loopback_rx: &mut self.loopback_rx,
+                reflected_out: &mut self.reflected_out,
+                split_loopback: self.split_loopback,
                 tx: &mut self.tx,
             },
         ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        self.sync_tx_gso_cap(false);
         let mapped = self.tx.records.is_mapped();
         if !self.tx.offer(packet_batch_generation(), |r, f| {
             submit_staged_frames(r, f, mapped)
@@ -567,6 +990,8 @@ impl Device for BrokerDevice {
         }
         Some(BrokerTxToken {
             loopback_rx: &mut self.loopback_rx,
+            reflected_out: &mut self.reflected_out,
+            split_loopback: self.split_loopback,
             tx: &mut self.tx,
         })
     }
@@ -592,7 +1017,7 @@ impl RxToken for BrokerRxToken<'_> {
     }
 }
 
-pub(super) fn seed_loopback_neighbors(device: &mut BrokerDevice) {
+pub(super) fn seed_loopback_neighbors(loopback_rx: &mut VecDeque<Vec<u8>>) {
     let push_arp = |queue: &mut VecDeque<Vec<u8>>, src_ip: Ipv4Address| {
         let arp_repr = ArpRepr::EthernetIpv4 {
             operation: ArpOperation::Reply,
@@ -646,14 +1071,14 @@ pub(super) fn seed_loopback_neighbors(device: &mut BrokerDevice) {
         );
         queue.push_back(frame);
     };
-    push_arp(&mut device.loopback_rx, Ipv4Address::LOCALHOST);
-    push_arp(&mut device.loopback_rx, QEMU_USERNET_ADDR);
-    push_na(&mut device.loopback_rx, Ipv6Address::LOCALHOST);
-    push_na(&mut device.loopback_rx, LINK_LOCAL_IPV6);
+    push_arp(loopback_rx, Ipv4Address::LOCALHOST);
+    push_arp(loopback_rx, QEMU_USERNET_ADDR);
+    push_na(loopback_rx, Ipv6Address::LOCALHOST);
+    push_na(loopback_rx, LINK_LOCAL_IPV6);
 }
 
 /// Whether `frame` is a TCP or UDP segment addressed to this stack.
-fn is_local_tcp_or_udp(frame: &[u8]) -> bool {
+pub(super) fn is_local_tcp_or_udp(frame: &[u8]) -> bool {
     let Ok(eth) = EthernetFrame::new_checked(frame) else {
         return false;
     };
@@ -670,7 +1095,7 @@ fn is_local_tcp_or_udp(frame: &[u8]) -> bool {
     }
 }
 
-fn maybe_reflect_loopback(frame: &[u8], loopback_rx: &mut VecDeque<Vec<u8>>) -> bool {
+pub(super) fn maybe_reflect_loopback(frame: &[u8], loopback_rx: &mut VecDeque<Vec<u8>>) -> bool {
     let Ok(eth) = EthernetFrame::new_checked(frame) else {
         return false;
     };
@@ -792,52 +1217,6 @@ fn maybe_reflect_loopback(frame: &[u8], loopback_rx: &mut VecDeque<Vec<u8>>) -> 
 }
 
 #[inline(always)]
-fn csum_add_bytes(data: &[u8]) -> u64 {
-    let mut s0 = 0_u64;
-    let mut s1 = 0_u64;
-    let mut s2 = 0_u64;
-    let mut s3 = 0_u64;
-    let mut blocks = data.chunks_exact(16);
-    for blk in blocks.by_ref() {
-        s0 = s0.wrapping_add(u64::from(u32::from_ne_bytes([blk[0], blk[1], blk[2], blk[3]])));
-        s1 = s1.wrapping_add(u64::from(u32::from_ne_bytes([blk[4], blk[5], blk[6], blk[7]])));
-        s2 = s2.wrapping_add(u64::from(u32::from_ne_bytes([blk[8], blk[9], blk[10], blk[11]])));
-        s3 = s3.wrapping_add(u64::from(u32::from_ne_bytes([blk[12], blk[13], blk[14], blk[15]])));
-    }
-    let mut sum = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-    let mut words = blocks.remainder().chunks_exact(4);
-    for w in words.by_ref() {
-        sum = sum.wrapping_add(u64::from(u32::from_ne_bytes([w[0], w[1], w[2], w[3]])));
-    }
-    let mut pairs = words.remainder().chunks_exact(2);
-    for p in pairs.by_ref() {
-        sum = sum.wrapping_add(u64::from(u16::from_ne_bytes([p[0], p[1]])));
-    }
-    if let Some(&last) = pairs.remainder().first() {
-        sum = sum.wrapping_add(u64::from(u16::from_ne_bytes([last, 0])));
-    }
-    sum
-}
-
-#[inline(always)]
-fn csum_finish(acc: u64) -> u16 {
-    let mut s = (acc & 0xffff_ffff) + (acc >> 32);
-    s = (s & 0xffff) + ((s >> 16) & 0xffff) + (s >> 32);
-    s = (s & 0xffff) + (s >> 16);
-    s = (s & 0xffff) + (s >> 16);
-    (s as u16).to_be()
-}
-
-#[inline(always)]
-fn ipv4_l4_csum(ip_addrs: &[u8], proto: u8, l4: &[u8]) -> u16 {
-    let pseudo = u64::from(u32::from_ne_bytes([ip_addrs[0], ip_addrs[1], ip_addrs[2], ip_addrs[3]]))
-        + u64::from(u32::from_ne_bytes([ip_addrs[4], ip_addrs[5], ip_addrs[6], ip_addrs[7]]))
-        + u64::from(u16::from_ne_bytes([0, proto]))
-        + u64::from(u16::from_ne_bytes((l4.len() as u16).to_be_bytes()));
-    csum_finish(pseudo + csum_add_bytes(l4))
-}
-
-#[inline(always)]
 fn ipv6_l4_csum(ip_addrs: &[u8], next_hdr: u8, l4: &[u8]) -> u16 {
     let pseudo = csum_add_bytes(ip_addrs)
         + u64::from(u32::from_ne_bytes((l4.len() as u32).to_be_bytes()))
@@ -905,7 +1284,7 @@ fn verify_rx_frame_checksum(frame: &[u8]) -> bool {
     }
 }
 
-fn fill_tx_frame_checksum(frame: &mut [u8]) {
+pub(super) fn fill_tx_frame_checksum(frame: &mut [u8]) {
     if frame.len() < 14 {
         return;
     }
@@ -996,15 +1375,28 @@ impl TxToken for BrokerTxToken<'_> {
         F: FnOnce(&mut [u8]) -> R,
     {
         let len = len.min(NET_BROKER_PACKET_MTU);
+        let gso_enabled = self.tx.gso_enabled;
         self.tx.stage(len, |frame| {
             let result = f(frame);
+            let mut local = VecDeque::new();
+            let reflected = maybe_reflect_loopback(frame, &mut local);
             // A TCP/UDP segment this stack sends itself is never verified:
             // smoltcp ignores checksums and its bytes never reach a wire or an
             // application. ICMP keeps one: ping sockets return the header.
-            if !is_local_tcp_or_udp(frame) {
+            if !reflected
+                && !is_local_tcp_or_udp(frame)
+                && !(gso_enabled && crate::tx_staging::is_gso_candidate(frame))
+            {
                 fill_tx_frame_checksum(frame);
             }
-            (result, !maybe_reflect_loopback(frame, self.loopback_rx))
+            while let Some(item) = local.pop_front() {
+                if self.split_loopback && matches!(classify_frame(&item), FrameClass::IpTransport { .. }) {
+                    self.reflected_out.push(item);
+                } else {
+                    self.loopback_rx.push_back(item);
+                }
+            }
+            (result, !reflected)
         })
     }
 }
@@ -1059,7 +1451,7 @@ mod tests {
         let mut stack = InetStack {
             iface,
             sockets: SocketSet::new(Vec::new()),
-            device,
+            device: StackDevice::Dvm(device),
             next_port: 49152,
             closing: Vec::new(),
             readiness_dirty: false,
@@ -1067,10 +1459,10 @@ mod tests {
         };
         let first = stack.poll_owner_budget_at(budget, wall, now);
         assert!(first.ingress && first.exhausted);
-        assert_eq!(stack.device.loopback_rx.len(), 1);
+        assert_eq!(stack.device.dvm_mut().unwrap().loopback_rx.len(), 1);
         let next = stack.poll_owner_budget_at(budget, wall, now);
         assert!(next.ingress && !next.exhausted);
-        assert!(stack.device.loopback_rx.is_empty());
+        assert!(stack.device.dvm_mut().unwrap().loopback_rx.is_empty());
     }
 
     fn loopback_test_stack(wall: StdInstant, now: SmolInstant) -> InetStack {
@@ -1081,11 +1473,11 @@ mod tests {
             let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv4(QEMU_USERNET_ADDR), 24));
             let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::LOCALHOST), 8));
         });
-        seed_loopback_neighbors(&mut device);
+        seed_loopback_neighbors(&mut device.loopback_rx);
         let mut stack = InetStack {
             iface,
             sockets: SocketSet::new(Vec::new()),
-            device,
+            device: StackDevice::Dvm(device),
             next_port: 49152,
             closing: Vec::new(),
             readiness_dirty: false,
@@ -1171,14 +1563,15 @@ mod tests {
         let now = smol_instant_at(wall);
         let mut device = BrokerDevice::default();
         device.ring_rx_enabled = false;
-        seed_loopback_neighbors(&mut device);
+        seed_loopback_neighbors(&mut device.loopback_rx);
         let mut iface = Interface::new(SmolConfig::new(HardwareAddress::Ethernet(QEMU_USERNET_MAC)), &mut device, now);
         iface.update_ip_addrs(|addrs| {
             addrs.push(IpCidr::new(IpAddress::Ipv4(QEMU_USERNET_ADDR), 24)).unwrap();
             addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8)).unwrap();
         });
+        let mut terminations = HashMap::new();
         let mut stack = InetStack {
-            iface, device, sockets: SocketSet::new(Vec::new()),
+            iface, device: StackDevice::Dvm(device), sockets: SocketSet::new(Vec::new()),
             next_port: 50000, closing: Vec::new(), readiness_dirty: false, last_timer_sweep: wall,
         };
         let server = stack.add_tcp_socket();
@@ -1189,18 +1582,20 @@ mod tests {
         stack.poll_owner_budget_at(16, wall, now);
         assert_eq!(stack.sockets.get::<tcp::Socket>(handle).state(), tcp::State::Established);
         let generation = packet_batch_generation();
-        stack.device.tx.stage(64, |buf| { buf.fill(0x11); ((), true) });
-        stack.device.tx.flush(generation, |_, _| Some(0));
-        stack.remove(InetTransport::Tcp(handle), true);
-        stack.reap_closing(wall);
+        stack.device.dvm_mut().unwrap().tx.stage(64, |buf| { buf.fill(0x11); ((), true) });
+        stack.device.dvm_mut().unwrap().tx.flush(generation, |_, _| Some(0));
+        stack.remove(InetTransport::Tcp(handle), true, &mut terminations);
+        let mut ports = Vec::new();
+        let mut flows = Vec::new();
+        stack.reap_closing(wall, &mut terminations, &mut ports, &mut flows);
         assert_eq!(stack.closing.len(), 1);
         assert!(stack.sockets.get::<tcp::Socket>(handle).remote_endpoint().is_some());
         assert_eq!(stack.next_ephemeral_port(), Some(50001), "pending reset owns its port");
 
         // Return credit without opening a broker on the test host. The next
         // egress can stage the loopback RST before reaping the socket.
-        stack.device.tx.flush(generation, |_, count| Some(count));
-        stack.poll_owner_budget_at(8, wall, now);
+        stack.device.dvm_mut().unwrap().tx.flush(generation, |_, count| Some(count));
+        stack.poll_owner_budget_routed(8, wall, now, &mut terminations, &mut ports, &mut flows, None, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
         assert_eq!(stack.sockets.get::<tcp::Socket>(server).state(), tcp::State::Closed);
         assert!(stack.closing.is_empty());
         assert!(!stack.sockets.iter().any(|(id, _)| id == handle));
@@ -1315,5 +1710,45 @@ mod tests {
             let tcp6 = smoltcp::wire::TcpPacket::new_checked(ip6.payload()).unwrap();
             assert!(tcp6.verify_checksum(&ip6.src_addr().into(), &ip6.dst_addr().into()));
         }
+    }
+
+    #[test]
+    fn broker_device_coalesces_external_tcp_segments_and_reflects_loopback() {
+        use rustos_user_abi::syscall::{NetBrokerTxRecord, net_broker_tx_batch_record};
+        let mut device = BrokerDevice::default();
+        device.tx.gso_enabled = true;
+        let now = SmolInstant::from_millis(0);
+        let emit_tcp = |dev: &mut BrokerDevice, dst_ip: [u8; 4], seq: u32, fill: u8| {
+            let token = dev.transmit(now).unwrap();
+            token.consume(54 + 1460, |frame| {
+                frame[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+                frame[14] = 0x45;
+                frame[16..18].copy_from_slice(&((20 + 20 + 1460) as u16).to_be_bytes());
+                frame[20..22].copy_from_slice(&0x4000_u16.to_be_bytes());
+                frame[22] = 64;
+                frame[23] = 6;
+                frame[26..30].copy_from_slice(&QEMU_USERNET_ADDR.octets());
+                frame[30..34].copy_from_slice(&dst_ip);
+                frame[34..36].copy_from_slice(&50000_u16.to_be_bytes());
+                frame[36..38].copy_from_slice(&80_u16.to_be_bytes());
+                frame[38..42].copy_from_slice(&seq.to_be_bytes());
+                frame[46] = 0x50;
+                frame[47] = 0x10;
+                frame[54..].fill(fill);
+            });
+        };
+        emit_tcp(&mut device, [93, 184, 216, 34], 1000, 0x11);
+        emit_tcp(&mut device, QEMU_USERNET_ADDR.octets(), 2460, 0x99);
+        emit_tcp(&mut device, [93, 184, 216, 34], 2460, 0x22);
+        assert_eq!(device.loopback_rx.len(), 1);
+        assert!(device.loopback_rx[0][54..].iter().all(|&b| b == 0x99));
+        let generation = device.tx.generation;
+        device.tx.flush(generation, |records, frames| {
+            assert_eq!(frames, 1);
+            let (rec, end) = net_broker_tx_batch_record(records, 0).unwrap();
+            assert_eq!(end, records.len());
+            assert!(matches!(rec, NetBrokerTxRecord::Gso { ref frame, .. } if frame.len() == 54 + 2 * 1460));
+            Some(1)
+        });
     }
 }

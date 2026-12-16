@@ -170,18 +170,26 @@ timeout cannot bound service-side resource ownership. See the official
 [seL4 MCS documentation](https://docs.sel4.systems/Tutorials/mcs), and
 [QNX message-passing documentation](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc.html).
 
-One netd request receiver (`NETD_REQUEST_WORKERS = 1`) is also the INET stack
-owner, so a request and its packet work never cross a thread. Blocking INET
-send/recv/`recvmsg`/`sendmsg` and INET `POLL_SOCKET` waits are first attempted
-once on that receiver; a request that can complete now (a datagram fits, data
-or readiness is present) replies inline exactly like its nonblocking twin.
-Only `EAGAIN` (or an empty poll mask) hands the request and its reply
-capability to a separate fixed eight-worker pool, which samples the state epoch
-and attempts again before it waits, so a change racing the hand-off is not lost
-(Loom/Shuttle `p3-blocking-inline-handoff`). CONNECT always goes to the pool:
-a second `connect` is not idempotent. Workers release the shared
-network-state lock between event-driven retries; there is no thread-per-request
-fallback.
+On multi-CPU boots `netd` shards the INET stack (`sharding`) across `Shard 0`
+(Control/DVM ingress & TX/listeners/ARP/ND/ICMP/`AF_NETLINK`) and `1..N` data
+shards (`N = clamp(cpu_count, 1, 8)`, collapsing to `Shard 0` when single-CPU),
+with `request_worker_count(N)` IPC receivers (`1` on 1-shard, `clamp(N, 2, 4)`
+on multi-shard), a global lock-ordered `SocketDirectory -> PortRegistry ->
+FlowRouteTable -> at most one ShardState`, shared global `SlotPool`s for the
+`16` stream and `32` UDP-RX ring slots, and dedicated per-shard stream/UDP-RX
+wake endpoints (`NET_RECV_WAIT_STREAM_TX_ONLY`). On 1-CPU boots one receiver is
+also the `Shard 0` stack owner, so a request and its packet work never cross a
+thread. Accepted TCP loopback connections migrate onto the same canonical
+4-tuple shard as the client so `fuse_local_streams` stays intra-shard. Blocking
+INET send/recv/`recvmsg`/`sendmsg` and INET `POLL_SOCKET` waits are first
+attempted once on the receiving worker; a request that can complete now (a
+datagram fits, data or readiness is present) replies inline exactly like its
+nonblocking twin. Only `EAGAIN` (or an empty poll mask) hands the request and its
+reply capability to a separate fixed eight-worker pool, which samples the state
+epoch and attempts again before it waits, so a change racing the hand-off is not
+lost (Loom/Shuttle `p3-blocking-inline-handoff`). CONNECT always goes to the
+pool: a second `connect` is not idempotent. Workers release the shard state lock
+between event-driven retries; there is no thread-per-request fallback.
 
 A request owes the stack owner a turn only when it can produce packets. UDP
 and ICMP queries and receives only move a datagram (or an ICMP error) out of

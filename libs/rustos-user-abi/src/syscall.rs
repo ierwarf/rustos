@@ -9,6 +9,7 @@ mod ipc_reply_recv;
 mod ipc_handle_receive;
 mod ipc_registers;
 mod ipc_fast_buffer;
+mod netd_compact;
 mod pager_fault;
 mod frame_source;
 mod file_lock;
@@ -31,6 +32,7 @@ pub use ipc_reply_recv::*;
 pub use ipc_handle_receive::*;
 pub use ipc_registers::*;
 pub use ipc_fast_buffer::*;
+pub use netd_compact::*;
 pub use pager_fault::*;
 pub use frame_source::*;
 pub use file_lock::*;
@@ -1772,6 +1774,98 @@ pub const NET_BROKER_OP_PACKET_LEASE_RESET: u16 = 0x8006;
 /// Declare how the attachment signals receive progress (all arguments zero).
 /// Returns `NET_BROKER_PACKET_RX_MODE_*`; `NoDevice` while no aperture exists.
 pub const NET_BROKER_OP_PACKET_RX_MODE: u16 = 0x8008;
+/// Query DVM TX offload capabilities (all arguments zero).
+/// Returns a bitmask of `NET_BROKER_TX_CAP_*`.
+pub const NET_BROKER_OP_PACKET_TX_CAPS: u16 = 0x8009;
+pub const NET_BROKER_TX_CAP_GSO_TCPV4: u64 = 1 << 0;
+/// Bit 31 of the batch record length word marks a TX GSO superpacket record:
+/// `[len | NET_BROKER_BATCH_FLAG_GSO: u32][NetBrokerTxGsoHeader][frame][0..3 pad]`.
+pub const NET_BROKER_BATCH_FLAG_GSO: u32 = 1 << 31;
+pub const NET_BROKER_PACKET_GSO_MAX_BYTES: usize = 65_536;
+pub const NET_BROKER_TX_GSO_HEADER_BYTES: usize = 12;
+pub const NET_BROKER_TX_GSO_FLAG_TCPV4: u16 = 1 << 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NetBrokerTxGsoHeader {
+    pub gso_size: u16,
+    pub hdr_len: u16,
+    pub csum_start: u16,
+    pub csum_offset: u16,
+    pub flags: u16,
+    pub reserved: u16,
+}
+
+const _: () = assert!(size_of::<NetBrokerTxGsoHeader>() == NET_BROKER_TX_GSO_HEADER_BYTES);
+
+impl NetBrokerTxGsoHeader {
+    pub fn encode(self) -> [u8; NET_BROKER_TX_GSO_HEADER_BYTES] {
+        let mut bytes = [0_u8; NET_BROKER_TX_GSO_HEADER_BYTES];
+        bytes[0..2].copy_from_slice(&self.gso_size.to_le_bytes());
+        bytes[2..4].copy_from_slice(&self.hdr_len.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.csum_start.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.csum_offset.to_le_bytes());
+        bytes[8..10].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[10..12].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; NET_BROKER_TX_GSO_HEADER_BYTES]) -> Self {
+        Self {
+            gso_size: u16::from_le_bytes([bytes[0], bytes[1]]),
+            hdr_len: u16::from_le_bytes([bytes[2], bytes[3]]),
+            csum_start: u16::from_le_bytes([bytes[4], bytes[5]]),
+            csum_offset: u16::from_le_bytes([bytes[6], bytes[7]]),
+            flags: u16::from_le_bytes([bytes[8], bytes[9]]),
+            reserved: u16::from_le_bytes([bytes[10], bytes[11]]),
+        }
+    }
+}
+
+pub const fn net_broker_tx_gso_record_len(frame_len: usize) -> usize {
+    NET_BROKER_BATCH_RECORD_HEADER + NET_BROKER_TX_GSO_HEADER_BYTES + ((frame_len + 3) & !3)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NetBrokerTxRecord {
+    Frame(core::ops::Range<usize>),
+    Gso {
+        header: NetBrokerTxGsoHeader,
+        frame: core::ops::Range<usize>,
+    },
+}
+
+/// Parses either a standard frame record or a GSO superpacket record starting
+/// at `offset` in a TX batch buffer.
+pub fn net_broker_tx_batch_record(
+    buf: &[u8],
+    offset: usize,
+) -> Option<(NetBrokerTxRecord, usize)> {
+    let header_end = offset.checked_add(NET_BROKER_BATCH_RECORD_HEADER)?;
+    let raw_len = u32::from_le_bytes(buf.get(offset..header_end)?.try_into().ok()?);
+    if raw_len & NET_BROKER_BATCH_FLAG_GSO == 0 {
+        let len = raw_len as usize;
+        if len == 0 || len > NET_BROKER_PACKET_MTU {
+            return None;
+        }
+        let frame_end = header_end.checked_add(len)?;
+        let next = offset.checked_add(net_broker_batch_record_len(len))?;
+        return (frame_end <= buf.len() && next <= buf.len())
+            .then_some((NetBrokerTxRecord::Frame(header_end..frame_end), next));
+    }
+    let len = (raw_len & !NET_BROKER_BATCH_FLAG_GSO) as usize;
+    if len == 0 || len > NET_BROKER_PACKET_GSO_MAX_BYTES {
+        return None;
+    }
+    let gso_end = header_end.checked_add(NET_BROKER_TX_GSO_HEADER_BYTES)?;
+    let gso_bytes: &[u8; NET_BROKER_TX_GSO_HEADER_BYTES] =
+        buf.get(header_end..gso_end)?.try_into().ok()?;
+    let header = NetBrokerTxGsoHeader::decode(gso_bytes);
+    let frame_end = gso_end.checked_add(len)?;
+    let next = offset.checked_add(net_broker_tx_gso_record_len(len))?;
+    (frame_end <= buf.len() && next <= buf.len())
+        .then_some((NetBrokerTxRecord::Gso { header, frame: gso_end..frame_end }, next))
+}
 /// Valid single-vector MSI-X and doorbell relay; bounded netd receive can opt in.
 pub const NET_BROKER_PACKET_RX_MODE_DOORBELL: u64 = 1;
 /// No receive interrupt: only a declared bounded polling cadence can drain RX.
@@ -1819,7 +1913,7 @@ pub const NET_STREAM_DETACH_PAUSE_TX: u64 = 1;
 pub const NET_STREAM_DETACH_RESUME_TX: u64 = 2;
 pub const NET_STREAM_DETACH_PAUSE_RX: u64 = 3;
 pub const NET_STREAM_DETACH_RESUME_RX: u64 = 4;
-pub const STREAM_RING_SLOTS: usize = 16;
+pub const STREAM_RING_SLOTS: usize = 64;
 pub const STREAM_RING_HEADER_BYTES: usize = 4096;
 pub const STREAM_RING_RX_BYTES: usize = 512 * 1024;
 pub const STREAM_RING_TX_BYTES: usize = 512 * 1024;
@@ -5702,5 +5796,48 @@ mod net_broker_batch_tests {
             buf.extend(record(NET_BROKER_PACKET_MTU));
         }
         assert_eq!(buf.len(), NET_BROKER_BATCH_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn tx_batch_records_walk_mixed_normal_and_gso_entries() {
+        let header = NetBrokerTxGsoHeader {
+            gso_size: 1460,
+            hdr_len: 54,
+            csum_start: 34,
+            csum_offset: 16,
+            flags: NET_BROKER_TX_GSO_FLAG_TCPV4,
+            reserved: 0,
+        };
+        let mut buf = record(61);
+        let gso_len = 54 + 2 * 1460;
+        let gso_start = buf.len();
+        buf.extend_from_slice(&((gso_len as u32) | NET_BROKER_BATCH_FLAG_GSO).to_le_bytes());
+        buf.extend_from_slice(&header.encode());
+        buf.resize(gso_start + net_broker_tx_gso_record_len(gso_len), 0xaa);
+        buf.extend(record(60));
+
+        let (r0, off1) = net_broker_tx_batch_record(&buf, 0).unwrap();
+        assert!(matches!(r0, NetBrokerTxRecord::Frame(ref r) if r.len() == 61));
+        let (r1, off2) = net_broker_tx_batch_record(&buf, off1).unwrap();
+        assert_eq!(
+            r1,
+            NetBrokerTxRecord::Gso {
+                header,
+                frame: off1 + NET_BROKER_BATCH_RECORD_HEADER + NET_BROKER_TX_GSO_HEADER_BYTES
+                    ..off1 + NET_BROKER_BATCH_RECORD_HEADER + NET_BROKER_TX_GSO_HEADER_BYTES + gso_len
+            }
+        );
+        let (r2, end) = net_broker_tx_batch_record(&buf, off2).unwrap();
+        assert!(matches!(r2, NetBrokerTxRecord::Frame(ref r) if r.len() == 60));
+        assert_eq!(end, buf.len());
+
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(
+            &(((NET_BROKER_PACKET_GSO_MAX_BYTES + 1) as u32) | NET_BROKER_BATCH_FLAG_GSO)
+                .to_le_bytes(),
+        );
+        oversized.extend_from_slice(&header.encode());
+        oversized.resize(16 + NET_BROKER_PACKET_GSO_MAX_BYTES + 4, 0);
+        assert!(net_broker_tx_batch_record(&oversized, 0).is_none());
     }
 }

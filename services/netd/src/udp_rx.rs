@@ -13,8 +13,71 @@ pub(super) fn enabled() -> bool {
     option_env!("RUSTOS_NETD_UDP_RING") != Some("0")
 }
 
+pub(super) struct SlotPool {
+    inner: Mutex<SlotPoolInner>,
+}
+
+struct SlotPoolInner {
+    in_use: [bool; wire::SLOTS],
+    regions: [Option<std::sync::Arc<stream_tx::MappedRegion>>; wire::SLOTS],
+}
+
+impl SlotPool {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: Mutex::new(SlotPoolInner {
+                in_use: [false; wire::SLOTS],
+                regions: [const { None }; wire::SLOTS],
+            }),
+        }
+    }
+
+    pub(super) fn acquire(&self) -> Option<(usize, std::sync::Arc<stream_tx::MappedRegion>)> {
+        let (idx, existing) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let idx = guard.in_use.iter().position(|used| !*used)?;
+            guard.in_use[idx] = true;
+            (idx, guard.regions[idx].clone())
+        };
+        if let Some(region) = existing {
+            return Some((idx, region));
+        }
+        let Some(base) = crate::packet_provider::alloc_sealed_memfd_mapping(
+            c"netd-udp-rx",
+            wire::REGION_BYTES,
+            |fd| {
+                stream_tx::broker(NET_BROKER_OP_UDP_RX_MAP, idx as u64, fd as u64, 0, 0)
+                    .map(|_| ())
+            },
+        ) else {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.in_use[idx] = false;
+            return None;
+        };
+        let region = std::sync::Arc::new(stream_tx::MappedRegion::from_raw(base, wire::REGION_BYTES));
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.regions[idx] = Some(std::sync::Arc::clone(&region));
+        Some((idx, region))
+    }
+
+    pub(super) fn release(&self, idx: usize) {
+        if idx < wire::SLOTS {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.in_use[idx] = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_use_count(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.in_use.iter().filter(|used| **used).count()
+    }
+}
+
 struct Mapped {
     base: *mut u8,
+    region: Option<std::sync::Arc<stream_tx::MappedRegion>>,
+    global_idx: usize,
     token: u64,
     oversized: bool,
 }
@@ -67,23 +130,107 @@ impl Mapped {
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        // SAFETY: this is the exact mapping acquired by alloc_sealed_memfd_mapping.
-        unsafe { libc::munmap(self.base.cast(), wire::REGION_BYTES) };
+        if self.region.is_none() && !self.base.is_null() {
+            // SAFETY: this is the exact mapping acquired by alloc_sealed_memfd_mapping.
+            unsafe { libc::munmap(self.base.cast(), wire::REGION_BYTES) };
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct RxRings {
+    pool: Option<std::sync::Arc<SlotPool>>,
+    shard_endpoint: u64,
     slots: Vec<Mapped>,
     attached: BTreeMap<u64, usize>,
 }
 
+impl Drop for RxRings {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.as_ref() {
+            for slot in &self.slots {
+                if slot.token != 0 && slot.region.is_some() {
+                    pool.release(slot.global_idx);
+                }
+            }
+        }
+    }
+}
+
 impl RxRings {
+    pub(super) fn with_pool(pool: std::sync::Arc<SlotPool>) -> Self {
+        let mut s = Self::default();
+        s.pool = Some(pool);
+        s
+    }
+
+    pub(super) fn contains(&self, token: u64) -> bool {
+        self.attached.contains_key(&token)
+    }
+
+    pub(super) fn set_shard_endpoint(&mut self, endpoint: u64) {
+        self.shard_endpoint = endpoint;
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pool_alloc(&self) -> Option<usize> {
+        let pool = self.pool.as_ref()?;
+        let mut guard = pool.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let idx = guard.in_use.iter().position(|used| !*used)?;
+        guard.in_use[idx] = true;
+        Some(idx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pool_release(&self, idx: usize) {
+        if let Some(pool) = self.pool.as_ref() {
+            pool.release(idx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pool_in_use(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.in_use_count())
+    }
+
+    fn alloc_local_slot(
+        &mut self,
+        global_idx: usize,
+        region: Option<std::sync::Arc<stream_tx::MappedRegion>>,
+        base: *mut u8,
+    ) -> usize {
+        if let Some(vec_idx) = self.slots.iter().position(|s| s.token == 0) {
+            self.slots[vec_idx] = Mapped {
+                base,
+                region,
+                global_idx,
+                token: 0,
+                oversized: false,
+            };
+            vec_idx
+        } else {
+            self.slots.push(Mapped {
+                base,
+                region,
+                global_idx,
+                token: 0,
+                oversized: false,
+            });
+            self.slots.len() - 1
+        }
+    }
+
     pub(super) fn try_attach(&mut self, token: u64, policy: bool) {
         if !enabled() || self.attached.contains_key(&token) {
             return;
         }
-        let idx = if let Some(idx) = self.slots.iter().position(|s| s.token == 0) {
+        let vec_idx = if let Some(pool) = self.pool.clone() {
+            let Some((global_idx, region)) = pool.acquire() else {
+                return;
+            };
+            let base = region.raw_ptr();
+            self.alloc_local_slot(global_idx, Some(region), base)
+        } else if let Some(idx) = self.slots.iter().position(|s| s.token == 0) {
             idx
         } else {
             let idx = self.slots.len();
@@ -102,32 +249,45 @@ impl RxRings {
             };
             self.slots.push(Mapped {
                 base,
+                region: None,
+                global_idx: idx,
                 token: 0,
                 oversized: false,
             });
             idx
         };
+        let global_idx = self.slots[vec_idx].global_idx;
         let flags = if policy { wire::FLAG_POLICY } else { 0 };
         if stream_tx::broker(
             NET_BROKER_OP_UDP_RX_ATTACH,
-            idx as u64,
+            global_idx as u64,
             token,
             flags as u64,
-            0,
+            self.shard_endpoint,
         )
         .is_ok()
         {
-            self.slots[idx].token = token;
-            self.slots[idx].oversized = false;
-            self.attached.insert(token, idx);
+            self.slots[vec_idx].token = token;
+            self.slots[vec_idx].oversized = false;
+            self.attached.insert(token, vec_idx);
+        } else {
+            let had_region = self.slots[vec_idx].region.take().is_some();
+            self.slots[vec_idx].token = 0;
+            if had_region {
+                self.slots[vec_idx].base = core::ptr::null_mut();
+                if let Some(pool) = self.pool.as_ref() {
+                    pool.release(global_idx);
+                }
+            }
         }
     }
 
-    fn control(&self, idx: usize, op: u64, advance: bool) -> Result<u32, i32> {
+    fn control(&self, vec_idx: usize, op: u64, advance: bool) -> Result<u32, i32> {
+        let global_idx = self.slots[vec_idx].global_idx;
         stream_tx::broker(
             NET_BROKER_OP_UDP_RX_CONTROL,
-            idx as u64,
-            self.slots[idx].token,
+            global_idx as u64,
+            self.slots[vec_idx].token,
             op,
             advance as u64,
         )
@@ -135,9 +295,17 @@ impl RxRings {
     }
 
     pub(super) fn retire(&mut self, token: u64) -> Result<(), i32> {
-        if let Some(&idx) = self.attached.get(&token) {
-            self.control(idx, UDP_RX_RETIRE, false)?;
-            self.slots[idx].token = 0;
+        if let Some(&vec_idx) = self.attached.get(&token) {
+            self.control(vec_idx, UDP_RX_RETIRE, false)?;
+            let global_idx = self.slots[vec_idx].global_idx;
+            let had_region = self.slots[vec_idx].region.take().is_some();
+            self.slots[vec_idx].token = 0;
+            if had_region {
+                self.slots[vec_idx].base = core::ptr::null_mut();
+                if let Some(pool) = self.pool.as_ref() {
+                    pool.release(global_idx);
+                }
+            }
             self.attached.remove(&token);
         }
         Ok(())
@@ -343,6 +511,8 @@ mod tests {
         assert_ne!(base, libc::MAP_FAILED);
         let slot = Mapped {
             base: base.cast(),
+            region: None,
+            global_idx: 0,
             token: 7,
             oversized: false,
         };

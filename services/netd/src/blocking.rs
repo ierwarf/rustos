@@ -351,10 +351,15 @@ pub(super) fn run_blocking_request_at(
 
     // Retry only when the state epoch moves (a readiness change, or ingress
     // that may have added bytes to a socket that was already readable) or the
-    // caller's own deadline ends the wait. No retry cadence exists: each
-    // iteration is caused by an event, so a flood of events is bounded by the
-    // work it carries, not by an attempt count that would hand a blocking
-    // caller a spurious EAGAIN.
+    // caller's own deadline (or SO_RCVTIMEO / SO_SNDTIMEO) ends the wait. No
+    // retry cadence exists: each iteration is caused by an event, so a flood of
+    // events is bounded by the work it carries, not by an attempt count that
+    // would hand a blocking caller a spurious EAGAIN.
+    let io_timeout = socket_info::socket_io_timeout(request.socket_token, request.op);
+    let io_deadline_ns = io_timeout.map(|d| {
+        let ns = d.as_nanos().min(u128::from(u64::MAX)) as u64;
+        now_ns.saturating_add(ns)
+    });
     loop {
         if let Err(errno) = request_deadline_remaining_ns(request) {
             return errno;
@@ -364,7 +369,17 @@ pub(super) fn run_blocking_request_at(
         if status != libc::EAGAIN {
             return status;
         }
-        if let Err(errno) = wait_state_within_request_deadline(epoch, request, WAIT_FOR_STATE_CHANGE) {
+        let wait_cap = match io_deadline_ns {
+            Some(end) => {
+                let now = rustos_svc_runtime::syscall::monotonic_nanos();
+                if now >= end {
+                    return libc::EAGAIN;
+                }
+                Duration::from_nanos(end - now)
+            }
+            None => WAIT_FOR_STATE_CHANGE,
+        };
+        if let Err(errno) = wait_state_within_request_deadline(epoch, request, wait_cap) {
             return errno;
         }
     }

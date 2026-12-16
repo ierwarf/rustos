@@ -7,10 +7,112 @@ mod buffer;
 
 use super::*;
 use rustos_user_abi::syscall::{
-    IPC_REGISTER_BYTES, SYS_RUSTOS_IPC_REGISTER_CALL, SYS_RUSTOS_IPC_REGISTER_RECV,
-    SYS_RUSTOS_IPC_REGISTER_REPLY, SYS_RUSTOS_IPC_REGISTER_REPLY_RECV, ipc_register_pack,
+    IPC_REGISTER_BYTES, IPC_REGISTER_NET_MODE, NET_RECV_EVENT_PENDING, NET_RECV_SPILL_FLAG,
+    NET_REGISTER_RECV_BOUNDED, NET_REGISTER_RECV_TRY, NET_REGISTER_RECV_WAIT_STREAM_TX_ONLY,
+    NET_REGISTER_RECV_WAIT_TX_SPACE, NET_REGISTER_RECV_WITH_NET, NetdIpcRequest,
+    SYS_RUSTOS_IPC_REGISTER_CALL, SYS_RUSTOS_IPC_REGISTER_RECV, SYS_RUSTOS_IPC_REGISTER_REPLY,
+    SYS_RUSTOS_IPC_REGISTER_REPLY_RECV, ServiceCapability, ipc_register_pack,
     ipc_register_shape_valid, ipc_register_unpack,
 };
+
+#[derive(Clone, Copy)]
+struct NetRxSpillSlot {
+    task_id: u64,
+    process_id: u64,
+    epoch: u64,
+    ptr: u64,
+    cap: usize,
+}
+
+const NET_RX_SPILL_SLOTS: usize = 16;
+
+static NET_RX_BUFFERS: nucleus_core::util::lockdep::TrackedSpinLock<
+    [Option<NetRxSpillSlot>; NET_RX_SPILL_SLOTS],
+    { nucleus_core::util::lockdep::LockClass::NetdStreamTx as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new([const { None }; NET_RX_SPILL_SLOTS]);
+
+pub(in crate::user::syscall::linux) fn register_net_rx_buffer(
+    buf_ptr: u64,
+    buf_len: u64,
+) -> Result<u64, i64> {
+    let cap = usize::try_from(buf_len).map_err(|_| LINUX_EINVAL)?;
+    if cap < size_of::<NetdIpcRequest>() || cap > rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES {
+        return Err(LINUX_EINVAL);
+    }
+    let task_id = multitask::current_task_id().filter(|&id| id != 0).ok_or(LINUX_ESRCH)?;
+    let process_id = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+    let (_, epoch) = live_service_endpoint_owner_and_epoch(linux_abi::IPC_SERVICE_NETD)
+        .filter(|&(owner, _)| owner == process_id)
+        .ok_or(LINUX_EPERM)?;
+    usermem::validate_current_user_write_buffer(buf_ptr, cap)
+        .map_err(user_pointer_error_to_linux_errno)?;
+    with_service_publication(linux_abi::IPC_SERVICE_NETD, |pub_opt| {
+        let Some((_, owner, live_epoch)) = pub_opt else {
+            return Err(LINUX_EPERM);
+        };
+        if owner != process_id || live_epoch != epoch {
+            return Err(LINUX_ESTALE);
+        }
+        let mut slots = NET_RX_BUFFERS.lock();
+        let mut free_idx = None;
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let Some(existing) = *slot {
+                if existing.epoch != live_epoch || !multitask::is_user_task_alive(existing.task_id) {
+                    *slot = None;
+                } else if existing.task_id == task_id {
+                    *slot = Some(NetRxSpillSlot {
+                        task_id,
+                        process_id,
+                        epoch: live_epoch,
+                        ptr: buf_ptr,
+                        cap,
+                    });
+                    return Ok(0);
+                }
+            }
+            if slot.is_none() && free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        let idx = free_idx.ok_or(LINUX_ENOSPC)?;
+        slots[idx] = Some(NetRxSpillSlot {
+            task_id,
+            process_id,
+            epoch: live_epoch,
+            ptr: buf_ptr,
+            cap,
+        });
+        Ok(0)
+    })
+}
+
+fn lookup_net_rx_spill_buffer(process_id: u64, task_id: u64) -> Option<(u64, usize)> {
+    with_service_publication(linux_abi::IPC_SERVICE_NETD, |pub_opt| {
+        let (_, owner, live_epoch) = pub_opt?;
+        if owner != process_id {
+            return None;
+        }
+        let slots = NET_RX_BUFFERS.lock();
+        slots.iter().flatten().find_map(|slot| {
+            (slot.task_id == task_id && slot.process_id == process_id && slot.epoch == live_epoch)
+                .then_some((slot.ptr, slot.cap))
+        })
+    })
+}
+
+pub(in crate::user::syscall::linux) fn retire_unpublished_net_rx_buffers() {
+    with_service_publication(linux_abi::IPC_SERVICE_NETD, |pub_opt| {
+        let live_epoch = pub_opt.map(|(_, _, epoch)| epoch);
+        let mut slots = NET_RX_BUFFERS.lock();
+        for slot in slots.iter_mut() {
+            if let Some(existing) = *slot
+                && live_epoch != Some(existing.epoch)
+            {
+                *slot = None;
+            }
+        }
+    });
+}
 
 pub(super) enum ReceiveDestination<'a> {
     User {
@@ -20,9 +122,19 @@ pub(super) enum ReceiveDestination<'a> {
         sender_pid_ptr: u64,
         sender_tid_ptr: u64,
         net_wait: Option<&'a kernel_io_manager::api::network::EndpointNetWait>,
-        tx_epoch: Option<u64>,
+        tx_epoch: Option<(u64, u64)>,
     },
     Registers(&'a mut SyscallFrame),
+    NetRegister {
+        frame: &'a mut SyscallFrame,
+        spill_ptr: u64,
+        spill_cap: usize,
+        net_wait: &'a mut Option<kernel_io_manager::api::network::EndpointNetWait>,
+        tx_epoch: Option<(u64, u64)>,
+        with_net: bool,
+        try_only: bool,
+        spilled: &'a mut bool,
+    },
     UserWithHandles(super::handle_receive::ReceiveOutputs<'a>),
 }
 
@@ -30,14 +142,69 @@ impl ReceiveDestination<'_> {
     pub(super) fn net_wait(&self) -> Option<&kernel_io_manager::api::network::EndpointNetWait> {
         match self {
             Self::User { net_wait, .. } => *net_wait,
+            Self::NetRegister { net_wait, .. } => net_wait.as_ref(),
             _ => None,
         }
     }
 
     pub(super) fn stream_tx_ready(&self) -> bool {
         match self {
-            Self::User { tx_epoch, .. } => tx_epoch.is_some_and(super::super::stream_tx::has_ready_for),
+            Self::User { tx_epoch, .. } | Self::NetRegister { tx_epoch, .. } => {
+                tx_epoch.is_some_and(|(epoch, ep)| {
+                    super::super::stream_tx::has_ready_for_endpoint(epoch, ep)
+                })
+            }
             _ => false,
+        }
+    }
+
+    pub(super) fn is_try_only(&self) -> bool {
+        matches!(self, Self::NetRegister { try_only: true, .. })
+    }
+
+    pub(super) fn is_net_register(&self) -> bool {
+        matches!(self, Self::NetRegister { .. })
+    }
+
+    pub(super) fn direct_frame(&mut self) -> Option<*mut SyscallFrame> {
+        match self {
+            Self::Registers(frame) | Self::NetRegister { frame, .. } => {
+                Some(core::ptr::from_mut::<SyscallFrame>(*frame))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn arm_parked_net_wait(
+        &mut self,
+    ) -> kernel_io_manager::api::network::ParkedNetWait {
+        match self {
+            Self::NetRegister { net_wait, .. } => net_wait
+                .take()
+                .map(kernel_io_manager::api::network::arm_parked_net_wait)
+                .unwrap_or_else(kernel_io_manager::api::network::ParkedNetWait::empty),
+            _ => kernel_io_manager::api::network::ParkedNetWait::empty(),
+        }
+    }
+
+    pub(super) fn restore_parked_net_wait(
+        &mut self,
+        task_id: u64,
+        parked: kernel_io_manager::api::network::ParkedNetWait,
+    ) {
+        if let Self::NetRegister { net_wait, .. } = self
+            && net_wait.is_none()
+        {
+            **net_wait = kernel_io_manager::api::network::take_parked_net_wait(parked, task_id);
+        }
+    }
+
+    pub(super) fn net_park_params(&self) -> Option<(u64, bool)> {
+        match self {
+            Self::NetRegister {
+                tx_epoch, with_net, ..
+            } => Some((tx_epoch.map_or(0, |(epoch, _)| epoch), *with_net)),
+            _ => None,
         }
     }
 
@@ -90,6 +257,22 @@ impl ReceiveDestination<'_> {
                 received.caller_process_id,
                 received.caller_task_id,
             ),
+            Self::NetRegister {
+                frame,
+                spill_ptr,
+                spill_cap,
+                spilled,
+                ..
+            } => write_net_register_or_spill(
+                frame,
+                *spill_ptr,
+                *spill_cap,
+                received.bytes(),
+                received.reply.raw(),
+                received.caller_process_id,
+                received.caller_task_id,
+                spilled,
+            ),
         }
     }
 
@@ -103,6 +286,22 @@ impl ReceiveDestination<'_> {
         match self {
             Self::UserWithHandles(outputs) => outputs.write_queued(reply, request, &[], caller),
             Self::Registers(frame) => write_register_result(frame, request, reply.raw(), pid, tid),
+            Self::NetRegister {
+                frame,
+                spill_ptr,
+                spill_cap,
+                spilled,
+                ..
+            } => write_net_register_or_spill(
+                frame,
+                *spill_ptr,
+                *spill_cap,
+                request,
+                reply.raw(),
+                pid,
+                tid,
+                spilled,
+            ),
             Self::User {
                 retained_mm,
                 request_ptr,
@@ -156,6 +355,34 @@ fn write_register_result(
     Ok(bytes.len())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_net_register_or_spill(
+    frame: &mut SyscallFrame,
+    spill_ptr: u64,
+    spill_cap: usize,
+    bytes: &[u8],
+    reply: u64,
+    pid: u64,
+    tid: u64,
+    spilled: &mut bool,
+) -> Result<usize, i64> {
+    if bytes.len() <= IPC_REGISTER_BYTES {
+        *spilled = false;
+        return write_register_result(frame, bytes, reply, pid, tid);
+    }
+    if bytes.len() > spill_cap {
+        return Err(LINUX_EOVERFLOW);
+    }
+    usermem::write_current_user_bytes(spill_ptr, bytes).map_err(address_space_error_to_linux_errno)?;
+    frame.rdx = 0;
+    frame.r10 = 0;
+    frame.r8 = reply;
+    frame.r9 = pid;
+    frame.rsi = tid;
+    *spilled = true;
+    Ok(bytes.len())
+}
+
 pub(super) fn dispatch(frame: &mut SyscallFrame) -> u64 {
     dispatch_with(frame, None)
 }
@@ -183,6 +410,18 @@ pub(super) fn dispatch_with(frame: &mut SyscallFrame, entry: Option<EntryIdentit
     }
     if reserved == rustos_user_abi::syscall::IPC_REGISTER_BUFFER_MODE {
         return buffer::dispatch(frame, operation, endpoint);
+    }
+    if reserved & IPC_REGISTER_NET_MODE != 0 {
+        let bytes = ipc_register_unpack([word0, word1]);
+        let payload = &bytes[..len as usize];
+        let result = match operation {
+            SYS_RUSTOS_IPC_REGISTER_RECV => net_receive(frame, endpoint, reserved, entry),
+            SYS_RUSTOS_IPC_REGISTER_REPLY_RECV => {
+                net_reply_receive(frame, endpoint, reply, payload, reserved, entry)
+            }
+            _ => Err(LINUX_EINVAL),
+        };
+        return result.unwrap_or_else(linux_errno);
     }
     let bytes = ipc_register_unpack([word0, word1]);
     let payload = &bytes[..len as usize];
@@ -252,7 +491,10 @@ pub(in crate::user::syscall) fn complete_parked_register_ipc(
     use crate::user::syscall::park_kind;
     let result = match record.kind {
         park_kind::CALL | park_kind::CALL_QUEUED => complete_parked_call(frame, record),
-        park_kind::RECV | park_kind::RECV_INITIAL => complete_parked_recv(frame, record),
+        park_kind::RECV
+        | park_kind::RECV_INITIAL
+        | park_kind::NET_RECV
+        | park_kind::NET_RECV_INITIAL => complete_parked_recv(frame, record),
         other => panic!("parked register IPC resumed with unknown record kind {other}"),
     };
     // `dispatch_linux_syscall` runs this after every syscall body, with the
@@ -306,16 +548,95 @@ fn complete_parked_call(frame: &mut SyscallFrame, record: &crate::user::syscall:
 }
 
 fn complete_parked_recv(frame: &mut SyscallFrame, record: &crate::user::syscall::ParkRecord) -> u64 {
+    use crate::user::syscall::{NET_PARK_FLAG_HAS_DEADLINE, NET_PARK_FLAG_WITH_NET, park_kind};
+
     let take_mark = server_phase_mark();
     let task_id = multitask::current_task_id().expect("parked register receive lost its task");
     let endpoint = KernelEndpointHandle::from_raw(record.endpoint);
+    let is_reply_recv = matches!(record.kind, park_kind::RECV | park_kind::NET_RECV);
     let error = |errno| {
-        if record.kind == crate::user::syscall::park_kind::RECV {
+        if is_reply_recv {
             ipc_reply_recv::ipc_reply_recv_committed_error(errno)
         } else {
             linux_errno(errno)
         }
     };
+    if matches!(record.kind, park_kind::NET_RECV | park_kind::NET_RECV_INITIAL) {
+        let has_deadline = record.net_flags & NET_PARK_FLAG_HAS_DEADLINE != 0;
+        let with_net = record.net_flags & NET_PARK_FLAG_WITH_NET != 0;
+        if has_deadline {
+            crate::arch::rtc::disarm_sleep_waiter(task_id);
+            kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
+        }
+        let mut net_wait =
+            kernel_io_manager::api::network::take_parked_net_wait(record.net_wait, task_id);
+        if let Some(wait) = net_wait.as_ref() {
+            wait.note_parked_wake();
+        }
+        let tx_epoch = (record.tx_epoch != 0).then_some((record.tx_epoch, record.endpoint));
+        let Some((spill_ptr, spill_cap)) = multitask::current_user_process_id()
+            .and_then(|pid| lookup_net_rx_spill_buffer(pid, task_id))
+        else {
+            return error(LINUX_EINVAL);
+        };
+        let mut spilled = false;
+        let deadline_at = has_deadline.then_some(record.deadline_at);
+        if let Ok(Some(received)) = kernel_ipc_runtime::api::endpoint::take_fast_request_inline::<
+            { kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES },
+        >(endpoint, task_id, spill_cap)
+        {
+            note_fast_ipc(IpcFastCounter::ReceiverTaken);
+            let net_pending = with_net
+                && (net_wait.as_ref().is_some_and(|w| w.ready())
+                    || tx_epoch.is_some_and(|(epoch, ep)| {
+                        super::super::stream_tx::has_ready_for_endpoint(epoch, ep)
+                    }));
+            let mut destination = ReceiveDestination::NetRegister {
+                frame,
+                spill_ptr,
+                spill_cap,
+                net_wait: &mut net_wait,
+                tx_epoch,
+                with_net,
+                try_only: false,
+                spilled: &mut spilled,
+            };
+            let out = match destination.write_fast(received) {
+                Ok(len) => format_net_register_return(len, spilled, net_pending),
+                Err(errno) => error(errno),
+            };
+            let _ = charge_server_phase(IpcServerPhase::RegisterRecvTake, take_mark);
+            return out;
+        }
+        let result = recv_with_sender_blocking_prepared_inner::<
+            { kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES },
+        >(
+            endpoint,
+            task_id,
+            spill_cap,
+            deadline_at,
+            None,
+            ReceiveDestination::NetRegister {
+                frame,
+                spill_ptr,
+                spill_cap,
+                net_wait: &mut net_wait,
+                tx_epoch,
+                with_net,
+                try_only: false,
+                spilled: &mut spilled,
+            },
+        );
+        let net_pending = with_net
+            && (net_wait.as_ref().is_some_and(|w| w.ready())
+                || tx_epoch.is_some_and(|(epoch, ep)| {
+                    super::super::stream_tx::has_ready_for_endpoint(epoch, ep)
+                }));
+        return match result {
+            Ok((len, _)) => format_net_register_return(len, spilled, net_pending),
+            Err((errno, _)) => error(errno),
+        };
+    }
     // Woken by the handoff: the sender's request is already addressed to this
     // task, so take it directly, as the in-place receive loop does first.
     if let Ok(Some(received)) = kernel_ipc_runtime::api::endpoint::take_fast_request_inline::<
@@ -342,6 +663,201 @@ fn complete_parked_recv(frame: &mut SyscallFrame, record: &crate::user::syscall:
         Ok((len, _)) => len as u64,
         Err((errno, _)) => error(errno),
     }
+}
+
+#[inline]
+fn format_net_register_return(len: usize, spilled: bool, net_pending: bool) -> u64 {
+    (len as u64)
+        | if spilled { NET_RECV_SPILL_FLAG } else { 0 }
+        | if net_pending { NET_RECV_EVENT_PENDING } else { 0 }
+}
+
+struct NetReceiveConfig {
+    deadline_at: Option<Deadline>,
+    try_only: bool,
+    with_net: bool,
+    tx_epoch: Option<(u64, u64)>,
+    net_wait: Option<kernel_io_manager::api::network::EndpointNetWait>,
+    spill_ptr: u64,
+    spill_cap: usize,
+}
+
+fn prepare_net_register_receive(
+    endpoint: KernelEndpointHandle,
+    task_id: u64,
+    process_id: u64,
+    reserved: u64,
+) -> Result<NetReceiveConfig, i64> {
+    use kernel_io_manager::api::network::PacketProgress;
+
+    let with_net = reserved & NET_REGISTER_RECV_WITH_NET != 0;
+    let tx_space = reserved & NET_REGISTER_RECV_WAIT_TX_SPACE != 0;
+    let stream_only = reserved & NET_REGISTER_RECV_WAIT_STREAM_TX_ONLY != 0;
+    let bounded = reserved & NET_REGISTER_RECV_BOUNDED != 0;
+    let try_only = reserved & NET_REGISTER_RECV_TRY != 0;
+    let timeout_ms = reserved & (u32::MAX as u64);
+    if bounded && !bounded_ipc_call_timeout_is_valid(timeout_ms) {
+        return Err(LINUX_EINVAL);
+    }
+    kernel_ipc_runtime::api::authorize_endpoint_receiver_for_process(endpoint, process_id)
+        .map_err(ipc_error_to_linux_errno)?;
+    let (spill_ptr, spill_cap) =
+        lookup_net_rx_spill_buffer(process_id, task_id).ok_or(LINUX_EINVAL)?;
+    let (tx_epoch, net_wait) = if with_net {
+        super::super::marshal::require_service_capability(ServiceCapability::NetPolicy)?;
+        let expected = service_publication(linux_abi::IPC_SERVICE_NETD)
+            .filter(|&(raw, owner, _)| raw == endpoint.raw() && owner == process_id)
+            .ok_or(LINUX_EPERM)?;
+        let tx_epoch = (super::super::stream_tx::enabled()
+            || super::super::stream_tx::udp::enabled())
+        .then_some((expected.2, endpoint.raw()));
+        let net_wait = if !stream_only && !try_only {
+            let progress = if tx_space {
+                PacketProgress::TransmitSpace
+            } else {
+                PacketProgress::Receive
+            };
+            kernel_io_manager::api::network::prepare_endpoint_net_wait(progress, || {
+                service_publication(linux_abi::IPC_SERVICE_NETD) == Some(expected)
+                    && !multitask::is_user_process_exiting(process_id)
+            })
+            .map_err(|err| match err {
+                kernel_io_manager::api::network::PacketError::Busy => LINUX_EBUSY,
+                _ => super::super::broker_ops::packet_error_to_linux_errno(err),
+            })?
+        } else {
+            None
+        };
+        (tx_epoch, net_wait)
+    } else {
+        (None, None)
+    };
+    let deadline_at = bounded.then(|| service_ipc_deadline_after(timeout_ms));
+    Ok(NetReceiveConfig {
+        deadline_at,
+        try_only,
+        with_net,
+        tx_epoch,
+        net_wait,
+        spill_ptr,
+        spill_cap,
+    })
+}
+
+fn net_receive(
+    frame: &mut SyscallFrame,
+    raw: u64,
+    reserved: u64,
+    entry: Option<EntryIdentity>,
+) -> Result<u64, i64> {
+    let (task_id, identity) = entry_or_current(entry)?;
+    let endpoint = KernelEndpointHandle::from_raw(raw);
+    let mut cfg = prepare_net_register_receive(endpoint, task_id, identity.process_id(), reserved)?;
+    let mut spilled = false;
+    let result = recv_with_sender_blocking_prepared_inner::<
+        { kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES },
+    >(
+        endpoint,
+        task_id,
+        cfg.spill_cap,
+        cfg.deadline_at,
+        None,
+        ReceiveDestination::NetRegister {
+            frame,
+            spill_ptr: cfg.spill_ptr,
+            spill_cap: cfg.spill_cap,
+            net_wait: &mut cfg.net_wait,
+            tx_epoch: cfg.tx_epoch,
+            with_net: cfg.with_net,
+            try_only: cfg.try_only,
+            spilled: &mut spilled,
+        },
+    );
+    let net_pending = cfg.with_net
+        && (cfg.net_wait.as_ref().is_some_and(|w| w.ready())
+            || cfg.tx_epoch.is_some_and(|(epoch, ep)| {
+                super::super::stream_tx::has_ready_for_endpoint(epoch, ep)
+            }));
+    result
+        .map(|(len, _)| format_net_register_return(len, spilled, net_pending))
+        .map_err(|(errno, _)| errno)
+}
+
+fn net_reply_receive(
+    frame: &mut SyscallFrame,
+    raw: u64,
+    reply: u64,
+    response: &[u8],
+    reserved: u64,
+    entry: Option<EntryIdentity>,
+) -> Result<u64, i64> {
+    let (task_id, identity) = entry_or_current(entry)?;
+    let process_id = identity.process_id();
+    let endpoint = KernelEndpointHandle::from_raw(raw);
+    let mut cfg = prepare_net_register_receive(endpoint, task_id, process_id, reserved)?;
+    let handle = KernelReplyHandle::from_raw(reply);
+    let reply_mark = server_phase_mark();
+    let deferred = match kernel_ipc_runtime::api::endpoint::complete_fast_reply_for_task(
+        handle, task_id, response,
+    ) {
+        Ok(published) => {
+            let _ = charge_server_phase(IpcServerPhase::RegisterReplyPublish, reply_mark);
+            let deferred = fast_reply::DeferredFastReply::new(reply, published.completion);
+            if let Some(error) = published.terminal_error {
+                drop(deferred);
+                return Ok(ipc_reply_recv::ipc_reply_recv_committed_error(
+                    ipc_error_to_linux_errno(error),
+                ));
+            }
+            deferred
+        }
+        Err(kernel_ipc_runtime::api::IpcError::InvalidHandle) => {
+            let completion =
+                kernel_ipc_runtime::api::complete_endpoint_reply_for_process_with_custody(
+                    handle,
+                    process_id,
+                    response,
+                )
+                .map_err(|err| {
+                    record_ipc_reply_rejection(reply, process_id, err);
+                    ipc_error_to_linux_errno(err)
+                })?;
+            fast_reply::DeferredFastReply::new(reply, completion)
+        }
+        Err(error) => {
+            record_ipc_reply_rejection(reply, process_id, error);
+            return Err(ipc_error_to_linux_errno(error));
+        }
+    };
+    let mut spilled = false;
+    let result = recv_with_sender_blocking_prepared_inner::<
+        { kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES },
+    >(
+        endpoint,
+        task_id,
+        cfg.spill_cap,
+        cfg.deadline_at,
+        Some(deferred),
+        ReceiveDestination::NetRegister {
+            frame,
+            spill_ptr: cfg.spill_ptr,
+            spill_cap: cfg.spill_cap,
+            net_wait: &mut cfg.net_wait,
+            tx_epoch: cfg.tx_epoch,
+            with_net: cfg.with_net,
+            try_only: cfg.try_only,
+            spilled: &mut spilled,
+        },
+    );
+    let net_pending = cfg.with_net
+        && (cfg.net_wait.as_ref().is_some_and(|w| w.ready())
+            || cfg.tx_epoch.is_some_and(|(epoch, ep)| {
+                super::super::stream_tx::has_ready_for_endpoint(epoch, ep)
+            }));
+    Ok(match result {
+        Ok((len, _)) => format_net_register_return(len, spilled, net_pending),
+        Err((errno, _)) => ipc_reply_recv::ipc_reply_recv_committed_error(errno),
+    })
 }
 
 fn receive(

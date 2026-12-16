@@ -176,6 +176,13 @@ impl NetState {
         self.readiness_changed_scratch = changed;
     }
 
+    pub(super) fn observed_ring_progress(&self, token: u64) -> Option<u64> {
+        match self.readiness_observations.get(&token) {
+            Some(Readiness::Inet(r)) => Some(r.ring_progress),
+            _ => None,
+        }
+    }
+
     /// Ordinary netlink traffic visits only dirty netlink identities, never
     /// the whole table.
     fn observe_netlink(&mut self, changed: &mut Vec<u64>) {
@@ -224,6 +231,7 @@ impl NetState {
             readiness_observations,
             stream_tx,
             udp_rx,
+            terminations,
             ..
         } = self;
         if let Some(stack) = inet.as_mut() {
@@ -239,14 +247,15 @@ impl NetState {
                         || inet_datagram::stage_socket(stack, socket).is_some();
                     let mut readiness = inet_datagram::readiness(stack, socket, datagram_ready);
                     if matches!(socket.transport, InetTransport::Udp(_)) {
-                        readiness.fused_progress = udp_rx.progress(token);
+                        readiness.ring_progress = udp_rx.progress(token);
                     }
                     if let InetTransport::Tcp(handle) = socket.transport {
                         let tcp = stack.sockets.get_mut::<tcp::Socket>(handle);
                         settle_established_timeout(tcp);
                         readiness.can_send = stream_tx.observe_tx(token, tcp);
                         readiness.can_recv |= stream_tx.rx_has_data_or_eof(token);
-                        readiness.fused_progress = stream_tx.fused_progress(token);
+                        readiness.ring_progress = stream_tx.ring_progress(token);
+                        let _ = terminations;
                     }
                     Some(Readiness::Inet(readiness))
                 }
@@ -276,6 +285,8 @@ impl NetState {
 
 pub(super) struct NetStateGuard<'a> {
     state: Option<MutexGuard<'a, NetState>>,
+    cluster: Option<&'a ShardCluster>,
+    shard_id: usize,
     /// Set by a mutable borrow. A caller that may have changed socket or stack
     /// state publishes local work to the INET worker after unlocking, so the
     /// worker needs no tick to notice a queued send, a consumed window, a
@@ -286,13 +297,28 @@ pub(super) struct NetStateGuard<'a> {
 
 impl<'a> NetStateGuard<'a> {
     pub(super) fn new(state: MutexGuard<'a, NetState>) -> Self {
-        Self { state: Some(state), mutated: false, publishes_local_work: true }
+        Self {
+            state: Some(state),
+            cluster: None,
+            shard_id: 0,
+            mutated: false,
+            publishes_local_work: true,
+        }
     }
 
-    /// The INET worker's own guard: its mutations are the poll result, not new
-    /// local work, so it must not wake itself.
-    pub(super) fn worker(state: MutexGuard<'a, NetState>) -> Self {
-        Self { state: Some(state), mutated: false, publishes_local_work: false }
+    pub(super) fn new_for_cluster(
+        state: MutexGuard<'a, NetState>,
+        cluster: &'a ShardCluster,
+        shard_id: usize,
+        publishes_local_work: bool,
+    ) -> Self {
+        Self {
+            state: Some(state),
+            cluster: Some(cluster),
+            shard_id,
+            mutated: false,
+            publishes_local_work,
+        }
     }
 
     pub(super) fn suppress_local_work_wake(&mut self) {
@@ -325,8 +351,37 @@ impl Drop for NetStateGuard<'_> {
         let local_work = self.mutated && self.publishes_local_work;
         self.record_readiness_changes();
         let publications = std::mem::take(&mut self.readiness_publications);
-        let notify = !publications.is_empty();
+        let retired_ports = std::mem::take(&mut self.retired_ports);
+        let retired_flows = std::mem::take(&mut self.retired_flows);
+        let routed_tx = std::mem::take(&mut self.routed_tx);
+        let arp_broadcast = std::mem::take(&mut self.arp_broadcast);
+        let routed_errors = std::mem::take(&mut self.routed_errors);
+        let (cross_shard_tx, ext_tx_staged) = self
+            .state
+            .as_deref_mut()
+            .and_then(|s| s.inet.as_mut())
+            .map(|stack| stack.take_post_unlock_frames())
+            .unwrap_or_default();
+        let cluster = self.cluster;
+        let shard_id = self.shard_id;
         drop(self.state.take());
+        if let Some(cluster) = cluster {
+            PostUnlockWork {
+                retired_ports,
+                retired_flows,
+                cross_shard_tx,
+                routed_tx,
+                ext_tx_staged,
+                arp_broadcast,
+                routed_errors,
+                publications,
+                local_work,
+                shard_id,
+            }
+            .finish(cluster);
+            return;
+        }
+        let notify = !publications.is_empty();
         // State is published and the lock released before the signal.
         if local_work {
             notify_inet_worker();

@@ -134,7 +134,7 @@ pub use crate::user::pipe::{
     PipeCapacityError, PipeError, PipeHandle, PipeReadError, PipeProgress, PipeRole, PIPE_BUF,
     PIPE_MAX_CAPACITY,
 };
-pub use crate::multitask::any_visible_process;
+pub use crate::multitask::{any_visible_process, for_each_visible_process};
 pub use crate::user::process_state::{
     LinuxCapabilities, LinuxPosixPolicy, ProcessSecurityContext, SharedFutexBackingKey,
     UserProcessState, LINUX_DEFAULT_UMASK, LINUX_RLIMIT_COUNT,

@@ -203,7 +203,7 @@ pub(in crate::user::syscall) unsafe fn current_syscall_xmm_mut(
 /// What a register-IPC syscall that blocked through the direct schedule needs to
 /// finish from its syscall frame alone. Written by the blocking code just before
 /// the direct commit, read once by [`fast_ipc_parked_tail`]; meaningless while
-/// `kind` is [`ParkKind::None`].
+/// `kind` is [`park_kind::NONE`].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ParkRecord {
@@ -211,6 +211,25 @@ pub(super) struct ParkRecord {
     pub(super) endpoint: u64,
     pub(super) reply: u64,
     pub(super) deadline_at: crate::arch::rtc::Deadline,
+    pub(super) tx_epoch: u64,
+    pub(super) net_flags: u64,
+    pub(super) net_wait: kernel_io_manager::api::network::ParkedNetWait,
+    pub(super) _pad: u64,
+}
+
+impl ParkRecord {
+    pub(super) const fn empty() -> Self {
+        Self {
+            kind: park_kind::NONE,
+            endpoint: 0,
+            reply: 0,
+            deadline_at: crate::arch::rtc::Deadline::at_monotonic_nanos(0),
+            tx_epoch: 0,
+            net_flags: 0,
+            net_wait: kernel_io_manager::api::network::ParkedNetWait::empty(),
+            _pad: 0,
+        }
+    }
 }
 
 pub(super) mod park_kind {
@@ -224,7 +243,14 @@ pub(super) mod park_kind {
     pub(in crate::user::syscall) const RECV: u64 = 2;
     /// A plain `REGISTER_RECV`: errors are not tagged as reply-committed.
     pub(in crate::user::syscall) const RECV_INITIAL: u64 = 4;
+    /// A bounded `IPC_REGISTER_NET_MODE` `REGISTER_REPLY_RECV`.
+    pub(in crate::user::syscall) const NET_RECV: u64 = 5;
+    /// A bounded `IPC_REGISTER_NET_MODE` `REGISTER_RECV`.
+    pub(in crate::user::syscall) const NET_RECV_INITIAL: u64 = 6;
 }
+
+pub(in crate::user::syscall) const NET_PARK_FLAG_HAS_DEADLINE: u64 = 1 << 0;
+pub(in crate::user::syscall) const NET_PARK_FLAG_WITH_NET: u64 = 1 << 1;
 
 // Outside the normalized SavedContext suffix: never overwritten by HAL.
 #[repr(C)]
@@ -236,7 +262,8 @@ struct RegisterIpcBoundary {
     // integer field: the assembly initializes only the three values above.
     park: ParkRecord,
 }
-const _: [(); 48] = [(); core::mem::size_of::<RegisterIpcBoundary>()];
+const _: [(); 128] = [(); core::mem::size_of::<RegisterIpcBoundary>()];
+const _: [(); 0] = [(); core::mem::size_of::<RegisterIpcBoundary>() % 16];
 const _: [(); 8] = [(); core::mem::offset_of!(RegisterIpcBoundary, mxcsr)];
 const _: [(); 12] = [(); core::mem::offset_of!(RegisterIpcBoundary, control_word)];
 const _: [(); 16] = [(); core::mem::offset_of!(RegisterIpcBoundary, park)];

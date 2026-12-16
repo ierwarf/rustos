@@ -11,7 +11,7 @@ int main(void) {
     uint8_t oversized[MTU + 1U] = {0};
     const uint8_t valid[] = {1, 2, 3};
     struct shared_net net = {.fd = -1, .base = memory, .bytes = APERTURE_BYTES};
-    struct raw_endpoint raw = {0};
+    struct raw_endpoint raw = {.fd = -1, .tx_gso_fd = -1, .tx_caps = 0};
 
     assert(memory);
     const uint8_t sample[] = {1, 3, 5, 7, 9, 11, 13, 15};
@@ -77,6 +77,116 @@ int main(void) {
     assert(memcmp(memory + RX_RING + 4, valid, sizeof(valid)) == 0);
     close(sockets[0]);
     close(sockets[1]);
+
+    /* Test GSO TX descriptor validation, virtio_net_hdr framing, and strict ordering. */
+    int tx_normal[2], tx_gso[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, tx_normal) == 0);
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, tx_gso) == 0);
+    raw.fd = tx_normal[1];
+    raw.tx_gso_fd = tx_gso[1];
+    raw.tx_caps = TX_CAP_GSO_TCPV4;
+    net.tx_tail = 0;
+    put32(memory + TX_TAIL, 0);
+
+    const uint32_t gso_frame_len = 54U + 2U * 1460U;
+    volatile uint8_t *pool0 = memory + TX_GSO_POOL_OFFSET;
+    memset((void *)(uintptr_t)pool0, 0x33, gso_frame_len);
+    uint8_t hdr[54] = {0};
+    hdr[12] = 0x08;
+    hdr[13] = 0x00;
+    uint8_t *ip = hdr + 14U;
+    ip[0] = 0x45;
+    uint16_t ip_tot = (uint16_t)(gso_frame_len - 14U);
+    ip[2] = (uint8_t)(ip_tot >> 8);
+    ip[3] = (uint8_t)(ip_tot & 0xffU);
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
+    ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
+    uint32_t sum = 0;
+    for (unsigned int i = 0; i < 20U; i += 2U) {
+        sum += ((uint32_t)ip[i] << 8) | (uint32_t)ip[i + 1U];
+        sum = (sum & 0xffffU) + (sum >> 16);
+    }
+    uint16_t ip_csum = (uint16_t)~sum;
+    ip[10] = (uint8_t)(ip_csum >> 8);
+    ip[11] = (uint8_t)(ip_csum & 0xffU);
+    hdr[34 + 12] = 0x50;
+    hdr[34 + 13] = 0x18;
+    frame_to_shared(pool0, hdr, sizeof(hdr));
+
+    /* Slot 0: normal frame; Slot 1: invalid GSO (bad pool_slot=15); Slot 2: valid GSO; Slot 3: normal frame. */
+    volatile uint8_t *s0 = slot(memory, TX_RING, 0);
+    frame_to_shared(s0 + 4, valid, sizeof(valid));
+    put32(s0, sizeof(valid));
+
+    uint8_t bad_desc[TX_GSO_SLOT_DESC_BYTES] = {0};
+    bad_desc[0] = 15; /* out of bounds pool_slot */
+    volatile uint8_t *s1 = slot(memory, TX_RING, 1);
+    frame_to_shared(s1 + 4, bad_desc, sizeof(bad_desc));
+    put32(s1, TX_SLOT_GSO_BIT | TX_GSO_SLOT_DESC_BYTES);
+
+    struct tx_gso_slot_desc good_desc = {
+        .pool_slot = 0,
+        .frame_len = gso_frame_len,
+        .gso_size = 1460,
+        .hdr_len = 54,
+        .csum_start = 34,
+        .csum_offset = 16,
+        .flags = TX_GSO_FLAG_TCPV4,
+        .reserved = 0,
+    };
+    uint8_t raw_desc[TX_GSO_SLOT_DESC_BYTES] = {
+        (uint8_t)good_desc.pool_slot, 0, 0, 0,
+        (uint8_t)(good_desc.frame_len & 0xffU), (uint8_t)((good_desc.frame_len >> 8) & 0xffU), 0, 0,
+        (uint8_t)(good_desc.gso_size & 0xffU), (uint8_t)(good_desc.gso_size >> 8),
+        (uint8_t)(good_desc.hdr_len & 0xffU), (uint8_t)(good_desc.hdr_len >> 8),
+        (uint8_t)(good_desc.csum_start & 0xffU), (uint8_t)(good_desc.csum_start >> 8),
+        (uint8_t)(good_desc.csum_offset & 0xffU), (uint8_t)(good_desc.csum_offset >> 8),
+        (uint8_t)(good_desc.flags & 0xffU), (uint8_t)(good_desc.flags >> 8),
+        0, 0,
+    };
+    volatile uint8_t *s2 = slot(memory, TX_RING, 2);
+    frame_to_shared(s2 + 4, raw_desc, sizeof(raw_desc));
+    put32(s2, TX_SLOT_GSO_BIT | TX_GSO_SLOT_DESC_BYTES);
+
+    const uint8_t normal2[] = {4, 5, 6, 7};
+    volatile uint8_t *s3 = slot(memory, TX_RING, 3);
+    frame_to_shared(s3 + 4, normal2, sizeof(normal2));
+    put32(s3, sizeof(normal2));
+
+    put32(memory + TX_HEAD, 4);
+    drain_tx(&raw, &net);
+    assert(net.tx_tail == 4);
+    assert(le32(memory + TX_TAIL) == 4);
+
+    uint8_t rx_buf[4096];
+    ssize_t n0 = recv(tx_normal[0], rx_buf, sizeof(rx_buf), MSG_DONTWAIT);
+    assert(n0 == (ssize_t)sizeof(valid) && memcmp(rx_buf, valid, sizeof(valid)) == 0);
+    ssize_t n2 = recv(tx_gso[0], rx_buf, sizeof(rx_buf), MSG_DONTWAIT);
+    assert(n2 == (ssize_t)(sizeof(struct virtio_net_hdr) + gso_frame_len));
+    struct virtio_net_hdr vhdr;
+    memcpy(&vhdr, rx_buf, sizeof(vhdr));
+    assert(vhdr.flags == VIRTIO_NET_HDR_F_NEEDS_CSUM);
+    assert(vhdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4);
+    assert(vhdr.hdr_len == 54 && vhdr.gso_size == 1460 && vhdr.csum_start == 34 && vhdr.csum_offset == 16);
+    assert(memcmp(rx_buf + sizeof(vhdr), hdr, sizeof(hdr)) == 0);
+    ssize_t n3 = recv(tx_normal[0], rx_buf, sizeof(rx_buf), MSG_DONTWAIT);
+    assert(n3 == (ssize_t)sizeof(normal2) && memcmp(rx_buf, normal2, sizeof(normal2)) == 0);
+
+    /* Malformed TCP SYN inside GSO must be rejected and dropped without wedging. */
+    hdr[34 + 13] = 0x12; /* SYN|ACK */
+    frame_to_shared(pool0, hdr, sizeof(hdr));
+    volatile uint8_t *s4 = slot(memory, TX_RING, 4);
+    frame_to_shared(s4 + 4, raw_desc, sizeof(raw_desc));
+    put32(s4, TX_SLOT_GSO_BIT | TX_GSO_SLOT_DESC_BYTES);
+    put32(memory + TX_HEAD, 5);
+    drain_tx(&raw, &net);
+    assert(net.tx_tail == 5);
+    assert(recv(tx_gso[0], rx_buf, sizeof(rx_buf), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+    close(tx_normal[0]); close(tx_normal[1]);
+    close(tx_gso[0]); close(tx_gso[1]);
     free(memory);
     return 0;
 }

@@ -194,7 +194,8 @@ fn a_stack_advance_stamps_every_inet_socket_it_changed_and_only_those() {
 fn retiring_an_inet_socket_during_a_stack_advance_publishes_its_final_close() {
     let mut state = bench_state(4, 0);
     let transport = state.inet_sockets.remove(&1001).unwrap().transport;
-    state.inet.as_mut().unwrap().remove(transport, false);
+    let ShardState { inet, terminations, .. } = &mut state;
+    inet.as_mut().unwrap().remove(transport, false, terminations);
     state.inet.as_mut().unwrap().readiness_dirty = true;
     state.record_readiness_changes();
     assert_eq!(state.readiness_publications.len(), 1);
@@ -225,7 +226,7 @@ fn bench_state(inet: usize, netlink_sockets: u64) -> NetState {
     });
     let mut stack = InetStack {
         iface,
-        device,
+        device: StackDevice::Dvm(device),
         sockets: SocketSet::new(Vec::new()),
         next_port: 49152,
         closing: Vec::new(),
@@ -260,6 +261,8 @@ fn bench_state(inet: usize, netlink_sockets: u64) -> NetState {
                 connect_deadline: None,
                 connect_started: None,
                 connect_budget: None,
+                flow_keys: Vec::new(),
+                port_registered: false,
             },
         );
     }

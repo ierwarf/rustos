@@ -22,7 +22,7 @@ HEADER_SCAN_LINES = 100
 DOC_ROOTS = ("docs", "formal", "kernel", "tools", "libs", "services", ".agents", ".serena")
 SOURCE_PATH_IN_DOCS = re.compile(
     r"\b((?:kernel|tools|libs|services|boot|formal|config|drivers|apps)"
-    r"/[A-Za-z0-9_./-]+\.(?:rs|toml|tla|sh|py|tsv|cfg))\b"
+    r"/[A-Za-z0-9_./-]+\.(?:rs|toml(?:\.example)?|tla|sh|py|tsv|cfg))\b"
 )
 # Paths a document names precisely *because* they were removed. Each entry is a
 # standing instruction not to re-create the file, so the reference has to

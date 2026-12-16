@@ -194,3 +194,168 @@ pub(super) fn dispatch_admitted_request(
     };
     Some(status)
 }
+
+pub(super) struct UdpTxRegion {
+    base: *mut u8,
+}
+
+// SAFETY: `base` points to netd's process-lifetime sealed memfd mapping; each
+// slot is exclusively stamped by kernel compat under `ClaimedUdpTxSlot` until
+// netd copies it and publishes `consumed_seq`.
+unsafe impl Send for UdpTxRegion {}
+unsafe impl Sync for UdpTxRegion {}
+
+static UDP_TX_REGION: OnceLock<Option<UdpTxRegion>> = OnceLock::new();
+
+pub(super) fn init_udp_tx_region() {
+    use rustos_user_abi::syscall::{NET_BROKER_OP_REGISTER_TX_BUFFER, NETD_UDP_TX_REGION_BYTES};
+    let _ = UDP_TX_REGION.get_or_init(|| {
+        crate::packet_provider::alloc_sealed_memfd_mapping(
+            c"netd-udp-tx",
+            NETD_UDP_TX_REGION_BYTES,
+            |fd| stream_tx::broker(NET_BROKER_OP_REGISTER_TX_BUFFER, fd as u64, 0, 0, 0).map(|_| ()),
+        )
+        .map(|base| UdpTxRegion { base })
+    });
+}
+
+fn udp_tx_slot_base(slot_idx: usize) -> Option<*const u8> {
+    let region = UDP_TX_REGION.get()?.as_ref()?;
+    if slot_idx >= rustos_user_abi::syscall::NETD_UDP_TX_SLOTS {
+        return None;
+    }
+    // SAFETY: `slot_idx < NETD_UDP_TX_SLOTS` within the `NETD_UDP_TX_REGION_BYTES` mapping.
+    Some(unsafe { region.base.add(slot_idx * rustos_user_abi::syscall::NETD_UDP_TX_SLOT_BYTES) })
+}
+
+/// Processes one 16-byte compact request strictly on the receiving thread.
+/// Enforces a closed op whitelist, non-zero `budget_ms`, and exact
+/// `sender_pid`/`sender_tid` ownership; never hands off to worker or poll queues.
+pub(super) fn service_compact_request(
+    request: &rustos_user_abi::syscall::NetdCompactRequest,
+    sender_pid: u64,
+    sender_tid: u64,
+) -> rustos_user_abi::syscall::NetdCompactResponse {
+    use rustos_user_abi::syscall::{
+        NETD_COMPACT_ABI_VERSION, NETD_COMPACT_OP_POLL_ONE, NETD_COMPACT_OP_UDP_TX_SLOT,
+        NetdCompactResponse,
+    };
+
+    let op = request.op();
+    let error = |errno: i32| NetdCompactResponse::new(op, u16::try_from(errno).unwrap_or(libc::EINVAL as u16), 0, 0);
+    if sender_pid == 0 || sender_tid == 0 {
+        return error(libc::EACCES);
+    }
+    if request.version() != NETD_COMPACT_ABI_VERSION || request.budget_ms() == 0 {
+        return error(libc::EINVAL);
+    }
+    match op {
+        NETD_COMPACT_OP_POLL_ONE => {
+            if request.socket_token() == 0 {
+                return error(libc::EINVAL);
+            }
+            match poll_compact_one(request.socket_token(), request.events()) {
+                Ok((revents, generation)) => {
+                    NetdCompactResponse::new(NETD_COMPACT_OP_POLL_ONE, 0, revents, generation)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        NETD_COMPACT_OP_UDP_TX_SLOT => {
+            if request.socket_token() == 0 {
+                return error(libc::EINVAL);
+            }
+            let (slot_idx, msg_flags) = request.udp_tx_slot_and_flags();
+            let Some(slot_base) = udp_tx_slot_base(usize::from(slot_idx)) else {
+                return error(libc::EINVAL);
+            };
+            service_compact_udp_tx_from_slot(
+                slot_base,
+                request.socket_token(),
+                msg_flags,
+                sender_pid,
+                sender_tid,
+                |addr, data| {
+                    inet_datagram::send_compact_udp(
+                        request.socket_token(),
+                        u64::from(msg_flags),
+                        addr,
+                        data,
+                    )
+                },
+            )
+        }
+        _ => error(libc::EINVAL),
+    }
+}
+
+pub(super) fn service_compact_udp_tx_from_slot(
+    slot_base: *const u8,
+    socket_token: u64,
+    msg_flags: u16,
+    sender_pid: u64,
+    sender_tid: u64,
+    send: impl FnOnce(&[u8], &[u8]) -> Result<usize, i32>,
+) -> rustos_user_abi::syscall::NetdCompactResponse {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use rustos_user_abi::syscall::{
+        NETD_COMPACT_ABI_VERSION, NETD_COMPACT_OP_UDP_TX_SLOT, NETD_UDP_TX_CONSUMED_SEQ_OFFSET,
+        NETD_UDP_TX_HEADER_BYTES, NETD_UDP_TX_MAX_ADDR_BYTES, NETD_UDP_TX_MAX_DATA_BYTES,
+        NetdCompactResponse, NetdUdpTxSlotHeader,
+    };
+
+    let error = |errno: i32| {
+        NetdCompactResponse::new(
+            NETD_COMPACT_OP_UDP_TX_SLOT,
+            u16::try_from(errno).unwrap_or(libc::EINVAL as u16),
+            0,
+            0,
+        )
+    };
+    // SAFETY: `slot_base` points to a 4 KiB page >= `NETD_UDP_TX_HEADER_BYTES`.
+    let hdr = unsafe { core::ptr::read_volatile(slot_base.cast::<NetdUdpTxSlotHeader>()) };
+    if hdr.version != u16::from(NETD_COMPACT_ABI_VERSION)
+        || hdr.flags != 0
+        || hdr.seq == 0
+        || hdr.socket_token != socket_token
+        || hdr.msg_flags != u32::from(msg_flags)
+    {
+        return error(libc::EINVAL);
+    }
+    if hdr.pid != sender_pid || hdr.tid != sender_tid {
+        return error(libc::EACCES);
+    }
+    let addr_len = hdr.addr_len as usize;
+    let data_len = hdr.data_len as usize;
+    if !matches!(addr_len, 0 | 16 | 28) || data_len > NETD_UDP_TX_MAX_DATA_BYTES {
+        return error(libc::EINVAL);
+    }
+    let mut addr = [0_u8; NETD_UDP_TX_MAX_ADDR_BYTES];
+    let mut data = [0_u8; NETD_UDP_TX_MAX_DATA_BYTES];
+    // SAFETY: `NETD_UDP_TX_HEADER_BYTES + addr_len + data_len <= 2140 < 4096`.
+    unsafe {
+        if addr_len != 0 {
+            core::ptr::copy_nonoverlapping(
+                slot_base.add(NETD_UDP_TX_HEADER_BYTES),
+                addr.as_mut_ptr(),
+                addr_len,
+            );
+        }
+        if data_len != 0 {
+            core::ptr::copy_nonoverlapping(
+                slot_base.add(NETD_UDP_TX_HEADER_BYTES + addr_len),
+                data.as_mut_ptr(),
+                data_len,
+            );
+        }
+        let consumed = &*slot_base
+            .add(NETD_UDP_TX_CONSUMED_SEQ_OFFSET)
+            .cast::<AtomicU64>();
+        // ORDERING: Release marks this staged slot consumed after copying addr/data out.
+        consumed.store(hdr.seq, Ordering::Release);
+    }
+    match send(&addr[..addr_len], &data[..data_len]) {
+        Ok(sent) => NetdCompactResponse::new(NETD_COMPACT_OP_UDP_TX_SLOT, 0, sent as u32, 0),
+        Err(errno) => error(errno),
+    }
+}

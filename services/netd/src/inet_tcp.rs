@@ -3,18 +3,39 @@
 use super::*;
 
 pub(super) fn handle_inet_connect(request: &NetdIpcRequest) -> i32 {
-    let mut state = lock_net_state();
+    handle_inet_connect_in(global_cluster(), request)
+}
+
+pub(super) fn handle_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let shard_id = loc.shard_id();
+    let state = cluster.lock_shard(shard_id);
     let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
         return libc::EBADF;
     };
     if inet.transport.is_datagram() {
-        return inet_datagram::connect_in_state(&mut state, request);
+        drop(state);
+        return inet_datagram::connect_in_cluster(cluster, request);
     }
     drop(state);
-    begin_inet_connect(request)
+    begin_inet_connect_in(cluster, request)
 }
 
-pub(super) fn begin_inet_connect(request: &NetdIpcRequest) -> i32 {
+fn concrete_local_addr_for_remote(local_bound: Option<IpEndpoint>, remote: IpAddress) -> IpAddress {
+    if let Some(ep) = local_bound.filter(|ep| !ep.addr.is_unspecified()) {
+        return ep.addr;
+    }
+    match remote {
+        IpAddress::Ipv4(v4) if v4.octets()[0] == 127 => IpAddress::Ipv4(Ipv4Address::LOCALHOST),
+        IpAddress::Ipv4(_) => IpAddress::Ipv4(QEMU_USERNET_ADDR),
+        IpAddress::Ipv6(v6) if v6.is_loopback() => IpAddress::Ipv6(Ipv6Address::LOCALHOST),
+        IpAddress::Ipv6(_) => IpAddress::Ipv6(LINK_LOCAL_IPV6),
+    }
+}
+
+pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
     let connect_timeout = match capped_request_wait(request, INET_CONNECT_TIMEOUT) {
         Ok(timeout) => timeout,
         Err(errno) => return errno,
@@ -26,24 +47,283 @@ pub(super) fn begin_inet_connect(request: &NetdIpcRequest) -> i32 {
     if connect_timeout_ms == 0 {
         return libc::ETIMEDOUT;
     }
-    let mut state = lock_net_state();
-    let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
+    let token = request.socket_token;
+    let Some(loc) = cluster.locate_socket(token) else {
         return libc::EBADF;
     };
-    let domain = inet.domain;
-    let ipv6_only = inet.options.ipv6_only;
-    let (remote, port) = match sockaddr_inet_from_payload(request, domain, ipv6_only) {
-        Ok(endpoint) => endpoint,
-        Err(errno) => return errno,
+    let shard_id = loc.shard_id();
+
+    let mut migrated: Option<(InetSocket, tcp::Socket<'static>, IpEndpoint, IpEndpoint, usize, FlowKey)> = None;
+    let quick_result = cluster.ports.with_lock(|ports| {
+        let mut routes = cluster
+            .flow_routes
+            .read();
+        let mut state = cluster.lock_shard(shard_id);
+        let Some(inet) = state.inet_sockets.get(&token) else {
+            return Some(libc::EBADF);
+        };
+        if inet.tcp_listener.is_some() {
+            return Some(libc::EISCONN);
+        }
+        let InetTransport::Tcp(tcp_handle) = inet.transport else {
+            return Some(libc::EOPNOTSUPP);
+        };
+        let domain = inet.domain;
+        let options = inet.options;
+        let local_bound = inet.local;
+        let (remote, port) = match sockaddr_inet_from_payload(request, domain, options.ipv6_only) {
+            Ok(endpoint) => endpoint,
+            Err(errno) => return Some(errno),
+        };
+        if domain == linux_abi::AF_INET6 && options.ipv6_only && !matches!(remote, IpAddress::Ipv6(_)) {
+            return Some(libc::ENETUNREACH);
+        }
+        if inet.connect_deadline.is_some() {
+            return Some(match inet_connect_status(&mut state, token) {
+                libc::EINPROGRESS => libc::EALREADY,
+                status => status,
+            });
+        }
+        if let Err(errno) = state.inet_stack() {
+            return Some(errno);
+        }
+        if let Some(errno) =
+            tcp_connect_state_errno(state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(tcp_handle).state())
+        {
+            return Some(errno);
+        }
+        let local_port = match local_bound.filter(|ep| ep.port != 0) {
+            Some(ep) => ep.port,
+            None => {
+                let addr = local_bound.map_or_else(
+                    || {
+                        if domain == linux_abi::AF_INET6 {
+                            IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
+                        } else {
+                            IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
+                        }
+                    },
+                    |ep| ep.addr,
+                );
+                let Some(p) = ports.allocate_ephemeral(
+                    libc::IPPROTO_TCP,
+                    domain,
+                    addr,
+                    options.ipv6_only,
+                    options.reuse_addr,
+                    options.reuse_port,
+                    token,
+                ) else {
+                    return Some(libc::EADDRNOTAVAIL);
+                };
+                ports.register(PortEntry {
+                    owner: PortOwnerKey::Socket(token),
+                    protocol: libc::IPPROTO_TCP,
+                    domain,
+                    ipv6_only: options.ipv6_only,
+                    reuse_addr: options.reuse_addr,
+                    reuse_port: options.reuse_port,
+                    listening: false,
+                    local: IpEndpoint::new(addr, p),
+                });
+                if let Some(s) = state.inet_sockets.get_mut(&token) {
+                    s.port_registered = true;
+                    if s.local.is_none() {
+                        s.local = Some(IpEndpoint::new(addr, p));
+                    }
+                }
+                p
+            }
+        };
+        let concrete_local = IpEndpoint::new(concrete_local_addr_for_remote(local_bound, remote), local_port);
+        let remote_ep = IpEndpoint::new(remote, port);
+        let target_shard = canonical_flow_shard(concrete_local, remote_ep, cluster.shard_count());
+        let flow_key = FlowKey {
+            proto: 6,
+            local: concrete_local,
+            remote: Some(remote_ep),
+        };
+        let _ = &mut routes;
+        if target_shard != shard_id && !state.stream_tx.contains(token) {
+            let mut removed_socket = state.inet_sockets.remove(&token).unwrap();
+            let smoltcp::socket::Socket::Tcp(tcp_sock) = state
+                .inet
+                .as_mut()
+                .unwrap()
+                .sockets
+                .remove(tcp_handle) else {
+                unreachable!("non-tcp handle on tcp socket");
+            };
+            state.terminations.remove(&tcp_handle);
+            // Do not publish removal readiness while migrating across shards.
+            state.readiness_observations.remove(&token);
+            state.readiness_generations.remove(&token);
+            removed_socket.flow_keys.push(flow_key);
+            migrated = Some((removed_socket, tcp_sock, concrete_local, remote_ep, target_shard, flow_key));
+            return None;
+        }
+        None
+    });
+
+    if let Some(errno) = quick_result {
+        return errno;
+    }
+
+    if let Some((inet_sock, tcp_sock, concrete_local, remote_ep, target_shard, flow_key)) = migrated {
+        return cluster.directory.with_write(|dir| {
+            cluster.flow_routes.insert(flow_key, target_shard);
+            dir.set_inet_shard(token, target_shard);
+            let mut state = cluster.lock_shard(target_shard);
+            if let Err(errno) = state.inet_stack() {
+                drop(state);
+                cluster.flow_routes.remove(&flow_key);
+                return errno;
+            }
+            let new_handle = state.inet.as_mut().unwrap().sockets.add(tcp_sock);
+            let mut inet_sock = inet_sock;
+            inet_sock.transport = InetTransport::Tcp(new_handle);
+            state.inet_sockets.insert(token, inet_sock);
+            state.add_local_flow(flow_key);
+            let status = begin_inet_connect_on_bound(
+                &mut state,
+                token,
+                concrete_local.port,
+                remote_ep.addr,
+                remote_ep.port,
+                connect_timeout,
+                connect_timeout_ms,
+            );
+            if !matches!(status, 0 | libc::EINPROGRESS) {
+                state.remove_local_flow(&flow_key);
+                if let Some(s) = state.inet_sockets.get_mut(&token) {
+                    s.flow_keys.retain(|k| k != &flow_key);
+                }
+                drop(state);
+                cluster.flow_routes.remove(&flow_key);
+            }
+            status
+        });
+    }
+
+    // Same shard (single-shard mode or socket already on target_shard).
+    let (remote, port) = {
+        let state = cluster.lock_shard_quiet(shard_id);
+        let Some(inet) = state.inet_sockets.get(&token) else {
+            return libc::EBADF;
+        };
+        match sockaddr_inet_from_payload(request, inet.domain, inet.options.ipv6_only) {
+            Ok(ep) => ep,
+            Err(errno) => return errno,
+        }
     };
-    begin_inet_connect_in_state(
+    let mut flow_key_added: Option<FlowKey> = None;
+    let (concrete_local_ep, local_port) = {
+        let state = cluster.lock_shard_quiet(shard_id);
+        let Some(inet) = state.inet_sockets.get(&token) else {
+            return libc::EBADF;
+        };
+        let port = inet.local.map_or(0, |ep| ep.port);
+        let concrete_local = IpEndpoint::new(concrete_local_addr_for_remote(inet.local, remote), port);
+        (concrete_local, port)
+    };
+    if local_port != 0 && cluster.shard_count() > 1 {
+        let fk = FlowKey {
+            proto: 6,
+            local: concrete_local_ep,
+            remote: Some(IpEndpoint::new(remote, port)),
+        };
+        cluster.flow_routes.insert(fk, shard_id);
+        flow_key_added = Some(fk);
+    }
+    let mut state = cluster.lock_shard(shard_id);
+    if let Some(fk) = flow_key_added {
+        state.add_local_flow(fk);
+        if let Some(s) = state.inet_sockets.get_mut(&token) {
+            s.flow_keys.push(fk);
+        }
+    }
+    let status = begin_inet_connect_in_state(
         &mut state,
-        request.socket_token,
+        token,
         remote,
         port,
         connect_timeout,
         connect_timeout_ms,
-    )
+    );
+    if !matches!(status, 0 | libc::EINPROGRESS) {
+        if let Some(fk) = flow_key_added {
+            state.remove_local_flow(&fk);
+            if let Some(s) = state.inet_sockets.get_mut(&token) {
+                s.flow_keys.retain(|k| k != &fk);
+            }
+            drop(state);
+            cluster.flow_routes.remove(&fk);
+        }
+    }
+    status
+}
+
+fn begin_inet_connect_on_bound(
+    state: &mut NetState,
+    token: u64,
+    local_port: u16,
+    remote: IpAddress,
+    port: u16,
+    connect_timeout: Duration,
+    connect_timeout_ms: u128,
+) -> i32 {
+    let Some(inet) = state.inet_sockets.get(&token) else {
+        return libc::EBADF;
+    };
+    let InetTransport::Tcp(tcp_handle) = inet.transport else {
+        return libc::EOPNOTSUPP;
+    };
+    let options = inet.options;
+    let local_bound = inet.local;
+    let local_ep = match local_bound.filter(|ep| !ep.addr.is_unspecified()) {
+        Some(ep) => smoltcp::wire::IpListenEndpoint {
+            addr: Some(ep.addr),
+            port: local_port,
+        },
+        None => smoltcp::wire::IpListenEndpoint {
+            addr: None,
+            port: local_port,
+        },
+    };
+    let NetState { inet, terminations, .. } = state;
+    let stack = match inet.as_mut() {
+        Some(stack) => stack,
+        None => return libc::ENODEV,
+    };
+    {
+        let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
+        socket.set_nagle_enabled(!options.nodelay);
+        if options.keepalive {
+            socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
+                options.tcp_keepidle.max(1) as u64,
+            )));
+        }
+        if let Ok(ttl) = u8::try_from(options.ip_ttl) {
+            if ttl > 0 {
+                socket.set_hop_limit(Some(ttl));
+            }
+        }
+        socket.set_timeout(Some(smoltcp::time::Duration::from_millis(
+            connect_timeout_ms.min(u128::from(u64::MAX)) as u64,
+        )));
+        if let Err(error) = socket.connect(stack.iface.context(), (remote, port), local_ep) {
+            return tcp_connect_error_errno(error);
+        }
+        forget_tcp_termination_in(terminations, tcp_handle);
+    }
+    stack.settle_local_in(8, terminations);
+    let now = StdInstant::now();
+    if let Some(inet) = state.inet_sockets.get_mut(&token) {
+        inet.connect_started = Some(now);
+        inet.connect_budget = Some(connect_timeout);
+        inet.connect_deadline = Some(now + connect_timeout);
+    }
+    inet_connect_status(state, token)
 }
 
 pub(super) fn begin_inet_connect_in_state(
@@ -101,6 +381,8 @@ pub(super) fn begin_inet_connect_in_state(
             port: local_port,
         },
     };
+    let NetState { inet, terminations, .. } = state;
+    let stack = inet.as_mut().unwrap();
     {
         let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
         socket.set_nagle_enabled(!options.nodelay);
@@ -122,11 +404,11 @@ pub(super) fn begin_inet_connect_in_state(
         }
         // A fresh active open starts a new connection; a reset recorded for
         // the previous one must not be reported against it.
-        forget_tcp_termination(tcp_handle);
+        forget_tcp_termination_in(terminations, tcp_handle);
     }
     // A connect to this host finishes (accepted or refused) without the ring;
     // an external SYN is flushed here and its reply is the owner's to read.
-    stack.settle_local(8);
+    stack.settle_local_in(8, terminations);
     let now = StdInstant::now();
     if let Some(inet) = state.inet_sockets.get_mut(&token) {
         inet.connect_started = Some(now);
@@ -163,22 +445,11 @@ pub(super) fn tcp_connect_error_errno(error: tcp::ConnectError) -> i32 {
 /// Per-connection record of an abortive close. smoltcp reports an RST (and
 /// its own retransmission abort) only as `State::Closed`, which is
 /// indistinguishable from an orderly close afterwards, so the transition is
-/// recorded while the socket is polled. The table is a leaf lock under the
-/// `NetState` lock and is keyed by the stack's singleton socket handles.
+/// recorded while the socket is polled inside each `ShardState`.
 #[derive(Clone, Copy)]
-struct TcpTermination {
+pub(super) struct TcpTermination {
     last: tcp::State,
     reset: bool,
-}
-
-#[cfg(not(test))]
-fn with_terminations<R>(f: impl FnOnce(&mut HashMap<SocketHandle, TcpTermination>) -> R) -> R {
-    static TABLE: OnceLock<Mutex<HashMap<SocketHandle, TcpTermination>>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = table
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(&mut guard)
 }
 
 #[cfg(test)]
@@ -221,43 +492,69 @@ fn note_tcp_state(table: &mut HashMap<SocketHandle, TcpTermination>, handle: Soc
 
 /// Records state transitions of every TCP socket; called after the stack made
 /// progress so a reset is seen before its socket is next touched.
-pub(super) fn observe_tcp_states(sockets: &SocketSet<'_>) {
-    with_terminations(|table| {
-        for (handle, socket) in sockets.iter() {
-            if let smoltcp::socket::Socket::Tcp(tcp) = socket {
-                note_tcp_state(table, handle, tcp.state());
-            }
+pub(super) fn observe_tcp_states_in(
+    table: &mut HashMap<SocketHandle, TcpTermination>,
+    sockets: &SocketSet<'_>,
+) {
+    for (handle, socket) in sockets.iter() {
+        if let smoltcp::socket::Socket::Tcp(tcp) = socket {
+            note_tcp_state(table, handle, tcp.state());
         }
-    });
+    }
 }
 
+#[cfg(test)]
+pub(super) fn observe_tcp_states(sockets: &SocketSet<'_>) {
+    with_terminations(|table| observe_tcp_states_in(table, sockets));
+}
+
+pub(super) fn forget_tcp_termination_in(
+    table: &mut HashMap<SocketHandle, TcpTermination>,
+    handle: SocketHandle,
+) {
+    table.remove(&handle);
+}
+
+#[cfg(test)]
 pub(super) fn forget_tcp_termination(handle: SocketHandle) {
-    with_terminations(|table| {
-        table.remove(&handle);
-    });
+    with_terminations(|table| forget_tcp_termination_in(table, handle));
 }
 
 /// Reports (without consuming) that a reset is pending for this socket.
+pub(super) fn tcp_reset_pending_in(
+    table: &mut HashMap<SocketHandle, TcpTermination>,
+    socket: &tcp::Socket,
+    handle: SocketHandle,
+) -> bool {
+    note_tcp_state(table, handle, socket.state());
+    table.get(&handle).is_some_and(|entry| entry.reset)
+}
+
+#[cfg(test)]
 pub(super) fn tcp_reset_pending(socket: &tcp::Socket, handle: SocketHandle) -> bool {
-    with_terminations(|table| {
-        note_tcp_state(table, handle, socket.state());
-        table.get(&handle).is_some_and(|entry| entry.reset)
-    })
+    with_terminations(|table| tcp_reset_pending_in(table, socket, handle))
 }
 
 /// Consumes the pending reset, like Linux clearing `sk_err` once reported.
-fn take_tcp_reset(socket: &tcp::Socket, handle: SocketHandle) -> bool {
-    with_terminations(|table| {
-        note_tcp_state(table, handle, socket.state());
-        match table.get_mut(&handle) {
-            Some(entry) if entry.reset => {
-                entry.reset = false;
-                table.remove(&handle);
-                true
-            }
-            _ => false,
+pub(super) fn take_tcp_reset_in(
+    table: &mut HashMap<SocketHandle, TcpTermination>,
+    socket: &tcp::Socket,
+    handle: SocketHandle,
+) -> bool {
+    note_tcp_state(table, handle, socket.state());
+    match table.get_mut(&handle) {
+        Some(entry) if entry.reset => {
+            entry.reset = false;
+            table.remove(&handle);
+            true
         }
-    })
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn take_tcp_reset(socket: &tcp::Socket, handle: SocketHandle) -> bool {
+    with_terminations(|table| take_tcp_reset_in(table, socket, handle))
 }
 
 /// `SO_ERROR` for an established-then-reset TCP socket: `ECONNRESET` once.
@@ -266,11 +563,12 @@ pub(super) fn take_tcp_socket_error(state: &mut NetState, token: u64) -> i32 {
     else {
         return 0;
     };
-    let Some(stack) = state.inet.as_mut() else {
+    let NetState { inet, terminations, .. } = state;
+    let Some(stack) = inet.as_mut() else {
         return 0;
     };
     let socket = stack.sockets.get::<tcp::Socket>(handle);
-    if take_tcp_reset(socket, handle) {
+    if take_tcp_reset_in(terminations, socket, handle) {
         libc::ECONNRESET
     } else {
         0
@@ -327,9 +625,9 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
         libc::EINPROGRESS
     };
     if status == 0 {
-        let NetState { inet, stream_tx, .. } = state;
+        let NetState { inet, stream_tx, terminations, .. } = state;
         let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
-        stream_tx.try_attach(token, socket, tcp_handle, &options);
+        stream_tx.try_attach(token, socket, tcp_handle, &options, terminations);
     }
     if status != libc::EINPROGRESS {
         if let Some(inet) = state.inet_sockets.get_mut(&token) {
@@ -342,10 +640,17 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
 }
 
 pub(super) fn poll_inet_connect(request: &NetdIpcRequest) -> i32 {
+    poll_inet_connect_in(global_cluster(), request)
+}
+
+pub(super) fn poll_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
     if let Err(errno) = request_deadline_remaining_ns(request) {
         return errno;
     }
-    let mut state = lock_net_state();
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let mut state = cluster.lock_shard(loc.shard_id());
     if !state.inet_sockets.contains_key(&request.socket_token) {
         return libc::EBADF;
     }
@@ -376,7 +681,7 @@ pub(super) fn handle_inet_send_in_state(
     let InetTransport::Tcp(tcp_handle) = inet.transport else { return libc::EOPNOTSUPP; };
     let options = inet.options;
     if let Err(errno) = state.inet_stack() { return errno; }
-    let NetState { inet, stream_tx, inet_sockets, .. } = state;
+    let NetState { inet, stream_tx, inet_sockets, terminations, .. } = state;
     let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
     if let Err(errno) = stream_tx.fence(request.socket_token, socket) {
         inet_sockets.mark_dirty(request.socket_token);
@@ -388,7 +693,7 @@ pub(super) fn handle_inet_send_in_state(
                 response.value = sent as u64;
                 // The segments leave on the stack owner's next turn, which the
                 // guard drop owes because this request mutated state.
-                stream_tx.after_send(request.socket_token, socket, tcp_handle, &options, sent);
+                stream_tx.after_send(request.socket_token, socket, tcp_handle, &options, sent, terminations);
                 if !socket.can_send() || stream_tx.contains(request.socket_token) {
                     inet_sockets.mark_dirty(request.socket_token);
                 }
@@ -397,13 +702,13 @@ pub(super) fn handle_inet_send_in_state(
             Err(_) => return libc::EPIPE,
         }
     }
-    stream_tx.after_send(request.socket_token, socket, tcp_handle, &options, 0);
+    stream_tx.after_send(request.socket_token, socket, tcp_handle, &options, 0, terminations);
     if stream_tx.contains(request.socket_token) {
         inet_sockets.mark_dirty(request.socket_token);
     }
     if !socket.may_send() {
         // A reset not yet reported surfaces as the socket error first.
-        if take_tcp_reset(socket, tcp_handle) {
+        if take_tcp_reset_in(terminations, socket, tcp_handle) {
             return libc::ECONNRESET;
         }
         libc::EPIPE
@@ -446,16 +751,29 @@ pub(super) fn handle_inet_recv_with_wake(
     let InetTransport::Tcp(tcp_handle) = inet.transport else { return (libc::EOPNOTSUPP, false); };
     let options = inet.options;
     if let Err(errno) = state.inet_stack() { return (errno, false); }
-    let NetState { inet, stream_tx, inet_sockets, .. } = state;
+    let NetState { inet, stream_tx, inet_sockets, terminations, .. } = state;
     let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
     let ring_handoff = request.flags & rustos_user_abi::syscall::NETD_IPC_REQUEST_FLAG_RX_RING_HANDOFF != 0;
     if ring_handoff && stream_tx.accepts_rx_handoff(request.socket_token) {
         response.reserved1 |= rustos_user_abi::syscall::NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF;
         return (0, false);
     }
-    if socket.can_recv() {
-        let flags = request_msg_flags(request);
-        if tcp_waitall_must_wait(flags, request.status_flags, socket, limit) {
+    if stream_tx.contains(request.socket_token) {
+        // A non-handoff recv (such as MSG_WAITALL or SO_RCVTIMEO) or a reset/
+        // retired ring must fence and drain any bytes already in rx_ring in
+        // FIFO order before reading smoltcp so ring bytes are never leapfrogged
+        // or trapped behind a blocking wait.
+        if let Err(errno) = stream_tx.retire_and_drain(request.socket_token, socket) {
+            return (errno, false);
+        }
+        inet_sockets.mark_dirty(request.socket_token);
+    }
+    let flags = request_msg_flags(request);
+    let waitall = flags & libc::MSG_WAITALL as u64 != 0;
+    let pending_len = stream_tx.pending_rx_len(request.socket_token);
+    if pending_len > 0 || socket.can_recv() {
+        if tcp_waitall_must_wait_with_prefix(flags, request.status_flags, socket, pending_len, limit)
+        {
             return (libc::EAGAIN, false);
         }
         // MSG_PEEK must leave the bytes queued; consuming them would corrupt
@@ -465,36 +783,57 @@ pub(super) fn handle_inet_recv_with_wake(
         let cap = socket.recv_capacity();
         let before_free = cap.saturating_sub(before_queue);
         let dest = &mut response.payload[data_start..data_start + limit];
-        let outcome = if peek { socket.peek_slice(dest) } else { socket.recv_slice(dest) };
-        match outcome {
-            Ok(read) => {
-                response.value = read as u64;
-                response.payload_len = (data_start + read) as u32;
-                response.payload[..data_start].fill(0);
-                if recvmsg {
-                    response.payload[0..4].copy_from_slice(&(read as u32).to_ne_bytes());
-                }
-                let after_queue = socket.recv_queue();
-                let after_free = cap.saturating_sub(after_queue);
-                // A local drain can change readiness without any packet I/O.
-                // Record it before the next ingress can make the socket readable again.
-                // Draining opens the receive window; wake the owner only when the
-                // freed window could trigger an immediate smoltcp window update.
-                let drained = !peek && !socket.can_recv();
-                let wake = !peek && (before_queue > cap / 3 || after_free >= 2 * before_free.max(1));
-                if !peek {
-                    stream_tx.try_attach(request.socket_token, socket, tcp_handle, &options);
-                }
-                if drained || stream_tx.contains(request.socket_token) {
-                    inet_sockets.mark_dirty(request.socket_token);
-                }
-                return (0, wake);
+        let from_pending = if peek {
+            stream_tx.peek_pending_rx(request.socket_token, dest)
+        } else {
+            stream_tx.take_pending_rx(request.socket_token, dest)
+        };
+        let (from_socket, socket_err) = if from_pending < limit && socket.can_recv() {
+            let tail_dest = &mut dest[from_pending..];
+            let outcome = if peek {
+                socket.peek_slice(tail_dest)
+            } else {
+                socket.recv_slice(tail_dest)
+            };
+            match outcome {
+                Ok(n) => (n, None),
+                Err(_) => (0, Some(libc::ECONNRESET)),
             }
-            Err(_) => return (libc::ECONNRESET, false),
+        } else {
+            (0, None)
+        };
+        if from_pending == 0 {
+            if let Some(errno) = socket_err {
+                return (errno, false);
+            }
         }
+        let read = from_pending + from_socket;
+        response.value = read as u64;
+        response.payload_len = (data_start + read) as u32;
+        response.payload[..data_start].fill(0);
+        if recvmsg {
+            response.payload[0..4].copy_from_slice(&(read as u32).to_ne_bytes());
+        }
+        let after_queue = socket.recv_queue();
+        let after_free = cap.saturating_sub(after_queue);
+        // A local drain can change readiness without any packet I/O.
+        // Record it before the next ingress can make the socket readable again.
+        // Draining opens the receive window; wake the owner only when the
+        // freed window could trigger an immediate smoltcp window update.
+        let drained = !peek && !socket.can_recv() && stream_tx.pending_rx_len(request.socket_token) == 0;
+        let wake = !peek
+            && from_socket > 0
+            && (before_queue > cap / 3 || after_free >= 2 * before_free.max(1));
+        if !peek && !waitall {
+            stream_tx.try_attach(request.socket_token, socket, tcp_handle, &options, terminations);
+        }
+        if drained || from_pending > 0 || stream_tx.contains(request.socket_token) {
+            inet_sockets.mark_dirty(request.socket_token);
+        }
+        return (0, wake);
     }
     if !socket.may_recv() {
-        if take_tcp_reset(socket, tcp_handle) {
+        if take_tcp_reset_in(terminations, socket, tcp_handle) {
             return (libc::ECONNRESET, false);
         }
         response.value = 0;
@@ -502,7 +841,9 @@ pub(super) fn handle_inet_recv_with_wake(
         response.payload[..data_start].fill(0);
         (0, false)
     } else {
-        stream_tx.try_attach(request.socket_token, socket, tcp_handle, &options);
+        if !waitall {
+            stream_tx.try_attach(request.socket_token, socket, tcp_handle, &options, terminations);
+        }
         if stream_tx.contains(request.socket_token) {
             inet_sockets.mark_dirty(request.socket_token);
         }
@@ -529,6 +870,16 @@ pub(super) fn tcp_waitall_must_wait(
     socket: &tcp::Socket,
     limit: usize,
 ) -> bool {
+    tcp_waitall_must_wait_with_prefix(msg_flags, status_flags, socket, 0, limit)
+}
+
+pub(super) fn tcp_waitall_must_wait_with_prefix(
+    msg_flags: u64,
+    status_flags: u64,
+    socket: &tcp::Socket,
+    pending_prefix: usize,
+    limit: usize,
+) -> bool {
     if msg_flags & libc::MSG_WAITALL as u64 == 0
         || msg_flags & libc::MSG_DONTWAIT as u64 != 0
         || status_flags & linux_abi::O_NONBLOCK != 0
@@ -539,7 +890,9 @@ pub(super) fn tcp_waitall_must_wait(
     {
         return false;
     }
-    socket.recv_queue() < limit.min(socket.recv_capacity())
+    let total_avail = pending_prefix.saturating_add(socket.recv_queue());
+    let total_cap = pending_prefix.saturating_add(socket.recv_capacity());
+    total_avail < limit.min(total_cap)
 }
 
 /// The peer's FIN has been received: reads return EOF, so the socket is both
@@ -600,7 +953,7 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
     if requested & linux_abi::POLLRDHUP as u32 != 0 && rx_closed {
         revents |= linux_abi::POLLRDHUP as u32;
     }
-    if tcp_reset_pending(socket, tcp_handle) {
+    if tcp_reset_pending_in(&mut state.terminations, socket, tcp_handle) {
         revents |= linux_abi::POLLERR as u32;
     }
     if !socket.is_open() {
@@ -608,9 +961,10 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
     }
     if attached && (requested & linux_abi::POLLOUT as u32 != 0
         || requested & linux_abi::POLLIN as u32 != 0 && revents & linux_abi::POLLIN as u32 == 0
-        // Ring 0 moves a fused stream's bytes and space without netd, so
-        // any level here may be newer than the last observation.
-        || state.stream_tx.is_fused(token))
+        // Ring 0 moves a fused stream's bytes and space without netd, and
+        // unfused ring cursor progress must also update the readiness observation.
+        || state.stream_tx.is_fused(token)
+        || state.observed_ring_progress(token) != Some(state.stream_tx.ring_progress(token)))
     {
         // Kernel RX consumption and TX production can remove readiness
         // without a stack mutation. Record that observation before exposing
@@ -626,12 +980,26 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
 /// `NetStateGuard`: that guard's drop runs the readiness sweep and publication,
 /// work a request classifier that mutated nothing must not trigger.
 pub(super) fn inet_socket_exists(token: u64) -> bool {
-    match net_state().lock() {
-        Ok(state) => state.inet_sockets.contains_key(&token),
-        Err(_) => {
-            eprintln!("netd: state lock poisoned; exiting");
-            std::process::exit(101)
+    inet_socket_exists_in(global_cluster(), token)
+}
+
+pub(super) fn inet_socket_exists_in(cluster: &ShardCluster, token: u64) -> bool {
+    if let Some(loc) = cluster.directory.lookup(token) {
+        return matches!(loc, SocketLocation::Inet(_));
+    }
+    #[cfg(test)]
+    {
+        match cluster.shards[0].state.lock() {
+            Ok(state) => state.inet_sockets.contains_key(&token),
+            Err(_) => {
+                eprintln!("netd: state lock poisoned; exiting");
+                std::process::exit(101)
+            }
         }
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 
@@ -657,6 +1025,86 @@ pub(super) fn sockaddr_inet_from_payload(
         return Err(libc::EINVAL);
     }
     Ok((endpoint.addr, endpoint.port))
+}
+
+pub(super) fn bind_tcp_in_cluster(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let token = request.socket_token;
+    let Some(loc) = cluster.locate_socket(token) else {
+        return libc::EBADF;
+    };
+    let shard_id = loc.shard_id();
+    cluster.ports.with_lock(|ports| {
+        let mut state = cluster.lock_shard(shard_id);
+        let Some(inet) = state.inet_sockets.get(&token) else {
+            return libc::EBADF;
+        };
+        let InetTransport::Tcp(tcp_handle) = inet.transport else {
+            return libc::EOPNOTSUPP;
+        };
+        if inet.local.is_some() || inet.tcp_listener.is_some() {
+            return libc::EINVAL;
+        }
+        let domain = inet.domain;
+        let opts = inet.options;
+        let mut local = match inet_datagram::decode_inet_endpoint(
+            &request.payload[..request.payload_len as usize],
+            domain,
+            opts.ipv6_only,
+        ) {
+            Ok(ep) => ep,
+            Err(e) => return e,
+        };
+        if !inet_datagram::local_bind_address_valid(local.addr, domain, opts.ipv6_only) {
+            return libc::EADDRNOTAVAIL;
+        }
+        if local.port != 0 && local.port < 1024 {
+            return libc::EACCES;
+        }
+        let Some(stack) = state.inet.as_ref() else {
+            return libc::ENODEV;
+        };
+        if stack.sockets.get::<tcp::Socket>(tcp_handle).state() != tcp::State::Closed {
+            return libc::EINVAL;
+        }
+        if local.port == 0 {
+            let Some(port) = ports.allocate_ephemeral(
+                libc::IPPROTO_TCP,
+                domain,
+                local.addr,
+                opts.ipv6_only,
+                opts.reuse_addr,
+                opts.reuse_port,
+                token,
+            ) else {
+                return libc::EADDRNOTAVAIL;
+            };
+            local.port = port;
+        } else if ports.conflict_for(
+            libc::IPPROTO_TCP,
+            domain,
+            opts.ipv6_only,
+            opts.reuse_addr,
+            opts.reuse_port,
+            local,
+            token,
+        ) {
+            return libc::EADDRINUSE;
+        }
+        ports.register(PortEntry {
+            owner: PortOwnerKey::Socket(token),
+            protocol: libc::IPPROTO_TCP,
+            domain,
+            ipv6_only: opts.ipv6_only,
+            reuse_addr: opts.reuse_addr,
+            reuse_port: opts.reuse_port,
+            listening: false,
+            local,
+        });
+        let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
+        sock_mut.local = Some(local);
+        sock_mut.port_registered = true;
+        0
+    })
 }
 
 pub(super) fn bind_tcp_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
@@ -756,6 +1204,135 @@ pub(super) fn configure_accepted_or_listening_tcp(socket: &mut tcp::Socket, opti
     }
 }
 
+pub(super) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_arg: u64) -> i32 {
+    let mut flow_key_to_add: Option<FlowKey> = None;
+    let status = cluster.ports.with_lock(|ports| {
+        let mut state = cluster.lock_shard(0);
+        let Some(inet) = state.inet_sockets.get(&token) else {
+            return libc::EBADF;
+        };
+        let InetTransport::Tcp(primary) = inet.transport else {
+            return libc::EOPNOTSUPP;
+        };
+        let backlog = usize::try_from(backlog_arg).unwrap_or(usize::MAX).clamp(1, 16);
+        if inet.tcp_listener.is_some() {
+            state
+                .inet_sockets
+                .get_mut(&token)
+                .unwrap()
+                .tcp_listener
+                .as_mut()
+                .unwrap()
+                .backlog = backlog;
+            replenish_tcp_listener_in_state(&mut state, token);
+            return 0;
+        }
+        let domain = inet.domain;
+        let options = inet.options;
+        let local = match inet.local {
+            Some(ep) => ep,
+            None => {
+                let addr = if domain == linux_abi::AF_INET6 {
+                    IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
+                } else {
+                    IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
+                };
+                if state.inet.is_none() {
+                    return libc::ENODEV;
+                }
+                let Some(port) = ports.allocate_ephemeral(
+                    libc::IPPROTO_TCP,
+                    domain,
+                    addr,
+                    options.ipv6_only,
+                    options.reuse_addr,
+                    options.reuse_port,
+                    token,
+                ) else {
+                    return libc::EADDRNOTAVAIL;
+                };
+                let ep = IpEndpoint::new(addr, port);
+                ports.register(PortEntry {
+                    owner: PortOwnerKey::Socket(token),
+                    protocol: libc::IPPROTO_TCP,
+                    domain,
+                    ipv6_only: options.ipv6_only,
+                    reuse_addr: options.reuse_addr,
+                    reuse_port: options.reuse_port,
+                    listening: true,
+                    local: ep,
+                });
+                let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
+                sock_mut.local = Some(ep);
+                sock_mut.port_registered = true;
+                ep
+            }
+        };
+        let listen_addr = (!local.addr.is_unspecified()).then_some(local.addr);
+        let NetState { inet, .. } = &mut *state;
+        let Some(stack) = inet.as_mut() else {
+            return libc::ENODEV;
+        };
+        {
+            let sock = stack.sockets.get_mut::<tcp::Socket>(primary);
+            if sock.state() != tcp::State::Closed {
+                return libc::EINVAL;
+            }
+            configure_accepted_or_listening_tcp(sock, options);
+            if sock
+                .listen(smoltcp::wire::IpListenEndpoint {
+                    addr: listen_addr,
+                    port: local.port,
+                })
+                .is_err()
+            {
+                return libc::EINVAL;
+            }
+        }
+        let mut handles = VecDeque::new();
+        handles.push_back(primary);
+        for _ in 1..backlog {
+            let h = stack.add_tcp_socket();
+            let sock = stack.sockets.get_mut::<tcp::Socket>(h);
+            configure_accepted_or_listening_tcp(sock, options);
+            if sock
+                .listen(smoltcp::wire::IpListenEndpoint {
+                    addr: listen_addr,
+                    port: local.port,
+                })
+                .is_ok()
+            {
+                handles.push_back(h);
+            } else {
+                stack.sockets.remove(h);
+                break;
+            }
+        }
+        ports.set_listening(token, true);
+        let fk = FlowKey {
+            proto: 6,
+            local,
+            remote: None,
+        };
+        flow_key_to_add = Some(fk);
+        let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
+        sock_mut.flow_keys.push(fk);
+        sock_mut.tcp_listener = Some(TcpListenerState {
+            backlog,
+            listen_addr,
+            listen_port: local.port,
+            handles,
+        });
+        0
+    });
+    if status == 0 {
+        if let Some(fk) = flow_key_to_add {
+            cluster.flow_routes.insert(fk, 0);
+        }
+    }
+    status
+}
+
 pub(super) fn listen_tcp_in_state(state: &mut NetState, token: u64, backlog_arg: u64) -> i32 {
     let Some(inet) = state.inet_sockets.get(&token) else {
         return libc::EBADF;
@@ -799,7 +1376,8 @@ pub(super) fn listen_tcp_in_state(state: &mut NetState, token: u64, backlog_arg:
     };
     let options = state.inet_sockets[&token].options;
     let listen_addr = (!local.addr.is_unspecified()).then_some(local.addr);
-    let Some(stack) = state.inet.as_mut() else {
+    let NetState { inet, .. } = state;
+    let Some(stack) = inet.as_mut() else {
         return libc::ENODEV;
     };
     {
@@ -852,16 +1430,22 @@ pub(super) fn listen_tcp_in_state(state: &mut NetState, token: u64, backlog_arg:
 }
 
 pub(super) fn replenish_tcp_listener_in_state(state: &mut NetState, token: u64) {
-    let Some(inet) = state.inet_sockets.get_mut(&token) else {
+    let NetState {
+        inet_sockets,
+        inet,
+        terminations,
+        ..
+    } = state;
+    let Some(inet_sock) = inet_sockets.get_mut(&token) else {
         return;
     };
-    let Some(listener) = inet.tcp_listener.as_mut() else {
+    let Some(listener) = inet_sock.tcp_listener.as_mut() else {
         return;
     };
-    let Some(stack) = state.inet.as_mut() else {
+    let Some(stack) = inet.as_mut() else {
         return;
     };
-    let options = inet.options;
+    let options = inet_sock.options;
     let listen_ep = smoltcp::wire::IpListenEndpoint {
         addr: listener.listen_addr,
         port: listener.listen_port,
@@ -872,7 +1456,7 @@ pub(super) fn replenish_tcp_listener_in_state(state: &mut NetState, token: u64) 
         let h = listener.handles[i];
         if stack.sockets.get::<tcp::Socket>(h).state() == tcp::State::Closed {
             listener.handles.remove(i);
-            stack.remove(InetTransport::Tcp(h), true);
+            stack.remove(InetTransport::Tcp(h), true, terminations);
         } else {
             i += 1;
         }
@@ -892,8 +1476,311 @@ pub(super) fn replenish_tcp_listener_in_state(state: &mut NetState, token: u64) 
         }
     }
     if let Some(&first) = listener.handles.front() {
-        inet.transport = InetTransport::Tcp(first);
+        inet_sock.transport = InetTransport::Tcp(first);
     }
+}
+
+pub(super) fn pop_ready_tcp_accept_in_cluster(
+    cluster: &ShardCluster,
+    listener_token: u64,
+    accepted_token: u64,
+    response: &mut NetdIpcResponse,
+    want_peer_addr: bool,
+) -> Result<usize, i32> {
+    if !cluster.directory.inet_capacity_available() {
+        return Err(libc::ENFILE);
+    }
+    if cluster.directory.contains(accepted_token) {
+        return Err(libc::EAGAIN);
+    }
+    // Step 1: Drain Shard 0 rx_inbox into Shard 0 and settle local handshakes,
+    // then pop the ready handle from the listener.
+    let (domain, options, accepted_handle, local_ep, remote_ep, target_shard) = {
+        let mut state = cluster.lock_shard(0);
+        if !state.inet_capacity_available() {
+            return Err(libc::ENFILE);
+        }
+        if !state.token_available(accepted_token) {
+            return Err(libc::EAGAIN);
+        }
+        {
+            let inbox_frames: Vec<Vec<u8>> = {
+                let mut inbox = cluster.shards[0]
+                    .rx_inbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                inbox.drain(..).collect()
+            };
+            if !inbox_frames.is_empty() {
+                let NetState { inet, terminations, .. } = &mut *state;
+                if let Some(stack) = inet.as_mut() {
+                    stack.device.loopback_rx_mut().extend(inbox_frames);
+                    stack.settle_local_in(16, terminations);
+                }
+            }
+        }
+        if state.inet.is_none() {
+            return Err(libc::ENODEV);
+        }
+        replenish_tcp_listener_in_state(&mut state, listener_token);
+        let Some(inet) = state.inet_sockets.get(&listener_token) else {
+            return Err(libc::EBADF);
+        };
+        if inet.tcp_listener.is_none() {
+            return Err(libc::EINVAL);
+        }
+        let domain = inet.domain;
+        let options = inet.options;
+        let ipv6_only = options.ipv6_only;
+        let NetState {
+            inet,
+            inet_sockets,
+            ..
+        } = &mut *state;
+        let stack = inet.as_mut().ok_or(libc::ENODEV)?;
+        let listener = inet_sockets
+            .get_mut(&listener_token)
+            .unwrap()
+            .tcp_listener
+            .as_mut()
+            .unwrap();
+        let ready_idx = listener.handles.iter().position(|&h| {
+            let s = stack.sockets.get::<tcp::Socket>(h);
+            matches!(s.state(), tcp::State::Established | tcp::State::CloseWait)
+        });
+        let Some(idx) = ready_idx else {
+            return Err(libc::EAGAIN);
+        };
+        let accepted_handle = listener.handles.remove(idx).unwrap();
+        replenish_tcp_listener_in_state(&mut state, listener_token);
+        let NetState {
+            inet,
+            terminations,
+            ..
+        } = &mut *state;
+        let stack = inet.as_mut().ok_or(libc::ENODEV)?;
+        let sock = stack.sockets.get_mut::<tcp::Socket>(accepted_handle);
+        settle_established_timeout(sock);
+        let local_ep = sock.local_endpoint();
+        let remote_ep = sock.remote_endpoint();
+        if let Some(remote) = remote_ep {
+            if (domain == linux_abi::AF_INET && !matches!(remote.addr, IpAddress::Ipv4(_)))
+                || (domain == linux_abi::AF_INET6
+                    && ipv6_only
+                    && !matches!(remote.addr, IpAddress::Ipv6(_)))
+            {
+                stack.remove(InetTransport::Tcp(accepted_handle), true, terminations);
+                return Err(libc::EAGAIN);
+            }
+            if want_peer_addr {
+                let encoded = inet_datagram::encode_inet_endpoint(remote, domain);
+                let bytes = encoded.as_slice();
+                response.payload[..bytes.len()].copy_from_slice(bytes);
+                response.payload_len = bytes.len() as u32;
+            }
+        }
+        let target_shard = match (local_ep, remote_ep) {
+            (Some(l), Some(r)) => canonical_flow_shard(l, r, cluster.shard_count()),
+            _ => 0,
+        };
+        if target_shard == 0 {
+            let flow_key = local_ep.zip(remote_ep).map(|(l, r)| FlowKey {
+                proto: 6,
+                local: l,
+                remote: Some(r),
+            });
+            let mut flow_keys = Vec::new();
+            if let Some(fk) = flow_key {
+                flow_keys.push(fk);
+            }
+            state.inet_sockets.insert(
+                accepted_token,
+                InetSocket {
+                    domain,
+                    refs: 1,
+                    options,
+                    transport: InetTransport::Tcp(accepted_handle),
+                    tcp_listener: None,
+                    local: local_ep,
+                    peer: remote_ep,
+                    received: None,
+                    errors: None,
+                    connect_deadline: None,
+                    connect_started: None,
+                    connect_budget: None,
+                    flow_keys,
+                    port_registered: local_ep.is_some(),
+                },
+            );
+            let NetState {
+                inet,
+                stream_tx,
+                terminations,
+                ..
+            } = &mut *state;
+            if let Some(stack) = inet.as_mut() {
+                stream_tx.try_attach(
+                    accepted_token,
+                    stack.sockets.get_mut::<tcp::Socket>(accepted_handle),
+                    accepted_handle,
+                    &options,
+                    terminations,
+                );
+            }
+            drop(state);
+            if let Some(fk) = flow_key {
+                cluster.flow_routes.insert(fk, 0);
+            }
+            if let Some(l) = local_ep {
+                cluster.ports.with_lock(|ports| {
+                    ports.register(PortEntry {
+                        owner: PortOwnerKey::Socket(accepted_token),
+                        protocol: libc::IPPROTO_TCP,
+                        domain,
+                        ipv6_only,
+                        reuse_addr: options.reuse_addr,
+                        reuse_port: options.reuse_port,
+                        listening: false,
+                        local: l,
+                    });
+                });
+            }
+            let _ = cluster.directory.insert_inet(accepted_token, 0);
+            return Ok(0);
+        }
+        (domain, options, accepted_handle, local_ep, remote_ep, target_shard)
+    };
+
+    // Step 2: Publish flow route to target_shard BEFORE removing from Shard 0,
+    // so new packets go directly to target_shard.
+    let flow_key = FlowKey {
+        proto: 6,
+        local: local_ep.unwrap(),
+        remote: remote_ep,
+    };
+    cluster.flow_routes.insert(flow_key, target_shard);
+
+    // Step 3: Under Shard 0, drain rx_inbox & loopback_rx for matching frames,
+    // then remove the socket + termination state from Shard 0.
+    let (tcp_sock, term, migrated_frames) = {
+        let mut state = cluster.lock_shard_quiet(0);
+        let mut migrated_frames = Vec::new();
+        {
+            let mut inbox = cluster.shards[0]
+                .rx_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut remaining = VecDeque::with_capacity(inbox.len());
+            while let Some(frame) = inbox.pop_front() {
+                if let (Some(l), Some(r)) = (local_ep, remote_ep) {
+                    if frame_matches_4tuple(&frame, 6, l, r) {
+                        migrated_frames.push(frame);
+                        continue;
+                    }
+                }
+                remaining.push_back(frame);
+            }
+            *inbox = remaining;
+        }
+        let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
+        {
+            let lq = stack.device.loopback_rx_mut();
+            let mut remaining = VecDeque::with_capacity(lq.len());
+            while let Some(frame) = lq.pop_front() {
+                if let (Some(l), Some(r)) = (local_ep, remote_ep) {
+                    if frame_matches_4tuple(&frame, 6, l, r) {
+                        migrated_frames.push(frame);
+                        continue;
+                    }
+                }
+                remaining.push_back(frame);
+            }
+            *lq = remaining;
+        }
+        let smoltcp::socket::Socket::Tcp(tcp_sock) = stack.sockets.remove(accepted_handle) else {
+            unreachable!("accepted handle must be tcp");
+        };
+        let term = state.terminations.remove(&accepted_handle);
+        (tcp_sock, term, migrated_frames)
+    };
+
+    // Step 4: Install on target_shard under Directory -> PortRegistry -> target_shard.
+    let res = cluster.directory.with_write(|dir| {
+        if !dir.inet_capacity_available() {
+            return Err(libc::ENFILE);
+        }
+        if dir.contains(accepted_token) {
+            return Err(libc::EAGAIN);
+        }
+        cluster.ports.with_lock(|ports| {
+            let mut state = cluster.lock_shard(target_shard);
+            if let Err(errno) = state.inet_stack() {
+                return Err(errno);
+            }
+            let new_handle = state.inet.as_mut().unwrap().sockets.add(tcp_sock);
+            if let Some(t) = term {
+                state.terminations.insert(new_handle, t);
+            }
+            let has_migrated = !migrated_frames.is_empty();
+            if has_migrated {
+                state
+                    .inet
+                    .as_mut()
+                    .unwrap()
+                    .device
+                    .loopback_rx_mut()
+                    .extend(migrated_frames);
+            }
+            state.add_local_flow(flow_key);
+            if let Some(l) = local_ep {
+                ports.register(PortEntry {
+                    owner: PortOwnerKey::Socket(accepted_token),
+                    protocol: libc::IPPROTO_TCP,
+                    domain,
+                    ipv6_only: options.ipv6_only,
+                    reuse_addr: options.reuse_addr,
+                    reuse_port: options.reuse_port,
+                    listening: false,
+                    local: l,
+                });
+            }
+            state.inet_sockets.insert(
+                accepted_token,
+                InetSocket {
+                    domain,
+                    refs: 1,
+                    options,
+                    transport: InetTransport::Tcp(new_handle),
+                    tcp_listener: None,
+                    local: local_ep,
+                    peer: remote_ep,
+                    received: None,
+                    errors: None,
+                    connect_deadline: None,
+                    connect_started: None,
+                    connect_budget: None,
+                    flow_keys: vec![flow_key],
+                    port_registered: local_ep.is_some(),
+                },
+            );
+            dir.insert_inet(accepted_token, target_shard);
+            let NetState {
+                inet,
+                stream_tx,
+                terminations,
+                ..
+            } = &mut *state;
+            let stack = inet.as_mut().unwrap();
+            let sock = stack.sockets.get_mut::<tcp::Socket>(new_handle);
+            settle_established_timeout(sock);
+            stream_tx.try_attach(accepted_token, sock, new_handle, &options, terminations);
+            Ok(target_shard)
+        })
+    });
+    if res.is_err() {
+        cluster.flow_routes.remove(&flow_key);
+    }
+    res
 }
 
 pub(super) fn pop_ready_tcp_accept_in_state(
@@ -922,9 +1809,13 @@ pub(super) fn pop_ready_tcp_accept_in_state(
     let domain = inet.domain;
     let options = inet.options;
     let ipv6_only = options.ipv6_only;
-    let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
-    let listener = state
-        .inet_sockets
+    let NetState {
+        inet,
+        inet_sockets,
+        ..
+    } = state;
+    let stack = inet.as_mut().ok_or(libc::ENODEV)?;
+    let listener = inet_sockets
         .get_mut(&listener_token)
         .unwrap()
         .tcp_listener
@@ -940,7 +1831,12 @@ pub(super) fn pop_ready_tcp_accept_in_state(
     let accepted_handle = listener.handles.remove(idx).unwrap();
     // Replenish immediately so `inet.transport` always refers to a valid handle.
     replenish_tcp_listener_in_state(state, listener_token);
-    let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
+    let NetState {
+        inet,
+        terminations,
+        ..
+    } = state;
+    let stack = inet.as_mut().ok_or(libc::ENODEV)?;
     let sock = stack.sockets.get_mut::<tcp::Socket>(accepted_handle);
     settle_established_timeout(sock);
     let local_ep = sock.local_endpoint();
@@ -951,7 +1847,7 @@ pub(super) fn pop_ready_tcp_accept_in_state(
                 && ipv6_only
                 && !matches!(remote.addr, IpAddress::Ipv6(_)))
         {
-            stack.remove(InetTransport::Tcp(accepted_handle), true);
+            stack.remove(InetTransport::Tcp(accepted_handle), true, terminations);
             return Err(libc::EAGAIN);
         }
         if want_peer_addr {
@@ -976,15 +1872,18 @@ pub(super) fn pop_ready_tcp_accept_in_state(
             connect_deadline: None,
             connect_started: None,
             connect_budget: None,
+            flow_keys: Vec::new(),
+            port_registered: false,
         },
     );
-    let NetState { inet, stream_tx, .. } = state;
+    let NetState { inet, stream_tx, terminations, .. } = state;
     if let Some(stack) = inet.as_mut() {
         stream_tx.try_attach(
             accepted_token,
             stack.sockets.get_mut::<tcp::Socket>(accepted_handle),
             accepted_handle,
             &options,
+            terminations,
         );
     }
     Ok(())
@@ -1036,7 +1935,7 @@ pub(super) mod tests {
         assert!(!abortive_close(tcp::State::Established, tcp::State::CloseWait));
     }
 
-    fn poll_loopback(
+    pub(crate) fn poll_loopback(
         iface: &mut Interface,
         device: &mut Loopback,
         sockets: &mut SocketSet<'static>,
@@ -1099,10 +1998,13 @@ pub(super) mod tests {
 
     pub(crate) fn state_with_tcp(iface: Interface, sockets: SocketSet<'static>, handle: SocketHandle) -> NetState {
         let mut state = NetState::new();
+        with_terminations(|table| {
+            state.terminations = table.clone();
+        });
         state.inet = Some(InetStack {
             iface,
             sockets,
-            device: BrokerDevice::default(),
+            device: StackDevice::Dvm(BrokerDevice::default()),
             next_port: 49152,
             closing: Vec::new(),
             readiness_dirty: false,
@@ -1121,6 +2023,8 @@ pub(super) mod tests {
             connect_deadline: None,
             connect_started: None,
             connect_budget: None,
+            flow_keys: Vec::new(),
+            port_registered: false,
         });
         state
     }

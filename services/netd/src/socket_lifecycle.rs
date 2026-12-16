@@ -48,6 +48,15 @@ pub(super) fn handle_socket(
     response: &mut NetdIpcResponse,
     reply_cap: u64,
 ) -> i32 {
+    handle_socket_in(global_cluster(), request, response, reply_cap)
+}
+
+pub(super) fn handle_socket_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+    reply_cap: u64,
+) -> i32 {
     let domain = request.arg0;
     let socket_type = request.arg1;
     let base_type = socket_type & linux_abi::SOCK_TYPE_MASK;
@@ -71,6 +80,9 @@ pub(super) fn handle_socket(
         if let Err(errno) = request_deadline_remaining_ns(request) {
             return errno;
         }
+        if !cluster.directory.inet_capacity_available() {
+            return libc::ENFILE;
+        }
         let token = match mint_socket_token() {
             Ok(token) => token,
             Err(errno) => return errno,
@@ -80,53 +92,56 @@ pub(super) fn handle_socket(
         if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid) {
             return errno;
         }
-        let mut state = lock_net_state();
-        if !state.inet_capacity_available() {
-            drop(state);
-            let _ = provider_accounting::retire_final(token);
-            return libc::ENFILE;
-        }
-        let token_available = state.token_available(token);
-        let transport = match start_inet_socket_provider_at(
-            request,
-            rustos_svc_runtime::syscall::monotonic_nanos(),
-            token_available,
-            || {
-                state
-                    .inet_stack()
-                    .map(|stack| inet_datagram::add_socket(stack, base_type, request.arg2))
-            },
-        ) {
-            Ok(transport) => transport,
-            Err(errno) => {
-                drop(state);
-                let _ = provider_accounting::retire_final(token);
-                return errno;
+        let result = cluster.directory.with_write(|dir| {
+            let mut state = cluster.lock_shard(0);
+            if !dir.inet_capacity_available() {
+                return Err(libc::ENFILE);
             }
-        };
-        state.inet_sockets.insert(
-            token,
-            InetSocket {
-                domain,
-                refs: 1,
-                options: SocketOptions::inet_default(),
-                transport,
-                tcp_listener: None,
-                local: None,
-                peer: None,
-                received: None,
-                errors: None,
-                connect_deadline: None,
-                connect_started: None,
-                connect_budget: None,
-            },
-        );
-        drop(state);
+            let token_available = !dir.contains(token) && state.token_available(token);
+            let transport = start_inet_socket_provider_at(
+                request,
+                rustos_svc_runtime::syscall::monotonic_nanos(),
+                token_available,
+                || {
+                    state
+                        .inet_stack()
+                        .map(|stack| inet_datagram::add_socket(stack, base_type, request.arg2))
+                },
+            )?;
+            dir.insert_inet(token, 0);
+            state.inet_sockets.insert(
+                token,
+                InetSocket {
+                    domain,
+                    refs: 1,
+                    options: SocketOptions::inet_default(),
+                    transport,
+                    tcp_listener: None,
+                    local: None,
+                    peer: None,
+                    received: None,
+                    errors: None,
+                    connect_deadline: None,
+                    connect_started: None,
+                    connect_budget: None,
+                    flow_keys: Vec::new(),
+                    port_registered: false,
+                },
+            );
+            Ok(())
+        });
+        if let Err(errno) = result {
+            let _ = provider_accounting::retire_final(token);
+            return errno;
+        }
         notify_inet_worker();
         return prepare_socket_publication(request, response, reply_cap, token, domain, 0, true);
     }
     if let Err(errno) = netlink_socket_admission(domain, socket_type, request.arg2) {
         return errno;
+    }
+    if !cluster.directory.netlink_capacity_available() {
+        return libc::ENFILE;
     }
     let token = match mint_socket_token() {
         Ok(token) => token,
@@ -135,26 +150,29 @@ pub(super) fn handle_socket(
     if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid) {
         return errno;
     }
-    let mut state = lock_net_state();
-    if !state.netlink_capacity_available() {
-        drop(state);
+    let result = cluster.directory.with_write(|dir| {
+        let mut state = cluster.lock_shard(0);
+        if !dir.netlink_capacity_available() {
+            return Err(libc::ENFILE);
+        }
+        if dir.contains(token) || !state.token_available(token) {
+            return Err(libc::EAGAIN);
+        }
+        dir.insert_netlink(token);
+        state.netlink_sockets.insert(
+            token,
+            NetlinkSocket {
+                refs: 1,
+                options: SocketOptions::default(),
+                state: netlink::NetlinkState::new(base_type, request.arg2),
+            },
+        );
+        Ok(())
+    });
+    if let Err(errno) = result {
         let _ = provider_accounting::retire_final(token);
-        return libc::ENFILE;
+        return errno;
     }
-    if !state.token_available(token) {
-        drop(state);
-        let _ = provider_accounting::retire_final(token);
-        return libc::EAGAIN;
-    }
-    state.netlink_sockets.insert(
-        token,
-        NetlinkSocket {
-            refs: 1,
-            options: SocketOptions::default(),
-            state: netlink::NetlinkState::new(base_type, request.arg2),
-        },
-    );
-    drop(state);
     prepare_socket_publication(request, response, reply_cap, token, domain, 0, true)
 }
 
@@ -173,64 +191,161 @@ pub(super) fn handle_socketpair(request: &NetdIpcRequest) -> i32 {
 
 /// `Err` leaves the reference unchanged so the exact CLOSE can be retried.
 pub(super) fn handle_close(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> Result<i32, i32> {
-    let mut state = lock_net_state();
-    if let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) {
-        if socket.refs > 1 {
-            socket.refs -= 1;
-            response.value = socket.refs as u64;
-            return Ok(0);
-        }
-        let token = request.socket_token;
-        let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
-        let transport = socket.transport;
-        let NetState { inet, stream_tx, udp_rx, inet_sockets, .. } = &mut *state;
-        if matches!(transport, InetTransport::Udp(_)) {
-            udp_rx.retire(token)?;
-        }
-        let pending_tx = if let (false, Some(stack), InetTransport::Tcp(handle)) =
-            (immediate_abort, inet.as_mut(), transport)
-        {
-            stream_tx.fence_and_retire_for_close(token, stack.sockets.get_mut::<tcp::Socket>(handle))?
-        } else {
-            stream_tx.retire(token)?;
-            VecDeque::new()
-        };
-        let Some(mut socket) = inet_sockets.remove(&token) else {
-            return Ok(libc::EBADF);
-        };
-        // Keep the last observation until guard drop records the removal.
-        // Erasing it here turns the final close into an invisible None→None
-        // transition and strands clients waiting on the previous generation.
-        if let Some(stack) = inet.as_mut() {
-            if let Some(mut listener) = socket.tcp_listener.take() {
-                for handle in listener.handles.drain(..) {
-                    stack.remove(InetTransport::Tcp(handle), true);
-                }
-            } else {
-                stack.remove_with_pending_tx(socket.transport, immediate_abort, pending_tx);
-            }
-            // The FIN or RST this owes the wire leaves on the owner's next
-            // turn: closing mutated state, so the guard drop publishes it.
-        }
-        drop(state);
-        // No local socket lock crosses the rootd billing control IPC.
-        return Ok(provider_accounting::retire_final(request.socket_token)
-            .err()
-            .unwrap_or(0));
-    }
-    let Some(socket) = state.netlink_sockets.get_mut(&request.socket_token) else {
+    handle_close_in(global_cluster(), request, response)
+}
+
+pub(super) fn handle_close_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+) -> Result<i32, i32> {
+    let token = request.socket_token;
+    let Some(loc) = cluster.locate_socket(token) else {
         return Ok(libc::EBADF);
     };
-    if socket.refs > 1 {
-        socket.refs -= 1;
-        response.value = socket.refs as u64;
-        return Ok(0);
+    match loc {
+        SocketLocation::Inet(shard_id) => {
+            let close_result = cluster.directory.with_write(|dir| {
+                cluster.ports.with_lock(|ports| {
+                    let mut state = cluster.lock_shard(shard_id);
+                    let Some(socket) = state.inet_sockets.get_mut(&token) else {
+                        return Ok((false, Vec::new()));
+                    };
+                    if socket.refs > 1 {
+                        socket.refs -= 1;
+                        response.value = socket.refs as u64;
+                        return Ok((true, Vec::new()));
+                    }
+                    let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
+                    let transport = socket.transport;
+                    let ShardState {
+                        inet,
+                        stream_tx,
+                        udp_rx,
+                        inet_sockets,
+                        terminations,
+                        local_flows,
+                        retired_ports,
+                        retired_flows,
+                        ..
+                    } = &mut *state;
+                    if matches!(transport, InetTransport::Udp(_)) {
+                        udp_rx.retire(token)?;
+                    }
+                    let pending_tx = if let (false, Some(stack), InetTransport::Tcp(handle)) =
+                        (immediate_abort, inet.as_mut(), transport)
+                    {
+                        stream_tx.fence_and_retire_for_close(
+                            token,
+                            stack.sockets.get_mut::<tcp::Socket>(handle),
+                        )?
+                    } else {
+                        stream_tx.retire(token)?;
+                        VecDeque::new()
+                    };
+                    let Some(mut socket) = inet_sockets.remove(&token) else {
+                        return Ok((false, Vec::new()));
+                    };
+                    let mut owned_last_flows = Vec::new();
+                    for fk in socket.flow_keys.drain(..) {
+                        let removed_last = match local_flows.get_mut(&fk) {
+                            Some(count) if *count > 1 => {
+                                *count -= 1;
+                                false
+                            }
+                            Some(_) => {
+                                local_flows.remove(&fk);
+                                true
+                            }
+                            None => true,
+                        };
+                        if removed_last {
+                            if let Some(stack) = inet.as_mut() {
+                                if let Some(dev) = stack.device.shard_mut() {
+                                    dev.local_flows.remove(&fk);
+                                }
+                            }
+                            owned_last_flows.push(fk);
+                        }
+                    }
+                    // Keep the last observation until guard drop records the removal.
+                    // Erasing it here turns the final close into an invisible None→None
+                    // transition and strands clients waiting on the previous generation.
+                    if let Some(stack) = inet.as_mut() {
+                        if let Some(mut listener) = socket.tcp_listener.take() {
+                            for handle in listener.handles.drain(..) {
+                                stack.remove(
+                                    InetTransport::Tcp(handle),
+                                    true,
+                                    terminations,
+                                );
+                            }
+                            if socket.port_registered {
+                                ports.remove(PortOwnerKey::Socket(token));
+                            }
+                            retired_flows.extend(owned_last_flows);
+                        } else {
+                            let port_key = if socket.port_registered {
+                                ports.transfer_to_linger(token)
+                            } else {
+                                None
+                            };
+                            stack.remove_with_pending_tx(
+                                socket.transport,
+                                immediate_abort,
+                                pending_tx,
+                                terminations,
+                                port_key,
+                                owned_last_flows,
+                                retired_ports,
+                                retired_flows,
+                            );
+                        }
+                        // The FIN or RST this owes the wire leaves on the owner's next
+                        // turn: closing mutated state, so the guard drop publishes it.
+                    } else {
+                        if socket.port_registered {
+                            ports.remove(PortOwnerKey::Socket(token));
+                        }
+                        retired_flows.extend(owned_last_flows);
+                    }
+                    // Drain retired_ports before `state` drops so ShardStateGuard's
+                    // post-unlock drain never attempts to re-lock `ports`.
+                    for key in retired_ports.drain(..) {
+                        ports.remove(key);
+                    }
+                    let drained_flows: Vec<FlowKey> = retired_flows.drain(..).collect();
+                    dir.remove(token);
+                    Ok((false, drained_flows))
+                })
+            });
+            match close_result {
+                Err(errno) => Err(errno),
+                Ok((true, _)) => Ok(0),
+                Ok((false, drained_flows)) => {
+                    for fk in drained_flows {
+                        cluster.flow_routes.remove(&fk);
+                    }
+                    Ok(provider_accounting::retire_final(token).err().unwrap_or(0))
+                }
+            }
+        }
+        SocketLocation::Netlink => {
+            let mut state = cluster.lock_shard(0);
+            let Some(socket) = state.netlink_sockets.get_mut(&token) else {
+                return Ok(libc::EBADF);
+            };
+            if socket.refs > 1 {
+                socket.refs -= 1;
+                response.value = socket.refs as u64;
+                return Ok(0);
+            }
+            retire_netlink_socket(&mut state, token);
+            drop(state);
+            cluster.directory.remove(token);
+            Ok(provider_accounting::retire_final(token).err().unwrap_or(0))
+        }
     }
-    retire_netlink_socket(&mut state, request.socket_token);
-    drop(state);
-    Ok(provider_accounting::retire_final(request.socket_token)
-        .err()
-        .unwrap_or(0))
 }
 
 /// Withdraws a netlink identity. The readiness publisher consumes the previous
@@ -257,18 +372,30 @@ pub(super) fn start_inet_socket_provider_at<T>(
 }
 
 pub(super) fn handle_bind(request: &NetdIpcRequest) -> i32 {
-    let mut state = lock_net_state();
-    if let Some(inet) = state.inet_sockets.get(&request.socket_token) {
-        if inet.transport.is_datagram() {
-            return inet_datagram::bind_request_in_state(&mut state, request);
-        }
-        return inet_tcp::bind_tcp_in_state(&mut state, request);
-    }
-    if !state.netlink_sockets.contains_key(&request.socket_token) {
+    handle_bind_in(global_cluster(), request)
+}
+
+pub(super) fn handle_bind_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
         return libc::EBADF;
+    };
+    match loc {
+        SocketLocation::Inet(shard_id) => {
+            let is_datagram = {
+                let state = cluster.lock_shard_quiet(shard_id);
+                let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
+                    return libc::EBADF;
+                };
+                inet.transport.is_datagram()
+            };
+            if is_datagram {
+                inet_datagram::bind_request_in_cluster(cluster, request)
+            } else {
+                inet_tcp::bind_tcp_in_cluster(cluster, request)
+            }
+        }
+        SocketLocation::Netlink => netlink::handle_bind(request),
     }
-    drop(state);
-    netlink::handle_bind(request)
 }
 
 /// Linux `socket(2)` admission for the netlink sockets netd owns in Ring3.
@@ -307,32 +434,82 @@ pub(super) fn netlink_socket_admission(
 }
 
 pub(super) fn handle_listen(request: &NetdIpcRequest) -> i32 {
-    let mut state = lock_net_state();
-    if state.inet_sockets.contains_key(&request.socket_token) {
-        return inet_tcp::listen_tcp_in_state(&mut state, request.socket_token, request.arg1);
-    }
-    if state.netlink_sockets.contains_key(&request.socket_token) {
-        libc::EOPNOTSUPP
-    } else {
-        libc::EBADF
+    handle_listen_in(global_cluster(), request)
+}
+
+pub(super) fn handle_listen_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    match cluster.locate_socket(request.socket_token) {
+        Some(SocketLocation::Inet(_)) => {
+            inet_tcp::listen_tcp_in_cluster(cluster, request.socket_token, request.arg1)
+        }
+        Some(SocketLocation::Netlink) => libc::EOPNOTSUPP,
+        None => libc::EBADF,
     }
 }
 
 pub(super) fn handle_connect(request: &NetdIpcRequest) -> i32 {
-    let mut state = lock_net_state();
-    if let Some(inet) = state.inet_sockets.get(&request.socket_token) {
-        if inet.transport.is_datagram() {
-            return inet_datagram::connect_in_state(&mut state, request);
-        }
-        drop(state);
-        return begin_inet_connect(request);
-    }
-    if !state.netlink_sockets.contains_key(&request.socket_token) {
+    handle_connect_in(global_cluster(), request)
+}
+
+pub(super) fn handle_connect_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
         return libc::EBADF;
+    };
+    match loc {
+        SocketLocation::Inet(shard_id) => {
+            let is_datagram = {
+                let state = cluster.lock_shard_quiet(shard_id);
+                let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
+                    return libc::EBADF;
+                };
+                inet.transport.is_datagram()
+            };
+            if is_datagram {
+                inet_datagram::connect_in_cluster(cluster, request)
+            } else {
+                begin_inet_connect_in(cluster, request)
+            }
+        }
+        SocketLocation::Netlink => {
+            // The only netlink peer is the kernel (nl_pid 0): a no-op.
+            netlink::handle_connect(request)
+        }
     }
-    drop(state);
-    // The only netlink peer is the kernel (nl_pid 0): a no-op.
-    netlink::handle_connect(request)
+}
+
+fn cleanup_rejected_accept(cluster: &ShardCluster, accepted_token: u64, target_shard: usize) {
+    let drained_flows = cluster.directory.with_write(|dir| {
+        cluster.ports.with_lock(|ports| {
+            let mut state = cluster.lock_shard(target_shard);
+            if let Some(removed) = state.inet_sockets.remove(&accepted_token) {
+                for fk in &removed.flow_keys {
+                    if state.remove_local_flow(fk) {
+                        state.retired_flows.push(*fk);
+                    }
+                }
+                if removed.port_registered {
+                    ports.remove(PortOwnerKey::Socket(accepted_token));
+                }
+                let ShardState {
+                    inet,
+                    terminations,
+                    ..
+                } = &mut *state;
+                if let Some(stack) = inet.as_mut() {
+                    stack.remove(removed.transport, true, terminations);
+                }
+            }
+            for key in state.retired_ports.drain(..) {
+                ports.remove(key);
+            }
+            let flows: Vec<FlowKey> = state.retired_flows.drain(..).collect();
+            dir.remove(accepted_token);
+            flows
+        })
+    });
+    for fk in drained_flows {
+        cluster.flow_routes.remove(&fk);
+    }
 }
 
 pub(super) fn handle_accept(
@@ -340,65 +517,64 @@ pub(super) fn handle_accept(
     response: &mut NetdIpcResponse,
     reply_cap: u64,
 ) -> i32 {
+    handle_accept_in(global_cluster(), request, response, reply_cap)
+}
+
+pub(super) fn handle_accept_in(
+    cluster: &ShardCluster,
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+    reply_cap: u64,
+) -> i32 {
     if request.arg3 & !(linux_abi::SOCK_NONBLOCK | linux_abi::SOCK_CLOEXEC) != 0 {
         return libc::EINVAL;
     }
-    if let Some(accepted_domain) = {
-        let state = lock_net_state();
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let shard_id = match loc {
+        SocketLocation::Inet(shard_id) => shard_id,
+        SocketLocation::Netlink => return libc::EOPNOTSUPP,
+    };
+    let Some(accepted_domain) = ({
+        let state = cluster.lock_shard_quiet(shard_id);
         state.inet_sockets.get(&request.socket_token).map(|s| s.domain)
-    } {
-        let accepted_token = match mint_socket_token() {
-            Ok(token) => token,
-            Err(errno) => return errno,
-        };
-        let want_peer_addr = request.arg1 != 0 && request.arg2 != 0;
-        {
-            let mut state = lock_net_state();
-            if let Err(errno) = inet_tcp::pop_ready_tcp_accept_in_state(
-                &mut state,
-                request.socket_token,
-                accepted_token,
-                response,
-                want_peer_addr,
-            ) {
-                return errno;
-            }
-        }
-        if let Err(errno) = provider_accounting::charge_before_publish(accepted_token, request.pid) {
-            let mut state = lock_net_state();
-            if let Some(removed) = state.inet_sockets.remove(&accepted_token) {
-                if let Some(stack) = state.inet.as_mut() {
-                    stack.remove(removed.transport, true);
-                }
-            }
-            return errno;
-        }
-        let pub_res = prepare_socket_publication(
-            request,
-            response,
-            reply_cap,
-            accepted_token,
-            accepted_domain,
-            linux_abi::SOCK_STREAM,
-            false,
-        );
-        if pub_res != 0 {
-            let _ = provider_accounting::retire_final(accepted_token);
-            let mut state = lock_net_state();
-            if let Some(removed) = state.inet_sockets.remove(&accepted_token) {
-                if let Some(stack) = state.inet.as_mut() {
-                    stack.remove(removed.transport, true);
-                }
-            }
-        }
-        return pub_res;
+    }) else {
+        return libc::EBADF;
+    };
+    let accepted_token = match mint_socket_token() {
+        Ok(token) => token,
+        Err(errno) => return errno,
+    };
+    let want_peer_addr = request.arg1 != 0 && request.arg2 != 0;
+    let target_shard = match inet_tcp::pop_ready_tcp_accept_in_cluster(
+        cluster,
+        request.socket_token,
+        accepted_token,
+        response,
+        want_peer_addr,
+    ) {
+        Ok(target) => target,
+        Err(errno) => return errno,
+    };
+    if let Err(errno) = provider_accounting::charge_before_publish(accepted_token, request.pid) {
+        cleanup_rejected_accept(cluster, accepted_token, target_shard);
+        return errno;
     }
-    // Only INET stream sockets accept; netlink sockets are datagram sockets.
-    if lock_net_state().netlink_sockets.contains_key(&request.socket_token) {
-        libc::EOPNOTSUPP
-    } else {
-        libc::EBADF
+    let pub_res = prepare_socket_publication(
+        request,
+        response,
+        reply_cap,
+        accepted_token,
+        accepted_domain,
+        linux_abi::SOCK_STREAM,
+        false,
+    );
+    if pub_res != 0 {
+        let _ = provider_accounting::retire_final(accepted_token);
+        cleanup_rejected_accept(cluster, accepted_token, target_shard);
     }
+    pub_res
 }
 
 /// Linux accept does not inherit the listener's open-description flags, but the

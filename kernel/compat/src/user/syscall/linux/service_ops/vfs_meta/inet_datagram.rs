@@ -14,7 +14,9 @@ fn address_from_user(ptr: u64, len: u64) -> Result<Vec<u8>, i64> {
     Ok(bytes)
 }
 
-pub(super) fn populate_send(request: &mut NetdIpcRequest) -> Result<(), i64> {
+pub(super) fn populate_send<const INLINE: usize>(
+    request: &mut NetdStagedRequest<INLINE>,
+) -> Result<(), i64> {
     let (bytes, address) = if request.op == SYSCALL_OFFLOAD_OP_LINUX_SENDMSG {
         let header: linux_abi::LinuxMsghdr = read_user_struct(request.arg1)?;
         if header.msg_controllen != 0 {
@@ -44,18 +46,23 @@ pub(super) fn populate_send(request: &mut NetdIpcRequest) -> Result<(), i64> {
         }
         (bytes, address_from_user(request.arg4, request.arg5)?)
     };
-    let len = netd_message::encode(&mut request.payload, &bytes, &[], 0, &address)
+    let needed = netd_message::HEADER_SIZE
+        .checked_add(bytes.len())
+        .and_then(|n| n.checked_add(address.len()))
+        .ok_or(LINUX_EMSGSIZE)?;
+    let dst = request.payload_mut(needed)?;
+    let len = netd_message::encode(dst, &bytes, &[], 0, &address)
         .ok_or(LINUX_EMSGSIZE)?;
     request.payload_len = len as u32;
     Ok(())
 }
 
 pub(super) fn consume_receive(
-    request: &NetdIpcRequest,
-    response: &NetdIpcResponse,
+    request: &NetdRequestHeader,
+    response: &NetdResponseView,
 ) -> Result<(), i64> {
     let bytes = response
-        .payload
+        .payload()
         .get(..response.payload_len as usize)
         .ok_or(LINUX_EINVAL)?;
     let message = netd_message::decode(bytes).ok_or(LINUX_EINVAL)?;

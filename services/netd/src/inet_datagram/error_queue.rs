@@ -12,9 +12,10 @@ pub(crate) struct ErrorIngress {
     dropped: u64,
 }
 
-struct WireError {
+#[derive(Clone)]
+pub(crate) struct WireError {
     offender: IpAddress,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl ErrorIngress {
@@ -22,10 +23,11 @@ impl ErrorIngress {
         self.packets.len()
     }
 
-    pub(crate) fn record(&mut self, frame: &[u8]) {
-        let Some(error) = capture(frame) else {
-            return;
-        };
+    pub(crate) fn capture_wire(frame: &[u8]) -> Option<WireError> {
+        capture(frame)
+    }
+
+    pub(crate) fn push_captured(&mut self, error: WireError) {
         if self.packets.len() < INGRESS_SLOTS {
             self.packets.push_back(error);
         } else {
@@ -37,6 +39,13 @@ impl ErrorIngress {
                 ));
             }
         }
+    }
+
+    pub(crate) fn record(&mut self, frame: &[u8]) {
+        let Some(error) = capture(frame) else {
+            return;
+        };
+        self.push_captured(error);
     }
 }
 
@@ -260,7 +269,7 @@ fn parse_error(
 
 pub(super) fn stage_all(stack: &mut InetStack, sockets: &mut SocketTable<InetSocket>) {
     for _ in 0..INGRESS_SLOTS {
-        let Some(wire) = stack.device.errors.packets.pop_front() else {
+        let Some(wire) = stack.device.errors_mut().packets.pop_front() else {
             return;
         };
         for socket in sockets.values_mut() {
@@ -433,7 +442,7 @@ mod tests {
         });
         let mut stack = InetStack {
             iface,
-            device,
+            device: StackDevice::Dvm(device),
             sockets: SocketSet::new(Vec::new()),
             next_port: 49152,
             closing: Vec::new(),
@@ -470,7 +479,7 @@ mod tests {
             &mut device,
             &mut stack.sockets,
         );
-        stack.device.errors = device.errors;
+        *stack.device.errors_mut() = device.errors;
         state
     }
 
@@ -509,7 +518,7 @@ mod tests {
         // The shared poll, not a request-success classifier, is the producer.
         // In host tests broker RX is ENOSYS; the real captured error is already
         // waiting in the exact device's raw ingress queue.
-        state.inet.as_mut().unwrap().poll_budget(1);
+        state.inet.as_mut().unwrap().poll_budget(1, &mut state.terminations);
         state.record_readiness_changes();
         assert!(state.readiness_generations[&1] > before);
         assert!(state.readiness_publications.iter().any(|(token, _)| *token == 1));

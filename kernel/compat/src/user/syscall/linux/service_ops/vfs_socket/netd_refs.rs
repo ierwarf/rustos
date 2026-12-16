@@ -311,16 +311,10 @@ impl Drop for DrainClaim {
     }
 }
 
-fn request(op: u16, task: u64, deadline_ns: u64) -> alloc::boxed::Box<NetdIpcRequest> {
+fn request(op: u16, task: u64, deadline_ns: u64) -> NetdStagedRequest<1024> {
     // `service` already authenticated this exact kernel executor. No process
     // credential lookup or entropy generation belongs in a maintenance frame.
-    let mut request = alloc_box_zeroed::<NetdIpcRequest>();
-    request.version = NETD_IPC_ABI_VERSION;
-    request.op = op;
-    request.pid = 0;
-    request.tid = task;
-    request.deadline_ns = deadline_ns;
-    request
+    NetdStagedRequest::new_kernel_maintenance(op, task, deadline_ns)
 }
 
 pub(super) fn service() -> usize {
@@ -346,7 +340,7 @@ pub(super) fn service() -> usize {
         request.socket_token = work.token;
         request.operation_hi = work.epoch;
         request.operation_lo = work.operation;
-        let result = ipc_helpers::call_netd_ref_maintenance(&request, work.epoch, timeout);
+        let result = ipc_helpers::call_netd_ref_maintenance(&mut request, work.epoch, timeout);
         let now = vfs_meta::netd_monotonic_nanos();
         let mut registry = REFERENCES.lock();
         match &result {
@@ -384,14 +378,19 @@ fn service_acks(task: u64, deadline_ns: u64) -> usize {
     if count == 0 { return 0; }
     let mut request = request(NETD_IPC_OP_REF_ACK_BATCH, task, deadline_ns);
     request.arg0 = count as u64;
+    let payload_len = count * core::mem::size_of::<NetdRefAckWire>();
+    let payload = match request.payload_mut(payload_len) {
+        Ok(payload) => payload,
+        Err(_) => return 0,
+    };
     for (index, work) in batch[..count].iter().enumerate() {
         let ack = work.acknowledgement();
         let start = index * core::mem::size_of::<NetdRefAckWire>();
-        request.payload[start..start + core::mem::size_of::<NetdRefAckWire>()]
+        payload[start..start + core::mem::size_of::<NetdRefAckWire>()]
             .copy_from_slice(as_bytes(&ack));
     }
-    request.payload_len = (count * core::mem::size_of::<NetdRefAckWire>()) as u32;
-    let result = ipc_helpers::call_netd_ref_maintenance(&request, batch[0].epoch, timeout);
+    request.payload_len = payload_len as u32;
+    let result = ipc_helpers::call_netd_ref_maintenance(&mut request, batch[0].epoch, timeout);
     let now = vfs_meta::netd_monotonic_nanos();
     let mut registry = REFERENCES.lock();
     let mut completed = 0;
@@ -401,7 +400,7 @@ fn service_acks(task: u64, deadline_ns: u64) -> usize {
                 && response.payload_len as usize == count * core::mem::size_of::<i32>() =>
             {
                 let start = index * core::mem::size_of::<i32>();
-                i32::from_le_bytes(response.payload[start..start + 4].try_into().unwrap()) == 0
+                i32::from_le_bytes(response.payload()[start..start + 4].try_into().unwrap()) == 0
             }
             Err(LINUX_ESTALE) => true,
             _ => false,

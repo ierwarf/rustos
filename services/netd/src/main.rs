@@ -27,6 +27,8 @@ use std::sync::{LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant as StdInstant};
 
+mod sharding;
+use sharding::*;
 mod readiness;
 use readiness::{NetStateGuard, SocketTable};
 
@@ -137,7 +139,6 @@ static ABANDONED_REPLY_DIAGNOSTICS: rustos_svc_runtime::ipc::ReplyFailureDiagnos
 /// stays in its separate bounded pool, so one receiver that also runs the
 /// stack's turn avoids a thread hop between a request and its packet work.
 /// More receivers only add hops until a multi-vCPU measurement says otherwise.
-const NETD_REQUEST_WORKERS: usize = 1;
 const BLOCKING_WORKER_COUNT: usize = 8;
 const MAX_PENDING_BLOCKING_REQUESTS: usize = 32;
 /// Charges and provider-gated socket creation must never occupy a receiver
@@ -318,6 +319,8 @@ struct InetSocket {
     connect_deadline: Option<StdInstant>,
     connect_started: Option<StdInstant>,
     connect_budget: Option<Duration>,
+    flow_keys: Vec<FlowKey>,
+    port_registered: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -348,9 +351,10 @@ struct InetReadiness {
     /// The peer's FIN was received: reads return EOF and `POLLRDHUP` is set.
     rx_closed: bool,
     error: bool,
-    /// Fused TCP cursors or the UDP RX published head, zero without a ring.
-    /// Progress must be observable even if a reader already drained the batch.
-    fused_progress: u64,
+    /// Attached TCP stream cursors (`(rx_head << 32) | tx_tail`) or the UDP RX
+    /// published head, zero without a ring. Progress must be observable even
+    /// if a reader already drained the batch or a writer filled the ring.
+    ring_progress: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -458,13 +462,17 @@ mod stream_cursor;
 mod stream_tx;
 mod udp_rx;
 
-struct NetState {
+type NetState = ShardState;
+
+struct ShardState {
+    shard_id: usize,
     stream_tx: stream_tx::StreamTx,
     udp_rx: udp_rx::RxRings,
     netlink_sockets: SocketTable<NetlinkSocket>,
     inet_sockets: SocketTable<InetSocket>,
     inet: Option<InetStack>,
     netlink_view: Option<netlink::InterfaceSnapshot>,
+    terminations: HashMap<SocketHandle, TcpTermination>,
     /// Per-socket readiness generation: the newest value published for that
     /// socket. Entries exist only for live sockets, so the map is bounded by
     /// the socket tables; a missing entry reads as generation 1.
@@ -472,21 +480,62 @@ struct NetState {
     readiness_observations: BTreeMap<u64, readiness::Readiness>,
     readiness_publications: Vec<(u64, u64)>,
     readiness_changed_scratch: Vec<u64>,
+    retired_ports: Vec<PortOwnerKey>,
+    retired_flows: Vec<FlowKey>,
+    local_flows: HashMap<FlowKey, usize>,
+    routed_tx: Vec<(usize, Vec<u8>)>,
+    arp_broadcast: Vec<Vec<u8>>,
+    routed_errors: Vec<(usize, inet_datagram::WireError)>,
 }
 
-impl NetState {
+impl ShardState {
     fn new() -> Self {
         Self {
+            shard_id: 0,
             stream_tx: stream_tx::StreamTx::default(),
             udp_rx: udp_rx::RxRings::default(),
             netlink_sockets: SocketTable::new(),
             inet_sockets: SocketTable::new(),
             inet: None,
             netlink_view: None,
+            terminations: HashMap::new(),
             readiness_generations: BTreeMap::new(),
             readiness_observations: BTreeMap::new(),
             readiness_publications: Vec::new(),
             readiness_changed_scratch: Vec::new(),
+            retired_ports: Vec::new(),
+            retired_flows: Vec::new(),
+            local_flows: HashMap::new(),
+            routed_tx: Vec::new(),
+            arp_broadcast: Vec::new(),
+            routed_errors: Vec::new(),
+        }
+    }
+
+    fn new_with_pools(
+        shard_id: usize,
+        stream_pool: std::sync::Arc<stream_tx::SlotPool>,
+        udp_pool: std::sync::Arc<udp_rx::SlotPool>,
+    ) -> Self {
+        Self {
+            shard_id,
+            stream_tx: stream_tx::StreamTx::with_pool(stream_pool),
+            udp_rx: udp_rx::RxRings::with_pool(udp_pool),
+            netlink_sockets: SocketTable::new(),
+            inet_sockets: SocketTable::new(),
+            inet: None,
+            netlink_view: None,
+            terminations: HashMap::new(),
+            readiness_generations: BTreeMap::new(),
+            readiness_observations: BTreeMap::new(),
+            readiness_publications: Vec::new(),
+            readiness_changed_scratch: Vec::new(),
+            retired_ports: Vec::new(),
+            retired_flows: Vec::new(),
+            local_flows: HashMap::new(),
+            routed_tx: Vec::new(),
+            arp_broadcast: Vec::new(),
+            routed_errors: Vec::new(),
         }
     }
 
@@ -521,42 +570,56 @@ impl NetState {
 
     fn inet_stack(&mut self) -> Result<&mut InetStack, i32> {
         if self.inet.is_none() {
-            self.inet = Some(InetStack::new()?);
+            self.inet = Some(InetStack::new_for_shard(self.shard_id)?);
         }
         Ok(self.inet.as_mut().unwrap())
     }
 
+    fn add_local_flow(&mut self, key: FlowKey) {
+        let count = self.local_flows.entry(key).or_insert(0);
+        *count += 1;
+        if let Some(stack) = self.inet.as_mut() {
+            if let Some(dev) = stack.device.shard_mut() {
+                dev.local_flows.insert(key);
+            }
+        }
+    }
+
+    fn remove_local_flow(&mut self, key: &FlowKey) -> bool {
+        let removed_last = match self.local_flows.get_mut(key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.local_flows.remove(key);
+                true
+            }
+            None => true,
+        };
+        if removed_last {
+            if let Some(stack) = self.inet.as_mut() {
+                if let Some(dev) = stack.device.shard_mut() {
+                    dev.local_flows.remove(key);
+                }
+            }
+        }
+        removed_last
+    }
 }
 
-/// Locks the global network state. The release profile aborts on panic, so a
+/// Locks Shard 0's network state. The release profile aborts on panic, so a
 /// poisoned lock can only be observed after unwinding (tests); a half-updated
 /// socket table must not be served, so fail the process (the supervisor
 /// restarts it) instead of letting every later handler unwrap-panic.
 fn lock_net_state() -> NetStateGuard<'static> {
-    match net_state().lock() {
-        Ok(guard) => NetStateGuard::new(guard),
-        Err(_) => {
-            eprintln!("netd: state lock poisoned; exiting");
-            std::process::exit(101)
-        }
-    }
+    global_cluster().lock_shard(0)
 }
 
-/// Lock for the INET worker: unlike `lock_net_state`, dropping it never
+/// Lock for Shard 0's INET worker: unlike `lock_net_state`, dropping it never
 /// publishes local work.
 fn lock_net_state_quiet() -> NetStateGuard<'static> {
-    match net_state().lock() {
-        Ok(guard) => NetStateGuard::worker(guard),
-        Err(_) => {
-            eprintln!("netd: state lock poisoned; exiting");
-            std::process::exit(101)
-        }
-    }
-}
-
-fn net_state() -> &'static Mutex<NetState> {
-    static STATE: OnceLock<Mutex<NetState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(NetState::new()))
+    global_cluster().lock_shard_quiet(0)
 }
 
 /// Ring 3 publications share the owner's receive wait with kernel packet events.
@@ -627,6 +690,10 @@ mod netlink_tests;
 #[cfg(test)]
 #[path = "tests/ipv6_and_options_tests.rs"]
 mod ipv6_and_options_tests;
+
+#[cfg(test)]
+#[path = "tests/sharding_tests.rs"]
+mod sharding_tests;
 
 #[cfg(test)]
 mod idle_cadence_tests {
